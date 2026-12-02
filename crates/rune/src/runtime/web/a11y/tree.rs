@@ -230,7 +230,7 @@ impl RuntimeCore {
                 if !in_control && !secure && n.role == "combobox" && rect[2] > 0.0 && rect[3] > 0.0 {
                     let (named, help_as_name) = self.mirror_name_with_help(i, None);
                     let label = named.unwrap_or_else(|| inp.placeholder.clone());
-                    let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.text.clone());
+                    let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain());
                     if automation || !label.is_empty() || !value.is_empty() || test_id.is_some() {
                         let mut item = A11yItem::new(if automation { "textbox" } else { "button" }, &n.path, rect);
                         if automation { item.tag = Some("input"); }
@@ -259,7 +259,7 @@ impl RuntimeCore {
                     let value = if secure {
                         String::new()
                     } else {
-                        self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.text.clone())
+                        self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain())
                     };
                     let aria = self.mirror_aria(i);
                     let mut item = A11yItem::new("textbox", &n.path, rect);

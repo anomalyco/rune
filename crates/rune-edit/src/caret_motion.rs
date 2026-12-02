@@ -199,9 +199,27 @@ impl TextEdit {
         self.marks.iter().filter(|m| m.mark.is_pill()).map(|m| (m.start, m.end)).collect()
     }
 
+    fn display_pill_ranges(&self) -> Vec<(usize, usize)> {
+        self.marks
+            .iter()
+            .filter(|m| m.mark.is_pill())
+            .filter_map(|m| {
+                let a = self.concealed_model_to_display(m.start);
+                let b = self.concealed_model_to_display(m.end);
+                (a < b).then_some((a, b))
+            })
+            .collect()
+    }
+
     pub(super) fn prev_word(&self, i: usize) -> usize {
         if self.is_masked() {
             return 0;
+        }
+        if self.has_concealed() {
+            let disp = self.display_plain();
+            let pills = self.display_pill_ranges();
+            let d = prev_word_in(&disp, self.concealed_model_to_display(i), &pills);
+            return self.concealed_display_to_model(d);
         }
         let pills = self.pill_ranges();
         prev_word_in(&self.text, i, &pills)
@@ -210,6 +228,12 @@ impl TextEdit {
     pub(super) fn next_word(&self, i: usize) -> usize {
         if self.is_masked() {
             return self.text.len();
+        }
+        if self.has_concealed() {
+            let disp = self.display_plain();
+            let pills = self.display_pill_ranges();
+            let d = next_word_in(&disp, self.concealed_model_to_display(i), &pills);
+            return self.concealed_display_to_model(d);
         }
         let pills = self.pill_ranges();
         next_word_in(&self.text, i, &pills)

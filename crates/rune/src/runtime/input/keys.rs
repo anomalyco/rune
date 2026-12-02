@@ -386,7 +386,7 @@ impl RuntimeCore {
     ) -> bool {
         if self.focused_input_disabled() { return false; }
         let Some(path) = self.kbd.focus.owned() else { return false };
-        let Some((access, submit, change, selection_change, animate_layout, single_line, max_len, secure, revealed_override, line_home_end_override)) =
+        let Some((access, submit, change, selection_change, animate_layout, single_line, max_len, secure, revealed_override, line_home_end_override, concealed_override)) =
             self.focused_input().map(|i| (
                 i.access.clone(),
                 i.submit.clone(),
@@ -398,20 +398,26 @@ impl RuntimeCore {
                 i.edit.is_secure(),
                 i.revealed_override,
                 i.line_home_end_override,
+                i.concealed_override.clone(),
             ))
         else {
             return false;
         };
         let Some(access) = access else { return false };
         self.edit.input_click.clear_last();
-        {
+        let saved_concealed = {
             let edit = access(app.states());
             edit.set_single_line(single_line);
             edit.set_max_len(max_len);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
-        }
+            concealed_override.map(|ranges| {
+                let prev = edit.concealed().to_vec();
+                edit.set_concealed(ranges);
+                prev
+            })
+        };
         let before = change.as_ref().map(|_| zeroize::Zeroizing::new(access(app.states()).text.clone()));
         let before_sel = {
             let e = access(app.states());
@@ -419,6 +425,9 @@ impl RuntimeCore {
         };
         let prev_commit = tx.commit;
         let mut out = f(app.states(), &access, tx);
+        if let Some(prev) = saved_concealed {
+            access(app.states()).set_concealed(prev);
+        }
         // Submit and Escape's blur act once per press; held keys still type, move and delete.
         if tx.key_repeat { out.submit = false; out.blur = false; }
         // Typing is the user's own hand: no animation.

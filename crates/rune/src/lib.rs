@@ -120,6 +120,8 @@ pub use edit::Block;
 pub use edit::Caret;
 pub use edit::Clause;
 pub use edit::CodeBlockStyle;
+pub use edit::DisplayMap;
+pub use edit::DisplaySpan;
 pub use edit::Ime;
 pub use edit::Key;
 pub use edit::KeyEvent;

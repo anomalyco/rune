@@ -185,12 +185,14 @@ impl RuntimeCore {
             // container without rebuilding or copying the field's value.
             if FIELD_SELECTION {
                 let at = |character_index| TextPosition { node: element_id(n.id), character_index };
-                out[me].1.set_text_selection(TextSelection { anchor: at(input.edit.anchor), focus: at(input.edit.focus) });
+                let (a, f) = (input.edit.display_index(input.edit.anchor), input.edit.display_index(input.edit.focus));
+                out[me].1.set_text_selection(TextSelection { anchor: at(a), focus: at(f) });
             }
             out[me].1.push_child(lines_box_id(n.id));
         } else if FIELD_SELECTION && let Some(input) = n.input.as_deref() && !input.edit.is_secure() {
             let at = |character_index| TextPosition { node: element_id(n.id), character_index };
-            out[me].1.set_text_selection(TextSelection { anchor: at(input.edit.anchor), focus: at(input.edit.focus) });
+            let (a, f) = (input.edit.display_index(input.edit.anchor), input.edit.display_index(input.edit.focus));
+            out[me].1.set_text_selection(TextSelection { anchor: at(a), focus: at(f) });
         }
         if spec.redacted { return; }
         let boxes = self.link_boxes(i, self.drawn_box(i));
@@ -311,7 +313,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
         match n.input.as_deref() {
-            Some(input) if input.edit.preedit().is_none() => Some(Cow::Borrowed(input.edit.text.as_str())),
+            Some(input) if input.edit.preedit().is_none() && !input.edit.has_concealed() => Some(Cow::Borrowed(input.edit.text.as_str())),
             Some(input) => Some(Cow::Owned(input.edit.display().0)),
             None => n.text.as_deref().map(|t| Cow::Borrowed(t.content.as_str())),
         }
@@ -321,6 +323,9 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
         match n.input.as_deref() {
+            Some(input) if input.edit.has_concealed() => {
+                n.text.as_deref().map(|t| t.content.len()).or_else(|| Some(input.edit.display().0.len()))
+            }
             Some(input) => match input.edit.preedit() {
                 None => Some(input.edit.text.len()),
                 Some((pre, _)) => {
@@ -424,7 +429,13 @@ impl RuntimeCore {
             let spoken = self.tree.nodes[i].text.as_deref()
                 .filter(|t| input.edit.preedit().is_none() && has_replaced_labels(t))
                 .map(spoken_text);
-            node.set_value(spoken.as_deref().unwrap_or(input.edit.text.as_str()));
+            if let Some(s) = spoken {
+                node.set_value(s.as_ref());
+            } else if input.edit.has_concealed() {
+                node.set_value(input.edit.display_plain());
+            } else {
+                node.set_value(input.edit.text.as_str());
+            }
         }
         if input.access.is_none() || self.is_node_read_only(i) { node.set_read_only(); }
     }

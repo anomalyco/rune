@@ -119,6 +119,11 @@ macro_rules! rich_forwarders {
         pub fn decorations(self, spans: impl Into<Vec<Span>>) -> Self {
             self.spans(spans)
         }
+        pub fn conceal(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+            let ranges: Vec<std::ops::Range<usize>> = ranges.into_iter().collect();
+            self.edits.visual(move |e| e.conceal(ranges));
+            self
+        }
         pub fn rich_style(mut self, style: RichStyle) -> Self {
             self.edits.visual(move |e| e.rich_style(style));
             self

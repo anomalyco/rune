@@ -124,7 +124,14 @@ pub(in crate::runtime) fn unit_at(e: &crate::edit::TextEdit, h: Hit, unit: Unit)
     {
         return p;
     }
-    let (mut a, mut b) = super::selectable::unit_at(&e.text, h.cluster, unit);
+    let (mut a, mut b) = if e.has_concealed() {
+        let disp = e.display_plain();
+        let (da, db) = super::selectable::unit_at(&disp, e.display_index(h.cluster), unit);
+        let (ma, mb) = (e.model_index(da), e.model_index_start(db));
+        if ma < mb { (ma, mb) } else { (e.model_index_start(da), e.model_index(db)) }
+    } else {
+        super::selectable::unit_at(&e.text, h.cluster, unit)
+    };
     if let Some((ps, pe)) = pill {
         (a, b) = (a.min(ps), b.max(pe));
     }
@@ -312,6 +319,7 @@ impl RuntimeCore {
             return false;
         };
         let single = self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.single_line);
+        let concealed_override = self.tree.nodes[i].input.as_ref().and_then(|inp| inp.concealed_override.clone());
         let layout = self.tree.nodes[i].text_layout.clone();
         let point = self.input_text_point(i, x, y);
         let s = self.env.scale;
@@ -338,6 +346,11 @@ impl RuntimeCore {
                         one.commit = one.commit.instant();
                         return true;
                     }
+                    let saved_concealed = concealed_override.map(|ranges| {
+                        let prev = e.concealed().to_vec();
+                        e.set_concealed(ranges);
+                        prev
+                    });
                     let before = e.carets();
                     if let (Some(l), Some([tx, ty])) = (layout, point) {
                         let h = hit(e, l.view(), tx, ty, s, single);
@@ -362,6 +375,9 @@ impl RuntimeCore {
                             if origin == (h.caret, h.caret) { e.affinity = h.side; }
                         }
                     }
+                    if let Some(prev) = saved_concealed {
+                        e.set_concealed(prev);
+                    }
                     e.carets() != before
                 };
                 if changed_sel && let Some(selection_change) = selection_change {
@@ -383,11 +399,19 @@ impl RuntimeCore {
                         return false;
                     }
                     let (Some(l), Some([tx, ty])) = (layout, point) else { return false };
+                    let saved_concealed = concealed_override.map(|ranges| {
+                        let prev = e.concealed().to_vec();
+                        e.set_concealed(ranges);
+                        prev
+                    });
                     let h = hit(e, l.view(), tx, ty, s, single);
                     let at = unit_at(e, h, self.edit.input_click.unit);
                     let (anchor, focus) = extend(self.edit.input_click.origin, at);
                     let before = e.carets();
                     e.set_selection(anchor, focus);
+                    if let Some(prev) = saved_concealed {
+                        e.set_concealed(prev);
+                    }
                     if e.carets() == before {
                         return false;
                     }

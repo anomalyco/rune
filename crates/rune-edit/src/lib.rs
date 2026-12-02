@@ -17,6 +17,7 @@ use rune_text::Link;
 mod caret_motion;
 mod direction_keys;
 mod display;
+mod display_map;
 mod format;
 mod history;
 mod html;
@@ -56,6 +57,8 @@ pub use caret_motion::visual_in;
 pub use direction_keys::DirChord;
 #[doc(hidden)]
 pub use direction_keys::step_dir_chord;
+pub use display_map::DisplayMap;
+pub use display_map::DisplaySpan;
 #[doc(hidden)]
 pub use history::History;
 pub use ime::Clause;
@@ -160,6 +163,8 @@ pub struct TextEdit {
     pub affinity: parley::Affinity,
     /// The direction Ctrl+Left Shift or Ctrl+Right Shift set (`direction_keys`).
     dir: FieldDir,
+    /// Sorted, disjoint byte ranges of `text` concealed from layout, caret stops and a11y.
+    concealed: Vec<Range<usize>>,
 }
 
 impl std::fmt::Debug for TextEdit {
@@ -225,6 +230,9 @@ impl std::hash::Hash for TextEdit {
         self.revealed.hash(h);
         self.is_single_line().hash(h);
         self.dir.hash(h);
+        if !self.secure && !self.concealed.is_empty() {
+            self.concealed.hash(h);
+        }
     }
 }
 
@@ -319,6 +327,7 @@ impl TextEdit {
             column: Column::Free,
             affinity: parley::Affinity::Downstream,
             dir: FieldDir::Natural,
+            concealed: Vec::new(),
         }
     }
 
@@ -626,6 +635,7 @@ impl TextEdit {
         self.marks.clear();
         self.blocks = vec![Block::Paragraph; line_count];
         self.soft_breaks.clear();
+        self.concealed.clear();
         self.typing = Typing::Inherited;
         self.cancel_composition();
         self.edited_tag = EditedTag(false);
@@ -700,6 +710,7 @@ impl TextEdit {
         let forward = self.focus >= prev_focus;
         self.sync_invariants();
         self.snap_to_pills();
+        self.snap_to_concealed();
         self.snap_off_rules(forward);
         self.typing = Typing::Inherited;
         self.column = Column::Free;

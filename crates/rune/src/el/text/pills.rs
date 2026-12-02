@@ -240,7 +240,7 @@ impl El {
         t.cold.overlines = overlines;
         t.cold.line_fills = line_fills;
         t.cold.blocks = blocks;
-        t.cold.soft_breaks = inp.edit.soft_breaks().to_vec();
+        t.cold.soft_breaks = inp.edit.display_soft_breaks();
         // Replace links generated from `Mark::Link` while keeping any explicit `.link(...)` calls.
         t.cold.links = rich_links;
     }

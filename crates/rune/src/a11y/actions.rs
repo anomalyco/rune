@@ -183,8 +183,14 @@ impl RuntimeCore {
                 let Some(ActionData::SetTextSelection(sel)) = &request.data else { return false };
                 // A field past its runs: bytes of its value, on the field itself (`a11y_text_nodes`).
                 if let Some(input) = n.input.as_deref() && split_id(sel.anchor.node) == (id, 0) && split_id(sel.focus.node) == (id, 0) {
-                    let at = |b: usize| input.edit.display_index(input.edit.text.floor_char_boundary(b.min(input.edit.text.len())));
-                    let (a, b) = (at(sel.anchor.character_index), at(sel.focus.character_index));
+                    let (a, b) = if input.edit.has_concealed() {
+                        let disp = input.edit.display_plain();
+                        let at = |b: usize| disp.floor_char_boundary(b.min(disp.len()));
+                        (at(sel.anchor.character_index), at(sel.focus.character_index))
+                    } else {
+                        let at = |b: usize| input.edit.display_index(input.edit.text.floor_char_boundary(b.min(input.edit.text.len())));
+                        (at(sel.anchor.character_index), at(sel.focus.character_index))
+                    };
                     self.queue_a11y(path, A11yAct::Select(a, b));
                     return true;
                 }
