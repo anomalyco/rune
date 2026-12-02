@@ -290,13 +290,17 @@ impl TextSystem {
                     out.push(self.add_color_glyph(color_key, face, pixels, at).quad(gx, gy, glide, ink, byte));
                     return Placed::Other;
                 }
-                // COLR v1 / v0 first, then embedded colour bitmaps (`sbix` / `CBDT`).
+                // COLR v1 / v0 first, then embedded colour bitmaps (`sbix` / `CBDT`), and last
+                // an embedded `sbix` image only the platform's text system decodes (iOS's `emjc`
+                // emoji). A font without bitmaps is asked nothing more.
                 let color_image = if has_colr {
                     crate::raster::colr::rasterize(&font_ref, glyph, font_size, coords)
                 } else {
                     None
                 }.or_else(|| {
                     has_bitmap.then(|| crate::raster::bitmap::rasterize_color(&font_ref, glyph, font_size)).flatten()
+                }).or_else(|| {
+                    has_bitmap.then(|| crate::raster::color_glyph::platform(&mut self.color_faces, font, &font_ref, glyph, font_size)).flatten()
                 });
                 if let Some((pixels, at)) = color_image {
                     out.push(self.add_color_glyph(color_key, face, pixels, at).quad(gx, gy, glide, ink, byte));

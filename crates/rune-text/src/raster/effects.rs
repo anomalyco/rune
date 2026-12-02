@@ -298,6 +298,8 @@ pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<
 
 /// Alpha fallback for bitmap or colour glyphs (e.g. emoji) when outline extraction returns `None`.
 fn bitmap_or_color_alpha(
+    color_faces: &mut crate::raster::color_glyph::ColorFaces,
+    font_data: &parley::FontData,
     font: &FontRef<'_>,
     coords: &[i16],
     glyph: u32,
@@ -305,6 +307,7 @@ fn bitmap_or_color_alpha(
 ) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
     if let Some((rgba, at)) = crate::raster::colr::rasterize_rgba(font, glyph, ppem, coords)
         .or_else(|| crate::raster::bitmap::rasterize_color_rgba(font, glyph, ppem))
+        .or_else(|| crate::raster::color_glyph::platform_rgba(color_faces, font_data, font, glyph, ppem))
     {
         let (w, h) = (at.width, at.height);
         if w > 0 && h > 0 && w <= MAX_EFFECT_DIM && h <= MAX_EFFECT_DIM && rgba.len() == (w as usize) * (h as usize) * 4 {
@@ -395,7 +398,7 @@ impl TextSystem {
                             rasterize_path(&p)
                         }
                     })
-                    .or_else(|| bitmap_or_color_alpha(&font_ref, coords, glyph, font_size));
+                    .or_else(|| bitmap_or_color_alpha(&mut self.color_faces, font, &font_ref, coords, glyph, font_size));
                 base.and_then(|(data, w, h, left, top)| {
                     let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);
                     if sigma > 0.05 {
