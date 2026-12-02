@@ -1,6 +1,7 @@
 use std::hash::{Hash, Hasher};
 
 use super::*;
+use crate::*;
 
 fn key(k: Key) -> KeyEvent {
     KeyEvent { key: k, mods: Mods::default() }
@@ -268,4 +269,221 @@ fn secure_field_clears_concealed_and_hash_tracks_concealed_changes() {
     assert!(e.concealed().is_empty());
     e.set_concealed(std::iter::once(0..2));
     assert!(e.concealed().is_empty());
+}
+
+#[test]
+fn replacement_canonicalize_keeps_touching_and_drops_overlapping() {
+    // "\x0d\x0a" => 0..4 ("\x0d") and 4..8 ("\x0a")
+    let mut e = TextEdit::new(r"\x0d\x0a");
+    let six = 6usize;
+    let two = 2usize;
+    let five = 5usize;
+    e.set_replacements([
+        (4..8, "LF"),
+        (0..4, "CR"),
+        (2..6, "OVERLAP"),
+        (five..five, "EMPTY"),
+        (six..two, "INVERTED"),
+    ]);
+    assert_eq!(
+        e.replacements(),
+        &[(0..4, "CR".to_owned()), (4..8, "LF".to_owned())]
+    );
+    assert_eq!(e.display().0, "CRLF");
+    let map = e.display_map();
+    assert_eq!(map.spans().len(), 2);
+    assert!(map.spans()[0].is_replacement());
+    assert!(map.spans()[1].is_replacement());
+    assert_eq!(map.spans()[0], DisplaySpan { model: 0..4, display: 0..2 });
+    assert_eq!(map.spans()[1], DisplaySpan { model: 4..8, display: 2..4 });
+    assert_eq!(map.display_len(), 4);
+    assert_eq!(map.replacement_at_display(0), Some(0..4));
+    assert_eq!(map.replacement_at_display(1), Some(0..4));
+    assert_eq!(map.replacement_at_display(2), Some(4..8));
+    assert_eq!(map.replacement_at_display(3), Some(4..8));
+    assert_eq!(map.replacement_at_display(4), None);
+}
+
+#[test]
+fn replacement_map_range_styles_replacement_text_and_nearest_snaps_to_edges() {
+    let e = TextEdit::new(r"a\x00b").with_replacements([(1..5, "NUL")]);
+    assert_eq!(e.display().0, "aNULb");
+    let map = e.display_map();
+    assert_eq!(map.display_len(), 5);
+
+    // Styling the replaced model range 1..5 maps to "NUL" (1..4).
+    assert_eq!(map.map_range(1, 5), vec![(1, 4)]);
+    // Styling the whole string maps continuously to 0..5.
+    assert_eq!(map.map_range(0, 6), vec![(0, 5)]);
+    // Partial overlap snaps to cover the full replacement.
+    assert_eq!(map.map_range(2, 4), vec![(1, 4)]);
+    // Adjacent literal ranges stay exact.
+    assert_eq!(map.map_range(0, 1), vec![(0, 1)]);
+    assert_eq!(map.map_range(5, 6), vec![(4, 5)]);
+
+    // Nearest edge mapping inside "NUL" (display 1..4):
+    // d=1 -> 1 (start), d=2 -> nearer to 1 -> 1, d=3 -> nearer to 4 -> 5, d=4 -> 5.
+    assert_eq!(e.model_index_nearest(1), 1);
+    assert_eq!(e.model_index_nearest(2), 1);
+    assert_eq!(e.model_index_nearest(3), 5);
+    assert_eq!(e.model_index_nearest(4), 5);
+    assert_eq!(e.model_index_nearest(5), 6);
+
+    // Directional stepping inside "NUL":
+    assert_eq!(map.display_to_model_stepping(2, true), 5);
+    assert_eq!(map.display_to_model_stepping(3, false), 1);
+}
+
+#[test]
+fn replacement_caret_stepping_is_atomic_for_single_and_touching_replacements() {
+    // Single replacement with multi-byte UTF-8 glyph ("→").
+    let mut e = TextEdit::new(r"a\x00b").with_replacements([(1..5, "→")]);
+    assert_eq!(e.display().0, "a→b");
+    e.set_caret(0);
+    let mut forward = vec![e.focus];
+    for _ in 0..4 {
+        e.key(&key(Key::Right), None);
+        forward.push(e.focus);
+    }
+    assert_eq!(forward, vec![0, 1, 5, 6, 6]);
+
+    let mut backward = vec![e.focus];
+    for _ in 0..4 {
+        e.key(&key(Key::Left), None);
+        backward.push(e.focus);
+    }
+    assert_eq!(backward, vec![6, 5, 1, 0, 0]);
+
+    // Touching replacements: 0..4 -> "CR", 4..8 -> "LF".
+    let mut crlf = TextEdit::new(r"\x0d\x0a").with_replacements([(0..4, "CR"), (4..8, "LF")]);
+    crlf.set_caret(0);
+    crlf.key(&key(Key::Right), None);
+    assert_eq!(crlf.focus, 4, "Right from 0 crosses CR atomically to 4");
+    crlf.key(&key(Key::Right), None);
+    assert_eq!(crlf.focus, 8, "Right from 4 crosses LF atomically to 8");
+    crlf.key(&key(Key::Left), None);
+    assert_eq!(crlf.focus, 4, "Left from 8 crosses LF atomically to 4");
+    crlf.key(&key(Key::Left), None);
+    assert_eq!(crlf.focus, 0, "Left from 4 crosses CR atomically to 0");
+
+    // Programmatic caret inside replacement snaps to nearest outer edge.
+    crlf.set_caret(1);
+    assert_eq!(crlf.focus, 0);
+    crlf.set_caret(3);
+    assert_eq!(crlf.focus, 4);
+}
+
+#[test]
+fn replacement_backspace_delete_typing_and_copy_preserve_model_bytes() {
+    let mut e = TextEdit::new(r"a\x00b").with_replacements([(1..5, "NUL")]);
+
+    // Shift+Right across the replacement selects model 1..5 ("\x00") and copies model bytes.
+    e.set_caret(1);
+    e.key(&key_shift(Key::Right), None);
+    assert_eq!(e.range(), (1, 5));
+    assert_eq!(e.display_selection_range(1, 5), (1, 4));
+    let out = e.key(&key(Key::Command('c')), None);
+    assert_eq!(out.copy.as_deref(), Some(r"\x00"));
+
+    // Typing after replacement preserves it; typing before shifts it right.
+    e.set_caret(5);
+    e.key(&key(Key::Text("!".into())), None);
+    assert_eq!(e.text, r"a\x00!b");
+    assert_eq!(e.replacements(), &[(1..5, "NUL".to_owned())]);
+    assert_eq!(e.display().0, "aNUL!b");
+
+    e.set_caret(1);
+    e.key(&key(Key::Text("z".into())), None);
+    assert_eq!(e.text, r"az\x00!b");
+    assert_eq!(e.replacements(), &[(2..6, "NUL".to_owned())]);
+    assert_eq!(e.display().0, "azNUL!b");
+
+    // Backspace immediately after replacement deletes all 4 model bytes atomically, undoable.
+    e.set_caret(6);
+    e.key(&key(Key::Backspace), None);
+    assert_eq!(e.text, "az!b");
+    assert!(e.replacements().is_empty());
+    e.undo();
+    assert_eq!(e.text, r"az\x00!b");
+
+    // Delete immediately before replacement deletes all 4 model bytes atomically.
+    e.set_replacements([(2..6, "NUL")]);
+    e.set_caret(2);
+    e.key(&key(Key::Delete), None);
+    assert_eq!(e.text, "az!b");
+}
+
+#[test]
+fn concealed_and_replacement_ranges_compose_cleanly() {
+    // Concealed markdown markers around a replaced escape token: "**\x00**" -> "NUL".
+    let mut e = TextEdit::new(r"**\x00**")
+        .with_concealed([0..2, 6..8])
+        .with_replacements([(2..6, "NUL")]);
+    assert_eq!(e.display().0, "NUL");
+    let map = e.display_map();
+    assert_eq!(map.display_len(), 3);
+    assert_eq!(e.display_index(0), 0);
+    assert_eq!(e.display_index(2), 0);
+    assert_eq!(e.display_index(6), 3);
+    assert_eq!(e.display_index(8), 3);
+
+    // Caret steps over "NUL" in one Right step and back in one Left step.
+    e.set_caret(2);
+    e.key(&key(Key::Right), None);
+    assert_eq!(e.focus, 8);
+    e.key(&key(Key::Left), None);
+    assert_eq!(e.focus, 2);
+
+    // Copy all copies original model text including concealed markers and raw escape.
+    e.set_selection(0, 8);
+    let out = e.key(&key(Key::Command('c')), None);
+    assert_eq!(out.copy.as_deref(), Some(r"**\x00**"));
+
+    // Overlap precedence: concealing a folded block hides any replacement inside it.
+    let folded = TextEdit::new("line0\n\\x00\nline2")
+        .with_concealed(std::iter::once(6..11))
+        .with_replacements([(6..10, "NUL")]);
+    assert_eq!(folded.display().0, "line0\nline2");
+    assert_eq!(folded.display_map().display_len(), folded.display().0.len());
+}
+
+#[test]
+fn replacement_ime_preedit_and_word_motion_and_hash_and_byte_order() {
+    let mut e = TextEdit::new(r"hi \x00 ok").with_replacements([(3..7, "[img]")]);
+    assert_eq!(e.display().0, "hi [img] ok");
+    e.set_caret(0);
+    let mut word_stops = vec![e.focus];
+    for _ in 0..5 {
+        e.key(&key_word(Key::Right), None);
+        if *word_stops.last().unwrap() != e.focus {
+            word_stops.push(e.focus);
+        }
+    }
+    assert!(word_stops.contains(&7) || word_stops.contains(&3), "word motion stops at replacement boundaries: {word_stops:?}");
+    assert_eq!(*word_stops.last().unwrap(), e.text.len());
+
+    // Active IME preedit before replacement keeps display().0.len() == display_map().display_len().
+    e.set_caret(0);
+    e.ime(&Ime::Preedit("日本語".into(), Some((0, 9)), Vec::new()));
+    let (disp, pre) = e.display();
+    assert_eq!(disp, "日本語hi [img] ok");
+    assert_eq!(pre, Some((0, 9)));
+    assert_eq!(e.display_map().display_len(), disp.len());
+    // Replacement span shifted by 9 bytes of preedit.
+    assert_eq!(e.map_range_to_display(3, 7), vec![(12, 17)]);
+
+    // Hash invalidates on replacements and byte_order, and secure clears replacements.
+    let plain = TextEdit::new(r"a\x00b");
+    let h_plain = hash_of(&plain);
+    let with_rep = plain.clone().with_replacements([(1..5, "NUL")]);
+    let h_rep = hash_of(&with_rep);
+    assert_ne!(h_plain, h_rep);
+    let with_bo = plain.clone().byte_order(true);
+    assert!(with_bo.is_byte_order());
+    assert_ne!(h_plain, hash_of(&with_bo));
+    let mut sec = with_rep;
+    sec.set_secure(true);
+    assert!(sec.replacements().is_empty());
+    sec.set_replacements([(1..5, "NUL")]);
+    assert!(sec.replacements().is_empty());
 }

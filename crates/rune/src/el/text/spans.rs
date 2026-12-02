@@ -47,6 +47,55 @@ impl El {
         }
         self
     }
+    /// Draw `replacement` in place of model byte `range` on a [`text_input`] without mutating
+    /// [`TextEdit::text`] (appending to any existing replacements; see [`El::replace_ranges`]).
+    pub fn replace_range(
+        mut self,
+        range: std::ops::Range<usize>,
+        replacement: impl Into<String>,
+    ) -> Self {
+        let replacement = replacement.into();
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut())
+            && !inp.edit.is_secure()
+        {
+            let mut list = inp.edit.replacements().to_vec();
+            list.push((range, replacement));
+            inp.edit.set_replacements(list);
+            inp.replacements_override = Some(inp.edit.replacements().to_vec());
+            if let Some(t) = &mut self.text {
+                t.replace_content(inp.edit.display().0);
+            }
+            self.sync_input_pills();
+            self.sync_input_rich();
+        }
+        self
+    }
+    /// Draw arbitrary replacement strings in place of model byte ranges on a [`text_input`]
+    /// without mutating [`TextEdit::text`].
+    ///
+    /// Each replacement is measured at its own width and treated visually as an atomic unit for
+    /// caret stepping, pointer hit-testing, selection, Backspace/Delete, and accessibility, while
+    /// Copy, Cut, find, and undo operate on the original model bytes. Ranges compose with
+    /// [`El::conceal`], [`El::spans`], and IME preedits. Ignored on [`El::secure`] fields.
+    pub fn replace_ranges<S: Into<String>>(
+        mut self,
+        replacements: impl IntoIterator<Item = (std::ops::Range<usize>, S)>,
+    ) -> Self {
+        let list: Vec<(std::ops::Range<usize>, String)> =
+            replacements.into_iter().map(|(r, s)| (r, s.into())).collect();
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut())
+            && !inp.edit.is_secure()
+        {
+            inp.edit.set_replacements(list);
+            inp.replacements_override = Some(inp.edit.replacements().to_vec());
+            if let Some(t) = &mut self.text {
+                t.replace_content(inp.edit.display().0);
+            }
+            self.sync_input_pills();
+            self.sync_input_rich();
+        }
+        self
+    }
     /// An inset `color` border ring `width` points wide inside the rounded [`Span::bg`] of bytes
     /// `start..end`. Touching runs of the range on one line share one ring; wrapped lines each
     /// get their own. No background means no ring. Later overlapping rings win.

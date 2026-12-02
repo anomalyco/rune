@@ -124,6 +124,28 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.conceal(ranges));
             self
         }
+        pub fn replace_range(
+            mut self,
+            range: std::ops::Range<usize>,
+            replacement: impl Into<String>,
+        ) -> Self {
+            let replacement = replacement.into();
+            self.edits.visual(move |e| e.replace_range(range, replacement));
+            self
+        }
+        pub fn replace_ranges<S: Into<String>>(
+            mut self,
+            replacements: impl IntoIterator<Item = (std::ops::Range<usize>, S)>,
+        ) -> Self {
+            let list: Vec<(std::ops::Range<usize>, String)> =
+                replacements.into_iter().map(|(r, s)| (r, s.into())).collect();
+            self.edits.visual(move |e| e.replace_ranges(list));
+            self
+        }
+        pub fn text_byte_order(mut self, enabled: bool) -> Self {
+            self.edits.visual(move |e| e.text_byte_order(enabled));
+            self
+        }
         pub fn rich_style(mut self, style: RichStyle) -> Self {
             self.edits.visual(move |e| e.rich_style(style));
             self

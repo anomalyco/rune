@@ -71,7 +71,7 @@ impl TextSystem {
         let (content, style) = (spec.content, spec.style);
         let style_key = {
             let mut h = hash::KeyHasher::default();
-            (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features).hash(&mut h);
+            (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.is_byte_order()).hash(&mut h);
             h.finish()
         };
         // An edit without pills, boxes, indent or non-paragraph blocks keys only the paragraphs it
@@ -198,7 +198,8 @@ impl TextSystem {
                     let span_boxes: Vec<SpanBoxRun> = span_boxes_in(spec.span_boxes, a, b, &isolates).collect();
                     let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
                     let span_styles: Vec<SpanStyle> = span_styles_in(spec.span_styles, a, b, &isolates).collect();
-                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, wrap_anywhere: spec.wrap_anywhere, pretty, dir: TextDir::Fixed(flow), ..TextInput::plain(&text, &spans, style) };
+                    let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
+                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(&text, &spans, style) };
                     self.layout_input(&para_in, scale, max_width, align, Keep::Owned)
                 }
             };
@@ -234,7 +235,7 @@ impl TextSystem {
             content: keyed.as_ref().map_or_else(|| Rc::from(content), |k| k.content.clone()),
             spans: keyed.as_ref().and_then(|k| k.spans.clone()).unwrap_or_else(|| if layout_spans.is_empty() { Rc::from(&[][..]) } else { Rc::from(layout_spans.as_slice()) }),
             disjoint_spans: layout_disjoint,
-            style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, ascii,
+            style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, byte_order: spec.is_byte_order(), ascii,
         }));
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         ParagraphLayout { paragraphs, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, keyed, lazy }

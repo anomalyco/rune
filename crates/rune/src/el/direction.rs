@@ -32,6 +32,34 @@ impl El {
         self
     }
 
+    /// Draws this [`text`](crate::text()), [`rich`](crate::rich), or
+    /// [`text_input`](crate::text_input) strictly left-to-right in logical byte order when
+    /// `enabled` is true, bypassing UAX #9 bidirectional reordering so RTL scripts and explicit
+    /// bidi controls (such as U+202E RIGHT-TO-LEFT OVERRIDE) never reverse visual order.
+    ///
+    /// Caret movement, selection, and hit-testing follow the same strict logical left-to-right
+    /// order. Intended for code, hex, protocol, and security-sensitive editors/viewers.
+    pub fn text_byte_order(mut self, enabled: bool) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.edit.set_byte_order(enabled);
+            inp.byte_order_override = Some(enabled);
+        }
+        if let Some(t) = &mut self.text {
+            let next = if enabled {
+                TextDir::ByteOrder
+            } else if t.dir == TextDir::ByteOrder {
+                TextDir::Auto
+            } else {
+                t.dir
+            };
+            if t.dir != next {
+                t.dir = next;
+                t.shape = None;
+            }
+        }
+        self
+    }
+
     /// Keeps this element where left-to-right layout puts it inside a right-to-left parent,
     /// unmirrored, as a CSS physical `left` or `right` inset stays put under `dir="rtl"`: room
     /// kept clear of the window's own controls (Windows' caption buttons stay on the right,
@@ -80,6 +108,12 @@ pub(crate) enum DirEvent<'a> {
 
 impl<'a> DirEvent<'a> {
     pub(crate) fn of(el: &'a El) -> DirEvent<'a> {
+        // Byte-order text/fields stay strictly LTR regardless of ancestor direction or Ctrl+Shift.
+        if el.text.as_ref().is_some_and(|t| t.dir == TextDir::ByteOrder)
+            || el.cold.input.as_ref().is_some_and(|i| i.edit.is_byte_order())
+        {
+            return DirEvent::Set(Flow::Ltr);
+        }
         // A field Ctrl+Shift set lays out that way, its padding and placeholder with it.
         if let Some(flow) = el.cold.input.as_ref().and_then(|i| i.edit.forced_dir()) {
             return DirEvent::Set(flow);

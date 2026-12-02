@@ -48,7 +48,7 @@ impl<'a> TextInput<'a> {
         no_wrap_ranges: &'a [(u32, u32)],
         span_styles: &'a [SpanStyle],
     ) -> Self {
-        Self { content, spans, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, shape_key: None, pretty: false, dir: text_dir_of(spec.base()), ..*spec }
+        Self { content, spans, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, shape_key: None, pretty: false, dir: if spec.is_byte_order() { TextDir::ByteOrder } else { text_dir_of(spec.base()) }, ..*spec }
     }
 }
 
@@ -62,10 +62,18 @@ impl TextInput<'_> {
         }
     }
 
+    /// Whether UAX #9 bidi reordering is bypassed so every run lays out in strict logical
+    /// left-to-right byte order.
+    #[inline]
+    pub(crate) fn is_byte_order(&self) -> bool {
+        self.dir == TextDir::ByteOrder
+    }
+
     /// The paragraph direction it lays out in as one layout.
     pub(crate) fn base(&self) -> parley::BaseDirection {
         match self.dir {
             TextDir::Fixed(flow) => flow.base(),
+            TextDir::ByteOrder => parley::BaseDirection::Ltr,
             TextDir::Auto => parley::BaseDirection::Auto,
             TextDir::Plaintext(flow) => match Direction::of(self.content) {
                 Some(Direction::Rtl) => parley::BaseDirection::Rtl,
@@ -80,6 +88,7 @@ impl TextInput<'_> {
     pub(crate) fn paragraphs_flow(&self) -> Option<Flow> {
         match self.dir {
             TextDir::Fixed(flow) => Some(flow),
+            TextDir::ByteOrder => Some(Flow::Ltr),
             TextDir::Auto => Some(if Direction::of(self.content) == Some(Direction::Rtl) { Flow::Rtl } else { Flow::Ltr }),
             TextDir::Plaintext(_) => None,
         }
@@ -93,7 +102,7 @@ impl TextInput<'_> {
         let key = crate::mix_no_wrap_ranges(key, self.no_wrap_ranges);
         let key = crate::mix_span_styles(key, self.span_styles);
         let key = crate::mix_element_features(key, self.element_features);
-        crate::directed(key, self.base())
+        crate::byte_ordered(crate::directed(key, self.base()), self.is_byte_order())
     }
 }
 
@@ -104,11 +113,12 @@ pub struct RichLayoutOptions {
     align: Alignment,
     wrap_anywhere: bool,
     direction: parley::BaseDirection,
+    byte_order: bool,
 }
 
 impl Default for RichLayoutOptions {
     fn default() -> Self {
-        RichLayoutOptions { align: Alignment::Start, wrap_anywhere: false, direction: parley::BaseDirection::Auto }
+        RichLayoutOptions { align: Alignment::Start, wrap_anywhere: false, direction: parley::BaseDirection::Auto, byte_order: false }
     }
 }
 
@@ -149,6 +159,18 @@ impl RichLayoutOptions {
     pub fn flow(mut self, flow: Option<crate::Flow>) -> Self {
         self.direction = flow.map_or(parley::BaseDirection::Auto, crate::Flow::base);
         self
+    }
+
+    /// Lays out text strictly left-to-right in logical byte order, bypassing UAX #9
+    /// bidirectional reordering and ignoring RTL scripts and explicit bidi controls such as
+    /// U+202E. Off by default.
+    pub fn byte_order(mut self, enabled: bool) -> Self {
+        self.byte_order = enabled;
+        self
+    }
+
+    fn text_dir(self) -> TextDir {
+        if self.byte_order { TextDir::ByteOrder } else { text_dir_of(self.direction) }
     }
 }
 
@@ -210,7 +232,7 @@ impl TextSystem {
             &TextInput {
                 span_styles,
                 wrap_anywhere: options.wrap_anywhere,
-                dir: text_dir_of(options.direction),
+                dir: options.text_dir(),
                 ..TextInput::plain(text, spans, style)
             },
             scale,
@@ -246,7 +268,7 @@ impl TextSystem {
         max_width: Option<f32>,
         options: RichLayoutOptions,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput { inline_boxes, wrap_anywhere: options.wrap_anywhere, dir: text_dir_of(options.direction), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
+        self.layout_input(&TextInput { inline_boxes, wrap_anywhere: options.wrap_anywhere, dir: options.text_dir(), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
     }
 
     /// [`layout_aligned`](Self::layout_aligned) with per-paragraph [`Block`](crate::Block)

@@ -179,6 +179,13 @@ pub fn directed(key: u64, base: parley::BaseDirection) -> u64 {
     }
 }
 
+/// Mixes byte-order (forced LTR without UAX #9 bidi reordering) into a [`shape_key`].
+/// Returns `key` unchanged when `byte_order` is false.
+#[doc(hidden)]
+pub fn byte_ordered(key: u64, byte_order: bool) -> u64 {
+    if byte_order { key ^ 0x510e_527f_ade6_82d1 } else { key }
+}
+
 /// A shaping broken at `max_width`, aligned and block- or first-line-indented: the shape key
 /// itself when the layout is unwrapped, start-aligned and unindented.
 pub(crate) fn break_key(shape: u64, max_width: Option<f32>, align: parley::Alignment, blocks: Option<&[crate::Block]>, text_indent: f32) -> u64 {

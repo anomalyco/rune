@@ -215,6 +215,8 @@ pub struct InputSpec {
     pub(crate) revealed_override: Option<bool>,
     pub(crate) line_home_end_override: Option<bool>,
     pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
+    pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
+    pub(crate) byte_order_override: Option<bool>,
     pub(crate) decorations: Vec<Span>,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
@@ -289,6 +291,9 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         t.wrap = true;
         t.wrap_anywhere = edit.is_secure();
         t.redacted = edit.is_secure();
+        if edit.is_byte_order() {
+            t.dir = TextDir::ByteOrder;
+        }
     }
     e.cold_mut().input = Some(Box::new(InputSpec {
         animate_layout: false,
@@ -308,6 +313,8 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         revealed_override: None,
         line_home_end_override: None,
         concealed_override: None,
+        replacements_override: None,
+        byte_order_override: None,
         decorations: Vec::new(),
         decoration_strikes: Vec::new(),
         decoration_overlines: Vec::new(),
@@ -405,6 +412,7 @@ impl El {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.edit.set_secure(true);
             input.concealed_override = None;
+            input.replacements_override = None;
             let single = input.single_line;
             if let Some(text) = &mut self.text {
                 text.replace_content(input.edit.display().0);

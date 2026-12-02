@@ -129,6 +129,7 @@ pub(crate) enum TextDirEvent {
 /// direction the element resolves to.
 pub(crate) fn step_text_dir(state: TextDir, event: TextDirEvent) -> TextDir {
     match (state, event) {
+        (TextDir::ByteOrder, _) => TextDir::ByteOrder,
         (TextDir::Plaintext(flow), TextDirEvent::ByParagraph) => TextDir::Plaintext(flow),
         (_, TextDirEvent::ByParagraph) => TextDir::Plaintext(None),
         (TextDir::Plaintext(_), TextDirEvent::Flatten(flow)) => TextDir::Plaintext(flow),
@@ -527,13 +528,14 @@ impl TextSpec {
         let key = crate::text::mix_no_wrap_ranges(key, &self.cold.no_wrap_ranges);
         let key = crate::text::mix_span_styles(key, &self.cold.span_styles);
         let key = crate::text::mix_element_features(key, &self.cold.font_features);
-        crate::text::directed(key, self.base())
+        crate::text::byte_ordered(crate::text::directed(key, self.base()), self.dir == TextDir::ByteOrder)
     }
 
     /// The paragraph direction it lays out in as one layout.
     pub(crate) fn base(&self) -> parley::BaseDirection {
         match self.dir {
             TextDir::Fixed(flow) => flow.base(),
+            TextDir::ByteOrder => parley::BaseDirection::Ltr,
             TextDir::Auto => parley::BaseDirection::Auto,
             // A paragraph with no strong character reads the way the element does.
             TextDir::Plaintext(flow) => match crate::Direction::of(&self.content) {

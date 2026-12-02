@@ -126,3 +126,46 @@ pub use glyph::Glyph;
 pub use shape::atom::{Atom, Atoms, Grapheme, Graphemes, ShapedClusterGlyphs, ShapedSlice};
 pub use shape::shaped_text::{FontMetrics, ShapedRun, ShapedText};
 pub use shape::shaper::{FontInstance, FontInstanceRef, FontSelector, ShapeOptions, Shaper};
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static BYTE_ORDER_LTR: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Runs `f` with UAX #9 bidirectional resolution bypassed inside [`Analyzer::analyze`]
+/// (Rune: vendor/parley_engine.patch), keeping every character at bidi level 0 (strict
+/// left-to-right logical byte order) regardless of RTL scripts or explicit bidi controls such
+/// as U+202E. Needs `std`.
+pub fn with_byte_order_ltr<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    if !enabled {
+        return f();
+    }
+    #[cfg(feature = "std")]
+    {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BYTE_ORDER_LTR.with(|c| c.set(self.0));
+            }
+        }
+        let prev = BYTE_ORDER_LTR.with(|c| c.replace(true));
+        let _reset = Reset(prev);
+        f()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        f()
+    }
+}
+
+#[inline]
+pub(crate) fn is_byte_order_ltr() -> bool {
+    #[cfg(feature = "std")]
+    {
+        BYTE_ORDER_LTR.with(core::cell::Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}

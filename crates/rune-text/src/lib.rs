@@ -154,6 +154,8 @@ pub use layout::decorations::Deco;
 pub use layout::decorations::PaintedDeco;
 pub use layout::decorations::SPAN_RADIUS;
 #[doc(hidden)]
+pub use layout::hash::byte_ordered;
+#[doc(hidden)]
 pub use layout::hash::directed;
 #[doc(hidden)]
 pub use layout::hash::elide_key;

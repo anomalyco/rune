@@ -22,7 +22,7 @@ impl TextEdit {
         // A caret moving into a pill or horizontal rule steps over it, the way it was going.
         let forward = i > self.focus;
         let i = self.out_of_pill(i, forward);
-        let i = self.out_of_concealed(i, forward);
+        let i = self.out_of_display_transform(i, forward);
         let i = if extend {
             self.extend_out_of_rule(i, forward)
         } else {
@@ -33,7 +33,7 @@ impl TextEdit {
             self.anchor = i;
         }
         self.snap_to_pills();
-        self.snap_to_concealed();
+        self.snap_to_display_transforms();
         self.typing = Typing::Inherited;
         self.affinity = parley::Affinity::Downstream;
     }
@@ -288,8 +288,8 @@ impl TextEdit {
                             if self.is_masked() { 0 } else { self.text[..a].rfind('\n').map_or(0, |i| i + 1) }
                         } else if word {
                             self.prev_word(a)
-                        } else if self.has_concealed() {
-                            self.concealed_backspace_from(a)
+                        } else if self.has_display_transforms() {
+                            self.display_backspace_from(a)
                         } else {
                             prev_backspace(&self.text, a)
                         };
@@ -308,8 +308,8 @@ impl TextEdit {
                 } else if a < self.text.len() {
                     let to = if word {
                         self.next_word(a)
-                    } else if self.has_concealed() {
-                        self.concealed_delete_to(a)
+                    } else if self.has_display_transforms() {
+                        self.display_delete_to(a)
                     } else {
                         next_char(&self.text, a)
                     };
@@ -350,7 +350,7 @@ impl TextEdit {
                     match l.move_line(self.display_index(self.focus), down, column.goal()) {
                         Some((j, x)) => {
                             kept = Some(x);
-                            let j = self.model_index(j);
+                            let j = self.model_index_nearest(j);
                             if j == self.focus { if down { n } else { 0 } } else { j }
                         }
                         None => n,
@@ -364,6 +364,7 @@ impl TextEdit {
                 if m.shift {
                     self.focus = self.extend_out_of_rule(i, down);
                     self.snap_to_pills();
+                    self.snap_to_display_transforms();
                     self.typing = Typing::Inherited;
                 } else {
                     let target = self.out_of_rule(i, down);
@@ -443,7 +444,8 @@ impl TextEdit {
         };
         let l = layout?;
         let hidden = self.is_masked();
-        let (landing, flow) = visual_in(l, self.display_index(self.focus), self.affinity, arrow, hidden)?;
+        let cur_disp = self.display_index(self.focus);
+        let (landing, flow) = visual_in(l, cur_disp, self.affinity, arrow, hidden)?;
         Some(match landing {
             // Off macOS a word forward goes on past the spaces after it, as Chromium's lands at the
             // next word's start: to the right where the text runs left to right (Ctrl+Right), to
@@ -455,9 +457,9 @@ impl TextEdit {
                 {
                     (j, side) = (k, s);
                 }
-                (self.model_index(j), side)
+                (self.model_index_stepping(j, j >= cur_disp), side)
             }
-            Landing::At(j, side) => (self.model_index(j), side),
+            Landing::At(j, side) => (self.model_index_stepping(j, j >= cur_disp), side),
             Landing::Edge => {
                 let forward = right == (flow == Flow::Ltr);
                 let i = match (forward, word) {
@@ -489,15 +491,15 @@ impl TextEdit {
         if let Some(l) = layout {
             return self.model_index(l.line_edge(self.display_index(self.focus), end));
         }
-        if self.has_concealed() {
+        if self.has_display_transforms() {
             let disp = self.display_plain();
-            let d = self.concealed_model_to_display(self.focus);
+            let d = self.transform_model_to_display(self.focus);
             let edge = if end {
                 disp[d..].find('\n').map_or(disp.len(), |i| d + i)
             } else {
                 disp[..d].rfind('\n').map_or(0, |i| i + 1)
             };
-            return self.concealed_display_to_model(edge);
+            return self.transform_display_to_model(edge);
         }
         if end {
             self.text[self.focus..].find('\n').map_or(self.text.len(), |i| self.focus + i)
