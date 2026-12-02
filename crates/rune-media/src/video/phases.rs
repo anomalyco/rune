@@ -13,7 +13,7 @@ use rune_core::time::Instant;
 use std::time::Duration;
 
 /// A player item that never becomes ready fails after this long.
-const LOAD_PATIENCE: Duration = Duration::from_secs(30);
+pub(super) const LOAD_PATIENCE: Duration = Duration::from_secs(30);
 
 /// The one place a clip's phases change.
 pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {

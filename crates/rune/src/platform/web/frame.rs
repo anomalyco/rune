@@ -362,6 +362,7 @@ impl FrameHost for WebFrameHost<'_> {
         if !self.tick { self.r.sync_input(false); }
         let rt = self.r.app.rt();
         self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some());
+        #[cfg(not(feature = "web-video"))]
         if !rt.surfaces.is_empty() {
             self.fatal_error = Some("native video surfaces are unsupported on web".into());
         }

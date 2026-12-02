@@ -47,11 +47,16 @@ mod thumbnails;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod turn;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", feature = "web-video"))))]
 mod unsupported;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", feature = "web-video"))))]
 use unsupported as backend;
 mod waker;
+#[cfg(any(all(target_arch = "wasm32", feature = "web-video"), test))]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "web-video")), allow(dead_code))]
+mod web;
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use self::web as backend;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

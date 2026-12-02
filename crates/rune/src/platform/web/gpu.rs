@@ -428,6 +428,8 @@ pub(super) fn prepare_gpu_frame(
     let size = (side.config.width, side.config.height);
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
+    #[cfg(feature = "web-video")]
+    side.renderer.prepare_surfaces(&side.gpu.device, &side.gpu.queue, &rt.surfaces, size);
     side.renderer.set_frame_wake(rt.live_wake());
     // A loop-only step (`runtime/paint/cycle.rs`) writes only the dots it changed; any other frame
     // diffs against the previous instance list (`Damage::plan`) and redraws only changed regions
@@ -436,7 +438,7 @@ pub(super) fn prepare_gpu_frame(
     let copy_dst = side.config.usage.contains(wgpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
-    let in_place = !images_changed && !compositor_draws_own;
+    let in_place = !images_changed && !compositor_draws_own && rt.surfaces.is_empty();
     let cycle_ok = tick
         && in_place
         && side.damage.can_patch_loop(&rt.instances, &slots, size, rt.clear_color(), swap, atlas).is_ok();

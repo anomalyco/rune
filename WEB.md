@@ -444,8 +444,8 @@ all browsers should skip `#[wasm_bindgen(jspi)]` and `start_runners()` and use t
 By default this target needs WebGPU; enable the opt-in `webgl` feature to fall back to WebGL2
 when WebGPU is unavailable (a page made with `--html` stays readable without either). It has no
 overlays,
-extra windows, native menus, drag-out, native audio/video, built-in HTTP client (see
-[HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
+extra windows, native menus, drag-out, low-level `AudioOutput`/`Recorder`/`Thumbnails`, built-in HTTP client (see
+[HTTP requests (fetch)](#http-requests-fetch)) or hot patching. `Player` video and audio playback runs through hidden `<video>` and `<audio>` elements (WebGPU and WebGL2, with `crossOrigin = "anonymous"`; custom `MediaRequest::header` headers fail loudly) behind the default `web-video` feature—disable it with `default-features = false` to omit `SurfaceRenderer`, `video.wgsl`, and the web media bindings from size-constrained builds.
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.
 Full-window apps start on the CPU 2D canvas and hand over to WebGPU/WebGL2 by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU or WebGL2, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).

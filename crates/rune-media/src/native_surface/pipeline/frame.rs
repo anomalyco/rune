@@ -1,5 +1,7 @@
 use super::super::*;
-use super::{Prepared, SurfaceRenderer, TimingPool};
+#[cfg(not(target_arch = "wasm32"))]
+use super::TimingPool;
+use super::{Prepared, SurfaceRenderer};
 use bytemuck::{Pod, Zeroable};
 use rune_core::Blend;
 use wgpu::util::DeviceExt;
@@ -102,13 +104,16 @@ fn write_uniform(
 impl SurfaceRenderer {
 
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: &[SurfaceDraw], viewport: (u32, u32)) {
-        *self.queries_used.get_mut() = false;
-        // Release an unsubmitted preparation before acquiring its replacement. Submitted
-        // slots stay leased by their completion callbacks, including the deferred resolve.
-        self.queries = None;
-        // GPU times only for a surface someone watches: resolving them costs a submission a frame.
-        if draws.iter().any(|d| d.surface.observed()) {
-            self.queries = self.timing_pool.as_ref().and_then(TimingPool::take);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *self.queries_used.get_mut() = false;
+            // Release an unsubmitted preparation before acquiring its replacement. Submitted
+            // slots stay leased by their completion callbacks, including the deferred resolve.
+            self.queries = None;
+            // GPU times only for a surface someone watches: resolving them costs a submission a frame.
+            if draws.iter().any(|d| d.surface.observed()) {
+                self.queries = self.timing_pool.as_ref().and_then(TimingPool::take);
+            }
         }
         self.importer.prepare_retain(draws);
         // Keep uniforms/bindings on unchanged frames. The source is latched here, after scene build.
@@ -273,17 +278,24 @@ impl SurfaceRenderer {
     /// Plain `Queue::submit` does not retain the timing slot and may let it be reused
     /// while the recorded pass is still in flight.
     pub fn timestamp_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        if self.draws.is_empty() {
-            return None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
         }
-        self.queries.as_ref().map(|slot| {
-            self.queries_used.store(true, std::sync::atomic::Ordering::Relaxed);
-            wgpu::RenderPassTimestampWrites {
-                query_set: &slot.pool.queries,
-                beginning_of_pass_write_index: Some(slot.start),
-                end_of_pass_write_index: Some(slot.start + 1),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.draws.is_empty() {
+                return None;
             }
-        })
+            self.queries.as_ref().map(|slot| {
+                self.queries_used.store(true, std::sync::atomic::Ordering::Relaxed);
+                wgpu::RenderPassTimestampWrites {
+                    query_set: &slot.pool.queries,
+                    beginning_of_pass_write_index: Some(slot.start),
+                    end_of_pass_write_index: Some(slot.start + 1),
+                }
+            })
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -361,7 +373,36 @@ impl SurfaceRenderer {
     }
     #[cfg(target_arch = "wasm32")]
     pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
-        assert!(self.draws.is_empty(), "native video surfaces are unsupported on web");
+        let submitted_at = rune_core::time::now();
+        let frames: Vec<_> = self
+            .draws
+            .iter()
+            .filter(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|p| {
+                (
+                    p.surface.clone(),
+                    FrameTiming {
+                        frame_id: p.imported.frame.id,
+                        submitted_at,
+                        completed_at: None,
+                        gpu_start_seconds: None,
+                        gpu_end_seconds: None,
+                    },
+                )
+            })
+            .collect();
+        for (surface, t) in &frames {
+            surface.report(t.clone());
+        }
+        if !frames.is_empty() {
+            encoder.on_submitted_work_done(move || {
+                let completed_at = rune_core::time::now();
+                for (surface, mut t) in frames {
+                    t.completed_at = Some(completed_at);
+                    surface.report(t);
+                }
+            });
+        }
         self.importer.advance_gen();
         queue.submit([encoder.finish()])
     }
