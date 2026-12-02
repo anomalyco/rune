@@ -1,6 +1,7 @@
 name: check
 
-# Fast Linux compile check for core crates (rune and rune-kit) on pull requests and pushes to dev.
+# Fast Linux and Windows MSVC compile checks for core crates (rune and rune-kit) on pull requests
+# and pushes to dev.
 on:
   push:
     branches: [dev]
@@ -34,3 +35,16 @@ jobs:
         run: |
           cargo check -p rune --no-default-features --lib --tests
           cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
+
+  windows-check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-check
+          cache-on-failure: true
+      - run: cargo check -p rune -p rune-kit

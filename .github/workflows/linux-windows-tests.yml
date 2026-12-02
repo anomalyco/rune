@@ -1,0 +1,89 @@
+name: Linux and Windows tests
+
+# Scheduled and manual unit test runs for Linux (Mesa lavapipe Vulkan) and Windows (MSVC + D3D12
+# WARP), matching macos-tests.yml's cadence: every six hours, `changes` starts the test jobs only
+# when dev is on a commit no completed run has tested yet; workflow_dispatch always runs. Per-PR
+# compile checks live in check.yml.
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+# One run per branch at a time: a newer run on the same branch cancels an older one still testing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: debuginfo
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      test: ${{ steps.check.outputs.test }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # The commit the last run that finished its tests (green or red) tested: rerunning the
+          # same commit tells nothing new. A cancelled run doesn't count.
+          last=$(gh api "repos/$REPO/actions/workflows/linux-windows-tests.yml/runs?branch=dev&per_page=50" \
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))][0].head_sha // empty" || true)
+          if [ "$EVENT" = schedule ] && [ "$last" = "$SHA" ]; then
+            echo "test=false" >> "$GITHUB_OUTPUT"
+            echo "dev is still at ${SHA:0:9}, which the last run tested." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "test=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  linux-tests:
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Vulkan lavapipe and Linux link libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-tests
+          cache-on-failure: true
+      - name: Run unit test suites (lavapipe)
+        run: >-
+          cargo test -p rune -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-mermaid -p rune-kit
+          --lib --no-fail-fast
+
+  windows-tests:
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-tests
+          cache-on-failure: true
+      - name: Run unit test suites (WARP)
+        run: >-
+          cargo test -p rune -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-mermaid -p rune-kit
+          --lib --no-fail-fast
