@@ -28,6 +28,11 @@ pub(crate) struct PreparedIcon {
     pub height: u32,
     pub argb8888: Vec<u8>,
     pub buffer_scale: i32,
+    /// Optional logical destination size for `wp_viewport.set_destination` when fractional
+    /// scaling or explicit `DragImage::size` does not divide evenly into an integer
+    /// `buffer_scale`. Always `None` unless `prepare_icon_with_viewport` was called with
+    /// `has_viewporter: true`.
+    pub viewport_size: Option<(i32, i32)>,
     pub offset: (i32, i32),
 }
 
@@ -81,6 +86,19 @@ pub(crate) fn prepare_icon(
     press: (f32, f32),
     window_scale: f32,
 ) -> Option<PreparedIcon> {
+    prepare_icon_with_viewport(image, rect, press, window_scale, false)
+}
+
+/// Like [`prepare_icon`], additionally using `wp_viewport.set_destination` when
+/// `has_viewporter` is true and fractional scaling or explicit [`DragImage::size`] cannot be
+/// represented by an integer `wl_surface.set_buffer_scale`.
+pub(crate) fn prepare_icon_with_viewport(
+    image: &DragImage,
+    rect: [f32; 4],
+    press: (f32, f32),
+    window_scale: f32,
+    has_viewporter: bool,
+) -> Option<PreparedIcon> {
     let decoded = image::load_from_memory(image.png_data()).ok()?.to_rgba8();
     let (width, height) = decoded.dimensions();
     if width == 0 || height == 0 || width > MAX_ICON_DIM || height > MAX_ICON_DIM {
@@ -90,17 +108,30 @@ pub(crate) fn prepare_icon(
     if byte_len > MAX_ICON_BYTES {
         return None;
     }
-    let buffer_scale = integer_buffer_scale(width, height, window_scale);
+    let int_scale = integer_buffer_scale(width, height, window_scale);
+    let eff_scale = if has_viewporter && window_scale.is_finite() && window_scale > 0.0 {
+        window_scale
+    } else {
+        int_scale as f32
+    };
+    let natural_points = (width as f32 / eff_scale, height as f32 / eff_scale);
+    let frame = image.frame(rect, press, natural_points);
+    let dst_w = frame[2].round().clamp(1.0, MAX_ICON_DIM as f32) as i32;
+    let dst_h = frame[3].round().clamp(1.0, MAX_ICON_DIM as f32) as i32;
+    let needs_viewport = has_viewporter
+        && (int_scale <= 1 || (window_scale - int_scale as f32).abs() > 0.01)
+        && (dst_w as u32 != width || dst_h as u32 != height);
+    let (buffer_scale, viewport_size) = if needs_viewport {
+        (1, Some((dst_w, dst_h)))
+    } else {
+        (int_scale, None)
+    };
     let (hx, hy) = match image.hotspot_point() {
         Some((x, y)) => (x.round() as i32, y.round() as i32),
-        None => {
-            let natural_points = (width as f32 / buffer_scale as f32, height as f32 / buffer_scale as f32);
-            let frame = image.frame(rect, press, natural_points);
-            ((press.0 - frame[0]).round() as i32, (press.1 - frame[1]).round() as i32)
-        }
+        None => ((press.0 - frame[0]).round() as i32, (press.1 - frame[1]).round() as i32),
     };
     let argb8888 = rgba_to_premultiplied_argb8888(decoded.as_raw());
-    Some(PreparedIcon { width, height, argb8888, buffer_scale, offset: (-hx, -hy) })
+    Some(PreparedIcon { width, height, argb8888, buffer_scale, viewport_size, offset: (-hx, -hy) })
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -114,19 +145,26 @@ pub(crate) mod shm {
     use wayland_client::protocol::wl_shm_pool::WlShmPool;
     use wayland_client::protocol::wl_surface::WlSurface;
     use wayland_client::{Dispatch, Proxy};
+    use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+    use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
     use super::PreparedIcon;
 
-    /// Live `wl_surface` + `wl_buffer` + `wl_shm_pool` owned by an active Wayland drag session.
-    /// All three stay alive until the drag ends so the compositor can read the buffer.
+    /// Live `wl_surface` + optional `wp_viewport` + `wl_buffer` + `wl_shm_pool` owned by an
+    /// active Wayland drag session. They stay alive until the drag ends so the compositor can read
+    /// the buffer, and `viewport` is destroyed strictly before `surface`.
     pub(crate) struct DragIconSurface {
         pub surface: WlSurface,
+        viewport: Option<WpViewport>,
         buffer: WlBuffer,
         pool: WlShmPool,
     }
 
     impl Drop for DragIconSurface {
         fn drop(&mut self) {
+            if let Some(vp) = self.viewport.take() {
+                vp.destroy();
+            }
             self.surface.destroy();
             self.buffer.destroy();
             self.pool.destroy();
@@ -184,6 +222,48 @@ pub(crate) mod shm {
     where
         D: Dispatch<WlSurface, ()> + Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
     {
+        build_icon_surface_core(compositor, shm, qh, icon, (), |_| None)
+    }
+
+    /// Uploads `icon` into a `wl_shm` buffer on a `wl_surface` tagged with `surface_udata`,
+    /// applying `wp_viewport.set_destination` when `viewporter` and `icon.viewport_size` are
+    /// present so fractional-scale icons display at exact logical dimensions.
+    pub(crate) fn build_icon_surface_with_viewport<D, U>(
+        compositor: &WlCompositor,
+        shm: &WlShm,
+        viewporter: Option<&WpViewporter>,
+        qh: &QueueHandle<D>,
+        icon: &PreparedIcon,
+        surface_udata: U,
+    ) -> Option<DragIconSurface>
+    where
+        D: Dispatch<WlSurface, U>
+            + Dispatch<WlShmPool, ()>
+            + Dispatch<WlBuffer, ()>
+            + Dispatch<WpViewport, ()>
+            + 'static,
+        U: Send + Sync + 'static,
+    {
+        build_icon_surface_core(compositor, shm, qh, icon, surface_udata, |surface| {
+            let (vp_mgr, (dst_w, dst_h)) = (viewporter?, icon.viewport_size?);
+            let vp = vp_mgr.get_viewport(surface, qh, ());
+            vp.set_destination(dst_w, dst_h);
+            Some(vp)
+        })
+    }
+
+    fn build_icon_surface_core<D, U>(
+        compositor: &WlCompositor,
+        shm: &WlShm,
+        qh: &QueueHandle<D>,
+        icon: &PreparedIcon,
+        surface_udata: U,
+        attach_viewport: impl FnOnce(&WlSurface) -> Option<WpViewport>,
+    ) -> Option<DragIconSurface>
+    where
+        D: Dispatch<WlSurface, U> + Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
+        U: Send + Sync + 'static,
+    {
         let fd = create_shm_fd(&icon.argb8888)?;
         let byte_len = i32::try_from(icon.argb8888.len()).ok()?;
         let width = i32::try_from(icon.width).ok()?;
@@ -191,8 +271,9 @@ pub(crate) mod shm {
         let stride = width.checked_mul(4)?;
         let pool = shm.create_pool(fd.as_fd(), byte_len, qh, ());
         let buffer = pool.create_buffer(0, width, height, stride, Format::Argb8888, qh, ());
-        let surface = compositor.create_surface(qh, ());
-        if icon.buffer_scale > 1 && surface.version() >= 3 {
+        let surface = compositor.create_surface(qh, surface_udata);
+        let viewport = attach_viewport(&surface);
+        if viewport.is_none() && icon.buffer_scale > 1 && surface.version() >= 3 {
             surface.set_buffer_scale(icon.buffer_scale);
         }
         match super::attach_placement(icon.offset, surface.version()) {
@@ -212,6 +293,6 @@ pub(crate) mod shm {
             surface.damage(0, 0, width, height);
         }
         surface.commit();
-        Some(DragIconSurface { surface, buffer, pool })
+        Some(DragIconSurface { surface, viewport, buffer, pool })
     }
 }

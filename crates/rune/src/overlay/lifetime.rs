@@ -499,6 +499,7 @@ impl OverlayCore {
         self.mods = Default::default();
         self.control_click = false;
         self.ime.clear();
+        self.files = Default::default();
         self.pointer_owner.step(pointer_inject::OwnershipEvent::Reset);
         self.drop_injected_pointers();
         self.publish_screen_transform(app.rt());
@@ -682,6 +683,7 @@ impl OverlayCore {
                 let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
                 self.x11 = crate::platform::x11::overlay::InputWindow::new(&window, wake, self.options.input.resolved(self.interactive), self.options.follow_pointer, self.options.keys);
                 if self.options.input == OverlayInput::Regions && self.x11.is_none() { return None; }
+                self.x11_drag_window = crate::platform::x11::drag_source::WindowGuard::register(&window);
                 crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
                     OverlaySupport::Unsupported, super::keys::keys_support(self.options.keys, self.x11.is_some()), OverlaySupport::Supported,
                 );

@@ -153,6 +153,7 @@ impl LayerSurface {
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
             globals,
         };
+        this.sync_data_device();
         this.place(at);
         this.surface.commit();
         this.flush_checked();
@@ -164,6 +165,7 @@ impl LayerSurface {
     /// stall watchdog (`layer_shell_machine::key_watchdog`). Pass the same `hold_keys` given to
     /// [`LayerSurface::new`]: a recreated surface already holding exclusive keys is armed at once.
     pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
+        self.state.dnd.set_wake(wake.clone());
         self.wake = Some(wake);
         let Some(layer) = self.role.layer() else { return };
         if keyboard::interactivity(self.options.keys, layer.version(), hold_keys)
@@ -322,6 +324,7 @@ impl LayerSurface {
             self.seat = self.globals.bind_seat(&self.queue.handle());
         }
         if let Some(seat) = &self.seat { self.state.update_seat(seat, &self.queue.handle()); }
+        self.sync_data_device();
     }
 
     /// Asks for keyboard interactivity: exclusive for `KeyPolicy::Exclusive`, else on demand.
@@ -583,7 +586,8 @@ impl LayerSurface {
     /// dropping any prepared-read guard.
     pub fn has_pending_events(&self) -> bool {
         !self.state.readiness.closed()
-            && self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none())
+            && (self.state.dnd.has_pending_replies()
+                || self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none()))
     }
 
     /// Next held-key repeat deadline for the overlay's wake timer, or `None` when idle.
@@ -653,6 +657,10 @@ impl LayerSurface {
             self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
         }
         self.reconcile_catcher();
+        self.pump_dnd();
+        if self.state.readiness.closed() {
+            self.teardown_dnd(true);
+        }
         if !self.state.readiness.closed()
             && self.key_watchdog.as_ref().is_some_and(key_watchdog::KeyWatchdog::take_released)
         {
@@ -697,6 +705,7 @@ impl LayerSurface {
         } else {
             self.state.close_sync = CloseSyncState::Idle;
         }
+        self.teardown_dnd(false);
         self.end_catcher();
         self.state.end_idle_inhibit();
         self.state.step_repeat(repeat::Event::Stop);
@@ -743,6 +752,7 @@ impl Drop for LayerSurface {
         let backend = self.globals.conn().backend();
         if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) { backend.destroy_object(&cb.id()).ok(); }
+        self.teardown_dnd(true);
         self.end_catcher();
         self.state.end_idle_inhibit();
         if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }

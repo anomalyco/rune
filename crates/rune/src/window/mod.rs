@@ -117,8 +117,8 @@ pub use event_loop::run;
 #[cfg(test)]
 pub(crate) use event_loop::finish_run;
 pub(crate) use event_loop::run_windows;
-#[cfg(any(test, target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
-pub(crate) use file_drop::FileStep;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
 #[cfg(any(test, target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use keys::consumed_from;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]

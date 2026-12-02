@@ -35,6 +35,7 @@ mod activation;
 mod compose;
 mod dead;
 mod devices;
+mod dnd;
 mod globals;
 mod keymap;
 mod outside;
@@ -58,6 +59,7 @@ pub(crate) enum Input {
     KeyModifierState(crate::KeyModifierState),
     Ime(crate::Ime),
     OutsidePress(crate::PointerButton),
+    FileDrop(crate::window::FileStep),
 }
 
 /// Which surface on this private seat the pointer currently occupies: the overlay's own
@@ -158,6 +160,8 @@ pub(in crate::platform) struct State {
     /// The serial of the user's last key, pointer button, touch press, or keyboard focus enter on
     /// the surface, which an activation token request presents as proof of interaction.
     input_serial: activation_machine::InputSerial,
+    /// Per-surface `wl_data_device` / `wl_data_offer` / `wl_data_source` drag-and-drop state.
+    dnd: dnd::DndState,
     /// Pointer-tracker display key (`wl_display` address) for recording last pointer positions.
     display_key: usize,
     /// Known top-left origin of this layer surface in output-local logical points.
@@ -396,6 +400,9 @@ impl State {
             if t.version() >= 3 { t.release(); } else { destroy_proxy(&t); }
             touch::step(&mut self.finger, touch::Event::Gone);
             self.step_catcher_gesture(outside_machine::GestureEvent::TouchCancel);
+        }
+        if self.pointer.is_none() && self.touch.is_none() {
+            self.dnd.reset_serial();
         }
         if !keyboard && let Some(k) = self.keyboard.take() {
             if k.version() >= 3 { k.release(); } else { destroy_proxy(&k); }
@@ -895,6 +902,10 @@ mod bar_dock_tests;
 #[cfg(test)]
 #[path = "layer_shell/configure_tests.rs"]
 mod configure_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/dnd_tests.rs"]
+mod dnd_tests;
 
 #[cfg(test)]
 #[path = "layer_shell_tests.rs"]

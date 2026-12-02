@@ -329,6 +329,13 @@ pub(in crate::overlay) struct OverlayCore {
     native: Option<crate::platform::win32::OverlayWindow>,
     #[cfg(x11)]
     x11: Option<crate::platform::x11::overlay::InputWindow>,
+    /// Registers an X11 overlay window for `DragItem::within_app` muting and origin-close drag
+    /// cancellation (`platform::x11::drag_source::WindowGuard`). Held for its `Drop` impl.
+    #[cfg(x11)]
+    #[allow(dead_code)]
+    x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
+    /// File drags gathered from winit `HoveredFile` / `DroppedFile` events or native drop steps.
+    files: crate::window::FileDrop,
     /// Keeps this display's shared Wayland layer-shell globals alive across overlay hide/show
     /// cycles so hiding the last visible overlay does not re-create a `wl_registry` or re-bind
     /// `wl_compositor` on the next show.
@@ -513,6 +520,9 @@ impl OverlayCore {
             native: None,
             #[cfg(x11)]
             x11: None,
+            #[cfg(x11)]
+            x11_drag_window: None,
+            files: Default::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_globals: None,
             mods: Default::default(),

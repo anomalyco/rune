@@ -34,6 +34,8 @@ mod windows;
 mod start;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use start::{SnapshotSource, begin_from};
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use start::capture_and_notify;
 
 /// Whether a host window on this platform starts OS drag sessions (`wayland` selects Linux
 /// Wayland `wl_data_source`; non-Wayland desktop Unix uses X11 XDND v5 when built with `x11`).
@@ -44,11 +46,36 @@ pub(crate) const fn supported(wayland: bool) -> bool {
             && (wayland || cfg!(x11)))
 }
 
-/// Whether a native overlay starts OS drag sessions (macOS panels and Windows overlays; Linux
-/// Wayland layer-shell overlays have no winit drag window).
+/// Whether a native overlay starts OS drag sessions on this platform (macOS panels, Windows
+/// overlays, Linux Wayland layer-shell surfaces, and Linux X11 overlay windows).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn supported_overlay() -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows"))
+    cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android")),
+    ))
+}
+
+/// Whether an overlay backed by a specific native surface kind starts OS drag sessions.
+///
+/// XWayland overlays and Wayland toplevel fallbacks keep ignoring `drag_out`; Wayland
+/// layer-shell surfaces drive `wl_data_source` directly, and X11 overlay windows use XDND v5
+/// when built with `x11`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const fn supported_overlay_backing(
+    wayland_layer: bool,
+    xwayland: bool,
+    wayland_toplevel: bool,
+) -> bool {
+    if xwayland || wayland_toplevel {
+        return false;
+    }
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        return true;
+    }
+    cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))
+        && (wayland_layer || cfg!(x11))
 }
 
 /// Pointer travel (points, straight-line) from the press before a drag session starts.
@@ -796,7 +823,7 @@ pub(crate) fn begin(
 /// The item's own image, else the snapshot, over the item's backing colour if it has one.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-fn picture(item: &DragItem, snapshot: Option<DragImage>) -> Option<DragImage> {
+pub(crate) fn picture(item: &DragItem, snapshot: Option<DragImage>) -> Option<DragImage> {
     let picture = item.drag_image().cloned().or(snapshot)?;
     match item.backing() {
         Some(backing) => picture.over(backing).or(Some(picture)),

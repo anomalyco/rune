@@ -216,6 +216,13 @@ impl OverlayCore {
                 self.deliver_outside_press(app, button);
                 return;
             }
+            Input::FileDrop(step) => {
+                if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
+            }
         }
         self.dirty = true;
         self.release_frame_hold();

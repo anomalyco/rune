@@ -460,6 +460,20 @@ impl OverlayCore {
         rt.transparent = true;
         rt.set_renderer_kind(crate::RendererKind::Gpu);
         rt.set_viewport(self.at.size, scale);
+        let os_drag = match &backing {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            Backing::Layer(_) => crate::drag_out::supported_overlay_backing(true, false, false),
+            #[cfg(x11)]
+            Backing::Xwayland(_) => crate::drag_out::supported_overlay_backing(false, true, false),
+            Backing::Window(window) => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                let is_wayland_toplevel = super::toplevel::is_toplevel(window);
+                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                let is_wayland_toplevel = { let _ = window; false };
+                crate::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
+            }
+        };
+        rt.set_os_drag(os_drag);
         #[cfg(target_os = "macos")]
         let pacing = self.frame_wake.clone().and_then(|wake| {
             let Backing::Window(window) = &backing;
@@ -691,8 +705,12 @@ impl OverlayCore {
             self.native.take();
             self.backdrop_tracker = Default::default();
         }
+        self.files = Default::default();
         #[cfg(x11)]
-        self.x11.take();
+        {
+            self.x11.take();
+            self.x11_drag_window.take();
+        }
         drop(backing);
         self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
         self.position_owner.step(input::PositionEvent::WindowReleased);

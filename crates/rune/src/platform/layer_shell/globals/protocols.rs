@@ -3,6 +3,7 @@
 #[cfg(test)]
 use std::sync::Arc;
 
+use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
@@ -233,6 +234,35 @@ impl SharedGlobals {
         self.bind_singleton("xdg_activation_v1", 1, |s| &mut s.activation)
     }
 
+    /// Returns the shared `wl_data_device_manager` (up to v3), binding it at most once while
+    /// advertised.
+    pub(in crate::platform::layer_shell) fn data_device_manager(&self) -> Option<WlDataDeviceManager> {
+        self.bind_singleton("wl_data_device_manager", 3, |s| &mut s.data_device_manager)
+    }
+
+    /// Returns the shared `wl_shm` (up to v2), lazily binding it at most once while advertised
+    /// (never bound during surface creation so the outside catcher keeps its own fallback path).
+    pub(in crate::platform::layer_shell) fn shm(&self) -> Option<WlShm> {
+        self.bind_singleton("wl_shm", 2, |s| &mut s.shm)
+    }
+
+    /// True while `wp_viewporter` (version >= 1) is advertised in the shared registry. Reads the
+    /// registry without binding it.
+    pub(in crate::platform::layer_shell) fn has_viewporter(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        inner.globals.as_ref().is_some_and(|globals| {
+            globals.contents().with_list(|list| {
+                list.iter().any(|g| g.interface == "wp_viewporter" && g.version >= 1)
+            })
+        })
+    }
+
+    /// Returns the shared `wp_viewporter` (v1), lazily binding it at most once while advertised.
+    pub(in crate::platform::layer_shell) fn viewporter(&self) -> Option<WpViewporter> {
+        self.bind_singleton("wp_viewporter", 1, |s| &mut s.viewporter)
+    }
+
     /// Returns the shared `wl_output` proxy for global name `id`, binding it at most once while
     /// advertised and returning `None` if the output was removed.
     pub(crate) fn output(&self, id: u32) -> Option<WlOutput> {
@@ -333,6 +363,9 @@ impl SharedGlobals {
         }
         if let Some((_, p)) = &inner.state.shm && let Some(d) = p.object_data() {
             out.push(("wl_shm", Arc::downgrade(d)));
+        }
+        if let Some((_, p)) = &inner.state.data_device_manager && let Some(d) = p.object_data() {
+            out.push(("wl_data_device_manager", Arc::downgrade(d)));
         }
         if let Some((_, p)) = &inner.state.idle_inhibit_manager && let Some(d) = p.object_data() {
             out.push(("idle_inhibit_manager", Arc::downgrade(d)));
