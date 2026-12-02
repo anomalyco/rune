@@ -1,7 +1,8 @@
 //! X11 autorepeat filter for grabbed shortcuts. Without detectable autorepeat the server sends
 //! each repeat as a KeyRelease and a KeyPress with the same timestamp; with it, as KeyPresses
-//! with no release between. Either way only the first press of a hold fires, as on macOS and
-//! Windows. A release is held back until the next event shows whether a repeat follows it.
+//! with no release between. Either way only the first press of a hold fires, and the real
+//! release emits once after either a differing event arrives or the short repeat-flush deadline
+//! expires with no matching repeat press.
 
 use crate::machine::Effects;
 
@@ -13,56 +14,96 @@ pub(super) enum Held {
     Up,
     /// These keys are down, the first one having started the active grab.
     Down { keys: Vec<u8> },
-    /// `code` was released at `time`; the next event says whether a repeat follows it.
+    /// `code` was released at `time`; the next event or flush deadline says whether a repeat
+    /// follows it.
     AwaitingRepeat { keys: Vec<u8>, code: u8, time: u32 },
 }
 
-/// A grabbed key the server reported.
+impl Held {
+    /// True while a KeyRelease is buffered waiting to rule out an immediate synthetic repeat.
+    #[cfg_attr(not(all(target_os = "linux", x11)), allow(dead_code))]
+    pub(super) fn awaiting_repeat(&self) -> bool {
+        matches!(self, Self::AwaitingRepeat { .. })
+    }
+}
+
+/// A grabbed key the server reported, or the short repeat-pair flush timeout firing.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Event {
     Press { code: u8, time: u32 },
     Release { code: u8, time: u32 },
+    /// No matching repeat KeyPress arrived within the flush window, so the buffered release is real.
+    Flush,
 }
 
 /// What a transition asks its caller to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Effect {
-    /// This press starts a hold, so the shortcut fires.
-    Fire,
+    /// This press starts a hold for `code`, so the shortcut fires `Pressed`.
+    Press(u8),
+    /// A held key `code` was genuinely released (not an autorepeat pair), so emit `Released`.
+    Release(u8),
 }
 
 /// The hold after `event`, and what the caller carries out.
 pub(super) fn step(state: &mut Held, event: Event) -> Effects<Effect> {
     match event {
         Event::Press { code, time } => {
+            let mut effects = Effects::none();
             let mut keys = match std::mem::take(state) {
                 Held::Up => Vec::new(),
                 Held::Down { keys } => keys,
                 // A release with this press's own timestamp is the repeat itself: the key stayed
-                // down, and the release is spent rather than replayed.
+                // down, and the release is spent rather than emitted.
                 Held::AwaitingRepeat { keys, code: released, time: released_at } if (released, released_at) == (code, time) => {
                     *state = held(keys);
                     return Effects::none();
                 }
-                Held::AwaitingRepeat { keys, code: released, .. } => forget(keys, released),
+                Held::AwaitingRepeat { keys, code: released, .. } => {
+                    if keys.contains(&released) {
+                        effects.push(Effect::Release(released));
+                    }
+                    forget(keys, released)
+                }
             };
             if keys.contains(&code) {
                 *state = held(keys);
-                return Effects::none();
+                return effects;
             }
             keys.push(code);
             *state = Held::Down { keys };
-            Effects::one(Effect::Fire)
+            effects.push(Effect::Press(code));
+            effects
         }
         Event::Release { code, time } => {
+            let mut effects = Effects::none();
             let keys = match std::mem::take(state) {
                 Held::Up => Vec::new(),
                 Held::Down { keys } => keys,
-                Held::AwaitingRepeat { keys, code: released, .. } => forget(keys, released),
+                Held::AwaitingRepeat { keys, code: released, .. } => {
+                    if keys.contains(&released) {
+                        effects.push(Effect::Release(released));
+                    }
+                    forget(keys, released)
+                }
             };
             *state = Held::AwaitingRepeat { keys, code, time };
-            Effects::none()
+            effects
         }
+        Event::Flush => match std::mem::take(state) {
+            Held::AwaitingRepeat { keys, code: released, .. } => {
+                let mut effects = Effects::none();
+                if keys.contains(&released) {
+                    effects.push(Effect::Release(released));
+                }
+                *state = held(forget(keys, released));
+                effects
+            }
+            other => {
+                *state = other;
+                Effects::none()
+            }
+        },
     }
 }
 
@@ -80,41 +121,59 @@ fn forget(mut keys: Vec<u8>, released: u8) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, Held, step};
+    use super::{Effect, Event, Held, step};
 
-    /// Whether a press fires.
-    fn press(r: &mut Held, code: u8, time: u32) -> bool {
-        !step(r, Event::Press { code, time }).is_empty()
-    }
-
-    fn release(r: &mut Held, code: u8, time: u32) {
-        assert!(step(r, Event::Release { code, time }).is_empty(), "a release never fires");
+    fn run(r: &mut Held, event: Event) -> Vec<Effect> {
+        step(r, event).into_iter().collect()
     }
 
     #[test]
-    fn a_held_key_fires_once_in_either_autorepeat_mode() {
+    fn a_held_key_fires_once_and_emits_release_in_either_autorepeat_mode() {
         let mut r = Held::default();
-        // Release/press pairs with matching timestamps.
-        assert!(press(&mut r, 38, 10));
-        release(&mut r, 38, 40); assert!(!press(&mut r, 38, 40));
-        release(&mut r, 38, 70); assert!(!press(&mut r, 38, 70));
-        release(&mut r, 38, 90);
-        assert!(press(&mut r, 38, 300), "a new press after a real release fires");
+        // Release/press pairs with matching timestamps are filtered out.
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 10 }), vec![Effect::Press(38)]);
+        assert_eq!(run(&mut r, Event::Release { code: 38, time: 40 }), vec![]);
+        assert!(r.awaiting_repeat());
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 40 }), vec![]);
+        assert!(!r.awaiting_repeat());
+        assert_eq!(run(&mut r, Event::Release { code: 38, time: 70 }), vec![]);
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 70 }), vec![]);
+        // Real release settles when flushed or when a later press arrives with a new timestamp.
+        assert_eq!(run(&mut r, Event::Release { code: 38, time: 90 }), vec![]);
+        assert_eq!(run(&mut r, Event::Flush), vec![Effect::Release(38)]);
+        assert!(!r.awaiting_repeat());
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 300 }), vec![Effect::Press(38)]);
         // Detectable autorepeat: presses without releases.
-        assert!(!press(&mut r, 38, 330));
-        assert!(!press(&mut r, 38, 360));
-        release(&mut r, 38, 400);
-        assert!(press(&mut r, 39, 410), "another key fires and settles the earlier release");
-        assert!(press(&mut r, 38, 420));
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 330 }), vec![]);
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 360 }), vec![]);
+        assert_eq!(run(&mut r, Event::Release { code: 38, time: 400 }), vec![]);
+        assert_eq!(
+            run(&mut r, Event::Press { code: 39, time: 410 }),
+            vec![Effect::Release(38), Effect::Press(39)],
+            "another key settles the earlier release before firing its own press"
+        );
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 420 }), vec![Effect::Press(38)]);
+    }
+
+    #[test]
+    fn rapid_repress_after_release_emits_release_then_press() {
+        let mut r = Held::default();
+        assert_eq!(run(&mut r, Event::Press { code: 65, time: 10 }), vec![Effect::Press(65)]);
+        assert_eq!(run(&mut r, Event::Release { code: 65, time: 50 }), vec![]);
+        assert_eq!(
+            run(&mut r, Event::Press { code: 65, time: 55 }),
+            vec![Effect::Release(65), Effect::Press(65)]
+        );
     }
 
     #[test]
     fn keys_pressed_during_a_grab_are_forgotten_when_the_grab_key_is_released() {
         let mut r = Held::default();
-        assert!(press(&mut r, 65, 10)); // the grabbed chord's key starts the active grab
-        assert!(press(&mut r, 38, 20)); // another key arrives through the grab
-        release(&mut r, 65, 30); // the grab ends; 38's release goes to the focused window instead
-        assert!(press(&mut r, 38, 400), "a later fresh press of the other key still fires");
-        assert!(press(&mut r, 65, 410));
+        assert_eq!(run(&mut r, Event::Press { code: 65, time: 10 }), vec![Effect::Press(65)]);
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 20 }), vec![Effect::Press(38)]);
+        assert_eq!(run(&mut r, Event::Release { code: 65, time: 30 }), vec![]);
+        assert_eq!(run(&mut r, Event::Flush), vec![Effect::Release(65)]);
+        assert_eq!(run(&mut r, Event::Press { code: 38, time: 400 }), vec![Effect::Press(38)]);
+        assert_eq!(run(&mut r, Event::Press { code: 65, time: 410 }), vec![Effect::Press(65)]);
     }
 }

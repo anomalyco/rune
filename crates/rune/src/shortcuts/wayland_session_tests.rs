@@ -257,7 +257,7 @@ fn registering_while_bind_is_pending_queues_and_coalesces() {
             Effect::ReplyRegister { reply: 3, results: vec![Ok(())] },
         ]
     );
-    assert!(matches!(state, State::Bound { session: "s2", ref committed } if committed.len() == 3));
+    assert!(matches!(state, State::Bound { session: "s2", ref committed, .. } if committed.len() == 3));
 }
 
 #[test]
@@ -500,5 +500,38 @@ fn session_closed_and_shutdown_cancel_in_flight_and_fail_all_waiters() {
     assert_eq!(
         run(&mut seq, &mut state, Event::Register { items: vec![item(3, "ctrl+alt+c")], reply: 3 }),
         vec![Effect::ReplyRegister { reply: 3, results: vec![Err(ShortcutError::NotRunning)] }]
+    );
+}
+
+#[test]
+fn deactivated_signal_emits_release_and_session_closed_releases_held_shortcuts() {
+    let mut seq = Seq::default();
+    let mut state = State::default();
+    let a = named(10, "ctrl+alt+space", "push-to-talk", "Push to talk");
+    let b = named(20, "ctrl+alt+k", "quick-panel", "Quick panel");
+
+    let _ = run(&mut seq, &mut state, Event::Register { items: vec![a, b], reply: 1 });
+    let _ = run(&mut seq, &mut state, Event::BindFinished { attempt: Attempt(1), result: outcome("s1", &["push-to-talk", "quick-panel"]) });
+
+    assert_eq!(
+        run(&mut seq, &mut state, Event::Activated { session: "s1", portal_id: "push-to-talk".into(), token: None }),
+        vec![Effect::Activate { id: ShortcutId(10), token: None }]
+    );
+    // Wrong session or unknown portal_id on Deactivated is ignored.
+    assert!(run(&mut seq, &mut state, Event::Deactivated { session: "other", portal_id: "push-to-talk".into() }).is_empty());
+    assert!(run(&mut seq, &mut state, Event::Deactivated { session: "s1", portal_id: "unknown".into() }).is_empty());
+    assert_eq!(
+        run(&mut seq, &mut state, Event::Deactivated { session: "s1", portal_id: "push-to-talk".into() }),
+        vec![Effect::Deactivate { id: ShortcutId(10) }]
+    );
+
+    // Activate quick-panel and close the portal session externally: synthesizes Deactivate.
+    assert_eq!(
+        run(&mut seq, &mut state, Event::Activated { session: "s1", portal_id: "quick-panel".into(), token: None }),
+        vec![Effect::Activate { id: ShortcutId(20), token: None }]
+    );
+    assert_eq!(
+        run(&mut seq, &mut state, Event::SessionClosed { session: "s1" }),
+        vec![Effect::Deactivate { id: ShortcutId(20) }]
     );
 }

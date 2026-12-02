@@ -3,7 +3,7 @@
 //! the current session and bind the new full set in a fresh session, and removing the last
 //! shortcut closes the session without rebinding.
 use super::{
-    Backend, Shortcut, ShortcutDetails, ShortcutError, ShortcutId, Sink,
+    Backend, Shortcut, ShortcutDetails, ShortcutError, ShortcutId, ShortcutPhase, Sink,
     wayland_session::{self, BindOutcome, Effect, Event, PortalShortcut, State},
 };
 use crate::{
@@ -171,7 +171,8 @@ async fn apply_effects(
             }
             Effect::ReplyRegister { reply, results } => { reply.send(results).ok(); }
             Effect::ReplyUnregister { reply, result } => { reply.send(result).ok(); }
-            Effect::Activate { id, token } => sink(id, token),
+            Effect::Activate { id, token } => sink(id, ShortcutPhase::Pressed, token),
+            Effect::Deactivate { id } => sink(id, ShortcutPhase::Released, None),
         }
     }
 }
@@ -209,10 +210,11 @@ impl Native {
                     // Some portal frontends report InvalidArgs rather than UnknownInterface
                     // when a backend for this interface is absent. The property is fixed here.
                     let _: u32 = portal.get_property("version").await.map_err(|_| ShortcutError::Unsupported)?;
-                    let events = portal.receive_signal("Activated").await.map_err(dbus_error)?;
-                    Ok::<_, ShortcutError>((conn, portal, events))
+                    let activated = portal.receive_signal("Activated").await.map_err(dbus_error)?;
+                    let deactivated = portal.receive_signal("Deactivated").await.map_err(dbus_error)?;
+                    Ok::<_, ShortcutError>((conn, portal, activated, deactivated))
                 }).await.unwrap_or(Err(ShortcutError::Unsupported));
-                let (conn, portal, mut events) = match setup {
+                let (conn, portal, mut activated, mut deactivated) = match setup {
                     Ok(v) => { ready.send(Ok(())).ok(); v }
                     Err(e) => { ready.send(Err(e)).ok(); return; }
                 };
@@ -225,6 +227,7 @@ impl Native {
                     Command(Option<Command>),
                     BindDone(Option<BindDone>),
                     Activated(Option<zbus::Message>),
+                    Deactivated(Option<zbus::Message>),
                     SessionClosed(OwnedObjectPath),
                 }
                 loop {
@@ -239,7 +242,8 @@ impl Native {
                     };
                     let next = async { Wake::Command(receiver.recv().await.ok()) }
                         .or(async { Wake::BindDone(done_rx.recv().await.ok()) })
-                        .or(async { Wake::Activated(events.next().await) })
+                        .or(async { Wake::Activated(activated.next().await) })
+                        .or(async { Wake::Deactivated(deactivated.next().await) })
                         .or(wait_closed)
                         .await;
                     let event = match next {
@@ -258,11 +262,17 @@ impl Native {
                             let token = options.get("activation_token").and_then(|v| <&str>::try_from(v).ok()).map(str::to_owned);
                             Event::Activated { session, portal_id, token }
                         }
+                        Wake::Deactivated(Some(event)) => {
+                            let Ok((session, portal_id, _, _)) = event.body().deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>() else {
+                                continue;
+                            };
+                            Event::Deactivated { session, portal_id }
+                        }
                         Wake::SessionClosed(session) => {
                             session_closed = None;
                             Event::SessionClosed { session }
                         }
-                        Wake::Command(None) | Wake::Activated(None) | Wake::BindDone(None) => {
+                        Wake::Command(None) | Wake::Activated(None) | Wake::Deactivated(None) | Wake::BindDone(None) => {
                             drop(session_closed.take());
                             let effects = wayland_session::step(&mut seq, &mut state, Event::Shutdown);
                             apply_effects(effects, &conn, &portal, &local, &done_tx, &mut in_flight, &sink).await;

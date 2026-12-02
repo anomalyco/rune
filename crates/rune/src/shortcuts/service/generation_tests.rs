@@ -292,7 +292,7 @@ fn an_activation_runs_only_on_its_own_hosts_state_while_that_host_is_newest() {
             for (n, letter) in sequence.iter().enumerate() {
                 let at = format!("away {away}, {sequence:?} at {n}");
                 match letter {
-                    0 => { a_sink(a_id, None); queued.push('A'); }
+                    0 => { a_sink(a_id, ShortcutPhase::Pressed, None); queued.push('A'); }
                     1 if b.is_none() => {
                         let woken = b_woken.clone();
                         let guard = Guard::attach_with(&app.shared, Arc::new(move || { woken.fetch_add(1, Ordering::Relaxed); }), false, false, connect::<3>);
@@ -300,7 +300,7 @@ fn an_activation_runs_only_on_its_own_hosts_state_while_that_host_is_newest() {
                         let id = handle.register_shortcut(chord("ctrl+alt+super+f6"), |state, _| *state += 10).unwrap();
                         b_sink = Some((sink_of(3), id));
                     }
-                    2 => if let Some((sink, id)) = &b_sink { sink(*id, None); queued.push('B'); },
+                    2 => if let Some((sink, id)) = &b_sink { sink(*id, ShortcutPhase::Pressed, None); queued.push('B'); },
                     3 => {
                         for &host in &queued {
                             if host == 'A' && b.is_none() { want_a += 1; }
@@ -347,11 +347,11 @@ fn a_replaced_engines_presses_are_discarded_not_kept() {
         })
     };
     // A's engine's sink, as `install` builds it.
-    let delivery = Arc::new(Delivery { shared: Arc::downgrade(&app.shared), generation, wake: Arc::new(|| {}), live, pressed: Mutex::default() });
+    let delivery = Arc::new(Delivery { shared: Arc::downgrade(&app.shared), generation, wake: Arc::new(|| {}), live, pressed: Mutex::default(), held: Mutex::default() });
     let press = sink(delivery.clone());
     let mut b = Host { guard: Some(Guard::attach(&app.shared, Arc::new(|| {}), true, false)), ..Host::default() };
     for n in 0..50 {
-        press(ShortcutId(u32::MAX - 3), None);
+        press(ShortcutId(u32::MAX - 3), ShortcutPhase::Pressed, None);
         if n % 2 == 0 { b.deliver(&app.shared); } else { let shared = app.shared.clone(); a.run(move |host| { host.deliver(&shared); }); }
         assert_eq!(delivery.pressed.lock().unwrap().len(), 0, "press {n} was discarded");
         assert!(app.shared.take().updates.is_empty(), "nothing waits for another host: press {n}");
@@ -432,7 +432,7 @@ fn a_host_that_installed_first_but_routed_last_runs_its_calls_and_activations() 
     let on = |place: &mut Place| { let shortcut = shortcut.clone(); place.run(move |_| held(key, &shortcut)) };
     assert!(on(&mut a), "A's engine ran the call");
     assert!(!on(&mut b), "B's engine never took it");
-    sink_of(4)(id, None);
+    sink_of(4)(id, ShortcutPhase::Pressed, None);
     let shared = app.shared.clone();
     assert_eq!(a.run(move |host| host.deliver(&shared)), 1, "A's chord reaches A's state");
     // A's sink holds A's wake, which can send A's thread steps, so it goes before the thread.

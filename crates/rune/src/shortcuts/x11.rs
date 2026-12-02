@@ -1,24 +1,90 @@
 //! Checked XGrabKey requests on a private connection, with lock-modifier variants. A held
-//! chord fires once (`x11_repeat`).
-use super::{Backend, Shortcut, ShortcutError, ShortcutId, Sink, parse::*, x11_repeat};
-use std::{collections::HashMap, io::{Read, Write}, os::{fd::AsRawFd, unix::net::UnixStream}, sync::{Arc, Mutex}, thread::JoinHandle};
-use x11rb::{connection::Connection, errors::ReplyError, protocol::{ErrorKind, Event, xproto::*}, rust_connection::RustConnection};
+//! chord fires `Pressed` once and `Released` once after its real KeyRelease settles
+//! (`x11_repeat`). Modifier double-press subscribes lazily to XInput2 `XI_RawKeyPress` /
+//! `XI_RawKeyRelease` on every root window.
+
+use super::{
+    Backend, DoublePress, Shortcut, ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase,
+    Sink,
+    double_tap::{DoubleTapBank, x11_modifier_keycodes},
+    parse::*,
+    x11_repeat,
+};
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    sync::{Arc, Mutex},
+    thread::JoinHandle,
+};
 use winit::platform::scancode::PhysicalKeyExtScancode;
+use x11rb::{
+    connection::Connection,
+    errors::ReplyError,
+    protocol::{
+        ErrorKind, Event,
+        xinput::{ConnectionExt as _, Device, EventMask, KeyEventFlags, XIEventMask},
+        xproto::*,
+    },
+    rust_connection::RustConnection,
+};
+
+/// Flush timeout (ms) while waiting to confirm an X11 KeyRelease is not part of a synthetic
+/// autorepeat `(KeyRelease, KeyPress)` pair.
+const REPEAT_FLUSH_MS: libc::c_int = 5;
 
 #[derive(Clone, Copy)]
 struct Grab { root: u32, code: u8, mods: u16 }
 type Registrations = Arc<Mutex<HashMap<ShortcutId, Vec<Grab>>>>;
+
+struct DoubleTapShared {
+    bank: DoubleTapBank,
+    mod_keys: HashMap<u8, ShortcutModifier>,
+}
+
 pub(super) struct Native {
     connection: Arc<RustConnection>,
     registrations: Registrations,
+    double_taps: Arc<Mutex<DoubleTapShared>>,
+    xi2_active: bool,
     stop: UnixStream,
     listener: Option<JoinHandle<()>>,
 }
+
 fn error(e: impl std::fmt::Display) -> ShortcutError { ShortcutError::Backend(e.to_string()) }
 fn reply_error(e: ReplyError) -> ShortcutError {
     match e {
         ReplyError::X11Error(e) if e.error_kind == ErrorKind::Access => ShortcutError::Conflict,
         e => error(e),
+    }
+}
+
+fn emit_repeat_effects(
+    effects: impl IntoIterator<Item = x11_repeat::Effect>,
+    active_grabs: &mut HashMap<u8, ShortcutId>,
+    keys: &Registrations,
+    press_ctx: Option<(u32, u16)>,
+    sink: &Sink,
+) {
+    for effect in effects {
+        match effect {
+            x11_repeat::Effect::Press(code) => {
+                if let Some((root, state)) = press_ctx {
+                    let id = keys.lock().unwrap().iter().find(|(_, grabs)| {
+                        grabs.iter().any(|g| g.root == root && g.code == code && g.mods == state)
+                    }).map(|(id, _)| *id);
+                    if let Some(id) = id {
+                        active_grabs.insert(code, id);
+                        sink(id, ShortcutPhase::Pressed, None);
+                    }
+                }
+            }
+            x11_repeat::Effect::Release(code) => {
+                if let Some(id) = active_grabs.remove(&code) {
+                    sink(id, ShortcutPhase::Released, None);
+                }
+            }
+        }
     }
 }
 
@@ -28,34 +94,68 @@ impl Native {
         let (connection, _) = x11rb::connect(None).map_err(|_| ShortcutError::Unsupported)?;
         let connection = Arc::new(connection);
         let registrations: Registrations = Arc::default();
+        let double_taps = Arc::new(Mutex::new(DoubleTapShared {
+            bank: DoubleTapBank::default(),
+            mod_keys: HashMap::new(),
+        }));
         let (stop, mut wake) = UnixStream::pair().map_err(error)?;
         let conn = connection.clone();
         let keys = registrations.clone();
+        let dt_shared = double_taps.clone();
         let listener = std::thread::Builder::new().name("rune-shortcuts-x11".into()).spawn(move || {
-            let mut fds = [libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            let mut fds = [
+                libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
             let mut repeats = x11_repeat::Held::default();
+            let mut active_grabs: HashMap<u8, ShortcutId> = HashMap::new();
+            let mut raw_repeats = x11_repeat::Held::default();
+            let mut last_raw_release_time: u32 = 0;
             loop {
                 loop {
                     match conn.poll_for_event() {
                         Ok(Some(Event::KeyRelease(event))) => {
-                            let _ = x11_repeat::step(&mut repeats,
-                                x11_repeat::Event::Release { code: event.detail, time: event.time });
+                            let effects = x11_repeat::step(&mut repeats, x11_repeat::Event::Release { code: event.detail, time: event.time });
+                            emit_repeat_effects(effects, &mut active_grabs, &keys, None, &sink);
                         }
-                        Ok(Some(Event::KeyPress(event))) if x11_repeat::step(&mut repeats,
-                            x11_repeat::Event::Press { code: event.detail, time: event.time }).is_empty() => {}
                         Ok(Some(Event::KeyPress(event))) => {
-                            let id = keys.lock().unwrap().iter().find(|(_, grabs)| grabs.iter().any(|g|
-                                g.root == event.root && g.code == event.detail && g.mods == u16::from(event.state) & 0xff)).map(|(id, _)| *id);
-                            if let Some(id) = id { sink(id, None); }
+                            let effects = x11_repeat::step(&mut repeats, x11_repeat::Event::Press { code: event.detail, time: event.time });
+                            emit_repeat_effects(effects, &mut active_grabs, &keys, Some((event.root, u16::from(event.state) & 0xff)), &sink);
                         }
-                        Ok(Some(_)) => {}, Ok(None) => break, Err(_) => return,
+                        Ok(Some(Event::XinputRawKeyPress(event))) => {
+                            if event.flags.contains(KeyEventFlags::KEY_REPEAT) { continue; }
+                            let Ok(code) = u8::try_from(event.detail) else { continue };
+                            let effects = x11_repeat::step(&mut raw_repeats, x11_repeat::Event::Press { code, time: event.time });
+                            dispatch_raw_effects(effects, event.time, &dt_shared, &sink);
+                        }
+                        Ok(Some(Event::XinputRawKeyRelease(event))) => {
+                            let Ok(code) = u8::try_from(event.detail) else { continue };
+                            last_raw_release_time = event.time;
+                            let effects = x11_repeat::step(&mut raw_repeats, x11_repeat::Event::Release { code, time: event.time });
+                            dispatch_raw_effects(effects, event.time, &dt_shared, &sink);
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => return,
                     }
                 }
+                let timeout = if repeats.awaiting_repeat() || raw_repeats.awaiting_repeat() { REPEAT_FLUSH_MS } else { -1 };
                 // SAFETY: Both descriptors stay open for this thread's lifetime; poll only writes revents.
-                if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let polled = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+                if polled < 0 {
                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
                     return;
+                }
+                if polled == 0 {
+                    if repeats.awaiting_repeat() {
+                        let effects = x11_repeat::step(&mut repeats, x11_repeat::Event::Flush);
+                        emit_repeat_effects(effects, &mut active_grabs, &keys, None, &sink);
+                    }
+                    if raw_repeats.awaiting_repeat() {
+                        let effects = x11_repeat::step(&mut raw_repeats, x11_repeat::Event::Flush);
+                        dispatch_raw_effects(effects, last_raw_release_time, &dt_shared, &sink);
+                    }
+                    continue;
                 }
                 if fds[1].revents != 0 {
                     let mut byte = [0];
@@ -64,7 +164,7 @@ impl Native {
                 if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { return; }
             }
         }).map_err(error)?;
-        Ok(Self { connection, registrations, stop, listener: Some(listener) })
+        Ok(Self { connection, registrations, double_taps, xi2_active: false, stop, listener: Some(listener) })
     }
 
     fn release(&self, grabs: &[Grab]) -> Result<(), ShortcutError> {
@@ -76,6 +176,70 @@ impl Native {
             }
         }
         result
+    }
+
+    fn load_modifier_map(&self) -> Result<HashMap<u8, ShortcutModifier>, ShortcutError> {
+        let setup = self.connection.setup();
+        let count = super::x11_keyboard_mapping_count(setup.min_keycode, setup.max_keycode);
+        if count == 0 { return Ok(HashMap::new()); }
+        let mapping = self.connection.get_keyboard_mapping(setup.min_keycode, count)
+            .map_err(error)?.reply().map_err(reply_error)?;
+        Ok(x11_modifier_keycodes(setup.min_keycode, mapping.keysyms_per_keycode, &mapping.keysyms).into_iter().collect())
+    }
+
+    fn set_xi2_raw_keys(&mut self, enabled: bool) -> Result<(), ShortcutError> {
+        if self.xi2_active == enabled { return Ok(()); }
+        if enabled {
+            self.connection.xinput_xi_query_version(2, 0)
+                .map_err(|_| ShortcutError::Unsupported)?
+                .reply()
+                .map_err(|_| ShortcutError::Unsupported)?;
+        }
+        let mask = if enabled { vec![XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE] } else { Vec::new() };
+        for screen in &self.connection.setup().roots {
+            self.connection.xinput_xi_select_events(
+                screen.root,
+                &[EventMask { deviceid: Device::ALL_MASTER.into(), mask: mask.clone() }],
+            ).map_err(|_| ShortcutError::Unsupported)?
+                .check()
+                .map_err(|_| ShortcutError::Unsupported)?;
+        }
+        self.connection.flush().map_err(error)?;
+        self.xi2_active = enabled;
+        Ok(())
+    }
+}
+
+fn dispatch_raw_effects(
+    effects: impl IntoIterator<Item = x11_repeat::Effect>,
+    raw_time: u32,
+    dt_shared: &Arc<Mutex<DoubleTapShared>>,
+    sink: &Sink,
+) {
+    let mut emitted = Vec::new();
+    {
+        let mut guard = dt_shared.lock().unwrap();
+        if guard.bank.is_empty() { return; }
+        let at_ms = guard.bank.widen_ms(raw_time);
+        for effect in effects {
+            match effect {
+                x11_repeat::Effect::Press(code) => {
+                    if let Some(&modifier) = guard.mod_keys.get(&code) {
+                        guard.bank.on_modifier_key(modifier, true, at_ms, &mut |id, phase| emitted.push((id, phase)));
+                    } else {
+                        guard.bank.on_other_key_down(&mut |id, phase| emitted.push((id, phase)));
+                    }
+                }
+                x11_repeat::Effect::Release(code) => {
+                    if let Some(&modifier) = guard.mod_keys.get(&code) {
+                        guard.bank.on_modifier_key(modifier, false, at_ms, &mut |id, phase| emitted.push((id, phase)));
+                    }
+                }
+            }
+        }
+    }
+    for (id, phase) in emitted {
+        sink(id, phase, None);
     }
 }
 
@@ -124,18 +288,53 @@ impl Backend for Native {
         }
         Ok(())
     }
+
+    fn register_double_press(&mut self, id: ShortcutId, trigger: DoublePress, _wants_release: bool) -> Result<(), ShortcutError> {
+        let mod_keys = self.load_modifier_map()?;
+        {
+            let mut guard = self.double_taps.lock().unwrap();
+            guard.mod_keys = mod_keys;
+            guard.bank.register(id, trigger)?;
+        }
+        if let Err(err) = self.set_xi2_raw_keys(true) {
+            let _ = self.double_taps.lock().unwrap().bank.unregister(id);
+            return Err(err);
+        }
+        if let Err(e) = self.stop.write_all(&[1]) {
+            let _ = self.double_taps.lock().unwrap().bank.unregister(id);
+            if self.double_taps.lock().unwrap().bank.is_empty() {
+                let _ = self.set_xi2_raw_keys(false);
+            }
+            return Err(error(e));
+        }
+        Ok(())
+    }
+
     fn unregister(&mut self, id: ShortcutId) -> Result<(), ShortcutError> {
+        let is_double = self.double_taps.lock().unwrap().bank.contains(id);
+        if is_double {
+            let empty = {
+                let mut guard = self.double_taps.lock().unwrap();
+                guard.bank.unregister(id)?;
+                guard.bank.is_empty()
+            };
+            if empty {
+                let _ = self.set_xi2_raw_keys(false);
+            }
+            return Ok(());
+        }
         let grabs = self.registrations.lock().unwrap().get(&id).cloned().ok_or(ShortcutError::UnknownId)?;
         self.release(&grabs)?;
         self.registrations.lock().unwrap().remove(&id);
         Ok(())
     }
 }
+
 impl Drop for Native {
     fn drop(&mut self) {
         self.stop.write_all(&[0]).ok();
         if let Some(listener) = self.listener.take() { listener.join().ok(); }
-        // Closing this dedicated connection releases every passive grab, including a partial failure.
+        // Closing this dedicated connection releases every passive grab and XI2 selection.
     }
 }
 

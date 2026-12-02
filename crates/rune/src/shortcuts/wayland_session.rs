@@ -65,8 +65,9 @@ pub(super) enum State<H, R, U> {
     /// `committed` is empty except when the portal closed the session externally or a restore
     /// bind failed after a declined runtime registration.
     Idle { committed: Vec<PortalShortcut> },
-    /// One portal session is open holding `committed` (non-empty).
-    Bound { session: H, committed: Vec<PortalShortcut> },
+    /// One portal session is open holding `committed` (non-empty), with `active` tracking
+    /// shortcuts currently held down so a sudden session close can synthesize releases.
+    Bound { session: H, committed: Vec<PortalShortcut>, active: Vec<ShortcutId> },
     /// A `CreateSession` + `BindShortcuts` request (`attempt`) is in flight.
     Binding {
         attempt: Attempt,
@@ -88,6 +89,7 @@ pub(super) enum Event<H, R, U> {
     Unregister { id: ShortcutId, reply: U },
     BindFinished { attempt: Attempt, result: Result<BindOutcome<H>, ShortcutError> },
     Activated { session: H, portal_id: String, token: Option<String> },
+    Deactivated { session: H, portal_id: String },
     SessionClosed { session: H },
     Shutdown,
 }
@@ -104,8 +106,10 @@ pub(super) enum Effect<H, R, U> {
     ReplyRegister { reply: R, results: Vec<Result<(), ShortcutError>> },
     /// Deliver the result to an `Unregister` caller.
     ReplyUnregister { reply: U, result: Result<(), ShortcutError> },
-    /// Dispatch a shortcut activation to the app's sink.
+    /// Dispatch a shortcut press (`Activated`) to the app's sink.
     Activate { id: ShortcutId, token: Option<String> },
+    /// Dispatch a shortcut release (`Deactivated`, or synthetic on session loss) to the app's sink.
+    Deactivate { id: ShortcutId },
 }
 
 pub(super) fn step<H: PartialEq, R, U>(
@@ -170,7 +174,7 @@ pub(super) fn step<H: PartialEq, R, U>(
                             effects.push(Effect::CloseSession(outcome.session));
                             *state = State::Idle { committed };
                         } else {
-                            *state = State::Bound { session: outcome.session, committed };
+                            *state = State::Bound { session: outcome.session, committed, active: Vec::new() };
                         }
                     }
                     Err(err) => {
@@ -194,7 +198,7 @@ pub(super) fn step<H: PartialEq, R, U>(
                             effects.push(Effect::CloseSession(outcome.session));
                             *state = State::Idle { committed: target };
                         } else {
-                            *state = State::Bound { session: outcome.session, committed: target };
+                            *state = State::Bound { session: outcome.session, committed: target, active: Vec::new() };
                         }
                     }
                     Err(err) => {
@@ -210,7 +214,7 @@ pub(super) fn step<H: PartialEq, R, U>(
                             effects.push(Effect::CloseSession(outcome.session));
                             *state = State::Idle { committed };
                         } else {
-                            *state = State::Bound { session: outcome.session, committed };
+                            *state = State::Bound { session: outcome.session, committed, active: Vec::new() };
                         }
                     }
                     Err(_) => {
@@ -230,16 +234,29 @@ pub(super) fn step<H: PartialEq, R, U>(
             }
         }
         Event::Activated { session, portal_id, token } => {
-            if let State::Bound { session: current, committed } = state
+            if let State::Bound { session: current, committed, active } = state
                 && *current == session
                 && let Some(item) = committed.iter().find(|s| s.portal_id == portal_id)
             {
+                if !active.contains(&item.id) { active.push(item.id); }
                 effects.push(Effect::Activate { id: item.id, token });
+            }
+        }
+        Event::Deactivated { session, portal_id } => {
+            if let State::Bound { session: current, committed, active } = state
+                && *current == session
+                && let Some(item) = committed.iter().find(|s| s.portal_id == portal_id)
+            {
+                active.retain(|id| *id != item.id);
+                effects.push(Effect::Deactivate { id: item.id });
             }
         }
         Event::SessionClosed { session } => {
             if matches!(state, State::Bound { session: current, .. } if *current == session) {
-                let State::Bound { committed, .. } = std::mem::take(state) else { unreachable!() };
+                let State::Bound { committed, active, .. } = std::mem::take(state) else { unreachable!() };
+                for id in active {
+                    effects.push(Effect::Deactivate { id });
+                }
                 *state = State::Idle { committed };
             }
         }
@@ -373,7 +390,7 @@ fn start_register_batches<H, R, U>(
 
     let (old_session, committed) = match std::mem::take(state) {
         State::Idle { committed } => (None, committed),
-        State::Bound { session, committed } => (Some(session), committed),
+        State::Bound { session, committed, .. } => (Some(session), committed),
         _ => unreachable!(),
     };
     if let Some(session) = old_session {
@@ -428,7 +445,7 @@ fn start_unregisters<H, R, U>(
             }
             Some(queued)
         }
-        State::Bound { session, committed } => {
+        State::Bound { session, committed, .. } => {
             effects.push(Effect::CloseSession(session));
             if target.is_empty() {
                 *state = State::Idle { committed: Vec::new() };
