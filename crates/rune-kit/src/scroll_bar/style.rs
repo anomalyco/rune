@@ -442,7 +442,8 @@ impl ScrollBarStyle {
     /// Starts the track `top` points further down the viewport than its top and ends its strip
     /// `end` points in from the viewport's end edge, as ScrollView's `thumbContainer` mounts its
     /// thumb in a track the page places: a column's gutter under its sticky header, with the
-    /// track as long as the viewport below `top` and the thumb sized to it.
+    /// track as long as the viewport below `top`, the thumb sized to it, and track pages stepped
+    /// against the visible span below `top` (`viewport - top`).
     pub fn track_offset(mut self, top: f32, end: f32) -> Self {
         self.track.top = top.max(0.0);
         self.track.end = end;

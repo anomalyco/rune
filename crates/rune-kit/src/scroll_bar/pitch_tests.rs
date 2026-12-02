@@ -170,16 +170,18 @@ struct ListSpec {
     viewport_h: f32,
     content_h: f32,
     pitch: f32,
+    top_offset: f32,
     thumb_only: bool,
 }
 
 fn vertical_list_view(spec: &ListSpec, _: &mut rune::Cx<ListSpec>) -> El {
     let k = Kit::neutral(true);
-    let style = if spec.thumb_only {
-        ScrollBarStyle::scroll_view(&k).always_visible().row_pitch(spec.pitch)
+    let base = if spec.thumb_only {
+        ScrollBarStyle::scroll_view(&k)
     } else {
-        ScrollBarStyle::from_kit(&k).always_visible().row_pitch(spec.pitch)
+        ScrollBarStyle::from_kit(&k)
     };
+    let style = base.always_visible().track_offset(spec.top_offset, 0.0).row_pitch(spec.pitch);
     col().size(200.0, spec.viewport_h).child(
         col()
             .key("scroll")
@@ -199,7 +201,7 @@ fn runtime_continuous_thumb_drag_steers_both_ways_and_hits_exact_endpoints() {
     let per_px = 1.46 * pitch;
     let travel = 372.0_f32;
     let max = per_px * travel;
-    let spec = ListSpec { viewport_h: 400.0, content_h: 400.0 + max, pitch, thumb_only: false };
+    let spec = ListSpec { viewport_h: 400.0, content_h: 400.0 + max, pitch, top_offset: 0.0, thumb_only: false };
 
     let mut rt = rune::Runtime::new(spec, vertical_list_view, (200.0, 400.0), rune::Env::new(true, 1.0));
     rt.set_system_scroll_bars(ScrollBars::Always);
@@ -262,7 +264,7 @@ fn runtime_nudge_after_100ms_rest_preserves_raw_delta_and_ignores_sideways_jitte
     let per_px = 1.46 * pitch;
     let travel = 372.0_f32;
     let max = per_px * travel;
-    let spec = ListSpec { viewport_h: 400.0, content_h: 400.0 + max, pitch, thumb_only: false };
+    let spec = ListSpec { viewport_h: 400.0, content_h: 400.0 + max, pitch, top_offset: 0.0, thumb_only: false };
 
     let mut rt = rune::Runtime::new(spec, vertical_list_view, (200.0, 400.0), rune::Env::new(true, 1.0));
     rt.set_system_scroll_bars(ScrollBars::Always);
@@ -328,7 +330,7 @@ fn runtime_thumb_only_scroll_view_also_steers_drags() {
     let per_px = 0.97 * pitch; // 3-col grid aliasing regime
     let travel = 352.0_f32;
     let max = per_px * travel;
-    let spec = ListSpec { viewport_h: 400.0, content_h: 400.0 + max, pitch, thumb_only: true };
+    let spec = ListSpec { viewport_h: 400.0, content_h: 400.0 + max, pitch, top_offset: 0.0, thumb_only: true };
 
     let mut rt = rune::Runtime::new(spec, vertical_list_view, (200.0, 400.0), rune::Env::new(true, 1.0));
     frames(&mut rt, 2);
@@ -359,7 +361,7 @@ fn runtime_track_page_steps_snap_when_viewport_fits_row_and_fall_back_when_small
     let pitch = 276.0_f32;
 
     // 1. Viewport 600 pt -> 0.9 * 600 = 540 >= 276 -> snapped page step = 2.25 * 276 = 621.0.
-    let big = ListSpec { viewport_h: 600.0, content_h: 10_000.0, pitch, thumb_only: false };
+    let big = ListSpec { viewport_h: 600.0, content_h: 10_000.0, pitch, top_offset: 0.0, thumb_only: false };
     let mut rt = rune::Runtime::new(big, vertical_list_view, (200.0, 600.0), rune::Env::new(true, 1.0));
     rt.set_system_scroll_bars(ScrollBars::Always);
     rt.set_system_scroller_jumps(false);
@@ -391,7 +393,7 @@ fn runtime_track_page_steps_snap_when_viewport_fits_row_and_fall_back_when_small
     assert_near(offset_y(&rt), 621.0, 1e-2, "page up snaps to -2.25 * pitch");
 
     // 2. Viewport 200 pt -> 0.9 * 200 = 180 < 276 -> linear fallback of 180.0.
-    let small = ListSpec { viewport_h: 200.0, content_h: 10_000.0, pitch, thumb_only: false };
+    let small = ListSpec { viewport_h: 200.0, content_h: 10_000.0, pitch, top_offset: 0.0, thumb_only: false };
     let mut rt = rune::Runtime::new(small, vertical_list_view, (200.0, 200.0), rune::Env::new(true, 1.0));
     rt.set_system_scroll_bars(ScrollBars::Always);
     rt.set_system_scroller_jumps(false);
@@ -413,7 +415,7 @@ fn runtime_short_list_stays_linear_with_row_pitch_enabled() {
     // Viewport 400 pt -> track 396 pt. Content 2000 pt -> max = 1600 pt.
     // thumb len = 396 * 400 / 2000 = 79.2 pt -> travel = 316.8 pt -> ~5.05 pt/px << 0.5 * 276 (138 pt).
     let pitch = 276.0_f32;
-    let spec = ListSpec { viewport_h: 400.0, content_h: 2000.0, pitch, thumb_only: false };
+    let spec = ListSpec { viewport_h: 400.0, content_h: 2000.0, pitch, top_offset: 0.0, thumb_only: false };
     let mut rt = rune::Runtime::new(spec, vertical_list_view, (200.0, 400.0), rune::Env::new(true, 1.0));
     rt.set_system_scroll_bars(ScrollBars::Always);
     frames(&mut rt, 2);
@@ -489,4 +491,147 @@ fn runtime_horizontal_scroll_bar_supports_row_pitch_for_drags_and_pages() {
     }
     rt.pointer_up(x0 + 3.0, y0);
     rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn runtime_track_page_excludes_track_offset_top_in_steered_and_linear_paths() {
+    // Details list from #3202: 200 pt viewport, 24 pt sticky header -> 176 pt of rows in view.
+    // 1. With row_pitch(22.0): 0.9 * 176 = 158.4 -> 7.25 * 22 = 159.5 pt (< 176 pt, zero skipped).
+    let steered = ListSpec {
+        viewport_h: 200.0,
+        content_h: 2_000.0,
+        pitch: 22.0,
+        top_offset: 24.0,
+        thumb_only: false,
+    };
+    let mut rt = rune::Runtime::new(steered, vertical_list_view, (200.0, 200.0), rune::Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    rt.set_system_scroller_jumps(false);
+    frames(&mut rt, 2);
+
+    let bar = rect(&rt, "scroll-bar");
+    let bx = bar[0] + bar[2] * 0.5;
+    let bottom_y = bar[1] + bar[3] - 6.0;
+    let top_y = bar[1] + 6.0;
+
+    rt.pointer_move(bx, bottom_y);
+    rt.pointer_down(bx, bottom_y);
+    rt.frame(1.0 / 60.0);
+    assert_near(offset_y(&rt), 159.5, 1e-2, "steered page down uses viewport - top (7.25 * 22)");
+
+    // Held repeat also pages by 159.5 -> 319.0.
+    rt.frame(0.35);
+    assert_near(offset_y(&rt), 319.0, 1e-2, "held repeat steered page down uses viewport - top");
+    rt.pointer_up(bx, bottom_y);
+    rt.frame(1.0 / 60.0);
+
+    // Page up subtracts 159.5 -> 159.5.
+    rt.pointer_move(bx, top_y);
+    rt.pointer_down(bx, top_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(bx, top_y);
+    rt.frame(1.0 / 60.0);
+    assert_near(offset_y(&rt), 159.5, 1e-2, "steered page up uses viewport - top");
+    assert!(rt.live_only_warnings().is_empty(), "{:#?}", rt.live_only_warnings());
+
+    // 2. Without row_pitch (linear vertical fallback): 0.9 * (200 - 24) = 158.4 pt (< 176 pt).
+    let linear = ListSpec {
+        viewport_h: 200.0,
+        content_h: 2_000.0,
+        pitch: 0.0,
+        top_offset: 24.0,
+        thumb_only: false,
+    };
+    let mut rt = rune::Runtime::new(linear, vertical_list_view, (200.0, 200.0), rune::Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    rt.set_system_scroller_jumps(false);
+    frames(&mut rt, 2);
+
+    let bar = rect(&rt, "scroll-bar");
+    let bx = bar[0] + bar[2] * 0.5;
+    let bottom_y = bar[1] + bar[3] - 6.0;
+    let top_y = bar[1] + 6.0;
+
+    rt.pointer_move(bx, bottom_y);
+    rt.pointer_down(bx, bottom_y);
+    rt.frame(1.0 / 60.0);
+    assert_near(offset_y(&rt), 158.4, 1e-2, "linear vertical page down uses 0.9 * (viewport - top)");
+
+    rt.frame(0.35);
+    assert_near(offset_y(&rt), 316.8, 1e-2, "held repeat linear page down uses 0.9 * (viewport - top)");
+    rt.pointer_up(bx, bottom_y);
+    rt.frame(1.0 / 60.0);
+
+    rt.pointer_move(bx, top_y);
+    rt.pointer_down(bx, top_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(bx, top_y);
+    rt.frame(1.0 / 60.0);
+    assert_near(offset_y(&rt), 158.4, 1e-2, "linear vertical page up uses 0.9 * (viewport - top)");
+    assert!(rt.live_only_warnings().is_empty(), "{:#?}", rt.live_only_warnings());
+
+    // 3. row_pitch(165.0): 0.9 * 200 = 180 >= 165, but 0.9 * (200 - 24) = 158.4 < 165, so it must
+    // fall back to linear 158.4 pt rather than snapping to 1.25 * 165 = 206.25 pt.
+    let threshold = ListSpec {
+        viewport_h: 200.0,
+        content_h: 10_000.0,
+        pitch: 165.0,
+        top_offset: 24.0,
+        thumb_only: false,
+    };
+    let mut rt = rune::Runtime::new(threshold, vertical_list_view, (200.0, 200.0), rune::Env::new(true, 1.0));
+    rt.set_system_scroll_bars(ScrollBars::Always);
+    rt.set_system_scroller_jumps(false);
+    frames(&mut rt, 2);
+
+    let bar = rect(&rt, "scroll-bar");
+    let bx = bar[0] + bar[2] * 0.5;
+    let bottom_y = bar[1] + bar[3] - 6.0;
+    rt.pointer_move(bx, bottom_y);
+    rt.pointer_down(bx, bottom_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(bx, bottom_y);
+    rt.frame(1.0 / 60.0);
+    assert_near(offset_y(&rt), 158.4, 1e-2, "pitch threshold compares against 0.9 * (viewport - top)");
+}
+
+#[test]
+fn runtime_horizontal_track_page_excludes_track_offset_top_in_steered_and_linear_paths() {
+    fn horiz_view(pitch: &f32, _: &mut rune::Cx<f32>) -> El {
+        let k = Kit::neutral(true);
+        let style = ScrollBarStyle::from_kit(&k)
+            .horizontal()
+            .always_visible()
+            .track_offset(24.0, 0.0)
+            .row_pitch(*pitch);
+        col().size(200.0, 120.0).child(
+            rune::row()
+                .key("hscroll")
+                .w_full()
+                .h(120.0)
+                .scroll_x()
+                .child(el().key("content").w(10_000.0).h(120.0))
+                .scroll_bar_styled(style),
+        )
+    }
+
+    for (pitch, expected, label) in [
+        (0.0_f32, 158.4_f32, "horizontal linear page uses 0.9 * (viewport - top)"),
+        (22.0_f32, 159.5_f32, "horizontal steered page uses viewport - top"),
+    ] {
+        let mut rt = rune::Runtime::new(pitch, horiz_view, (200.0, 120.0), rune::Env::new(true, 1.0));
+        rt.set_system_scroll_bars(ScrollBars::Always);
+        rt.set_system_scroller_jumps(false);
+        frames(&mut rt, 2);
+
+        let bar = rect(&rt, "scroll-bar");
+        let by = bar[1] + bar[3] * 0.5;
+        let right_x = bar[0] + bar[2] - 6.0;
+        rt.pointer_move(right_x, by);
+        rt.pointer_down(right_x, by);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(right_x, by);
+        rt.frame(1.0 / 60.0);
+        assert_near(offset_x(&rt), expected, 1e-2, label);
+    }
 }
