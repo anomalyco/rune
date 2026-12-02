@@ -1,7 +1,7 @@
 //! Scene walk and semantic DOM item construction for the web accessibility mirror.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use super::text::{Inline, inset_rect, join_inline, merge_flow, text_runs};
+use super::text::{Inline, inset_rect, join_inline, merge_flow, positioned_runs, text_runs};
 use super::{
     A11yFont, A11yItem, CheckedAttr, MirrorAria, align_name, anchor_id, checked_attr, checked_str,
     clean_slice, effective_live, family_name, finite_range, flow_name, patch, round1, takes_pointer,
@@ -94,7 +94,7 @@ impl RuntimeCore {
                 continue;
             }
             if let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && n.input.is_none()) {
-                let s = clean_slice(spec, 0, spec.content.len());
+                let s = clean_slice(spec, 0, spec.content_str().len());
                 if !s.trim().is_empty() { parts.push(s.trim().to_owned()); }
             }
             j += 1;
@@ -341,7 +341,7 @@ impl RuntimeCore {
                 item.busy = busy;
                 item.id = anchor_id(n.key.as_deref());
                 let pres_text = keep_pres_group
-                    .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content.len())))
+                    .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                     .flatten();
                 let (named, help_as_name) = self.mirror_name_with_help(i, pres_text);
                 item.text = named.unwrap_or_default();
@@ -499,13 +499,24 @@ impl RuntimeCore {
             }
             let is_live_text = live_role.is_some() || live.is_some();
             if !in_control && let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
-                let runs = text_runs(&n.path, spec);
+                let positioned = spec.positioned();
+                let (mut text_rect, runs) = if let Some(pt) = positioned {
+                    let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+                    let tr = inset_rect(rect, n.inset.map(|v| v * z * zoom));
+                    let scale = match pt.view_box_size() {
+                        Some(_) => pt.scale_for(tr[2], tr[3]),
+                        None => [z * zoom, z * zoom],
+                    };
+                    (tr, positioned_runs(&n.path, spec, pt, scale))
+                } else {
+                    (inset_rect(rect, n.inset.map(|v| v * zoom)), text_runs(&n.path, spec))
+                };
                 let selectable = spec.selectable || selects.get(i).copied().unwrap_or(false);
                 if !runs.is_empty() || is_live_text || test_id.is_some() {
                     let is_heading = n.role == "heading";
                     let text_disabled = self.node_disabled(i);
                     let item_aria = self.mirror_aria(i);
-                    let plain_text = !is_heading && !is_live_text && text_aria.is_none() && !busy && !text_disabled && item_aria.role_description.is_none() && item_aria.current.is_none() && test_id.is_none();
+                    let plain_text = positioned.is_none() && !is_heading && !is_live_text && text_aria.is_none() && !busy && !text_disabled && item_aria.role_description.is_none() && item_aria.current.is_none() && test_id.is_none();
                     // Flowed word-by-word paragraphs (`pr_chips::flow`) put sibling words (or 1-word
                     // wrapper rows) inside one flex-wrap line row: merge consecutive inline text runs
                     // sharing that flow container so screen readers and Find-in-page see whole sentences.
@@ -537,8 +548,7 @@ impl RuntimeCore {
                         i += 1;
                         continue;
                     }
-                    let mut text_rect = inset_rect(rect, n.inset.map(|v| v * zoom));
-                    if spec.cold.align_y != Align::Start && let Some(laid) = n.text_layout.as_ref() {
+                    if positioned.is_none() && spec.cold.align_y != Align::Start && let Some(laid) = n.text_layout.as_ref() {
                         let th = text_height(spec, laid.view(), self.env.scale) * zoom / self.env.scale;
                         let ty = text_y(spec, text_rect[1], text_rect[1] + text_rect[3], th);
                         text_rect[1] = round1(ty);

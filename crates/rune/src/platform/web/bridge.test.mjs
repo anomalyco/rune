@@ -5620,7 +5620,6 @@ test('syncKeepAwake releases late sentinel when disabled mid-request and fails s
     }
 });
 
-
 test('RUNE_AUTOMATION flag and mount automation parameter resolve cleanly with default off non-regression', () => {
     const prev = globalThis.RUNE_AUTOMATION;
     try {
@@ -6213,5 +6212,69 @@ test('web drop target takes precedence over focused text field and falls back to
         }
     } finally {
         bridge.destroy(ctx.h);
+    }
+});
+
+test('syncA11y renders positioned_text runs as absolutely positioned spans and links with exact textContent and caret selection', () => {
+    const { h, events } = setup();
+    let baseAndExtent = null;
+    const prevGetSelection = globalThis.getSelection;
+    globalThis.getSelection = () => ({
+        anchorNode: baseAndExtent?.[0] ?? null,
+        setBaseAndExtent(an, ao, fn, fo) { baseAndExtent = [an, ao, fn, fo]; },
+        removeAllRanges() { baseAndExtent = null; },
+    });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            {
+                k: 'text',
+                p: '#0/pdf',
+                r: [20, 30, 600, 400],
+                s: 14,
+                f: ['sans', 400, 17.5, 0, false, 'start'],
+                e: true,
+                u: [
+                    { t: 'Header line\n', r: [10, 20, 88, 14] },
+                    { t: 'See ', r: [10, 50, 32, 14] },
+                    { t: 'docs', h: 'https://example.com/docs', p: '#0/pdf', i: 0, d: 'Open docs', r: [42, 50, 32, 14] },
+                    { t: ' now', r: [74, 50, 32, 14] },
+                ],
+            },
+        ]));
+        const p = h.a11yByPath.get('#0/pdf');
+        assert.ok(p, 'positioned_text mirror element exists');
+        assert.equal(p.tagName, 'P');
+        assert.equal(p.children.length, 4);
+        assert.equal(p.children[0].tagName, 'SPAN');
+        assert.equal(p.children[0].textContent, 'Header line\n');
+        assert.match(p.children[0].style.cssText, /position:absolute;left:10px;top:20px;width:88px;height:14px;/);
+        assert.equal(p.children[2].tagName, 'A');
+        assert.equal(p.children[2].textContent, 'docs');
+        assert.equal(p.children[2].getAttribute('aria-description'), 'Open docs');
+        assert.match(p.children[2].style.cssText, /position:absolute;left:42px;top:50px;width:32px;height:14px;/);
+        assert.equal(
+            p.children.map(c => c.textContent).join(''),
+            'Header line\nSee docs now',
+        );
+        // Attach synthetic DOM text nodes on each child (matching real browser textContent) so
+        // syncMirrorSelection walks positioned spans & links identically to browsers.
+        p.childNodes = p.children;
+        for (const child of p.children) {
+            child.childNodes = [{ nodeType: 3, nodeValue: child.textContent }];
+        }
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'group',
+            t: 'Doc',
+            ro: true,
+            sel: { ap: '#0/pdf', a: 12, fp: '#0/pdf', f: 20 },
+        }));
+        assert.deepEqual(baseAndExtent, [
+            p.children[0].childNodes[0], 12,
+            p.children[2].childNodes[0], 4,
+        ]);
+        assert.equal(events.length, 0);
+    } finally {
+        globalThis.getSelection = prevGetSelection;
+        bridge.destroy(h);
     }
 });

@@ -267,6 +267,7 @@ pub(super) fn item_json_fields(
             if let Some(p) = &r.path { ro.insert("p".into(), json!(p)); }
             if let Some(i) = r.link { ro.insert("i".into(), json!(i)); }
             if let Some(d) = &r.description { ro.insert("d".into(), json!(d)); }
+            if let Some(rect) = r.rect { ro.insert("r".into(), json!(rect)); }
             Value::Object(ro)
         }).collect();
         obj.insert("u".into(), Value::Array(out));

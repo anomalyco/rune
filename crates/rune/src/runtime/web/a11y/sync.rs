@@ -45,6 +45,23 @@ impl RuntimeCore {
             .collect()
     }
 
+    /// Digest of `positioned_text` drawn sizes and `live_scale` factors so zero-commit zoom
+    /// updates invalidate the web mirror without marking scroll motion.
+    fn positioned_digest(&self) -> u64 {
+        let mut digest = 0u64;
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if n.is_secure() { continue; }
+            if let Some(pt) = n.text.as_deref().and_then(crate::el::TextSpec::positioned) {
+                let d = self.paint.drawn.get(i).copied().unwrap_or([0.0; 4]);
+                let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (n.id.0, pt.id(), z.to_bits(), d[2].to_bits(), d[3].to_bits()).hash(&mut h);
+                digest = digest.rotate_left(7) ^ h.finish();
+            }
+        }
+        digest
+    }
+
     #[inline]
     fn mirror_viewport(&self) -> (u32, u32) {
         (self.viewport.0.to_bits(), if self.host.page.is_some() { 0 } else { self.viewport.1.to_bits() })
@@ -57,6 +74,7 @@ impl RuntimeCore {
         let vp = self.mirror_viewport();
         let zoom = self.zoom().to_bits();
         let sd = self.scroll_digest();
+        let pd = self.positioned_digest();
         let moving = self.animating;
         let follow = moving != mirror.moving || (moving && self.clock - mirror.built_at >= MOVING_EVERY);
         let root_dir = self.web_a11y_root_dir();
@@ -67,6 +85,7 @@ impl RuntimeCore {
             || mirror.viewport != vp
             || mirror.zoom != zoom
             || mirror.scroll_digest != sd
+            || mirror.positioned_digest != pd
             || mirror.root_dir != Some(root_dir)
             || mirror.root_lang != root_lang
             || mirror.focused_path != focused
@@ -142,6 +161,7 @@ impl RuntimeCore {
             return None;
         }
         let sd = self.scroll_digest();
+        let pd = self.positioned_digest();
         mirror.moving = self.animating;
         mirror.built_at = self.clock;
         mirror.commits = self.commit.commits;
@@ -150,6 +170,7 @@ impl RuntimeCore {
         mirror.viewport = self.mirror_viewport();
         mirror.zoom = self.zoom().to_bits();
         mirror.scroll_digest = sd;
+        mirror.positioned_digest = pd;
         mirror.last_frame = Some(FrameStamp {
             commits: self.commit.commits,
             non_virtual_commits: self.commit.non_virtual_commits,
@@ -174,11 +195,12 @@ impl RuntimeCore {
         let vp = self.mirror_viewport();
         let zoom = self.zoom().to_bits();
         let sd = self.scroll_digest();
+        let pd = self.positioned_digest();
         // Motion moves drawn boxes without a commit: follow it while it runs, and once more where it stops.
         let moving = self.animating;
         let follow = moving != mirror.moving || (moving && self.clock - mirror.built_at >= MOVING_EVERY);
         let focused = self.kbd.focus.path().unwrap_or_default();
-        if mirror.commits == self.commit.commits && mirror.live_text_gen == self.frame.live_text_gen && mirror.viewport == vp && mirror.zoom == zoom && mirror.scroll_digest == sd && mirror.focused_path == focused && !follow && !mirror.json.is_empty() {
+        if mirror.commits == self.commit.commits && mirror.live_text_gen == self.frame.live_text_gen && mirror.viewport == vp && mirror.zoom == zoom && mirror.scroll_digest == sd && mirror.positioned_digest == pd && mirror.focused_path == focused && !follow && !mirror.json.is_empty() {
             return None;
         }
         mirror.moving = moving;
@@ -189,6 +211,7 @@ impl RuntimeCore {
         mirror.viewport = vp;
         mirror.zoom = zoom;
         mirror.scroll_digest = sd;
+        mirror.positioned_digest = pd;
         mirror.focused_path = focused.to_owned();
         mirror.built = true;
         let values: Vec<Value> = self.web_a11y_items().iter().map(A11yItem::to_json).collect();

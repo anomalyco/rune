@@ -116,14 +116,16 @@ pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
-/// ([`PositionedText`](crate::PositionedText)), for selectable and copyable text over an
-/// externally painted page bitmap (such as a PDF).
+/// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over
+/// an externally painted page bitmap (such as a PDF).
 ///
 /// Defaults to [`El::selectable`](El::selectable)`(true)` with [`Cursor::Text`]; draws zero
 /// glyphs and paints only selection highlights, [`El::caret_browsing`] carets,
 /// [`El::text_highlight`] / [`El::highlight_texts`], and [`Cx::mark_texts`](crate::Cx::mark_texts).
 /// Participates in [`El::selection_group`], plain and HTML copy, [`Cx::selection_rects`](crate::Cx::selection_rects),
-/// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at), and inline [`Link`] spans.
+/// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at), inline [`Link`] spans, AccessKit
+/// `Role::TextRun` / `SetTextSelection` publication (AT-SPI, UI Automation, NSAccessibility), and
+/// positioned web DOM mirror runs.
 ///
 /// ```
 /// use rune::{PositionedText, col, el, positioned_text};

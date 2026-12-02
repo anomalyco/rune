@@ -631,7 +631,7 @@ impl TextSpec {
         let slice = |a: u32, b: u32| if how.authored {
             self.source_slice(a, b)
         } else {
-            self.content.get(a as usize..b as usize)
+            self.content_str().get(a as usize..b as usize)
         };
         let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > start && a < end;
         let mut cuts: Vec<(u32, u32, Option<&str>)> = Vec::new();

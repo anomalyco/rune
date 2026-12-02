@@ -12,7 +12,7 @@ pub(crate) struct Line {
     pub text: Option<String>,
     /// Raw byte offsets in `content` for each character index (`lengths.len() + 1` entries),
     /// populated only when `text.is_some()` so caret/selection mapping stays on char boundaries.
-    raw_offsets: Option<Vec<usize>>,
+    pub(super) raw_offsets: Option<Vec<usize>>,
     pub rect: [f32; 4],
     pub lengths: Vec<u8>,
     pub positions: Vec<f32>,

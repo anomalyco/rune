@@ -2306,13 +2306,27 @@ function firstItem(el) {
 function runs(h, el, item) {
     for (const run of item.u) {
         const href = run.h ? safeHref(run.h) : null;
-        if (run.h && !href) { el.append(document.createTextNode(run.t)); continue; }
+        const pos = Array.isArray(run.r) && run.r.length === 4 ? run.r : null;
+        const posCss = pos
+            ? `position:absolute;left:${round1(pos[0])}px;top:${round1(pos[1])}px;width:${round1(pos[2])}px;height:${round1(pos[3])}px;font-size:${Math.max(1, round1(pos[3] * 0.85))}px;line-height:${round1(pos[3])}px;white-space:pre;overflow:visible;`
+            : '';
+        const appendPlain = () => {
+            if (pos) {
+                const span = document.createElement('span');
+                span.textContent = run.t;
+                span.style.cssText = `${posCss}color:transparent;`;
+                el.append(span);
+            } else {
+                el.append(document.createTextNode(run.t));
+            }
+        };
+        if (run.h && !href) { appendPlain(); continue; }
         const hasAction = run.p !== undefined && run.i !== undefined;
-        if (!href && !hasAction) { el.append(document.createTextNode(run.t)); continue; }
+        if (!href && !hasAction) { appendPlain(); continue; }
         const a = document.createElement('a');
         a.textContent = run.t;
         if (run.d) a.setAttribute('aria-description', run.d);
-        a.style.cssText = `color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
+        a.style.cssText = `${posCss}color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
         if (item.dis) {
             a.setAttribute('role', 'link');
             a.setAttribute('aria-disabled', 'true');
