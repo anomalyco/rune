@@ -72,6 +72,11 @@ impl AnyWindowSpec {
         self.0.desktop(args, selected, scale)
     }
 
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    pub(crate) fn has_dev_state(&self) -> bool {
+        self.0.has_dev_state()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn start(self, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         self.0.start(inherited, cx)
@@ -102,6 +107,8 @@ trait ErasedWindow {
         wake: crate::tooling::HeadlessWake,
     ) -> crate::tooling::HostedWindow;
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Box<dyn crate::desktop::Member>;
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool;
     #[cfg(not(target_arch = "wasm32"))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test))]
@@ -153,6 +160,8 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         let Erased { spec, handle, secondary } = *self;
         Box::new(crate::desktop::Window::new(spec, handle, args, selected, !secondary, scale))
     }
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool { self.spec.app.dev_state.is_some() }
     #[cfg(not(target_arch = "wasm32"))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         let inherited = secondary_args(self.secondary, &self.spec.key, inherited);

@@ -613,11 +613,117 @@ def check_base(info, local):
     return None
 
 
+class DevStateHandoff:
+    """Per-session dev-state snapshot file and loopback save-request listener.
+
+    Apps that opt in with `App::dev_state(save, restore)` read `RUNE_DEV_STATE_FILE` once at
+    startup and connect to `RUNE_DEV_STATE_CONTROL` on a background thread. Before restarting the
+    app, the launcher calls `request_save()`, which asks connected apps to flush their snapshot
+    and waits briefly for `OK\n` before `stop()` terminates the process.
+    """
+
+    def __init__(self, state_file=None, timeout=2.0):
+        self._tmp = None
+        if state_file:
+            self.state_file = Path(state_file)
+        else:
+            self._tmp = tempfile.TemporaryDirectory(prefix="rune-dev-state-")
+            self.state_file = Path(self._tmp.name) / "dev-state.bin"
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._clients = []
+        self._closed = False
+        self._server = socket.create_server(("127.0.0.1", 0))
+        self.port = self._server.getsockname()[1]
+        self._thread = threading.Thread(target=self._accept, daemon=True)
+        self._thread.start()
+
+    def env(self):
+        return {
+            "RUNE_DEV_STATE_FILE": str(self.state_file),
+            "RUNE_DEV_STATE_CONTROL": f"127.0.0.1:{self.port}",
+        }
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return
+            with self._lock:
+                if self._closed:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    return
+                self._clients.append(conn)
+
+    def request_save(self, timeout=None):
+        """Ask every connected app to flush App::dev_state before shutdown; wait up to timeout."""
+        limit = self.timeout if timeout is None else timeout
+        with self._lock:
+            clients = list(self._clients)
+            self._clients.clear()
+        if not clients:
+            return False
+        deadline = time.monotonic() + limit
+        saved = False
+        for conn in clients:
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                conn.settimeout(remaining)
+                conn.sendall(b"SAVE\n")
+                reply = b""
+                while b"\n" not in reply:
+                    chunk = conn.recv(64)
+                    if not chunk:
+                        break
+                    reply += chunk
+                if reply.startswith(b"OK"):
+                    saved = True
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+        return saved
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            clients = list(self._clients)
+            self._clients.clear()
+        for conn in clients:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            self._server.close()
+        except OSError:
+            pass
+        if self._tmp is not None:
+            self._tmp.cleanup()
+            self._tmp = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
 class Desk:
     """The desk copy of the app: the build Mac's binary, byte for byte, and the patches built for it."""
 
-    def __init__(self, host, cache, argv, cwd, env, ready=lambda: None):
+    def __init__(self, host, cache, argv, cwd, env, ready=lambda: None, handoff=None):
         self.host, self.cache, self.argv, self.cwd, self.env = host, cache, argv, cwd, env
+        self.handoff = handoff
         # Raises unless the app's devserver path works; the app connects once, at startup.
         self.ready = ready
         self.lock = threading.Lock()
@@ -652,6 +758,8 @@ class Desk:
             self.restarting = True
             if self.app:
                 print("rune-dev: the build Mac rebuilt the app; restarting it here", flush=True)
+                if self.handoff:
+                    self.handoff.request_save()
                 stop(self.app)
             self.remote_exe, self.sha = info["exe"], info["sha256"]
             self.app = subprocess.Popen([str(exe), *self.argv], cwd=self.cwd, env=self.env, start_new_session=True)
@@ -921,18 +1029,19 @@ def relay(argv):
         subprocess.run(["scp", *ssh_options(), "-q", str(manifest), f"{host}:{remote}/.rune-dev-files.json"], check=True)
         command = f'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:$PATH"; cd "$HOME/{remote}" && HIVEMIND_STRICT_PIN=1 hivemind run --worker {shlex.quote(worker(host))} --kind cargo --no-sync -- env RUNE_DEV_LEASE=1 python3 scripts/rune-dev ' + shlex.join(remote_argv(opts, opts.desk))
         process = subprocess.Popen(["ssh", "-tt", host, command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
-        desk = tunnel = patch_relay = None
+        desk = tunnel = patch_relay = handoff = None
         snap = control = None
         if opts.desk:
             local = free_port()
             tunnel = subprocess.Popen(["ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{local}:127.0.0.1:{opts.port}", host], start_new_session=True)
             cwd = source(EXTERNAL.crate) if EXTERNAL else ROOT / "examples" / opts.example
             env = {k: v for k, v in os.environ.items() if k not in ("RUNE_HOT_PARK", "RUNE_DEV_LEASE")}
+            handoff = DevStateHandoff(state_file=os.environ.get("RUNE_DEV_STATE_FILE"))
             # The app connects to its devserver once, at startup: start it only once dx answers.
-            desk = Desk(host, ROOT / "target/rune-dev-desk" / tag, app_argv(opts, Path.cwd()), cwd, env, lambda: wait_forward(local, tunnel))
+            desk = Desk(host, ROOT / "target/rune-dev-desk" / tag, app_argv(opts, Path.cwd()), cwd, env, lambda: wait_forward(local, tunnel), handoff=handoff)
             patch_relay = PatchRelay(("127.0.0.1", local), desk.fetch_patch)
             env.update(RUNE_DEV_GUARDED="1", RUNE_HOT="1", DIOXUS_DEVSERVER_IP="127.0.0.1", DIOXUS_DEVSERVER_PORT=str(patch_relay.port),
-                       DIOXUS_BUILD_ID="0", CARGO_MANIFEST_DIR=str(cwd))
+                       DIOXUS_BUILD_ID="0", CARGO_MANIFEST_DIR=str(cwd), **handoff.env())
         else:
             def path_arg(flag):
                 return Path(opts.app_args[opts.app_args.index(flag) + 1]) if flag in opts.app_args[:-1] else None
@@ -1006,6 +1115,7 @@ def relay(argv):
             for child in (desk and desk.app, tunnel, process):
                 if child: stop(child)
             if patch_relay: patch_relay.close()
+            if handoff: handoff.close()
             receiver.join(timeout=15)
         if desk and desk.failed:
             return 1
@@ -1034,11 +1144,12 @@ def local(argv):
         os.environ["RUNE_DEV_WRAPPED"] = "1"
         command = [*shlex.split(wrap), "python3", str(Path(__file__).resolve()), *argv]
         os.execvp(command[0], command)
-    while True:
-        try:
-            return run(argv)
-        except Restart:
-            print("rune-dev: restarting with the new build", flush=True)
+    with DevStateHandoff(state_file=os.environ.get("RUNE_DEV_STATE_FILE")) as handoff:
+        while True:
+            try:
+                return run(argv, handoff=handoff)
+            except Restart:
+                print("rune-dev: restarting with the new build", flush=True)
 
 
 def cache_dir():
@@ -1061,7 +1172,7 @@ def build_env(opts):
                 CARGO_TARGET_DIR=str(Path(target).expanduser().absolute()))
 
 
-def run(args):
+def run(args, handoff=None):
     global EXTERNAL
     opts = parse(args)
     if not opts.local and "studio" in socket.gethostname().lower():
@@ -1121,6 +1232,8 @@ def run(args):
     park.unlink(missing_ok=True)
     if opts.desk:
         env["RUNE_HOT_PARK"] = str(park)
+    elif handoff:
+        env.update(handoff.env())
     command = dx_command(dx, opts.port, package, opts.features, opts.bin, cargo_config, app_args)
     process = subprocess.Popen(command, cwd=mirror / crate if crate else mirror, env=env, start_new_session=True)
     reported = None
@@ -1160,6 +1273,10 @@ def run(args):
                 baseline = current
                 print("rune-dev: accepted " + ", ".join(changed), flush=True)
             watch(publish, process, baseline, cache, report_base if opts.desk else None)
+    except Restart:
+        if handoff:
+            handoff.request_save()
+        raise
     finally:
         stop(process)
     return process.returncode

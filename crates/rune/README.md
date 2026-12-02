@@ -4821,7 +4821,9 @@ function signatures, imports, constants, const-fn bodies, impl headers, trait im
 assets or framework code. This catches same-size field/type changes too; `size_of`
 alone cannot. Syntax errors stay outside the mirror until fixed. Stop and rerun the
 command after an incompatible change (`--local` and `scripts/rune-hot` rebuild and relaunch
-on their own). State is not migrated across restarts.
+on their own). Restarts start fresh from `AppSpec::init` unless the app opts in with
+`App::dev_state(save, restore)`, which carries developer-chosen bytes across `rune-dev` and
+`rune dev` restarts (and is a no-op in release builds).
 Function and impl attributes other than `doc`, `inline`, `cold` and `allow` also keep the whole
 body in the restart contract, since attribute macros can generate persistent types.
 

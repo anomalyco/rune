@@ -5,6 +5,7 @@ pub mod hot;
 pub mod mirror;
 pub mod proc;
 pub mod restart;
+pub mod state;
 
 use std::path::PathBuf;
 

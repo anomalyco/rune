@@ -222,6 +222,8 @@ fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: crate::power::PowerWatch::default(),
         free_overlay_slots: Vec::new(),
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     };
     crate::open_url::incoming::prepare();
     crate::open_url::instance::start_dbus(single_instance_dbus);

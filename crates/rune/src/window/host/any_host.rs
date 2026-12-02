@@ -64,6 +64,12 @@ impl AnyHost for Host {
         false
     }
     fn finished(&self) -> bool { self.life.finished() }
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool { self.app.has_dev_state() }
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> {
+        self.in_turn(|h| h.app.save_dev_state())
+    }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
         self.shared
