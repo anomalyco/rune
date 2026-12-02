@@ -131,7 +131,8 @@ pub(super) fn mods_from_mask(mask: KeyButMask) -> Mods {
         shift: mask.contains(KeyButMask::SHIFT),
         ctrl: mask.contains(KeyButMask::CONTROL),
         alt: mask.contains(KeyButMask::MOD1),
-        meta: mask.contains(KeyButMask::MOD4),
+        logo: mask.contains(KeyButMask::MOD4),
+        ..Mods::default()
     }
 }
 
@@ -467,7 +468,7 @@ pub(super) fn setup_session(
         max_direct_bytes,
         escape_keycode,
         icon_window,
-        pub(super) initial_pointer: (ptr.root_x, ptr.root_y, mods_from_mask(ptr.mask)),
+        initial_pointer: (ptr.root_x, ptr.root_y, mods_from_mask(ptr.mask)),
     })
 }
 
