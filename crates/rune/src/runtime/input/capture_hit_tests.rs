@@ -53,7 +53,7 @@ const ALPHABET: [Ev; 6] = [Ev::MoveIn, Ev::MoveOut, Ev::ScrollCancel, Ev::TouchC
 
 fn drag() -> Drag {
     Drag { phase: Phase::Down, x: 0.0, y: 0.0, w: 10.0, h: 10.0, start_x: 0.0, start_y: 0.0, dx: 0.0, dy: 0.0, data: 0.0,
-        clicks: 1, cancelled: false, rtl: false, window: [0.0, 0.0], screen: None, edge: None }
+        clicks: 1, cancelled: false, escaped: false, rtl: false, window: [0.0, 0.0], screen: None, edge: None }
 }
 
 /// The press as the input routes write it: `move_pointer`'s guarded move, the two cancels,
