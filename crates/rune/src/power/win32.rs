@@ -143,6 +143,7 @@ unsafe extern "system" fn procedure(
     // `Win32PowerWatch::new_with_probe` on this thread.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WatcherState;
     if !ptr.is_null() {
+        // SAFETY: non-null `GWLP_USERDATA` points to the live `WatcherState` owned by this window.
         let state = unsafe { &*ptr };
         match message {
             WM_POWERBROADCAST => {

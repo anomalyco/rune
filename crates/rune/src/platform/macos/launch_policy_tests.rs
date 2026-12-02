@@ -58,7 +58,7 @@ fn detects_non_ascii_and_symlinked_bundle_paths() {
     let bundle = base.join("Demo.app");
     let macos = bundle.join("Contents").join("MacOS");
     let bare = base.join("target").join("debug").join("demo");
-    let _ = std::fs::remove_dir_all(&base);
+    std::fs::remove_dir_all(&base).ok();
     std::fs::create_dir_all(&macos).unwrap();
     std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
     std::fs::write(&bare, b"").unwrap();
@@ -70,7 +70,7 @@ fn detects_non_ascii_and_symlinked_bundle_paths() {
 
     assert_eq!(bundle_of(&bundled_exe), Some(bundle));
     assert_eq!(bundle_of(&bare), None);
-    let _ = std::fs::remove_dir_all(&base);
+    std::fs::remove_dir_all(&base).ok();
 }
 
 #[test]

@@ -361,7 +361,7 @@ fn run_worker<B: Backend>(recv: mpsc::Receiver<Request>, mut open: impl FnMut() 
                 }
                 Request::WriteDirect { offer, reply } => {
                     offer.fire_lost();
-                    let _ = reply.send(Err(CopyError::Failed("no clipboard".into())));
+                    reply.send(Err(CopyError::Failed("no clipboard".into()))).ok();
                 }
                 Request::Read { purpose, reply, wake } => {
                     if let Some(answer) = purpose.reply(None) && reply.send(answer).is_ok() { wake(); }
@@ -369,11 +369,11 @@ fn run_worker<B: Backend>(recv: mpsc::Receiver<Request>, mut open: impl FnMut() 
                 Request::Formats { id, reply, wake } => {
                     if reply.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { wake(); }
                 }
-                Request::FormatsDirect { reply } => { let _ = reply.send(Vec::new()); }
+                Request::FormatsDirect { reply } => { reply.send(Vec::new()).ok(); }
                 Request::ReadFormat { id, reply, wake, .. } => {
                     if reply.send(Reply::FormatData { id, data: None }).is_ok() { wake(); }
                 }
-                Request::ReadFormatDirect { reply, .. } => { let _ = reply.send(None); }
+                Request::ReadFormatDirect { reply, .. } => { reply.send(None).ok(); }
                 Request::Clear(_) | Request::Shutdown => {}
             }
             continue;

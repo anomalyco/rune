@@ -120,7 +120,7 @@ impl X11State {
             prop_save: intern(b"RUNE_SAVE_TARGETS")?,
             prop_ts: intern(b"RUNE_CLIPBOARD_TS")?,
         };
-        let _ = conn.flush();
+        conn.flush().ok();
         let max_req = conn.maximum_request_bytes();
         let chunk_size = (max_req / 4).clamp(4096, MAX_INCR_CHUNK);
         Some(Self {
@@ -168,8 +168,8 @@ impl X11State {
         {
             return x11rb::CURRENT_TIME;
         }
-        let _ = self.conn.flush();
-        let deadline = Instant::now() + Duration::from_millis(100);
+        self.conn.flush().ok();
+        let deadline = crate::time::now() + Duration::from_millis(100);
         let fd = self.conn.stream().as_raw_fd();
         loop {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
@@ -181,7 +181,7 @@ impl X11State {
                 }
                 self.handle_event(ev);
             }
-            let rem = deadline.saturating_duration_since(Instant::now());
+            let rem = deadline.saturating_duration_since(crate::time::now());
             if rem.is_zero() {
                 return x11rb::CURRENT_TIME;
             }
@@ -203,7 +203,7 @@ impl X11State {
         self.conn
             .set_selection_owner(self.window, self.atoms.clipboard, ts)
             .map_err(|e| e.to_string())?;
-        let _ = self.conn.flush();
+        self.conn.flush().ok();
         let owner = self
             .conn
             .get_selection_owner(self.atoms.clipboard)
@@ -227,7 +227,7 @@ impl X11State {
         self.conn
             .set_selection_owner(x11rb::NONE, self.atoms.clipboard, x11rb::CURRENT_TIME)
             .map_err(|e| e.to_string())?;
-        let _ = self.conn.flush();
+        self.conn.flush().ok();
         Ok(())
     }
 
@@ -241,8 +241,8 @@ impl X11State {
             target: req.target,
             property,
         };
-        let _ = self.conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
-        let _ = self.conn.flush();
+        self.conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).ok();
+        self.conn.flush().ok();
     }
 
     fn answer_target(&mut self, requestor: u32, target: u32, prop: u32) -> bool {
@@ -305,10 +305,10 @@ impl X11State {
         if self.incrs.len() >= MAX_ACTIVE_INCR {
             return false;
         }
-        let _ = self.conn.change_window_attributes(
+        self.conn.change_window_attributes(
             requestor,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-        );
+        ).ok();
         let size_hint = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         if self
             .conn
@@ -322,7 +322,7 @@ impl X11State {
             ActiveIncr {
                 target_atom: target,
                 sender: IncrSender::new(bytes, self.chunk_size),
-                deadline: Instant::now() + READ_TIMEOUT,
+                deadline: crate::time::now() + READ_TIMEOUT,
             },
         );
         true
@@ -361,7 +361,7 @@ impl X11State {
             }
             i += 2;
         }
-        let _ = self.conn.change_property32(PropMode::REPLACE, requestor, prop, self.atoms.atom_pair, &pairs);
+        self.conn.change_property32(PropMode::REPLACE, requestor, prop, self.atoms.atom_pair, &pairs).ok();
         true
     }
 
@@ -370,16 +370,16 @@ impl X11State {
         let chunk = active.sender.next_chunk().to_vec();
         let target_atom = active.target_atom;
         let done = active.sender.is_done();
-        active.deadline = Instant::now() + READ_TIMEOUT;
-        let _ = self.conn.change_property8(PropMode::REPLACE, window, atom, target_atom, &chunk);
-        let _ = self.conn.flush();
+        active.deadline = crate::time::now() + READ_TIMEOUT;
+        self.conn.change_property8(PropMode::REPLACE, window, atom, target_atom, &chunk).ok();
+        self.conn.flush().ok();
         if done {
             self.incrs.remove(&(window, atom));
         }
     }
 
     fn prune_stale_incrs(&mut self) {
-        let now = Instant::now();
+        let now = crate::time::now();
         self.incrs.retain(|_, v| v.deadline > now);
     }
 
@@ -402,7 +402,7 @@ impl X11State {
     }
 
     fn convert_and_read(&mut self, target: u32, max_bytes: usize) -> Option<(u32, Vec<u8>)> {
-        let _ = self.conn.delete_property(self.window, self.atoms.prop_data);
+        self.conn.delete_property(self.window, self.atoms.prop_data).ok();
         self.conn
             .convert_selection(
                 self.window,
@@ -412,8 +412,8 @@ impl X11State {
                 x11rb::CURRENT_TIME,
             )
             .ok()?;
-        let _ = self.conn.flush();
-        let deadline = Instant::now() + READ_TIMEOUT;
+        self.conn.flush().ok();
+        let deadline = crate::time::now() + READ_TIMEOUT;
         let fd = self.conn.stream().as_raw_fd();
         let mut incr: Option<(u32, IncrReceiver)> = None;
         loop {
@@ -433,7 +433,7 @@ impl X11State {
                             .ok()?;
                         if reply.type_ == self.atoms.incr {
                             incr = Some((sn.target, IncrReceiver::new(max_bytes)));
-                            let _ = self.conn.flush();
+                            self.conn.flush().ok();
                         } else if reply.bytes_after == 0 && reply.value.len() <= max_bytes {
                             return Some((reply.type_, reply.value));
                         } else {
@@ -452,7 +452,7 @@ impl X11State {
                             .ok()?
                             .reply()
                             .ok()?;
-                        let _ = self.conn.flush();
+                        self.conn.flush().ok();
                         let (_, rx) = incr.as_mut().unwrap();
                         match rx.push_chunk(&reply.value) {
                             IncrReceiveStep::NeedMore => {}
@@ -466,7 +466,7 @@ impl X11State {
                     other => self.handle_event(other),
                 }
             }
-            let rem = deadline.saturating_duration_since(Instant::now());
+            let rem = deadline.saturating_duration_since(crate::time::now());
             if rem.is_zero() {
                 return None;
             }
@@ -555,8 +555,8 @@ impl X11State {
         {
             return;
         }
-        let _ = self.conn.flush();
-        let deadline = Instant::now() + SAVE_TARGETS_TIMEOUT;
+        self.conn.flush().ok();
+        let deadline = crate::time::now() + SAVE_TARGETS_TIMEOUT;
         let fd = self.conn.stream().as_raw_fd();
         loop {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
@@ -568,7 +568,7 @@ impl X11State {
                 }
                 self.handle_event(ev);
             }
-            let rem = deadline.saturating_duration_since(Instant::now());
+            let rem = deadline.saturating_duration_since(crate::time::now());
             if rem.is_zero() {
                 return;
             }
@@ -593,16 +593,16 @@ fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>)
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 Cmd::WriteOffer { offer, secret, reply } => {
-                    let _ = reply.send(state.write_offer(offer, secret));
+                    reply.send(state.write_offer(offer, secret)).ok();
                 }
                 Cmd::AvailableFormats { reply } => {
-                    let _ = reply.send(state.available_formats());
+                    reply.send(state.available_formats()).ok();
                 }
                 Cmd::ReadFormat { mime, max_bytes, reply } => {
-                    let _ = reply.send(state.read_format(&mime, max_bytes));
+                    reply.send(state.read_format(&mime, max_bytes)).ok();
                 }
                 Cmd::Clear { reply } => {
-                    let _ = reply.send(state.clear());
+                    reply.send(state.clear()).ok();
                 }
                 Cmd::Shutdown => {
                     should_exit = true;
@@ -614,7 +614,7 @@ fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>)
             break;
         }
         state.prune_stale_incrs();
-        let _ = state.conn.flush();
+        state.conn.flush().ok();
         let mut pfds = [
             libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
@@ -635,8 +635,8 @@ fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>)
         }
     }
     state.save_targets_on_exit();
-    let _ = state.conn.destroy_window(state.window);
-    let _ = state.conn.flush();
+    state.conn.destroy_window(state.window).ok();
+    state.conn.flush().ok();
 }
 
 /// Live X11 clipboard backend owning a private `x11rb` connection on a background `poll(2)`
@@ -660,10 +660,10 @@ impl X11Board {
             .spawn(move || {
                 let _signal = SignalOnDrop(done_signal);
                 let Some(state) = X11State::connect() else {
-                    let _ = ready_tx.send(false);
+                    ready_tx.send(false).ok();
                     return;
                 };
-                let _ = ready_tx.send(true);
+                ready_tx.send(true).ok();
                 run_loop(state, rx, wake_bg);
             })
             .ok()?;

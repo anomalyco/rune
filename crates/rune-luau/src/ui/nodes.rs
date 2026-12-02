@@ -196,8 +196,8 @@ unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children
         let (box_fn, text_content, rich) = match base {
             Base::Box(f, _) => (Some(f), None, None),
             Base::Text(s) => (None, Some(s), None),
-            // SAFETY: `items` is a validated table slot on `state`'s stack.
             Base::Rich(items) => {
+                // SAFETY: `items` is a validated table slot on `state`'s stack.
                 let (s, r) = unsafe { super::rich::read_segments(state, items, env) }?;
                 (None, Some(s), Some(r))
             }

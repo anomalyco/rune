@@ -223,7 +223,7 @@ impl WlState {
         while i < self.writers.len() {
             if self.writers[i].done.is_done() {
                 if let Some(thread) = self.writers.swap_remove(i).thread {
-                    let _ = thread.join();
+                    thread.join().ok();
                 }
             } else {
                 i += 1;
@@ -533,7 +533,7 @@ fn read_offer_bytes(queue: &mut EventQueue<WlState>, state: &mut WlState, mime: 
     if let Some(owned) = &state.owned {
         return owned.offer.resolve(mime).filter(|b| b.len() <= max_bytes);
     }
-    let _ = queue.roundtrip(state);
+    queue.roundtrip(state).ok();
     let (read_fd, write_fd) = make_pipe()?;
     {
         let (offer, mimes) = state.current_offer()?;
@@ -569,29 +569,29 @@ pub(super) fn run_loop(
             match cmd {
                 Cmd::WriteOffer { offer, secret, reply } => {
                     let res = state.write_offer(offer, secret, &qh);
-                    let _ = queue.flush();
-                    let _ = reply.send(res);
+                    queue.flush().ok();
+                    reply.send(res).ok();
                 }
                 Cmd::AvailableFormats { reply } => {
                     let formats = if let Some(owned) = &state.owned {
                         owned.offer.format_names()
                     } else {
-                        let _ = queue.roundtrip(&mut state);
+                        queue.roundtrip(&mut state).ok();
                         state
                             .current_offer()
                             .map(|(_, m)| normalize_offered_types(m.iter().cloned()))
                             .unwrap_or_default()
                     };
-                    let _ = reply.send(formats);
+                    reply.send(formats).ok();
                 }
                 Cmd::ReadFormat { mime, max_bytes, reply } => {
                     let bytes = read_offer_bytes(&mut queue, &mut state, &mime, max_bytes);
-                    let _ = reply.send(bytes);
+                    reply.send(bytes).ok();
                 }
                 Cmd::Clear { reply } => {
                     state.clear();
-                    let _ = queue.flush();
-                    let _ = reply.send(Ok(()));
+                    queue.flush().ok();
+                    reply.send(Ok(())).ok();
                 }
                 Cmd::Shutdown => {
                     should_exit = true;
@@ -645,6 +645,6 @@ pub(super) fn run_loop(
         }
     }
     state.teardown();
-    let _ = queue.flush();
+    queue.flush().ok();
 }
 

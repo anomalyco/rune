@@ -150,9 +150,11 @@ impl DragDevice {
     pub(crate) fn matches(&self, device: &wgpu::Device) -> bool {
         let Some((d3d12, _)) = d3d12_device_luid(device) else { return false };
         let same_d3d12 = d3d12.as_raw() as usize == self.d3d12_raw;
-        // SAFETY: plain status queries on live COM devices and DXGI factory.
+        // SAFETY: plain status query on the live D3D12 COM device.
         let d3d12_ok = same_d3d12 && unsafe { d3d12.GetDeviceRemovedReason() }.is_ok();
+        // SAFETY: plain status query on the live D3D11 COM device.
         let d3d11_ok = d3d12_ok && unsafe { self.d3d11.device.GetDeviceRemovedReason() }.is_ok();
+        // SAFETY: plain status query on the live DXGI factory.
         let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() }.as_bool();
         drag_device_usable(same_d3d12, d3d12_ok, d3d11_ok, factory_current)
     }
@@ -233,6 +235,7 @@ impl DragDevice {
                 let _ = ResetEvent(self.fence_event);
             },
             |target| {
+                // SAFETY: `self.release.d3d11` and `self.fence_event` stay alive for the synchronous wait.
                 unsafe {
                     self.release
                         .d3d11

@@ -380,8 +380,8 @@ fn headless_gpu_offscreen_and_async_spawn_native_capture_real_rendered_pixels() 
     drop(guard);
 
     // Wait briefly until both replies arrive on the channel (they are sent sequentially by the worker).
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while rt.state.results.len() < 2 && std::time::Instant::now() < deadline {
+    let deadline = crate::time::now() + Duration::from_secs(2);
+    while rt.state.results.len() < 2 && crate::time::now() < deadline {
         if client.receive_core(rt.core_mut()) {
             rt.frame(1.0 / 60.0);
         } else {

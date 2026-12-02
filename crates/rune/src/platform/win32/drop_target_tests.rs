@@ -342,6 +342,7 @@ fn drop_target_forwards_to_helper_applies_descriptions_and_respects_effects() {
 
     // 3. DragOver with Shift returns DROPEFFECT_MOVE, forwards to helper, and emits MoveWith(shift).
     let mut eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.DragOver(MK_SHIFT, POINTL { x: 14, y: 24 }, &mut eff).unwrap();
     }
@@ -356,6 +357,7 @@ fn drop_target_forwards_to_helper_applies_descriptions_and_respects_effects() {
 
     // 4. Stationary identical DragOver does not push duplicate MoveWith steps.
     let mut eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.DragOver(MK_SHIFT, POINTL { x: 14, y: 24 }, &mut eff).unwrap();
     }
@@ -364,6 +366,7 @@ fn drop_target_forwards_to_helper_applies_descriptions_and_respects_effects() {
 
     // 5. If source forbids Move, Move feedback is constrained to DROPEFFECT_NONE.
     let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.DragOver(MK_SHIFT, POINTL { x: 14, y: 24 }, &mut eff).unwrap();
     }
@@ -374,6 +377,7 @@ fn drop_target_forwards_to_helper_applies_descriptions_and_respects_effects() {
     // 6. Drop returns DROPEFFECT_MOVE, calls helper.Drop, clears CFSTR_DROPDESCRIPTION afterward,
     // and delivers DropWith carrying DragOperation::Move.
     let mut eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.Drop(&data, MK_SHIFT, POINTL { x: 14, y: 24 }, &mut eff).unwrap();
     }
@@ -410,6 +414,7 @@ fn drag_leave_clears_description_before_notifying_helper_and_refused_drop_leaves
     let data = make_data_object(&["doc.pdf"]);
 
     let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 5, y: 5 }, &mut eff).unwrap();
     }
@@ -418,6 +423,7 @@ fn drag_leave_clears_description_before_notifying_helper_and_refused_drop_leaves
     set_feedback_hwnd(key, Some(&fb));
 
     // DragLeave must clear CFSTR_DROPDESCRIPTION (DROPIMAGE_INVALID) before calling helper.DragLeave.
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe { target.DragLeave().unwrap(); }
     assert_eq!(
         calls.borrow().last(),
@@ -429,12 +435,14 @@ fn drag_leave_clears_description_before_notifying_helper_and_refused_drop_leaves
 
     // Second drag: app refuses drop (DropFeedback::none()); Drop returns DROPEFFECT_NONE and pushes Leave.
     let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 8, y: 9 }, &mut eff).unwrap();
     }
     let _ = take_hwnd(key);
     set_feedback_hwnd(key, Some(&DropFeedback::none()));
     let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 8, y: 9 }, &mut eff).unwrap();
     }
@@ -456,11 +464,13 @@ fn non_file_and_muted_drags_still_forward_none_to_helper_so_drag_image_persists(
     let empty = make_data_object(&[]);
 
     let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.DragEnter(&empty, MODIFIERKEYS_FLAGS(0), POINTL { x: 1, y: 2 }, &mut eff).unwrap();
     }
     assert_eq!(eff, DROPEFFECT_NONE);
     let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM calls on our live `IDropTarget` implementation.
     unsafe {
         target.DragOver(MODIFIERKEYS_FLAGS(0), POINTL { x: 3, y: 4 }, &mut eff).unwrap();
         target.DragLeave().unwrap();
@@ -481,6 +491,7 @@ fn non_file_and_muted_drags_still_forward_none_to_helper_so_drag_image_persists(
     let files = make_data_object(&["self.png"]);
     mute(true);
     let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM calls on our live `IDropTarget` implementation.
     unsafe {
         target.DragEnter(&files, MODIFIERKEYS_FLAGS(0), POINTL { x: 7, y: 8 }, &mut eff).unwrap();
         target.DragLeave().unwrap();
@@ -542,6 +553,7 @@ fn consecutive_drag_enter_without_leave_cleans_up_prior_description_and_helper()
     let data2 = make_data_object(&["second.txt"]);
 
     let mut eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.DragEnter(&data1, MODIFIERKEYS_FLAGS(0), POINTL { x: 1, y: 2 }, &mut eff).unwrap();
     }
@@ -552,6 +564,7 @@ fn consecutive_drag_enter_without_leave_cleans_up_prior_description_and_helper()
     // Second DragEnter without DragLeave must clear data1's description, notify helper.DragLeave,
     // emit Leave for first.txt, and then enter cleanly with second.txt.
     let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
     unsafe {
         target.DragEnter(&data2, MODIFIERKEYS_FLAGS(0), POINTL { x: 8, y: 9 }, &mut eff).unwrap();
     }
@@ -617,16 +630,19 @@ fn drop_target_com_methods_contain_panics_and_write_dropeffect_none() {
         assert_eq!(eff, DROPEFFECT_NONE, "panicking DragEnter must overwrite effect with DROPEFFECT_NONE");
 
         let mut eff = DROPEFFECT_COPY;
+        // SAFETY: in-process COM call through the generated extern "system" vtable shim.
         unsafe {
             assert!(target.DragOver(MODIFIERKEYS_FLAGS(0), POINTL { x: 6, y: 7 }, &mut eff).is_ok());
         }
         assert_eq!(eff, DROPEFFECT_NONE, "panicking DragOver must overwrite effect with DROPEFFECT_NONE");
 
+        // SAFETY: in-process COM call through the generated extern "system" vtable shim.
         unsafe {
             assert!(target.DragLeave().is_ok());
         }
 
         let mut eff = DROPEFFECT_COPY;
+        // SAFETY: in-process COM call through the generated extern "system" vtable shim.
         unsafe {
             assert!(target.Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 6, y: 7 }, &mut eff).is_ok());
         }

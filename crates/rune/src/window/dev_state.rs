@@ -83,7 +83,7 @@ pub(crate) fn take_snapshot_file(path: &Path) -> HashMap<String, Vec<u8>> {
     let read_res = file
         .take((DESKTOP_MAX_FILE_BYTES as u64) + 1)
         .read_to_end(&mut buf);
-    let _ = std::fs::remove_file(path);
+    std::fs::remove_file(path).ok();
     if read_res.is_err() || buf.len() > DESKTOP_MAX_FILE_BYTES {
         return HashMap::new();
     }
@@ -98,7 +98,7 @@ pub(crate) fn take_snapshot_file(path: &Path) -> HashMap<String, Vec<u8>> {
 /// returns `false`. I/O errors are swallowed and reported as `false`.
 pub(crate) fn write_snapshot_file(path: &Path, entries: &[(&str, &[u8])]) -> bool {
     let Some(encoded) = encode_desktop_bundle(entries) else {
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).ok();
         return false;
     };
     atomic_write(path, &encoded).is_ok()
@@ -122,11 +122,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Ok(())
     })();
     if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&temp);
+        std::fs::remove_file(&temp).ok();
         return Err(err);
     }
     if let Err(err) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
+        std::fs::remove_file(&temp).ok();
         return Err(err);
     }
     Ok(())
@@ -180,7 +180,7 @@ impl DevStateBridge {
                         .collect();
                     let ok = write_snapshot_file(&path, &refs);
                     if let Some(ack) = job.ack {
-                        let _ = ack.send(ok);
+                        ack.send(ok).ok();
                     }
                 }
             })
@@ -225,7 +225,7 @@ impl DevStateBridge {
                 // Writer thread already exited; ack channel drops cleanly.
             }
         } else if let Some(ack) = ack {
-            let _ = ack.send(false);
+            ack.send(false).ok();
         }
     }
 
@@ -241,7 +241,7 @@ impl DevStateBridge {
     pub(crate) fn shutdown(&mut self) {
         self.writer_tx = None;
         if let Some(handle) = self.writer_thread.take() {
-            let _ = handle.join();
+            handle.join().ok();
         }
     }
 }
@@ -256,13 +256,13 @@ fn spawn_control_client(
     addr: SocketAddr,
     wake: Arc<dyn Fn(SaveTrigger) -> bool + Send + Sync>,
 ) {
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("rune-dev-state-ctl".into())
         .spawn(move || {
             let Ok(stream) = TcpStream::connect_timeout(&addr, SAVE_TIMEOUT) else {
                 return;
             };
-            let _ = stream.set_nodelay(true);
+            stream.set_nodelay(true).ok();
             let Ok(mut writer) = stream.try_clone() else {
                 return;
             };
@@ -286,7 +286,8 @@ fn spawn_control_client(
                     }
                 }
             }
-        });
+        })
+        .ok();
 }
 
 #[cfg(unix)]
@@ -363,7 +364,7 @@ mod unix_sigterm {
             return;
         }
 
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("rune-dev-state-sig".into())
             .spawn(move || {
                 let mut byte = 0u8;
@@ -378,16 +379,17 @@ mod unix_sigterm {
                         break;
                     }
                 }
-                // SAFETY: `read_fd` is no longer needed; keep `write_fd` valid if another thread
-                // raced with signal delivery, then clear the static.
                 let w = SIGTERM_PIPE_WRITE.swap(-1, Ordering::AcqRel);
+                // SAFETY: `read_fd` is no longer needed and `w` (if non-negative) was uniquely
+                // taken from `SIGTERM_PIPE_WRITE`.
                 unsafe {
                     let _ = libc::close(read_fd);
                     if w >= 0 {
                         let _ = libc::close(w);
                     }
                 }
-            });
+            })
+            .ok();
     }
 }
 

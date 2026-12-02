@@ -7,7 +7,7 @@
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use x11rb::connection::{Connection, RequestConnection};
@@ -82,7 +82,7 @@ pub(super) fn acquire_timestamp(conn: &RustConnection, window: u32, prop: u32) -
     if conn.flush().is_err() {
         return x11rb::CURRENT_TIME;
     }
-    let deadline = Instant::now() + Duration::from_millis(100);
+    let deadline = crate::time::now() + Duration::from_millis(100);
     let fd = conn.stream().as_raw_fd();
     loop {
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -93,7 +93,7 @@ pub(super) fn acquire_timestamp(conn: &RustConnection, window: u32, prop: u32) -
                 return pn.time;
             }
         }
-        let rem = deadline.saturating_duration_since(Instant::now());
+        let rem = deadline.saturating_duration_since(crate::time::now());
         if rem.is_zero() {
             return x11rb::CURRENT_TIME;
         }
@@ -182,8 +182,8 @@ pub(super) fn ungrab_winit_pointer(window: &winit::window::Window) {
             if let Ok(xcb) = unsafe {
                 x11rb::xcb_ffi::XCBConnection::from_raw_xcb_connection(conn_ptr.as_ptr(), false)
             } {
-                let _ = xcb.ungrab_pointer(x11rb::CURRENT_TIME);
-                let _ = xcb.sync();
+                xcb.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+                xcb.sync().ok();
             }
         }
         _ => {}
@@ -305,13 +305,13 @@ pub(super) struct SessionSetup {
 }
 
 pub(super) fn cleanup_setup(setup: SessionSetup) {
-    let _ = setup.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-    let _ = setup.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+    setup.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+    setup.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
     if let Some(icon) = setup.icon_window {
         icon.destroy(&setup.conn);
     }
-    let _ = setup.conn.destroy_window(setup.source_window);
-    let _ = setup.conn.flush();
+    setup.conn.destroy_window(setup.source_window).ok();
+    setup.conn.flush().ok();
 }
 
 pub(super) fn setup_session(
@@ -372,29 +372,29 @@ pub(super) fn setup_session(
 
     // Write XdndTypeList, XdndActionList, and XdndActionDescription onto source_window.
     let type_atoms: Vec<u32> = offers.iter().map(|(a, _)| *a).collect();
-    let _ = conn.change_property32(
+    conn.change_property32(
         PropMode::REPLACE,
         source_window,
         atoms.type_list,
         AtomEnum::ATOM,
         &type_atoms,
-    );
+    ).ok();
     let (action_atoms, action_desc) = XdndAction::action_list(offered_ops, &atoms);
     if !action_atoms.is_empty() {
-        let _ = conn.change_property32(
+        conn.change_property32(
             PropMode::REPLACE,
             source_window,
             atoms.action_list,
             AtomEnum::ATOM,
             &action_atoms,
-        );
-        let _ = conn.change_property8(
+        ).ok();
+        conn.change_property8(
             PropMode::REPLACE,
             source_window,
             atoms.action_description,
             AtomEnum::STRING,
             &action_desc,
-        );
+        ).ok();
     }
 
     let timestamp = acquire_timestamp(&conn, source_window, atoms.timestamp);
@@ -403,8 +403,8 @@ pub(super) fn setup_session(
     conn.set_selection_owner(source_window, atoms.selection, timestamp).ok()?;
     let owner = conn.get_selection_owner(atoms.selection).ok()?.reply().ok()?.owner;
     if owner != source_window {
-        let _ = conn.destroy_window(source_window);
-        let _ = conn.flush();
+        conn.destroy_window(source_window).ok();
+        conn.flush().ok();
         return None;
     }
 
@@ -427,27 +427,27 @@ pub(super) fn setup_session(
         .reply()
         .ok()?;
     if grab.status != GrabStatus::SUCCESS {
-        let _ = conn.destroy_window(source_window);
-        let _ = conn.flush();
+        conn.destroy_window(source_window).ok();
+        conn.flush().ok();
         return None;
     }
 
     // Best-effort keyboard grab for Escape cancellation and modifier updates.
-    let _ = conn.grab_keyboard(
+    conn.grab_keyboard(
         false,
         source_window,
         x11rb::CURRENT_TIME,
         GrabMode::ASYNC,
         GrabMode::ASYNC,
-    );
+    ).ok();
 
     // Confirm primary button is still pressed; if already released during handoff, cancel cleanly.
     let ptr = conn.query_pointer(root).ok()?.reply().ok()?;
     if !ptr.mask.contains(KeyButMask::BUTTON1) {
-        let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
-        let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-        let _ = conn.destroy_window(source_window);
-        let _ = conn.flush();
+        conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+        conn.destroy_window(source_window).ok();
+        conn.flush().ok();
         return None;
     }
 
@@ -456,7 +456,7 @@ pub(super) fn setup_session(
         DragIconWindow::create(&conn, screen_index, img, ptr.root_x, ptr.root_y)
     });
     let max_direct_bytes = (conn.maximum_request_bytes() / 4).clamp(4096, 262_144);
-    let _ = conn.flush();
+    conn.flush().ok();
 
     Some(SessionSetup {
         conn,

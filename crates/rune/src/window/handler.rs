@@ -102,7 +102,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 if let Some(bridge) = this.dev_state.as_mut() {
                     bridge.enqueue_save(entries, ack);
                 } else if let Some(ack) = ack {
-                    let _ = ack.send(false);
+                    ack.send(false).ok();
                 }
                 return;
             }

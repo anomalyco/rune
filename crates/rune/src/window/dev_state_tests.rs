@@ -19,7 +19,7 @@ fn temp_state_path(label: &str) -> PathBuf {
         std::process::id(),
         label
     ));
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok();
     dir.join("dev-state.bin")
 }
 
@@ -27,7 +27,7 @@ struct CleanupDir(PathBuf);
 
 impl Drop for CleanupDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        std::fs::remove_dir_all(&self.0).ok();
     }
 }
 

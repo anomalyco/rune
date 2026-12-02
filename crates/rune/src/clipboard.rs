@@ -580,12 +580,12 @@ impl Core {
                         self.last_own_revision = rev;
                         self.own_pills = None;
                         if let Some(n) = notice { self.active_lost = Some((rev, n)); }
-                        let _ = reply.send(Ok(()));
+                        reply.send(Ok(())).ok();
                     }
                     Err(e) => {
                         if let Some(n) = notice { n.fire(); }
                         offer.fire_lost();
-                        let _ = reply.send(Err(CopyError::Failed(e)));
+                        reply.send(Err(CopyError::Failed(e))).ok();
                     }
                 }
             }
@@ -599,13 +599,13 @@ impl Core {
                 if reply.send(Reply::Formats { id, formats: cb.available_formats() }).is_ok() { wake(); }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Request::FormatsDirect { reply } => { let _ = reply.send(cb.available_formats()); }
+            Request::FormatsDirect { reply } => { reply.send(cb.available_formats()).ok(); }
             #[cfg(not(target_arch = "wasm32"))]
             Request::ReadFormat { id, mime, reply, wake } => {
                 if reply.send(Reply::FormatData { id, data: cb.read_format(&mime) }).is_ok() { wake(); }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Request::ReadFormatDirect { mime, reply } => { let _ = reply.send(cb.read_format(&mime)); }
+            Request::ReadFormatDirect { mime, reply } => { reply.send(cb.read_format(&mime)).ok(); }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Shutdown => self.fire_active_lost(),
         }

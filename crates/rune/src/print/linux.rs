@@ -182,7 +182,7 @@ pub(super) mod live {
                     PrintError::Failed(format!("failed to create temporary print PDF: {e}"))
                 })?;
             if let Err(e) = file.write_all(bytes).and_then(|()| file.seek(SeekFrom::Start(0))) {
-                let _ = std::fs::remove_file(&path);
+                std::fs::remove_file(&path).ok();
                 return Err(PrintError::Failed(format!("failed to write temporary print PDF: {e}")));
             }
             Ok(Self { path, file })
@@ -191,7 +191,7 @@ pub(super) mod live {
 
     impl Drop for TempPdfFile {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+            std::fs::remove_file(&self.path).ok();
         }
     }
 

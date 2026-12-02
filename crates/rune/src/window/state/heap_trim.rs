@@ -289,7 +289,9 @@ mod glibc {
     fn resolve_glibc_trim() -> Option<MallocTrimFn> {
         // SAFETY: `malloc_trim`, `mallinfo2`, and `mallinfo` match glibc `<malloc.h>` ABI.
         let trim_fn: MallocTrimFn = unsafe { dlsym_default(c"malloc_trim")? };
-        let probed = if let Some(info2) = unsafe { dlsym_default::<Mallinfo2Fn>(c"mallinfo2") } {
+        // SAFETY: `mallinfo2` matches glibc `<malloc.h>` ABI.
+        let info2 = unsafe { dlsym_default::<Mallinfo2Fn>(c"mallinfo2") };
+        let probed = if let Some(info2) = info2 {
             probe_glibc_used(
                 usize::MAX,
                 || {
@@ -306,7 +308,10 @@ mod glibc {
                     unsafe { std::alloc::dealloc(ptr, layout) };
                 },
             )
-        } else if let Some(info1) = unsafe { dlsym_default::<MallinfoFn>(c"mallinfo") } {
+        } else if let Some(info1) = {
+            // SAFETY: `mallinfo` matches glibc `<malloc.h>` ABI.
+            unsafe { dlsym_default::<MallinfoFn>(c"mallinfo") }
+        } {
             probe_glibc_used(
                 u32::MAX as usize,
                 || {

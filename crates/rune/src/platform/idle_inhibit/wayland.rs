@@ -55,7 +55,7 @@ impl WaylandGuard {
             .create_idle_inhibitor(&surface)
             .ok_or("compositor does not advertise zwp_idle_inhibit_manager_v1")?;
         // Neither create_inhibitor nor destroy is double-buffered surface state; flush now.
-        let _ = globals.conn().flush();
+        globals.conn().flush().ok();
         Ok(Self { globals, _surface: surface, inhibitor: Some(inhibitor) })
     }
 }
@@ -64,7 +64,7 @@ impl Drop for WaylandGuard {
     fn drop(&mut self) {
         if let Some(inhibitor) = self.inhibitor.take() {
             inhibitor.destroy();
-            let _ = self.globals.conn().flush();
+            self.globals.conn().flush().ok();
         }
     }
 }

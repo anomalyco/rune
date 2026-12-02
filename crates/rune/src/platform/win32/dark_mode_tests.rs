@@ -278,7 +278,10 @@ fn real_uxtheme_system_theme_query_bypasses_forced_menu_mode() {
     }) else {
         return;
     };
-    let should_apps_use_dark_mode = || unsafe { should_apps_use_dark_mode() != 0 };
+    let should_apps_use_dark_mode = || {
+        // SAFETY: ordinal 132 (`ShouldAppsUseDarkMode`) takes no arguments and returns a `u8` bool.
+        unsafe { should_apps_use_dark_mode() != 0 }
+    };
 
     struct RestoreSystem;
     impl Drop for RestoreSystem {

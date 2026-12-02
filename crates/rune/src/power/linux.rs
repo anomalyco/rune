@@ -89,7 +89,7 @@ async fn watch(emit: PowerEmit, stop_rx: async_channel::Receiver<()>) {
 
     loop {
         let next = async {
-            let _ = stop_rx.recv().await;
+            stop_rx.recv().await.ok();
             Next::Stop
         }
         .or(async { Next::Sleep(sleep_signals.next().await) })

@@ -195,7 +195,7 @@ mod imp {
                 }
             }
             if disengage && let Some(tx) = sender() {
-                let _ = tx.try_send(Cmd::UnInhibit);
+                tx.try_send(Cmd::UnInhibit).ok();
             }
         }
     }
