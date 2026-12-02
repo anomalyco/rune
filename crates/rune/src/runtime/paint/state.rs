@@ -68,9 +68,6 @@ pub(crate) struct PaintState {
     /// For nodes inside a turned layer: `(unturned_rect_pt, unturned_clip_px)`. Empty unless a
     /// node turns.
     pub(in crate::runtime) unturned_drawn: Vec<([f32; 4], [f32; 4])>,
-    /// Per-node inherited `prop::OFFSET` rigid target delta (points) on this frame. Empty unless
-    /// an offset node changed target this frame.
-    pub(in crate::runtime) rigid_delta: Vec<[f32; 2]>,
     /// Growth rows whose contents draw lifted this frame (`GrowTrack::hide_above`): index, points.
     pub(super) row_lifts: Vec<(usize, f32)>,
     /// Only nonempty when retained exit nodes or matched flights make storage order differ
@@ -182,7 +179,6 @@ impl PaintState {
             keep: Default::default(),
             turn_scratch: Vec::new(),
             unturned_drawn: Vec::new(),
-            rigid_delta: Vec::new(),
             row_lifts: Vec::new(),
             layer_paint_order: Vec::new(),
             lifted_anchors: Vec::new(),
@@ -244,7 +240,6 @@ impl PaintState {
         shrink_vec(&mut self.seen, nf);
         shrink_vec(&mut self.turn_scratch, 16);
         shrink_vec(&mut self.unturned_drawn, 16);
-        shrink_vec(&mut self.rigid_delta, 16);
         shrink_vec(&mut self.row_lifts, 16);
         shrink_vec(&mut self.layer_paint_order, 32);
         shrink_vec(&mut self.lifted_anchors, 16);

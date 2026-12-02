@@ -353,6 +353,8 @@ impl timer_wake::FrameState {
             if node_text_changed && has_inline_boxes {
                 super::super::commit::inline::place_inline_children_live(taffy, text, nodes, scene, i, scale);
             }
+            let snap_off = nodes[i].cold.get().is_some_and(|c| c.live.iter().any(|b| b.property == crate::live::Property::Offset))
+                && super::super::commit::apply::should_snap_offset(nodes, i);
             let node = &mut nodes[i];
             let Some(cold) = node.cold.get_mut_if_some() else { continue };
             for bound in &mut cold.live {
@@ -427,7 +429,11 @@ impl timer_wake::FrameState {
                     ),
                     Property::Offset => apply(
                         scene, node.id, prop::OFFSET, enter, leave,
-                        |b| { let [x, y] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(x, y) }, op,
+                        |b| {
+                            let [x, y] = <[f32; 2]>::decode(b);
+                            let v = rune_motion::Vec2::new(x, y);
+                            if snap_off { super::super::commit::apply::snap_offset_vec(v, scale) } else { v }
+                        }, op,
                         |_, _| false,
                     ),
                     Property::Trim => apply(

@@ -154,15 +154,14 @@ fn spring_offset_glide_never_jumps_at_start_or_settle() {
     fn view(offset: &f32, _: &mut Cx<f32>) -> El {
         el().size(80.0, 80.0).child(
             el().size(10.0, 10.0)
-                .absolute(1.2, 1.2)
+                .absolute(1.6, 1.6)
                 .offset(0.0, *offset)
                 .offset_motion(Spring::new(0.4, 0.0))
                 .fill(Color::WHITE),
         )
     }
 
-    // 1.2 * 2.0 = 2.4 px, 10.2 * 2.0 = 20.4 px: round(2.4 + 20.4) = 23 != round(2.4) + round(20.4) = 22.
-    // Both start and settle must be continuous with zero 1 px jump.
+    // Whole-pixel offset targets keep start, flight, and settle continuous across fractional scales.
     for scale in [1.25f32, 1.375, 2.0] {
         let mut rt = Runtime::new(0.0f32, view, (80.0, 80.0), Env::new(true, scale));
         rt.frame(0.0);
@@ -187,16 +186,21 @@ fn spring_offset_glide_never_jumps_at_start_or_settle() {
 }
 
 #[test]
-fn offset_node_inside_scroll_matches_fresh_paint_under_paint_keep() {
+fn fixed_offset_inside_scroll_keeps_constant_gap_to_siblings_and_paint_keep_parity() {
+    // Regression for Opus P1 #1: a static `El::offset(0, -3)` (e.g. chevron nudge) inside a
+    // scrolling list must keep an invariant device-pixel gap to its un-offset sibling across
+    // fractional scroll steps and preserve PaintKeep shift-copy parity.
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
             .size(200.0, 160.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .children((0..16).map(|i| {
-                let mut r = el().key(format!("row-{i}")).size(180.0, 24.0).fill(Color::BLACK);
+                let mut r = el().key(format!("row-{i}")).size(180.0, 24.0);
                 if i == 2 {
-                    r = r.offset(0.0, 3.3).offset_motion(Anim::INSTANT).child(icon(&QUOTE_ICON, 16.0).color(Color::WHITE));
+                    r = r
+                        .child(el().key("sib").absolute(0.0, 4.0).size(20.0, 16.0).fill(Color::BLACK.alpha(0.6)))
+                        .child(el().key("nudged").absolute(30.0, 4.0).size(20.0, 16.0).offset(0.0, -3.0).fill(Color::BLACK.alpha(0.8)));
                 }
                 r
             }))
@@ -205,10 +209,127 @@ fn offset_node_inside_scroll_matches_fresh_paint_under_paint_keep() {
     for scale in [1.25f32, 1.375, 1.75] {
         let mut rt = Runtime::new((), view, (200.0, 160.0), Env::new(true, scale));
         rt.frame(0.0);
-        for _ in 0..15 {
+        let gap = |rt: &Runtime<()>| {
+            let sib = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.6).abs() < 0.02).unwrap();
+            let nudged = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.8).abs() < 0.02).unwrap();
+            nudged.rect[1] - sib.rect[1]
+        };
+        let gap0 = gap(&rt);
+        for step in 1..=20 {
             rt.wheel(100.0, 80.0, -0.37);
             rt.frame(1.0 / 60.0);
+            assert_eq!(gap(&rt), gap0, "scale={scale} step={step}: nudged sibling gap drifted");
         }
-        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep shift mismatch on offset row in scroll");
+        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep shift mismatch");
     }
+}
+
+#[test]
+fn horizontal_offset_preserves_vertical_centring_in_track() {
+    // Regression for Opus P2 #5: offsetting a switch knob horizontally must not break vertical
+    // centring inside its painted track at fractional scales.
+    fn view(dx: &f32, _: &mut Cx<f32>) -> El {
+        let knob = el().size(16.0, 16.0).absolute(2.0, 2.0).offset(*dx, 0.0).fill(Color::WHITE);
+        el().size(80.0, 60.0).child(el().size(44.0, 20.0).absolute(3.0, 11.25).fill(Color::BLACK).child(knob))
+    }
+
+    for scale in [1.25f32, 1.375, 1.75] {
+        let mut rt = Runtime::new(0.0f32, view, (80.0, 60.0), Env::new(true, scale));
+        rt.frame(0.0);
+        for dx in [0.0f32, 18.0, 18.3, 0.0] {
+            rt.state = dx;
+            rt.invalidate();
+            for _ in 0..80 { rt.frame(1.0 / 120.0); }
+            let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).map(|i| i.rect).collect();
+            let (track, knob) = (rects[0], rects[1]);
+            let above = knob[1] - track[1];
+            let below = (track[1] + track[3]) - (knob[1] + knob[3]);
+            assert_eq!(above, below, "scale={scale} dx={dx}: vertical centring broke ({above} vs {below})");
+        }
+    }
+}
+
+#[test]
+fn idle_offset_copied_by_paint_keep_over_120_frames_reverses_without_jump() {
+    // Regression for Opus P1 #2 & Neon #1: a static offset subtree copied by PaintKeep for >120
+    // frames in release mode (force_copy) must reverse cleanly with 0 px jump on Frame 1.
+    struct S { off: f32, tick: u32 }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        el().size(120.0, 80.0)
+            .child(el().key("card").size(20.0, 10.0).absolute(1.15, 1.15).offset(0.0, s.off).offset_motion(Spring::new(0.4, 0.0)).fill(Color::BLACK))
+            .child(el().key("pulse").size(10.0, 10.0).absolute(80.0, 10.0).fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK }))
+    }
+
+    let mut rt = Runtime::new(S { off: 10.2, tick: 0 }, view, (120.0, 80.0), Env::new(true, 1.25));
+    rt.paint.keep.force_copy = true;
+    rt.frame(0.0);
+    for t in 1..=150 {
+        rt.state.tick = t;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+    }
+    let y_of = |rt: &Runtime<S>| rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.rect[2] > 20.0).unwrap().rect[1];
+    let before = y_of(&rt);
+    rt.state.off = 0.0;
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    let after1 = y_of(&rt);
+    assert!((after1 - before).abs() < 0.3, "start jumped after 150 copied frames: {before} -> {after1}");
+}
+
+#[test]
+fn concurrent_frame_resize_and_offset_glide_never_jumps() {
+    // Regression for Opus P2 #3 & Neon #3: starting a height change and offset glide on the same
+    // frame must not jump either edge on Frame 1.
+    struct S { h: f32, off: f32 }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        el().size(80.0, 80.0).child(
+            el().size(10.0, s.h)
+                .absolute(1.15, 1.15)
+                .offset(0.0, s.off)
+                .offset_motion(Spring::new(0.4, 0.0))
+                .fill(Color::WHITE),
+        )
+    }
+
+    let mut rt = Runtime::new(S { h: 10.0, off: 0.0 }, view, (80.0, 80.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let bot = |rt: &Runtime<S>| {
+        let r = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect;
+        r[1] + r[3]
+    };
+    let b0 = bot(&rt);
+    rt.state = S { h: 10.2, off: 10.2 };
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    let b1 = bot(&rt);
+    assert!((b1 - b0).abs() < 0.4, "concurrent frame+offset jumped on frame 1: {b0} -> {b1}");
+}
+
+#[test]
+fn anchored_overlay_with_animating_offset_does_not_jump_on_start() {
+    // Regression for Neon #4: an anchored overlay starting an `El::offset` spring must not
+    // jump 1 px on Frame 1.
+    fn view(off: &f32, _: &mut Cx<f32>) -> El {
+        el().size(200.0, 200.0)
+            .child(el().key("anchor").absolute(20.0, 20.15).size(60.0, 20.0))
+            .child(
+                el().key("pop")
+                    .size(40.0, 20.0)
+                    .fill(Color::BLACK)
+                    .offset(0.0, *off)
+                    .offset_motion(Spring::new(0.4, 0.0))
+                    .anchored("anchor", Side::Bottom, Align::Start, 4.0),
+            )
+    }
+
+    let mut rt = Runtime::new(0.0f32, view, (200.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let y_of = |rt: &Runtime<f32>| rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect[1];
+    let y0 = y_of(&rt);
+    rt.state = 10.2;
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    let y1 = y_of(&rt);
+    assert!((y1 - y0).abs() < 0.4, "anchored overlay offset spring jumped on frame 1: {y0} -> {y1}");
 }
