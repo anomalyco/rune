@@ -6,9 +6,19 @@
 //! Callers normally reach these types through `rune`, which re-exports them.
 
 mod buffer;
+pub(crate) mod input;
 #[cfg(target_os = "linux")]
 mod linux;
 mod machine;
+
+pub use input::AudioInputCallback;
+pub use input::AudioInputConfig;
+pub use input::AudioInputDevice;
+pub use input::AudioInputError;
+pub use input::AudioInputFeeder;
+pub use input::AudioInputState;
+pub use input::AudioInputStream;
+pub use input::list_audio_input_devices;
 mod silent;
 #[cfg(not(target_os = "linux"))]
 mod unsupported;

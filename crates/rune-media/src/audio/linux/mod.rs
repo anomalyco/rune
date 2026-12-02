@@ -37,7 +37,7 @@ pub(super) fn open_with(
 
 /// Lazily loads `soname` with `RTLD_LAZY | RTLD_LOCAL` for the lifetime of the process (never
 /// `dlclose`d).
-pub(super) fn dlopen_library(soname: &CStr) -> Result<*mut c_void, String> {
+pub(in crate::audio) fn dlopen_library(soname: &CStr) -> Result<*mut c_void, String> {
     // SAFETY: `soname` is a NUL-terminated C string; `RTLD_LAZY | RTLD_LOCAL` keeps loaded
     // symbols out of the global namespace.
     let handle = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
@@ -52,7 +52,7 @@ pub(super) fn dlopen_library(soname: &CStr) -> Result<*mut c_void, String> {
 /// # Safety
 /// `handle` must be a non-null handle returned by [`dlopen_library`], and `F` must match the
 /// exact C ABI signature of `symbol`.
-pub(super) unsafe fn dlsym_fn<F: Copy>(handle: *mut c_void, symbol: &CStr) -> Result<F, String> {
+pub(in crate::audio) unsafe fn dlsym_fn<F: Copy>(handle: *mut c_void, symbol: &CStr) -> Result<F, String> {
     debug_assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
     // SAFETY: `handle` is valid for the lifetime of the process and `symbol` is NUL-terminated.
     let ptr = unsafe { libc::dlsym(handle, symbol.as_ptr()) };
@@ -80,7 +80,7 @@ pub(super) unsafe fn dlsym_opt<F: Copy>(handle: *mut c_void, symbol: &CStr) -> O
 
 /// Strips interior NUL bytes from `input` so it can be passed to C APIs safely, falling back to
 /// `fallback` when empty.
-pub(super) fn sanitize_c_string(input: &str, fallback: &str) -> CString {
+pub(in crate::audio) fn sanitize_c_string(input: &str, fallback: &str) -> CString {
     let cleaned: Vec<u8> = input.bytes().filter(|&b| b != 0).collect();
     if !cleaned.is_empty()
         && let Ok(cs) = CString::new(cleaned)
