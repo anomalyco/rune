@@ -198,10 +198,31 @@ impl OverlayCore {
         if let Some(placement) = requests.placement {
             self.options.placement = placement;
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
-                layer.set_placement(placement);
-            } else if let Some(layer) = self.pending_layer.layer_mut() {
-                layer.set_placement(placement);
+            if crate::window::is_wayland(event_loop) {
+                use winit::platform::wayland::MonitorHandleExtWayland;
+                use winit::raw_window_handle::HasDisplayHandle;
+                let monitor = monitor(event_loop, &self.options.display);
+                let area = monitor.as_ref().map(|m| super::placement::monitor_logical_area(event_loop, m));
+                let display_key = event_loop
+                    .display_handle()
+                    .ok()
+                    .and_then(|d| crate::platform::wayland::pointer::display_key(d.as_raw()));
+                let fallback_output = monitor.as_ref().map(|m| m.native_id());
+                if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
+                    let anchor = crate::platform::wayland::pointer::pointer_position_for_output(
+                        display_key,
+                        layer.output_id().or(fallback_output),
+                    );
+                    layer.set_pointer_context(area, anchor);
+                    layer.set_placement(placement);
+                } else if let Some(layer) = self.pending_layer.layer_mut() {
+                    let anchor = crate::platform::wayland::pointer::pointer_position_for_output(
+                        display_key,
+                        layer.output_id().or(fallback_output),
+                    );
+                    layer.set_pointer_context(area, anchor);
+                    layer.set_placement(placement);
+                }
             }
         }
         if let Some(display) = requests.display { self.options.display = display; }

@@ -103,7 +103,7 @@ mod placement;
 #[path = "overlay/pointer_inject.rs"]
 mod pointer_inject;
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-pub(crate) use placement::monitor_at;
+pub(crate) use placement::{monitor_at, pointer_in_work_area};
 #[cfg(not(target_arch = "wasm32"))]
 use placement::{monitor, position};
 #[cfg(not(target_arch = "wasm32"))]

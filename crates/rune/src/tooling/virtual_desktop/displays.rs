@@ -120,7 +120,17 @@ impl VirtualDesktop {
         let requested = id.and_then(|id| self.displays.iter().position(|d| i64::from(d.id) == id));
         let pointer = self.pointer.filter(|_| request.requested == DisplayTarget::UnderPointer);
         let d = &self.displays[crate::overlay::options::choose_display(&bounds, primary, requested, pointer).unwrap_or(0)];
-        let local = crate::overlay::options::local_rect(PlaceRequest::at(size), Some(request.placement), (d.frame[2] as f32, d.frame[3] as f32));
+        let local_pointer = self.pointer.and_then(|(px, py)| {
+            let inside = px >= d.frame[0] && py >= d.frame[1]
+                && px < d.frame[0] + d.frame[2] && py < d.frame[1] + d.frame[3];
+            inside.then_some(((px - d.frame[0]) as f32, (py - d.frame[1]) as f32))
+        });
+        let local = crate::overlay::options::local_rect_with_pointer(
+            PlaceRequest::at(size),
+            Some(request.placement),
+            (d.frame[2] as f32, d.frame[3] as f32),
+            local_pointer,
+        );
         (d.id, [d.frame[0] as f32 + local[0], d.frame[1] as f32 + local[1], local[2], local[3]])
     }
 }

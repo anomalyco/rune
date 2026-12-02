@@ -215,20 +215,38 @@ impl OverlayCore {
 
         let Ok(display) = event_loop.display_handle() else { return StartLayer::Fallback };
         let display = display.as_raw();
-        // With no target, the compositor chooses an output; global pointer querying is forbidden.
+        // Resolve explicit targets against connected monitors, and `DisplayTarget::UnderPointer`
+        // from Rune's tracked pointer output -> focused window output -> primary -> compositor default.
         // If a specific display was targeted and is already gone, make no surface on another output.
+        let monitors: Vec<_> = event_loop.available_monitors().collect();
+        let output_ids: Vec<u32> = monitors.iter().map(|m| m.native_id()).collect();
+        let primary_id = event_loop
+            .primary_monitor()
+            .and_then(|p| monitors.iter().find(|m| **m == p).map(|m| m.native_id()));
+        let display_key = crate::platform::wayland::pointer::display_key(display);
+        let under_pointer = crate::platform::wayland::pointer::resolve_under_pointer_output(
+            display_key,
+            &output_ids,
+            primary_id,
+        );
         let output = match super::lifetime::resolve_wayland_output(
             &self.options.display,
-            |id| event_loop.available_monitors().any(|m| m == id.0).then(|| id.0.native_id()),
-            |id| event_loop.available_monitors().any(|m| m.native_id() == id),
+            |id| monitors.iter().any(|m| *m == id.0).then(|| id.0.native_id()),
+            |id| output_ids.contains(&id),
+            under_pointer,
         ) {
             super::lifetime::WaylandOutputTarget::Any => None,
             super::lifetime::WaylandOutputTarget::Output(id) => Some(id),
             super::lifetime::WaylandOutputTarget::Gone => return StartLayer::OutputGone,
         };
         let monitor = monitor(event_loop, &self.options.display);
+        let output_area = monitor.as_ref().map(|m| super::placement::monitor_logical_area(event_loop, m));
+        let pointer_anchor = crate::platform::wayland::pointer::pointer_position_for_output(
+            display_key,
+            output.or_else(|| monitor.as_ref().map(|m| m.native_id())),
+        );
         let hold_keys = showing && self.key_hold.is_held();
-        let mut layer = match crate::platform::layer_shell::LayerSurface::new(
+        let mut layer = match crate::platform::layer_shell::LayerSurface::new_anchored(
             display,
             self.name,
             self.at,
@@ -236,6 +254,8 @@ impl OverlayCore {
             &self.options,
             output,
             hold_keys,
+            output_area,
+            pointer_anchor,
         ) {
             Ok(layer) => layer,
             Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,

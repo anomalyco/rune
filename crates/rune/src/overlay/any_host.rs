@@ -498,7 +498,17 @@ impl AnyHost for OverlayHost {
                 core.dirty = true;
                 core.release_frame_hold();
             }
+            WindowEvent::CursorEntered { .. } if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_enter(window);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_motion(window, position.x, position.y);
+                }
                 let input_scale = app.rt().input_scale();
                 let (x, y) = (position.x as f32 / input_scale, position.y as f32 / input_scale);
                 #[cfg(target_os = "macos")]
@@ -530,6 +540,12 @@ impl AnyHost for OverlayHost {
                 }
             }
             WindowEvent::Touch(touch) if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved)
+                    && let Some(window) = core.live_window()
+                {
+                    crate::platform::wayland::pointer::note_window_motion(window, touch.location.x, touch.location.y);
+                }
                 let is_edge = matches!(
                     touch.phase,
                     winit::event::TouchPhase::Started
@@ -552,7 +568,13 @@ impl AnyHost for OverlayHost {
                     core.release_frame_hold();
                 }
             }
-            WindowEvent::Focused(_) => {
+            WindowEvent::Focused(focused) => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_focus(window, focused);
+                }
+                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                let _ = focused;
                 host_events::refresh_focus_preferences(app.rt_mut(), None);
                 core.dirty = true;
                 core.release_frame_hold();

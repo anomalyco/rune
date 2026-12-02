@@ -266,4 +266,8 @@ fn fullscreen_placement_uses_exclusive_zone_minus_one_and_others_stay_zero() {
         exclusive_zone(Some(OverlayPlacement::Rect { x: 10.0, y: 20.0, width: 200.0, height: 100.0 })),
         0
     );
+    assert_eq!(
+        exclusive_zone(Some(OverlayPlacement::AtPointer { offset: (8.0, 12.0) })),
+        0
+    );
 }

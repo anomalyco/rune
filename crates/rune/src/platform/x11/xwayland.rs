@@ -170,8 +170,32 @@ pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
 }
 
 /// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
-/// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`.
+/// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`, using optional display-local
+/// logical `pointer` coordinates for `OverlayPlacement::AtPointer`.
 #[cfg_attr(not(any(test, x11)), allow(dead_code))]
+pub(crate) fn monitor_window_rect_with_pointer(
+    bounds: [f64; 4],
+    at: crate::overlay::Placement,
+    options: &crate::OverlayOptions,
+    sizing: crate::ContentSizing,
+    scale: f32,
+    pointer: Option<(f32, f32)>,
+) -> (i16, i16, u16, u16) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let mon_w = (bounds[2] - bounds[0]).max(1.0) as f32;
+    let mon_h = (bounds[3] - bounds[1]).max(1.0) as f32;
+    let area = (mon_w / scale, mon_h / scale);
+    let r = crate::overlay::sizing::local_rect_for_pointer(at, options.placement, area, sizing, pointer);
+    let px = |v: f32| (v * scale).round();
+    let x = (bounds[0] as f32 + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let y = (bounds[1] as f32 + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
+    (x, y, size(r[2]), size(r[3]))
+}
+
+/// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
+/// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`.
+#[cfg(test)]
 pub(crate) fn monitor_window_rect(
     bounds: [f64; 4],
     at: crate::overlay::Placement,
@@ -179,16 +203,7 @@ pub(crate) fn monitor_window_rect(
     sizing: crate::ContentSizing,
     scale: f32,
 ) -> (i16, i16, u16, u16) {
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let mon_w = (bounds[2] - bounds[0]).max(1.0) as f32;
-    let mon_h = (bounds[3] - bounds[1]).max(1.0) as f32;
-    let area = (mon_w / scale, mon_h / scale);
-    let r = crate::overlay::sizing::local_rect_for(at, options.placement, area, sizing);
-    let px = |v: f32| (v * scale).round();
-    let x = (bounds[0] as f32 + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-    let y = (bounds[1] as f32 + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-    let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
-    (x, y, size(r[2]), size(r[3]))
+    monitor_window_rect_with_pointer(bounds, at, options, sizing, scale, None)
 }
 
 #[cfg(x11)]
@@ -238,7 +253,26 @@ mod native {
 
     fn display_hint(target: &DisplayTarget, event_loop: Option<&ActiveEventLoop>) -> Option<DisplayHint> {
         match target {
-            DisplayTarget::Primary | DisplayTarget::UnderPointer => None,
+            DisplayTarget::Primary => None,
+            DisplayTarget::UnderPointer => {
+                let el = event_loop?;
+                if !crate::window::is_wayland(el) {
+                    return None;
+                }
+                use winit::platform::wayland::MonitorHandleExtWayland;
+                use winit::raw_window_handle::HasDisplayHandle;
+                let monitors: Vec<_> = el.available_monitors().collect();
+                let output_ids: Vec<u32> = monitors.iter().map(|m| m.native_id()).collect();
+                let display_key = el
+                    .display_handle()
+                    .ok()
+                    .and_then(|d| crate::platform::wayland::pointer::display_key(d.as_raw()));
+                let id = crate::platform::wayland::pointer::resolve_under_pointer_output(display_key, &output_ids, None)?;
+                monitors
+                    .iter()
+                    .find(|m| m.native_id() == id)
+                    .map(|m| monitor_hint(m, Some(NativeDisplayId::Wayland(id))))
+            }
             DisplayTarget::Id(id) => {
                 if let Some(el) = event_loop && !el.available_monitors().any(|m| m == id.0) {
                     return None;
@@ -535,12 +569,40 @@ mod native {
                     }
                 }
             }
-            let pointer = (options.display == DisplayTarget::UnderPointer).then(|| {
+            let need_x_pointer = options.display == DisplayTarget::UnderPointer
+                || matches!(options.placement, Some(crate::OverlayPlacement::AtPointer { .. }));
+            let pointer = need_x_pointer.then(|| {
                 let p = self.connection.query_pointer(self.root).ok()?.reply().ok()?;
                 p.same_screen.then_some((f64::from(p.root_x), f64::from(p.root_y)))
             }).flatten();
             let idx = select_monitor(&randr_monitors, hint.as_ref(), pointer, self.scale)?;
-            Some(super::monitor_window_rect(randr_monitors[idx].bounds, at, options, sizing, self.scale))
+            let bounds = randr_monitors[idx].bounds;
+            let local_pointer = if matches!(options.placement, Some(crate::OverlayPlacement::AtPointer { .. })) {
+                let tracked_wayland = event_loop.and_then(|el| {
+                    if !crate::window::is_wayland(el) {
+                        return None;
+                    }
+                    use winit::raw_window_handle::HasDisplayHandle;
+                    let display_key = el
+                        .display_handle()
+                        .ok()
+                        .and_then(|d| crate::platform::wayland::pointer::display_key(d.as_raw()));
+                    let want = match hint.as_ref().and_then(|h| h.native) {
+                        Some(NativeDisplayId::Wayland(id)) => Some(id),
+                        _ => None,
+                    };
+                    crate::platform::wayland::pointer::pointer_position_for_output(display_key, want)
+                });
+                tracked_wayland.or_else(|| {
+                    let (px, py) = pointer?;
+                    let inside = px >= bounds[0] && py >= bounds[1] && px < bounds[2] && py < bounds[3];
+                    let scale = if self.scale.is_finite() && self.scale > 0.0 { f64::from(self.scale) } else { 1.0 };
+                    inside.then_some((((px - bounds[0]) / scale) as f32, ((py - bounds[1]) / scale) as f32))
+                })
+            } else {
+                None
+            };
+            Some(super::monitor_window_rect_with_pointer(bounds, at, options, sizing, self.scale, local_pointer))
         }
     }
 
