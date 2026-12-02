@@ -87,8 +87,8 @@ impl TextSystem {
     fn find_outline(&mut self, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> Found {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
-        let Some(font_ref) = FontRef::from_index(font.data.as_ref(), font.index as usize) else { return Found::Elsewhere };
-        let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(font_ref));
+        let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else { return Found::Elsewhere };
+        let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(&font_ref));
         if kind == FaceKind::Color {
             return Found::Elsewhere;
         }
@@ -97,16 +97,15 @@ impl TextSystem {
             outline::Hinting::Auto(ppem)
         } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
             outline::Hinting::TrueType(ppem)
-        } else if cfg!(not(target_os = "macos")) && look == Some(coretext_match::OutlineHint::DirectWrite) && kind == FaceKind::Hinted && gasp_grid_fits(font_ref, ppem) {
+        } else if cfg!(not(target_os = "macos")) && look == Some(coretext_match::OutlineHint::DirectWrite) && kind == FaceKind::Hinted && gasp_grid_fits(&font_ref, ppem) {
             outline::Hinting::Vertical(ppem)
         } else {
             outline::Hinting::None
         };
         let key = outline::Key { font: face_key.0, index: face_key.1, glyph, coords: face.coords_key, skew, hinted: hint.key() };
-        let scale_cx = &mut self.scale_cx;
         match self.atlas.outlines.glyph(key, || {
             let _built = rune_core::marks::Timed::start("text.outline_ns", true);
-            outline::extract(scale_cx, font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint)
+            outline::extract(&font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint)
         }) {
             outline::Found::Outline(g) => Found::Draws(g, matches!(hint, outline::Hinting::TrueType(_))),
             outline::Found::Empty => Found::Blank,
@@ -126,10 +125,10 @@ impl TextSystem {
         let bold = if face.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
         let radius = self.apple.radius(ink, ppem) * weight + bold;
         let font = &face.font;
-        let Some(font_ref) = FontRef::from_index(font.data.as_ref(), font.index as usize) else { return (radius as f32, 0) };
+        let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, 0) };
         let cg_hint = self.smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
         let hint = if face.skew != 0 || tt_hinted || !cg_hint { None } else {
-            self.apple.hint(&mut self.scale_cx, font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius)
+            self.apple.hint(&font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius)
         };
         (radius as f32, hint.map_or(0, |t| self.atlas.outlines.hint(t.values)))
     }
@@ -226,20 +225,21 @@ fn mask_box(o: &Outline, bbox: [f32; 4]) -> [f32; 4] {
 }
 
 /// Whether `font` draws colour glyphs or claims CJK scripts.
-fn face_kind(font: FontRef<'_>) -> FaceKind {
-    if [*b"COLR", *b"CBDT", *b"sbix", *b"SVG "].iter().any(|tag| font.table(u32::from_be_bytes(*tag)).is_some()) {
+fn face_kind(font: &skrifa::FontRef<'_>) -> FaceKind {
+    if [b"COLR", b"CBDT", b"sbix", b"SVG "].iter().any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some()) {
         return FaceKind::Color;
     }
     // ulUnicodeRange2: Hiragana (bit 49), Hangul syllables (56), CJK unified ideographs (59).
-    let range2 = font.table(u32::from_be_bytes(*b"OS/2")).and_then(|t| t.get(46..50)).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let range2 = font.table_data(skrifa::Tag::new(b"OS/2")).and_then(|t| t.as_bytes().get(46..50)).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     if range2 & (1 << 17 | 1 << 24 | 1 << 27) != 0 { return FaceKind::Cjk; }
-    if font.table(u32::from_be_bytes(*b"fpgm")).is_some() { FaceKind::Hinted } else { FaceKind::Plain }
+    if font.table_data(skrifa::Tag::new(b"fpgm")).is_some() { FaceKind::Hinted } else { FaceKind::Plain }
 }
 
 /// Whether `font`'s `gasp` table asks for grid fitting at `ppem` (`GASP_GRIDFIT` or
 /// `GASP_SYMMETRIC_GRIDFIT`), as DirectWrite reads it; a face without one is grid fitted.
-fn gasp_grid_fits(font: FontRef<'_>, ppem: f32) -> bool {
-    let Some(gasp) = font.table(u32::from_be_bytes(*b"gasp")) else { return true };
+fn gasp_grid_fits(font: &skrifa::FontRef<'_>, ppem: f32) -> bool {
+    let Some(gasp) = font.table_data(skrifa::Tag::new(b"gasp")) else { return true };
+    let gasp = gasp.as_bytes();
     let u16_at = |i: usize| gasp.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     let count = u16_at(2).unwrap_or(0) as usize;
     let size = ppem.round() as u32;

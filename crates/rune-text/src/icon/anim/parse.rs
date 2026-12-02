@@ -5,7 +5,7 @@
 //! commands, polyline points, keyframes, transform ops, clock ranges, and coordinate bounds).
 //! Shared cap numbers match OpenCode Desktop's SVG sanitizer (`opencode-plugin-runtime::svg`).
 
-use swash::zeno::{Cap, Fill, Join, Transform};
+use zeno::{Cap, Fill, Join, Transform};
 
 use super::super::convex;
 use super::super::dash::{self, DashArray, MAX_DASH_VAL};

@@ -392,7 +392,7 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
         }
         assert!(sum > 0, "fresh glyph {idx} must have nonzero coverage in page {page}");
     }
-    // Whitespace is still cached as `Some(None)` so spaces don't re-enter swash every frame.
+    // Whitespace is still cached as `Some(None)` so spaces don't re-enter the rasterizer every frame.
     assert!(text.atlas.map.values().any(|v| v.mask().is_none()), "empty space glyph is cached as None");
 }
 

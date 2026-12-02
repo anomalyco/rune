@@ -396,6 +396,15 @@ pub fn png_rgba8(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
     Ok(rgba)
 }
 
+/// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` without exposing
+/// `image::RgbaImage` to downstream crates (used by `rune-text` for `sbix`/`CBDT` emoji strikes).
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[doc(hidden)]
+pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = png_rgba8(bytes).ok()?;
+    Some((img.width(), img.height(), img.into_raw()))
+}
+
 fn icns_png_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<&[u8], ImageError> {
     let invalid = || ImageError("invalid ICNS container or no supported PNG representation".into());
     let len = u32::from_be_bytes(bytes.get(4..8).ok_or_else(invalid)?.try_into().unwrap()) as usize;

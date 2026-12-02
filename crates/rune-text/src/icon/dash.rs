@@ -6,7 +6,7 @@
 //! least common multiple (within `MAX_DASH_ARRAY`), falling back to a discrete midpoint step when
 //! one keyframe is `none` or the LCM exceeds the cap.
 
-use swash::zeno::Cap;
+use zeno::Cap;
 use tiny_skia_path::{
     NormalizedF32Exclusive, Path, PathSegment, Point, StrokeDash, path_geometry,
 };

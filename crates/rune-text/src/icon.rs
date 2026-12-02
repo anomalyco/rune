@@ -16,7 +16,7 @@ mod view_box;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use swash::zeno::{Cap, Fill, Join, Point, Transform};
+use zeno::{Cap, Fill, Join, Point, Transform};
 
 use super::{Atlas, Rasterized};
 

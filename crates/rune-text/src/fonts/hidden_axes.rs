@@ -1,6 +1,6 @@
 //! A variable font's hidden axes at a weight, as its named instances set them.
 
-use swash::FontRef;
+use skrifa::{FontRef, MetadataProvider, Tag};
 
 /// The coordinates a font's named instances give its hidden axes at `weight` (SF Mono's and SF
 /// Italic's `YAXS`), interpolated along `wght` between the nearest instances and held at the
@@ -9,14 +9,14 @@ use swash::FontRef;
 /// default, in SF Mono the Light instance's thin horizontal strokes. Instances at another value
 /// of a visible axis (a width or optical size) only count when no instance is at the defaults;
 /// of several at one weight (SF's grades), the one nearest the hidden defaults counts.
-pub(crate) fn hidden_axes(font: FontRef, weight: f32) -> Vec<parley::FontVariation> {
-    let axes: Vec<_> = font.variations().map(|a| (a.tag(), a.default_value(), a.is_hidden())).collect();
-    let Some(wght) = axes.iter().position(|a| a.0 == swash::tag_from_bytes(b"wght")) else { return Vec::new() };
+pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<parley::FontVariation> {
+    let axes: Vec<_> = font.axes().iter().map(|a| (a.tag(), a.default_value(), a.is_hidden())).collect();
+    let Some(wght) = axes.iter().position(|a| a.0 == Tag::new(b"wght")) else { return Vec::new() };
     let hidden: Vec<usize> = (0..axes.len()).filter(|&i| i != wght && axes[i].2).collect();
     if hidden.is_empty() {
         return Vec::new();
     }
-    let instances: Vec<Vec<f32>> = font.instances().map(|i| i.values().collect::<Vec<f32>>()).filter(|v| v.len() == axes.len()).collect();
+    let instances: Vec<Vec<f32>> = font.named_instances().iter().map(|i| i.user_coords().collect::<Vec<f32>>()).filter(|v| v.len() == axes.len()).collect();
     let at_defaults = |v: &&Vec<f32>| (0..axes.len()).all(|i| i == wght || axes[i].2 || (v[i] - axes[i].1).abs() < 1e-3);
     let mut points: Vec<(f32, Vec<f32>)> = instances.iter().filter(at_defaults).map(|v| (v[wght], hidden.iter().map(|&i| v[i]).collect())).collect();
     if points.is_empty() {

@@ -371,11 +371,12 @@ pub(super) fn glyph_signature(ts: &mut TextSystem, text: &str, spans: &[Span], s
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(run) = item else { continue };
             let font = run.run().font();
-            let family = FontRef::from_index(font.data.as_ref(), font.index as usize)
+            let family = FontRef::from_index(font.data.as_ref(), font.index)
+                .ok()
                 .and_then(|f| {
-                    let s = f.localized_strings();
-                    s.find_by_id(swash::StringId::Family, Some("en"))
-                        .or_else(|| s.find_by_id(swash::StringId::Family, None))
+                    use skrifa::MetadataProvider;
+                    f.localized_strings(skrifa::string::StringId::FAMILY_NAME)
+                        .english_or_first()
                         .map(|n| n.to_string())
                 })
                 .unwrap_or_default();
@@ -545,6 +546,7 @@ fn lazy_fallback_matches_eager_fallback_glyphs_and_fonts() {
 fn mono_span_checks_mono_font_coverage_not_sans() {
     const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
     const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+    use skrifa::MetadataProvider;
     let inter = FontRef::from_index(INTER, 0).expect("Inter");
     let plex = FontRef::from_index(PLEX, 0).expect("IBM Plex Mono");
     // Find a non-ASCII, non-emoji, non-CJK char covered by Inter but missing in IBM Plex Mono.
@@ -556,8 +558,8 @@ fn mono_span_checks_mono_font_coverage_not_sans() {
                 && !fallback::SCRIPT_FONTS.iter().any(|s| s.covers(c))
                 && !fallback::is_emoji(c.encode_utf8(&mut [0; 4]))
                 && !fallback::is_math_alphanumeric(c)
-                && inter.charmap().map(c) != 0
-                && plex.charmap().map(c) == 0
+                && inter.charmap().map(c).is_some_and(|g| g.to_u32() != 0)
+                && plex.charmap().map(c).is_none_or(|g| g.to_u32() == 0)
         })
         .expect("Inter should cover at least one symbol IBM Plex Mono lacks");
 

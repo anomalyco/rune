@@ -8,7 +8,7 @@
 //! radius and the shader applies `r` per pixel. A connector is a line between two moved copies of
 //! one point, owned by a single band.
 
-use swash::zeno::Command;
+use zeno::Command;
 
 /// A flat quadratic: x0, y0, cx, cy, x1, y1.
 type Quad = [f64; 6];
@@ -64,7 +64,7 @@ impl Element {
 /// each closed by a line back to its start. That line has zero length where the contour already
 /// ends on its start, and stays: CoreGraphics' dilator emits it too.
 fn contours(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Vec<Vec<Quad>> {
-    let p = |v: swash::zeno::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
+    let p = |v: zeno::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
     let mut out: Vec<Vec<Quad>> = Vec::new();
     let (mut cur, mut start, mut open) = ([0.0; 2], [0.0; 2], false);
     let close = |out: &mut Vec<Vec<Quad>>, cur: [f64; 2], start: [f64; 2]| {

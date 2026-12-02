@@ -25,7 +25,7 @@
 //! to the path renderers rather than the circle op. SVG path arcs keep their conic weights.
 
 use super::convex::{El, V};
-use swash::zeno::{Cap, Fill, Join, Point, Transform};
+use zeno::{Cap, Fill, Join, Point, Transform};
 
 /// An icon element as Chromium hands it to Skia: a path, or a shape Blink draws as itself.
 pub(super) enum Shape<'a> {

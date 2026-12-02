@@ -10,7 +10,8 @@
 
 use std::collections::HashMap;
 
-use swash::FontRef;
+use skrifa::instance::NormalizedCoord;
+use skrifa::{FontRef, MetadataProvider, Tag};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::Interface;
 
@@ -23,7 +24,7 @@ const MAX_FACES: usize = 256;
 
 /// One glyph to rasterise: `key` names the face (font blob id, index, coordinates hash).
 pub(crate) struct Job<'a> {
-    pub font: FontRef<'a>,
+    pub font: &'a FontRef<'a>,
     /// The bytes `font` reads, kept alive for DirectWrite while it holds the font.
     pub blob: &'a parley::fontique::Blob<u8>,
     pub key: (u64, u32, u64),
@@ -166,7 +167,7 @@ impl DirectWrite {
         Some((face.clone()?, mode, em))
     }
 
-    fn source(&self, font: FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {
+    fn source(&self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {
         let data = blob.as_ref();
         // SAFETY: the owner keeps `data` alive for as long as DirectWrite holds the reference,
         // so it reads the bytes in place instead of copying them.
@@ -204,38 +205,47 @@ fn rendering_mode(source: &Source, ppem: f32) -> (DWRITE_RENDERING_MODE, f32) {
     if ppem > 20.0 || !source.hinted { (DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, ppem) } else { (DWRITE_RENDERING_MODE_NATURAL, gdi) }
 }
 
-fn gasp(font: FontRef<'_>) -> Option<Vec<(u16, u16)>> {
-    let t = font.table(u32::from_be_bytes(*b"gasp"))?;
+fn gasp(font: &FontRef<'_>) -> Option<Vec<(u16, u16)>> {
+    let t = font.table_data(Tag::new(b"gasp"))?;
+    let t = t.as_bytes();
     let u16_at = |i: usize| t.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     if u16_at(0)? < 1 { return None; }
     let n = u16_at(2)? as usize;
     (0..n).map(|i| Some((u16_at(4 + 4 * i)?, u16_at(6 + 4 * i)?))).collect()
 }
 
-fn hinted(font: FontRef<'_>) -> bool {
-    font.table(u32::from_be_bytes(*b"maxp"))
+fn hinted(font: &FontRef<'_>) -> bool {
+    font.table_data(Tag::new(b"maxp"))
+        .map(|d| d.as_bytes())
         .filter(|t| t.len() >= 32 && t[0..4] == [0, 1, 0, 0])
         .is_some_and(|t| u16::from_be_bytes([t[26], t[27]]) > 0)
 }
 
 /// The user-space axis values whose normalized coordinates (after `avar`) are `coords`, which
 /// DirectWrite normalizes again to the same ones.
-fn axis_values(font: FontRef<'_>, coords: &[i16]) -> Vec<DWRITE_FONT_AXIS_VALUE> {
-    font.variations()
+fn axis_values(font: &FontRef<'_>, coords: &[i16]) -> Vec<DWRITE_FONT_AXIS_VALUE> {
+    let axes = font.axes();
+    let mut loc = vec![NormalizedCoord::default(); axes.len()];
+    axes.iter()
         .enumerate()
         .map(|(i, v)| {
             let target = coords.get(i).copied().unwrap_or(0);
-            let first_at = |above: bool| {
-                let (mut lo, mut hi) = (v.min_value(), v.max_value());
-                for _ in 0..48 {
-                    let mid = (lo + hi) * 0.5;
-                    let n = v.normalize(mid);
-                    if n > target || (!above && n == target) { hi = mid } else { lo = mid }
-                }
-                hi
+            let value = if target == 0 {
+                v.default_value()
+            } else {
+                let mut first_at = |above: bool| {
+                    let (mut lo, mut hi) = (v.min_value(), v.max_value());
+                    for _ in 0..48 {
+                        let mid = (lo + hi) * 0.5;
+                        axes.location_to_slice([(v.tag(), mid)], &mut loc);
+                        let n = loc[i].to_bits();
+                        if n > target || (!above && n == target) { hi = mid } else { lo = mid }
+                    }
+                    hi
+                };
+                (first_at(false) + first_at(true)) * 0.5
             };
-            let value = if target == 0 { v.default_value() } else { (first_at(false) + first_at(true)) * 0.5 };
-            DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG(v.tag().swap_bytes()), value }
+            DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(v.tag().to_be_bytes())), value }
         })
         .collect()
 }

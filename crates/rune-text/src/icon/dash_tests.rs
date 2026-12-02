@@ -1,4 +1,4 @@
-use swash::zeno::Cap;
+use zeno::Cap;
 
 use super::anim::{self, AnimState, CompileOutcome};
 use super::dash::{self, DashArray, DashOutcome, StrokeDashSpec};

@@ -1,6 +1,6 @@
 //! Monochrome SMIL SVG animation evaluator, pooled opacity-layer stack, and keyframe sampler.
 
-use swash::zeno::{Cap, Fill, Join, Point, Transform};
+use zeno::{Cap, Fill, Join, Point, Transform};
 
 use super::AnimState;
 use super::parse::{

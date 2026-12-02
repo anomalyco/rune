@@ -1,32 +1,65 @@
-//! COLR v1 colour glyphs (gradients, transforms, layers): Windows 11's Segoe UI Emoji and the
-//! COLR v1 Noto Color Emoji many Linux distributions ship. swash draws only COLR v0's flat
-//! layers, and nothing for a v1-only font. This walks skrifa's paint graph into premultiplied
-//! RGBA at the glyph's pixel size, as Skia does for Chromium: each clip a coverage mask from
-//! zeno, each fill a solid colour or gradient evaluated per pixel, layers composited on pop.
-//! A glyph is drawn once per size; the image atlas keeps it.
+//! COLR v0 and v1 colour glyphs (flat layers, gradients, transforms, compositing): Windows'
+//! Segoe UI Emoji and Noto Color Emoji. Walks skrifa's paint graph into premultiplied RGBA at
+//! the glyph's pixel size, as Skia does for Chromium: each clip a coverage mask from zeno, each
+//! fill a solid colour or gradient evaluated per pixel, layers composited on pop. A glyph is
+//! drawn once per size; the image atlas keeps it.
 
-use skrifa::color::{Brush, ColorGlyphFormat, ColorPainter, ColorStop, CompositeMode, Extend, Transform};
+use skrifa::color::{Brush, ColorPainter, ColorStop, CompositeMode, Extend, Transform};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::metrics::BoundingBox;
+use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::{GlyphId, MetadataProvider};
-use swash::zeno::{Command, Mask, Scratch, Vector};
+use zeno::{Command, Mask, Placement, Scratch, Vector};
 
-/// Glyph `glyph` of the font as a COLR v1 image at `size` px, with its placement (left, top
-/// above the baseline, width, height): None when the font has no v1 paint graph for it.
-pub(crate) fn rasterize(data: &[u8], index: u32, glyph: u32, size: f32, coords: &[i16]) -> Option<(rune_image::pixels::Pixels, swash::zeno::Placement)> {
-    let font = skrifa::FontRef::from_index(data, index).ok()?;
-    let color = font.color_glyphs().get_with_format(GlyphId::new(glyph), ColorGlyphFormat::ColrV1)?;
+/// Glyph `glyph` of `font` as a COLR v1 or v0 image at `size` px, wrapped in `Pixels` with
+/// its placement (left, top above the baseline, width, height): None when the font has no COLR
+/// entry for it.
+pub(crate) fn rasterize(
+    font: &skrifa::FontRef<'_>,
+    glyph: u32,
+    size: f32,
+    coords: &[i16],
+) -> Option<(rune_image::pixels::Pixels, Placement)> {
+    let (rgba, at) = rasterize_rgba(font, glyph, size, coords)?;
+    let pixels = rune_image::pixels::Pixels::new();
+    pixels.set(at.width, at.height, rgba);
+    Some((pixels, at))
+}
+
+/// Glyph `glyph` of `font` as COLR v1 or v0 RGBA8 bytes at `size` px.
+pub(crate) fn rasterize_rgba(
+    font: &skrifa::FontRef<'_>,
+    glyph: u32,
+    size: f32,
+    coords: &[i16],
+) -> Option<(Vec<u8>, Placement)> {
+    let color = font.color_glyphs().get(GlyphId::new(glyph))?;
     let coords: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
     let location = LocationRef::new(&coords);
     let upem = font.head().ok()?.units_per_em() as f32;
+    if upem <= 0.0 || !size.is_finite() || size <= 0.0 {
+        return None;
+    }
     let scale = size / upem;
-    let bounds = color.bounding_box(location, Size::new(size)).or_else(|| {
-        // No clip box: the em square across the glyph's advance.
-        let advance = font.glyph_metrics(Size::new(size), location).advance_width(GlyphId::new(glyph))?;
-        Some(BoundingBox { x_min: 0.0, y_min: -0.25 * size, x_max: advance, y_max: size })
-    })?;
+    let outlines = font.outline_glyphs();
+    let bounds = color
+        .bounding_box(location, Size::new(size))
+        .or_else(|| {
+            let mut bp = BoundsPainter {
+                location,
+                outlines: outlines.clone(),
+                transforms: vec![Transform { xx: scale, yx: 0.0, xy: 0.0, yy: scale, dx: 0.0, dy: 0.0 }],
+                bounds: None,
+            };
+            color.paint(location, &mut bp).ok()?;
+            bp.bounds
+        })
+        .or_else(|| {
+            // No clip box and no outline layers: fall back to the em square across the advance.
+            let advance = font.glyph_metrics(Size::new(size), location).advance_width(GlyphId::new(glyph))?;
+            Some(BoundingBox { x_min: 0.0, y_min: -0.25 * size, x_max: advance, y_max: size })
+        })?;
     let (left, top) = (bounds.x_min.floor() as i32, bounds.y_max.ceil() as i32);
     let (w, h) = ((bounds.x_max.ceil() as i32 - left).max(0) as u32, (top - bounds.y_min.floor() as i32).max(0) as u32);
     if w == 0 || h == 0 || w > 1024 || h > 1024 {
@@ -45,16 +78,104 @@ pub(crate) fn rasterize(data: &[u8], index: u32, glyph: u32, size: f32, coords: 
         w,
         h,
         transforms: vec![base],
-        outlines: font.outline_glyphs(),
+        outlines,
         clips: vec![Clip { cover: vec![1.0; (w * h) as usize], bounds: [0, 0, w as usize, h as usize], full: true }],
         scratch: Scratch::new(),
         layers: vec![(vec![[0.0; 4]; (w * h) as usize], CompositeMode::SrcOver)],
     };
     color.paint(location, &mut painter).ok()?;
     let rgba: Vec<u8> = painter.layers.pop()?.0.iter().flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)).collect();
-    let pixels = rune_image::pixels::Pixels::new();
-    pixels.set(w, h, rgba);
-    Some((pixels, swash::zeno::Placement { left, top, width: w, height: h }))
+    Some((rgba, Placement { left, top, width: w, height: h }))
+}
+
+/// Computes the y-up pixel bounding box of a COLR glyph (used for COLR v0 and clip-box-less v1).
+struct BoundsPainter<'a> {
+    location: LocationRef<'a>,
+    outlines: skrifa::outline::OutlineGlyphCollection<'a>,
+    transforms: Vec<Transform>,
+    bounds: Option<BoundingBox>,
+}
+
+impl BoundsPainter<'_> {
+    fn transform(&self) -> Transform { *self.transforms.last().unwrap_or(&Transform::default()) }
+
+    fn include_point(&mut self, x: f32, y: f32) {
+        self.bounds = Some(match self.bounds {
+            Some(b) => BoundingBox {
+                x_min: b.x_min.min(x),
+                y_min: b.y_min.min(y),
+                x_max: b.x_max.max(x),
+                y_max: b.y_max.max(y),
+            },
+            None => BoundingBox { x_min: x, y_min: y, x_max: x, y_max: y },
+        });
+    }
+
+    fn include_glyph(&mut self, glyph_id: GlyphId) {
+        let t = self.transform();
+        let mut pen = BoundsPen { t, bounds: self.bounds };
+        if let Some(outline) = self.outlines.get(glyph_id) {
+            outline.draw(DrawSettings::unhinted(Size::unscaled(), self.location), &mut pen).ok();
+        }
+        self.bounds = pen.bounds;
+    }
+}
+
+struct BoundsPen {
+    t: Transform,
+    bounds: Option<BoundingBox>,
+}
+
+impl BoundsPen {
+    fn add(&mut self, x: f32, y: f32) {
+        let (x, y) = apply(&self.t, x, y);
+        self.bounds = Some(match self.bounds {
+            Some(b) => BoundingBox {
+                x_min: b.x_min.min(x),
+                y_min: b.y_min.min(y),
+                x_max: b.x_max.max(x),
+                y_max: b.y_max.max(y),
+            },
+            None => BoundingBox { x_min: x, y_min: y, x_max: x, y_max: y },
+        });
+    }
+}
+
+impl OutlinePen for BoundsPen {
+    fn move_to(&mut self, x: f32, y: f32) { self.add(x, y); }
+    fn line_to(&mut self, x: f32, y: f32) { self.add(x, y); }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.add(cx0, cy0); self.add(x, y); }
+    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
+        self.add(c0x, c0y);
+        self.add(c1x, c1y);
+        self.add(x, y);
+    }
+    fn close(&mut self) {}
+}
+
+impl ColorPainter for BoundsPainter<'_> {
+    fn push_transform(&mut self, transform: Transform) {
+        let t = concat(&self.transform(), &transform);
+        self.transforms.push(t);
+    }
+    fn pop_transform(&mut self) {
+        if self.transforms.len() > 1 { self.transforms.pop(); }
+    }
+    fn push_clip_glyph(&mut self, glyph_id: GlyphId) { self.include_glyph(glyph_id); }
+    fn push_clip_box(&mut self, b: BoundingBox) {
+        let t = self.transform();
+        for (x, y) in [(b.x_min, b.y_min), (b.x_max, b.y_min), (b.x_max, b.y_max), (b.x_min, b.y_max)] {
+            let (px, py) = apply(&t, x, y);
+            self.include_point(px, py);
+        }
+    }
+    fn pop_clip(&mut self) {}
+    fn fill(&mut self, _brush: Brush<'_>) {}
+    fn fill_glyph(&mut self, glyph_id: GlyphId, _brush_transform: Option<Transform>, _brush: Brush<'_>) {
+        self.include_glyph(glyph_id);
+    }
+    fn push_layer(&mut self, _composite_mode: CompositeMode) {}
+    fn pop_layer(&mut self) {}
 }
 
 /// Palette 0, read where a paint asks for a colour: Segoe UI Emoji's has thousands of entries

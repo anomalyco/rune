@@ -10,7 +10,7 @@ use super::El;
 use super::fill::{chop_at_inflections, quad_uv_matrix};
 use super::geom::V;
 use super::raster::{gradient, rasterize};
-use swash::zeno::Transform;
+use zeno::Transform;
 
 /// Draws `path` (user units) under `ctm` stroked `width` device pixels wide, at most one, into
 /// `out` (`px` × `px`, cleared first); `ctm` places it `origin` device pixels off the canvas.

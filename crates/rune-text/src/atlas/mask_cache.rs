@@ -309,7 +309,7 @@ impl TextSystem {
 
     /// The colour glyph an earlier launch saved for `key` (its `color_key`), as a fresh paint
     /// gives it: the image and its placement. None when there's no cache or it lacks the glyph.
-    pub(crate) fn cached_color(&mut self, key: &GlyphKey, face: &Face) -> Option<(rune_image::pixels::Pixels, swash::zeno::Placement)> {
+    pub(crate) fn cached_color(&mut self, key: &GlyphKey, face: &Face) -> Option<(rune_image::pixels::Pixels, zeno::Placement)> {
         let cache = self.masks.offered.clone()?;
         if !cache.color { return None; }
         let font = self.font_hash(face);
@@ -317,7 +317,7 @@ impl TextSystem {
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         let pixels = rune_image::pixels::Pixels::new();
         pixels.set(entry.w, entry.h, cache.data[entry.at..entry.at + entry.len()].to_vec());
-        Some((pixels, swash::zeno::Placement { left: entry.left, top: entry.top, width: entry.w, height: entry.h }))
+        Some((pixels, zeno::Placement { left: entry.left, top: entry.top, width: entry.w, height: entry.h }))
     }
 
     /// Notes the font of a Windfoil mask, so a write can name it by its bytes.
@@ -512,7 +512,11 @@ fn font_identity(bytes: &[u8]) -> u64 {
     h.write_usize(bytes.len());
     h.write(&bytes[..bytes.len().min(EDGE)]);
     h.write(&bytes[bytes.len().saturating_sub(EDGE)..]);
-    if let Some(head) = swash::FontRef::from_index(bytes, 0).and_then(|f| f.table(swash::tag_from_bytes(b"head"))) { h.write(head); }
+    if let Ok(font) = skrifa::FontRef::from_index(bytes, 0)
+        && let Some(head) = font.table_data(skrifa::Tag::new(b"head"))
+    {
+        h.write(head.as_bytes());
+    }
     h.finish()
 }
 

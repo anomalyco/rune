@@ -15,7 +15,7 @@ use geom::nearly_zero;
 pub(super) use hair::render as hairline;
 pub(super) use raster::{fill_quad_edges, fill_triangles};
 pub(super) use tess::stroke;
-use swash::zeno::Transform;
+use zeno::Transform;
 
 /// A path element as Skia keeps it, conics and all, in user units.
 #[derive(Clone, Copy, PartialEq)]
@@ -56,7 +56,7 @@ pub(super) fn oval(center: V, radii: V) -> Vec<El> {
 }
 
 pub(super) fn map(ctm: Transform, p: V) -> V {
-    let q = ctm.transform_point(swash::zeno::Point::new(p.x, p.y));
+    let q = ctm.transform_point(zeno::Point::new(p.x, p.y));
     V::new(q.x, q.y)
 }
 

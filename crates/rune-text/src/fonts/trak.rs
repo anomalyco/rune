@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use parley::fontique::Blob;
-use swash::FontRef;
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, Tag};
 
 /// A font's horizontal track-0 tracking, in font units, at each point size its table lists.
 pub(crate) struct Trak {
@@ -17,9 +18,11 @@ pub(crate) struct Trak {
 
 impl Trak {
     /// The table of a font HarfRust tracks: one with both `trak` and `STAT`.
-    pub(crate) fn of(font: FontRef<'_>) -> Option<Trak> {
-        font.table(swash::tag_from_bytes(b"STAT"))?;
-        Trak::parse(font.table(swash::tag_from_bytes(b"trak"))?, font.metrics(&[]).units_per_em)
+    pub(crate) fn of(font: &FontRef<'_>) -> Option<Trak> {
+        font.table_data(Tag::new(b"STAT"))?;
+        let trak = font.table_data(Tag::new(b"trak"))?;
+        let upem = font.head().ok()?.units_per_em();
+        Trak::parse(trak.as_bytes(), upem)
     }
 
     /// Track 0 of a `trak` table, or the interpolation between the tracks around it, read the way
@@ -107,7 +110,7 @@ pub(crate) type Traks = HashMap<(u64, u32), Option<Rc<Trak>>>;
 pub(crate) fn font_trak(traks: &mut Traks, data: &Blob<u8>, index: u32) -> Option<Rc<Trak>> {
     traks
         .entry((data.id(), index))
-        .or_insert_with(|| FontRef::from_index(data.as_ref(), index as usize).and_then(Trak::of).map(Rc::new))
+        .or_insert_with(|| FontRef::from_index(data.as_ref(), index).ok().and_then(|f| Trak::of(&f)).map(Rc::new))
         .clone()
 }
 

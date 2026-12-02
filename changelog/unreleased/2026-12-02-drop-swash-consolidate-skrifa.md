@@ -1,0 +1,1 @@
+- Consolidated all glyph outline, hinting, metrics, variation-axis, COLR v0/v1, and embedded bitmap (`sbix`/`CBDT`/`EBDT`) paths in `rune-text` onto `skrifa` and standalone `zeno`, removing the redundant `swash` (and `yazi`) font stack from the workspace.

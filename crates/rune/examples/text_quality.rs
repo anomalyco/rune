@@ -7,7 +7,7 @@ use rune::{Family, TextStyle};
 use serde_json::json;
 use std::path::Path;
 
-// Experimental swash oracle, independent of the production atlas/cache. Used only when
+// Experimental skrifa+zeno oracle, independent of the production atlas/cache. Used only when
 // OUT FONT FAMILY HINT EMBOLDEN is supplied; HINT is auto/on/off, EMBOLDEN in device px.
 #[allow(clippy::too_many_arguments)]
 fn experimental(
@@ -20,10 +20,25 @@ fn experimental(
     cursor: &mut [u32; 3],
     out: &mut Vec<rune::text::GlyphQuad>,
 ) {
+    use skrifa::MetadataProvider;
+    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+    use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target};
+    use zeno::{Command, Format, Mask, Origin, Scratch, Stroke, Vector};
+    struct Pen(Vec<Command>);
+    impl OutlinePen for Pen {
+        fn move_to(&mut self, x: f32, y: f32) { self.0.push(Command::MoveTo([x, y].into())); }
+        fn line_to(&mut self, x: f32, y: f32) { self.0.push(Command::LineTo([x, y].into())); }
+        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.0.push(Command::QuadTo([cx0, cy0].into(), [x, y].into())); }
+        fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) { self.0.push(Command::CurveTo([c0x, c0y].into(), [c1x, c1y].into(), [x, y].into())); }
+        fn close(&mut self) { self.0.push(Command::Close); }
+    }
     atlas.data.resize((ATLAS_SIZE * ATLAS_SIZE) as usize, 0);
-    use swash::scale::{Render, ScaleContext, Source};
-    use swash::zeno::{Format, Vector};
-    let mut cx = ScaleContext::new();
+    let mut scratch = Scratch::new();
+    let do_hint = match hint {
+        "on" => true,
+        "off" => false,
+        _ => scale < 1.5,
+    };
     for line in layout.lines() {
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(gr) = item else {
@@ -31,30 +46,70 @@ fn experimental(
             };
             let run = gr.run();
             let font = run.font();
-            let font = swash::FontRef::from_index(font.data.as_ref(), font.index as usize).unwrap();
-            let mut scaler = cx
-                .builder(font)
-                .size(run.font_size())
-                .hint(match hint {
-                    "on" => true,
-                    "off" => false,
-                    _ => scale < 1.5,
-                })
-                .normalized_coords(run.normalized_coords().iter().map(|c| c.to_bits()))
-                .build();
+            let font = skrifa::FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
+            let outlines = font.outline_glyphs();
+            let hinter = do_hint.then(|| {
+                let opts = HintingOptions {
+                    engine: Engine::AutoFallback,
+                    target: Target::Smooth { mode: SmoothMode::Lcd, symmetric_rendering: true, preserve_linear_metrics: true },
+                };
+                HintingInstance::new(&outlines, Size::new(run.font_size()), LocationRef::new(&coords), opts).ok()
+            }).flatten();
             let mut rel = gr.offset();
             for g in gr.glyphs() {
                 let x = ((origin[0] + rel + g.x) * 4.0).round() / 4.0;
                 rel += g.advance;
-                let Some(image) = Render::new(&[Source::Outline])
-                    .format(Format::Alpha)
-                    .embolden(embolden)
-                    .offset(Vector::new(x.fract() - embolden, -embolden))
-                    .render(&mut scaler, g.id as u16)
-                else {
+                let Some(og) = outlines.get(skrifa::GlyphId::new(g.id)) else {
                     continue;
                 };
-                let p = image.placement;
+                let mut pen = Pen(Vec::new());
+                let settings = match &hinter {
+                    Some(h) => DrawSettings::hinted(h, false),
+                    None => DrawSettings::unhinted(Size::new(run.font_size()), LocationRef::new(&coords)),
+                };
+                if og.draw(settings, &mut pen).is_err() || pen.0.is_empty() {
+                    continue;
+                }
+                let offset = Vector::new(x.fract() - embolden, -embolden);
+                let mut data = Vec::new();
+                let p = if embolden > 0.0 {
+                    let (mut stroke_data, sp) = Mask::with_scratch(&pen.0[..], &mut scratch)
+                        .format(Format::Alpha)
+                        .origin(Origin::BottomLeft)
+                        .style(Stroke::new(embolden * 2.0))
+                        .offset(offset)
+                        .render_offset(offset)
+                        .inspect(|_, _, _| {})
+                        .render();
+                    let (fill_data, fp) = Mask::with_scratch(&pen.0[..], &mut scratch)
+                        .format(Format::Alpha)
+                        .origin(Origin::BottomLeft)
+                        .offset(offset)
+                        .render_offset(offset)
+                        .inspect(|_, _, _| {})
+                        .render();
+                    let (dx, dy) = (fp.left - sp.left, sp.top - fp.top);
+                    for r in 0..fp.height as i32 {
+                        for c in 0..fp.width as i32 {
+                            let (tx, ty) = (c + dx, r + dy);
+                            if tx >= 0 && ty >= 0 && tx < sp.width as i32 && ty < sp.height as i32 {
+                                let dst = &mut stroke_data[(ty * sp.width as i32 + tx) as usize];
+                                *dst = (*dst).max(fill_data[(r * fp.width as i32 + c) as usize]);
+                            }
+                        }
+                    }
+                    data = stroke_data;
+                    sp
+                } else {
+                    Mask::with_scratch(&pen.0[..], &mut scratch)
+                        .format(Format::Alpha)
+                        .origin(Origin::BottomLeft)
+                        .offset(offset)
+                        .render_offset(offset)
+                        .inspect(|fmt, w, h| data.resize(fmt.buffer_size(w, h), 0))
+                        .render_into(&mut data[..], None)
+                };
                 if p.width == 0 || p.height == 0 {
                     continue;
                 }
@@ -70,7 +125,7 @@ fn experimental(
                 for y in 0..p.height {
                     let dst = ((cursor[1] + y) * ATLAS_SIZE + cursor[0]) as usize;
                     atlas.data[dst..dst + p.width as usize].copy_from_slice(
-                        &image.data[(y * p.width) as usize..((y + 1) * p.width) as usize],
+                        &data[(y * p.width) as usize..((y + 1) * p.width) as usize],
                     );
                 }
                 out.push(rune::text::GlyphQuad {

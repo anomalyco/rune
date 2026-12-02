@@ -6,7 +6,7 @@
 
 use super::El;
 use super::geom::{V, distance_to_segment_sqd, nearly_zero};
-use swash::zeno::Transform;
+use zeno::Transform;
 
 /// One vertex: device position, and the shader's `(u, v, d0, d1)`.
 #[derive(Clone, Copy)]

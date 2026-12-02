@@ -257,7 +257,6 @@ rustc-hash = "2"
 serde = "1"
 serde_json = "1"
 skrifa = "0.44"
-swash = "0.2.10"
 taffy = { version = "0.15", default-features = false }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 unicode-segmentation = "1.13"
@@ -271,6 +270,7 @@ windows = "0.62"
 windows-core = "0.62"
 windows-sys = "0.61"
 winit = { version = "0.30.13", default-features = false }
+zeno = "0.3.3"
 zeroize = "1.8"
 
 # Full debug info for the workspace crates made a single `rune` test build use 18-23 GB of RAM;
