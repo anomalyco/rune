@@ -1,0 +1,1 @@
+- Fix `PaintKeep` scroll-shifted `drawn` bounds rounding unsnapped (`El::pixel_snap(false)`) off-screen elements onto the 1/64 device-pixel grid at fractional display scales (such as 4/3), keeping shifted `drawn` rects identical to fresh paint.
