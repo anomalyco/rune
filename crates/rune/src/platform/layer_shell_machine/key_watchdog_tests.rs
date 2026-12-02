@@ -218,9 +218,19 @@ fn healthy_turning_loop_never_releases() {
     .expect("spawn watchdog");
 
     watchdog.arm_with(|| {});
-    for _ in 0..24 {
-        watchdog.record_turn();
-        std::thread::sleep(TEST_STALL / 6);
+    // Turn every sixth of the stall for four stall intervals, both by the clock, yielding while
+    // waiting: a sleep of a sixth of the stall can return after more than half of it where the OS
+    // coalesces timers (macOS for a process not in front), which is a real stall the watchdog
+    // rightly probes.
+    let start = crate::time::now();
+    let mut last = start;
+    watchdog.record_turn();
+    while start.elapsed() < TEST_STALL * 4 {
+        if last.elapsed() >= TEST_STALL / 6 {
+            watchdog.record_turn();
+            last = crate::time::now();
+        }
+        std::thread::yield_now();
     }
     assert_eq!(releases.count(), 0, "actively turning loop must keep keys");
     assert!(!watchdog.take_released());
