@@ -29,10 +29,10 @@ impl Shortcut {
     pub fn from_physical_key(key: PhysicalKeyCode, mods: crate::Mods) -> Result<Self, ShortcutError> {
         name(key).ok_or_else(|| ShortcutError::InvalidAccelerator(format!("{key:?}")))?;
         let mut bits = 0;
-        if mods.ctrl || (!cfg!(target_os = "macos") && mods.cmd) { bits |= CTRL; }
+        if mods.ctrl || (!cfg!(any(target_os = "macos", target_os = "ios")) && mods.cmd) { bits |= CTRL; }
         if mods.alt { bits |= ALT; }
         if mods.shift { bits |= SHIFT; }
-        if mods.logo || (cfg!(target_os = "macos") && mods.cmd) { bits |= SUPER; }
+        if mods.logo || (cfg!(any(target_os = "macos", target_os = "ios")) && mods.cmd) { bits |= SUPER; }
         Ok(Self { key, mods: bits })
     }
 
@@ -52,13 +52,13 @@ impl Shortcut {
         let standalone = self.key == PhysicalKeyCode::PrintScreen
             || self.key_name().strip_prefix('f').is_some_and(|n| !n.is_empty());
         if standalone || self.mods & (CTRL | ALT | SUPER) != 0 { return Ok(()); }
-        let names = if cfg!(target_os = "macos") { "⌘, ⌃ or ⌥" } else { "Ctrl, Alt or Super" };
+        let names = if cfg!(any(target_os = "macos", target_os = "ios")) { "⌘, ⌃ or ⌥" } else { "Ctrl, Alt or Super" };
         Err(ShortcutError::InvalidAccelerator(format!("{self} needs {names}")))
     }
 
     pub fn modifiers(&self) -> crate::Mods {
         crate::Mods { ctrl: self.mods & CTRL != 0, alt: self.mods & ALT != 0, shift: self.mods & SHIFT != 0,
-            logo: self.mods & SUPER != 0, cmd: self.mods & if cfg!(target_os = "macos") { SUPER } else { CTRL } != 0 }
+            logo: self.mods & SUPER != 0, cmd: self.mods & if cfg!(any(target_os = "macos", target_os = "ios")) { SUPER } else { CTRL } != 0 }
     }
 
     pub(super) fn key_name(&self) -> &'static str { name(self.key).expect("validated physical shortcut key") }
@@ -67,7 +67,7 @@ impl Shortcut {
     /// digit keys only.
     pub(crate) fn matches_key(&self, ev: &crate::KeyEvent) -> bool {
         let (want, m) = (self.modifiers(), ev.mods);
-        let logo = cfg!(target_os = "macos") || want.logo == m.logo;
+        let logo = cfg!(any(target_os = "macos", target_os = "ios")) || want.logo == m.logo;
         if want.shift != m.shift || want.alt != m.alt || want.cmd != m.cmd || want.ctrl != m.ctrl || !logo { return false; }
         let name = self.key_name();
         match &ev.key {

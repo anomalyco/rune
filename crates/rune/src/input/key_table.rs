@@ -148,7 +148,7 @@ pub(crate) const PUNCTUATION: &[(char, &str, &str)] = &[
 pub(crate) const fn mods_from_keys(shift: bool, ctrl: bool, alt: bool, logo: bool) -> Mods {
     let cmd = if cfg!(target_arch = "wasm32") {
         logo || ctrl
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         logo
     } else {
         ctrl
@@ -166,7 +166,7 @@ pub(crate) const fn web_mods(shift: bool, ctrl: bool, alt: bool, logo: bool) -> 
 /// Builds `Mods` for a headless script step: `"cmd"` sets the platform's primary key alongside
 /// `cmd`, so `"cmd": true` matches Super on macOS and Ctrl elsewhere.
 pub(crate) const fn mods_from_script(shift: bool, ctrl: bool, alt: bool, logo: bool, cmd: bool) -> Mods {
-    let mac = cfg!(target_os = "macos");
+    let mac = cfg!(any(target_os = "macos", target_os = "ios"));
     Mods { shift, cmd, alt, ctrl: ctrl || (cmd && !mac), logo: logo || (cmd && mac) }
 }
 
@@ -197,7 +197,7 @@ pub(crate) fn modifier_label(m: ChordMod, platform: KeyPlatform) -> &'static str
 }
 
 fn held_mod_specs(m: Mods) -> impl Iterator<Item = &'static ModSpec> {
-    let mac = cfg!(target_os = "macos");
+    let mac = cfg!(any(target_os = "macos", target_os = "ios"));
     [
         (m.ctrl || (!mac && m.cmd), ChordMod::Ctrl),
         (m.alt, ChordMod::Alt),
@@ -227,7 +227,7 @@ fn key_word(word: &str) -> String {
 
 /// Keycaps for held modifiers (`rune::modifier_keycaps`): glyphs on macOS, localized words elsewhere.
 pub(crate) fn modifier_keycaps(m: Mods) -> Vec<String> {
-    let mac = cfg!(target_os = "macos");
+    let mac = cfg!(any(target_os = "macos", target_os = "ios"));
     held_mod_specs(m).map(|s| if mac { s.glyph.to_owned() } else { key_word(s.word) }).collect()
 }
 
@@ -318,7 +318,7 @@ pub(crate) fn shortcut_named_label(name: &str) -> Option<String> {
     if name == "space" { return Some(key_word("Space")); }
     if let Some(n) = parse_function_key(name, 'f') { return Some(key_word(&format!("F{n}"))); }
     let spec = named_by_alias(name)?;
-    Some(key_word(if cfg!(target_os = "macos") { spec.mac_label } else { spec.shortcut_pc_label }))
+    Some(key_word(if cfg!(any(target_os = "macos", target_os = "ios")) { spec.mac_label } else { spec.shortcut_pc_label }))
 }
 
 /// Compact cap glyph for a named `Key` in the `--keys` overlay.

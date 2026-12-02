@@ -633,7 +633,7 @@ impl RuntimeCore {
             Landing::Start => (first, 0, parley::Affinity::Downstream),
             Landing::End => (last, self.content_of(last).len(), parley::Affinity::Downstream),
             Landing::WordForward => {
-                let byte = if cfg!(target_os = "macos")
+                let byte = if cfg!(any(target_os = "macos", target_os = "ios"))
                     && let Some(spec) = self.tree.nodes[first].text.as_ref()
                 {
                     let pills = pill_ranges(spec);

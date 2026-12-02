@@ -11,7 +11,9 @@ use crate::platform::embed::{EmbedFrame, LayerHost};
 use crate::runtime::Waker;
 use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
-use crate::{ColorScheme, Haptic, TouchPhase};
+use crate::{ColorScheme, Haptic, KeyModifierState, Mods, PhysicalInput, TouchPhase};
+
+use super::keys::MappedKey;
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
@@ -43,6 +45,9 @@ pub(super) trait IosApp {
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64);
+    fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool);
+    fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState);
+    fn keys_lost(&mut self);
     fn frame(&mut self) -> Option<EmbedFrame>;
     fn take_haptics(&mut self) -> Vec<Haptic>;
     fn shutdown(&mut self);
@@ -240,6 +245,59 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         if let Some(host) = &mut self.host {
             host.runtime_mut().touch(id, phase, x, y, time_secs);
         }
+    }
+
+    fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool) {
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        let rt = host.runtime_mut();
+        rt.set_key_modifier_state(key.modifier_state);
+        let logical = (pressed || rt.wants_key_up())
+            .then_some(key.logical)
+            .flatten()
+            .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
+        if let Some(physical) = key.physical {
+            let _ = rt.physical_then(
+                PhysicalInput::Key {
+                    key: physical,
+                    mods: key.mods,
+                    pressed,
+                    repeat,
+                    text: pressed.then_some(key.text).flatten(),
+                    consumed_mods: key.consumed_mods,
+                },
+                logical,
+                key.base,
+                None,
+            );
+        } else if let Some(ev) = logical {
+            if !pressed {
+                let _ = rt.key_up(ev);
+            } else if repeat {
+                rt.repeat_key(ev);
+            } else {
+                rt.key(ev);
+            }
+        }
+    }
+
+    fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState) {
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        let rt = host.runtime_mut();
+        rt.set_key_modifier_state(modifier_state);
+        let _ = rt.physical_observation(PhysicalInput::Modifiers(mods));
+    }
+
+    fn keys_lost(&mut self) {
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        let rt = host.runtime_mut();
+        rt.set_key_modifier_state(KeyModifierState::default());
+        rt.physical_input(PhysicalInput::FocusLost);
     }
 
     fn frame(&mut self) -> Option<EmbedFrame> {

@@ -58,7 +58,7 @@ impl MockView {
         let mut queue = vec![initial];
         let mut idx = 0;
         while idx < queue.len() {
-            let ev = queue[idx];
+            let ev = queue[idx].clone();
             idx += 1;
             if matches!(ev, Event::Destroy) {
                 view.gate.mark_destroying();
@@ -80,9 +80,10 @@ impl MockView {
             // Re-borrow while logging and invoking callbacks (callback cannot re-borrow `inner`
             // directly, so if `EventPump` failed to defer reentrant calls this would panic!).
             for effect in effects {
+                let is_draw = matches!(effect, Effect::DrawFrame);
                 {
                     let mut inner = view.inner.borrow_mut();
-                    inner.effects_log.push(effect);
+                    inner.effects_log.push(effect.clone());
                 }
                 if let Some(ref mut f) = cb {
                     // Hold an active mutable borrow on `inner` during the callback just like
@@ -90,7 +91,7 @@ impl MockView {
                     let _active_borrow = view.inner.borrow_mut();
                     f(effect, view);
                 }
-                if matches!(effect, Effect::DrawFrame) {
+                if is_draw {
                     queue.push(Event::FrameDone {
                         animating: false,
                         wake_after_secs: None,
@@ -373,10 +374,12 @@ fn nested_reentrant_detach_then_destroy_drains_in_fifo_order() {
     let order = RefCell::new(Vec::new());
 
     pump.dispatch(Event::DisplayLinkTick, |ev| {
+        let is_tick = matches!(ev, Event::DisplayLinkTick);
+        let is_detach = matches!(ev, Event::WindowDetached);
         order.borrow_mut().push(ev);
-        if matches!(ev, Event::DisplayLinkTick) {
+        if is_tick {
             pump.dispatch(Event::WindowDetached, |_| unreachable!());
-        } else if matches!(ev, Event::WindowDetached) {
+        } else if is_detach {
             pump.dispatch(Event::Destroy, |_| unreachable!());
             // Must be ignored once Destroy is queued.
             pump.dispatch(Event::Foregrounded, |_| unreachable!());
