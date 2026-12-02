@@ -3,6 +3,9 @@
 mod deco;
 mod effects;
 mod field;
+mod gradient;
+
+pub(in crate::runtime) use gradient::GradientGlyphCache;
 
 use super::{clip::band_line_range, icon::IconPaint, *};
 
@@ -79,8 +82,14 @@ impl RuntimeCore {
         if cover.is_none() && scale_motion == ScaleMotion::Live {
             self.paint.scale_frame = Some(AnotherFrame);
         }
-        let place_masks = self.text.begin_text(node_id.0, cover.is_none() && scale_motion != ScaleMotion::Still)
-            .into_iter().any(|e| e == crate::text::outline::PathEffect::PlaceMasks);
+        let has_grad = self.tree.nodes[i].text.as_deref().is_some_and(TextSpec::has_text_gradient);
+        let place_masks = if has_grad {
+            self.text.set_emit(crate::text::outline::Emit::Atlas);
+            false
+        } else {
+            self.text.begin_text(node_id.0, cover.is_none() && scale_motion != ScaleMotion::Still)
+                .into_iter().any(|e| e == crate::text::outline::PathEffect::PlaceMasks)
+        };
         if place_masks {
             self.paint.scale_frame = Some(AnotherFrame);
         }
@@ -190,6 +199,13 @@ impl RuntimeCore {
         let flow = laid.view();
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let has_fx = spec.has_glyph_effects();
+        let text_grad = spec.cold.get().and_then(|c| c.text_gradient.as_deref()).filter(|g| !g.is_empty());
+        let has_grad = text_grad.is_some();
+        let grad_screen_box = text_grad.map(|_| {
+            let w = (leaf.x1 - leaf.x0).max(flow.full_width() * tk).max(1.0);
+            let h = (leaf.y1 - leaf.y0).max(text_height(spec, flow, s) * tk).max(1.0);
+            [leaf.x0 - leaf.off[0] + glide[0], leaf.y0 - leaf.off[1] + glide[1], w, h]
+        });
         let fx_bleed_px = if has_fx { spec.effect_bleed_pt() * s } else { 0.0 };
         let lands = self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()));
         let packed_fade = crate::render::pack_fade(fade, clip, clip);
@@ -214,6 +230,9 @@ impl RuntimeCore {
                 f32::NEG_INFINITY..f32::INFINITY
             };
             let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
+            if has_grad {
+                self.paint.text_quads.remove(n.id, piece.index);
+            }
             if has_fx {
                 self.paint.text_quads.remove(n.id, piece.index);
                 if !lands {
@@ -266,6 +285,7 @@ impl RuntimeCore {
                     && !bytes
                     && !place_masks
                     && !has_fx
+                    && !has_grad
                     && !lands;
                 let emit_key = self.text.emit_key();
                 if let Some(l) = shared.filter(|_| still && !direct && !secret)
@@ -332,8 +352,17 @@ impl RuntimeCore {
                 tk / raster
             };
             self.text.set_glide([0.0; 2]);
+            let grad_sampler = text_grad.zip(grad_screen_box).and_then(|(grad, sb)| {
+                let grad_box = if zoom == 1.0 && origin == r_origin {
+                    sb
+                } else {
+                    let inv = 1.0 / zoom.max(1e-4);
+                    [(sb[0] - origin[0]) * inv + r_origin[0], (sb[1] - origin[1]) * inv + r_origin[1], sb[2] * inv, sb[3] * inv]
+                };
+                gradient::LinearSampler::new(grad, grad_box, srgb)
+            });
             let base = premul(color, o, srgb);
-            let cacheable = quads.is_some() && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
+            let cacheable = quads.is_some() && !has_grad && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
             let mut any_culled = false;
             let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
@@ -375,13 +404,13 @@ impl RuntimeCore {
                     continue;
                 }
                 if out { continue; }
-                let mut f = base;
+                let mut override_color: Option<[f32; 4]> = None;
                 if q.ink > 0 && let Some(c) = spans.get(q.ink as usize - 1).and_then(|sp| sp.color) {
-                    f = premul(c, o, srgb);
+                    override_color = Some(premul(c, o, srgb));
                 }
                 let cbyte = piece.content(q.byte as usize);
                 if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
-                    f = c;
+                    override_color = Some(c);
                 }
                 if has_hl_fg
                     && let Some(c) = spec.cold.highlights.iter().rev().find_map(|h| {
@@ -389,15 +418,40 @@ impl RuntimeCore {
                         (a..b).contains(&cbyte).then_some(h.fg).flatten()
                     })
                 {
-                    f = premul(c, o, srgb);
+                    override_color = Some(premul(c, o, srgb));
                 }
                 if !link_fx.is_empty() && let Some(c) = link_fx.glyph_color(cbyte as u32) {
-                    f = premul(c, o, srgb);
+                    override_color = Some(premul(c, o, srgb));
                 }
-                if let Some(fade_rev) = reveal {
+                let reveal_a = if let Some(fade_rev) = reveal {
                     let a = fade_rev.alpha(cbyte as u32, self.scene.store().node_time(n.id));
                     if a <= 0.0 { continue; }
-                    f = f.map(|v| v * a);
+                    a
+                } else {
+                    1.0
+                };
+                if q.color == 0
+                    && override_color.is_none()
+                    && let Some(sampler) = &grad_sampler
+                {
+                    if let Some(inst) = gradient::emit_gradient_glyph(
+                        q,
+                        sampler,
+                        o * reveal_a,
+                        clip,
+                        fade,
+                        &self.text,
+                        &mut self.paint.gradient_glyphs,
+                        &mut self.images,
+                    ) {
+                        self.instances.push(zoom_glyph(inst, origin, r_origin, zoom));
+                        *glyph_count += 1;
+                    }
+                    continue;
+                }
+                let mut f = override_color.unwrap_or(base);
+                if reveal_a < 1.0 {
+                    f = f.map(|v| v * reveal_a);
                 }
                 self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, f, clip, fade)
                     .map(|g| zoom_glyph(g, origin, r_origin, zoom)));

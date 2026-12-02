@@ -267,6 +267,8 @@ pub(crate) struct TextCold {
     /// Glyph drop shadows drawn behind stroke and fills (`El::text_shadow`).
     pub(crate) text_shadows: Vec<TextShadow>,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
+    /// Linear gradient clipped to this element's glyphs (`El::text_gradient`).
+    pub(crate) text_gradient: Option<Box<crate::Gradient>>,
     pub(crate) secure_revealed: bool,
 }
 
@@ -309,6 +311,7 @@ impl Empty for TextCold {
         text_stroke: None,
         text_shadows: Vec::new(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
+        text_gradient: None,
         secure_revealed: false,
     };
 }
@@ -400,6 +403,12 @@ impl TextSpec {
     /// The palette its rich decorations draw in.
     pub(crate) fn rich_style(&self) -> crate::edit::RichStyle {
         self.cold.rich_style.unwrap_or_default()
+    }
+
+    /// Whether this text fills its glyphs with a linear gradient (`El::text_gradient`).
+    #[inline]
+    pub(crate) fn has_text_gradient(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.text_gradient.as_deref().is_some_and(|g| !g.is_empty()))
     }
 
     /// Whether this text carries a visible glyph outline stroke or drop shadow.

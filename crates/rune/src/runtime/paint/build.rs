@@ -14,6 +14,7 @@ impl RuntimeCore {
         self.instances.clear();
         // Quads a text hasn't drawn with for a while go, with the layouts they hold.
         self.paint.text_quads.begin_frame();
+        self.paint.gradient_glyphs.begin_frame();
         let mut pinned_pages = 0u32;
         for f in self.motion.flights() {
             for q in &f.glyphs {

@@ -114,6 +114,8 @@ pub(crate) struct PaintState {
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
     pub(in crate::runtime) text_quads: quads::TextQuads,
+    /// Bounded cache of gradient-shaded glyph RGBA images (`El::text_gradient`).
+    pub(in crate::runtime) gradient_glyphs: super::content::GradientGlyphCache,
     /// `El::system_material` elements built this frame, in paint order.
     pub(super) materials: Vec<crate::system_material::MaterialDraw>,
     /// `El::web_image` / `El::web_image_fit` elements built this frame, in paint order.
@@ -214,6 +216,7 @@ impl PaintState {
             node_caches: HashMap::default(),
             text_rows: HashMap::default(),
             text_quads: quads::TextQuads::new(),
+            gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),
             web_images: Vec::new(),
             has_materials: false,
@@ -281,6 +284,7 @@ impl PaintState {
         shrink_map(&mut self.icon_anim_clocks, 16);
         shrink_map(&mut self.last_anchor_targets, 16);
         self.text_quads.rest(|id| node_index.contains_key(&id));
+        self.gradient_glyphs.rest();
         self.keep.rest(live_nodes, live_inst);
     }
 

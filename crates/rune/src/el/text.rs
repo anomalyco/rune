@@ -333,6 +333,35 @@ impl El {
         }
         self
     }
+    /// Fills this text element's glyphs with a linear [`Gradient`](crate::Gradient) mapped across
+    /// the element's text box, matching CSS `background: linear-gradient(...); background-clip:
+    /// text; -webkit-text-fill-color: transparent`.
+    ///
+    /// The gradient spans all wrapped lines seamlessly while preserving kerning, text selection,
+    /// inline spans, [`El::text_stroke`], [`El::text_shadow`], and [`El::opacity`]. Passing an
+    /// empty gradient clears any existing text gradient without allocating cold text state on
+    /// plain text.
+    #[inline]
+    pub fn text_gradient(mut self, gradient: crate::Gradient) -> Self {
+        let next = (!gradient.is_empty()).then_some(gradient);
+        self.set_text_gradient(next);
+        self
+    }
+    /// [`El::text_gradient`] in place; pass `None` or an empty gradient to restore flat ink.
+    #[inline]
+    pub fn set_text_gradient(&mut self, gradient: Option<crate::Gradient>) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            let next = gradient.filter(|g| !g.is_empty()).map(Box::new);
+            if next.is_some() {
+                if t.cold.text_gradient != next {
+                    t.cold.text_gradient = next;
+                }
+            } else if let Some(cold) = t.cold.get_mut_if_some() {
+                cold.text_gradient = None;
+            }
+        }
+        self
+    }
     /// Measure this text as the grapheme at byte `at` of `run`, shaped as one line in the same
     /// style, instead of on its own rounded up to a device pixel. Neighbouring cells of one run
     /// then sit at its fractional, kerned advances and together take its width, and each draws

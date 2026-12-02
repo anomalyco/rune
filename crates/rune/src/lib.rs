@@ -245,6 +245,7 @@ pub use gpu::memory::GpuMemoryPolicy;
 #[doc(hidden)]
 pub use gpu::metal::bench::dispatch_overhead as __metal_dispatch_overhead;
 pub use gpu::springs as gpu_springs;
+pub use gradient::Gradient;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
@@ -418,6 +419,7 @@ pub use render::warm_gpu_with;
 pub use rune_core::color;
 pub use rune_core::dirs;
 pub use rune_core::env;
+pub use rune_core::gradient;
 pub use rune_core::growth;
 pub use rune_core::latest;
 pub use rune_core::live;
