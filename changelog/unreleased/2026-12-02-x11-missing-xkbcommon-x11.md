@@ -1,0 +1,1 @@
+- X11 without `libxkbcommon-x11.so.0` (Ubuntu installs `libxkbcommon0` without it): the event loop's creation fails with an error naming the library and its `libxkbcommon-x11-0` package, instead of a panic in xkbcommon-dl at start.
