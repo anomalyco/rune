@@ -24,6 +24,7 @@ fn spec<'a>(content: &'a str, text_indent: f32, dir: TextDir, pretty: bool, by_p
         line_widgets: &[],
         no_wrap_ranges: &[], span_styles: &[], element_features: &[],
         text_indent,
+        hanging_indent: crate::HangingIndent::None,
         style: body(),
         shape_key: None,
         wrap_anywhere: false,
@@ -222,12 +223,12 @@ fn cache_key_separates_indents_and_rebreaks_without_reshaping() {
     let sample = "Rebreaking a cached paragraph across text_indent values never shapes twice.";
     let s0 = spec(sample, 0.0, TextDir::Fixed(Flow::Ltr), false, false);
     let shape = s0.fresh_shape_key(1.0);
-    assert_eq!(hash::break_key(shape, None, Alignment::Start, None, 0.0), shape);
-    assert_eq!(hash::break_key(shape, None, Alignment::Start, None, -0.0), shape);
-    assert_ne!(hash::break_key(shape, None, Alignment::Start, None, 16.0), shape);
+    assert_eq!(hash::break_key(shape, None, Alignment::Start, None, 0.0, crate::HangingIndent::None), shape);
+    assert_eq!(hash::break_key(shape, None, Alignment::Start, None, -0.0, crate::HangingIndent::None), shape);
+    assert_ne!(hash::break_key(shape, None, Alignment::Start, None, 16.0, crate::HangingIndent::None), shape);
     assert_ne!(
-        hash::break_key(shape, Some(180.0), Alignment::Start, None, 16.0),
-        hash::break_key(shape, Some(180.0), Alignment::Start, None, -16.0),
+        hash::break_key(shape, Some(180.0), Alignment::Start, None, 16.0, crate::HangingIndent::None),
+        hash::break_key(shape, Some(180.0), Alignment::Start, None, -16.0, crate::HangingIndent::None),
     );
 
     let before = ts.shaped;

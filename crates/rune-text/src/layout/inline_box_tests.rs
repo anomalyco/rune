@@ -332,6 +332,7 @@ fn measure_inline_matches_layout_to_the_bit() {
         line_widgets: &[],
         no_wrap_ranges: &[], span_styles: &[], element_features: &[],
             text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None,
             style,
             shape_key: None,
             wrap_anywhere: false,

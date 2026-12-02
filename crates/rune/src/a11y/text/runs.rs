@@ -164,7 +164,8 @@ pub(super) fn build_visual_line(
     if range.end > content.len() { return None; }
     let mut raw_clusters = Vec::new();
     let line_rtl = p.flow == crate::el::Flow::Rtl;
-    let mut max_right = m.offset;
+    let line_start = m.inline_min_coord + m.offset;
+    let mut max_right = line_start;
     for run in line.runs() {
         let mut cx = m.inline_min_coord
             + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset);
@@ -173,7 +174,7 @@ pub(super) fn build_visual_line(
             let r = cl.text_range();
             let r = p.content(r.start)..p.content(r.end);
             if r.start < range.end && r.end <= range.end && !r.is_empty() {
-                raw_clusters.push((r, (cx - m.offset) / s, adv / s, cl.is_word_boundary()));
+                raw_clusters.push((r, (cx - line_start) / s, adv / s, cl.is_word_boundary()));
             }
             cx += adv;
             max_right = max_right.max(cx);
@@ -204,7 +205,7 @@ pub(super) fn build_visual_line(
         at = r.end;
     }
     if at < range.end {
-        let end_x = (max_right - m.offset).max(0.0) / s;
+        let end_x = (max_right - line_start).max(0.0) / s;
         push_span_chunks(content, at..range.end, end_x, 0.0, &mut lengths, &mut positions, &mut widths);
     }
     word_starts.retain(|&w| (w as usize) < lengths.len());
@@ -213,7 +214,7 @@ pub(super) fn build_visual_line(
     }
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
-    let rect = [origin[0] + m.offset / s, origin[1] + top, (max_right - m.offset).max(0.0) / s, height];
+    let rect = [origin[0] + line_start / s, origin[1] + top, (max_right - line_start).max(0.0) / s, height];
     Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false })
 }
 
@@ -276,10 +277,11 @@ fn push_bidi_line_runs(
     if range.end > content.len() { return false; }
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
-    let line_x0 = origin[0] + m.offset / s;
+    let line_start = m.inline_min_coord + m.offset;
+    let line_x0 = origin[0] + line_start / s;
     let line_y0 = origin[1] + top;
 
-    let mut max_right = m.offset;
+    let mut max_right = line_start;
     let has_replaced = piece_pills.iter().any(|pill| pill.bare.as_deref().is_some_and(|b| b.replace.is_some()));
     let mut replaced_boxes: Vec<(std::ops::Range<usize>, f32, f32, Option<&str>)> = Vec::new();
     if has_replaced {
@@ -293,7 +295,7 @@ fn push_bidi_line_runs(
                 let r = p.content(pill.start as usize)..p.content(pill.end as usize);
                 if r.start < range.end && r.end <= range.end && !r.is_empty() {
                     max_right = max_right.max(ib.x + ib.width);
-                    replaced_boxes.push((r, (ib.x - m.offset) / s, ib.width / s, bare.label.as_deref()));
+                    replaced_boxes.push((r, (ib.x - line_start) / s, ib.width / s, bare.label.as_deref()));
                 }
             }
         }
@@ -314,7 +316,7 @@ fn push_bidi_line_runs(
             let in_replaced = !replaced_boxes.is_empty()
                 && replaced_boxes.iter().any(|(rr, _, _, _)| rr.start <= r.start && r.end <= rr.end);
             if !in_replaced && r.start < range.end && r.end <= range.end && !r.is_empty() {
-                raw_clusters.push((r, (cx - m.offset) / s, adv / s, cl.is_word_boundary(), cl.is_rtl(), None));
+                raw_clusters.push((r, (cx - line_start) / s, adv / s, cl.is_word_boundary(), cl.is_rtl(), None));
             }
             cx += adv;
             max_right = max_right.max(cx);
@@ -335,7 +337,7 @@ fn push_bidi_line_runs(
             range,
             text: None,
             raw_offsets: None,
-            rect: [line_x0, line_y0, (max_right - m.offset).max(0.0) / s, height],
+            rect: [line_x0, line_y0, (max_right - line_start).max(0.0) / s, height],
             lengths,
             positions,
             widths,

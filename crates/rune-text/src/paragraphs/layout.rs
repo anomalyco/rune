@@ -36,7 +36,7 @@ impl TextSystem {
         let indented = blocks.iter().any(|&b| b != Block::Paragraph).then_some(blocks);
         let pretty = spec.by_line && spec.pretty && !input && max_width.is_some() && !matches!(spec.style.family, Family::Mono | Family::SystemMono);
         let pretty_bit = if pretty { 0x7072_6574_7479_0001 } else { 0 };
-        let key = hash::mix_code_block(hash::break_key(whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent), spec.code_block, indented) ^ pretty_bit;
+        let key = hash::mix_code_block(hash::break_key(whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented) ^ pretty_bit;
         let g = self.generation;
         if let Some(e) = self.paragraphs.get_mut(&key) {
             e.used = g;
@@ -46,16 +46,16 @@ impl TextSystem {
         // was laid out there too, keeps its paragraphs without breaking them again.
         let prev = match prev {
             Some(TextLayout::Paragraphs(p)) if p.shaped_epoch != self.shaped_epoch => None,
-            Some(TextLayout::Paragraphs(p)) if p.max_width == max_width && p.align == align && p.text_indent == spec.text_indent && p.code_block == spec.code_block => Some(p.clone()),
+            Some(TextLayout::Paragraphs(p)) if p.max_width == max_width && p.align == align && p.text_indent == spec.text_indent && p.hanging_indent == spec.hanging_indent && p.code_block == spec.code_block => Some(p.clone()),
             Some(TextLayout::Paragraphs(p)) => {
-                let there = hash::mix_code_block(hash::break_key(p.whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent), spec.code_block, indented) ^ pretty_bit;
+                let there = hash::mix_code_block(hash::break_key(p.whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented) ^ pretty_bit;
                 Some(self.paragraphs.get(&there).map_or_else(|| p.clone(), |e| e.value.clone()))
             }
             _ => None,
         };
         // This text laid out at another width measuring asked for this commit: a paragraph
         // neither keeps is broken again from it rather than shaped twice.
-        let other = self.last_paragraphs.clone().filter(|o| o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent));
+        let other = self.last_paragraphs.clone().filter(|o| o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent));
         let built = Rc::new(self.lay_out_paragraphs(spec, input, scale, max_width, align, (whole, key), prev.as_deref(), other.as_deref()));
         self.last_paragraphs = Some(built.clone());
         let cost = built.cache_cost();
@@ -119,7 +119,7 @@ impl TextSystem {
         let n = found.len();
         let before = found.iter().zip(old).take_while(|(f, o)| f.3 == o.key).count();
         let after = found[before..].iter().rev().zip(old[before..].iter().rev()).take_while(|(f, o)| f.3 == o.key).count();
-        let rebreak = prev.is_some_and(|p| p.max_width != max_width || p.align != align);
+        let rebreak = prev.is_some_and(|p| p.max_width != max_width || p.align != align || p.hanging_indent != spec.hanging_indent);
         let rebreak_first = prev.is_some_and(|p| p.text_indent != spec.text_indent);
         let line = style.line_px() * scale;
         // Each record found with the one the last layout had for it. A waiting one broken at
@@ -195,25 +195,29 @@ impl TextSystem {
             // A kept paragraph broken at another width, or this text's own paragraph at the
             // other width measuring asks for, breaks again here rather than shaping anew.
             let again = match kept { Some(o) if para_rebreak => Some(o), Some(_) => None, None => twin };
+            let words = &content[a..b];
+            let para_text = |isolates: &[(u32, u32)]| -> Cow<'_, str> {
+                if isolates.is_empty() { Cow::Borrowed(words) } else { Cow::Owned(with_isolates(words, isolates)) }
+            };
             let mut layout = match (kept, again) {
                 (_, Some(o)) => {
                     let mut l = o.layout.clone();
-                    line_break::rebreak(Rc::make_mut(&mut l), blocks, para_code, para_indent, style.size, scale, max_width, spec.wrap_anywhere, align);
+                    let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
+                    line_break::rebreak(Rc::make_mut(&mut l), &text, blocks, para_code, para_indent, spec.hanging_indent, style.size, scale, max_width, spec.wrap_anywhere, align);
                     // Re-broken, in place or as a copy: the lines it draws now are new.
                     self.layout_ids.build(&l);
                     l
                 }
                 (Some(o), None) => o.layout.clone(),
                 (None, None) => {
-                    let words = &content[a..b];
-                    let text: Cow<str> = if isolates.is_empty() { Cow::Borrowed(words) } else { Cow::Owned(with_isolates(words, &isolates)) };
+                    let text = para_text(&isolates);
                     let spans: Vec<Span> = spans_in(&layout_spans, a, b, &isolates, layout_disjoint).collect();
                     let pills: Vec<PillChip> = pills_in(spec.pills, a, b, &isolates).collect();
                     let span_boxes: Vec<SpanBoxRun> = span_boxes_in(spec.span_boxes, a, b, &isolates).collect();
                     let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
                     let span_styles: Vec<SpanStyle> = span_styles_in(spec.span_styles, a, b, &isolates).collect();
                     let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(&text, &spans, style) };
+                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(&text, &spans, style) };
                     self.layout_input(&para_in, scale, max_width, align, Keep::Owned)
                 }
             };
@@ -276,7 +280,8 @@ impl TextSystem {
             let want_frac = if layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
             let have_frac = match (kept, again) { (Some(o), None) => o.y_frac, _ => 0.0 };
             if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !interior_gaps.is_empty()) {
-                line_break::rebreak_at_y_with_gaps(Rc::make_mut(&mut layout), blocks, para_code, para_indent, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &interior_gaps);
+                let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
+                line_break::rebreak_at_y_with_gaps(Rc::make_mut(&mut layout), &text, blocks, para_code, para_indent, spec.hanging_indent, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &interior_gaps);
                 self.layout_ids.build(&layout);
                 let base_h = if a == b { layout.height().max(line) } else { layout.height() };
                 (height, widths) = (base_h + total_interior_gap as f32, [layout.width(), layout.full_width()]);
@@ -327,7 +332,7 @@ impl TextSystem {
             style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, byte_order: spec.is_byte_order(), ascii,
         }));
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
-        ParagraphLayout { paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, keyed, lazy }
+        ParagraphLayout { paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, keyed, lazy }
     }
 }
 

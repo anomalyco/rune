@@ -66,6 +66,8 @@ pub struct ParagraphLayout {
     /// First-line `text_indent` in points and device pixels (paragraph 0, line 0 only).
     pub(super) text_indent: f32,
     pub(super) text_indent_px: f32,
+    /// Continuation-line hanging indent applied to wrapped lines of every paragraph.
+    pub(super) hanging_indent: HangingIndent,
     /// [`Block::Code`] spacing and gutter settings this layout was built with.
     pub(super) code_block: crate::CodeBlockLayout,
     /// Its text's shape key, which its layouts at other widths are cached under.
@@ -106,8 +108,8 @@ impl ParagraphLayout {
     /// Rebuilds this layout after filling waiting paragraphs, preserving all metadata fields
     /// (exhaustive destructure prevents field drift across fills).
     pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
-        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
-        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
+        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
+        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
     }
 
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)

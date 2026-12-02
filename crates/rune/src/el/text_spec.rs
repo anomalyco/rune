@@ -228,6 +228,8 @@ pub(crate) struct TextCold {
     pub(crate) span_radius: f32,
     /// First-line indentation in points (negative for hanging indent); see [`El::text_indent`](crate::El::text_indent).
     pub(crate) text_indent: f32,
+    /// Continuation-line hanging indent for wrapped paragraphs; see [`El::hanging_indent`](crate::El::hanging_indent).
+    pub(crate) hanging_indent: crate::text::HangingIndent,
     /// Vertical alignment of laid-out text inside a taller content box; see [`El::align_y`](crate::El::align_y).
     pub(crate) align_y: Align,
     /// The `truncate_fade` edge's width in ems (see [`El::truncate_fade_width`](crate::El::truncate_fade_width)).
@@ -298,6 +300,7 @@ impl Empty for TextCold {
         rings: Vec::new(),
         span_radius: crate::text::SPAN_RADIUS,
         text_indent: 0.0,
+        hanging_indent: crate::text::HangingIndent::None,
         align_y: Align::Start,
         fade_em: crate::el::TRUNCATE_FADE_EM,
         strikes: Vec::new(),
@@ -402,6 +405,7 @@ impl TextSpec {
             span_styles: &self.cold.span_styles,
             element_features: &self.cold.font_features,
             text_indent: self.cold.text_indent,
+            hanging_indent: self.cold.hanging_indent,
             style: self.style,
             shape_key: self.shape_key(scale),
             wrap_anywhere: self.wrap_anywhere,
@@ -713,6 +717,7 @@ impl TextSpec {
             cold.line_widgets.clear();
             cold.line_fills.clear();
             cold.text_indent = 0.0;
+            cold.hanging_indent = crate::text::HangingIndent::None;
             cold.blocks.clear();
             cold.soft_breaks.clear();
             cold.pills.clear();

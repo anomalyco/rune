@@ -218,6 +218,10 @@ fn spec_elide_keys(spec: &TextSpec, scale: f32, mode: u8, param: usize, max_w: f
     if spec.cold.text_indent != 0.0 {
         key ^= u64::from(spec.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
+    let (htag, hbits) = spec.cold.hanging_indent.hash_bits();
+    if htag != 0 {
+        key ^= (u64::from(hbits) | (u64::from(htag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
     let cb = spec.cold.code_block_style.layout();
     if !cb.is_default() && blocks.is_some_and(|b| b.contains(&crate::edit::Block::Code)) {
         let mut h = rustc_hash::FxHasher::default();
@@ -381,7 +385,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, scal
 pub(in crate::runtime) fn last_line_width(l: &Layout<Ink>, lines: usize) -> f32 {
     l.lines().take(lines).last().map_or(0.0, |line| {
         let m = line.metrics();
-        m.indent + m.advance - m.hanging_advance
+        m.inline_min_coord + m.indent + m.advance - m.hanging_advance
     })
 }
 
@@ -389,7 +393,8 @@ fn all_lines_fit(l: &Layout<Ink>, lines: usize, max_w: f32) -> bool {
     l.len() <= lines
         && l.lines().all(|line| {
             let m = line.metrics();
-            m.indent + m.advance - m.hanging_advance <= max_w + 0.5
+            let room = (m.inline_max_coord - m.inline_min_coord).min(max_w);
+            m.indent + m.advance - m.hanging_advance <= room + 0.5
         })
 }
 
