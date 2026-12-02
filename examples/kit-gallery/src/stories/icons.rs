@@ -218,3 +218,57 @@ pub(super) fn file_tree_lazy_branches(s: &G, k: &Kit, _layer: &mut Vec<El>) -> E
     let status = s.tree_action.as_deref().unwrap_or("Expand 'remote' to lazy-load, or toggle 'empty'");
     col().gap(8.0).child(panel).child(name(k, status))
 }
+
+/// A file tree with tri-state checkboxes using `Tree::checkboxes`: folders show checked,
+/// unchecked or indeterminate from their descendant files, and Space toggles the focused row.
+pub(super) fn file_tree_checkboxes(s: &G, k: &Kit, _layer: &mut Vec<El>) -> El {
+    let tree = Tree::new(|s: &G| &s.checkbox_files, |s: &mut G| &mut s.checkbox_files, FileNode::label)
+        .row(TreeItem::file)
+        .checkboxes(
+            |s: &G, id: &str| {
+                if !s.checkbox_files.is_branch(id) {
+                    return Some(s.checkbox_checked.contains(id));
+                }
+                let mut total = 0usize;
+                let mut on = 0usize;
+                for n in s.checkbox_files.subtree(id).filter(|n| !n.dir) {
+                    total += 1;
+                    if s.checkbox_checked.contains(&n.path) {
+                        on += 1;
+                    }
+                }
+                if total == 0 {
+                    Some(s.checkbox_checked.contains(id))
+                } else if on == 0 {
+                    Some(false)
+                } else if on == total {
+                    Some(true)
+                } else {
+                    None
+                }
+            },
+            |s: &mut G, id: &str, on: bool, _| {
+                let targets: Vec<String> = if s.checkbox_files.is_branch(id) {
+                    s.checkbox_files.subtree(id).filter(|n| !n.dir).map(|n| n.path.clone()).collect()
+                } else {
+                    vec![id.to_owned()]
+                };
+                for path in targets {
+                    if on {
+                        s.checkbox_checked.insert(path);
+                    } else {
+                        s.checkbox_checked.remove(&path);
+                    }
+                }
+                s.tree_action = Some(format!("{} {id}", if on { "Checked" } else { "Unchecked" }));
+            },
+        )
+        .name("Export files")
+        .scroll_bar(true)
+        .build(s, k)
+        .h(9.0 * 24.0 + 8.0);
+    let panel = col().w(260.0).fill(k.c.bg_base).pt(4.0).px(8.0).child(tree);
+    let count = s.checkbox_checked.len();
+    let detail = s.tree_action.as_deref().unwrap_or("Click checkboxes or press Space; Enter opens or toggles");
+    col().gap(8.0).child(panel).child(name(k, &format!("{count} selected · {detail}")))
+}

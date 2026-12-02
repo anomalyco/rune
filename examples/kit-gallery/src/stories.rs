@@ -132,6 +132,10 @@ macro_rules! stories {
                 s.lazy_files = crate::lazy_files();
                 s.lazy_loaded.clear();
             }
+            if $id == "rune-tree--checkboxes" {
+                s.checkbox_files = crate::checkbox_files();
+                s.checkbox_checked = crate::checkbox_checked();
+            }
             if $id == "rune-focus--key-preview" {
                 s.key_preview_edit = TextEdit::new("");
                 s.key_preview_edit.focused = true;
@@ -383,6 +387,7 @@ stories! {
     "rune-tree--files" => icons::file_tree,
     "rune-tree--scroll-menu" => icons::file_tree_scroll_menu,
     "rune-tree--lazy-branches" => icons::file_tree_lazy_branches,
+    "rune-tree--checkboxes" => icons::file_tree_checkboxes,
     "rune-split-view--flat-main" => split_view::flat_main,
     "rune-table--options" => table::options,
     "rune-table--wide" => table::wide,

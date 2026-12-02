@@ -2,16 +2,19 @@ use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Color, El, GrowthSpec, Icon, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, col, el, icon, rich, row, text};
 
-use crate::{Kit, ScrollBarStyle};
+use crate::list_nav::allows_list_mods;
+use crate::{Checkbox, Kit, ScrollBarStyle};
 
 use super::{FileNode, TreeKey, TreeModel, TreeRow};
 
-/// What a standard tree row shows after its indent and chevron: an icon, a label and trailing
-/// content (change counts, a status dot, a badge, or any element).
+/// What a standard tree row shows after its indent and chevron: an optional leading element
+/// (such as a checkbox), an icon, a label and trailing content (change counts, a status dot, a
+/// badge, or any element).
 pub struct TreeItem {
     label: String,
+    leading: Option<El>,
     icon: Option<&'static Icon>,
     icon_color: Option<Color>,
     label_color: Option<Color>,
@@ -26,6 +29,7 @@ impl TreeItem {
     pub fn new(label: impl Into<String>) -> TreeItem {
         TreeItem {
             label: label.into(),
+            leading: None,
             icon: None,
             icon_color: None,
             label_color: None,
@@ -40,6 +44,29 @@ impl TreeItem {
     /// tree styled [`TreeStyle::chevron_only_folders`] leaves the folder icon out.
     pub fn file<D>(node: &FileNode<D>, row: &TreeRow) -> TreeItem {
         TreeItem::new(node.name.clone()).icon(node.icon(row.expanded == Some(true)))
+    }
+    /// An element placed between the disclosure chevron and the icon (or label when there is no
+    /// icon), vertically centred and indented with the row. Presses on it go to the leading
+    /// element only and never select, open or toggle the row.
+    ///
+    /// ```
+    /// # use rune_kit::{Checkbox, Kit, TreeItem};
+    /// # let kit = Kit::neutral(true);
+    /// # let _ =
+    /// TreeItem::new("src")
+    ///     .leading(Checkbox::new(true).build(&kit))
+    /// # ;
+    /// ```
+    pub fn leading(mut self, e: El) -> Self {
+        self.leading = Some(e);
+        self
+    }
+    fn prepend_leading(mut self, e: El, gap: f32) -> Self {
+        self.leading = Some(match self.leading.take() {
+            Some(rest) => row().role("none").gap(gap).center_y().child(e).child(rest),
+            None => e,
+        });
+        self
     }
     pub fn icon(mut self, i: &'static Icon) -> Self {
         self.icon = Some(i);
@@ -126,8 +153,9 @@ impl TreeItem {
             }
         }
         let folder = r.expanded.is_some();
-        // A file's icon takes the chevron's lane in a chevron-only tree.
-        let icon_in_lane = style.chevron_only && !folder && self.icon.is_some();
+        // A file's icon takes the chevron's lane in a chevron-only tree, unless a leading
+        // element sits after the chevron and needs every sibling at the same depth to line up.
+        let icon_in_lane = style.chevron_only && !folder && self.icon.is_some() && self.leading.is_none();
         let chevron = el().key("chevron").size(chevron_w, chevron_w).center().a11y_hidden();
         if let Some(open) = r.expanded {
             e = e.child(
@@ -144,6 +172,9 @@ impl TreeItem {
             );
         } else if !icon_in_lane {
             e = e.child(chevron);
+        }
+        if let Some(leading) = self.leading {
+            e = e.child(leading_slot(leading));
         }
         if let Some(i) = self.icon.filter(|_| !(style.chevron_only && folder)) {
             e = e.child(icon(i, 16.0).key("icon").color(self.icon_color.unwrap_or(c.icon_muted)).a11y_hidden());
@@ -183,6 +214,20 @@ impl TreeItem {
         }
         e.children(self.trailing)
     }
+}
+
+/// Wraps a row's leading element so presses anywhere inside it go to that element only (never
+/// falling through to the row's selection, open or toggle handlers), while keeping the wrapper
+/// transparent in the accessibility tree so the leading element keeps its own role and label.
+fn leading_slot(leading: El) -> El {
+    row()
+        .key("leading")
+        .role("none")
+        .center_y()
+        .on_press_tx_any(|tx| tx.live_only())
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .child(leading)
 }
 
 /// The byte range of `q` in `s`, ignoring ASCII case.
@@ -319,6 +364,8 @@ type RowFn<T> = Rc<dyn for<'a> Fn(&T, &TreeRow<'a>) -> TreeItem>;
 type IdFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 type ToggleFn<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
 type MenuFn<S> = Rc<dyn Fn(&mut S, &str, PointerPress, &mut Tx)>;
+type CheckGetFn<S> = Rc<dyn Fn(&S, &str) -> Option<bool>>;
+type CheckSetFn<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
 
 trait TreeBind {
     fn bind_virtual_rows(&self, rows: El, count: usize, style: TreeStyle, kit: Rc<Kit>) -> El;
@@ -339,28 +386,55 @@ struct TreeHandlers<S, T> {
     on_open: Option<IdFn<S>>,
     on_toggle: Option<ToggleFn<S>>,
     on_menu: Option<MenuFn<S>>,
+    checkboxes: Option<(CheckGetFn<S>, CheckSetFn<S>)>,
 }
 
 impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
     fn bind_virtual_rows(&self, rows: El, count: usize, style: TreeStyle, kit: Rc<Kit>) -> El {
         let (get_key, get, get_mut, label) = (self.get.clone(), self.get.clone(), self.get_mut.clone(), self.label.clone());
-        let (row_fn, sel, open, toggle, menu) = (
+        let (row_fn, sel, open, toggle, menu, checkboxes) = (
             self.row.clone(),
             self.on_select.clone(),
             self.on_open.clone(),
             self.on_toggle.clone(),
             self.on_menu.clone(),
+            self.checkboxes.clone(),
         );
         let build_row = move |s: &S, i: usize| -> El {
             let m = get(s);
             let Some((data, r)) = m.row(i) else { return el() };
-            let item = match &row_fn {
+            let mut item = match &row_fn {
                 Some(f) => f(data, &r),
                 None => TreeItem::new(label(data)),
             };
             let id = r.id.to_owned();
             let openable = r.expanded.is_some();
+            let check_state = if let Some((get_chk, set_chk)) = &checkboxes {
+                let state = get_chk(s, &id);
+                let (pick, get_chk, set_chk) = (id.clone(), get_chk.clone(), set_chk.clone());
+                let checkbox = Checkbox::new(state == Some(true))
+                    .indeterminate(state.is_none())
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        let next = get_chk(s, &pick) != Some(true);
+                        set_chk(s, &pick, next, tx);
+                    })
+                    .build(&kit)
+                    .key("checkbox")
+                    .focusable(false)
+                    .preserve_focus_on_press(true)
+                    .a11y_hidden();
+                item = item.prepend_leading(checkbox, style.gap);
+                Some(state)
+            } else {
+                None
+            };
             let mut e = item.build(&kit, &r, &style).key(r.id);
+            if let Some(state) = check_state {
+                e = match state {
+                    Some(on) => e.checked(on),
+                    None => e.checked_mixed(),
+                };
+            }
             // A click selects the row (Shift extends and Cmd toggles, in a multi-select tree);
             // on a folder it also opens or closes it, as a file tree's does.
             let (pick, sel, toggle, get_mut) = (id.clone(), sel.clone(), toggle.clone(), get_mut.clone());
@@ -397,8 +471,30 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
 
     fn bind_root_key(&self, root: El, rtl: bool) -> El {
         let (get_mut, label) = (self.get_mut.clone(), self.label.clone());
-        let (on_select, on_open, on_toggle) = (self.on_select.clone(), self.on_open.clone(), self.on_toggle.clone());
+        let (on_select, on_open, on_toggle, checkboxes) = (
+            self.on_select.clone(),
+            self.on_open.clone(),
+            self.on_toggle.clone(),
+            self.checkboxes.clone(),
+        );
         root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if let Some((get_chk, set_chk)) = &checkboxes
+                && matches!(&ev.key, Key::Text(t) if t == " ")
+                && allows_list_mods(ev.mods)
+                && !ev.mods.cmd
+            {
+                let cursor = {
+                    let m = get_mut(s);
+                    m.cursor().filter(|id| m.visible_row(id).is_some()).map(str::to_owned)
+                };
+                let Some(id) = cursor else { return false };
+                if tx.key_repeat() {
+                    return true;
+                }
+                let next = get_chk(s, &id) != Some(true);
+                set_chk(s, &id, next, tx);
+                return true;
+            }
             let m = get_mut(s);
             m.set_right_to_left(rtl);
             let before = m.meta.cursor;
@@ -502,6 +598,7 @@ impl<S: 'static, T: 'static> Tree<S, T> {
                 on_open: None,
                 on_toggle: None,
                 on_menu: None,
+                checkboxes: None,
             },
         }
     }
@@ -564,6 +661,40 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     /// ```
     pub fn on_menu(mut self, f: impl Fn(&mut S, &str, PointerPress, &mut Tx) + 'static) -> Self {
         self.handlers.on_menu = Some(Rc::new(f));
+        self
+    }
+    /// Draws a [`Checkbox`] as each row's leading element, reports its checked state (`checked`,
+    /// `unchecked` or `mixed`) on each `treeitem` in the accessibility tree, and makes Space
+    /// toggle the focused row's checkbox while Return keeps opening or toggling the row.
+    ///
+    /// `get` returns `Some(true)` when checked, `Some(false)` when unchecked, and `None` when
+    /// indeterminate (partly checked). `set` receives the row id and the next boolean value
+    /// (`false` from `Some(true)`, `true` from `Some(false)` or `None`); propagating a parent's
+    /// state to its children stays the app's decision.
+    ///
+    /// ```
+    /// # use std::collections::HashSet;
+    /// # use rune_kit::{FileNode, Kit, Tree, TreeModel};
+    /// # struct App { files: TreeModel<FileNode<()>>, checked: HashSet<String> }
+    /// # let s = &App { files: TreeModel::new(), checked: HashSet::new() };
+    /// # let kit = Kit::neutral(true);
+    /// # let _ =
+    /// Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
+    ///     .checkboxes(
+    ///         |s: &App, id: &str| Some(s.checked.contains(id)),
+    ///         |s: &mut App, id: &str, on: bool, _| {
+    ///             if on { s.checked.insert(id.to_owned()); } else { s.checked.remove(id); }
+    ///         },
+    ///     )
+    ///     .build(s, &kit)
+    /// # ;
+    /// ```
+    pub fn checkboxes(
+        mut self,
+        get: impl Fn(&S, &str) -> Option<bool> + 'static,
+        set: impl Fn(&mut S, &str, bool, &mut Tx) + 'static,
+    ) -> Self {
+        self.handlers.checkboxes = Some((Rc::new(get), Rc::new(set)));
         self
     }
     /// Draws a kit scroll bar on the tree's viewport using [`ScrollBarStyle::from_kit`] when
