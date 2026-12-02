@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# Build a Rune iOS static library crate and package it into an XCFramework with C headers.
+#
+# Usage:
+#   scripts/ios-lib [options] [crate-dir-or-package]
+#
+# Options:
+#   -p, --package <pkg>         Cargo package name (default: ios-hello, or inferred from crate dir)
+#   --manifest-path <path>      Workspace/crate Cargo.toml (default: <repo>/Cargo.toml)
+#   --name <name>               Output XCFramework name (default: RuneView)
+#   --out <dir-or-xcframework>  Output directory or .xcframework path (default: target/ios)
+#   --headers <dir>             Directory of public C headers (default: <crate-dir>/include if present)
+#   --target <mode>             Slices to build: all, sim, device, sim-x86_64 (default: all)
+#   --universal-sim             Combine aarch64-apple-ios-sim and x86_64-apple-ios-sim via lipo
+#   --debug                     Build with Cargo debug profile
+#   --release                   Build with Cargo release profile (default)
+#   --features <list>           Comma-separated Cargo features
+#   --no-default-features       Pass --no-default-features to Cargo
+#   --deployment-target <ver>   Minimum iOS version (default: 15.0)
+#   -h, --help                  Show this help and exit
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MANIFEST_PATH="$ROOT/Cargo.toml"
+PKG=""
+CRATE_DIR=""
+NAME="RuneView"
+OUT_ARG=""
+HEADERS_DIR=""
+TARGET_MODE="all"
+UNIVERSAL_SIM=0
+PROFILE="release"
+FEATURES=""
+NO_DEFAULT_FEATURES=0
+DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
+
+usage() {
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+  echo "ios-lib: $*" >&2
+  exit 1
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -p|--package)
+      shift
+      [ "$#" -gt 0 ] || die "--package requires a value"
+      PKG="$1"
+      ;;
+    --manifest-path)
+      shift
+      [ "$#" -gt 0 ] || die "--manifest-path requires a value"
+      MANIFEST_PATH="$1"
+      ;;
+    --name)
+      shift
+      [ "$#" -gt 0 ] || die "--name requires a value"
+      NAME="$1"
+      ;;
+    --out)
+      shift
+      [ "$#" -gt 0 ] || die "--out requires a value"
+      OUT_ARG="$1"
+      ;;
+    --headers)
+      shift
+      [ "$#" -gt 0 ] || die "--headers requires a value"
+      HEADERS_DIR="$1"
+      ;;
+    --target)
+      shift
+      [ "$#" -gt 0 ] || die "--target requires a value"
+      TARGET_MODE="$1"
+      ;;
+    --universal-sim)
+      UNIVERSAL_SIM=1
+      ;;
+    --debug)
+      PROFILE="debug"
+      ;;
+    --release)
+      PROFILE="release"
+      ;;
+    --features)
+      shift
+      [ "$#" -gt 0 ] || die "--features requires a value"
+      FEATURES="$1"
+      ;;
+    --no-default-features)
+      NO_DEFAULT_FEATURES=1
+      ;;
+    --deployment-target)
+      shift
+      [ "$#" -gt 0 ] || die "--deployment-target requires a value"
+      DEPLOYMENT_TARGET="$1"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      die "unknown option: $1 (pass --help for usage)"
+      ;;
+    *)
+      if [ -d "$1" ] && [ -f "$1/Cargo.toml" ]; then
+        CRATE_DIR="$(cd "$1" && pwd)"
+      elif [ -d "$ROOT/$1" ] && [ -f "$ROOT/$1/Cargo.toml" ]; then
+        CRATE_DIR="$(cd "$ROOT/$1" && pwd)"
+      else
+        PKG="$1"
+      fi
+      ;;
+  esac
+  shift
+done
+
+if [ -z "$PKG" ]; then
+  if [ -n "$CRATE_DIR" ]; then
+    PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$CRATE_DIR/Cargo.toml")"
+  else
+    PKG="ios-hello"
+    CRATE_DIR="$ROOT/examples/ios-hello"
+  fi
+fi
+
+if [ -z "$CRATE_DIR" ] && [ "$PKG" = "ios-hello" ] && [ -d "$ROOT/examples/ios-hello" ]; then
+  CRATE_DIR="$ROOT/examples/ios-hello"
+fi
+
+if [ -z "$HEADERS_DIR" ] && [ -n "$CRATE_DIR" ] && [ -d "$CRATE_DIR/include" ]; then
+  HEADERS_DIR="$CRATE_DIR/include"
+fi
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  die "macOS with Xcode is required to build iOS static libraries and XCFrameworks"
+fi
+
+command -v xcodebuild >/dev/null 2>&1 || die "xcodebuild not found (install Xcode command-line tools)"
+if [ "$UNIVERSAL_SIM" -eq 1 ]; then
+  command -v lipo >/dev/null 2>&1 || die "lipo not found (required for --universal-sim)"
+fi
+
+BUILD_DEVICE=0
+BUILD_SIM_ARM64=0
+BUILD_SIM_X86_64=0
+
+case "$TARGET_MODE" in
+  all)
+    BUILD_DEVICE=1
+    BUILD_SIM_ARM64=1
+    [ "$UNIVERSAL_SIM" -eq 1 ] && BUILD_SIM_X86_64=1
+    ;;
+  sim|simulator)
+    BUILD_SIM_ARM64=1
+    [ "$UNIVERSAL_SIM" -eq 1 ] && BUILD_SIM_X86_64=1
+    ;;
+  device)
+    BUILD_DEVICE=1
+    ;;
+  sim-x86_64)
+    BUILD_SIM_X86_64=1
+    ;;
+  *)
+    die "unsupported --target value: $TARGET_MODE (expected all, sim, device, or sim-x86_64)"
+    ;;
+esac
+
+TARGETS=()
+[ "$BUILD_DEVICE" -eq 1 ] && TARGETS+=("aarch64-apple-ios")
+[ "$BUILD_SIM_ARM64" -eq 1 ] && TARGETS+=("aarch64-apple-ios-sim")
+[ "$BUILD_SIM_X86_64" -eq 1 ] && TARGETS+=("x86_64-apple-ios-sim")
+
+if command -v rustup >/dev/null 2>&1; then
+  INSTALLED="$(rustup target list --installed)"
+  MISSING=()
+  for t in "${TARGETS[@]}"; do
+    if ! printf '%s\n' "$INSTALLED" | grep -qx "$t"; then
+      MISSING+=("$t")
+    fi
+  done
+  if [ "${#MISSING[@]}" -gt 0 ]; then
+    die "missing Rust targets: ${MISSING[*]}. Install with: rustup target add ${MISSING[*]}"
+  fi
+fi
+
+CARGO_BIN="${CARGO:-cargo}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+LIB_STEM="${PKG//-/_}"
+CARGO_ARGS=(--manifest-path "$MANIFEST_PATH" -p "$PKG" --lib)
+[ "$PROFILE" = "release" ] && CARGO_ARGS+=(--release)
+[ "$NO_DEFAULT_FEATURES" -eq 1 ] && CARGO_ARGS+=(--no-default-features)
+[ -n "$FEATURES" ] && CARGO_ARGS+=(--features "$FEATURES")
+
+export IPHONEOS_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
+
+for t in "${TARGETS[@]}"; do
+  echo "Building $PKG ($t, $PROFILE, iOS $DEPLOYMENT_TARGET)..."
+  "$CARGO_BIN" build "${CARGO_ARGS[@]}" --target "$t"
+done
+
+lib_path_for() {
+  printf '%s/%s/%s/lib%s.a' "$TARGET_DIR" "$1" "$PROFILE" "$LIB_STEM"
+}
+
+for t in "${TARGETS[@]}"; do
+  lib_file="$(lib_path_for "$t")"
+  [ -f "$lib_file" ] || die "expected static library not found: $lib_file (ensure crate-type includes \"staticlib\")"
+done
+
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rune-ios-lib.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+STAGED_HEADERS="$STAGE_DIR/headers"
+mkdir -p "$STAGED_HEADERS"
+
+if [ -n "$HEADERS_DIR" ]; then
+  [ -d "$HEADERS_DIR" ] || die "headers directory not found: $HEADERS_DIR"
+  cp -R "$HEADERS_DIR"/. "$STAGED_HEADERS/"
+fi
+
+if [ ! -f "$STAGED_HEADERS/RuneView.h" ]; then
+  cat >"$STAGED_HEADERS/RuneView.h" <<'EOF'
+#ifndef RUNE_IOS_VIEW_H
+#define RUNE_IOS_VIEW_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Built-in Rune iOS lifecycle helpers exported by crate `rune`.
+void rune_ios_view_wake(void *view);
+void rune_ios_view_pause(void *view);
+void rune_ios_view_resume(void *view);
+void rune_ios_view_set_keyboard_inset(void *view, float points);
+void rune_ios_view_destroy(void *view);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+EOF
+fi
+
+if [ ! -f "$STAGED_HEADERS/module.modulemap" ]; then
+  MODULE_NAME="$(printf '%s' "$NAME" | tr -cd 'A-Za-z0-9_')Binary"
+  {
+    printf 'module %s {\n' "$MODULE_NAME"
+    while IFS= read -r header_file; do
+      printf '    header "%s"\n' "$(basename "$header_file")"
+    done < <(find "$STAGED_HEADERS" -maxdepth 1 -type f -name '*.h' | LC_ALL=C sort)
+    cat <<'EOF'
+    export *
+    link framework "UIKit"
+    link framework "QuartzCore"
+    link framework "Metal"
+    link framework "CoreText"
+    link framework "CoreGraphics"
+    link framework "CoreFoundation"
+    link framework "Foundation"
+}
+EOF
+  } >"$STAGED_HEADERS/module.modulemap"
+fi
+
+XCFRAMEWORK_ARGS=()
+
+if [ "$BUILD_DEVICE" -eq 1 ]; then
+  XCFRAMEWORK_ARGS+=(-library "$(lib_path_for "aarch64-apple-ios")" -headers "$STAGED_HEADERS")
+fi
+
+if [ "$BUILD_SIM_ARM64" -eq 1 ] && [ "$BUILD_SIM_X86_64" -eq 1 ]; then
+  SIM_FAT="$STAGE_DIR/lib${LIB_STEM}.a"
+  lipo -create \
+    "$(lib_path_for "aarch64-apple-ios-sim")" \
+    "$(lib_path_for "x86_64-apple-ios-sim")" \
+    -output "$SIM_FAT"
+  XCFRAMEWORK_ARGS+=(-library "$SIM_FAT" -headers "$STAGED_HEADERS")
+elif [ "$BUILD_SIM_ARM64" -eq 1 ]; then
+  XCFRAMEWORK_ARGS+=(-library "$(lib_path_for "aarch64-apple-ios-sim")" -headers "$STAGED_HEADERS")
+elif [ "$BUILD_SIM_X86_64" -eq 1 ]; then
+  XCFRAMEWORK_ARGS+=(-library "$(lib_path_for "x86_64-apple-ios-sim")" -headers "$STAGED_HEADERS")
+fi
+
+if [ -z "$OUT_ARG" ]; then
+  OUT_PATH="$TARGET_DIR/ios/${NAME}.xcframework"
+elif [[ "$OUT_ARG" == *.xcframework ]]; then
+  OUT_PATH="$OUT_ARG"
+else
+  OUT_PATH="${OUT_ARG%/}/${NAME}.xcframework"
+fi
+
+mkdir -p "$(dirname "$OUT_PATH")"
+rm -rf "$OUT_PATH"
+
+echo "Packaging $OUT_PATH..."
+xcodebuild -create-xcframework "${XCFRAMEWORK_ARGS[@]}" -output "$OUT_PATH"
+
+[ -f "$OUT_PATH/Info.plist" ] || die "XCFramework packaging did not produce $OUT_PATH/Info.plist"
+echo "Built XCFramework: $OUT_PATH"

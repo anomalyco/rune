@@ -1,0 +1,84 @@
+name: ios
+
+# Check core crates for iOS device (aarch64-apple-ios), build the iOS Simulator XCFramework and
+# standalone .app/.ipa for examples/ios-hello via scripts/ios-lib and scripts/ios-app, and verify
+# the ios/RuneView Swift package on macOS.
+on:
+  push:
+    branches: [dev]
+    paths:
+      - "crates/rune/**"
+      - "crates/rune-text/**"
+      - "crates/rune-gpu/**"
+      - "crates/rune-image/**"
+      - "crates/rune-core/**"
+      - "examples/ios-hello/**"
+      - "ios/**"
+      - "scripts/ios-*"
+      - "Cargo.*"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "crates/rune/**"
+      - "crates/rune-text/**"
+      - "crates/rune-gpu/**"
+      - "crates/rune-image/**"
+      - "crates/rune-core/**"
+      - "examples/ios-hello/**"
+      - "ios/**"
+      - "scripts/ios-*"
+      - "Cargo.*"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ios-arm64
+          cache-on-failure: true
+      - name: Check iOS shell scripts
+        run: |
+          bash -n scripts/ios-lib
+          bash -n scripts/ios-app
+      - name: Check iOS device target (aarch64-apple-ios)
+        run: >-
+          cargo check --target aarch64-apple-ios
+          -p rune -p rune-core -p rune-gpu -p rune-image -p rune-text -p ios-hello
+      - name: Test ios/RuneView Swift package (host unit tests)
+        working-directory: ios/RuneView
+        run: |
+          swift package dump-package >/dev/null
+          swift test
+      - name: Build RuneView.xcframework for iOS Simulator (scripts/ios-lib)
+        run: bash scripts/ios-lib --target sim --debug --out ios/RuneView
+      - name: Build ios/RuneView Swift package for iOS Simulator
+        working-directory: ios/RuneView
+        run: |
+          swift package dump-package >/dev/null
+          xcodebuild build \
+            -scheme RuneView \
+            -destination "generic/platform=iOS Simulator" \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Bundle ios-hello.app and .ipa for iOS Simulator (scripts/ios-app)
+        run: bash scripts/ios-app --target sim --debug --ipa

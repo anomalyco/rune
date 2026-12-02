@@ -8,27 +8,33 @@ Minimal iOS Rune app demonstrating both standalone `rune::run` launch and SwiftU
 cargo run -p ios-hello
 ```
 
-## Building the iOS static library (macOS + Xcode)
+## Bundling for iOS Simulator (`scripts/ios-app`)
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-cargo build -p ios-hello --target aarch64-apple-ios-sim --lib --release
+scripts/ios-app examples/ios-hello --target sim --install
 ```
 
-Link `target/aarch64-apple-ios-sim/release/libios_hello.a` alongside `UIKit`, `QuartzCore`, `Metal`, `CoreText`, and `CoreFoundation` in your Xcode target and include `include/RuneView.h` in your bridging header.
+Pass `--ipa` to also package a `.ipa` archive, or `--target device --sign "<identity>"` for device signing.
 
-## SwiftUI `UIViewRepresentable` example
+## Packaging `RuneView.xcframework` (`scripts/ios-lib`)
+
+```sh
+scripts/ios-lib examples/ios-hello --target sim --debug --out ios/RuneView
+```
+
+Then add the local Swift package at `ios/RuneView/` to your Xcode project and embed with `RuneHostView` (SwiftUI) or `RuneViewController` (UIKit):
 
 ```swift
+import RuneView
 import SwiftUI
-import UIKit
 
-struct RuneHelloView: UIViewRepresentable {
-    func makeUIView(context: Context) -> UIView {
-        let raw = ios_hello_create_view()!
-        return Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()
+struct ContentView: View {
+    var body: some View {
+        RuneHostView(factory: { ios_hello_create_view() })
+            .ignoresSafeArea()
     }
-
-    func updateUIView(_ uiView: UIView, context: Context) {}
 }
 ```
+
+See `IOS.md` for full setup, device signing, and ownership notes.
