@@ -28,10 +28,17 @@ fn special_keysyms_are_named_keys() {
     }
     assert_eq!(named_keysym(0x61), None);
     for symbol in [0xfe03, 0xfe04, 0xfe05] {
-        assert_eq!(modifier_keysym(symbol), Some(crate::Modifier::AltGraph), "keysym {symbol:#x}");
+        assert_eq!(modifier_keysym(symbol, Some(symbol)), Some(crate::Modifier::AltGraph), "keysym {symbol:#x}");
         assert_eq!(named_keysym(symbol), None, "AltGraph routes via ModifierKeys, not Key");
     }
-    assert_eq!(modifier_keysym(0xffe9), None);
+    assert_eq!(modifier_keysym(0xffed, Some(0xffed)), Some(crate::Modifier::HyperLeft));
+    assert_eq!(modifier_keysym(0xffee, Some(0xffee)), Some(crate::Modifier::HyperRight));
+    assert_eq!(modifier_keysym(0xffe7, Some(0xffe7)), Some(crate::Modifier::MetaLeft));
+    assert_eq!(modifier_keysym(0xffe8, Some(0xffe8)), Some(crate::Modifier::MetaRight));
+    // Shifted Alt_L/Alt_R producing Meta_L/Meta_R must stay AltLeft/AltRight, not override to Meta.
+    assert_eq!(modifier_keysym(0xffe7, Some(0xffe9)), None);
+    assert_eq!(modifier_keysym(0xffe8, Some(0xffea)), None);
+    assert_eq!(modifier_keysym(0xffe9, Some(0xffe9)), None);
 }
 
 #[test]

@@ -398,3 +398,115 @@ fn stalled_exclusive_layer_releases_keys_and_blurs_on_resume_without_leave() -> 
     assert_eq!(*post_commits.lock().unwrap(), vec![vec![0]]);
     Ok(())
 }
+
+#[test]
+fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
+    use xkbcommon::xkb;
+
+    const MOD1: u32 = 1 << 3;
+    const MOD3: u32 = 1 << 5;
+    const MOD4: u32 = 1 << 6;
+
+    let compile = |symbols_body: &str| {
+        let map_str = format!(
+            r#"xkb_keymap {{
+                xkb_keycodes "test" {{
+                    minimum = 8;
+                    maximum = 255;
+                    <CAPS> = 66;
+                    <LALT> = 64;
+                    <LWIN> = 133;
+                    <AD01> = 24;
+                }};
+                xkb_types "test" {{
+                    virtual_modifiers Alt, Super, Hyper, Meta;
+                    type "ONE_LEVEL" {{
+                        modifiers = none;
+                        level_name[Level1] = "Any";
+                    }};
+                }};
+                xkb_compat "test" {{
+                    virtual_modifiers Alt, Super, Hyper, Meta;
+                    interpret Alt_L+AnyOf(all) {{ virtualModifier = Alt; action = SetMods(modifiers=modMapMods); }};
+                    interpret Super_L+AnyOf(all) {{ virtualModifier = Super; action = SetMods(modifiers=modMapMods); }};
+                    interpret Hyper_L+AnyOf(all) {{ virtualModifier = Hyper; action = SetMods(modifiers=modMapMods); }};
+                    interpret Meta_L+AnyOf(all) {{ virtualModifier = Meta; action = SetMods(modifiers=modMapMods); }};
+                }};
+                xkb_symbols "test" {{
+                    key <AD01> {{ [ q ] }};
+                    {symbols_body}
+                }};
+            }};"#
+        );
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        xkb::Keymap::new_from_string(&ctx, map_str, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS)
+            .expect("valid synthetic xkb keymap")
+    };
+
+    // 1. caps:hyper (Super=Mod4, Hyper=Mod3, Alt=Mod1): Hyper does NOT set Mods::logo.
+    {
+        let keymap = compile(r#"
+            key <LALT> { [ Alt_L ] };
+            key <LWIN> { [ Super_L ] };
+            key <CAPS> { [ Hyper_L ] };
+            modifier_map Mod1 { <LALT> };
+            modifier_map Mod3 { <CAPS> };
+            modifier_map Mod4 { <LWIN> };
+        "#);
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        let mut st = xkb::State::new(&keymap);
+
+        st.update_mask(MOD3, 0, 0, 0, 0, 0);
+        let mods = super::key_mods(&st, masks);
+        let ext = super::key_modifier_state(&st, masks);
+        assert!(!mods.logo, "Hyper on Mod3 must not set Mods::logo");
+        assert!(ext.hyper() && !ext.xkb_meta());
+
+        st.update_mask(MOD4, 0, 0, 0, 0, 0);
+        let mods = super::key_mods(&st, masks);
+        let ext = super::key_modifier_state(&st, masks);
+        assert!(mods.logo, "Super on Mod4 must set Mods::logo");
+        assert!(!ext.hyper() && !ext.xkb_meta());
+
+        st.update_mask(MOD3 | MOD4, 0, 0, 0, 0, 0);
+        assert!(super::key_mods(&st, masks).logo);
+        assert!(super::key_modifier_state(&st, masks).hyper());
+    }
+
+    // 2. altwin:hyper_win (Super unmapped, Hyper=Mod4): Mod4 reports hyper(), NOT Mods::logo.
+    {
+        let keymap = compile(r#"
+            key <LALT> { [ Alt_L ] };
+            key <LWIN> { [ Hyper_L ] };
+            modifier_map Mod1 { <LALT> };
+            modifier_map Mod4 { <LWIN> };
+        "#);
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        let mut st = xkb::State::new(&keymap);
+        st.update_mask(MOD4, 0, 0, 0, 0, 0);
+        assert!(!super::key_mods(&st, masks).logo, "Hyper on Mod4 must not falsely set Mods::logo");
+        assert!(super::key_modifier_state(&st, masks).hyper());
+        assert!(!super::key_modifier_state(&st, masks).xkb_meta());
+    }
+
+    // 3. altwin:meta_win (Super unmapped, Meta=Mod4, Alt=Mod1): Mod4 reports xkb_meta(), NOT Mods::logo.
+    {
+        let keymap = compile(r#"
+            key <LALT> { [ Alt_L ] };
+            key <LWIN> { [ Meta_L ] };
+            modifier_map Mod1 { <LALT> };
+            modifier_map Mod4 { <LWIN> };
+        "#);
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        let mut st = xkb::State::new(&keymap);
+        st.update_mask(MOD4, 0, 0, 0, 0, 0);
+        let mods = super::key_mods(&st, masks);
+        let ext = super::key_modifier_state(&st, masks);
+        assert!(!mods.logo && !mods.alt, "Meta on Mod4 must not set Mods::logo or Mods::alt");
+        assert!(ext.xkb_meta() && !ext.hyper());
+
+        st.update_mask(MOD1, 0, 0, 0, 0, 0);
+        assert!(super::key_mods(&st, masks).alt);
+        assert!(!super::key_modifier_state(&st, masks).xkb_meta());
+    }
+}

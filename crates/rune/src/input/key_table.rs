@@ -23,13 +23,14 @@ pub(crate) struct ModSpec {
     pub win_word: &'static str,
 }
 
-/// Modifiers in `Chord`'s canonical `Display` order: `mod`, `ctrl`, `alt`, `shift`, `super`.
+/// Modifiers in `Chord`'s canonical `Display` order: `mod`, `ctrl`, `alt`, `shift`, `super`, `hyper`.
 pub(crate) const MODS: &[ModSpec] = &[
     ModSpec { chord: ChordMod::Primary, aliases: &["mod", "primary"], glyph: "⌘", word: "Ctrl", win_word: "Ctrl" },
     ModSpec { chord: ChordMod::Ctrl, aliases: &["ctrl", "control"], glyph: "⌃", word: "Ctrl", win_word: "Ctrl" },
     ModSpec { chord: ChordMod::Alt, aliases: &["alt", "option", "opt"], glyph: "⌥", word: "Alt", win_word: "Alt" },
     ModSpec { chord: ChordMod::Shift, aliases: &["shift"], glyph: "⇧", word: "Shift", win_word: "Shift" },
     ModSpec { chord: ChordMod::Super, aliases: &["super", "cmd", "command", "meta", "win", "logo"], glyph: "⌘", word: "Super", win_word: "Win" },
+    ModSpec { chord: ChordMod::Hyper, aliases: &["hyper"], glyph: "Hyper", word: "Hyper", win_word: "Hyper" },
 ];
 
 /// Metadata for one non-character, non-function named key across every input and display layer.
@@ -176,6 +177,7 @@ pub(crate) const fn mod_spec(m: ChordMod) -> &'static ModSpec {
         ChordMod::Alt => &MODS[2],
         ChordMod::Shift => &MODS[3],
         ChordMod::Super => &MODS[4],
+        ChordMod::Hyper => &MODS[5],
     }
 }
 

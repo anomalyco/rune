@@ -132,6 +132,7 @@ struct State {
     shape: Option<WpCursorShapeDeviceV1>,
     keyboard: Option<WlKeyboard>,
     xkb: Option<xkbcommon::xkb::State>,
+    xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
     compose: compose::Slot,
     escape_cancel: crate::input::dead_key::State,
     mod_state: Option<keyboard::ModState>,
@@ -250,7 +251,8 @@ impl State {
     }
 
     fn flush_pointer_frame(&mut self, framed: bool) {
-        let mods = self.xkb.as_ref().map_or_else(crate::Mods::default, key_mods);
+        let masks = self.xkb_mod_masks;
+        let mods = self.xkb.as_ref().map_or_else(crate::Mods::default, |xkb| key_mods(xkb, masks));
         self.step_pointer(pointer::Event::Frame { mods, framed });
     }
     fn emit_key(&mut self, key: u32, pressed: bool, repeat: bool) {
@@ -259,14 +261,15 @@ impl State {
         // nothing below can wrap onto keycode 7 or panic on the addition.
         let Some(keycode) = keyboard::xkb_keycode(key) else { return };
         let Some(xkb) = &self.xkb else { return };
+        let masks = self.xkb_mod_masks;
         let physical = match crate::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
             _ => None,
         };
-        let mods = key_mods(xkb);
+        let mods = key_mods(xkb, masks);
         let compose_action = keyboard::compose_action(pressed, repeat, mods);
-        let (text, fallback, logical_modifier) = key_event(xkb, self.compose.for_key(compose_action), &mut self.escape_cancel, keycode, physical, pressed, repeat);
-        self.input.push(Input::KeyModifierState(key_modifier_state(xkb)));
+        let (text, fallback, logical_modifier) = key_event(xkb, masks, self.compose.for_key(compose_action), &mut self.escape_cancel, keycode, physical, pressed, repeat);
+        self.input.push(Input::KeyModifierState(key_modifier_state(xkb, masks)));
         if let Some(code) = physical {
             let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, keycode).as_deref());
             self.input.push(Input::Physical(
@@ -355,15 +358,22 @@ fn read_keymap_fd(fd: OwnedFd, size: u32) -> Option<String> {
     keyboard::decode_keymap(size, |buf, offset| file.read_exact_at(buf, offset))
 }
 
-fn key_mods(state: &xkbcommon::xkb::State) -> crate::Mods {
+fn key_mods(state: &xkbcommon::xkb::State, masks: crate::input::xkb_mods::ResolvedModMasks) -> crate::Mods {
     use xkbcommon::xkb;
     let active = |name: &str| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
-    crate::input::key_table::mods_from_keys(active(xkb::MOD_NAME_SHIFT), active(xkb::MOD_NAME_CTRL), active(xkb::MOD_NAME_ALT), active(xkb::MOD_NAME_LOGO))
+    let eff = state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
+    crate::input::key_table::mods_from_keys(
+        active(xkb::MOD_NAME_SHIFT),
+        active(xkb::MOD_NAME_CTRL),
+        masks.alt_active(eff),
+        masks.super_active(eff),
+    )
 }
 
-fn key_modifier_state(state: &xkbcommon::xkb::State) -> crate::KeyModifierState {
+fn key_modifier_state(state: &xkbcommon::xkb::State, masks: crate::input::xkb_mods::ResolvedModMasks) -> crate::KeyModifierState {
     use xkbcommon::xkb;
     let effective = xkb::STATE_MODS_EFFECTIVE;
+    let eff = state.serialize_mods(effective);
     let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective);
     let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, effective);
     let scroll_lock = state.mod_name_is_active("ScrollLock", effective)
@@ -378,6 +388,8 @@ fn key_modifier_state(state: &xkbcommon::xkb::State) -> crate::KeyModifierState 
         .with_num_lock(num_lock)
         .with_scroll_lock(scroll_lock)
         .with_alt_graph(alt_graph)
+        .with_hyper(masks.hyper_active(eff))
+        .with_xkb_meta(masks.meta_active(eff))
 }
 
 /// The text `code` (an XKB keycode, wire key + 8) types in its current layout with no
@@ -411,6 +423,7 @@ fn feed_compose(compose: &mut xkbcommon::xkb::compose::State, sym: xkbcommon::xk
 
 fn key_event(
     state: &xkbcommon::xkb::State,
+    masks: crate::input::xkb_mods::ResolvedModMasks,
     compose: Option<&mut xkbcommon::xkb::compose::State>,
     escape_cancel: &mut crate::input::dead_key::State,
     code: u32,
@@ -421,9 +434,10 @@ fn key_event(
     use xkbcommon::xkb;
     let code = xkb::Keycode::new(code);
     let sym = state.key_get_one_sym(code);
-    let mods = key_mods(state);
+    let base_sym = state.get_keymap().key_get_syms_by_level(code, state.key_get_layout(code), 0).first().map(|s| s.raw());
+    let mods = key_mods(state, masks);
     let named = named_keysym(sym.raw());
-    let logical_modifier = modifier_keysym(sym.raw());
+    let logical_modifier = modifier_keysym(sym.raw(), base_sym);
     let is_escape = named == Some(crate::Key::Escape);
     let outcome = match (compose, keyboard::compose_action(pressed, repeat, mods)) {
         (Some(compose), keyboard::ComposeAction::Feed) => feed_compose(compose, sym),
@@ -447,10 +461,15 @@ fn key_event(
     (text, logical, logical_modifier)
 }
 
-/// Layout-level logical modifier override for an XKB keysym (`ISO_Level3_*` -> `AltGraph`).
-fn modifier_keysym(symbol: u32) -> Option<crate::Modifier> {
+/// Layout-level logical modifier override for an XKB keysym (`ISO_Level3_*` -> `AltGraph`,
+/// `Hyper_L/R` -> `HyperLeft/Right`, `Meta_L/R` -> `MetaLeft/Right` unless level 0 is `Alt_L/R`).
+fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<crate::Modifier> {
     match symbol {
         0xfe03 | 0xfe04 | 0xfe05 => Some(crate::Modifier::AltGraph),
+        0xffed => Some(crate::Modifier::HyperLeft),
+        0xffee => Some(crate::Modifier::HyperRight),
+        0xffe7 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(crate::Modifier::MetaLeft),
+        0xffe8 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(crate::Modifier::MetaRight),
         _ => None,
     }
 }

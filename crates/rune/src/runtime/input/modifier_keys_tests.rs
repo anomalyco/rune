@@ -654,7 +654,7 @@ fn alt_graph_emits_modifier_alt_graph_without_forcing_mods_alt() {
     rt.frame(0.0);
 
     let send = |rt: &mut Runtime<Log>, physical: Code, logical_winit: WKey, mods: ModifiersState, pressed: bool| {
-        let logical_mod = crate::input::host_events::logical_modifier_from_winit(&logical_winit);
+        let logical_mod = crate::input::host_events::logical_modifier_from_winit(&logical_winit, winit::keyboard::KeyLocation::Standard, None);
         let logical = pressed.then(|| crate::window::map_key(&logical_winit, mods)).flatten();
         let (core, mut app) = rt.split_mut();
         core.set_key_modifier_state(crate::input::host_events::map_key_modifier_state(mods));
@@ -821,9 +821,131 @@ fn key_modifier_state_reports_locks_and_alt_graph_without_changing_mods() {
     assert_eq!(rt.state.mods, [Mods::default()]);
     assert_eq!(rt.state.ext, [all]);
 
-    // Web DOM flags helper maps all 4 extended bits into ModifiersState -> KeyModifierState.
-    let web = crate::input::host_events::modifiers_from_web_flags(false, false, false, false, true, false, true, true);
+    // Web DOM flags helper maps all 5 extended bits into ModifiersState -> KeyModifierState.
+    let web = crate::input::host_events::modifiers_from_web_flags(false, false, false, false, true, false, true, true, true);
     let web_ext = crate::input::host_events::map_key_modifier_state(web);
-    assert!(web_ext.caps_lock() && !web_ext.num_lock() && web_ext.scroll_lock() && web_ext.alt_graph());
+    assert!(web_ext.caps_lock() && !web_ext.num_lock() && web_ext.scroll_lock() && web_ext.alt_graph() && web_ext.hyper() && !web_ext.xkb_meta());
     assert_eq!(crate::window::map_mods(web), Mods::default());
 }
+
+#[test]
+fn hyper_and_xkb_meta_emit_distinct_modifiers_and_state_without_setting_mods_logo() {
+    use crate::KeyModifierState;
+    use winit::keyboard::{Key as WKey, KeyLocation, ModifiersState, NamedKey};
+
+    assert_eq!(Modifier::HyperLeft.side(), Some(KeySide::Left));
+    assert_eq!(Modifier::HyperRight.side(), Some(KeySide::Right));
+    assert_eq!(Modifier::MetaLeft.side(), Some(KeySide::Left));
+    assert_eq!(Modifier::MetaRight.side(), Some(KeySide::Right));
+
+    // ModifiersState::HYPER and XKB_META map into KeyModifierState without setting Mods::logo.
+    let hyper_only = ModifiersState::HYPER;
+    assert_eq!(crate::window::map_mods(hyper_only), Mods::default());
+    let ext = crate::input::host_events::map_key_modifier_state(hyper_only);
+    assert!(ext.hyper() && !ext.xkb_meta() && !ext.is_empty());
+
+    let meta_only = ModifiersState::XKB_META;
+    assert_eq!(crate::window::map_mods(meta_only), Mods::default());
+    let ext = crate::input::host_events::map_key_modifier_state(meta_only);
+    assert!(ext.xkb_meta() && !ext.hyper() && !ext.is_empty());
+
+    #[derive(Default)]
+    struct Log(Vec<(KeyEvent, bool, Option<Code>, KeyModifierState)>);
+    fn view(_: &Log, _: &mut Cx<Log>) -> El { el().size(100.0, 100.0) }
+    let mut rt = Runtime::new(Log::default(), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.set_modifier_keys(true);
+    rt.on_key = Some(|s, ev, tx| {
+        s.0.push((ev.clone(), tx.key_inferred(), tx.physical_key(), tx.key_modifier_state()));
+        true
+    });
+    rt.frame(0.0);
+
+    let send = |rt: &mut Runtime<Log>,
+                physical: Code,
+                logical_winit: WKey,
+                loc: KeyLocation,
+                unmodified: Option<WKey>,
+                mods: ModifiersState,
+                pressed: bool| {
+        let logical_mod = crate::input::host_events::logical_modifier_from_winit(&logical_winit, loc, unmodified.as_ref());
+        let logical = pressed.then(|| crate::window::map_key(&logical_winit, mods)).flatten();
+        let (core, mut app) = rt.split_mut();
+        core.set_key_modifier_state(crate::input::host_events::map_key_modifier_state(mods));
+        crate::input::host_events::keyboard_core_with_modifier(
+            core,
+            &mut app,
+            crate::input::host_events::KeyInput {
+                physical: Some(physical),
+                logical,
+                base: None,
+                mods: crate::window::map_mods(mods),
+                pressed,
+                repeat: false,
+                unhandled: None,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            logical_mod,
+        );
+        rt.frame(0.0);
+    };
+
+    // 1. caps:hyper: physical CapsLock mapped to Hyper_L emits HyperLeft, never Key::CapsLock or mods.logo.
+    send(&mut rt, Code::CapsLock, WKey::Named(NamedKey::Hyper), KeyLocation::Left, Some(WKey::Named(NamedKey::Hyper)), ModifiersState::HYPER, true);
+    send(&mut rt, Code::CapsLock, WKey::Named(NamedKey::Hyper), KeyLocation::Left, Some(WKey::Named(NamedKey::Hyper)), ModifiersState::empty(), false);
+    assert_eq!(rt.state.0.len(), 2);
+    assert_eq!(rt.state.0[0].0.key, Key::Modifier { modifier: Modifier::HyperLeft, pressed: true });
+    assert_eq!(rt.state.0[0].0.mods, Mods::default());
+    assert!(rt.state.0[0].3.hyper() && !rt.state.0[0].3.xkb_meta());
+    assert_eq!(rt.state.0[1].0.key, Key::Modifier { modifier: Modifier::HyperLeft, pressed: false });
+    assert!(!rt.state.0[1].3.hyper());
+
+    // 2. Right Hyper (Hyper_R) on physical SuperRight emits HyperRight without mods.logo.
+    rt.state.0.clear();
+    send(&mut rt, Code::SuperRight, WKey::Named(NamedKey::Hyper), KeyLocation::Right, Some(WKey::Named(NamedKey::Hyper)), ModifiersState::HYPER, true);
+    send(&mut rt, Code::SuperRight, WKey::Named(NamedKey::Hyper), KeyLocation::Right, Some(WKey::Named(NamedKey::Hyper)), ModifiersState::empty(), false);
+    assert_eq!(rt.state.0[0].0.key, Key::Modifier { modifier: Modifier::HyperRight, pressed: true });
+    assert!(!rt.state.0[0].0.mods.logo);
+    assert_eq!(rt.state.0[1].0.key, Key::Modifier { modifier: Modifier::HyperRight, pressed: false });
+
+    // 3. altwin:meta_win: physical SuperLeft/SuperRight mapped to Meta_L/Meta_R emit MetaLeft/MetaRight without mods.logo.
+    rt.state.0.clear();
+    send(&mut rt, Code::SuperLeft, WKey::Named(NamedKey::Meta), KeyLocation::Left, Some(WKey::Named(NamedKey::Meta)), ModifiersState::XKB_META, true);
+    send(&mut rt, Code::SuperRight, WKey::Named(NamedKey::Meta), KeyLocation::Right, Some(WKey::Named(NamedKey::Meta)), ModifiersState::XKB_META, true);
+    rt.physical_with_fallback(PhysicalInput::FocusLost, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.0.len(), 4);
+    assert_eq!(rt.state.0[0].0.key, Key::Modifier { modifier: Modifier::MetaLeft, pressed: true });
+    assert!(!rt.state.0[0].0.mods.logo);
+    assert!(rt.state.0[0].3.xkb_meta());
+    assert_eq!(rt.state.0[1].0.key, Key::Modifier { modifier: Modifier::MetaRight, pressed: true });
+    assert_eq!(rt.state.0[2].0.key, Key::Modifier { modifier: Modifier::MetaLeft, pressed: false });
+    assert!(rt.state.0[2].1, "focus loss infers MetaLeft release");
+    assert_eq!(rt.state.0[3].0.key, Key::Modifier { modifier: Modifier::MetaRight, pressed: false });
+    assert!(rt.state.0[3].1, "focus loss infers MetaRight release");
+    assert!(!rt.key_modifier_state().xkb_meta(), "focus loss clears xkb_meta");
+
+    // 4. Shifted Alt_L on default US XKB ([ Alt_L, Meta_L ]) keeps AltLeft so Shift-first release never sticks.
+    rt.state.0.clear();
+    send(&mut rt, Code::AltLeft, WKey::Named(NamedKey::Meta), KeyLocation::Left, Some(WKey::Named(NamedKey::Alt)), ModifiersState::SHIFT | ModifiersState::ALT, true);
+    send(&mut rt, Code::AltLeft, WKey::Named(NamedKey::Alt), KeyLocation::Left, Some(WKey::Named(NamedKey::Alt)), ModifiersState::empty(), false);
+    assert_eq!(rt.state.0.len(), 2);
+    assert_eq!(rt.state.0[0].0.key, Key::Modifier { modifier: Modifier::AltLeft, pressed: true });
+    assert!(rt.state.0[0].0.mods.alt);
+    assert_eq!(rt.state.0[1].0.key, Key::Modifier { modifier: Modifier::AltLeft, pressed: false });
+
+    // 5. Hyper+k and Meta+k in a focused text field never insert text and reach on_key.
+    let mut text_rt = runtime(false);
+    click(&mut text_rt, "field");
+    text_rt.set_key_modifier_state(KeyModifierState::default().with_hyper(true));
+    text_rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods::default() });
+    text_rt.frame(0.0);
+    text_rt.set_key_modifier_state(KeyModifierState::default().with_xkb_meta(true));
+    text_rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::default() });
+    text_rt.frame(0.0);
+    assert!(text_rt.state.edit.text.is_empty(), "Hyper/Meta chords must not insert text into focused inputs");
+    assert_eq!(text_rt.state.app.len(), 2);
+    assert_eq!(text_rt.state.app[0].key, Key::Text("k".into()));
+    assert_eq!(text_rt.state.app[1].key, Key::Text("m".into()));
+}
+

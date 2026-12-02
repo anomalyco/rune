@@ -101,7 +101,7 @@ impl RuntimeCore {
             PhysicalInput::FocusLost => {
                 self.edit.set_shift(false);
                 self.kbd.held_mods = Default::default();
-                self.kbd.key_modifier_state = self.kbd.key_modifier_state.with_alt_graph(false);
+                self.kbd.key_modifier_state = self.kbd.key_modifier_state.with_alt_graph(false).with_hyper(false).with_xkb_meta(false);
                 self.dismiss_help();
             }
             PhysicalInput::Key { pressed: true, mods, .. } => { self.kbd.held_mods = *mods; self.dismiss_help(); }
@@ -171,9 +171,9 @@ impl RuntimeCore {
     pub(in crate::runtime) fn dispatch_physical(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, fallback: Option<Fallback>, logical_modifier: Option<crate::Modifier>, tx: &mut Tx) -> bool {
         tx.by_keys = true;
         use crate::PhysicalKeyCode as Code;
-        let is_mod = |c: Code| matches!(c, Code::ShiftLeft | Code::ShiftRight | Code::ControlLeft
+        let is_mod = |c: Code| logical_modifier.is_some() || matches!(c, Code::ShiftLeft | Code::ShiftRight | Code::ControlLeft
             | Code::ControlRight | Code::AltLeft | Code::AltRight | Code::SuperLeft | Code::SuperRight
-            | Code::CapsLock | Code::Fn);
+            | Code::Hyper | Code::CapsLock | Code::Fn);
         match event {
             PhysicalInput::Key { key, pressed: true, repeat, .. } => {
                 if self.kbd.held_gate(Some(key), fallback.as_ref().map(|f| &f.key.key), repeat) {
@@ -189,7 +189,7 @@ impl RuntimeCore {
                 }
             }
             PhysicalInput::FocusLost => {
-                self.kbd.key_modifier_state = self.kbd.key_modifier_state.with_alt_graph(false);
+                self.kbd.key_modifier_state = self.kbd.key_modifier_state.with_alt_graph(false).with_hyper(false).with_xkb_meta(false);
                 self.kbd.key_releases_lost();
                 if self.kbd.keys_lost { self.kbd.focus_lost_sent = true; }
             }

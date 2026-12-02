@@ -149,7 +149,7 @@ fn primary_alone_matches_truth_table_for_all_modifier_combinations_and_platforms
 
 #[test]
 fn fold_merges_primary_alias_per_platform() {
-    for bits in 0u8..32 {
+    for bits in 0u8..64 {
         assert_eq!(fold(bits, KeyPlatform::Mac), if bits & SUPER != 0 { (bits & !SUPER) | PRIMARY } else { bits });
         assert_eq!(fold(bits, KeyPlatform::Windows), if bits & CTRL != 0 { (bits & !CTRL) | PRIMARY } else { bits });
         assert_eq!(fold(bits, KeyPlatform::Linux), if bits & CTRL != 0 { (bits & !CTRL) | PRIMARY } else { bits });

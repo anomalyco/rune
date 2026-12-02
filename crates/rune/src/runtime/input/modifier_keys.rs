@@ -11,8 +11,12 @@
 use super::*;
 use crate::{Key, Modifier, Mods, PhysicalInput, PhysicalKeyCode as Code};
 
-const ALL: [Modifier; 10] = [Modifier::ShiftLeft, Modifier::ShiftRight, Modifier::ControlLeft, Modifier::ControlRight,
-    Modifier::AltLeft, Modifier::AltRight, Modifier::SuperLeft, Modifier::SuperRight, Modifier::Fn, Modifier::AltGraph];
+const ALL: [Modifier; 14] = [
+    Modifier::ShiftLeft, Modifier::ShiftRight, Modifier::ControlLeft, Modifier::ControlRight,
+    Modifier::AltLeft, Modifier::AltRight, Modifier::SuperLeft, Modifier::SuperRight,
+    Modifier::HyperLeft, Modifier::HyperRight, Modifier::MetaLeft, Modifier::MetaRight,
+    Modifier::Fn, Modifier::AltGraph,
+];
 
 #[derive(Default)]
 pub(in crate::runtime) struct ModifierKeys {
@@ -72,6 +76,7 @@ fn modifier(code: Code, logical: Option<Modifier>) -> Option<Modifier> {
         Code::AltRight => Modifier::AltRight,
         Code::SuperLeft => Modifier::SuperLeft,
         Code::SuperRight => Modifier::SuperRight,
+        Code::Hyper => Modifier::HyperLeft,
         Code::Fn => Modifier::Fn,
         _ => return None,
     })
@@ -87,6 +92,8 @@ fn pair(m: Modifier) -> u16 {
         ControlLeft | ControlRight => bit(ControlLeft) | bit(ControlRight),
         AltLeft | AltRight => bit(AltLeft) | bit(AltRight),
         SuperLeft | SuperRight => bit(SuperLeft) | bit(SuperRight),
+        HyperLeft | HyperRight => bit(HyperLeft) | bit(HyperRight),
+        MetaLeft | MetaRight => bit(MetaLeft) | bit(MetaRight),
         _ => bit(m),
     }
 }
@@ -248,7 +255,10 @@ impl focus_machine::KeyboardState {
                     return None;
                 }
                 let after = with(mods, m, pressed);
-                if after.alt || after.logo || (pressed && matches!(m, Modifier::Fn | Modifier::AltGraph)) {
+                if after.alt || after.logo || (pressed && matches!(
+                    m,
+                    Modifier::Fn | Modifier::AltGraph | Modifier::HyperLeft | Modifier::HyperRight | Modifier::MetaLeft | Modifier::MetaRight
+                )) {
                     self.disarm_direction_chord();
                     return None;
                 }

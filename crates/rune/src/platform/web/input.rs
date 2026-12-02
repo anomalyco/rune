@@ -380,7 +380,7 @@ impl Running {
             let flag = |k: &str| event[k].as_bool().unwrap_or(false);
             let next = crate::input::host_events::modifiers_from_web_flags(
                 flag("shift"), flag("ctrl"), flag("alt"), flag("meta"),
-                flag("capsLock"), flag("numLock"), flag("scrollLock"), flag("altGraph"),
+                flag("capsLock"), flag("numLock"), flag("scrollLock"), flag("altGraph"), flag("hyper"),
             );
             let redraw = self.app.sync_modifiers(&mut self.input.mods, next);
             if redraw { self.full_redraw = true; }

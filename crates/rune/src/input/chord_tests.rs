@@ -83,7 +83,8 @@ fn display_round_trips_for_every_chord_key() {
                 .with(ChordMod::Ctrl)
                 .with(ChordMod::Alt)
                 .with(ChordMod::Shift)
-                .with(ChordMod::Super),
+                .with(ChordMod::Super)
+                .with(ChordMod::Hyper),
         ] {
             let printed = chord.to_string();
             assert_eq!(Chord::parse(&printed), Ok(chord), "round-trip failed for {key:?} -> {printed:?}");
@@ -136,4 +137,97 @@ fn browser_navigation_chords_parse_format_and_match() {
         assert!(chord.matches(&KeyEvent::from(key.clone())), "{spec}");
         assert!(!chord.matches(&KeyEvent { key, mods: Mods { shift: true, ..Mods::default() } }), "{spec}");
     }
+}
+
+#[test]
+fn hyper_chord_parses_formats_matches_via_tx_and_stays_distinct_from_super_and_meta() {
+    use crate::{Cx, Env, Key, KeyEvent, KeyModifierState, Mods, Runtime, el::{El, el}};
+
+    // "meta+..." remains aliased to Super for W3C/cross-platform compatibility.
+    let super_k = Chord::parse("super+k").unwrap();
+    let meta_k = Chord::parse("meta+k").unwrap();
+    let hyper_k = Chord::parse("hyper+k").unwrap();
+    assert_eq!(super_k, meta_k);
+    assert_ne!(hyper_k, super_k);
+    assert!(!hyper_k.same_keys(&super_k, KeyPlatform::Linux));
+    assert!(!hyper_k.same_keys(&super_k, KeyPlatform::Mac));
+    assert!(!hyper_k.same_keys(&super_k, KeyPlatform::Windows));
+    assert!(hyper_k.has(ChordMod::Hyper));
+    assert!(!hyper_k.has(ChordMod::Super));
+    assert_eq!(hyper_k.to_string(), "hyper+k");
+    assert_eq!(Chord::parse("HYPER + K").unwrap(), hyper_k);
+    assert_eq!(Chord::parse("hyper+k").unwrap().label_on(KeyPlatform::Linux), "Hyper+K");
+    assert_eq!(Chord::parse("hyper+k").unwrap().label_on(KeyPlatform::Windows), "Hyper+K");
+    assert_eq!(Chord::parse("hyper+k").unwrap().keycaps_on(KeyPlatform::Mac), ["Hyper", "K"]);
+    assert_eq!(Chord::parse("super+hyper+k").unwrap().to_string(), "super+hyper+k");
+    assert_eq!(Chord::parse("ctrl+hyper+k").unwrap().label_on(KeyPlatform::Linux), "Ctrl+Hyper+K");
+
+    // Duplicate hyper or bare hyper is rejected, and global Shortcut rejects hyper.
+    assert!(matches!(Chord::parse("hyper"), Err(ChordError(_))));
+    assert!(matches!(Chord::parse("hyper+hyper+k"), Err(ChordError(_))));
+    assert!("hyper+k".parse::<crate::Shortcut>().is_err());
+
+    // Without Tx, hyper chords never falsely match plain or Super events.
+    let plain_k = KeyEvent { key: Key::Text("k".into()), mods: Mods::default() };
+    let logo_k = KeyEvent { key: Key::Text("k".into()), mods: Mods { logo: true, ..Mods::default() } };
+    assert!(!hyper_k.matches_on(&plain_k, KeyPlatform::Linux));
+    assert!(!hyper_k.matches_on(&logo_k, KeyPlatform::Linux));
+
+    // With Tx, matches_tx distinguishes plain k, super+k, hyper+k, super+hyper+k, and xkb_meta.
+    #[derive(Default)]
+    struct Hits {
+        plain: usize,
+        super_k: usize,
+        hyper_k: usize,
+        super_hyper_k: usize,
+        ctrl_hyper_k: usize,
+        xkb_meta_k: usize,
+    }
+    fn view(_: &Hits, _: &mut Cx<Hits>) -> El { el().size(40.0, 40.0) }
+    let mut rt = Runtime::new(Hits::default(), view, (40.0, 40.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, tx| {
+        let plain = Chord::parse("k").unwrap();
+        let sup = Chord::parse("super+k").unwrap();
+        let hyp = Keybind::new("hyper+k");
+        let sup_hyp = Chord::parse("super+hyper+k").unwrap();
+        let ctrl_hyp = Chord::parse("ctrl+hyper+k").unwrap();
+        if plain.matches_tx_on(ev, tx, KeyPlatform::Linux) { s.plain += 1; }
+        if sup.matches_tx_on(ev, tx, KeyPlatform::Linux) { s.super_k += 1; }
+        if hyp.matches_tx_on(ev, tx, KeyPlatform::Linux) { s.hyper_k += 1; }
+        if sup_hyp.matches_tx_on(ev, tx, KeyPlatform::Linux) { s.super_hyper_k += 1; }
+        if ctrl_hyp.matches_tx_on(ev, tx, KeyPlatform::Linux) { s.ctrl_hyper_k += 1; }
+        if tx.key_modifier_state().xkb_meta() && ev.key == Key::Text("k".into()) { s.xkb_meta_k += 1; }
+        true
+    });
+    rt.frame(0.0);
+
+    // 1. Hyper+k (Mods::logo is false): matches ONLY hyper+k, never plain k or super+k.
+    rt.set_key_modifier_state(KeyModifierState::default().with_hyper(true));
+    rt.key(plain_k.clone());
+    rt.frame(0.0);
+    assert_eq!((rt.state.plain, rt.state.super_k, rt.state.hyper_k, rt.state.super_hyper_k), (0, 0, 1, 0));
+
+    // 2. Super+k (hyper is false): matches ONLY super+k, never hyper+k.
+    rt.set_key_modifier_state(KeyModifierState::default());
+    rt.key(logo_k.clone());
+    rt.frame(0.0);
+    assert_eq!((rt.state.plain, rt.state.super_k, rt.state.hyper_k, rt.state.super_hyper_k), (0, 1, 1, 0));
+
+    // 3. Super+Hyper+k: matches ONLY super+hyper+k.
+    rt.set_key_modifier_state(KeyModifierState::default().with_hyper(true));
+    rt.key(logo_k);
+    rt.frame(0.0);
+    assert_eq!((rt.state.plain, rt.state.super_k, rt.state.hyper_k, rt.state.super_hyper_k), (0, 1, 1, 1));
+
+    // 4. Ctrl+Hyper+k: matches ONLY ctrl+hyper+k.
+    rt.set_key_modifier_state(KeyModifierState::default().with_hyper(true));
+    rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, cmd: true, ..Mods::default() } });
+    rt.frame(0.0);
+    assert_eq!(rt.state.ctrl_hyper_k, 1);
+
+    // 5. Distinct XKB Meta+k: does NOT match plain k, super+k, or hyper+k, while tx.key_modifier_state().xkb_meta() is true.
+    rt.set_key_modifier_state(KeyModifierState::default().with_xkb_meta(true));
+    rt.key(plain_k);
+    rt.frame(0.0);
+    assert_eq!((rt.state.plain, rt.state.super_k, rt.state.hyper_k, rt.state.xkb_meta_k), (0, 1, 1, 1));
 }

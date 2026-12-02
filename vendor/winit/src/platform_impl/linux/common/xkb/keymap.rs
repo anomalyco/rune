@@ -598,8 +598,8 @@ pub fn keysym_to_key(keysym: u32) -> Key {
         keysyms::Caps_Lock => NamedKey::CapsLock,
         // keysyms::Shift_Lock => NamedKey::ShiftLock,
 
-        // keysyms::Meta_L => NamedKey::Meta,
-        // keysyms::Meta_R => NamedKey::Meta,
+        keysyms::Meta_L => NamedKey::Meta,
+        keysyms::Meta_R => NamedKey::Meta,
         keysyms::Alt_L => NamedKey::Alt,
         keysyms::Alt_R => NamedKey::Alt,
         keysyms::Super_L => NamedKey::Super,

@@ -222,6 +222,9 @@ pub fn keyboard_modifiers(event: &KeyboardEvent) -> ModifiersState {
     if event.get_modifier_state("AltGraph") {
         state |= ModifiersState::ALT_GRAPH;
     }
+    if event.get_modifier_state("Hyper") {
+        state |= ModifiersState::HYPER;
+    }
 
     state
 }
@@ -252,6 +255,9 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
     }
     if event.get_modifier_state("AltGraph") {
         state |= ModifiersState::ALT_GRAPH;
+    }
+    if event.get_modifier_state("Hyper") {
+        state |= ModifiersState::HYPER;
     }
 
     state
