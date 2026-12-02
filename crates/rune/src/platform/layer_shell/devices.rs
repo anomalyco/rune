@@ -43,7 +43,8 @@ impl Dispatch<WlPointer, ()> for State {
                     crate::PointerButton::Primary => {
                         state.input.push(Input::Button(pressed));
                         if pressed && let Some(xkb) = &state.xkb {
-                            state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb)), None));
+                            state.input.push(Input::KeyModifierState(key_modifier_state(xkb)));
+                            state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb)), None, None));
                         }
                     }
                     crate::PointerButton::Secondary => state.input.push(Input::Secondary(pressed)),
@@ -141,7 +142,8 @@ impl Dispatch<WlKeyboard, ()> for State {
                 state.mod_state = Some(keyboard::ModState { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group });
                 if let Some(xkb) = &mut state.xkb {
                     xkb.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                    state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb)), None));
+                    state.input.push(Input::KeyModifierState(key_modifier_state(xkb)));
+                    state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb)), None, None));
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {

@@ -57,6 +57,11 @@ impl Tx {
     /// the key's own [`KeyEvent::mods`](crate::KeyEvent) instead.
     pub fn mods(&self) -> crate::Mods { self.mods }
 
+    /// Extended lock and modifier state as this handler runs: Caps Lock, Num Lock, Scroll Lock,
+    /// and AltGr (`ISO_Level3_Shift` / W3C `"AltGraph"`). Kept separate from [`Tx::mods`] and
+    /// [`KeyEvent::mods`](crate::KeyEvent) so active lock keys never affect chord matching.
+    pub fn key_modifier_state(&self) -> crate::KeyModifierState { self.key_modifier_state }
+
     /// When the input this handler runs for arrived, to measure input-to-photon latency
     /// against [`FrameEncoded`](crate::FrameEncoded): on macOS the timestamp of the `NSEvent`
     /// AppKit dispatched it in, elsewhere when the window took it from winit. Input that piles

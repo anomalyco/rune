@@ -315,6 +315,12 @@ impl<S: 'static> Runtime<S> {
     pub fn set_modifier_keys(&mut self, enabled: bool) { self.core_mut().set_modifier_keys(enabled); }
     #[inline(always)]
     pub fn modifier_keys(&self) -> bool { self.core().modifier_keys() }
+    /// Set the extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
+    #[inline(always)]
+    pub fn set_key_modifier_state(&mut self, state: crate::KeyModifierState) { self.core_mut().set_key_modifier_state(state); }
+    /// Current extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
+    #[inline(always)]
+    pub fn key_modifier_state(&self) -> crate::KeyModifierState { self.core().key_modifier_state() }
 
     /// Opt into hardware media transport keys ([`Key::Media`](crate::Key::Media)), matching
     /// [`App::media_keys`](crate::App::media_keys). Off by default so apps without it receive

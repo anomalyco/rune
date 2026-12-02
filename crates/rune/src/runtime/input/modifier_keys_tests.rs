@@ -262,19 +262,19 @@ fn windows_altgr_clearing_control_and_alt_is_no_release() {
     let sent = |out: Vec<KeyEvent>| modifiers(&out);
     for altgr_clears in [true, false] {
         let mut keys = ModifierKeys { enabled: true, ..ModifierKeys::default() };
-        keys.apply(&key(Code::ControlLeft, true, Mods::default()), false, altgr_clears);
-        keys.apply(&PhysicalInput::Modifiers(ctrl), false, altgr_clears);
-        keys.apply(&key(Code::AltRight, true, ctrl), false, altgr_clears);
+        keys.apply(&key(Code::ControlLeft, true, Mods::default()), None, false, altgr_clears);
+        keys.apply(&PhysicalInput::Modifiers(ctrl), None, false, altgr_clears);
+        keys.apply(&key(Code::AltRight, true, ctrl), None, false, altgr_clears);
         // Windows clears both flags while AltGr is down; X11 and Wayland leave Control on.
-        let cleared = sent(keys.apply(&PhysicalInput::Modifiers(Mods::default()), false, altgr_clears));
+        let cleared = sent(keys.apply(&PhysicalInput::Modifiers(Mods::default()), None, false, altgr_clears));
         if !altgr_clears {
             assert_eq!(cleared, [(Modifier::ControlLeft, false)], "elsewhere a flag off is a key-up");
             continue;
         }
         assert!(cleared.is_empty(), "Left Control is still down");
-        assert_eq!(sent(keys.apply(&key(Code::AltRight, false, Mods::default()), false, true)), [(Modifier::AltRight, false)]);
-        assert!(sent(keys.apply(&PhysicalInput::Modifiers(ctrl), false, true)).is_empty());
-        assert_eq!(sent(keys.apply(&key(Code::ControlLeft, false, ctrl), false, true)), [(Modifier::ControlLeft, false)]);
+        assert_eq!(sent(keys.apply(&key(Code::AltRight, false, Mods::default()), None, false, true)), [(Modifier::AltRight, false)]);
+        assert!(sent(keys.apply(&PhysicalInput::Modifiers(ctrl), None, false, true)).is_empty());
+        assert_eq!(sent(keys.apply(&key(Code::ControlLeft, false, ctrl), None, false, true)), [(Modifier::ControlLeft, false)]);
     }
 }
 
@@ -636,4 +636,194 @@ fn leading_modifiers_before_same_frame_physical_release_stays_non_inferred() {
     rt.physical_with_fallback(key(Code::AltLeft, false, Mods::default()), None);
     rt.frame(0.0);
     assert_eq!(rt.state.0, [(Modifier::AltLeft, false, true, None)]);
+}
+
+#[test]
+fn alt_graph_emits_modifier_alt_graph_without_forcing_mods_alt() {
+    use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
+
+    #[derive(Default)]
+    struct Log(Vec<(KeyEvent, bool, Option<Code>, crate::KeyModifierState)>);
+    fn view(_: &Log, _: &mut Cx<Log>) -> El { el().size(100.0, 100.0) }
+    let mut rt = Runtime::new(Log::default(), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.set_modifier_keys(true);
+    rt.on_key = Some(|s, ev, tx| {
+        s.0.push((ev.clone(), tx.key_inferred(), tx.physical_key(), tx.key_modifier_state()));
+        true
+    });
+    rt.frame(0.0);
+
+    let send = |rt: &mut Runtime<Log>, physical: Code, logical_winit: WKey, mods: ModifiersState, pressed: bool| {
+        let logical_mod = crate::input::host_events::logical_modifier_from_winit(&logical_winit);
+        let logical = pressed.then(|| crate::window::map_key(&logical_winit, mods)).flatten();
+        let (core, mut app) = rt.split_mut();
+        core.set_key_modifier_state(crate::input::host_events::map_key_modifier_state(mods));
+        crate::input::host_events::keyboard_core_with_modifier(
+            core,
+            &mut app,
+            crate::input::host_events::KeyInput {
+                physical: Some(physical),
+                logical,
+                base: None,
+                mods: crate::window::map_mods(mods),
+                pressed,
+                repeat: false,
+                unhandled: None,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            logical_mod,
+        );
+        rt.frame(0.0);
+    };
+
+    // Linux/Windows AltGr layout: physical AltRight mapped to NamedKey::AltGraph.
+    send(&mut rt, Code::AltRight, WKey::Named(NamedKey::AltGraph), ModifiersState::ALT_GRAPH, true);
+    send(&mut rt, Code::AltRight, WKey::Named(NamedKey::AltGraph), ModifiersState::empty(), false);
+    assert_eq!(rt.state.0.len(), 2);
+    assert_eq!(rt.state.0[0].0.key, Key::Modifier { modifier: Modifier::AltGraph, pressed: true });
+    assert_eq!(rt.state.0[0].0.mods, Mods::default(), "AltGraph must never fabricate mods.alt = true");
+    assert!(!rt.state.0[0].1);
+    assert_eq!(rt.state.0[0].2, Some(Code::AltRight));
+    assert!(rt.state.0[0].3.alt_graph());
+    assert_eq!(rt.state.0[1].0.key, Key::Modifier { modifier: Modifier::AltGraph, pressed: false });
+    assert_eq!(rt.state.0[1].0.mods, Mods::default());
+    assert!(!rt.state.0[1].1);
+    assert_eq!(rt.state.0[1].2, Some(Code::AltRight));
+    assert!(!rt.state.0[1].3.alt_graph());
+    assert_eq!(Modifier::AltGraph.side(), None);
+
+    // Plain Right Alt layout: physical AltRight mapped to NamedKey::Alt still reports AltRight + mods.alt = true.
+    rt.state.0.clear();
+    send(&mut rt, Code::AltRight, WKey::Named(NamedKey::Alt), ModifiersState::empty(), true);
+    send(&mut rt, Code::AltRight, WKey::Named(NamedKey::Alt), ModifiersState::ALT, false);
+    assert_eq!(rt.state.0.len(), 2);
+    assert_eq!(rt.state.0[0].0.key, Key::Modifier { modifier: Modifier::AltRight, pressed: true });
+    assert!(rt.state.0[0].0.mods.alt);
+    assert_eq!(rt.state.0[1].0.key, Key::Modifier { modifier: Modifier::AltRight, pressed: false });
+    assert!(!rt.state.0[1].0.mods.alt);
+
+    // Remapped key (e.g. lv3:caps_switch): physical CapsLock with logical AltGraph emits AltGraph, not Key::CapsLock.
+    rt.state.0.clear();
+    send(&mut rt, Code::CapsLock, WKey::Named(NamedKey::AltGraph), ModifiersState::ALT_GRAPH, true);
+    rt.physical_with_fallback(PhysicalInput::FocusLost, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.0.len(), 2);
+    assert_eq!(rt.state.0[0].0.key, Key::Modifier { modifier: Modifier::AltGraph, pressed: true });
+    assert_eq!(rt.state.0[0].0.mods, Mods::default());
+    assert_eq!(rt.state.0[1].0.key, Key::Modifier { modifier: Modifier::AltGraph, pressed: false });
+    assert_eq!(rt.state.0[1].0.mods, Mods::default());
+    assert!(rt.state.0[1].1, "focus loss infers AltGraph release");
+    assert!(!rt.key_modifier_state().alt_graph(), "focus loss clears alt_graph");
+
+    // Opt-in gating: with modifier_keys disabled, AltGraph emits no KeyEvent.
+    rt.set_modifier_keys(false);
+    rt.state.0.clear();
+    send(&mut rt, Code::AltRight, WKey::Named(NamedKey::AltGraph), ModifiersState::ALT_GRAPH, true);
+    send(&mut rt, Code::AltRight, WKey::Named(NamedKey::AltGraph), ModifiersState::empty(), false);
+    assert!(rt.state.0.is_empty());
+}
+
+#[test]
+fn windows_altgr_as_modifier_alt_graph_protects_held_control() {
+    let key = |key, pressed, mods| PhysicalInput::Key { key, mods, pressed, repeat: false, text: None, consumed_mods: Default::default() };
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let mut keys = ModifierKeys { enabled: true, ..ModifierKeys::default() };
+    keys.apply(&key(Code::ControlLeft, true, Mods::default()), None, false, true);
+    keys.apply(&PhysicalInput::Modifiers(ctrl), None, false, true);
+    let press = keys.apply(&key(Code::AltRight, true, ctrl), Some(Modifier::AltGraph), false, true);
+    assert_eq!(modifiers(&press), [(Modifier::AltGraph, true)]);
+    assert!(!press[0].mods.alt, "AltGraph must not set mods.alt");
+    // Windows clears Control+Alt flags while AltGr is down: ControlLeft stays held.
+    let cleared = modifiers(&keys.apply(&PhysicalInput::Modifiers(Mods::default()), None, false, true));
+    assert!(cleared.is_empty());
+    let rel = modifiers(&keys.apply(&key(Code::AltRight, false, Mods::default()), Some(Modifier::AltGraph), false, true));
+    assert_eq!(rel, [(Modifier::AltGraph, false)]);
+}
+
+#[test]
+fn lock_and_group_keys_reach_handlers_bypass_text_edit_and_match_chords() {
+    use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
+
+    let mut rt = runtime(false);
+    click(&mut rt, "field");
+    let cases = [
+        (NamedKey::CapsLock, Code::CapsLock, Key::CapsLock, "capslock", "CapsLock"),
+        (NamedKey::NumLock, Code::NumLock, Key::NumLock, "numlock", "NumLock"),
+        (NamedKey::ModeChange, Code::Lang1, Key::ModeChange, "modechange", "ModeChange"),
+        (NamedKey::GroupNext, Code::AltRight, Key::GroupNext, "groupnext", "GroupNext"),
+    ];
+    for (winit_named, code, expected_key, chord_name, dom_name) in cases {
+        let mapped = crate::window::map_key(&WKey::Named(winit_named), ModifiersState::empty()).expect("named key mapped");
+        assert_eq!(mapped.key, expected_key);
+        assert_eq!(crate::dom_key(&expected_key).as_deref(), Some(dom_name));
+        assert_eq!(crate::key_from_dom(dom_name), Some(expected_key.clone()));
+        let chord = crate::Chord::parse(chord_name).expect("chord parses");
+        assert!(chord.matches(&mapped), "chord {chord_name} matches");
+
+        rt.state.app.clear();
+        rt.physical_with_fallback(
+            PhysicalInput::Key { key: code, mods: Mods::default(), pressed: true, repeat: false, text: None, consumed_mods: Default::default() },
+            Some(mapped),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.app.len(), 1, "{chord_name} reaches on_key even with modifier_keys off");
+        assert_eq!(rt.state.app[0].key, expected_key);
+    }
+    assert!(rt.state.edit.text.is_empty(), "lock/group keys do not type into focused text fields");
+}
+
+#[test]
+fn key_modifier_state_reports_locks_and_alt_graph_without_changing_mods() {
+    use crate::KeyModifierState;
+    use winit::keyboard::ModifiersState;
+
+    // Verify Mods remains the 5-field literal-constructible struct.
+    let literal = Mods { shift: false, cmd: false, alt: false, ctrl: false, logo: false };
+    assert_eq!(literal, Mods::default());
+
+    let empty = KeyModifierState::default();
+    assert!(empty.is_empty());
+    assert!(!empty.caps_lock() && !empty.num_lock() && !empty.scroll_lock() && !empty.alt_graph());
+
+    let all = empty
+        .with_caps_lock(true)
+        .with_num_lock(true)
+        .with_scroll_lock(true)
+        .with_alt_graph(true);
+    assert!(!all.is_empty());
+    assert!(all.caps_lock() && all.num_lock() && all.scroll_lock() && all.alt_graph());
+    assert!(!all.with_num_lock(false).num_lock());
+
+    #[derive(Default)]
+    struct Seen { mods: Vec<Mods>, ext: Vec<KeyModifierState> }
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El { el().size(100.0, 100.0) }
+    let mut rt = Runtime::new(Seen::default(), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, tx| {
+        s.mods.push(ev.mods);
+        s.ext.push(tx.key_modifier_state());
+        true
+    });
+    rt.frame(0.0);
+
+    let mut host_mods = ModifiersState::empty();
+    let next = ModifiersState::CAPS_LOCK | ModifiersState::NUM_LOCK | ModifiersState::SCROLL_LOCK | ModifiersState::ALT_GRAPH;
+    {
+        let (core, mut app) = rt.split_mut();
+        crate::input::host_events::modifiers(core, &mut app, &mut host_mods, next);
+    }
+    rt.frame(0.0);
+    assert_eq!(rt.key_modifier_state(), all);
+
+    // Typing a letter while CapsLock+NumLock+ScrollLock+AltGr are active keeps Mods::default().
+    rt.key(KeyEvent { key: Key::Text("A".into()), mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.mods, [Mods::default()]);
+    assert_eq!(rt.state.ext, [all]);
+
+    // Web DOM flags helper maps all 4 extended bits into ModifiersState -> KeyModifierState.
+    let web = crate::input::host_events::modifiers_from_web_flags(false, false, false, false, true, false, true, true);
+    let web_ext = crate::input::host_events::map_key_modifier_state(web);
+    assert!(web_ext.caps_lock() && !web_ext.num_lock() && web_ext.scroll_lock() && web_ext.alt_graph());
+    assert_eq!(crate::window::map_mods(web), Mods::default());
 }

@@ -345,6 +345,7 @@ impl Running {
     fn finish_focus(&mut self, focus: web_math::platform_events::FocusChange, window: &Arc<Window>) {
         if !focus.focused {
             self.input.mods = ModifiersState::empty();
+            self.app.rt_mut().set_key_modifier_state(crate::KeyModifierState::default());
             self.input.control_click = false;
             if focus.changed {
                 self.cursor.apply(window, crate::el::Cursor::Default, false);
@@ -376,11 +377,10 @@ impl Running {
         if matches!(self.draw, Draw::TerminalFailed) { return false; }
         use web_math::platform_events::{self as pe, InitAction, VisibilityAction};
         if event["kind"].as_str() == Some("mods") {
-            let next = crate::input::host_events::modifiers_from_flags(
-                event["shift"].as_bool().unwrap_or(false),
-                event["ctrl"].as_bool().unwrap_or(false),
-                event["alt"].as_bool().unwrap_or(false),
-                event["meta"].as_bool().unwrap_or(false),
+            let flag = |k: &str| event[k].as_bool().unwrap_or(false);
+            let next = crate::input::host_events::modifiers_from_web_flags(
+                flag("shift"), flag("ctrl"), flag("alt"), flag("meta"),
+                flag("capsLock"), flag("numLock"), flag("scrollLock"), flag("altGraph"),
             );
             let redraw = self.app.sync_modifiers(&mut self.input.mods, next);
             if redraw { self.full_redraw = true; }

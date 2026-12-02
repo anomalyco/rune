@@ -357,7 +357,7 @@ impl RuntimeCore {
             // arrives via `web_edit`), so `base` is the unmodified key when known.
             let text = match &event_key.key { crate::Key::Text(t) => Some(t.clone()), _ => None };
             let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), base.map(String::from).as_deref());
-            self.physical_then(app, crate::PhysicalInput::Key { key, mods, pressed: true, repeat, text, consumed_mods }, Some(event_key), base, None);
+            self.physical_then_with_modifier(app, crate::PhysicalInput::Key { key, mods, pressed: true, repeat, text, consumed_mods }, Some(event_key), base, None, None);
         } else if repeat {
             self.repeat_key(event_key);
         } else {

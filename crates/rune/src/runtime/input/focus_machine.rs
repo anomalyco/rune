@@ -342,6 +342,8 @@ pub(crate) struct KeyboardState {
     mods_heard: crate::Mods,
     /// Modifier keys held now, as the window last reported them (`Tx::mods`).
     pub(in crate::runtime) held_mods: crate::Mods,
+    /// Extended lock and modifier state as the host last reported it (`Tx::key_modifier_state`).
+    pub(in crate::runtime) key_modifier_state: crate::KeyModifierState,
     /// `keys_lost` queued its `FocusLost` since the window last had focus.
     pub(in crate::runtime) keys_lost: bool,
     /// The queued window-deactivation `FocusLost` already ran; suppress duplicate element-move
@@ -375,6 +377,7 @@ impl KeyboardState {
             modifier_keys: Default::default(),
             mods_heard: Default::default(),
             held_mods: Default::default(),
+            key_modifier_state: Default::default(),
             key_releases: Default::default(),
             keys_lost: false,
             focus_lost_sent: false,

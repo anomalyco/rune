@@ -64,6 +64,10 @@ fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { (GetKeyState(vkey as i32) & (1 << 15)) == (1 << 15) }
 }
 
+fn key_toggled(vkey: VIRTUAL_KEY) -> bool {
+    unsafe { (GetKeyState(vkey as i32) & 0x01) != 0 }
+}
+
 const NUMPAD_VKEYS: [VIRTUAL_KEY; 16] = [
     VK_NUMPAD0,
     VK_NUMPAD1,
@@ -292,6 +296,10 @@ impl LayoutCache {
         mods.set(ModifiersState::CONTROL, key_pressed(VK_CONTROL) && !filter_out_altgr);
         mods.set(ModifiersState::ALT, key_pressed(VK_MENU) && !filter_out_altgr);
         mods.set(ModifiersState::SUPER, key_pressed(VK_LWIN) || key_pressed(VK_RWIN));
+        mods.set(ModifiersState::CAPS_LOCK, key_toggled(VK_CAPITAL));
+        mods.set(ModifiersState::NUM_LOCK, key_toggled(VK_NUMLOCK));
+        mods.set(ModifiersState::SCROLL_LOCK, key_toggled(VK_SCROLL));
+        mods.set(ModifiersState::ALT_GRAPH, filter_out_altgr);
         mods
     }
 

@@ -297,7 +297,7 @@ mod tests {
     #[test]
     fn keys_that_type_nothing_reach_handlers() {
         for (named, key) in [
-            (NamedKey::ScrollLock, Key::ScrollLock), (NamedKey::Pause, Key::Pause), (NamedKey::ContextMenu, Key::ContextMenu),
+            (NamedKey::CapsLock, Key::CapsLock), (NamedKey::NumLock, Key::NumLock), (NamedKey::ScrollLock, Key::ScrollLock), (NamedKey::ModeChange, Key::ModeChange), (NamedKey::GroupNext, Key::GroupNext), (NamedKey::Pause, Key::Pause), (NamedKey::ContextMenu, Key::ContextMenu),
             (NamedKey::PrintScreen, Key::PrintScreen), (NamedKey::Insert, Key::Insert),
             (NamedKey::MediaPlayPause, Key::Media(crate::MediaKey::PlayPause)),
             (NamedKey::MediaPlay, Key::Media(crate::MediaKey::Play)),

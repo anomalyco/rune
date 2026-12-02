@@ -103,6 +103,7 @@ fn is_modifier_named(n: NamedKey) -> bool {
             | NamedKey::FnLock
             | NamedKey::Symbol
             | NamedKey::SymbolLock
+            | NamedKey::ModeChange
             | NamedKey::GroupNext
             | NamedKey::GroupPrevious
             | NamedKey::GroupFirst

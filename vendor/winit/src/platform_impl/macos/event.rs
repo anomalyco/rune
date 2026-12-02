@@ -331,6 +331,11 @@ pub(super) fn event_mods(event: &NSEvent) -> Modifiers {
     pressed_mods.set(ModifiersKeys::LSUPER, flags.contains(NX_DEVICELCMDKEYMASK));
     pressed_mods.set(ModifiersKeys::RSUPER, flags.contains(NX_DEVICERCMDKEYMASK));
 
+    state.set(
+        ModifiersState::CAPS_LOCK,
+        flags.contains(NSEventModifierFlags::NSEventModifierFlagCapsLock),
+    );
+
     Modifiers { state, pressed_mods }
 }
 

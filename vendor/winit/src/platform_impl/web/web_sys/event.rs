@@ -210,6 +210,18 @@ pub fn keyboard_modifiers(event: &KeyboardEvent) -> ModifiersState {
     if event.meta_key() {
         state |= ModifiersState::SUPER;
     }
+    if event.get_modifier_state("CapsLock") {
+        state |= ModifiersState::CAPS_LOCK;
+    }
+    if event.get_modifier_state("NumLock") {
+        state |= ModifiersState::NUM_LOCK;
+    }
+    if event.get_modifier_state("ScrollLock") {
+        state |= ModifiersState::SCROLL_LOCK;
+    }
+    if event.get_modifier_state("AltGraph") {
+        state |= ModifiersState::ALT_GRAPH;
+    }
 
     state
 }
@@ -228,6 +240,18 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
     }
     if event.meta_key() {
         state |= ModifiersState::SUPER;
+    }
+    if event.get_modifier_state("CapsLock") {
+        state |= ModifiersState::CAPS_LOCK;
+    }
+    if event.get_modifier_state("NumLock") {
+        state |= ModifiersState::NUM_LOCK;
+    }
+    if event.get_modifier_state("ScrollLock") {
+        state |= ModifiersState::SCROLL_LOCK;
+    }
+    if event.get_modifier_state("AltGraph") {
+        state |= ModifiersState::ALT_GRAPH;
     }
 
     state
