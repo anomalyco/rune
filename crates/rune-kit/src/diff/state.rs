@@ -11,10 +11,12 @@ use crate::syntax::Highlighter;
 
 mod chunks;
 mod layout;
+mod measure;
 mod nav;
 
 use chunks::ChunkCache;
 use layout::gaps;
+pub(crate) use measure::mono_advance;
 
 /// How a diff lays out its two sides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -182,10 +184,8 @@ pub struct DiffState {
     gaps: Vec<Vec<Gap>>,
     /// Per file, the digits its line numbers take (at least three).
     digits: Vec<u32>,
-    /// Per file, its widest line in columns.
-    file_columns: Vec<u32>,
-    /// The widest line of any file, in columns.
-    columns: u32,
+    /// Per file, widest rendered unwrapped code line in points, cached per `(font, font_epoch)`.
+    file_widths: RefCell<Option<measure::MeasuredWidths>>,
     /// Horizontal code shift `[-scroll_x, 0]` for unwrapped split mode, updated live from the
     /// viewport's `on_scroll_offset` with zero view commits.
     split_scroll_x: rune::Live<[f32; 2]>,
@@ -237,8 +237,7 @@ impl DiffState {
             hunks_ordered: Vec::new(),
             gaps: Vec::new(),
             digits: Vec::new(),
-            file_columns: Vec::new(),
-            columns: 0,
+            file_widths: RefCell::new(None),
             split_scroll_x: rune::Live::new([0.0, 0.0]),
             rows: Vec::new(),
             keys: Vec::new(),
@@ -290,8 +289,7 @@ impl DiffState {
             .collect();
         self.gaps = files.iter().map(gaps).collect();
         self.digits = files.iter().map(|f| f.last_line().max(1).ilog10() + 1).map(|d| d.max(3)).collect();
-        self.file_columns = files.iter().map(FileDiff::columns).collect();
-        self.columns = self.file_columns.iter().copied().max().unwrap_or(0);
+        *self.file_widths.borrow_mut() = None;
         self.files = files;
         self.set_selection(None);
         self.chunks.borrow_mut().clear();
@@ -512,16 +510,6 @@ impl DiffState {
     /// The digits `file`'s line numbers take.
     pub(crate) fn digits(&self, file: usize) -> u32 {
         self.digits.get(file).copied().unwrap_or(3)
-    }
-
-    /// The widest line of `file`, in columns.
-    pub(crate) fn file_columns(&self, file: usize) -> u32 {
-        self.file_columns.get(file).copied().unwrap_or(0)
-    }
-
-    /// The widest line of any file, in columns.
-    pub(crate) fn columns(&self) -> u32 {
-        self.columns
     }
 
     /// Live horizontal offset `[-scroll_x, 0]` shared by unwrapped split code cells.

@@ -1,0 +1,1 @@
+- `rune-kit` `DiffView` now computes unwrapped horizontal scroll extents and line-number digit widths from measured font metrics (cached per `(TextStyle, font_epoch)`) instead of a hardcoded `0.6 * font.size` column estimate, ensuring long unwrapped lines always scroll to their trailing end across macOS, Windows, Linux, web, wide scripts, tabs, and custom `code_font` settings.

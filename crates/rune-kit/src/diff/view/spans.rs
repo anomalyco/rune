@@ -1,8 +1,29 @@
 //! Line span layering (syntax colours under word-change highlights) and tab/wrap expansion.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use rune::{Color, Span};
+
+/// Expands tabs in `code` to four-column stops identically to `tabbed(code, ..., false)`, for
+/// measuring unwrapped line widths without allocating spans or pad ranges.
+pub(crate) fn expand_tabs(code: &str) -> Cow<'_, str> {
+    if !code.contains('\t') {
+        return Cow::Borrowed(code);
+    }
+    let mut shown = String::with_capacity(code.len() + 8);
+    let mut col = 0usize;
+    for ch in code.chars() {
+        shown.push(ch);
+        col += 1;
+        if ch == '\t' {
+            let pad = 3 - (col - 1) % 4;
+            shown.extend(std::iter::repeat_n(' ', pad));
+            col += pad;
+        }
+    }
+    Cow::Owned(shown)
+}
 
 /// Spans for a line from its syntax colours and the byte ranges given `bg` (word changes):
 /// cut where either starts or ends, so each piece has one colour and one background.

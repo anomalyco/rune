@@ -67,7 +67,10 @@ fn wrap_setting_applies_to_both_unified_and_split() {
     let f0 = FileDiff::from_texts("short.txt", "abc\n", "abcd\n");
     let f1 = FileDiff::from_texts("wide.txt", &"x".repeat(120), &"y".repeat(140));
     let mut s = DiffState::new(vec![f0, f1]);
-    assert_eq!((s.file_columns(0), s.file_columns(1), s.columns()), (4, 140, 140));
+    let font = rune::TextStyle { size: 13.0, line_height: 20.0, ..crate::Kit::neutral(true).ty.mono };
+    let w0 = s.file_code_width(0, font);
+    let w1 = s.file_code_width(1, font);
+    assert!(w0 > 0.0 && w1 > w0 * 10.0, "measured file widths track widest line: w0={w0} w1={w1}");
     assert!(!s.wrap() && !s.wraps());
 
     s.set_mode(DiffMode::Split);
@@ -78,6 +81,51 @@ fn wrap_setting_applies_to_both_unified_and_split() {
 
     s.set_wrap(false);
     assert!(!s.wrap() && !s.wraps(), "toggling wrap back off unwraps split mode");
+}
+
+#[test]
+fn file_code_width_measures_actual_font_metrics_tabs_cjk_and_tracking() {
+    let k = crate::Kit::neutral(true);
+    let mono = rune::TextStyle { size: 13.0, line_height: 20.0, ..k.ty.mono };
+    let tracked = rune::TextStyle { tracking: 4.0, ..mono };
+    let sans = rune::TextStyle { size: 13.0, line_height: 20.0, ..k.ty.ui };
+
+    let ascii = "a line too wide for a split column ".repeat(5) + "!";
+    let tabbed = format!("\t\t{}", "x".repeat(40));
+    let cjk = "日本語テスト文字列".repeat(12);
+    let wide_sans = "W".repeat(80);
+    let narrow_sans = "i".repeat(100);
+
+    let files = vec![
+        FileDiff::from_texts("ascii.txt", "short\n", &ascii),
+        FileDiff::from_texts("tab.txt", "short\n", &tabbed),
+        FileDiff::from_texts("cjk.txt", &"a".repeat(60), &cjk),
+        FileDiff::from_texts("prop.txt", &narrow_sans, &wide_sans),
+        FileDiff::from_texts("same.txt", &ascii, &ascii),
+    ];
+    let mut s = DiffState::new(files);
+
+    let expected_ascii = rune::text::measure(&ascii, &[], mono, None).0;
+    assert_eq!(s.file_code_width(0, mono), expected_ascii, "ASCII width matches Parley");
+
+    let expected_tracked = rune::text::measure(&ascii, &[], tracked, None).0;
+    assert_eq!(s.file_code_width(0, tracked), expected_tracked, "tracked font width matches Parley");
+    assert!(expected_tracked > expected_ascii + 500.0, "tracking widens measured width");
+
+    let expected_tab = rune::text::measure(&crate::diff::view::expand_tabs(&tabbed), &[], mono, None).0;
+    assert_eq!(s.file_code_width(1, mono), expected_tab, "tabbed line matches expanded measure");
+
+    let expected_cjk = rune::text::measure(&cjk, &[], mono, None).0;
+    assert_eq!(s.file_code_width(2, mono), expected_cjk, "CJK line beats shorter ASCII upper bound");
+
+    let expected_wide_sans = rune::text::measure(&wide_sans, &[], sans, None).0;
+    assert_eq!(s.file_code_width(3, sans), expected_wide_sans, "proportional font picks wider W run over longer i run");
+
+    assert_eq!(s.file_code_width(4, mono), 0.0, "unchanged file with no hunks has zero code width");
+
+    // Replacing files invalidates cached widths.
+    s.set_files(vec![FileDiff::from_texts("tiny.txt", "a\n", "ab\n")]);
+    assert_eq!(s.file_code_width(0, mono), rune::text::measure("ab", &[], mono, None).0);
 }
 
 #[test]
