@@ -52,6 +52,7 @@ impl Shortcut {
                     crate::ChordMod::Shift => (SHIFT, SHIFT),
                     crate::ChordMod::Super => (SUPER, SUPER),
                     crate::ChordMod::Primary => (PRIMARY_NAME, if platform == crate::KeyPlatform::Mac { SUPER } else { CTRL }),
+                    crate::ChordMod::Hyper => return Err(invalid()),
                 };
                 if key.is_some() || named & name != 0 { return Err(invalid()); }
                 named |= name;

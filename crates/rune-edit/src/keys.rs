@@ -11,6 +11,8 @@ pub const ALT: u8 = 4;
 pub const SHIFT: u8 = 8;
 #[doc(hidden)]
 pub const SUPER: u8 = 16;
+#[doc(hidden)]
+pub const HYPER: u8 = 32;
 
 /// The platform whose keyboard conventions a chord resolves and draws with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -128,6 +130,8 @@ impl KeyModifierState {
     const NUM_LOCK: u16 = 1 << 1;
     const SCROLL_LOCK: u16 = 1 << 2;
     const ALT_GRAPH: u16 = 1 << 3;
+    const HYPER: u16 = 1 << 4;
+    const XKB_META: u16 = 1 << 5;
 
     #[inline]
     const fn set_bit(self, mask: u16, active: bool) -> Self {
@@ -150,6 +154,17 @@ impl KeyModifierState {
     #[inline]
     pub const fn alt_graph(self) -> bool { self.bits & Self::ALT_GRAPH != 0 }
 
+    /// Whether the Hyper modifier is currently active (e.g., Linux XKB virtual `Hyper` on
+    /// `Mod3` or `Mod4`, distinct from `Super` / [`Mods::logo`], or browser DOM `"Hyper"`).
+    #[inline]
+    pub const fn hyper(self) -> bool { self.bits & Self::HYPER != 0 }
+
+    /// Whether Linux XKB's virtual `Meta` modifier is currently active on a modifier bit
+    /// distinct from `Alt` and `Super` (e.g., `altwin:meta_win` mapping `Meta` to `Mod4`).
+    /// Always `false` when XKB aliases `Meta` onto `Alt`'s `Mod1` bit or on non-XKB hosts.
+    #[inline]
+    pub const fn xkb_meta(self) -> bool { self.bits & Self::XKB_META != 0 }
+
     /// Returns a copy with [`Self::caps_lock`] set to `active`.
     #[inline]
     pub const fn with_caps_lock(self, active: bool) -> Self { self.set_bit(Self::CAPS_LOCK, active) }
@@ -166,6 +181,14 @@ impl KeyModifierState {
     #[inline]
     pub const fn with_alt_graph(self, active: bool) -> Self { self.set_bit(Self::ALT_GRAPH, active) }
 
+    /// Returns a copy with [`Self::hyper`] set to `active`.
+    #[inline]
+    pub const fn with_hyper(self, active: bool) -> Self { self.set_bit(Self::HYPER, active) }
+
+    /// Returns a copy with [`Self::xkb_meta`] set to `active`.
+    #[inline]
+    pub const fn with_xkb_meta(self, active: bool) -> Self { self.set_bit(Self::XKB_META, active) }
+
     /// Whether no extended modifier or lock flags are set.
     #[inline]
     pub const fn is_empty(self) -> bool { self.bits == 0 }
@@ -178,6 +201,8 @@ impl std::fmt::Debug for KeyModifierState {
             .field("num_lock", &self.num_lock())
             .field("scroll_lock", &self.scroll_lock())
             .field("alt_graph", &self.alt_graph())
+            .field("hyper", &self.hyper())
+            .field("xkb_meta", &self.xkb_meta())
             .finish()
     }
 }
@@ -355,6 +380,16 @@ pub enum Modifier {
     /// AltGr (`ISO_Level3_Shift` / W3C `"AltGraph"`), emitted when the layout maps a physical key
     /// (typically Right Alt) to third-level shift rather than plain Right Alt.
     AltGraph,
+    /// Left Hyper (`Hyper_L` / W3C `"Hyper"`), distinct from `SuperLeft`.
+    HyperLeft,
+    /// Right Hyper (`Hyper_R`), distinct from `SuperRight`.
+    HyperRight,
+    /// Left XKB Meta (`Meta_L`), emitted when the layout maps a key directly to Meta rather than
+    /// shifted Alt.
+    MetaLeft,
+    /// Right XKB Meta (`Meta_R`), emitted when the layout maps a key directly to Meta rather than
+    /// shifted Alt.
+    MetaRight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -368,8 +403,8 @@ impl Modifier {
     pub fn side(self) -> Option<KeySide> {
         use Modifier::*;
         match self {
-            ShiftLeft | ControlLeft | AltLeft | SuperLeft => Some(KeySide::Left),
-            ShiftRight | ControlRight | AltRight | SuperRight => Some(KeySide::Right),
+            ShiftLeft | ControlLeft | AltLeft | SuperLeft | HyperLeft | MetaLeft => Some(KeySide::Left),
+            ShiftRight | ControlRight | AltRight | SuperRight | HyperRight | MetaRight => Some(KeySide::Right),
             Fn | AltGraph => None,
         }
     }

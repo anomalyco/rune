@@ -5429,10 +5429,10 @@ test('mount honors custom testIdAttr (normalized to lowercase) and falls back to
     }
 });
 
-test('syncMods forwards CapsLock, NumLock, ScrollLock, and AltGraph from getModifierState', () => {
+test('syncMods forwards CapsLock, NumLock, ScrollLock, AltGraph, and Hyper from getModifierState', () => {
     const { h, win, canvas, events } = setup();
     try {
-        const active = new Set(['CapsLock', 'AltGraph']);
+        const active = new Set(['CapsLock', 'AltGraph', 'Hyper']);
         win.dispatchEvent({
             type: 'keydown',
             target: canvas,
@@ -5448,10 +5448,11 @@ test('syncMods forwards CapsLock, NumLock, ScrollLock, and AltGraph from getModi
         assert.deepEqual(mods[0], {
             kind: 'mods',
             shift: false, ctrl: false, alt: false, meta: false,
-            capsLock: true, numLock: false, scrollLock: false, altGraph: true,
+            capsLock: true, numLock: false, scrollLock: false, altGraph: true, hyper: true,
         });
 
         active.delete('AltGraph');
+        active.delete('Hyper');
         active.add('NumLock');
         active.add('ScrollLock');
         win.dispatchEvent({
@@ -5469,7 +5470,7 @@ test('syncMods forwards CapsLock, NumLock, ScrollLock, and AltGraph from getModi
         assert.deepEqual(next[1], {
             kind: 'mods',
             shift: false, ctrl: false, alt: false, meta: false,
-            capsLock: true, numLock: true, scrollLock: true, altGraph: false,
+            capsLock: true, numLock: true, scrollLock: true, altGraph: false, hyper: false,
         });
     } finally {
         bridge.destroy(h);

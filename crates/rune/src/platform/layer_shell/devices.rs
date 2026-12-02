@@ -43,8 +43,9 @@ impl Dispatch<WlPointer, ()> for State {
                     crate::PointerButton::Primary => {
                         state.input.push(Input::Button(pressed));
                         if pressed && let Some(xkb) = &state.xkb {
-                            state.input.push(Input::KeyModifierState(key_modifier_state(xkb)));
-                            state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb)), None, None));
+                            let masks = state.xkb_mod_masks;
+                            state.input.push(Input::KeyModifierState(key_modifier_state(xkb, masks)));
+                            state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb, masks)), None, None));
                         }
                     }
                     crate::PointerButton::Secondary => state.input.push(Input::Secondary(pressed)),
@@ -122,12 +123,16 @@ impl Dispatch<WlKeyboard, ()> for State {
                 if let Some(map) = read_keymap_fd(fd, size) {
                     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
                     state.xkb = xkb::Keymap::new_from_string(&context, map, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS).map(|map| {
+                        state.xkb_mod_masks = crate::input::xkb_mods::resolve_keymap_masks(&map);
                         let mut xkb_state = xkb::State::new(&map);
                         if let Some(m) = state.mod_state {
                             xkb_state.update_mask(m.depressed, m.latched, m.locked, 0, 0, m.group);
                         }
                         xkb_state
                     });
+                    if state.xkb.is_none() {
+                        state.xkb_mod_masks = crate::input::xkb_mods::ResolvedModMasks::fallback();
+                    }
                     state.compose.on_keymap(state.xkb.is_some());
                     if let Some(held) = state.repeat.key()
                         && !keyboard::xkb_keycode(held).is_some_and(|code| {
@@ -140,10 +145,11 @@ impl Dispatch<WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                 state.mod_state = Some(keyboard::ModState { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group });
+                let masks = state.xkb_mod_masks;
                 if let Some(xkb) = &mut state.xkb {
                     xkb.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                    state.input.push(Input::KeyModifierState(key_modifier_state(xkb)));
-                    state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb)), None, None));
+                    state.input.push(Input::KeyModifierState(key_modifier_state(xkb, masks)));
+                    state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb, masks)), None, None));
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {

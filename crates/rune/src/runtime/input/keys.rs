@@ -98,6 +98,8 @@ impl RuntimeCore {
                 Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord(ev).is_some()),
                 _ => false,
             },
+            // Hyper / distinct XKB Meta chords never insert text and reach app key handlers.
+            crate::edit::Key::Text(_) if one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta() => false,
             // Alt+Space is the window menu's, so a field leaves it to the shell.
             _ if ev.is_window_menu_chord() => false,
             _ => !ev.is_command_chord() || ev.control_binding().is_some(),

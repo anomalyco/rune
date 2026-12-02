@@ -58,8 +58,10 @@ impl Tx {
     pub fn mods(&self) -> crate::Mods { self.mods }
 
     /// Extended lock and modifier state as this handler runs: Caps Lock, Num Lock, Scroll Lock,
-    /// and AltGr (`ISO_Level3_Shift` / W3C `"AltGraph"`). Kept separate from [`Tx::mods`] and
-    /// [`KeyEvent::mods`](crate::KeyEvent) so active lock keys never affect chord matching.
+    /// AltGr (`ISO_Level3_Shift` / W3C `"AltGraph"`), Hyper (Linux XKB `Hyper` / DOM `"Hyper"`),
+    /// and Linux XKB `Meta` when mapped separately from `Alt` and `Super`. Kept separate from
+    /// [`Tx::mods`] and [`KeyEvent::mods`](crate::KeyEvent) so active lock keys never affect
+    /// chord matching and `Mods` remains literal-constructible.
     pub fn key_modifier_state(&self) -> crate::KeyModifierState { self.key_modifier_state }
 
     /// When the input this handler runs for arrived, to measure input-to-photon latency

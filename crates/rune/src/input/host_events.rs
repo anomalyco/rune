@@ -277,31 +277,56 @@ pub(crate) fn modifiers_from_web_flags(
     num_lock: bool,
     scroll_lock: bool,
     alt_graph: bool,
+    hyper: bool,
 ) -> ModifiersState {
     let mut state = modifiers_from_flags(shift, ctrl, alt, meta);
     if caps_lock { state |= ModifiersState::CAPS_LOCK; }
     if num_lock { state |= ModifiersState::NUM_LOCK; }
     if scroll_lock { state |= ModifiersState::SCROLL_LOCK; }
     if alt_graph { state |= ModifiersState::ALT_GRAPH; }
+    if hyper { state |= ModifiersState::HYPER; }
     state
 }
 
-/// Extracts extended lock and modifier flags (`CapsLock`, `NumLock`, `ScrollLock`, `AltGraph`)
-/// from a winit `ModifiersState`.
+/// Extracts extended lock and modifier flags (`CapsLock`, `NumLock`, `ScrollLock`, `AltGraph`,
+/// `Hyper`, and XKB `Meta`) from a winit `ModifiersState`.
 pub(crate) fn map_key_modifier_state(m: ModifiersState) -> crate::KeyModifierState {
     crate::KeyModifierState::default()
         .with_caps_lock(m.caps_lock())
         .with_num_lock(m.num_lock())
         .with_scroll_lock(m.scroll_lock())
         .with_alt_graph(m.alt_graph())
+        .with_hyper(m.hyper_key())
+        .with_xkb_meta(m.xkb_meta_key())
 }
 
-/// Layout-level logical modifier override for a winit `KeyEvent`, checked ahead of the
-/// physical key code in `ModifierKeys` so AltGr (`NamedKey::AltGraph`) is not misreported as
-/// `Modifier::AltRight`.
-pub(crate) fn logical_modifier_from_winit(key: &winit::keyboard::Key) -> Option<crate::Modifier> {
+/// Layout-level logical modifier override for a winit `KeyEvent`, checked ahead of the physical
+/// key code in `ModifierKeys` so AltGr, Hyper, and dedicated XKB Meta keys report their logical
+/// modifier instead of the underlying physical key (such as `AltRight`, `CapsLock`, or
+/// `SuperLeft`). When `Meta` only appears as a shifted level on an `Alt` key (e.g. XKB's
+/// default `[ Alt_L, Meta_L ]`), `key_without_modifiers` is `NamedKey::Alt` and this returns
+/// `None` so `Shift+Alt` still pairs cleanly as `AltLeft`/`AltRight`.
+pub(crate) fn logical_modifier_from_winit(
+    key: &winit::keyboard::Key,
+    location: winit::keyboard::KeyLocation,
+    key_without_modifiers: Option<&winit::keyboard::Key>,
+) -> Option<crate::Modifier> {
+    use winit::keyboard::{Key as WKey, KeyLocation, NamedKey};
     match key {
-        winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph) => Some(crate::Modifier::AltGraph),
+        WKey::Named(NamedKey::AltGraph) => Some(crate::Modifier::AltGraph),
+        WKey::Named(NamedKey::Hyper) => Some(match location {
+            KeyLocation::Right => crate::Modifier::HyperRight,
+            _ => crate::Modifier::HyperLeft,
+        }),
+        WKey::Named(NamedKey::Meta) => {
+            if matches!(key_without_modifiers, Some(WKey::Named(NamedKey::Alt))) {
+                return None;
+            }
+            Some(match location {
+                KeyLocation::Right => crate::Modifier::MetaRight,
+                _ => crate::Modifier::MetaLeft,
+            })
+        }
         _ => None,
     }
 }
@@ -408,7 +433,14 @@ pub(crate) fn keyboard(
         .then(|| map_key_event(event, mods))
         .flatten()
         .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
-    let logical_modifier = logical_modifier_from_winit(&event.logical_key);
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    let key_without_mods = {
+        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+        Some(event.key_without_modifiers())
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let key_without_mods: Option<winit::keyboard::Key> = None;
+    let logical_modifier = logical_modifier_from_winit(&event.logical_key, event.location, key_without_mods.as_ref());
     let physical = match event.physical_key {
         PhysicalKey::Code(key) => Some(key),
         PhysicalKey::Unidentified(_) => None,

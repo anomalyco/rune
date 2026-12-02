@@ -66,6 +66,8 @@ pub use ime::ImeText;
 pub use keys::ALT;
 #[doc(hidden)]
 pub use keys::CTRL;
+#[doc(hidden)]
+pub use keys::HYPER;
 pub use keys::Key;
 pub use keys::KeyEvent;
 pub use keys::KeyModifierState;

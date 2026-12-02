@@ -7,7 +7,7 @@ use std::{fmt, hash::{Hash, Hasher}, str::FromStr};
 
 use super::key_table::{char_named, chord_key_from_key, chord_key_named, modifier_named, parse_function_key};
 pub use crate::edit::KeyPlatform;
-use crate::edit::{ALT, CTRL, PRIMARY, SHIFT, SUPER, fold, held};
+use crate::edit::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};
 use crate::{Key, KeyEvent, MediaKey, PhysicalKeyCode};
 
 /// One modifier as a chord names it.
@@ -22,11 +22,22 @@ pub enum ChordMod {
     Shift,
     /// "super": the logo key (Windows key, Super); ⌘ on macOS, where it equals `Primary`.
     Super,
+    /// "hyper": the Hyper modifier (Linux XKB `Hyper` on `Mod3`/`Mod4`, distinct from `Super`,
+    /// or browser DOM `"Hyper"`). Match with [`Chord::matches_tx`] so Rune reads
+    /// [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
+    Hyper,
 }
 
 impl ChordMod {
     pub(super) const fn bit(self) -> u8 {
-        match self { Self::Primary => PRIMARY, Self::Ctrl => CTRL, Self::Alt => ALT, Self::Shift => SHIFT, Self::Super => SUPER }
+        match self {
+            Self::Primary => PRIMARY,
+            Self::Ctrl => CTRL,
+            Self::Alt => ALT,
+            Self::Shift => SHIFT,
+            Self::Super => SUPER,
+            Self::Hyper => HYPER,
+        }
     }
 }
 
@@ -72,9 +83,9 @@ pub enum ChordKey {
 
 /// A key with modifiers, as an app binds it: `Chord::parse("mod+shift+t")`. Parsing is
 /// case-insensitive and ignores spaces around each "+"; modifiers are `mod` (alias `primary`),
-/// `ctrl` (`control`), `alt` (`option`, `opt`), `shift` and `super` (`cmd`, `command`, `meta`,
+/// `ctrl` (`control`), `alt` (`option`, `opt`), `shift`, `super` (`cmd`, `command`, `meta`,
 /// `win`, `logo`: the literal ⌘ or logo key, which is rarely what a cross-platform binding
-/// wants). Keys are a character or a name: `enter` (`return`), `tab`, `escape` (`esc`),
+/// wants), and `hyper` (Linux XKB `Hyper` / DOM `"Hyper"`; match via `matches_tx`). Keys are a character or a name: `enter` (`return`), `tab`, `escape` (`esc`),
 /// `backspace`, `delete` (`del`), `insert`, `home`, `end`, `pageup`, `pagedown`,
 /// `left`/`right`/`up`/`down` (`arrowleft`, …), `space`, `plus` (or a trailing "+":
 /// "mod++"), `comma`, the punctuation names (`minus`, `bracketleft`, …), `f1`–`f24`,
@@ -144,12 +155,15 @@ impl Chord {
     pub fn matches_tx(&self, ev: &KeyEvent, tx: &crate::Tx) -> bool { self.matches_tx_on(ev, tx, KeyPlatform::current()) }
 
     /// `matches`, resolving the chord with `platform`'s conventions: for tests, or an app that
-    /// lets the user pick a keymap. `ev.mods` reads as this build reports them.
-    pub fn matches_on(&self, ev: &KeyEvent, platform: KeyPlatform) -> bool { self.matches_with(ev, None, None, platform) }
+    /// lets the user pick a keymap. `ev.mods` reads as this build reports them. Chords that name
+    /// `hyper` require [`Self::matches_tx`] / [`Self::matches_tx_on`] and return `false` here.
+    pub fn matches_on(&self, ev: &KeyEvent, platform: KeyPlatform) -> bool {
+        self.matches_with(ev, None, None, None, platform)
+    }
 
     /// `matches_tx` with `platform`'s conventions; see `matches_on`.
     pub fn matches_tx_on(&self, ev: &KeyEvent, tx: &crate::Tx, platform: KeyPlatform) -> bool {
-        self.matches_with(ev, tx.key_base(), tx.physical_key(), platform)
+        self.matches_with(ev, tx.key_base(), tx.physical_key(), Some(tx.key_modifier_state()), platform)
     }
 
     /// Whether `self` and `other` are the same keys on `platform`: "mod+b" and "ctrl+b" are
@@ -158,20 +172,33 @@ impl Chord {
         self.key() == other.key() && fold(self.mods, platform) == fold(other.mods, platform)
     }
 
-    /// The modifiers this chord needs on `platform`, in label order: ⌃⌥⇧⌘ on macOS, where
-    /// `Super` folds into `Primary`; Ctrl, Alt, Shift, Super elsewhere, where `Ctrl` does.
+    /// The modifiers this chord needs on `platform`, in label order: ⌃⌥⇧⌘ (plus Hyper) on macOS,
+    /// where `Super` folds into `Primary`; Ctrl, Alt, Shift, Super, Hyper elsewhere, where `Ctrl`
+    /// does.
     pub fn mods_on(&self, platform: KeyPlatform) -> Vec<ChordMod> {
         let bits = fold(self.mods, platform);
         let order = if platform == KeyPlatform::Mac {
-            [ChordMod::Ctrl, ChordMod::Alt, ChordMod::Shift, ChordMod::Primary]
+            [ChordMod::Ctrl, ChordMod::Alt, ChordMod::Shift, ChordMod::Primary, ChordMod::Hyper]
         } else {
-            [ChordMod::Primary, ChordMod::Alt, ChordMod::Shift, ChordMod::Super]
+            [ChordMod::Primary, ChordMod::Alt, ChordMod::Shift, ChordMod::Super, ChordMod::Hyper]
         };
         order.into_iter().filter(|m| bits & m.bit() != 0).collect()
     }
 
-    fn matches_with(&self, ev: &KeyEvent, base: Option<char>, physical: Option<PhysicalKeyCode>, platform: KeyPlatform) -> bool {
-        let (want, held) = (fold(self.mods, platform), held(ev.mods, platform));
+    fn matches_with(
+        &self,
+        ev: &KeyEvent,
+        base: Option<char>,
+        physical: Option<PhysicalKeyCode>,
+        ext: Option<crate::KeyModifierState>,
+        platform: KeyPlatform,
+    ) -> bool {
+        let ext = ext.unwrap_or_default();
+        if ext.xkb_meta() {
+            return false;
+        }
+        let want = fold(self.mods, platform);
+        let held = held(ev.mods, platform) | if ext.hyper() { HYPER } else { 0 };
         let ChordKey::Char(c) = self.key() else { return want == held && chord_key_from_key(&ev.key) == Some(self.key) };
         let Some(typed) = typed(&ev.key) else { return false };
         let base = base.map(lower);

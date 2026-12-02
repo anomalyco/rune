@@ -15,17 +15,102 @@ use crate::platform_impl::common::xkb::keymap::XkbKeymap;
 use crate::platform_impl::common::xkb::XKBXH;
 use crate::platform_impl::common::xkb::{make_string_with, XKBH};
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct ResolvedModMasks {
+    alt: xkb::xkb_mod_mask_t,
+    super_mod: xkb::xkb_mod_mask_t,
+    hyper: xkb::xkb_mod_mask_t,
+    meta: xkb::xkb_mod_mask_t,
+}
+
+impl ResolvedModMasks {
+    fn from_keymap(keymap: &XkbKeymap) -> Self {
+        let probe = unsafe { (XKBH.xkb_state_new)(keymap.as_ptr()) };
+        let mut mask_for = |name: &[u8]| -> Option<xkb::xkb_mod_mask_t> {
+            let idx =
+                unsafe { (XKBH.xkb_keymap_mod_get_index)(keymap.as_ptr(), name.as_ptr() as *const c_char) };
+            if idx == xkb::XKB_MOD_INVALID {
+                return None;
+            }
+            if idx < 8 {
+                return Some(1u32 << idx);
+            }
+            if probe.is_null() {
+                return None;
+            }
+            let active_with = |depressed: u32| -> bool {
+                unsafe {
+                    (XKBH.xkb_state_update_mask)(probe, depressed, 0, 0, 0, 0, 0);
+                    (XKBH.xkb_state_mod_index_is_active)(
+                        probe,
+                        idx,
+                        xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
+                    ) > 0
+                }
+            };
+            let mut mask = 0u32;
+            for bit in 0..8u32 {
+                if active_with(1u32 << bit) {
+                    mask |= 1u32 << bit;
+                }
+            }
+            if mask == 0 && active_with(0xff) {
+                for bit in 0..8u32 {
+                    if !active_with(0xff & !(1u32 << bit)) {
+                        mask |= 1u32 << bit;
+                    }
+                }
+            }
+            Some(mask)
+        };
+        let raw_alt = mask_for(b"Alt\0");
+        let raw_super = mask_for(b"Super\0");
+        let raw_hyper = mask_for(b"Hyper\0");
+        let raw_meta = mask_for(b"Meta\0");
+        let mod1 = mask_for(xkb::XKB_MOD_NAME_ALT).unwrap_or(0);
+        let mod4 = mask_for(xkb::XKB_MOD_NAME_LOGO).unwrap_or(0);
+        if !probe.is_null() {
+            unsafe { (XKBH.xkb_state_unref)(probe) };
+        }
+        let alt = match raw_alt {
+            Some(m) => m,
+            None => {
+                if mod1 != 0 && raw_meta == Some(mod1) { 0 } else { mod1 }
+            }
+        };
+        let super_mod = match raw_super {
+            Some(m) => m,
+            None => {
+                if mod4 != 0 && (raw_hyper == Some(mod4) || raw_meta == Some(mod4)) {
+                    0
+                } else {
+                    mod4
+                }
+            }
+        };
+        let hyper = raw_hyper.unwrap_or(0) & !super_mod & !alt;
+        let meta = raw_meta.unwrap_or(0) & !alt & !super_mod & !hyper;
+        Self { alt, super_mod, hyper, meta }
+    }
+
+    #[inline]
+    fn active(mask: xkb::xkb_mod_mask_t, effective: xkb::xkb_mod_mask_t) -> bool {
+        mask != 0 && (effective & mask) == mask
+    }
+}
+
 #[derive(Debug)]
 pub struct XkbState {
     state: NonNull<xkb_state>,
     modifiers: ModifiersState,
+    mod_masks: ResolvedModMasks,
 }
 
 impl XkbState {
     #[cfg(wayland_platform)]
     pub fn new_wayland(keymap: &XkbKeymap) -> Option<Self> {
         let state = NonNull::new(unsafe { (XKBH.xkb_state_new)(keymap.as_ptr()) })?;
-        Some(Self::new_inner(state))
+        Some(Self::new_inner(state, keymap))
     }
 
     #[cfg(x11_platform)]
@@ -34,12 +119,13 @@ impl XkbState {
             (XKBXH.xkb_x11_state_new_from_device)(keymap.as_ptr(), xcb, keymap._core_keyboard_id)
         };
         let state = NonNull::new(state)?;
-        Some(Self::new_inner(state))
+        Some(Self::new_inner(state, keymap))
     }
 
-    fn new_inner(state: NonNull<xkb_state>) -> Self {
+    fn new_inner(state: NonNull<xkb_state>, keymap: &XkbKeymap) -> Self {
         let modifiers = ModifiersState::default();
-        let mut this = Self { state, modifiers };
+        let mod_masks = ResolvedModMasks::from_keymap(keymap);
+        let mut this = Self { state, modifiers, mod_masks };
         this.reload_modifiers();
         this
     }
@@ -125,11 +211,19 @@ impl XkbState {
 
     /// Reload the modifiers.
     fn reload_modifiers(&mut self) {
+        let effective = unsafe {
+            (XKBH.xkb_state_serialize_mods)(
+                self.state.as_ptr(),
+                xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
+            )
+        };
         self.modifiers.ctrl = self.mod_name_is_active(xkb::XKB_MOD_NAME_CTRL);
-        self.modifiers.alt = self.mod_name_is_active(xkb::XKB_MOD_NAME_ALT);
+        self.modifiers.alt = ResolvedModMasks::active(self.mod_masks.alt, effective);
         self.modifiers.shift = self.mod_name_is_active(xkb::XKB_MOD_NAME_SHIFT);
         self.modifiers.caps_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_CAPS);
-        self.modifiers.logo = self.mod_name_is_active(xkb::XKB_MOD_NAME_LOGO);
+        self.modifiers.logo = ResolvedModMasks::active(self.mod_masks.super_mod, effective);
+        self.modifiers.hyper = ResolvedModMasks::active(self.mod_masks.hyper, effective);
+        self.modifiers.meta = ResolvedModMasks::active(self.mod_masks.meta, effective);
         self.modifiers.num_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_NUM);
         self.modifiers.scroll_lock = self.mod_name_is_active(b"ScrollLock\0");
         self.modifiers.alt_graph = self
@@ -190,6 +284,10 @@ pub struct ModifiersState {
     pub scroll_lock: bool,
     /// The "AltGraph" (`ISO_Level3_Shift` / `LevelThree` / `Mod5`) modifier
     pub alt_graph: bool,
+    /// The XKB virtual `Hyper` modifier (`Mod3` or `Mod4` when distinct from `Super`)
+    pub hyper: bool,
+    /// The XKB virtual `Meta` modifier when mapped to a bit distinct from `Alt` and `Super`
+    pub meta: bool,
 }
 
 impl From<ModifiersState> for crate::keyboard::ModifiersState {
@@ -203,6 +301,8 @@ impl From<ModifiersState> for crate::keyboard::ModifiersState {
         to_mods.set(crate::keyboard::ModifiersState::NUM_LOCK, mods.num_lock);
         to_mods.set(crate::keyboard::ModifiersState::SCROLL_LOCK, mods.scroll_lock);
         to_mods.set(crate::keyboard::ModifiersState::ALT_GRAPH, mods.alt_graph);
+        to_mods.set(crate::keyboard::ModifiersState::HYPER, mods.hyper);
+        to_mods.set(crate::keyboard::ModifiersState::XKB_META, mods.meta);
         to_mods
     }
 }
