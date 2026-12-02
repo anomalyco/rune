@@ -1,0 +1,1 @@
+- macOS: `std::process::exit` in an app with native menu items no longer aborts (`thread local panicked on drop`): the menu bar's thread-local leaves its items to the process at exit.
