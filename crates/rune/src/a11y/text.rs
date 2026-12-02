@@ -12,6 +12,7 @@ use crate::runtime::{RuntimeCore, caret_index, text_origin};
 use crate::text::TextFlow;
 
 mod long_field;
+mod positioned;
 mod runs;
 #[cfg(test)]
 mod tests;
@@ -30,12 +31,12 @@ pub(super) fn spoken_text(spec: &TextSpec) -> Cow<'_, str> {
     if !has_replaced_labels(spec) && spec.cold.uncopied.is_empty() {
         return Cow::Borrowed(spec.source_text());
     }
-    spoken_slice(spec, 0, spec.content.len() as u32)
+    spoken_slice(spec, 0, spec.content_str().len() as u32)
 }
 
 /// Authored text of `spec.content[start..end]` as a reader says it (`spoken_text`).
 pub(super) fn spoken_slice(spec: &TextSpec, start: u32, end: u32) -> Cow<'_, str> {
-    let end = end.min(spec.content.len() as u32);
+    let end = end.min(spec.content_str().len() as u32);
     let start = start.min(end);
     spec.extract_slice(start, end, Extract::SPOKEN).unwrap_or_default()
 }
@@ -315,7 +316,7 @@ impl RuntimeCore {
         match n.input.as_deref() {
             Some(input) if input.edit.preedit().is_none() && !input.edit.has_concealed() => Some(Cow::Borrowed(input.edit.text.as_str())),
             Some(input) => Some(Cow::Owned(input.edit.display().0)),
-            None => n.text.as_deref().map(|t| Cow::Borrowed(t.content.as_str())),
+            None => n.text.as_deref().map(|t| Cow::Borrowed(t.content_str())),
         }
     }
 
@@ -333,7 +334,7 @@ impl RuntimeCore {
                     Some(input.edit.text.len().saturating_sub(b.saturating_sub(a)) + pre.len())
                 }
             },
-            None => n.text.as_deref().map(|t| t.content.len()),
+            None => n.text.as_deref().map(|t| t.content_str().len()),
         }
     }
 
@@ -356,8 +357,21 @@ impl RuntimeCore {
     pub(super) fn a11y_lines(&self, i: usize) -> Option<(Cow<'_, str>, Vec<Line>)> {
         if self.a11y_uses_long_field(i) { return None; }
         let n = &self.tree.nodes[i];
-        let (spec, tl) = (n.text.as_deref()?, n.text_layout.as_ref()?);
+        let spec = n.text.as_deref()?;
         if n.elided.is_some() { return None; }
+        if let Some(pt) = spec.positioned() {
+            let r = self.paint.drawn[i];
+            let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+            let tf = crate::runtime::selection::positioned::PositionedTransform::from_window_box(
+                n,
+                pt,
+                [r[0], r[1], r[0] + r[2], r[1] + r[3]],
+                z,
+            );
+            let lines = positioned::positioned_lines(pt, tf)?;
+            return Some((Cow::Borrowed(pt.text()), lines));
+        }
+        let tl = n.text_layout.as_ref()?;
         // A field the app lays out: its lines as the app says they are drawn.
         if let Some(g) = n.input.as_deref().and_then(|inp| inp.geometry.as_deref()) {
             let content = self.a11y_drawn_text(i)?;

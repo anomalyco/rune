@@ -386,7 +386,7 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
 pub(super) fn text_html(spec: &TextSpec) -> String {
-    let content = &spec.content;
+    let content = spec.content_str();
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
         .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
         .collect();

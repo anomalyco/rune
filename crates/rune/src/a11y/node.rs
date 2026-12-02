@@ -129,11 +129,19 @@ impl RuntimeCore {
         }).flatten();
         if let Some(t) = n.text.as_deref() {
             if !secure {
-                match long_key {
-                    Some(k) => (k, t.content.len()).hash(&mut h),
-                    None => {
-                        t.content.hash(&mut h);
-                        if t.source.is_some() { t.source_text().hash(&mut h); }
+                if let Some(pt) = t.positioned() {
+                    (
+                        pt.id(),
+                        pt.view_box_size().map(|[w, h]| [w.to_bits(), h.to_bits()]),
+                        n.inset.map(f32::to_bits),
+                    ).hash(&mut h);
+                } else {
+                    match long_key {
+                        Some(k) => (k, t.content.len()).hash(&mut h),
+                        None => {
+                            t.content.hash(&mut h);
+                            if t.source.is_some() { t.source_text().hash(&mut h); }
+                        }
                     }
                 }
             }

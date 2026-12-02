@@ -544,7 +544,7 @@ impl RuntimeCore {
         }
         let mut text_fills = 0u64;
         let mut text_settled = 0u64;
-        for n in &self.tree.nodes {
+        for (idx, n) in self.tree.nodes.iter().enumerate() {
             if n.is_secure() { continue; }
             if let Some(tl) = &n.text_layout {
                 if n.input.is_some() {
@@ -553,6 +553,13 @@ impl RuntimeCore {
                 if let crate::text::TextLayout::Paragraphs(p) = tl {
                     text_settled = mix(mix(text_settled, n.id.0), u64::from(p.waiting()));
                 }
+            } else if n.text.as_deref().is_some_and(|t| t.positioned().is_some()) {
+                let d = self.paint.drawn[idx];
+                let z = self.paint.drawn_scale.get(idx).copied().unwrap_or(1.0);
+                text_settled = mix(
+                    mix(text_settled, n.id.0),
+                    mix(u64::from(z.to_bits()), u64::from(d[2].to_bits()) ^ (u64::from(d[3].to_bits()) << 32)),
+                );
             }
         }
         let focus = self.kbd.focus.path().map_or(0, hash_str) ^ self.link_focus().map_or(0, |k| k as u64 + 1) << 48;

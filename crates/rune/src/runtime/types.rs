@@ -166,7 +166,7 @@ pub(crate) struct Node {
     /// Layout target in parent space.
     pub local: MRect,
     /// Padding plus border (left, top, right, bottom): text draws inside it.
-    pub(super) inset: [f32; 4],
+    pub(crate) inset: [f32; 4],
     pub(super) motion: Spring,
     /// `El::scale`: a factor on the element's own scale, springing on `P_SCALE`.
     pub(super) static_scale: f32,

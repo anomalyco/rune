@@ -36,6 +36,7 @@ pub(crate) struct A11yMirror {
     viewport: (u32, u32),
     zoom: u32,
     scroll_digest: u64,
+    positioned_digest: u64,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
     last_frame: Option<FrameStamp>,
     /// Whether motion ran at the last build, and when (clock seconds) it was.
@@ -169,15 +170,18 @@ pub(crate) struct A11yRun {
     pub path: Option<String>,
     pub link: Option<usize>,
     pub description: Option<String>,
+    /// Optional `[x, y, w, h]` box in CSS pixels relative to the parent item's content origin
+    /// (set for `rune::positioned_text` lines and inline links).
+    pub rect: Option<[f32; 4]>,
 }
 
 impl A11yRun {
     fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None }
     }
 
     fn is_plain(&self) -> bool {
-        self.href.is_none() && self.link.is_none()
+        self.href.is_none() && self.link.is_none() && self.rect.is_none()
     }
 }
 
@@ -348,3 +352,6 @@ mod test_id_tests;
 #[cfg(test)]
 #[path = "a11y/automation_tests.rs"]
 mod automation_tests;
+#[cfg(test)]
+#[path = "a11y/positioned_tests.rs"]
+mod positioned_tests;

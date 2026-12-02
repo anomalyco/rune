@@ -164,8 +164,9 @@ coverage with Skia text gamma) elsewhere; `Off`, `DirectWrite`, `Windfoil`, `Slu
 `Mark`s, `Mark::Pill` chips, paragraph blocks, multi-caret, bounded undo, HTML clipboard
 import/export), paired with native IME bridges on macOS (`NSTextInputClient`), Windows (IMM32
 clauses and reconversion), Wayland (`zwp_text_input_v3`), Android (`InputConnection`), and web
-(sliding-window `<textarea>`), plus platform spellchecking (`rune-spell`) and cross-block
-`selectable(true)` text.
+(sliding-window `<textarea>`), plus platform spellchecking (`rune-spell`), cross-block
+`selectable(true)` text, and `positioned_text(&PositionedText)` for glyph-less selectable and
+accessible text layers over externally rendered pages (such as PDF bitmaps).
 
 ### Key routing
 
@@ -236,7 +237,7 @@ semantic DOM mirror (`WEB.md`).
 - **Lazy and incremental:** nothing builds until an assistive client queries the surface;
   subsequent frames diff and send only changed nodes.
 - **Semantic defaults:** `El::role`, `El::label` (or inner text on buttons/rows/tabs), `.key(..)`
-  as the automation ID, focus, `expanded`, `checked`, slider ranges, `TextEdit` value/caret/line
+  as the automation ID, focus, `expanded`, `checked`, slider ranges, `TextEdit` and `positioned_text` value/caret/line
   ranges, modal background pruning, and automatic omission of `secure` text and unlabelled layout
   wrappers. Icon-only buttons require `.label(..)` (or `.help(..)`).
 - **Composite actions & testing:** `El::on_a11y_action` handles bubbled actions on
