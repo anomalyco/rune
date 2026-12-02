@@ -1,1 +1,0 @@
-- `rune-motion`: a node using `Transition::draw` no longer jumps when it is removed mid-entrance or brought back mid-exit. The turn-round now carries the drawn-shape lane over like every other effect lane, so the shape keeps how much of it is drawn and lands exactly on the removal or insertion look.

@@ -1,1 +1,0 @@
-- **Input: an open `El::on_escape` surface (such as a `Popover` with `Kit::popover_escape`) now takes an unmodified Escape before the window's `on_key` even when nothing has focus**, matching the focused case. `App::on_key_capture`, an active `El::key_layer`, non-Escape keys and modified Escape are unchanged.

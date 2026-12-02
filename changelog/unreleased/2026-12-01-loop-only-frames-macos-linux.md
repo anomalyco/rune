@@ -1,1 +1,0 @@
-- Enabled loop-only frames (`Runtime::loop_step` and kept-frame partial redraw via `Renderer::arm_loop`, plus `RUNE_LOOP_CHECK=2` and sliding-window glide) on macOS and Linux, skipping `poll`, view, layout, and full-tree paint walks when only loops are ticking, including under paced ambient/unfocused frame rates and stepped cycles.

@@ -1,1 +1,0 @@
-- Re-exported `wgpu` as `rune::wgpu` so `Compositor`, `Frame`, and `GpuHandle` callers can use the exact `wgpu` version and features Rune built with without adding a separate `wgpu` dependency.

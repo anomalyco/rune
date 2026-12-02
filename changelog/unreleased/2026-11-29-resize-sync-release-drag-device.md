@@ -1,1 +1,0 @@
-- Windows `ResizeSync::On`: flush, trim (`IDXGIDevice3::Trim`), and release the transient D3D11 `DragDevice` and shared textures once a resize drag finishes and steady-state DirectComposition presentation resumes, eliminating ~12 MiB of post-drag idle memory retention while lazily recreating the device on the next drag.

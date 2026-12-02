@@ -1,1 +1,0 @@
-- **`rune::dom_key` and `rune::key_from_dom` map between `Key` and DOM `KeyboardEvent.key` names.** `dom_key` gives a character key's text, `"F1"`..`"F24"`, or a named key's DOM name (`"ArrowLeft"`, `"MediaPlayPause"`); `key_from_dom` reads one character, a function key or a named key's DOM name back. Both use the table the web host already reads key events with.

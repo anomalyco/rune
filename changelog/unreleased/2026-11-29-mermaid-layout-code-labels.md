@@ -1,1 +1,0 @@
-- `rune-mermaid`: subgraphs now rank with their incoming entries to eliminate diagonal voids, code spans and identifiers in labels render in monospace, and edges, edge chips, titles and node cards use crisper styling with a `0.75` default minimum scale.

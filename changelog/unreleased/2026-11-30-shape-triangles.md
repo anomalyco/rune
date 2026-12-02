@@ -1,1 +1,0 @@
-- Vector shapes: added `Shape::triangles(points, colors)` to paint ready-made triangles (three points per triangle, one colour per triangle with the last repeating when short) with antialiasing only on unshared outer edges (quantized to 1/64 pt) so adjacent triangles meet with no hairline seams, plus inline SVG export support. `shape::Op` (hidden) gains a `Tris` variant.

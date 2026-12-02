@@ -1,1 +1,0 @@
-- `rune-image`: SVG rasterization now converts CSS Color 4 `color(display-p3 …)` values into sRGB and resolves nested `data:image/svg+xml` `<image>` links up to depth 2.

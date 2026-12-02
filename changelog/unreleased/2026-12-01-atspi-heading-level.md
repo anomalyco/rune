@@ -1,1 +1,0 @@
-- **Headings report their level to AT-SPI on Linux.** The vendored `accesskit_atspi_common` adds a heading's `level` attribute (1 to 9, as Chromium caps it; ARIA's default 2 when none is set), as Chromium and Firefox give it, so Orca says "heading level 2" and its heading-by-level navigation finds them; macOS and Windows already reported the level.

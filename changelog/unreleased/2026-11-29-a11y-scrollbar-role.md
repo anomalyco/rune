@@ -1,1 +1,0 @@
-- `a11y`: `El::role("scrollbar")` now maps to `accesskit::Role::ScrollBar` (`"scroll-bar"` in `accessibility_json()`) for both plain and interactive/focusable elements, and mirrors as ARIA `role="scrollbar"` with range, value text, orientation, and `controls` in the web accessibility mirror and focus proxy (#2847).

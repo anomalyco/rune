@@ -1,1 +1,0 @@
-- Images: `ImageCache::load_scaled` and `ImageCache::load_scaled_with_limits` now convert embedded ICC profiles in place on opaque RGB8 buffers and area-resample directly from RGB8 to RGBA8 at the target dimensions, avoiding a full-resolution RGBA8 intermediate allocation on downscaled JPEGs, RGB PNGs, WebPs and BMPs.

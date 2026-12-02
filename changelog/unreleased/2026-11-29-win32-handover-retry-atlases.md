@@ -1,1 +1,0 @@
-- Fixed a Windows window whose CPU-to-GPU hand-over failed after its hand-over frame drawing no text or images on the GPU once a later try took over: the failed try's renderer had taken the glyph and image atlases' pending uploads with it, so the window now sends them all again to the next try's renderer and puts any GPU-filled glyph mask back in the CPU's fill queue.

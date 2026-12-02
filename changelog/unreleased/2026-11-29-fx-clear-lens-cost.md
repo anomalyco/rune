@@ -1,1 +1,0 @@
-- **`Fx::cost` reports a clear (unfrosted) lens at 4 samples per covered pixel, not 12.** A frosted lens still costs 12, for its pyramid read at each refracted channel; before, `else { 4 + 8 }` gave the clear lens the frosted count, so an app budgeting by `Fx::cost` (or shedding effects by it) reserved three times what the cheapest lens draws.

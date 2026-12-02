@@ -1,1 +1,0 @@
-- Web/WebGL2: raised the deferred `KHR_parallel_shader_compile` link deadline (`GL_LINK_TIMEOUT`) from 5 s to 60 s so cold-cache Chrome/Edge ANGLE D3D11 shader compilation (~19 s on first visit) completes instead of timing out.

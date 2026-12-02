@@ -1,1 +1,0 @@
-- `rune-kit`: added `MarkdownStyle::strong_color(Color)` and `MarkdownStyle::heading_color(Color)` (both `None` by default so existing themes stay unchanged); strong spans preserve link, `inline_code_text`, and `code_link` colours across nested inline runs (#2772).

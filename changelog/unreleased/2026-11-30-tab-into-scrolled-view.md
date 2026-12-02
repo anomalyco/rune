@@ -1,1 +1,0 @@
-- **`Cx::tab_into_view()`: Tab into a scrolled view from outside can start at its first Tab stop in view** (Shift+Tab: its last stop not below the view, in every scrolled view around it) instead of its first stop overall, which could be far above the visible rows and scrolled the view back up to it. Off by default, so Tab follows the order alone, as before.

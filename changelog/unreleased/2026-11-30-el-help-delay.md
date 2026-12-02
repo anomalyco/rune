@@ -1,1 +1,0 @@
-- `El::help_delay(f64)`: added a per-element tooltip hover delay override that takes precedence over `HelpLook::delay` and `Runtime::help_delay` (clamping negative and non-finite values to `0.0`), leaving elements without an override unchanged.

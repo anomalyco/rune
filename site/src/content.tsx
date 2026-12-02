@@ -183,7 +183,7 @@ export const principles: Entry[] = [
         mono: true,
       },
     ],
-    code: [at("spikes/hot-patch", "989 ms median")],
+    code: [at("crates/rune/src/hot.rs", "live Rust hot-patching"), at("research/08-spike-hot-patch.md", "989 ms median")],
   },
   {
     slug: "budgets",
@@ -206,10 +206,10 @@ export const principles: Entry[] = [
     title: "Owned, not wrapped",
     body: (
       <p>
-        Rune depends on foundational crates and never on another UI framework. Today text fields hold a plain{" "}
-        <code>String</code> with winit IME on desktops and a sliding-window hidden <code>&lt;textarea&gt;</code> on the
-        web; borrowing GPUI's rope, line layout cache and direct macOS/iOS text input code under GPUI's Apache-2.0
-        licence remains Target.
+        Rune depends on foundational crates and never on another UI framework. <code>TextEdit</code> ({" "}
+        <code>rune-edit</code>) owns rich marks, paragraph blocks, inline pills, multi-caret editing and undo, paired
+        with native desktop IME bridges and a sliding-window hidden <code>&lt;textarea&gt;</code> on the web; rope
+        storage for huge files and iOS <code>UITextInput</code> remain Target.
       </p>
     ),
     spec: [{ label: "Uses", values: ["wgpu, Taffy, Parley, AccessKit"] }],
@@ -344,19 +344,17 @@ export const layers: Entry[] = [
     title: "Platform shells",
     body: (
       <p>
-        A shell owns windows and panels, menus, clipboard, drag and drop, the text input protocol, the accessibility
-        adapter and the app lifecycle. Rune runs on winit today (with winit IME on desktops and a sliding-window hidden{" "}
-        <code>&lt;textarea&gt;</code> on the web). Moving to thin shells per platform that implement{" "}
-        <code>NSTextInputClient</code>, TSF, <code>text-input-v3</code> and <code>UITextInput</code> directly remains
-        Target.
+        A shell owns windows and panels, menus, trays, clipboard, drag and drop, IME bridges, the accessibility adapter
+        and the app lifecycle. Rune pairs vendored winit windowing with native per-platform bridges on macOS, Windows,
+        Wayland/X11, Android, iOS (<code>LayerHost</code>) and the web; iOS <code>UITextInput</code> remains Target.
       </p>
     ),
     spec: [
-      { label: "Uses", values: ["winit, then own shells; AccessKit"] },
-      { label: "Not", values: ["winit's IME, SDL3"] },
+      { label: "Uses", values: ["vendored winit + native platform bridges, AccessKit"] },
+      { label: "Not", values: ["SDL3, another UI framework"] },
     ],
     code: [
-      at("crates/rune/src/window.rs", "winit today"),
+      at("crates/rune/src/window/mod.rs", "window host"),
       at("crates/rune/src/platform/macos.rs"),
       at("crates/rune/src/platform/win32.rs", "overlays"),
       at("crates/rune/src/platform/layer_shell.rs", "Wayland overlays"),

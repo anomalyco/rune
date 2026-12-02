@@ -1,1 +1,0 @@
-- `El::icon_stroke_scale(scale)` multiplies every stroked element's SVG `stroke-width` (explicit, inherited, CSS, or default `1`, skipping `vector-effect="non-scaling-stroke"`) across monochrome, animated monochrome, and multi-colour `resvg` icons, with quantized scale cache keys across glyph atlas, disk mask cache, and `color_icon`.

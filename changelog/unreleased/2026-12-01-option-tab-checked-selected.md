@@ -1,1 +1,0 @@
-- **Accessibility: `El::checked` on `option` and `tab` now sets AccessKit `selected` instead of `toggled`.** Matches the web accessibility mirror's `aria-selected` mapping, keeps `option` labels visible in macOS VoiceOver instead of being overwritten by a boolean `AXValue`, and lets multi-select listboxes mark options selected independently of `El::focus_selected`.

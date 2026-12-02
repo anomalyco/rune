@@ -1,1 +1,0 @@
-- Linux: pace shown, uncovered windows' and overlays' poll-driven frames (`Tx::wake_after(Duration::ZERO)`) at the display's refresh rate instead of capping them at 60 Hz (`TIMER_FRAME`), keeping idle windows asleep and falling back to 60 Hz when the monitor's refresh rate is unknown.

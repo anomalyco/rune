@@ -1,1 +1,0 @@
-- Added `MotionIntent::COMPOSITE` so a container holding layers of one visual (such as sharp text over blurred glow or motion-trail copies) exempts leaves within that marked subtree from reporting `ink-overlap` against each other while continuing to check overlaps with elements outside it.
