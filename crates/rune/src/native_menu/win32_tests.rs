@@ -309,6 +309,7 @@ fn win32_hmenu_tree_builds_popups_labels_flags_and_command_ids() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_menu_guard_accepts_set_menu_without_unsupported_error() {
+    use crate::{App, AppSpec, el};
     let app = App::new(AppSpec::new("WinMenu", (200.0, 100.0), Vec::<u32>::new, |_, _| el()))
         .menu_item(MenuItem::new("Sidebar", |s: &mut Vec<u32>, _| s.push(1)).id("sidebar").menu("View"));
     let _guard = crate::native_menu::MenuGuard::attach(&app.shared, false);

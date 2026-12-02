@@ -1,5 +1,3 @@
-use std::sync::{Mutex, MutexGuard};
-
 use super::*;
 use crate::app_drag::{
     AppDragPreview, DragPayload, PayloadDragOutcome, PayloadHoverPhase, alloc_drag_id,
@@ -7,15 +5,12 @@ use crate::app_drag::{
 };
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime, col, el};
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-struct DragTestGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+struct DragTestGuard;
 
 impl DragTestGuard {
     fn acquire() -> Self {
-        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_global_for_test();
-        Self(guard)
+        Self
     }
 }
 
@@ -593,4 +588,39 @@ fn memo_reuse_updates_when_app_drag_and_app_drop_handlers_change() {
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.dropped_version, Some(2));
     assert_eq!(rt.state.dropped_card, Some(2));
+}
+
+#[test]
+fn active_drag_is_isolated_from_runtimes_on_other_threads() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = board_rt(false);
+
+    // Start drag on this thread and queue HoverMove before frame().
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(170.0, 80.0);
+    assert!(rt.is_app_dragging());
+
+    // An unrelated Runtime on another thread performing pointer_up and Escape must neither steal
+    // this thread's active drag nor have its own on_press suppressed.
+    std::thread::spawn(|| {
+        let mut other = board_rt(true);
+        assert!(!other.is_app_dragging());
+        other.pointer_down(30.0, 25.0);
+        other.pointer_up(30.0, 25.0);
+        other.frame(1.0 / 60.0);
+        assert_eq!(other.state.clicks, 1);
+        other.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        other.frame(2.0 / 60.0);
+    })
+    .join()
+    .expect("worker thread panicked");
+
+    // Original thread's drag and hover delivery stay intact.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.is_app_dragging());
+    assert_eq!(rt.app_drag_hovered().as_deref(), Some("outer"));
+    rt.pointer_up(170.0, 80.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.drops, [("outer", 7, (20.0, 30.0))]);
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::Dropped]);
 }
