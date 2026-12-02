@@ -83,6 +83,15 @@ pub(crate) enum WakeEvent {
     /// `El::system_material` native vs fallback state.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     MaterialPolicyChanged,
+    /// Desktop dev restart handoff: run `App::dev_state` save hooks on the UI thread and write
+    /// the snapshot off-thread, acknowledging on the optional channel once flushed.
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    SaveDevState(Option<std::sync::mpsc::Sender<bool>>),
+    /// Desktop dev restart handoff (Unix `SIGTERM`): flush `App::dev_state` off-thread if not
+    /// already saved for restart, then exit the event loop cleanly.
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    SaveDevStateAndExit,
 }
 
 /// What `Windows` needs of a host, whatever its state type: an app window or an overlay.
@@ -114,6 +123,10 @@ pub(crate) trait AnyHost {
     /// The turn ends: the next frame it wants is asked for, or a paint put off runs (`redraw`).
     fn turn_ends(&mut self, _event_loop: &ActiveEventLoop, _now: Instant) {}
     fn finished(&self) -> bool { false }
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool { false }
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.

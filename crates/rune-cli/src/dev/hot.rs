@@ -15,6 +15,7 @@ use crate::dev::mirror::{
     sync_generated_lockfile, sync_mirror, touch_bin_entries,
 };
 use crate::dev::proc::ChildGuard;
+use crate::dev::state::DevStateHandoff;
 use crate::glob;
 use crate::guard::{self, GuardOutcome};
 use crate::watch::{FileCache, Snapshot, diff_snapshots, scan_sources};
@@ -337,6 +338,7 @@ where
     let mut cache = FileCache::default();
     let mut first_run = true;
     let mut clear_fingerprints_next = false;
+    let handoff = DevStateHandoff::from_env().ok();
 
     loop {
         if !first_run {
@@ -393,6 +395,9 @@ where
             .env("CARGO_TARGET_DIR", &target_dir)
             .env("RUNE_DEV_GUARDED", "1")
             .env("RUNE_HOT", "1");
+        if let Some(h) = &handoff {
+            h.apply_env(&mut cmd);
+        }
 
         let spawn_result = if interactive {
             ChildGuard::spawn_interactive(&mut cmd)
@@ -470,6 +475,11 @@ where
                 ChangeDecision::Restart { reason } => {
                     let changed_keys = diff_snapshots(&baseline, &current).all_changed();
                     clear_fingerprints_next = is_manifest_change(&changed_keys);
+                    // Give any app opted into `App::dev_state` a brief window to snapshot its
+                    // state before stopping `dx` and the app process group.
+                    if let Some(h) = &handoff {
+                        h.request_save();
+                    }
                     // Stop dx first so its TUI exits the alternate screen and restores terminal
                     // state before we print the restart reason on the main screen.
                     child.stop();

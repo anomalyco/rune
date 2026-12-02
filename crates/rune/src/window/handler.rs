@@ -24,13 +24,38 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let specs = crate::windows::flatten(factory(&displays));
             crate::windows::validate(&specs).expect("window keys");
             let trace_window = this.args.window.clone().or_else(|| specs.first().map(|s| s.key().to_owned()));
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            let dev_state_path = specs
+                .iter()
+                .any(AnyWindowSpec::has_dev_state)
+                .then(dev_state::snapshot_path_from_env)
+                .flatten();
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            let mut pending_dev_states = dev_state_path
+                .as_deref()
+                .map(dev_state::take_snapshot_file)
+                .unwrap_or_default();
             let mut overlays = Vec::new();
             let mut on_display_close = Vec::new();
             let mut on_displays = Vec::new();
             this.hosts = start_all(specs, |slot, spec| {
                 let traced = trace_window.as_deref() == Some(spec.key());
-                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays })
+                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
             }, |host| host.resumed(event_loop));
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            if let Some(path) = dev_state_path
+                && this.hosts.iter().flatten().any(|h| h.has_dev_state())
+            {
+                let wake_proxy = this.proxy.clone();
+                let wake: Arc<dyn Fn(dev_state::SaveTrigger) -> bool + Send + Sync> = Arc::new(move |trigger| match trigger {
+                    dev_state::SaveTrigger::Save(ack) => wake_proxy.send_event(WakeEvent::SaveDevState(ack)).is_ok(),
+                    dev_state::SaveTrigger::SaveAndExit => wake_proxy.send_event(WakeEvent::SaveDevStateAndExit).is_ok(),
+                });
+                let bridge = dev_state::DevStateBridge::start(path, dev_state::control_addr_from_env(), Arc::clone(&wake));
+                #[cfg(unix)]
+                bridge.install_unix_sigterm(wake);
+                this.dev_state = Some(bridge);
+            }
             this.on_display_close.extend(on_display_close);
             this.display_watch.add_hooks(on_displays, event_loop, Some(&displays), &this.proxy);
             this.connect_overlays(overlays, event_loop);
@@ -70,6 +95,16 @@ impl ApplicationHandler<WakeEvent> for Windows {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            if let WakeEvent::SaveDevState(ack) = event {
+                let entries = this.collect_dev_states();
+                if let Some(bridge) = this.dev_state.as_mut() {
+                    bridge.enqueue_save(entries, ack);
+                } else if let Some(ack) = ack {
+                    let _ = ack.send(false);
+                }
+                return;
+            }
             let slot = match &event {
                 WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i)
                     | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
@@ -113,6 +148,20 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     for host in this.hosts.iter_mut().flatten() {
                         host.on_material_policy_changed();
                     }
+                    return;
+                }
+                #[cfg(all(debug_assertions, not(target_os = "android")))]
+                WakeEvent::SaveDevState(_) => return,
+                #[cfg(all(debug_assertions, not(target_os = "android")))]
+                WakeEvent::SaveDevStateAndExit => {
+                    let needs_save = this.dev_state.as_ref().is_some_and(|b| !b.saved_for_restart());
+                    if needs_save {
+                        let entries = this.collect_dev_states();
+                        if let Some(bridge) = this.dev_state.as_mut() {
+                            let _ = bridge.save_sync(entries, dev_state::SAVE_TIMEOUT);
+                        }
+                    }
+                    event_loop.exit();
                     return;
                 }
             };
@@ -251,6 +300,24 @@ impl ApplicationHandler<WakeEvent> for Windows {
         let fast_hook = crate::quit::fast_exit_hook();
         #[cfg(target_arch = "wasm32")]
         let fast_hook: Option<fn()> = None;
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        {
+            let error_exit = app_events::is_error_exit(
+                self.startup_error.is_some(),
+                has_display_error,
+                event_loop.exiting(),
+                crate::quit::quitting(),
+            );
+            if !error_exit && self.dev_state.as_ref().is_some_and(|b| !b.saved_for_restart()) {
+                let entries = self.collect_dev_states();
+                if let Some(bridge) = self.dev_state.as_mut() {
+                    let _ = bridge.save_sync(entries, dev_state::SAVE_TIMEOUT);
+                }
+            }
+            if let Some(bridge) = self.dev_state.as_mut() {
+                bridge.shutdown();
+            }
+        }
         self.display_watch.shutdown();
         self.power_watch.shutdown();
         let step = app_events::exiting_hosts(

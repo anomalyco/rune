@@ -8,6 +8,7 @@ use crate::CliError;
 use crate::config::ResolvedDevConfig;
 use crate::dev::mirror::discover_layout;
 use crate::dev::proc::ChildGuard;
+use crate::dev::state::DevStateHandoff;
 use crate::watch::{FileCache, diff_snapshots, scan_sources};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -55,6 +56,7 @@ where
 
     let mut cache = FileCache::default();
     let mut first_run = true;
+    let handoff = DevStateHandoff::from_env().ok();
 
     loop {
         if !first_run {
@@ -81,6 +83,9 @@ where
         cmd.args(&cargo_args).current_dir(&cfg.meta.crate_dir);
         if let Some(target_dir) = &cfg.target_dir {
             cmd.env("CARGO_TARGET_DIR", target_dir);
+        }
+        if let Some(h) = &handoff {
+            h.apply_env(&mut cmd);
         }
 
         let mut child = ChildGuard::spawn(&mut cmd)
@@ -123,6 +128,9 @@ where
                     )
                 };
                 println!("rune dev: changed {preview}; rebuilding...");
+                if let Some(h) = &handoff {
+                    h.request_save();
+                }
                 child.stop();
                 break;
             }

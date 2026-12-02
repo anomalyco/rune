@@ -67,6 +67,9 @@ pub(super) struct Windows {
     pub(super) power_watch: crate::power::PowerWatch,
     /// Closed overlay host slots available for reuse by subsequent overlays.
     pub(super) free_overlay_slots: Vec<usize>,
+    /// Desktop dev-restart state handoff (`App::dev_state` + `RUNE_DEV_STATE_FILE`).
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    pub(super) dev_state: Option<dev_state::DevStateBridge>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Windows {
@@ -115,8 +118,10 @@ impl Windows {
                 (args.scene, args.size) = (None, None);
                 let mut overlays = Vec::new();
                 let mut on_displays = Vec::new();
+                #[cfg(all(debug_assertions, not(target_os = "android")))]
+                let mut empty_dev_states = std::collections::HashMap::new();
                 let slot = self.hosts.len();
-                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays });
+                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
                 self.hosts.push(host);
                 if let Some(Some(host)) = self.hosts.get_mut(slot) { host.resumed(event_loop); }
                 self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
@@ -182,6 +187,13 @@ impl Windows {
         let exiting = event_loop.exiting();
         let no_main = !self.hosts.iter().flatten().any(|h| h.keeps_loop() && !h.finished());
         if no_main && !exiting {
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            if ok && self.dev_state.as_ref().is_some_and(|b| !b.saved_for_restart()) {
+                let entries = self.collect_dev_states();
+                if let Some(bridge) = self.dev_state.as_mut() {
+                    let _ = bridge.save_sync(entries, dev_state::SAVE_TIMEOUT);
+                }
+            }
             self.display_watch.shutdown();
             self.power_watch.shutdown();
         }
@@ -210,6 +222,19 @@ impl Windows {
         if should_exit && !(ok && crate::quit::programmatic_quit()) {
             event_loop.exit();
         }
+    }
+
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    pub(super) fn collect_dev_states(&mut self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for host in self.hosts.iter_mut().flatten() {
+            if let Some(key) = host.key().map(str::to_owned)
+                && let Some(bytes) = host.save_dev_state()
+            {
+                out.push((key, bytes));
+            }
+        }
+        out
     }
 
     pub(super) fn apply_wayland_wake(
@@ -245,6 +270,8 @@ pub(crate) struct Start<'a> {
     pub(super) overlays: &'a mut Vec<Box<dyn crate::overlay::PendingOverlay>>,
     pub(super) on_display_close: &'a mut Vec<crate::app::OnDisplayClose>,
     pub(super) on_displays: &'a mut Vec<crate::app::OnDisplays>,
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    pub(super) dev_states: &'a mut std::collections::HashMap<String, Vec<u8>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

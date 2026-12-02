@@ -315,6 +315,8 @@ impl Host {
         if let Some(hook) = app.on_displays.take() {
             cx.on_displays.push(hook);
         }
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        let restored_dev_state = cx.dev_states.remove(&key);
         if let Some(mode) = args.font_smoothing {
             app = app.font_smoothing(mode);
             app.runtime.respect_user_font_smoothing = false;
@@ -389,6 +391,18 @@ impl Host {
             prewarm_effects,
             gpu_loss_latch.clone(),
         );
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        let (spec, mut rt, shared, dev_state) = {
+            let _startup_stages = observability.scope_stages(None);
+            let (spec, state, shared, runtime, dev_state) =
+                super::dev_state::init_state_with_dev_state(app, args.scene.as_deref(), restored_dev_state);
+            let size = args.size.unwrap_or(spec.size);
+            // The window reports the system appearance and scale when it opens.
+            let env = Env::new(args.theme.as_deref() != Some("light"), 1.0);
+            let rt = runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            (spec, rt, shared, dev_state)
+        };
+        #[cfg(not(all(debug_assertions, not(target_os = "android"))))]
         let (spec, mut rt, shared) = {
             let _startup_stages = observability.scope_stages(None);
             let (spec, state, shared, runtime) = app.into_parts(args.scene.as_deref());
@@ -409,6 +423,8 @@ impl Host {
         let typed = Box::new(TypedWindowApp {
             rt, shared, comp, on_frame_drawn, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_geometry, on_placement, turn_scope,
             keep_layout, kept_layout: layout_seed,
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            dev_state,
         });
         Self::from_app(typed, HostInit {
             prepared,

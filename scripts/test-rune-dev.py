@@ -490,5 +490,98 @@ class BinEntryTouchTests(unittest.TestCase):
             self.assertGreater(entry.stat().st_mtime_ns, before_ns)
 
 
+class DevStateHandoffTests(unittest.TestCase):
+    def test_handoff_env_request_save_and_cleanup(self):
+        with dev.DevStateHandoff(timeout=1.0) as handoff:
+            env = handoff.env()
+            state_file = Path(env["RUNE_DEV_STATE_FILE"])
+            host, port = env["RUNE_DEV_STATE_CONTROL"].rsplit(":", 1)
+            self.assertEqual(host, "127.0.0.1")
+            self.assertEqual(int(port), handoff.port)
+            self.assertTrue(state_file.parent.is_dir())
+            # No connected app returns immediately without blocking.
+            self.assertFalse(handoff.request_save(timeout=0.5))
+
+            # Connected app receives SAVE\n, writes state_file, and replies OK\n.
+            seen = []
+            connected = threading.Event()
+
+            def fake_app():
+                with socket.create_connection(("127.0.0.1", handoff.port), timeout=2) as sock:
+                    connected.set()
+                    data = sock.recv(64)
+                    seen.append(data)
+                    state_file.write_bytes(b"snapshot-bytes")
+                    sock.sendall(b"OK\n")
+
+            t = threading.Thread(target=fake_app, daemon=True)
+            t.start()
+            self.assertTrue(connected.wait(timeout=2))
+            # Wait briefly for accept() thread to register the client.
+            for _ in range(100):
+                with handoff._lock:
+                    if handoff._clients:
+                        break
+                threading.Event().wait(0.01)
+            self.assertTrue(handoff.request_save(timeout=2.0))
+            t.join(timeout=2)
+            self.assertEqual(seen, [b"SAVE\n"])
+            self.assertEqual(state_file.read_bytes(), b"snapshot-bytes")
+        self.assertFalse(state_file.parent.exists(), "session temp dir must be cleaned up on close")
+
+    def test_handoff_times_out_cleanly_when_client_hangs(self):
+        with dev.DevStateHandoff(timeout=0.1) as handoff:
+            with socket.create_connection(("127.0.0.1", handoff.port), timeout=2) as sock:
+                for _ in range(100):
+                    with handoff._lock:
+                        if handoff._clients:
+                            break
+                    threading.Event().wait(0.01)
+                # Client never replies; request_save must return False after timeout.
+                self.assertFalse(handoff.request_save(timeout=0.05))
+                sock.close()
+
+    def test_desk_requests_save_before_stopping_previous_app(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            sha1 = dev.hashlib.sha256(b"v1").hexdigest()
+            sha2 = dev.hashlib.sha256(b"v2").hexdigest()
+            exe1 = cache / sha1[:16] / "app"
+            exe2 = cache / sha2[:16] / "app"
+            for exe, body in ((exe1, b"v1"), (exe2, b"v2")):
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_bytes(body)
+            events = []
+            handoff = Mock()
+            handoff.request_save.side_effect = lambda: events.append("save")
+            desk = dev.Desk("pro", cache, [], cache, {}, handoff=handoff)
+            first_proc, second_proc = Mock(pid=101), Mock(pid=102)
+            first_proc.poll.return_value = None
+            second_proc.poll.return_value = None
+            with patch.object(dev, "stop", side_effect=lambda p: events.append(("stop", p.pid))), \
+                 patch.object(dev.subprocess, "Popen", side_effect=[first_proc, second_proc]):
+                desk.base({"exe": "/remote/app", "sha256": dev.sha256(exe1), **dev.platform_info()})
+                desk.base({"exe": "/remote/app", "sha256": dev.sha256(exe2), **dev.platform_info()})
+            self.assertEqual(events, ["save", ("stop", 101)])
+
+    def test_local_shares_one_handoff_across_restarts(self):
+        seen_handoffs = []
+        def fake_run(argv, handoff=None):
+            seen_handoffs.append(handoff)
+            if len(seen_handoffs) == 1:
+                raise dev.Restart()
+            return 0
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RUNE_DEV_WRAP", None)
+            os.environ.pop("RUNE_DEV_STATE_FILE", None)
+            with patch.object(dev, "run", side_effect=fake_run):
+                code = dev.local(["settings"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(seen_handoffs), 2)
+        self.assertIsNotNone(seen_handoffs[0])
+        self.assertIs(seen_handoffs[0], seen_handoffs[1])
+        self.assertFalse(seen_handoffs[0].state_file.parent.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
