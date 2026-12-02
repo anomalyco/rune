@@ -1,4 +1,4 @@
-use super::{feed_compose, named_keysym, read_keymap_fd};
+use super::{feed_compose, modifier_keysym, named_keysym, read_keymap_fd};
 use crate::platform::layer_shell_machine::keyboard::MAX_KEYMAP_BYTES;
 use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 use crate::{Key, MediaKey};
@@ -6,7 +6,8 @@ use crate::{Key, MediaKey};
 #[test]
 fn special_keysyms_are_named_keys() {
     for (symbol, key) in [
-        (0xff14, Key::ScrollLock), (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
+        (0xffe5, Key::CapsLock), (0xff7f, Key::NumLock), (0xff14, Key::ScrollLock), (0xff7e, Key::ModeChange), (0xfe08, Key::GroupNext),
+        (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
         (0xff61, Key::PrintScreen), (0xff15, Key::PrintScreen), (0xff63, Key::Insert),
         (0xffbe, Key::Function(1)), (0xffd5, Key::Function(24)), (0xff55, Key::PageUp),
         (xkbcommon::xkb::keysyms::KEY_XF86Back, Key::BrowserBack),
@@ -26,6 +27,11 @@ fn special_keysyms_are_named_keys() {
         assert_eq!(named_keysym(symbol), Some(Key::Media(media)), "media keysym {symbol:#x}");
     }
     assert_eq!(named_keysym(0x61), None);
+    for symbol in [0xfe03, 0xfe04, 0xfe05] {
+        assert_eq!(modifier_keysym(symbol), Some(crate::Modifier::AltGraph), "keysym {symbol:#x}");
+        assert_eq!(named_keysym(symbol), None, "AltGraph routes via ModifierKeys, not Key");
+    }
+    assert_eq!(modifier_keysym(0xffe9), None);
 }
 
 #[test]

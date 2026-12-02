@@ -131,17 +131,28 @@ impl XkbState {
         self.modifiers.caps_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_CAPS);
         self.modifiers.logo = self.mod_name_is_active(xkb::XKB_MOD_NAME_LOGO);
         self.modifiers.num_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_NUM);
+        self.modifiers.scroll_lock = self.mod_name_is_active(b"ScrollLock\0");
+        self.modifiers.alt_graph = self
+            .mod_name_active_state(b"LevelThree\0")
+            .unwrap_or_else(|| self.mod_name_is_active(b"Mod5\0"));
     }
 
     /// Check if the modifier is active within xkb.
     fn mod_name_is_active(&mut self, name: &[u8]) -> bool {
-        unsafe {
+        self.mod_name_active_state(name).unwrap_or(false)
+    }
+
+    /// Check if the modifier is active within xkb, returning `None` if the keymap does not
+    /// define `name`.
+    fn mod_name_active_state(&mut self, name: &[u8]) -> Option<bool> {
+        let active = unsafe {
             (XKBH.xkb_state_mod_name_is_active)(
                 self.state.as_ptr(),
                 name.as_ptr() as *const c_char,
                 xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
-            ) > 0
-        }
+            )
+        };
+        if active < 0 { None } else { Some(active > 0) }
     }
 }
 
@@ -175,6 +186,10 @@ pub struct ModifiersState {
     pub logo: bool,
     /// The "Num lock" key
     pub num_lock: bool,
+    /// The "Scroll lock" key
+    pub scroll_lock: bool,
+    /// The "AltGraph" (`ISO_Level3_Shift` / `LevelThree` / `Mod5`) modifier
+    pub alt_graph: bool,
 }
 
 impl From<ModifiersState> for crate::keyboard::ModifiersState {
@@ -184,6 +199,10 @@ impl From<ModifiersState> for crate::keyboard::ModifiersState {
         to_mods.set(crate::keyboard::ModifiersState::CONTROL, mods.ctrl);
         to_mods.set(crate::keyboard::ModifiersState::ALT, mods.alt);
         to_mods.set(crate::keyboard::ModifiersState::SUPER, mods.logo);
+        to_mods.set(crate::keyboard::ModifiersState::CAPS_LOCK, mods.caps_lock);
+        to_mods.set(crate::keyboard::ModifiersState::NUM_LOCK, mods.num_lock);
+        to_mods.set(crate::keyboard::ModifiersState::SCROLL_LOCK, mods.scroll_lock);
+        to_mods.set(crate::keyboard::ModifiersState::ALT_GRAPH, mods.alt_graph);
         to_mods
     }
 }

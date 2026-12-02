@@ -5429,3 +5429,50 @@ test('mount honors custom testIdAttr (normalized to lowercase) and falls back to
     }
 });
 
+test('syncMods forwards CapsLock, NumLock, ScrollLock, and AltGraph from getModifierState', () => {
+    const { h, win, canvas, events } = setup();
+    try {
+        const active = new Set(['CapsLock', 'AltGraph']);
+        win.dispatchEvent({
+            type: 'keydown',
+            target: canvas,
+            key: 'AltGraph',
+            shiftKey: false,
+            ctrlKey: false,
+            altKey: false,
+            metaKey: false,
+            getModifierState: name => active.has(name),
+        });
+        const mods = events.filter(e => e.kind === 'mods');
+        assert.equal(mods.length, 1);
+        assert.deepEqual(mods[0], {
+            kind: 'mods',
+            shift: false, ctrl: false, alt: false, meta: false,
+            capsLock: true, numLock: false, scrollLock: false, altGraph: true,
+        });
+
+        active.delete('AltGraph');
+        active.add('NumLock');
+        active.add('ScrollLock');
+        win.dispatchEvent({
+            type: 'keyup',
+            target: canvas,
+            key: 'AltGraph',
+            shiftKey: false,
+            ctrlKey: false,
+            altKey: false,
+            metaKey: false,
+            getModifierState: name => active.has(name),
+        });
+        const next = events.filter(e => e.kind === 'mods');
+        assert.equal(next.length, 2);
+        assert.deepEqual(next[1], {
+            kind: 'mods',
+            shift: false, ctrl: false, alt: false, meta: false,
+            capsLock: true, numLock: true, scrollLock: true, altGraph: false,
+        });
+    } finally {
+        bridge.destroy(h);
+    }
+});
+

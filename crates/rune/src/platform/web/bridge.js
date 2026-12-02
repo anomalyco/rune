@@ -365,11 +365,23 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const MOD_KEYS = ['Shift', 'Control', 'Alt', 'Meta', 'AltGraph'];
     listen(form, 'submit', event => event.preventDefault());
     const ownsTarget = target => target === canvas || target === textarea || target === input || target === password || target === form || (target instanceof Node && a11y.contains(target));
+    const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
     const syncMods = event => {
-        const bits = (event.shiftKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0);
+        const bits = (event.shiftKey ? 1 : 0)
+            | (event.ctrlKey ? 2 : 0)
+            | (event.altKey ? 4 : 0)
+            | (event.metaKey ? 8 : 0)
+            | (modState(event, 'CapsLock') ? 16 : 0)
+            | (modState(event, 'NumLock') ? 32 : 0)
+            | (modState(event, 'ScrollLock') ? 64 : 0)
+            | (modState(event, 'AltGraph') ? 128 : 0);
         if (bits === h.modBits) return;
         h.modBits = bits;
-        send({ kind: 'mods', shift: !!(bits & 1), ctrl: !!(bits & 2), alt: !!(bits & 4), meta: !!(bits & 8) });
+        send({
+            kind: 'mods',
+            shift: !!(bits & 1), ctrl: !!(bits & 2), alt: !!(bits & 4), meta: !!(bits & 8),
+            capsLock: !!(bits & 16), numLock: !!(bits & 32), scrollLock: !!(bits & 64), altGraph: !!(bits & 128),
+        });
     };
     // Refresh modifiers from DOM events before winit's canvas listeners run: winit suppresses
     // ModifiersChanged on pointer/wheel when the canvas lacks focus (e.g. while a text field is
@@ -759,7 +771,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 // A hidden proxy can still hold DOM focus for a turn after Rune focus leaves text
                 // (including an inactive <input> or password proxy after h.field resets). There
                 // Space and editing keys are control keys, not text input for a mirrored field.
-                editing.push(' ', 'Backspace', 'Delete', 'Insert', 'ContextMenu', 'PrintScreen', 'ScrollLock', 'Pause');
+                editing.push(' ', 'Backspace', 'Delete', 'Insert', 'ContextMenu', 'PrintScreen', 'CapsLock', 'NumLock', 'ScrollLock', 'ModeChange', 'GroupNext', 'Pause');
             } else if (isSecure) {
                 editing.push('Backspace', 'Delete');
             } else {

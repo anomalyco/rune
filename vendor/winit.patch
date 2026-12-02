@@ -5027,3 +5027,191 @@ index f84c38673..f92a326ae 100644
      let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
      if let Some(mut key_context) = keyboard_state.xkb_context.key_context() {
          let event = key_context.process_key_event(keycode, state, repeat);
+diff --git a/src/keyboard.rs b/src/keyboard.rs
+index 7b406f089..0e5ce4761 100644
+--- a/src/keyboard.rs
++++ b/src/keyboard.rs
+@@ -1699,6 +1699,14 @@ bitflags! {
+         const ALT = 0b100 << 6;
+         /// This is the "windows" key on PC and "command" key on Mac.
+         const SUPER = 0b100 << 9;
++        /// The "Caps Lock" key is active (toggled on).
++        const CAPS_LOCK = 0b100 << 12;
++        /// The "Num Lock" key is active (toggled on).
++        const NUM_LOCK = 0b100 << 15;
++        /// The "Scroll Lock" key is active (toggled on).
++        const SCROLL_LOCK = 0b100 << 18;
++        /// The "AltGraph" (`AltGr` / `ISO_Level3_Shift`) key is active.
++        const ALT_GRAPH = 0b100 << 21;
+     }
+ }
+ 
+@@ -1722,6 +1730,26 @@ impl ModifiersState {
+     pub fn super_key(&self) -> bool {
+         self.intersects(Self::SUPER)
+     }
++
++    /// Returns `true` if Caps Lock is active.
++    pub fn caps_lock(&self) -> bool {
++        self.intersects(Self::CAPS_LOCK)
++    }
++
++    /// Returns `true` if Num Lock is active.
++    pub fn num_lock(&self) -> bool {
++        self.intersects(Self::NUM_LOCK)
++    }
++
++    /// Returns `true` if Scroll Lock is active.
++    pub fn scroll_lock(&self) -> bool {
++        self.intersects(Self::SCROLL_LOCK)
++    }
++
++    /// Returns `true` if AltGraph (`AltGr` / `ISO_Level3_Shift`) is active.
++    pub fn alt_graph(&self) -> bool {
++        self.intersects(Self::ALT_GRAPH)
++    }
+ }
+ 
+ /// The state of the particular modifiers key.
+diff --git a/src/platform_impl/linux/common/xkb/state.rs b/src/platform_impl/linux/common/xkb/state.rs
+index 27c055aa2..a453fb4e3 100644
+--- a/src/platform_impl/linux/common/xkb/state.rs
++++ b/src/platform_impl/linux/common/xkb/state.rs
+@@ -131,17 +131,28 @@ impl XkbState {
+         self.modifiers.caps_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_CAPS);
+         self.modifiers.logo = self.mod_name_is_active(xkb::XKB_MOD_NAME_LOGO);
+         self.modifiers.num_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_NUM);
++        self.modifiers.scroll_lock = self.mod_name_is_active(b"ScrollLock\0");
++        self.modifiers.alt_graph = self
++            .mod_name_active_state(b"LevelThree\0")
++            .unwrap_or_else(|| self.mod_name_is_active(b"Mod5\0"));
+     }
+ 
+     /// Check if the modifier is active within xkb.
+     fn mod_name_is_active(&mut self, name: &[u8]) -> bool {
+-        unsafe {
++        self.mod_name_active_state(name).unwrap_or(false)
++    }
++
++    /// Check if the modifier is active within xkb, returning `None` if the keymap does not
++    /// define `name`.
++    fn mod_name_active_state(&mut self, name: &[u8]) -> Option<bool> {
++        let active = unsafe {
+             (XKBH.xkb_state_mod_name_is_active)(
+                 self.state.as_ptr(),
+                 name.as_ptr() as *const c_char,
+                 xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
+-            ) > 0
+-        }
++            )
++        };
++        if active < 0 { None } else { Some(active > 0) }
+     }
+ }
+ 
+@@ -175,6 +186,10 @@ pub struct ModifiersState {
+     pub logo: bool,
+     /// The "Num lock" key
+     pub num_lock: bool,
++    /// The "Scroll lock" key
++    pub scroll_lock: bool,
++    /// The "AltGraph" (`ISO_Level3_Shift` / `LevelThree` / `Mod5`) modifier
++    pub alt_graph: bool,
+ }
+ 
+ impl From<ModifiersState> for crate::keyboard::ModifiersState {
+@@ -184,6 +199,10 @@ impl From<ModifiersState> for crate::keyboard::ModifiersState {
+         to_mods.set(crate::keyboard::ModifiersState::CONTROL, mods.ctrl);
+         to_mods.set(crate::keyboard::ModifiersState::ALT, mods.alt);
+         to_mods.set(crate::keyboard::ModifiersState::SUPER, mods.logo);
++        to_mods.set(crate::keyboard::ModifiersState::CAPS_LOCK, mods.caps_lock);
++        to_mods.set(crate::keyboard::ModifiersState::NUM_LOCK, mods.num_lock);
++        to_mods.set(crate::keyboard::ModifiersState::SCROLL_LOCK, mods.scroll_lock);
++        to_mods.set(crate::keyboard::ModifiersState::ALT_GRAPH, mods.alt_graph);
+         to_mods
+     }
+ }
+diff --git a/src/platform_impl/macos/event.rs b/src/platform_impl/macos/event.rs
+index 9b7f35b02..a92d08617 100644
+--- a/src/platform_impl/macos/event.rs
++++ b/src/platform_impl/macos/event.rs
+@@ -331,6 +331,11 @@ pub(super) fn event_mods(event: &NSEvent) -> Modifiers {
+     pressed_mods.set(ModifiersKeys::LSUPER, flags.contains(NX_DEVICELCMDKEYMASK));
+     pressed_mods.set(ModifiersKeys::RSUPER, flags.contains(NX_DEVICERCMDKEYMASK));
+ 
++    state.set(
++        ModifiersState::CAPS_LOCK,
++        flags.contains(NSEventModifierFlags::NSEventModifierFlagCapsLock),
++    );
++
+     Modifiers { state, pressed_mods }
+ }
+ 
+diff --git a/src/platform_impl/web/web_sys/event.rs b/src/platform_impl/web/web_sys/event.rs
+index ddd125765..df4464653 100644
+--- a/src/platform_impl/web/web_sys/event.rs
++++ b/src/platform_impl/web/web_sys/event.rs
+@@ -210,6 +210,18 @@ pub fn keyboard_modifiers(event: &KeyboardEvent) -> ModifiersState {
+     if event.meta_key() {
+         state |= ModifiersState::SUPER;
+     }
++    if event.get_modifier_state("CapsLock") {
++        state |= ModifiersState::CAPS_LOCK;
++    }
++    if event.get_modifier_state("NumLock") {
++        state |= ModifiersState::NUM_LOCK;
++    }
++    if event.get_modifier_state("ScrollLock") {
++        state |= ModifiersState::SCROLL_LOCK;
++    }
++    if event.get_modifier_state("AltGraph") {
++        state |= ModifiersState::ALT_GRAPH;
++    }
+ 
+     state
+ }
+@@ -229,6 +241,18 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
+     if event.meta_key() {
+         state |= ModifiersState::SUPER;
+     }
++    if event.get_modifier_state("CapsLock") {
++        state |= ModifiersState::CAPS_LOCK;
++    }
++    if event.get_modifier_state("NumLock") {
++        state |= ModifiersState::NUM_LOCK;
++    }
++    if event.get_modifier_state("ScrollLock") {
++        state |= ModifiersState::SCROLL_LOCK;
++    }
++    if event.get_modifier_state("AltGraph") {
++        state |= ModifiersState::ALT_GRAPH;
++    }
+ 
+     state
+ }
+diff --git a/src/platform_impl/windows/keyboard_layout.rs b/src/platform_impl/windows/keyboard_layout.rs
+index 6b4488b58..c4aa8c1bd 100644
+--- a/src/platform_impl/windows/keyboard_layout.rs
++++ b/src/platform_impl/windows/keyboard_layout.rs
+@@ -64,6 +64,10 @@ fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
+     unsafe { (GetKeyState(vkey as i32) & (1 << 15)) == (1 << 15) }
+ }
+ 
++fn key_toggled(vkey: VIRTUAL_KEY) -> bool {
++    unsafe { (GetKeyState(vkey as i32) & 0x01) != 0 }
++}
++
+ const NUMPAD_VKEYS: [VIRTUAL_KEY; 16] = [
+     VK_NUMPAD0,
+     VK_NUMPAD1,
+@@ -292,6 +296,10 @@ impl LayoutCache {
+         mods.set(ModifiersState::CONTROL, key_pressed(VK_CONTROL) && !filter_out_altgr);
+         mods.set(ModifiersState::ALT, key_pressed(VK_MENU) && !filter_out_altgr);
+         mods.set(ModifiersState::SUPER, key_pressed(VK_LWIN) || key_pressed(VK_RWIN));
++        mods.set(ModifiersState::CAPS_LOCK, key_toggled(VK_CAPITAL));
++        mods.set(ModifiersState::NUM_LOCK, key_toggled(VK_NUMLOCK));
++        mods.set(ModifiersState::SCROLL_LOCK, key_toggled(VK_SCROLL));
++        mods.set(ModifiersState::ALT_GRAPH, filter_out_altgr);
+         mods
+     }
+ 

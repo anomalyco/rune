@@ -5,7 +5,7 @@ use crate::time::Instant;
 
 pub(in crate::runtime) enum Action {
     WindowFocus(bool),
-    Physical(crate::PhysicalInput, Option<physical_dispatch::Fallback>),
+    Physical(crate::PhysicalInput, Option<physical_dispatch::Fallback>, Option<crate::Modifier>),
     FocusControl(String),
     /// The pointer entered a `focus_highlight` row (`Some`) or left every such row.
     HoverFocus(Option<String>),
@@ -126,7 +126,7 @@ impl ActionQueue {
         let at = crate::input::time::current();
         let input = !matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
             | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::FarFromBottom(..)
-            | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _) | Action::FinishIme { reset_ime: true }
+            | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true }
             | Action::ClipboardRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::SelectionChange(..)) || at.is_some();
         self.0.push(Queued { action, at, input });
     }
@@ -364,10 +364,10 @@ impl RuntimeCore {
                 f(app.states(), focused, &mut one);
                 true
             }
-            Action::Physical(event, fallback) => {
+            Action::Physical(event, fallback, logical_modifier) => {
                 // The window lost key focus (an internal focus move also notifies handlers).
                 if matches!(event, crate::PhysicalInput::FocusLost) { self.kbd.clear_held(); }
-                let ran = self.dispatch_physical(app, event, fallback, tx);
+                let ran = self.dispatch_physical(app, event, fallback, logical_modifier, tx);
                 let live_only = std::mem::take(&mut tx.live_only);
                 return if ran && live_only { self.skip_view("a key handler") } else { ran };
             }

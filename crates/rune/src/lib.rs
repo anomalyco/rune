@@ -110,6 +110,7 @@ pub use edit::Clause;
 pub use edit::Ime;
 pub use edit::Key;
 pub use edit::KeyEvent;
+pub use edit::KeyModifierState;
 pub use edit::KeySide;
 pub use edit::MAX_HEADING_LEVEL;
 pub use edit::MAX_LIST_LEVEL;

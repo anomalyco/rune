@@ -68,6 +68,7 @@ pub use keys::ALT;
 pub use keys::CTRL;
 pub use keys::Key;
 pub use keys::KeyEvent;
+pub use keys::KeyModifierState;
 pub use keys::KeyPlatform;
 pub use keys::KeySide;
 pub use keys::MediaKey;

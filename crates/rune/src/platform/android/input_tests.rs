@@ -54,6 +54,8 @@ fn named_navigation_editing_function_and_media_keycodes_map_accurately() {
         (KEYCODE_FORWARD, Key::BrowserForward),
         (KEYCODE_MENU, Key::ContextMenu),
         (KEYCODE_SYSRQ, Key::PrintScreen),
+        (KEYCODE_CAPS_LOCK, Key::CapsLock),
+        (KEYCODE_NUM_LOCK, Key::NumLock),
         (KEYCODE_SCROLL_LOCK, Key::ScrollLock),
         (KEYCODE_BREAK, Key::Pause),
         (KEYCODE_F1, Key::Function(1)),

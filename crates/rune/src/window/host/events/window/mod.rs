@@ -22,7 +22,10 @@ impl Host {
         if self.poll_gpu_loss() {
             match crate::window::host::gpu_loss::classify_latched_window_event(&event) {
                 crate::window::host::gpu_loss::LatchedEvent::Close => self.close_requested(event_loop),
-                crate::window::host::gpu_loss::LatchedEvent::ModifiersChanged(state) => { self.mods = state; }
+                crate::window::host::gpu_loss::LatchedEvent::ModifiersChanged(state) => {
+                    self.mods = state;
+                    self.app.rt_mut().set_key_modifier_state(crate::input::host_events::map_key_modifier_state(state));
+                }
                 crate::window::host::gpu_loss::LatchedEvent::Keyboard => {
                     if let WindowEvent::KeyboardInput { ref event, .. } = event {
                         self.handle_latched_keyboard(event_loop, event);

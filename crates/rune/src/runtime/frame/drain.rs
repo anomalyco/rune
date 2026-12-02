@@ -132,12 +132,12 @@ impl RuntimeCore {
                     _ => {}
                 }
             }
-            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _)) {
+            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _)) {
                 crate::marks::input_handled(true);
             }
             *pointer_hover |= matches!(action, Action::Hover(_));
             // The user's own key or press takes over from a `Tx::focus_when_shown` still waiting.
-            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _) | Action::Press(..) | Action::Focus(..)) {
+            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::Press(..) | Action::Focus(..)) {
                 self.kbd.focus_owed = None;
             }
             // State may have requested focus on a newly mounted field. Resolve the new tree before
@@ -211,7 +211,7 @@ impl RuntimeCore {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
-                if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _)) {
+                if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
                     self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
                 }
                 let r = self.run_action(app, action, tx);

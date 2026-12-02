@@ -114,6 +114,8 @@ pub struct Tx {
     pub(crate) link_rect: Option<[f32; 4]>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
+    /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
+    pub(crate) key_modifier_state: crate::KeyModifierState,
     pub(crate) blur: bool,
     /// `Tx::focus_visible`.
     pub(crate) focus_visible: bool,

@@ -48,7 +48,8 @@ pub(crate) enum Input {
     Move(f32, f32), Leave, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
     Wheel(crate::input::host_events::WheelInput),
     Focus(bool), Key(crate::KeyEvent), KeyRepeat(crate::KeyEvent), KeyUp(crate::KeyEvent),
-    Physical(crate::PhysicalInput, Option<crate::KeyEvent>),
+    Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
+    KeyModifierState(crate::KeyModifierState),
     Ime(crate::Ime),
 }
 
@@ -258,12 +259,14 @@ impl State {
         };
         let mods = key_mods(xkb);
         let compose_action = keyboard::compose_action(pressed, repeat, mods);
-        let (text, fallback) = key_event(xkb, self.compose.for_key(compose_action), &mut self.escape_cancel, keycode, physical, pressed, repeat);
+        let (text, fallback, logical_modifier) = key_event(xkb, self.compose.for_key(compose_action), &mut self.escape_cancel, keycode, physical, pressed, repeat);
+        self.input.push(Input::KeyModifierState(key_modifier_state(xkb)));
         if let Some(code) = physical {
             let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, keycode).as_deref());
             self.input.push(Input::Physical(
                 crate::PhysicalInput::Key { key: code, mods, pressed, repeat, text, consumed_mods },
                 fallback,
+                logical_modifier,
             ));
         } else if let Some(key) = fallback {
             self.input.push(match (pressed, repeat) {
@@ -337,6 +340,25 @@ fn key_mods(state: &xkbcommon::xkb::State) -> crate::Mods {
     crate::input::key_table::mods_from_keys(active(xkb::MOD_NAME_SHIFT), active(xkb::MOD_NAME_CTRL), active(xkb::MOD_NAME_ALT), active(xkb::MOD_NAME_LOGO))
 }
 
+fn key_modifier_state(state: &xkbcommon::xkb::State) -> crate::KeyModifierState {
+    use xkbcommon::xkb;
+    let effective = xkb::STATE_MODS_EFFECTIVE;
+    let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective);
+    let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, effective);
+    let scroll_lock = state.mod_name_is_active("ScrollLock", effective)
+        || state.led_name_is_active(xkb::LED_NAME_SCROLL);
+    let alt_graph = if state.get_keymap().mod_get_index("LevelThree") != xkb::MOD_INVALID {
+        state.mod_name_is_active("LevelThree", effective)
+    } else {
+        state.mod_name_is_active(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, effective)
+    };
+    crate::KeyModifierState::default()
+        .with_caps_lock(caps_lock)
+        .with_num_lock(num_lock)
+        .with_scroll_lock(scroll_lock)
+        .with_alt_graph(alt_graph)
+}
+
 /// The text `code` (an XKB keycode, wire key + 8) types in its current layout with no
 /// modifiers (its first shift level).
 fn unmodified_text(state: &xkbcommon::xkb::State, code: u32) -> Option<String> {
@@ -374,12 +396,13 @@ fn key_event(
     physical: Option<crate::PhysicalKeyCode>,
     pressed: bool,
     repeat: bool,
-) -> (Option<String>, Option<crate::KeyEvent>) {
+) -> (Option<String>, Option<crate::KeyEvent>, Option<crate::Modifier>) {
     use xkbcommon::xkb;
     let code = xkb::Keycode::new(code);
     let sym = state.key_get_one_sym(code);
     let mods = key_mods(state);
     let named = named_keysym(sym.raw());
+    let logical_modifier = modifier_keysym(sym.raw());
     let is_escape = named == Some(crate::Key::Escape);
     let outcome = match (compose, keyboard::compose_action(pressed, repeat, mods)) {
         (Some(compose), keyboard::ComposeAction::Feed) => feed_compose(compose, sym),
@@ -391,16 +414,24 @@ fn key_event(
     };
     if matches!(outcome, keyboard::ComposeOutcome::Cancelled) && is_escape {
         escape_cancel.arm_swallow_escape();
-        return (None, None);
+        return (None, None, None);
     }
     if escape_cancel.step_escape_swallow(is_escape, pressed, repeat) {
-        return (None, None);
+        return (None, None, None);
     }
     let state_utf8 = state.key_get_utf8(code);
     let sym_utf8 = xkb::keysym_to_utf8(sym);
     let text = keyboard::physical_text(pressed, &outcome, &state_utf8, &sym_utf8);
     let logical = keyboard::key_event_with_compose(outcome, named, xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
-    (text, logical)
+    (text, logical, logical_modifier)
+}
+
+/// Layout-level logical modifier override for an XKB keysym (`ISO_Level3_*` -> `AltGraph`).
+fn modifier_keysym(symbol: u32) -> Option<crate::Modifier> {
+    match symbol {
+        0xfe03 | 0xfe04 | 0xfe05 => Some(crate::Modifier::AltGraph),
+        _ => None,
+    }
 }
 
 /// The named key an XKB keysym is, or None for one that types (or nothing Rune names).
@@ -416,7 +447,9 @@ fn named_keysym(symbol: u32) -> Option<crate::Key> {
         0xff91..=0xff94 => crate::Key::Function((symbol - 0xff91 + 1) as u8),
         0xff67 => crate::Key::ContextMenu,
         0xff63 | 0xff9e => crate::Key::Insert, 0xff61 | 0xff15 => crate::Key::PrintScreen,
-        0xff14 => crate::Key::ScrollLock, 0xff13 | 0xff6b => crate::Key::Pause,
+        0xffe5 => crate::Key::CapsLock, 0xff7f => crate::Key::NumLock,
+        0xff14 => crate::Key::ScrollLock, 0xff7e => crate::Key::ModeChange,
+        0xfe08 => crate::Key::GroupNext, 0xff13 | 0xff6b => crate::Key::Pause,
         0x1008_ff14 => crate::Key::Media(crate::MediaKey::Play),
         0x1008_ff31 => crate::Key::Media(crate::MediaKey::Pause),
         0x1008_ff17 => crate::Key::Media(crate::MediaKey::Next),

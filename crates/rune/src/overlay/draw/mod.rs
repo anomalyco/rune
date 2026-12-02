@@ -165,12 +165,17 @@ impl OverlayCore {
                 }
                 return;
             }
-            Input::Physical(event, fallback) => {
+            Input::KeyModifierState(state) => {
+                app.rt_mut().set_key_modifier_state(state);
+                return;
+            }
+            Input::Physical(event, fallback, logical_modifier) => {
                 let keep = matches!(event, crate::PhysicalInput::Key { pressed: true, .. }) || app.rt().wants_key_up();
                 let media_keys = app.rt().media_keys();
-                if app.physical_with_fallback(
+                if app.physical_with_modifier(
                     event,
                     fallback.filter(|ev| keep && (media_keys || !matches!(ev.key, crate::Key::Media(_)))),
+                    logical_modifier,
                 ) {
                     self.dirty = true;
                     if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
