@@ -2,7 +2,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{KIND_LAYER, KIND_RADIAL, KIND_SEGMENT, KIND_TRIANGLE};
-use crate::{Area, Color, Env, FillRule, Gradient, LineCap, Live, Path, Runtime, Shape, canvas, col, el};
+use crate::{Area, Color, Env, FillRule, ShapeGradient, LineCap, Live, Path, Runtime, Shape, canvas, col, el};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
@@ -28,7 +28,7 @@ fn rgba_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 fn linear_gradient_compound_svg_rasterizes_smoothly_without_seams_and_respects_even_odd_hole() {
     // 80x80 square with a 30x30 centre hole, filled with a 50%-alpha left-to-right red->blue gradient.
     let donut = "M 10 10 H 90 V 90 H 10 Z M 35 35 H 65 V 65 H 35 Z";
-    let grad = Gradient::linear(
+    let grad = ShapeGradient::linear(
         [10.0, 50.0],
         [90.0, 50.0],
         [(0.0, RED.alpha(0.5)), (1.0, BLUE.alpha(0.5))],
@@ -88,7 +88,7 @@ fn linear_gradient_compound_svg_rasterizes_smoothly_without_seams_and_respects_e
 fn vertical_angle_and_area_gradient_fills_match_expected_direction() {
     let poly = vec![[10.0, 10.0], [90.0, 10.0], [90.0, 90.0], [10.0, 90.0]];
     let area = Area::new(&Path::new().polygon(poly), FillRule::NonZero);
-    let shape = Shape::new().fill_area_gradient(&area, Gradient::vertical(RED, BLUE));
+    let shape = Shape::new().fill_area_gradient(&area, ShapeGradient::vertical(RED, BLUE));
 
     let mut rt = Runtime::new(
         shape,
@@ -109,7 +109,7 @@ fn vertical_angle_and_area_gradient_fills_match_expected_direction() {
 #[test]
 fn radial_gradient_shape_rasterizes_smoothly_without_seams_and_respects_hole() {
     let donut = "M 10 10 H 90 V 90 H 10 Z M 42 42 H 58 V 58 H 42 Z";
-    let grad = Gradient::radial(
+    let grad = ShapeGradient::radial(
         [50.0, 50.0],
         40.0,
         [(0.0, WHITE.alpha(0.6)), (1.0, BLUE.alpha(0.6))],
@@ -153,7 +153,7 @@ fn radial_gradient_shape_rasterizes_smoothly_without_seams_and_respects_hole() {
 #[test]
 fn rect_gradient_uses_analytic_radial_unrotated_and_rotates_directly_without_layer() {
     let shape = Shape::new()
-        .rounded_rect_gradient([10.0, 10.0, 60.0, 60.0], 8.0, Gradient::vertical(RED, BLUE));
+        .rounded_rect_gradient([10.0, 10.0, 60.0, 60.0], 8.0, ShapeGradient::vertical(RED, BLUE));
 
     // Unrotated: analytic KIND_RADIAL fast path, zero KIND_LAYER.
     let mut rt_up = Runtime::new(
@@ -323,11 +323,11 @@ fn svg_export_emits_defs_for_linear_and_radial_shape_gradients() {
         .fill_svg_gradient_with(
             "M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z",
             FillRule::EvenOdd,
-            Gradient::linear([0.0, 0.0], [40.0, 40.0], [(0.0, RED), (1.0, BLUE)]),
+            ShapeGradient::linear([0.0, 0.0], [40.0, 40.0], [(0.0, RED), (1.0, BLUE)]),
         )
         .rect_gradient(
             [40.0, 0.0, 40.0, 40.0],
-            Gradient::radial([60.0, 20.0], 20.0, [(0.0, WHITE), (1.0, BLUE)]),
+            ShapeGradient::radial([60.0, 20.0], 20.0, [(0.0, WHITE), (1.0, BLUE)]),
         );
     let mut rt = Runtime::new(
         shape,

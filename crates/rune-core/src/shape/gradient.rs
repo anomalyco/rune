@@ -2,12 +2,12 @@
 
 use crate::color::Color;
 
-/// Maximum colour stops stored on a [`Gradient`].
+/// Maximum colour stops stored on a [`ShapeGradient`].
 pub(crate) const MAX_STOPS: usize = 64;
 
 /// Radius of a radial gradient: a circle (`f32`) or an `[rx, ry]` ellipse.
 ///
-/// Used by both `El::radial_gradient` (in element points) and [`Gradient::radial`] (in shape
+/// Used by both `El::radial_gradient` (in element points) and [`ShapeGradient::radial`] (in shape
 /// coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RadialRadius(pub [f32; 2]);
@@ -30,7 +30,7 @@ impl From<(f32, f32)> for RadialRadius {
     }
 }
 
-/// Geometry of a [`Gradient`], in shape coordinates.
+/// Geometry of a [`ShapeGradient`], in shape coordinates.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GradientKind {
@@ -52,14 +52,14 @@ pub enum GradientKind {
 /// `El::gradient`, `El::linear_gradient` and `El::radial_gradient`.
 ///
 /// ```
-/// use rune_core::{Color, Gradient, Shape};
+/// use rune_core::{Color, ShapeGradient, Shape};
 ///
-/// let grad = Gradient::linear([0.0, 0.0], [100.0, 0.0], [(0.0, Color::WHITE), (1.0, Color::BLACK)]);
+/// let grad = ShapeGradient::linear([0.0, 0.0], [100.0, 0.0], [(0.0, Color::WHITE), (1.0, Color::BLACK)]);
 /// let band = Shape::new().fill_svg_gradient("M0 0 H100 V24 H0 Z", grad);
 /// assert!(!band.is_empty());
 /// ```
 #[derive(Clone, Debug, PartialEq)]
-pub struct Gradient {
+pub struct ShapeGradient {
     kind: GradientKind,
     stops: Vec<(f32, Color)>,
 }
@@ -83,25 +83,25 @@ fn normalize_stops(raw: &[(f32, Color)]) -> Vec<(f32, Color)> {
     stops
 }
 
-impl Gradient {
+impl ShapeGradient {
     /// A linear gradient from `start` (`0.0`) to `end` (`1.0`) in shape coordinates.
-    pub fn linear(start: [f32; 2], end: [f32; 2], stops: impl AsRef<[(f32, Color)]>) -> Gradient {
+    pub fn linear(start: [f32; 2], end: [f32; 2], stops: impl AsRef<[(f32, Color)]>) -> ShapeGradient {
         let valid = start[0].is_finite() && start[1].is_finite() && end[0].is_finite() && end[1].is_finite();
         let stops = if valid { normalize_stops(stops.as_ref()) } else { Vec::new() };
-        Gradient { kind: GradientKind::Linear { start, end }, stops }
+        ShapeGradient { kind: GradientKind::Linear { start, end }, stops }
     }
 
     /// A linear gradient at CSS `angle` radians (`0.0` bottom-to-top, `PI / 2` left-to-right,
     /// `PI` top-to-bottom), spanning the filled geometry's bounding box.
-    pub fn linear_angle(angle: f32, stops: impl AsRef<[(f32, Color)]>) -> Gradient {
+    pub fn linear_angle(angle: f32, stops: impl AsRef<[(f32, Color)]>) -> ShapeGradient {
         let stops = if angle.is_finite() { normalize_stops(stops.as_ref()) } else { Vec::new() };
-        Gradient { kind: GradientKind::LinearAngle { angle }, stops }
+        ShapeGradient { kind: GradientKind::LinearAngle { angle }, stops }
     }
 
     /// A vertical linear gradient from `top` to `bottom` across the filled geometry's height
     /// (CSS `linear-gradient(180deg, top, bottom)`, matching `El::gradient`).
-    pub fn vertical(top: Color, bottom: Color) -> Gradient {
-        Gradient::linear_angle(std::f32::consts::PI, [(0.0, top), (1.0, bottom)])
+    pub fn vertical(top: Color, bottom: Color) -> ShapeGradient {
+        ShapeGradient::linear_angle(std::f32::consts::PI, [(0.0, top), (1.0, bottom)])
     }
 
     /// A radial gradient from `center` (`0.0`) to `radius` (`1.0`) in shape coordinates.
@@ -110,7 +110,7 @@ impl Gradient {
         center: [f32; 2],
         radius: impl Into<RadialRadius>,
         stops: impl AsRef<[(f32, Color)]>,
-    ) -> Gradient {
+    ) -> ShapeGradient {
         let [rx, ry] = radius.into().0;
         let valid = center[0].is_finite()
             && center[1].is_finite()
@@ -119,7 +119,7 @@ impl Gradient {
             && rx > 0.0
             && ry > 0.0;
         let stops = if valid { normalize_stops(stops.as_ref()) } else { Vec::new() };
-        Gradient {
+        ShapeGradient {
             kind: GradientKind::Radial { center, radius: [rx, ry], rotation: 0.0 },
             stops,
         }
@@ -174,16 +174,16 @@ impl Gradient {
     }
 
     /// Returns a copy whose stop alphas are multiplied by `alpha` (clamped to `0.0..=1.0`).
-    pub fn with_alpha(&self, alpha: f32) -> Gradient {
+    pub fn with_alpha(&self, alpha: f32) -> ShapeGradient {
         let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
-        Gradient {
+        ShapeGradient {
             kind: self.kind,
             stops: self.stops.iter().map(|&(t, c)| (t, Color { a: c.a * a, ..c })).collect(),
         }
     }
 
     /// Returns a copy rotated clockwise by `radians` about `pivot` in shape coordinates.
-    pub fn rotated(&self, radians: f32, pivot: [f32; 2]) -> Gradient {
+    pub fn rotated(&self, radians: f32, pivot: [f32; 2]) -> ShapeGradient {
         if !radians.is_finite() || radians.abs() <= 1e-6 || !pivot[0].is_finite() || !pivot[1].is_finite() {
             return self.clone();
         }
@@ -200,7 +200,7 @@ impl Gradient {
                 rotation: rotation + radians,
             },
         };
-        Gradient { kind, stops: self.stops.clone() }
+        ShapeGradient { kind, stops: self.stops.clone() }
     }
 }
 
@@ -261,9 +261,19 @@ pub fn rounded_rect_points(rect: [f32; 4], radii: [f32; 4]) -> Vec<[f32; 2]> {
     pts
 }
 
+impl From<crate::gradient::Gradient> for ShapeGradient {
+    fn from(g: crate::gradient::Gradient) -> Self {
+        if g.is_empty() {
+            return ShapeGradient { kind: GradientKind::LinearAngle { angle: 0.0 }, stops: Vec::new() };
+        }
+        ShapeGradient::linear_angle(g.angle(), g.stops())
+    }
+}
+
 impl super::Shape {
     /// Fills the simple polygon through `points` with `gradient`.
-    pub fn fill_gradient(mut self, points: impl Into<Vec<[f32; 2]>>, gradient: Gradient) -> super::Shape {
+    pub fn fill_gradient(mut self, points: impl Into<Vec<[f32; 2]>>, gradient: impl Into<ShapeGradient>) -> super::Shape {
+        let gradient = gradient.into();
         let points = points.into();
         if points.len() >= 3 && !gradient.is_empty() {
             self.ops.push(super::Op::FillGradient { points, gradient });
@@ -272,7 +282,7 @@ impl super::Shape {
     }
 
     /// Fills `path` under [`FillRule::NonZero`](super::FillRule::NonZero) with `gradient`.
-    pub fn fill_path_gradient(self, path: &super::Path, gradient: Gradient) -> super::Shape {
+    pub fn fill_path_gradient(self, path: &super::Path, gradient: impl Into<ShapeGradient>) -> super::Shape {
         self.fill_path_gradient_with(path, super::FillRule::NonZero, gradient)
     }
 
@@ -281,8 +291,9 @@ impl super::Shape {
         mut self,
         path: &super::Path,
         rule: super::FillRule,
-        gradient: Gradient,
+        gradient: impl Into<ShapeGradient>,
     ) -> super::Shape {
+        let gradient = gradient.into();
         if gradient.is_empty() {
             return self;
         }
@@ -299,7 +310,8 @@ impl super::Shape {
     }
 
     /// Fills pre-triangulated `area` with `gradient`.
-    pub fn fill_area_gradient(mut self, area: &super::Area, gradient: Gradient) -> super::Shape {
+    pub fn fill_area_gradient(mut self, area: &super::Area, gradient: impl Into<ShapeGradient>) -> super::Shape {
+        let gradient = gradient.into();
         if !area.is_empty() && !gradient.is_empty() {
             self.ops.push(super::Op::FillAreaGradient { area: area.clone(), gradient });
         }
@@ -308,24 +320,24 @@ impl super::Shape {
 
     /// Parses SVG 2 path data `d` with [`Path::from_svg`](super::Path::from_svg) and fills it
     /// under [`FillRule::NonZero`](super::FillRule::NonZero) with `gradient`.
-    pub fn fill_svg_gradient(self, d: &str, gradient: Gradient) -> super::Shape {
+    pub fn fill_svg_gradient(self, d: &str, gradient: impl Into<ShapeGradient>) -> super::Shape {
         self.fill_svg_gradient_with(d, super::FillRule::NonZero, gradient)
     }
 
     /// Parses SVG 2 path data `d` with [`Path::from_svg`](super::Path::from_svg) and fills all
     /// subpaths under `rule` with `gradient`.
-    pub fn fill_svg_gradient_with(self, d: &str, rule: super::FillRule, gradient: Gradient) -> super::Shape {
+    pub fn fill_svg_gradient_with(self, d: &str, rule: super::FillRule, gradient: impl Into<ShapeGradient>) -> super::Shape {
         let path = super::Path::from_svg(d);
         self.fill_path_gradient_with(&path, rule, gradient)
     }
 
     /// Fills the axis-aligned rectangle `[x, y, width, height]` with `gradient`.
-    pub fn rect_gradient(self, rect: [f32; 4], gradient: Gradient) -> super::Shape {
+    pub fn rect_gradient(self, rect: [f32; 4], gradient: impl Into<ShapeGradient>) -> super::Shape {
         self.rounded_rect_corners_gradient(rect, [0.0; 4], gradient)
     }
 
     /// Like [`Self::rect_gradient`], with uniform corner `radius` in points.
-    pub fn rounded_rect_gradient(self, rect: [f32; 4], radius: f32, gradient: Gradient) -> super::Shape {
+    pub fn rounded_rect_gradient(self, rect: [f32; 4], radius: f32, gradient: impl Into<ShapeGradient>) -> super::Shape {
         self.rounded_rect_corners_gradient(rect, [radius; 4], gradient)
     }
 
@@ -334,8 +346,9 @@ impl super::Shape {
         mut self,
         rect: [f32; 4],
         radii: [f32; 4],
-        gradient: Gradient,
+        gradient: impl Into<ShapeGradient>,
     ) -> super::Shape {
+        let gradient = gradient.into();
         if !gradient.is_empty() && rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
             self.ops.push(super::Op::RectGradient { rect, radii, gradient });

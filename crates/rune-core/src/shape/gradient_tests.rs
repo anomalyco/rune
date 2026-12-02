@@ -1,7 +1,7 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use crate::color::Color;
-use crate::shape::{Area, FillRule, Gradient, GradientKind, LineCap, Op, Path, RadialRadius, Shape, rounded_rect_points};
+use crate::shape::{Area, FillRule, ShapeGradient, GradientKind, LineCap, Op, Path, RadialRadius, Shape, rounded_rect_points};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
@@ -10,7 +10,7 @@ const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
 #[test]
 fn gradient_normalizes_stops_and_rejects_invalid_geometry() {
     // Unsorted and out-of-range stops normalize cleanly; non-finite stops are dropped.
-    let g = Gradient::linear(
+    let g = ShapeGradient::linear(
         [0.0, 0.0],
         [100.0, 0.0],
         [(1.5, BLUE), (f32::NAN, GREEN), (-0.2, RED), (0.5, GREEN)],
@@ -22,15 +22,15 @@ fn gradient_normalizes_stops_and_rejects_invalid_geometry() {
     assert_eq!(g.stops()[2], (1.0, BLUE));
 
     // Single stop expands to [0.0, 1.0].
-    let single = Gradient::linear_angle(PI, [(0.4, RED)]);
+    let single = ShapeGradient::linear_angle(PI, [(0.4, RED)]);
     assert_eq!(single.stops(), &[(0.0, RED), (1.0, RED)]);
 
     // Invalid geometry produces an empty gradient.
-    assert!(Gradient::linear([f32::NAN, 0.0], [10.0, 0.0], [(0.0, RED), (1.0, BLUE)]).is_empty());
-    assert!(Gradient::linear_angle(f32::INFINITY, [(0.0, RED), (1.0, BLUE)]).is_empty());
-    assert!(Gradient::radial([10.0, 10.0], 0.0, [(0.0, RED), (1.0, BLUE)]).is_empty());
-    assert!(Gradient::radial([10.0, 10.0], [-5.0, 10.0], [(0.0, RED), (1.0, BLUE)]).is_empty());
-    assert!(Gradient::linear([0.0, 0.0], [10.0, 0.0], []).is_empty());
+    assert!(ShapeGradient::linear([f32::NAN, 0.0], [10.0, 0.0], [(0.0, RED), (1.0, BLUE)]).is_empty());
+    assert!(ShapeGradient::linear_angle(f32::INFINITY, [(0.0, RED), (1.0, BLUE)]).is_empty());
+    assert!(ShapeGradient::radial([10.0, 10.0], 0.0, [(0.0, RED), (1.0, BLUE)]).is_empty());
+    assert!(ShapeGradient::radial([10.0, 10.0], [-5.0, 10.0], [(0.0, RED), (1.0, BLUE)]).is_empty());
+    assert!(ShapeGradient::linear([0.0, 0.0], [10.0, 0.0], []).is_empty());
 
     // RadialRadius conversions accept circle f32, [rx, ry], and (rx, ry).
     assert_eq!(RadialRadius::from(12.0), RadialRadius([12.0, 12.0]));
@@ -40,7 +40,7 @@ fn gradient_normalizes_stops_and_rejects_invalid_geometry() {
 
 #[test]
 fn gradient_sample_and_alpha_and_rotation() {
-    let g = Gradient::linear([0.0, 0.0], [100.0, 0.0], [(0.0, RED), (1.0, BLUE)]);
+    let g = ShapeGradient::linear([0.0, 0.0], [100.0, 0.0], [(0.0, RED), (1.0, BLUE)]);
     assert_eq!(g.sample(-0.5), RED);
     assert_eq!(g.sample(0.0), RED);
     assert_eq!(g.sample(1.0), BLUE);
@@ -49,7 +49,7 @@ fn gradient_sample_and_alpha_and_rotation() {
     assert!((mid.r - 0.5).abs() < 1e-5 && (mid.b - 0.5).abs() < 1e-5 && (mid.a - 1.0).abs() < 1e-5);
 
     // Premultiplied interpolation toward transparent keeps colour clean without dark bleed.
-    let fade = Gradient::vertical(RED, Color::TRANSPARENT);
+    let fade = ShapeGradient::vertical(RED, Color::TRANSPARENT);
     let half = fade.sample(0.5);
     assert!((half.r - 1.0).abs() < 1e-5 && (half.a - 0.5).abs() < 1e-5);
 
@@ -68,7 +68,7 @@ fn gradient_sample_and_alpha_and_rotation() {
     }
 
     // Radial gradient rotates center and records ellipse rotation.
-    let rg = Gradient::radial([20.0, 0.0], [10.0, 4.0], [(0.0, RED), (1.0, BLUE)]).rotated(FRAC_PI_2, [0.0, 0.0]);
+    let rg = ShapeGradient::radial([20.0, 0.0], [10.0, 4.0], [(0.0, RED), (1.0, BLUE)]).rotated(FRAC_PI_2, [0.0, 0.0]);
     match rg.kind() {
         GradientKind::Radial { center, radius, rotation } => {
             assert!(center[0].abs() < 1e-4 && (center[1] - 20.0).abs() < 1e-4);
@@ -81,7 +81,7 @@ fn gradient_sample_and_alpha_and_rotation() {
 
 #[test]
 fn shape_gradient_builders_overlaps_and_trimmed() {
-    let grad = Gradient::vertical(RED, BLUE);
+    let grad = ShapeGradient::vertical(RED, BLUE);
     let ring = "M 0 0 H 40 V 40 H 0 Z M 10 10 H 30 V 30 H 10 Z";
 
     // Single gradient op does not overlap with itself (partitioned triangles are disjoint).
@@ -94,7 +94,7 @@ fn shape_gradient_builders_overlaps_and_trimmed() {
     ));
 
     // Empty gradient adds nothing.
-    let empty_grad = Gradient::linear([0.0, 0.0], [10.0, 0.0], []);
+    let empty_grad = ShapeGradient::linear([0.0, 0.0], [10.0, 0.0], []);
     assert!(Shape::new().fill_svg_gradient("M0 0 H10 V10 Z", empty_grad.clone()).is_empty());
     assert!(Shape::new().rect_gradient([0.0, 0.0, 10.0, 10.0], empty_grad).is_empty());
 
@@ -138,7 +138,7 @@ fn path_area_and_shape_rotated_preserve_geometry_and_containment() {
     // Shape::rotated converts Op::Rect and Op::RectGradient into rotated polygons.
     let sh = Shape::new()
         .rect([50.0, 45.0, 40.0, 10.0], RED)
-        .rounded_rect_gradient([50.0, 45.0, 40.0, 10.0], 2.0, Gradient::vertical(RED, BLUE));
+        .rounded_rect_gradient([50.0, 45.0, 40.0, 10.0], 2.0, ShapeGradient::vertical(RED, BLUE));
     let rot_sh = sh.rotated(FRAC_PI_2, [50.0, 50.0]);
     assert!(matches!(rot_sh.ops[0], Op::Fill { .. }));
     assert!(matches!(rot_sh.ops[1], Op::FillGradient { .. }));
@@ -153,11 +153,18 @@ fn path_area_and_shape_rotated_preserve_geometry_and_containment() {
 fn svg_path_all_commands_and_malformed_resilience_with_gradient() {
     // Exercise every SVG 2 command (M/m, L/l, H/h, V/v, C/c, S/s, Q/q, T/t, A/a, Z/z) + gradient fill.
     let d = "M 10 10 L 30 10 h 10 v 10 C 45 25 45 35 40 40 S 30 45 25 40 Q 20 35 15 40 T 10 30 A 5 5 0 0 1 10 20 a 5 5 0 0 0 0 -10 Z";
-    let g = Gradient::radial([25.0, 25.0], 25.0, [(0.0, RED), (1.0, BLUE)]);
+    let g = ShapeGradient::radial([25.0, 25.0], 25.0, [(0.0, RED), (1.0, BLUE)]);
     let sh = Shape::new().fill_svg_gradient(d, g.clone());
     assert!(!sh.is_empty());
 
     // Malformed trailing command preserves valid prefix (Blink/Chromium semantics).
     let partial = Shape::new().fill_svg_gradient("M0 0 H20 V20 H0 Z ??? invalid", g);
     assert!(!partial.is_empty());
+}
+
+#[test]
+fn shape_accepts_core_linear_gradient_via_into() {
+    let text_grad = crate::Gradient::horizontal(RED, BLUE);
+    let shape = Shape::new().fill_svg_gradient("M0 0 H40 V20 H0 Z", text_grad);
+    assert!(!shape.is_empty());
 }

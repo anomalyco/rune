@@ -1,10 +1,10 @@
-//! Gradient fill emission for vector shapes: linear strip slicing, radial polar-ring clipping,
+//! ShapeGradient fill emission for vector shapes: linear strip slicing, radial polar-ring clipping,
 //! and analytic `KIND_RADIAL` fast paths for axis-aligned `Op::RectGradient`.
 
 use std::f32::consts::{PI, TAU};
 
 use super::*;
-use crate::shape::{Gradient, GradientKind};
+use crate::shape::{ShapeGradient, GradientKind};
 
 const MAX_LINEAR_CUTS: usize = 256;
 const MAX_RADIAL_RINGS: usize = 40;
@@ -26,7 +26,7 @@ struct PolyVert {
 }
 
 /// Premultiplies every gradient stop once for this paint opacity and blending space.
-fn premul_stops(gradient: &Gradient, opacity: f32, srgb: bool) -> Vec<(f32, [f32; 4])> {
+fn premul_stops(gradient: &ShapeGradient, opacity: f32, srgb: bool) -> Vec<(f32, [f32; 4])> {
     gradient.stops().iter().map(|&(t, c)| (t, premul(c, opacity, srgb))).collect()
 }
 
@@ -122,7 +122,7 @@ pub(super) fn try_push_rect_gradient(
     radii_px: [f32; 4],
     origin: [f32; 2],
     k: [f32; 2],
-    gradient: &Gradient,
+    gradient: &ShapeGradient,
     opacity: f32,
     srgb: bool,
     clip: [f32; 4],
@@ -181,7 +181,7 @@ pub(super) fn push_gradient_triangles(
     at: &impl Fn([f32; 2]) -> [f32; 2],
     at_upright: &impl Fn([f32; 2]) -> [f32; 2],
     direct_turn: Option<(f32, [f32; 2])>,
-    gradient: &Gradient,
+    gradient: &ShapeGradient,
     opacity: f32,
     srgb: bool,
     clip: [f32; 4],

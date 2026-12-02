@@ -461,7 +461,7 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
     let points = |pts: &[[f32; 2]]| pts.iter().map(|p| format!("{},{}", num(p[0]), num(p[1]))).collect::<Vec<_>>().join(" ");
     let mut defs = String::new();
     let mut grad_id = 0usize;
-    let mut add_grad = |g: &crate::shape::Gradient, bounds: [f32; 4]| -> String {
+    let mut add_grad = |g: &crate::shape::ShapeGradient, bounds: [f32; 4]| -> String {
         let id = format!("sg{grad_id}");
         grad_id += 1;
         let stops: String = g

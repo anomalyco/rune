@@ -17,7 +17,7 @@ mod svg_path;
 mod triangulate;
 
 pub use area::Area;
-pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
+pub use gradient::{GradientKind, RadialRadius, ShapeGradient, rounded_rect_points};
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
@@ -92,21 +92,21 @@ pub enum Op {
     },
     FillGradient {
         points: Vec<[f32; 2]>,
-        gradient: Gradient,
+        gradient: ShapeGradient,
     },
     FillCompoundGradient {
         contours: Vec<Vec<[f32; 2]>>,
         rule: FillRule,
-        gradient: Gradient,
+        gradient: ShapeGradient,
     },
     FillAreaGradient {
         area: Area,
-        gradient: Gradient,
+        gradient: ShapeGradient,
     },
     RectGradient {
         rect: [f32; 4],
         radii: [f32; 4],
-        gradient: Gradient,
+        gradient: ShapeGradient,
     },
 }
 
