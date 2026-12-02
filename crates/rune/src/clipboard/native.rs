@@ -338,7 +338,7 @@ fn worker_handle() -> &'static Worker {
 
 #[cfg(target_os = "ios")]
 fn worker_handle() -> &'static Worker {
-    WORKER.get_or_init(|| Worker::spawn(|| None::<Board>))
+    WORKER.get_or_init(|| Worker::spawn(ios::open))
 }
 
 #[cfg(target_os = "android")]
@@ -749,12 +749,14 @@ pub(super) fn general_pasteboard() -> Option<objc2::rc::Retained<objc2_app_kit::
 pub(super) fn revision() -> Option<u64> {
     #[cfg(target_os = "macos")]
     { return general_pasteboard().map(|pb| pb.changeCount() as u64); }
+    #[cfg(target_os = "ios")]
+    { return ios::revision(); }
     #[cfg(target_os = "windows")]
     // SAFETY: `GetClipboardSequenceNumber` takes no pointers and is safe to call from any thread.
     { return Some(unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() } as u64); }
     #[cfg(target_os = "android")]
     { return crate::platform::android::clipboard_revision(); }
-    // Linux and iOS have no portable generation counter; compare the current text.
+    // Linux has no portable generation counter; compare the current text.
     #[allow(unreachable_code)]
     None
 }
