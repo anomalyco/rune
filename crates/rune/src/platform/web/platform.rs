@@ -37,4 +37,10 @@ extern "C" {
     pub(super) fn viewport(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool) -> js_sys::Function;
     #[wasm_bindgen(js_name = preferredLanguages)]
     pub(crate) fn preferred_languages() -> js_sys::Array;
+    #[wasm_bindgen(catch, js_name = printPdf)]
+    pub(crate) fn print_pdf(bytes: &[u8], title: &str) -> Result<bool, JsValue>;
+    #[wasm_bindgen(catch, js_name = printHtml)]
+    pub(crate) fn print_html(html: &str) -> Result<bool, JsValue>;
+    #[wasm_bindgen(catch, js_name = printRgbaPages)]
+    pub(crate) fn print_rgba_pages(dims: &js_sys::Uint32Array, buffers: &js_sys::Array, css: &str, title: &str) -> Result<bool, JsValue>;
 }
