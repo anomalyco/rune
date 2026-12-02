@@ -1,8 +1,10 @@
 //! The keyboard input handling.
 
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ahash::AHashMap;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
 use tracing::warn;
@@ -19,6 +21,7 @@ use crate::keyboard::ModifiersState;
 use crate::platform_impl::common::xkb::Context;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::state::WinitState;
+use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
 use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 
 impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
@@ -64,6 +67,10 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             WlKeyboardEvent::Enter { surface, .. } => {
                 let window_id = wayland::make_wid(&surface);
 
+                // Drop the repeat, if there were any, even when entering a surface winit does
+                // not own (such as a layer-shell overlay on the same Wayland connection).
+                stop_repeat(keyboard_state);
+
                 // Mark the window as focused.
                 let was_unfocused = match state.windows.get_mut().get(&window_id) {
                     Some(window) => {
@@ -72,14 +79,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                         window.add_seat_focus(data.seat.id());
                         was_unfocused
                     },
-                    None => return,
+                    None => {
+                        *data.window_id.lock().unwrap() = None;
+                        return;
+                    },
                 };
-
-                // Drop the repeat, if there were any.
-                keyboard_state.current_repeat = None;
-                if let Some(token) = keyboard_state.repeat_token.take() {
-                    keyboard_state.loop_handle.remove(token);
-                }
 
                 *data.window_id.lock().unwrap() = Some(window_id);
 
@@ -101,10 +105,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
 
                 // NOTE: we should drop the repeat regardless whether it was for the present
                 // window of for the window which just went gone.
-                keyboard_state.current_repeat = None;
-                if let Some(token) = keyboard_state.repeat_token.take() {
-                    keyboard_state.loop_handle.remove(token);
-                }
+                stop_repeat(keyboard_state);
 
                 // NOTE: The check whether the window exists is essential as we might get a
                 // nil surface, regardless of what protocol says.
@@ -114,7 +115,15 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                         window.remove_seat_focus(&data.seat.id());
                         window.has_focus()
                     },
-                    None => return,
+                    None => {
+                        let mut current = data.window_id.lock().unwrap();
+                        if current.is_some_and(|id| {
+                            id == window_id || !state.windows.get_mut().contains_key(&id)
+                        }) {
+                            *current = None;
+                        }
+                        return;
+                    },
                 };
 
                 // We don't need to update it above, because the next `Enter` will overwrite
@@ -134,10 +143,22 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
                 let key = key + 8;
 
+                // Rune: only deliver keys and arm repeat while one of winit's own live windows
+                // holds keyboard focus; foreign surfaces on the same Wayland connection (such as
+                // layer-shell overlays) manage their own repeat.
+                let Some(window_id) = focused_window_id(
+                    state.windows.get_mut(),
+                    state.window_requests.get_mut(),
+                    data,
+                ) else {
+                    stop_repeat(keyboard_state);
+                    return;
+                };
+
                 key_input(
                     keyboard_state,
                     &mut state.events_sink,
-                    data,
+                    window_id,
                     key,
                     ElementState::Pressed,
                     false,
@@ -152,22 +173,15 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     return;
                 }
 
-                keyboard_state.current_repeat = Some(key);
-
                 // NOTE terminate ongoing timer and start a new timer.
-
-                if let Some(token) = keyboard_state.repeat_token.take() {
-                    keyboard_state.loop_handle.remove(token);
-                }
+                stop_repeat(keyboard_state);
+                keyboard_state.current_repeat = Some(key);
 
                 let timer = Timer::from_duration(delay);
                 let wl_keyboard = wl_keyboard.clone();
                 keyboard_state.repeat_token = keyboard_state
                     .loop_handle
                     .insert_source(timer, move |_, _, state| {
-                        // Required to handle the wakeups from the repeat sources.
-                        state.dispatched_events = true;
-
                         let data = wl_keyboard.data::<KeyboardData>().unwrap();
                         let seat_state = match state.seats.get_mut(&data.seat.id()) {
                             Some(seat_state) => seat_state,
@@ -179,17 +193,36 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                             None => return TimeoutAction::Drop,
                         };
 
+                        // Rune: stop repeating once the focused window is gone or unfocused
+                        // instead of waking the loop indefinitely waiting for a release that
+                        // will not arrive.
+                        let focused_window = focused_window_id(
+                            state.windows.get_mut(),
+                            state.window_requests.get_mut(),
+                            data,
+                        );
+
                         // NOTE: The removed on event source is batched, but key change to `None`
                         // is instant.
-                        let repeat_keycode = match keyboard_state.current_repeat {
-                            Some(repeat_keycode) => repeat_keycode,
-                            None => return TimeoutAction::Drop,
-                        };
+                        let (repeat_keycode, window_id) =
+                            match (keyboard_state.current_repeat, focused_window) {
+                                (Some(repeat_keycode), Some(window_id)) => {
+                                    (repeat_keycode, window_id)
+                                },
+                                _ => {
+                                    keyboard_state.current_repeat = None;
+                                    keyboard_state.repeat_token = None;
+                                    return TimeoutAction::Drop;
+                                },
+                            };
+
+                        // Required to handle the wakeups from the repeat sources.
+                        state.dispatched_events = true;
 
                         key_input(
                             keyboard_state,
                             &mut state.events_sink,
-                            data,
+                            window_id,
                             repeat_keycode,
                             ElementState::Pressed,
                             true,
@@ -198,7 +231,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                         // NOTE: the gap could change dynamically while repeat is going.
                         match keyboard_state.repeat_info {
                             RepeatInfo::Repeat { gap, .. } => TimeoutAction::ToDuration(gap),
-                            RepeatInfo::Disable => TimeoutAction::Drop,
+                            RepeatInfo::Disable => {
+                                keyboard_state.current_repeat = None;
+                                keyboard_state.repeat_token = None;
+                                TimeoutAction::Drop
+                            },
                         }
                     })
                     .ok();
@@ -206,23 +243,26 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Released), .. } => {
                 let key = key + 8;
 
-                key_input(
-                    keyboard_state,
-                    &mut state.events_sink,
+                if let Some(window_id) = focused_window_id(
+                    state.windows.get_mut(),
+                    state.window_requests.get_mut(),
                     data,
-                    key,
-                    ElementState::Released,
-                    false,
-                );
+                ) {
+                    key_input(
+                        keyboard_state,
+                        &mut state.events_sink,
+                        window_id,
+                        key,
+                        ElementState::Released,
+                        false,
+                    );
+                }
 
                 if keyboard_state.repeat_info != RepeatInfo::Disable
                     && keyboard_state.xkb_context.keymap_mut().unwrap().key_repeats(key)
                     && Some(key) == keyboard_state.current_repeat
                 {
-                    keyboard_state.current_repeat = None;
-                    if let Some(token) = keyboard_state.repeat_token.take() {
-                        keyboard_state.loop_handle.remove(token);
-                    }
+                    stop_repeat(keyboard_state);
                 }
             },
             WlKeyboardEvent::Modifiers {
@@ -238,7 +278,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 seat_state.modifiers = xkb_state.modifiers().into();
 
                 // HACK: part of the workaround from `WlKeyboardEvent::Enter`.
-                let window_id = match *data.window_id.lock().unwrap() {
+                let window_id = match focused_window_id(
+                    state.windows.get_mut(),
+                    state.window_requests.get_mut(),
+                    data,
+                ) {
                     Some(window_id) => window_id,
                     None => {
                         seat_state.modifiers_pending = true;
@@ -254,10 +298,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             WlKeyboardEvent::RepeatInfo { rate, delay } => {
                 keyboard_state.repeat_info = if rate == 0 {
                     // Stop the repeat once we get a disable event.
-                    keyboard_state.current_repeat = None;
-                    if let Some(repeat_token) = keyboard_state.repeat_token.take() {
-                        keyboard_state.loop_handle.remove(repeat_token);
-                    }
+                    stop_repeat(keyboard_state);
                     RepeatInfo::Disable
                 } else {
                     let gap = Duration::from_micros(1_000_000 / rate as u64);
@@ -358,19 +399,44 @@ impl KeyboardData {
     }
 }
 
+fn stop_repeat(keyboard_state: &mut KeyboardState) {
+    keyboard_state.current_repeat = None;
+    if let Some(token) = keyboard_state.repeat_token.take() {
+        keyboard_state.loop_handle.remove(token);
+    }
+}
+
+fn focused_window_id(
+    windows: &AHashMap<WindowId, Arc<Mutex<WindowState>>>,
+    window_requests: &AHashMap<WindowId, Arc<WindowRequests>>,
+    data: &KeyboardData,
+) -> Option<WindowId> {
+    let mut window_id = data.window_id.lock().unwrap();
+    match *window_id {
+        Some(id)
+            if windows.contains_key(&id)
+                && !window_requests
+                    .get(&id)
+                    .is_some_and(|req| req.closed.load(Ordering::Relaxed)) =>
+        {
+            Some(id)
+        },
+        Some(_) => {
+            *window_id = None;
+            None
+        },
+        None => None,
+    }
+}
+
 fn key_input(
     keyboard_state: &mut KeyboardState,
     event_sink: &mut EventSink,
-    data: &KeyboardData,
+    window_id: WindowId,
     keycode: u32,
     state: ElementState,
     repeat: bool,
 ) {
-    let window_id = match *data.window_id.lock().unwrap() {
-        Some(window_id) => window_id,
-        None => return,
-    };
-
     let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
     if let Some(mut key_context) = keyboard_state.xkb_context.key_context() {
         let event = key_context.process_key_event(keycode, state, repeat);
