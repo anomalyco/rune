@@ -311,6 +311,8 @@ impl RuntimeCore {
                         Some(changed) => {
                             if changed {
                                 *c.ran = true;
+                                #[cfg(debug_assertions)]
+                                { *c.ran_other = true; }
                                 *c.why |= CommitWhy::POLL;
                                 c.rt.commit.watch.meter.poll();
                             }
@@ -318,6 +320,8 @@ impl RuntimeCore {
                         }
                         None => {
                             *c.ran = true;
+                            #[cfg(debug_assertions)]
+                            { *c.ran_other = true; }
                             *c.why |= CommitWhy::DIRTY;
                             return;
                         }

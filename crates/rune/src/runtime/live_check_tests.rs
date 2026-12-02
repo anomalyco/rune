@@ -268,3 +268,112 @@ fn a_stale_row_mounted_below_the_viewport_still_warns_after_the_viewport_grows()
     let w = &rt.frame.live_only_warnings()[0];
     assert!(w.contains("text of") && w.contains("/rows/r30/cell"), "{w}");
 }
+
+/// A `Tx::live_only` handler that delegates its work to a same-frame follow-up `poll` via
+/// `Tx::request_poll` must not warn when that poll returns `true` and commits in the same frame
+/// (including when the poll also queues a routed key that triggers a mid-frame split commit).
+#[test]
+fn live_only_request_poll_commit_does_not_warn() {
+    struct Model {
+        queued: u32,
+        displayed: u32,
+        send_key: bool,
+        keys_seen: u32,
+    }
+    fn view(s: &Model, _: &mut Cx<Model>) -> El {
+        col().w(200.0)
+            .child(text(s.displayed.to_string()).key("displayed").w(200.0).h(20.0))
+            .child(text(s.keys_seen.to_string()).key("keys").w(200.0).h(20.0))
+    }
+
+    let mut rt = Runtime::new(
+        Model { queued: 0, displayed: 0, send_key: false, keys_seen: 0 },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(|s, e, tx| {
+        if e.key == Key::Right {
+            s.queued += 1;
+            tx.live_only();
+            tx.request_poll();
+            true
+        } else if e.key == Key::Left {
+            s.keys_seen += 1;
+            true
+        } else {
+            false
+        }
+    });
+    rt.poll = Some(|s, _, tx| {
+        if s.queued == 0 { return false; }
+        s.displayed += std::mem::take(&mut s.queued);
+        if s.send_key {
+            s.send_key = false;
+            tx.send_key(KeyEvent { key: Key::Left, mods: Mods::default() });
+        }
+        true
+    });
+
+    rt.frame(0.0);
+    // Main commit path: checked live_only key requests a follow-up poll that commits.
+    rt.frame(0.5);
+    let checks = rt.frame.live_checks();
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "the live_only key handler was checked");
+    let shown = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
+    assert_eq!(shown.text.as_ref().unwrap().content, "1", "follow-up poll committed in the same frame");
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+
+    // Split-commit path: follow-up poll commits and queues a routed key in the same frame.
+    rt.state.send_key = true;
+    rt.frame(0.5);
+    let checks = rt.frame.live_checks();
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "the second live_only key handler was checked");
+    let shown = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
+    let keys = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("keys")).unwrap();
+    assert_eq!(shown.text.as_ref().unwrap().content, "2");
+    assert_eq!(keys.text.as_ref().unwrap().content, "1");
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+}
+
+/// Requesting a follow-up `poll` from a `Tx::live_only` handler does not silence the stale-view
+/// warning when that poll returns `false` (so release builds would not commit the view change).
+#[test]
+fn live_only_request_poll_without_commit_still_warns() {
+    struct Model {
+        displayed: u32,
+        polls: u32,
+    }
+    fn view(s: &Model, _: &mut Cx<Model>) -> El {
+        col().w(200.0).child(text(s.displayed.to_string()).key("displayed").w(200.0).h(20.0))
+    }
+
+    let mut rt = Runtime::new(Model { displayed: 0, polls: 0 }, view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, _, tx| {
+        s.displayed += 1;
+        tx.live_only();
+        tx.request_poll();
+        true
+    });
+    rt.poll = Some(|s, _, _| {
+        s.polls += 1;
+        false
+    });
+
+    rt.frame(0.0);
+    rt.frame(0.5);
+    let polls_before = rt.state.polls;
+    let checks = rt.frame.live_checks();
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "the live_only key handler was checked");
+    assert_eq!(rt.state.polls, polls_before + 2, "frame poll plus requested follow-up poll ran");
+    assert_eq!(rt.frame.live_only_warnings().len(), 1, "{:#?}", rt.frame.live_only_warnings());
+    let w = &rt.frame.live_only_warnings()[0];
+    assert!(w.starts_with("rune: on_key called Tx::live_only, but the view built something else after it: "), "{w}");
+    assert!(w.contains("text of") && w.contains("/displayed"), "{w}");
+}
