@@ -36,6 +36,9 @@ pub(super) trait OverlayApp {
     fn run_setup(&mut self, waker: Waker);
     /// Runs the configured `on_availability` callback, returning whether one was installed.
     fn notify_availability(&mut self, availability: super::Availability) -> bool;
+    /// Runs the configured `ConfiguredOverlay::outside` callback, returning whether one was installed.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    fn notify_outside_press(&mut self, button: crate::PointerButton) -> bool;
     /// Drains queued typed updates into `rt`, returning `(queued, updated)`.
     fn drain_updates(&mut self) -> (bool, bool);
     /// Closes the typed `updates` queue and drops all pending updates unrun outside the mutex.
@@ -163,6 +166,7 @@ pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) compositor: Option<Box<dyn Compositor<T>>>,
     pub(super) setup: Option<fn(&mut T, Waker)>,
     pub(super) on_availability: Option<fn(&mut T, super::Availability, &mut Tx)>,
+    pub(super) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
 }
@@ -192,6 +196,17 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
             crate::hot::patched_or_original!("callback", f, state, availability, tx);
             #[cfg(not(feature = "hot"))]
             f(state, availability, tx);
+        });
+        true
+    }
+
+    fn notify_outside_press(&mut self, button: crate::PointerButton) -> bool {
+        let Some(f) = self.on_outside_press else { return false };
+        self.rt.update(|state, tx| {
+            #[cfg(feature = "hot")]
+            crate::hot::patched_or_original!("callback", f, state, button, tx);
+            #[cfg(not(feature = "hot"))]
+            f(state, button, tx);
         });
         true
     }
@@ -349,6 +364,7 @@ fn build_parts<T: 'static>(
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
         wheel_glide, wheel_curve, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
+        outside_namespace, on_outside_press,
     } = configured;
     let inherited = InheritedOverlaySettings {
         font_smoothing: font_smoothing.is_none(),
@@ -403,8 +419,9 @@ fn build_parts<T: 'static>(
     core.sizing = super::sizing::SizingConfig { mode: sizing, min_size, max_size };
     core.prewarm_effects = defaults.prewarm_effects;
     core.terminal_loss.set_latch(defaults.gpu_loss_latch.clone());
+    core.outside_namespace = outside_namespace;
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
-    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, shared, after_hidden_slot };
+    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot };
     (core, typed, inherited)
 }
 
@@ -473,6 +490,7 @@ pub(super) struct Overlay<T: 'static> {
     pub(super) compositor: Option<Box<dyn Compositor<T>>>,
     pub(super) setup: Option<fn(&mut T, Waker)>,
     pub(super) on_availability: Option<fn(&mut T, super::Availability, &mut Tx)>,
+    pub(super) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
 }
@@ -494,6 +512,7 @@ struct BorrowOverlayApp<'a, T: 'static> {
     compositor: &'a mut Option<Box<dyn Compositor<T>>>,
     setup: &'a mut Option<fn(&mut T, Waker)>,
     on_availability: Option<fn(&mut T, super::Availability, &mut Tx)>,
+    on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     shared: &'a Arc<Shared<T>>,
     after_hidden_slot: &'a mut AfterHiddenSlot<T>,
 }
@@ -519,6 +538,16 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
             crate::hot::patched_or_original!("callback", f, state, availability, tx);
             #[cfg(not(feature = "hot"))]
             f(state, availability, tx);
+        });
+        true
+    }
+    fn notify_outside_press(&mut self, button: crate::PointerButton) -> bool {
+        let Some(f) = self.on_outside_press else { return false };
+        self.rt.update(|state, tx| {
+            #[cfg(feature = "hot")]
+            crate::hot::patched_or_original!("callback", f, state, button, tx);
+            #[cfg(not(feature = "hot"))]
+            f(state, button, tx);
         });
         true
     }
@@ -565,6 +594,7 @@ macro_rules! with_app {
             compositor: &mut $self.compositor,
             setup: &mut $self.setup,
             on_availability: $self.on_availability,
+            on_outside_press: $self.on_outside_press,
             shared: &$self.shared,
             after_hidden_slot: &mut $self.after_hidden_slot,
         };
@@ -578,8 +608,12 @@ impl<T: 'static> Overlay<T> {
         let defaults = OverlayDefaults::from_spec(app, AppOverlayDefaults::default(), None, crate::PrewarmEffects::NONE, None);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let (core, typed, _) = build_parts(configured.into(), state, &defaults, shared);
-        let TypedOverlayApp { rt, compositor, setup, on_availability, shared, after_hidden_slot } = typed;
-        (Overlay { core, rt, compositor, setup, on_availability, shared, after_hidden_slot }, handle)
+        let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot } = typed;
+        (Overlay { core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot }, handle)
+    }
+
+    pub(super) fn deliver_outside_press(&mut self, button: crate::PointerButton) {
+        with_app!(self, |core, app| core.deliver_outside_press(&mut app, button))
     }
 
     pub(super) fn wake_deadline(&self) -> Option<Instant> { self.core.wake_deadline(self.rt.core()) }

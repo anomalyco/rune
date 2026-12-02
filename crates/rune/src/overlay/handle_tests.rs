@@ -225,3 +225,58 @@ fn pending_overlay_preserves_pre_build_set_inhibit_idle_override() {
     let _host2 = builder2(&defaults).expect("built overlay host 2");
     assert!(handle2.inhibits_idle());
 }
+
+#[test]
+fn outside_handle_coalesces_latest_area_respects_close_and_delivers_press_callback() {
+    #[derive(Default)]
+    struct State {
+        buttons: Vec<crate::PointerButton>,
+        close_on_press: bool,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El { crate::el() }
+    fn on_outside(state: &mut State, button: crate::PointerButton, tx: &mut crate::Tx) {
+        state.buttons.push(button);
+        if state.close_on_press {
+            tx.close_window();
+        }
+    }
+    let app = AppSpec {
+        title: "outside", size: (100.0, 100.0), min_size: None, init: || (), view: |_: &(), _| crate::el(),
+        scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
+    };
+
+    let spec = OverlaySpec::new("popover", (320.0, 240.0), view)
+        .options(OverlayOptions::default())
+        .outside("popover-catcher", on_outside);
+    let (mut overlay, handle) = Overlay::new(spec, State::default(), &app);
+    assert_eq!(overlay.outside_namespace.as_deref(), Some("popover-catcher"));
+    assert_eq!(handle.capabilities().outside, OverlaySupport::Unknown);
+
+    // Latest set_outside call in one turn wins (Some -> Some -> None).
+    handle.set_outside(Some(crate::OutsideArea { holes: vec![[10.0, 10.0, 100.0, 100.0]] }));
+    handle.set_outside(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]] }));
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.outside, Some(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]] })));
+
+    handle.set_outside(None);
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.outside, Some(None));
+
+    // Delivering an outside press invokes the callback and honors tx.close().
+    overlay.mark_shown_for_test();
+    assert!(overlay.presence.shown());
+    overlay.deliver_outside_press(crate::PointerButton::Secondary);
+    assert_eq!(overlay.rt.state.buttons, vec![crate::PointerButton::Secondary]);
+    assert!(overlay.presence.shown());
+
+    overlay.rt.state.close_on_press = true;
+    overlay.deliver_outside_press(crate::PointerButton::Primary);
+    assert_eq!(overlay.rt.state.buttons, vec![crate::PointerButton::Secondary, crate::PointerButton::Primary]);
+    assert!(!overlay.presence.shown(), "tx.close() from on_outside_press must hide the overlay");
+
+    // After close, set_outside queues nothing.
+    handle.close();
+    handle.set_outside(Some(crate::OutsideArea::default()));
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.outside, None);
+}

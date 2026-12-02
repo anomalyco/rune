@@ -88,7 +88,11 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             }
             return Gate::Skip;
         }
-        for input in changes.input { overlay.core.surface_input(overlay.app, input); }
+        for input in changes.input {
+            if overlay.core.surface.live().is_none() { break; }
+            overlay.core.surface_input(overlay.app, input);
+        }
+        if overlay.core.surface.live().is_none() { return Gate::Skip; }
         if let Some((w, h)) = changes.size {
             let layer_scale = changes.scale.unwrap_or_else(|| {
                 match overlay.core.surface.live().map(|l| &l.backing) {

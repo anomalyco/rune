@@ -109,6 +109,8 @@ impl OverlayCore {
             self.carry_out(app, effects);
             self.after_hidden_shown(app);
             self.publish_screen_transform(app.rt());
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            self.sync_layer_outside();
             self.hidden_pace.reset();
             self.backoff_step(crate::window::BackoffEvent::Revealed);
             if !self.retained() { self.dirty = true; }
@@ -151,6 +153,8 @@ impl OverlayCore {
         }
         let effects = self.presence.step(presence::Event::Show, self.release);
         self.carry_out(app, effects);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.sync_layer_outside();
         self.after_hidden_shown(app);
         self.publish_screen_transform(app.rt());
         self.hidden_pace.reset();

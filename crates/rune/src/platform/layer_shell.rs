@@ -24,7 +24,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
 
-use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
+use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, outside as outside_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
 use crate::el::Align;
 use crate::overlay::{Placement, ScreenEdge};
 use crate::runtime::Waker;
@@ -35,6 +35,7 @@ mod compose;
 mod dead;
 mod devices;
 mod globals;
+mod outside;
 mod surface;
 mod sync;
 mod text_input;
@@ -51,19 +52,22 @@ pub(crate) enum Input {
     Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
     KeyModifierState(crate::KeyModifierState),
     Ime(crate::Ime),
+    OutsidePress(crate::PointerButton),
 }
 
-/// Whether the pointer is over the surface: the serial of its enter, which setting a cursor
-/// needs, and the cursor the surface set since (none: the one it arrived with).
+/// Which surface on this private seat the pointer currently occupies: the overlay's own
+/// surface (with its enter serial and cursor), the outside-press catcher surface, or neither.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Over {
     #[default]
     Outside,
-    Inside { serial: u32, cursor: Option<crate::el::Cursor> },
+    Overlay { serial: u32, cursor: Option<crate::el::Cursor> },
+    Catcher,
 }
 
 impl Over {
-    fn inside(self) -> bool { matches!(self, Over::Inside { .. }) }
+    fn inside_overlay(self) -> bool { matches!(self, Over::Overlay { .. }) }
+    fn inside_catcher(self) -> bool { matches!(self, Over::Catcher) }
 }
 
 /// User data tag for the `wl_display.sync` callback sent after `zwlr_layer_surface_v1.closed`
@@ -114,7 +118,8 @@ struct State {
     surface: Option<WlSurface>,
     over: Over,
     keyboard_focus: keyboard::FocusState,
-    want_pointer: bool,
+    want_overlay_pointer: bool,
+    want_catcher_pointer: bool,
     want_keys: bool,
     capabilities: Option<wl_seat::Capability>,
     pointer: Option<WlPointer>,
@@ -139,6 +144,7 @@ struct State {
     scale: scale_machine::State,
     fractional_scale: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
+    catcher: outside::CatcherState,
     /// The serial of the user's last key, pointer button, touch press, or keyboard focus enter on
     /// the surface, which an activation token request presents as proof of interaction.
     input_serial: activation_machine::InputSerial,
@@ -290,16 +296,29 @@ impl State {
         }
     }
 
+    fn need_pointer(&self) -> bool {
+        self.want_overlay_pointer || self.want_catcher_pointer
+    }
+
     fn update_seat(&mut self, seat: &WlSeat, qh: &QueueHandle<Self>) {
         let caps = self.capabilities.unwrap_or_else(wl_seat::Capability::empty);
-        let pointer = self.want_pointer && caps.contains(wl_seat::Capability::Pointer);
+        let need_pointer = self.need_pointer();
+        let pointer = need_pointer && caps.contains(wl_seat::Capability::Pointer);
         let keyboard = self.want_keys && caps.contains(wl_seat::Capability::Keyboard);
         if pointer && self.pointer.is_none() {
             let p = seat.get_pointer(qh, ());
-            self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(&p, qh, ()));
+            if self.want_overlay_pointer {
+                self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(&p, qh, ()));
+            }
             self.pointer = Some(p);
+        } else if pointer && self.want_overlay_pointer && self.shape.is_none()
+            && let Some(p) = &self.pointer
+        {
+            self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(p, qh, ()));
+        } else if !self.want_overlay_pointer && let Some(shape) = self.shape.take() {
+            shape.destroy();
         }
-        let touch = self.want_pointer && caps.contains(wl_seat::Capability::Touch);
+        let touch = need_pointer && caps.contains(wl_seat::Capability::Touch);
         if touch && self.touch.is_none() { self.touch = Some(seat.get_touch(qh, ())); }
         if keyboard && self.keyboard.is_none() { self.keyboard = Some(seat.get_keyboard(qh, ())); }
         if !pointer && let Some(p) = self.pointer.take() {
@@ -307,10 +326,12 @@ impl State {
             if p.version() >= 3 { p.release(); } else { destroy_proxy(&p); }
             self.over = Over::Outside;
             self.step_pointer(pointer::Event::Reset);
+            self.step_catcher_gesture(outside_machine::GestureEvent::PointerLeave);
         }
         if !touch && let Some(t) = self.touch.take() {
             if t.version() >= 3 { t.release(); } else { destroy_proxy(&t); }
             touch::step(&mut self.finger, touch::Event::Gone);
+            self.step_catcher_gesture(outside_machine::GestureEvent::TouchCancel);
         }
         if !keyboard && let Some(k) = self.keyboard.take() {
             if k.version() >= 3 { k.release(); } else { destroy_proxy(&k); }
@@ -774,6 +795,10 @@ mod keys_tests;
 #[cfg(test)]
 #[path = "layer_shell/output_tests.rs"]
 mod output_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/outside_tests.rs"]
+mod outside_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/scale_tests.rs"]

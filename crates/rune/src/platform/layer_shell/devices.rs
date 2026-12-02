@@ -24,19 +24,51 @@ impl Dispatch<WlPointer, ()> for State {
     fn event(state: &mut Self, wl_pointer: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
-                // Until the surface sets a cursor, the pointer keeps the one it arrived with.
-                let inside = state.surface.as_ref() == Some(&surface);
-                state.step_pointer(pointer::Event::Reset);
-                state.over = if inside { Over::Inside { serial, cursor: None } } else { Over::Outside };
-                if inside { state.input.push(Input::Move(pointer::clean_wire(surface_x), pointer::clean_wire(surface_y))); }
+                let was_overlay = state.over.inside_overlay();
+                let was_catcher = state.over.inside_catcher();
+                let over_overlay = state.want_overlay_pointer && state.surface.as_ref() == Some(&surface);
+                let over_catcher = state.catcher.surface.as_ref() == Some(&surface);
+                if was_overlay && !over_overlay {
+                    state.step_pointer(pointer::Event::Reset);
+                    state.input.push(Input::Leave);
+                }
+                if was_catcher && !over_catcher {
+                    state.step_catcher_gesture(outside_machine::GestureEvent::PointerLeave);
+                }
+                if over_overlay {
+                    // Until the surface sets a cursor, the pointer keeps the one it arrived with.
+                    state.step_pointer(pointer::Event::Reset);
+                    state.over = Over::Overlay { serial, cursor: None };
+                    state.input.push(Input::Move(pointer::clean_wire(surface_x), pointer::clean_wire(surface_y)));
+                } else if over_catcher {
+                    state.over = Over::Catcher;
+                    state.step_catcher_gesture(outside_machine::GestureEvent::PointerEnter {
+                        x: pointer::clean_wire(surface_x),
+                        y: pointer::clean_wire(surface_y),
+                    });
+                } else {
+                    state.over = Over::Outside;
+                }
             }
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside() => state.input.push(Input::Move(pointer::clean_wire(surface_x), pointer::clean_wire(surface_y))),
-            wl_pointer::Event::Leave { surface, .. } if state.surface.as_ref() == Some(&surface) => {
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside_overlay() => {
+                state.input.push(Input::Move(pointer::clean_wire(surface_x), pointer::clean_wire(surface_y)));
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside_catcher() => {
+                state.step_catcher_gesture(outside_machine::GestureEvent::PointerMotion {
+                    x: pointer::clean_wire(surface_x),
+                    y: pointer::clean_wire(surface_y),
+                });
+            }
+            wl_pointer::Event::Leave { surface, .. } if state.over.inside_overlay() && state.surface.as_ref() == Some(&surface) => {
                 state.over = Over::Outside;
                 state.step_pointer(pointer::Event::Reset);
                 state.input.push(Input::Leave);
             }
-            wl_pointer::Event::Button { serial, button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.inside() => {
+            wl_pointer::Event::Leave { surface, .. } if state.over.inside_catcher() && state.catcher.surface.as_ref() == Some(&surface) => {
+                state.over = Over::Outside;
+                state.step_catcher_gesture(outside_machine::GestureEvent::PointerLeave);
+            }
+            wl_pointer::Event::Button { serial, button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.inside_overlay() => {
                 let pressed = button_state == wl_pointer::ButtonState::Pressed;
                 state.input_serial.step(activation_machine::InputEvent::PointerButton { serial, inside: true, pressed });
                 match pointer::button_from_linux(button) {
@@ -51,25 +83,32 @@ impl Dispatch<WlPointer, ()> for State {
                     other => state.input.push(Input::ExtraButton(other, pressed)),
                 }
             }
-            wl_pointer::Event::Axis { axis: wayland_client::WEnum::Value(axis), value, .. } if state.over.inside() => {
+            wl_pointer::Event::Button { button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.inside_catcher() => {
+                let pressed = button_state == wl_pointer::ButtonState::Pressed;
+                state.step_catcher_gesture(outside_machine::GestureEvent::PointerButton {
+                    button: pointer::button_from_linux(button),
+                    pressed,
+                });
+            }
+            wl_pointer::Event::Axis { axis: wayland_client::WEnum::Value(axis), value, .. } if state.over.inside_overlay() => {
                 if let Some(axis) = pointer_axis(axis) {
                     state.step_pointer(pointer::Event::Axis { axis, value });
                     if wl_pointer.version() < 5 { state.flush_pointer_frame(false); }
                 }
             }
-            wl_pointer::Event::AxisSource { axis_source: wayland_client::WEnum::Value(source) } if state.over.inside() => {
+            wl_pointer::Event::AxisSource { axis_source: wayland_client::WEnum::Value(source) } if state.over.inside_overlay() => {
                 if let Some(source) = pointer_axis_source(source) { state.step_pointer(pointer::Event::AxisSource(source)); }
             }
-            wl_pointer::Event::AxisDiscrete { axis: wayland_client::WEnum::Value(axis), discrete } if state.over.inside() => {
+            wl_pointer::Event::AxisDiscrete { axis: wayland_client::WEnum::Value(axis), discrete } if state.over.inside_overlay() => {
                 if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisDiscrete { axis, discrete }); }
             }
-            wl_pointer::Event::AxisValue120 { axis: wayland_client::WEnum::Value(axis), value120 } if state.over.inside() => {
+            wl_pointer::Event::AxisValue120 { axis: wayland_client::WEnum::Value(axis), value120 } if state.over.inside_overlay() => {
                 if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisValue120 { axis, value120 }); }
             }
-            wl_pointer::Event::AxisStop { axis: wayland_client::WEnum::Value(axis), .. } if state.over.inside() => {
+            wl_pointer::Event::AxisStop { axis: wayland_client::WEnum::Value(axis), .. } if state.over.inside_overlay() => {
                 if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisStop { axis }); }
             }
-            wl_pointer::Event::Frame if state.over.inside() => state.flush_pointer_frame(true),
+            wl_pointer::Event::Frame if state.over.inside_overlay() => state.flush_pointer_frame(true),
             _ => {}
         }
     }
@@ -78,13 +117,36 @@ impl Dispatch<WlTouch, ()> for State {
     fn event(state: &mut Self, _: &WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use touch::Event as Touch;
         let event = match event {
-            wl_touch::Event::Down { serial, surface, id, x, y, .. } if state.surface.as_ref() == Some(&surface) => {
+            wl_touch::Event::Down { surface, id, x, y, .. } if state.catcher.surface.as_ref() == Some(&surface) => {
+                state.step_catcher_gesture(outside_machine::GestureEvent::TouchDown {
+                    id,
+                    x: pointer::clean_wire(x),
+                    y: pointer::clean_wire(y),
+                });
+                return;
+            }
+            wl_touch::Event::Down { serial, surface, id, x, y, .. } if state.want_overlay_pointer && state.surface.as_ref() == Some(&surface) => {
                 state.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
                 Touch::Down { id, x: pointer::clean_wire(x), y: pointer::clean_wire(y) }
             }
+            wl_touch::Event::Motion { id, x, y, .. } if state.catcher.gesture.owns_touch(id) => {
+                state.step_catcher_gesture(outside_machine::GestureEvent::TouchMotion {
+                    id,
+                    x: pointer::clean_wire(x),
+                    y: pointer::clean_wire(y),
+                });
+                return;
+            }
             wl_touch::Event::Motion { id, x, y, .. } => Touch::Motion { id, x: pointer::clean_wire(x), y: pointer::clean_wire(y) },
+            wl_touch::Event::Up { id, .. } if state.catcher.gesture.owns_touch(id) => {
+                state.step_catcher_gesture(outside_machine::GestureEvent::TouchUp { id });
+                return;
+            }
             wl_touch::Event::Up { id, .. } => Touch::Up { id },
-            wl_touch::Event::Cancel => Touch::Cancel,
+            wl_touch::Event::Cancel => {
+                state.step_catcher_gesture(outside_machine::GestureEvent::TouchCancel);
+                Touch::Cancel
+            }
             _ => return,
         };
         for effect in touch::step(&mut state.finger, event) {

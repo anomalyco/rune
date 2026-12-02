@@ -245,6 +245,9 @@ impl OverlayCore {
             monitor.as_ref().map_or(1.0, |m| m.scale_factor()),
             layer.uses_fractional_scale(),
         );
+        if let Some(ns) = &self.outside_namespace {
+            layer.configure_outside(ns.clone(), showing.then(|| self.outside_area.clone()).flatten());
+        }
         if let Some(wake) = crate::sync::lock_unpoisoned(&self.shared.wake).clone() {
             layer.watch_exclusive_keys(wake, hold_keys);
         }
@@ -255,6 +258,11 @@ impl OverlayCore {
             OverlaySupport::Unsupported,
         );
         caps.idle_inhibit = if layer.supports_idle_inhibit() {
+            OverlaySupport::Supported
+        } else {
+            OverlaySupport::Unsupported
+        };
+        caps.outside = if self.outside_namespace.is_some() && layer.supports_outside() {
             OverlaySupport::Supported
         } else {
             OverlaySupport::Unsupported

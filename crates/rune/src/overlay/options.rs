@@ -205,6 +205,18 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) sizing: crate::ContentSizing,
     pub(crate) min_size: Option<(f32, f32)>,
     pub(crate) max_size: Option<(f32, f32)>,
+    pub(crate) outside_namespace: Option<String>,
+    pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
+}
+
+/// Holes left out of a layer-shell overlay's outside-press catcher, in the display's logical
+/// points (`[x, y, width, height]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutsideArea {
+    /// Rectangles (`[x, y, width, height]` in display-local logical points) left click-through on
+    /// the catcher surface (for example the overlay card and its trigger bar). Each positive-area
+    /// rectangle is grown outward to whole points; non-finite or non-positive ones are ignored.
+    pub holes: Vec<[f32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -689,6 +701,22 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.renderer = kind;
         self
     }
+    /// Registers a Wayland layer-shell outside-press catcher with its own compositor `namespace`
+    /// and `on_press` callback, activated via [`OverlayHandle::set_outside`](crate::OverlayHandle::set_outside).
+    ///
+    /// `on_press` runs on the event thread when a press begins on the catcher outside its holes
+    /// and releases there cleanly (a single-finger tap reports `PointerButton::Primary`).
+    /// Compiles on every platform; where [`OverlayCapabilities::outside`] is not `Supported`,
+    /// `set_outside` does nothing.
+    pub fn outside(
+        mut self,
+        namespace: impl Into<String>,
+        on_press: fn(&mut T, crate::PointerButton, &mut crate::Tx),
+    ) -> Self {
+        self.outside_namespace = Some(namespace.into());
+        self.on_outside_press = Some(on_press);
+        self
+    }
 }
 
 impl<T: 'static> OverlaySpec<T> {
@@ -704,6 +732,7 @@ impl<T: 'static> OverlaySpec<T> {
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
+            outside_namespace: None, on_outside_press: None,
         }
     }
 }
@@ -744,6 +773,12 @@ pub struct OverlayCapabilities {
     /// Whether the overlay can inhibit idle while shown (`zwp_idle_inhibit_manager_v1` on Wayland
     /// layer-shell). `Unknown` until a surface exists; reading it binds nothing.
     pub idle_inhibit: OverlaySupport,
+    /// Whether this overlay can host a Wayland layer-shell outside-press catcher
+    /// (`ConfiguredOverlay::outside` + `OverlayHandle::set_outside`). `Supported` only for a
+    /// Wayland layer-shell overlay built with `outside` when the compositor advertises
+    /// `wp_viewporter` and either `wp_single_pixel_buffer_manager_v1` or `wl_shm` (probed on
+    /// connect without binding); `Unsupported` elsewhere.
+    pub outside: OverlaySupport,
 }
 
 impl OverlayCapabilities {
@@ -752,7 +787,7 @@ impl OverlayCapabilities {
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) const fn placed(capture_exclusion: OverlaySupport, nonactivating_keys: OverlaySupport, global_pointer: OverlaySupport) -> Self {
         let s = OverlaySupport::Supported;
-        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s, idle_inhibit: OverlaySupport::Unsupported }
+        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s, idle_inhibit: OverlaySupport::Unsupported, outside: OverlaySupport::Unsupported }
     }
 }
 
