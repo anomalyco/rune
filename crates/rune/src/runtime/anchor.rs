@@ -70,7 +70,7 @@ pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, ove
 }
 
 /// Where a walk from node `i` goes next: the node it is anchored above, else its parent.
-pub(in crate::runtime) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
+pub(super) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
     nodes[i].above.as_ref().and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
 }
 
@@ -667,7 +667,7 @@ impl RuntimeCore {
         };
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
-        (pinh.rigid, pcold.snap_steady, pcold.snap_contain, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], [0.0; 2], 0.0, 0);
+        (pinh.rigid, pcold.snap_steady, pcold.snap_contain, pcold.snap_offset, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], 0.0, 0);
         pcold.snap_parent = None;
         // Snap the anchored overlay and its subtree as one rigid unit at (ax, ay) (for both k == 1
         // and scaled anchors) so its box, icons, shapes, and text baselines move by one shared

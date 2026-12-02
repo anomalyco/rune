@@ -40,7 +40,7 @@ without a code change (goldens, layout, input), newest first, with the rev that 
 
 - Add `Key::CapsLock`, `Key::NumLock`, `Key::ModeChange`, and `Key::GroupNext` (bindable in `Chord` and ignored by text fields), add `Modifier::AltGraph` so `App::modifier_keys()` reports AltGr (`NamedKey::AltGraph` / `ISO_Level3_Shift`) without fabricating `Modifier::AltRight` and `mods.alt = true`, and expose lock/AltGr flags (`caps_lock`, `num_lock`, `scroll_lock`, `alt_graph`) through `KeyModifierState` and `Tx::key_modifier_state()` while keeping `Mods` literal-safe.
 
-- Pixel snapping: anchored overlays (`El::anchored` / `El::anchored_fit` / `El::above`) now propagate their quantized `[ax, ay]` placement through `pinh.rigid` (with instant `prop::FRAME` updates when size is unchanged), and unscaled pixel-snapped `El::offset` / `El::live_offset` targets snap to whole device pixels (including reported rects and hit tests), eliminating ±1 px internal icon/text jitter during scroll and drag.
+- Pixel snapping: anchored overlays (`El::anchored` / `El::anchored_fit` / `El::above`) now propagate their quantized `[ax, ay]` placement through `pinh.rigid` (with instant `prop::FRAME` updates when size is unchanged), and unscaled pixel-snapped `El::offset` / `El::live_offset` targets snap to whole device pixels at paint time (keeping reported rects and hit tests fractional), eliminating ±1 px internal icon/text jitter during scroll and drag.
 
 - Add `El::modal_scope` to scope modal isolation (pointer, hover, keyboard, Tab focus trap, `key_layer`, and accessibility) to a keyed host container while leaving controls outside that host interactive.
 

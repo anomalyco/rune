@@ -220,8 +220,10 @@ fn hyper_chord_parses_formats_matches_via_tx_and_stays_distinct_from_super_and_m
     assert_eq!((rt.state.plain, rt.state.super_k, rt.state.hyper_k, rt.state.super_hyper_k), (0, 1, 1, 1));
 
     // 4. Ctrl+Hyper+k: matches ONLY ctrl+hyper+k.
+    // Use `ctrl: true` without `cmd: true`: on macOS builds `cmd` aliases `logo` when another
+    // physical modifier is set, which would add `Super` under `KeyPlatform::Linux`.
     rt.set_key_modifier_state(KeyModifierState::default().with_hyper(true));
-    rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, cmd: true, ..Mods::default() } });
+    rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, ..Mods::default() } });
     rt.frame(0.0);
     assert_eq!(rt.state.ctrl_hyper_k, 1);
 

@@ -635,6 +635,7 @@ impl RuntimeCore {
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
                     loop_vis: false,
                     gliding: false,
+                    un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2],
                     turn_index,
                     direct_shape_turn: None,
                     caret: None,
