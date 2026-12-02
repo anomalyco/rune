@@ -263,9 +263,10 @@ fn build(src: &str, style: &DiagramStyle, hover: Option<(Hover, Color)>, prev: O
     }
 }
 
-/// How many uncached lines back a growing build replays synchronously to keep small multi-line
-/// chunks deterministic without stalling a frame on a large cold burst or tab switch.
-const MAX_HELD_LINES: usize = 4;
+/// How many uncached lines back a growing build replays synchronously to keep small diagrams and
+/// multi-line streaming chunks deterministic without stalling a frame on a large cold burst or tab
+/// switch.
+const MAX_HELD_LINES: usize = 12;
 
 /// `src` laid out held to the same source a line shorter, up to [`MAX_HELD_LINES`] uncached lines
 /// back. On a larger cold burst (no cached prefix within `MAX_HELD_LINES`), unseen intermediate
@@ -274,7 +275,6 @@ const MAX_HELD_LINES: usize = 4;
 pub(crate) fn growing(src: &str, style: &DiagramStyle, hover: Option<(Hover, Color)>) -> Result<Rc<Scene>, MermaidError> {
     let mut chain = vec![src.trim_end()];
     let mut prev = None;
-    let mut hit_cache = false;
     if let Some(b) = cached(&Lookup::new(chain[0], style, hover, true)) {
         return b.0;
     }
@@ -282,7 +282,6 @@ pub(crate) fn growing(src: &str, style: &DiagramStyle, hover: Option<(Hover, Col
     while let Some(shorter) = chain.last().and_then(|s| s.rfind('\n').map(|i| s[..i].trim_end())) {
         if let Some(b) = cached(&Lookup::new(shorter, style, hover, true)) {
             prev = b.1;
-            hit_cache = true;
             break;
         }
         if chain.len() >= MAX_HELD_LINES {
@@ -295,7 +294,7 @@ pub(crate) fn growing(src: &str, style: &DiagramStyle, hover: Option<(Hover, Col
     // On a large cold burst with no cached prefix within `MAX_HELD_LINES`, nobody ever saw the
     // earlier intermediate lines: keep only `before` (the line right before `last`, cached for
     // subsequent tokens on `last`'s line) so a burst never replays dozens of throwaway layouts.
-    if truncated && !hit_cache && chain.len() > 1 {
+    if truncated && chain.len() > 1 {
         chain.truncate(1);
     }
     let before = chain.first().copied();
