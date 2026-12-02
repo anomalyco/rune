@@ -632,6 +632,8 @@ fn park_after_wayland_hide_releases_gpu_renderer_and_surface_description() {
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
     use crate::{Cx, El};
 
+    let _prewarm = crate::render::lock_prewarm_for_test();
+
     fn view(_: &(), _: &mut Cx<()>) -> El { crate::el().size(16.0, 16.0) }
     let app = AppSpec::new("wayland-park", (16.0, 16.0), || (), view);
     let make = || {

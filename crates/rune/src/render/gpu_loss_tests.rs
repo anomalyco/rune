@@ -273,6 +273,7 @@ mod macos {
     #[test]
     #[ignore]
     fn macos_prewarmed_wgpu_surface_device_child() {
+        let _prewarm = crate::render::lock_prewarm_for_test();
         super::super::enable_uncaptured_logging_for_test();
         crate::prewarm_gpu_on(crate::GpuBackend::Wgpu);
         let layer = layer();

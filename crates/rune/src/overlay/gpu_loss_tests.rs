@@ -151,6 +151,7 @@ fn overlay_failure_trips_shared_app_latch_and_wakes_app_once() {
 
 #[test]
 fn overlay_park_does_not_park_terminal_gpu_into_global_warm_slot_or_falsely_latch() {
+    let _prewarm = crate::render::lock_prewarm_for_test();
     if !crate::render::Gpu::test_adapter_available() {
         return;
     }
