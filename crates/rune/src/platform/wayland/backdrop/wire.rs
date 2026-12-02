@@ -150,6 +150,11 @@ impl SurfaceBlur {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn surface_id(&self) -> Option<u32> {
+        self.surface.as_ref().map(|s| s.id().protocol_id())
+    }
+
     /// Returns a lightweight handle that keeps this display's shared Wayland globals alive across
     /// overlay hide/show cycles without retaining any per-surface resources.
     pub(crate) fn globals_handle(&self) -> SharedGlobalsHandle {
