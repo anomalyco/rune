@@ -11,7 +11,7 @@
 /// `Idle`, or `Held` since a press, with `data`. `heard` is the last point the drag saw;
 /// `unheard` a pointer move at another point that it hasn't seen yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Grip<T> {
+pub enum Grip<T> {
     Idle,
     Held { data: T, heard: Option<[f32; 2]>, unheard: Option<[f32; 2]> },
 }
@@ -25,25 +25,25 @@ impl<T> Default for Grip<T> {
 }
 
 impl<T> Grip<T> {
-    pub(crate) fn get(&self) -> Option<&T> {
+    pub fn get(&self) -> Option<&T> {
         match self {
             Grip::Held { data, .. } => Some(data),
             Grip::Idle => None,
         }
     }
 
-    pub(crate) fn is_held(&self) -> bool {
+    pub fn is_held(&self) -> bool {
         matches!(self, Grip::Held { .. })
     }
 
     /// A press at `at` (window points) starts `data`. Returns what a grip still held had: its
     /// release was lost.
-    pub(crate) fn press(&mut self, data: T, at: Option<[f32; 2]>) -> Option<T> {
+    pub fn press(&mut self, data: T, at: Option<[f32; 2]>) -> Option<T> {
         self.replace(Grip::Held { data, heard: at, unheard: None })
     }
 
     /// The drag's own move at `at`: what the press started, while held.
-    pub(crate) fn moved(&mut self, at: [f32; 2]) -> Option<&mut T> {
+    pub fn moved(&mut self, at: [f32; 2]) -> Option<&mut T> {
         match self {
             Grip::Held { data, heard, unheard } => {
                 (*heard, *unheard) = (Some(at), None);
@@ -55,7 +55,7 @@ impl<T> Grip<T> {
 
     /// The held grip now carries `data`; an idle one starts holding it (a move came with no
     /// press seen).
-    pub(crate) fn hold(&mut self, data: T) {
+    pub fn hold(&mut self, data: T) {
         match self {
             Grip::Held { data: held, .. } => *held = data,
             Grip::Idle => *self = Grip::Held { data, heard: None, unheard: None },
@@ -63,13 +63,13 @@ impl<T> Grip<T> {
     }
 
     /// The release, dropped or cancelled: what the press started.
-    pub(crate) fn release(&mut self) -> Option<T> {
+    pub fn release(&mut self) -> Option<T> {
         self.replace(Grip::Idle)
     }
 
     /// The pointer moved to `at`, as an `on_pointer_move` sees it. Returns what the grip held
     /// when this shows its release was lost.
-    pub(crate) fn pointer(&mut self, at: [f32; 2]) -> Option<T> {
+    pub fn pointer(&mut self, at: [f32; 2]) -> Option<T> {
         let Grip::Held { heard, unheard, .. } = self else { return None };
         if *heard == Some(at) {
             return None;
@@ -84,7 +84,7 @@ impl<T> Grip<T> {
     }
 
     /// The window lost focus, or the gesture was dropped: what the grip held.
-    pub(crate) fn lose(&mut self) -> Option<T> {
+    pub fn lose(&mut self) -> Option<T> {
         self.release()
     }
 

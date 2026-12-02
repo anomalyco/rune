@@ -33,105 +33,120 @@ pub enum ButtonVariant {
     Loading,
 }
 
-/// How a button's surface paints: fill, sheen, ring/shadows, overlays and ink.
-struct Skin {
-    fill: Color,
-    sheen: Option<[Color; 2]>,
-    shadows: Vec<rune::Shadow>,
+/// Resolved surface tokens for a button variant: fill, sheen, shadows, ring, hover/press
+/// overlays, ink, icon colour and disabled layer opacity. Construct from a [`ButtonVariant`] via
+/// [`ButtonSkin::for_variant`] and apply to any custom element via [`ButtonSkin::paint`].
+#[derive(Clone, Debug)]
+pub struct ButtonSkin {
+    pub fill: Color,
+    pub sheen: Option<[Color; 2]>,
+    pub shadows: Vec<rune::Shadow>,
     /// An `inset 0 0 0 w` box-shadow ring, which keeps its fractional width.
-    ring: Option<(f32, Color)>,
-    hover: Color,
-    pressed: Color,
-    ink: Color,
-    icon: Color,
-    disabled_opacity: f32,
+    pub ring: Option<(f32, Color)>,
+    pub hover: Color,
+    pub pressed: Color,
+    pub ink: Color,
+    pub icon: Color,
+    pub disabled_opacity: f32,
 }
 
-fn skin(k: &Kit, v: ButtonVariant) -> Skin {
-    let c = &k.c;
-    let e = &k.elevation;
-    let neutral = |ink: Color| Skin {
-        fill: c.bg_button_neutral,
-        sheen: None,
-        shadows: e.button_neutral.clone(),
-        ring: None,
-        hover: c.hover,
-        pressed: c.pressed,
-        ink,
-        icon: ink,
-        disabled_opacity: 0.5,
-    };
-    let ghost = |ink: Color, icon: Color| Skin {
-        fill: Color::TRANSPARENT,
-        sheen: None,
-        shadows: Vec::new(),
-        ring: None,
-        hover: c.hover,
-        pressed: c.pressed,
-        ink,
-        icon,
-        disabled_opacity: 0.5,
-    };
-    match v {
-        ButtonVariant::Neutral => neutral(c.text_base),
-        ButtonVariant::Danger => neutral(c.danger.fg),
-        ButtonVariant::Warning => neutral(c.warning.fg),
-        ButtonVariant::Outline => Skin { ring: Some((1.0, c.border_muted)), ..ghost(c.text_base, c.text_base) },
-        ButtonVariant::Contrast => Skin {
-            fill: c.bg_contrast,
-            sheen: Some([k.light_on(0.2, c.bg_contrast), k.light(0.0)]),
-            shadows: e.button_contrast.clone(),
+impl ButtonSkin {
+    /// Resolves the kit's surface tokens for `variant`.
+    pub fn for_variant(k: &Kit, variant: ButtonVariant) -> ButtonSkin {
+        let c = &k.c;
+        let e = &k.elevation;
+        let neutral = |ink: Color| ButtonSkin {
+            fill: c.bg_button_neutral,
+            sheen: None,
+            shadows: e.button_neutral.clone(),
             ring: None,
-            hover: k.on(c.contrast_hover, c.bg_contrast),
-            pressed: k.on(c.contrast_pressed, c.bg_contrast),
-            ink: c.text_contrast,
-            icon: c.text_contrast,
-            disabled_opacity: 0.4,
-        },
-        ButtonVariant::Submit => Skin {
-            fill: c.bg_icon_button_contrast,
-            sheen: Some([k.on(c.submit_highlight, c.bg_icon_button_contrast), k.light(0.0)]),
-            shadows: e.button_contrast.clone(),
-            ring: None,
-            hover: k.on(c.submit_hover, c.bg_icon_button_contrast),
-            pressed: k.on(c.contrast_pressed, c.bg_icon_button_contrast),
-            ink: c.submit_fg,
-            icon: c.submit_fg,
-            disabled_opacity: 0.4,
-        },
-        ButtonVariant::Ghost => ghost(c.text_base, c.text_base),
-        ButtonVariant::GhostMuted => ghost(c.text_muted, c.icon_muted),
-        ButtonVariant::GhostFaint => ghost(c.text_faint, c.icon_faint),
-        ButtonVariant::Loading => Skin {
-            fill: c.layer_02,
+            hover: c.hover,
+            pressed: c.pressed,
+            ink,
+            icon: ink,
+            disabled_opacity: 0.5,
+        };
+        let ghost = |ink: Color, icon: Color| ButtonSkin {
+            fill: Color::TRANSPARENT,
             sheen: None,
             shadows: Vec::new(),
-            ring: Some((0.5, c.border_muted)),
-            hover: Color::TRANSPARENT,
-            pressed: Color::TRANSPARENT,
-            ink: c.text_base,
-            icon: c.text_base,
-            disabled_opacity: 1.0,
-        },
+            ring: None,
+            hover: c.hover,
+            pressed: c.pressed,
+            ink,
+            icon,
+            disabled_opacity: 0.5,
+        };
+        match variant {
+            ButtonVariant::Neutral => neutral(c.text_base),
+            ButtonVariant::Danger => neutral(c.danger.fg),
+            ButtonVariant::Warning => neutral(c.warning.fg),
+            ButtonVariant::Outline => ButtonSkin { ring: Some((1.0, c.border_muted)), ..ghost(c.text_base, c.text_base) },
+            ButtonVariant::Contrast => ButtonSkin {
+                fill: c.bg_contrast,
+                sheen: Some([k.light_on(0.2, c.bg_contrast), k.light(0.0)]),
+                shadows: e.button_contrast.clone(),
+                ring: None,
+                hover: k.on(c.contrast_hover, c.bg_contrast),
+                pressed: k.on(c.contrast_pressed, c.bg_contrast),
+                ink: c.text_contrast,
+                icon: c.text_contrast,
+                disabled_opacity: 0.4,
+            },
+            ButtonVariant::Submit => ButtonSkin {
+                fill: c.bg_icon_button_contrast,
+                sheen: Some([k.on(c.submit_highlight, c.bg_icon_button_contrast), k.light(0.0)]),
+                shadows: e.button_contrast.clone(),
+                ring: None,
+                hover: k.on(c.submit_hover, c.bg_icon_button_contrast),
+                pressed: k.on(c.contrast_pressed, c.bg_icon_button_contrast),
+                ink: c.submit_fg,
+                icon: c.submit_fg,
+                disabled_opacity: 0.4,
+            },
+            ButtonVariant::Ghost => ghost(c.text_base, c.text_base),
+            ButtonVariant::GhostMuted => ghost(c.text_muted, c.icon_muted),
+            ButtonVariant::GhostFaint => ghost(c.text_faint, c.icon_faint),
+            ButtonVariant::Loading => ButtonSkin {
+                fill: c.layer_02,
+                sheen: None,
+                shadows: Vec::new(),
+                ring: Some((0.5, c.border_muted)),
+                hover: Color::TRANSPARENT,
+                pressed: Color::TRANSPARENT,
+                ink: c.text_base,
+                icon: c.text_base,
+                disabled_opacity: 1.0,
+            },
+        }
+    }
+
+    /// Paints this button skin onto `e` for `state`. `State::Rest` leaves live hover/press
+    /// overlays to the runtime when `interactive` is true.
+    pub fn paint(&self, k: &Kit, e: El, state: State, interactive: bool) -> El {
+        let e = k.focus_ring_state(
+            e.focusable(interactive && state != State::Disabled),
+            2.0,
+            2.0,
+            state == State::Focus && interactive,
+        );
+        let mut e = k.elevate(k.surface_state(e, state, self.fill, self.hover, self.pressed, interactive), &self.shadows);
+        if let Some([top, bottom]) = self.sheen {
+            e = e.gradient(top, bottom);
+        }
+        if let Some((w, c)) = self.ring {
+            e = e.box_shadow(rune::Shadow { spread: w, color: c, inset: true, ..rune::Shadow::default() });
+        }
+        e
     }
 }
 
-/// Paints `skin` on `e` for `state`. Rest leaves hover/press to the runtime.
-fn paint(k: &Kit, e: El, s: Skin, state: State, interactive: bool) -> El {
-    let e = k.focus_ring_state(
-        e.focusable(interactive && state != State::Disabled),
-        2.0,
-        2.0,
-        state == State::Focus && interactive,
-    );
-    let mut e = k.elevate(k.surface_state(e, state, s.fill, s.hover, s.pressed, interactive), &s.shadows);
-    if let Some([top, bottom]) = s.sheen {
-        e = e.gradient(top, bottom);
-    }
-    if let Some((w, c)) = s.ring {
-        e = e.box_shadow(rune::Shadow { spread: w, color: c, inset: true, ..rune::Shadow::default() });
-    }
-    e
+fn skin(k: &Kit, v: ButtonVariant) -> ButtonSkin {
+    ButtonSkin::for_variant(k, v)
+}
+
+fn paint(k: &Kit, e: El, s: ButtonSkin, state: State, interactive: bool) -> El {
+    s.paint(k, e, state, interactive)
 }
 
 /// A size set with `control_size`, or with the deprecated `size`, which keeps its old metrics.
