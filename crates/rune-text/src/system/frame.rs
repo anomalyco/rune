@@ -27,6 +27,7 @@ impl TextSystem {
         self.atlas.release_masks();
         self.glyph_cache.release();
         self.color_glyphs = GlyphMap::default();
+        self.color_faces = Default::default();
         self.color_pixels = Vec::new();
         self.color_bytes = 0;
         self.color_icons.release_images();

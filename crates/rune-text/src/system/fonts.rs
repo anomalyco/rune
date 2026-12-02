@@ -123,6 +123,7 @@ impl TextSystem {
             installed: Default::default(),
             atlas: Atlas::empty(),
             color_glyphs: GlyphMap::default(),
+            color_faces: Default::default(),
             color_pixels: Vec::new(),
             color_bytes: 0,
             color_placed: 0,

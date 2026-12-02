@@ -19,7 +19,7 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
   - **Embedded UIKit / SwiftUI (`rune::ios::view` / `rune::ios::view_app`)**: returns an owned `UIView *` (`RuneView *`) plus C FFI helpers (`rune_ios_view_wake`, `rune_ios_view_pause`, `rune_ios_view_resume`, `rune_ios_view_set_keyboard_inset`, `rune_ios_view_destroy`), wrapped by the Swift package at `ios/RuneView/`.
 - **Shared Apple infrastructure**:
   - `rune-core::main_queue` provides `on_main_after` (`dispatch_after_f`) for timed main-queue wakes on Apple targets.
-  - `rune-text` shares CoreFoundation name collation (`CFStringCompareWithOptionsAndLocale`) and Apple system font fallback tables across macOS and iOS.
+  - `rune-text` shares CoreFoundation name collation (`CFStringCompareWithOptionsAndLocale`), Apple system font fallback tables, CoreText UI font resolution (`System Font`, `.SF UI`, `.SF UI Mono`), non-PingFang CJK fallback via CoreText's cascade list, and Core Text colour emoji rasterization for iOS `emjc` `sbix` strikes.
   - `rune-gpu` exposes `with_layer` and `native` on both macOS and iOS.
 
 ## Prerequisites

@@ -1,4 +1,68 @@
+//! What CoreText resolves on macOS: the system font's families by file, hidden-family
+//! deduplication, LastResort skipping, and Chinese fallback resolution. A Mac without a font
+//! skips what is said about it.
+
 use super::*;
+
+fn fresh_fallback(chars: &[char], locale: Option<&str>) -> Vec<PathBuf> {
+    let mut chinese = Chinese::default();
+    fallback_family_files_with(chars, locale, &mut ChineseStore::Local(&mut chinese), public_family)
+}
+
+fn names(files: &[PathBuf]) -> Vec<String> {
+    files.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+/// Those of `files` (names in `/System/Library/Fonts`) this Mac has, as paths, or `None` to
+/// skip when it lacks the first.
+fn installed(files: &[&str]) -> Option<Vec<String>> {
+    let paths: Vec<String> = files
+        .iter()
+        .map(|f| format!("/System/Library/Fonts/{f}"))
+        .filter(|p| std::path::Path::new(p).exists())
+        .collect();
+    if !paths.first().is_some_and(|p| p.ends_with(files[0])) {
+        eprintln!("skipping: no {}", files[0]);
+        return None;
+    }
+    Some(paths)
+}
+
+#[test]
+fn the_system_font_comes_from_the_ui_fonts_files_under_each_of_its_names() {
+    let Some(ui) = installed(&["SFNS.ttf", "SFNSItalic.ttf"]) else { return };
+    for name in ["System Font", ".SF NS", ".SF UI"] {
+        assert_eq!(names(&family_files(&[name])), ui, "{name}");
+    }
+}
+
+#[test]
+fn sf_mono_and_sf_rounded_are_the_files_beside_the_ui_fonts() {
+    if let Some(mono) = installed(&["SFNSMono.ttf", "SFNSMonoItalic.ttf"]) {
+        assert_eq!(names(&family_files(&[".SF NS Mono"])), mono);
+        // Both platforms' names in one list load the files once.
+        assert_eq!(names(&family_files(&[".SF NS Mono", ".SF UI Mono"])), mono);
+    }
+    if let Some(rounded) = installed(&["SFNSRounded.ttf"]) {
+        assert_eq!(names(&family_files(&[".SF NS Rounded"])), rounded);
+        assert_eq!(names(&family_files(&[".SF UI Rounded"])), rounded);
+    }
+}
+
+#[test]
+fn a_public_family_is_still_matched_by_name() {
+    for (family, file) in [("Menlo", "Menlo.ttc"), ("Apple Symbols", "Apple Symbols.ttf")] {
+        let Some(files) = installed(&[file]) else { continue };
+        assert_eq!(names(&family_files(&[family])), files, "{family}");
+    }
+}
+
+#[test]
+fn a_hidden_name_that_is_not_the_system_fonts_has_no_files() {
+    for name in [".SF Arabic", ".SF Compact", ".PingFang UI SC", ".Hiragino Kaku Gothic Interface", ".LastResort"] {
+        assert!(family_files(&[name]).is_empty(), "{name}");
+    }
+}
 
 /// Characters the macOS system UI font (`.AppleSystemUIFont`) already covers must skip
 /// `public_family` so `SFNS.ttf`'s descriptors are never read and discarded.
@@ -6,7 +70,8 @@ use super::*;
 fn system_font_chars_skip_public_family_scan() {
     let cyrillic: Vec<char> = "абвгдежзийклмноп".chars().collect();
     let mut scans = 0usize;
-    let files = fallback_family_files_with(&cyrillic, None, |font| {
+    let mut chinese = Chinese::default();
+    let files = fallback_family_files_with(&cyrillic, None, &mut ChineseStore::Local(&mut chinese), |font| {
         scans += 1;
         public_family(font)
     });
@@ -20,13 +85,14 @@ fn system_font_chars_skip_public_family_scan() {
 fn hidden_fallback_family_deduplicates_public_family_scan() {
     let japanese: Vec<char> = "あいうえおかきくけこ".chars().collect();
     let mut scans = 0usize;
-    let files = fallback_family_files_with(&japanese, Some("ja"), |font| {
+    let mut chinese = Chinese::default();
+    let files = fallback_family_files_with(&japanese, Some("ja"), &mut ChineseStore::Local(&mut chinese), |font| {
         scans += 1;
         public_family(font)
     });
     assert!(!files.is_empty(), "Japanese fallback should find system font files");
     assert!(scans <= 1, "expected at most 1 public_family scan for one hidden family, got {scans}");
-    assert_eq!(files, fallback_family_files(&['あ'], Some("ja")));
+    assert_eq!(files, fresh_fallback(&['あ'], Some("ja")));
 }
 
 /// `PublicFamilyCache` caches `Some` and `None` lookups while enforcing both its entry and
@@ -81,7 +147,8 @@ fn public_family_cache_bounds_entries_and_bytes() {
 fn uncovered_chars_skip_last_resort() {
     let uncovered = ['\u{0378}', '\u{FDD0}'];
     let mut scans = 0usize;
-    let files = fallback_family_files_with(&uncovered, None, |font| {
+    let mut chinese = Chinese::default();
+    let files = fallback_family_files_with(&uncovered, None, &mut ChineseStore::Local(&mut chinese), |font| {
         scans += 1;
         public_family(font)
     });
@@ -93,8 +160,32 @@ fn uncovered_chars_skip_last_resort() {
 /// uncovered code point, without pulling LastResort along.
 #[test]
 fn symbol_resolves_without_last_resort_beside_uncovered_char() {
-    let symbol = fallback_family_files(&['⏵'], None);
+    let symbol = fresh_fallback(&['⏵'], None);
     assert!(!symbol.is_empty(), "symbol fallback should find a system font for ⏵");
-    let mixed = fallback_family_files(&['\u{0378}', '\u{FDD0}', '⏵'], None);
+    let mixed = fresh_fallback(&['\u{0378}', '\u{FDD0}', '⏵'], None);
     assert_eq!(mixed, symbol, "uncovered chars must not add files beside a real fallback symbol");
+}
+
+/// CoreText offers PingFang for Chinese, which Rune can't draw: Simplified takes Hiragino Sans
+/// GB and Traditional Heiti TC, once however many characters ask.
+#[test]
+fn chinese_loads_a_family_that_is_not_pingfang() {
+    if let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) {
+        assert_eq!(names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hans"))), simplified);
+        assert_eq!(names(&fresh_fallback(&['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'], Some("zh-Hans"))), simplified);
+    }
+    if let Some(traditional) = installed(&["STHeiti Light.ttc", "STHeiti Medium.ttc"]) {
+        assert_eq!(names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hant"))), traditional);
+    }
+}
+
+/// What the first Chinese character found answers the later ones, through one kept state.
+#[test]
+fn later_chinese_characters_take_the_family_already_found() {
+    let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) else { return };
+    let mut chinese = Chinese::default();
+    for ch in ['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'] {
+        let got = fallback_family_files_with(&[ch], Some("zh-Hans"), &mut ChineseStore::Local(&mut chinese), public_family);
+        assert_eq!(names(&got), simplified, "{ch}");
+    }
 }

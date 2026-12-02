@@ -12,8 +12,16 @@ use crate::*;
 
 #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
 mod android;
+#[cfg(any(target_vendor = "apple", test))]
+mod apple_names;
+#[cfg(test)]
+mod apple_names_tests;
 mod async_load;
 mod blobs;
+#[cfg(any(target_vendor = "apple", test))]
+mod chinese;
+#[cfg(test)]
+mod chinese_tests;
 mod color_table;
 #[cfg(target_vendor = "apple")]
 mod core_text;
@@ -80,14 +88,15 @@ pub fn prewarm_system_fonts() {
 
 // Common-script symbols can inherit the script of adjacent letters. Put these families at
 // the end of the requested family list, rather than registering only a Zyyy fallback.
-// On macOS the system font comes first: its keyboard symbols (⌘⇧⏎⌫⎋⌥⌃) sit on the baseline at
-// cap height and follow the requested weight through its `wght` axis. Apple Symbols draws
-// them light, small and (⇧) below the baseline next to app fonts' capitals.
+// On Apple platforms the system font comes first (`.SF NS` on macOS, `.SF UI` on iOS): its
+// keyboard symbols (⌘⇧⏎⌫⎋⌥⌃) sit on the baseline at cap height and follow the requested weight
+// through its `wght` axis. Apple Symbols draws them light, small and (⇧) below the baseline next
+// to app fonts' capitals.
 // Apple Color Emoji loads separately on demand and sits last, so symbols with a text form keep it.
 #[cfg(target_vendor = "apple")]
-const SLOT_FALLBACK_FAMILIES: &[&str] = &["System Font", ".SF NS"];
+const SLOT_FALLBACK_FAMILIES: &[&str] = &["System Font", ".SF NS", ".SF UI"];
 #[cfg(target_vendor = "apple")]
-pub(crate) const SYMBOL_FAMILIES: &[&str] = &["System Font", ".SF NS", "Apple Symbols", ".SF NS Symbols", "Menlo"];
+pub(crate) const SYMBOL_FAMILIES: &[&str] = &["System Font", ".SF NS", ".SF UI", "Apple Symbols", ".SF NS Symbols", "Menlo"];
 #[cfg(target_vendor = "apple")]
 const EMOJI_FAMILIES: &[&str] = &["Apple Color Emoji"];
 // Windows loads its symbol fonts as its own fallback names them (`direct_write::fallback_files`),
@@ -130,9 +139,10 @@ pub(crate) const LINUX_SYMBOL_FONT_FILES: &[&str] = &[
 ];
 
 // `Family::SystemMono`: the platform's monospaced UI families, most preferred first.
-// SF Mono's family name is `.SF NS Mono`, as SF's is `.SF NS`.
+// SF Mono's family name is `.SF NS Mono` on macOS and `.SF UI Mono` on iOS, as SF's is
+// `.SF NS` and `.SF UI`.
 #[cfg(target_vendor = "apple")]
-const SYSTEM_MONO_FAMILIES: &[&str] = &[".SF NS Mono", "Menlo"];
+const SYSTEM_MONO_FAMILIES: &[&str] = &[".SF NS Mono", ".SF UI Mono", "Menlo"];
 #[cfg(windows)]
 const SYSTEM_MONO_FAMILIES: &[&str] = &["Cascadia Mono", "Consolas", "Courier New"];
 // After Android's own `monospace` family (`android::monospace_files`).
