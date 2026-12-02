@@ -188,7 +188,7 @@ pub(crate) fn fit_rect_in_bounds(
 pub(crate) fn rgba_to_rgb_on_white(rgba: &[u8]) -> Vec<u8> {
     let pixel_count = rgba.len() / 4;
     let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let a = px[3];
         if a == 255 {
             rgb.push(px[0]);

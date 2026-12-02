@@ -148,7 +148,8 @@ fn pdf_encoder_single_page_portrait_and_landscape() {
         .paper_size(PaperSize::Letter)
         .orientation(PageOrientation::Portrait)
         .margins(PrintMargins::uniform(36.0));
-    let pdf_portrait = encode_pages_to_pdf(&[page.clone()], &portrait_opts).expect("encode pdf");
+    let pdf_portrait =
+        encode_pages_to_pdf(std::slice::from_ref(&page), &portrait_opts).expect("encode pdf");
     assert_valid_pdf_xref(&pdf_portrait, 6);
     let s = String::from_utf8_lossy(&pdf_portrait);
     assert!(s.contains("/Type /Catalog /Pages 2 0 R"));
