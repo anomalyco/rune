@@ -45,6 +45,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) loop_vis: bool,
     pub(super) gliding: bool,
     pub(super) turn_index: u32,
+    pub(super) direct_shape_turn: Option<(f32, [f32; 2])>,
     pub(super) caret: Option<[f32; 4]>,
     pub(super) video_clock: crate::video::Clock,
     pub(super) sel_ranges: &'a [(usize, usize, usize)],
@@ -61,7 +62,7 @@ impl RuntimeCore {
             radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, fade, fade_origin,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
-            loop_vis, gliding, turn_index, caret, video_clock, sel_ranges, mark_ranges,
+            loop_vis, gliding, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
             video_signature, glyph_count,
         } = node;
         let turned = turn_index != 0;
@@ -536,6 +537,7 @@ impl RuntimeCore {
                 raw_size: [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
                 origin_pt,
                 shape_size,
+                direct_turn: direct_shape_turn,
                 rigid: [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase],
                 snaps,
                 radii,

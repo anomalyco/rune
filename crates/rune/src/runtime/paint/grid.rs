@@ -128,7 +128,7 @@ impl state::PaintState {
             if let Some(shape) = &row.over {
                 let at = [round(x0) + shift[0], round(y0) + shift[1]];
                 let rect_snap = paint::shape::RectSnap::Window { origin_pt: None, s, rigid: [0.0; 2] };
-                push_shape(instances, shape, at, [s, s], s, rect_snap, o, srgb, clip, fade);
+                push_shape(instances, shape, at, [s, s], s, rect_snap, None, o, srgb, clip, fade);
             }
             *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow {
                 key: key(text.emit_key()),

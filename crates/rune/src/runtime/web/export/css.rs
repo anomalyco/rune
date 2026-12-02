@@ -459,15 +459,74 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
         num(w), num(h),
     );
     let points = |pts: &[[f32; 2]]| pts.iter().map(|p| format!("{},{}", num(p[0]), num(p[1]))).collect::<Vec<_>>().join(" ");
+    let mut defs = String::new();
+    let mut grad_id = 0usize;
+    let mut add_grad = |g: &crate::shape::Gradient, bounds: [f32; 4]| -> String {
+        let id = format!("sg{grad_id}");
+        grad_id += 1;
+        let stops: String = g
+            .stops()
+            .iter()
+            .map(|&(t, c)| format!("<stop offset=\"{}%\" stop-color=\"{}\"/>", num(t * 100.0), color(c)))
+            .collect();
+        match g.kind() {
+            crate::shape::GradientKind::Linear { start, end } => {
+                write!(
+                    defs,
+                    "<linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">{stops}</linearGradient>",
+                    num(start[0]), num(start[1]), num(end[0]), num(end[1]),
+                ).ok();
+            }
+            crate::shape::GradientKind::LinearAngle { angle } => {
+                let (bw, bh) = ((bounds[2] - bounds[0]).max(0.0), (bounds[3] - bounds[1]).max(0.0));
+                let (cx, cy) = ((bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5);
+                let (sin, cos) = angle.sin_cos();
+                let (dx, dy) = (sin, -cos);
+                let half = (dx.abs() * bw + dy.abs() * bh) * 0.5;
+                write!(
+                    defs,
+                    "<linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">{stops}</linearGradient>",
+                    num(cx - dx * half), num(cy - dy * half), num(cx + dx * half), num(cy + dy * half),
+                ).ok();
+            }
+            crate::shape::GradientKind::Radial { center, radius, rotation } => {
+                let [cx, cy] = center;
+                let [rx, ry] = radius;
+                let r = rx.max(ry).max(1e-3);
+                let mut xf = String::new();
+                if rotation.abs() > 1e-6 || (rx - ry).abs() > 1e-4 {
+                    write!(
+                        xf,
+                        " gradientTransform=\"translate({} {}) rotate({}) scale({} {}) translate({} {})\"",
+                        num(cx), num(cy), num(rotation.to_degrees()), num(rx / r), num(ry / r), num(-cx), num(-cy),
+                    ).ok();
+                }
+                write!(
+                    defs,
+                    "<radialGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\"{xf}>{stops}</radialGradient>",
+                    num(cx), num(cy), num(r),
+                ).ok();
+            }
+        }
+        format!("url(#{id})")
+    };
+    let pts_bounds = |pts: &[[f32; 2]]| -> [f32; 4] {
+        pts.iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b, p| {
+                [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+            })
+    };
+    let mut body = String::new();
     // Consecutive fills of one colour share a path.
     let mut fill: Option<(Color, String)> = None;
-    let flush = |out: &mut String, fill: &mut Option<(Color, String)>| {
-        if let Some((c, d)) = fill.take() { write!(out, "<path fill=\"{}\" d=\"{d}\"/>", color(c)).ok(); }
+    let flush = |body: &mut String, fill: &mut Option<(Color, String)>| {
+        if let Some((c, d)) = fill.take() { write!(body, "<path fill=\"{}\" d=\"{d}\"/>", color(c)).ok(); }
     };
     for op in &shape.ops {
         match op {
             crate::shape::Op::Fill { points: pts, color: c } => {
-                if fill.as_ref().is_some_and(|(fc, _)| fc != c) { flush(&mut out, &mut fill); }
+                if fill.as_ref().is_some_and(|(fc, _)| fc != c) { flush(&mut body, &mut fill); }
                 let d = &mut fill.get_or_insert_with(|| (*c, String::new())).1;
                 write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
             }
@@ -476,7 +535,7 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                 for (i, tri) in pts.as_chunks::<3>().0.iter().enumerate() {
                     if tri.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) { continue; }
                     let c = colors[i.min(colors.len() - 1)];
-                    if fill.as_ref().is_some_and(|(fc, _)| *fc != c) { flush(&mut out, &mut fill); }
+                    if fill.as_ref().is_some_and(|(fc, _)| *fc != c) { flush(&mut body, &mut fill); }
                     let d = &mut fill.get_or_insert_with(|| (c, String::new())).1;
                     write!(d, "M{}Z", points(tri).replace(' ', "L")).ok();
                 }
@@ -487,7 +546,7 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     crate::shape::Op::FillArea { area, color } => (area.contours(), area.rule(), *color),
                     _ => unreachable!(),
                 };
-                flush(&mut out, &mut fill);
+                flush(&mut body, &mut fill);
                 let mut d = String::new();
                 for pts in contours {
                     write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
@@ -498,48 +557,93 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     } else {
                         ""
                     };
-                    write!(out, "<path fill=\"{}\"{attr} d=\"{d}\"/>", color(c)).ok();
+                    write!(body, "<path fill=\"{}\"{attr} d=\"{d}\"/>", color(c)).ok();
                 }
             }
             crate::shape::Op::Stroke { points: pts, closed, width, cap, color: c } => {
-                flush(&mut out, &mut fill);
+                flush(&mut body, &mut fill);
                 let el = if *closed { "polygon" } else { "polyline" };
                 let cap = if *cap == crate::shape::LineCap::Round { "round" } else { "butt" };
-                write!(out, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/>",
+                write!(body, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/>",
                     color(*c), num(*width), points(pts)).ok();
             }
             crate::shape::Op::Rect { rect: [rx, ry, rw, rh], radii, color: c } => {
-                flush(&mut out, &mut fill);
-                let [mut tl, mut tr, mut br, mut bl] = radii.map(|r| r.max(0.0));
-                let mut f = 1.0f32;
-                if tl + tr > *rw { f = f.min(*rw / (tl + tr)); }
-                if bl + br > *rw { f = f.min(*rw / (bl + br)); }
-                if tl + bl > *rh { f = f.min(*rh / (tl + bl)); }
-                if tr + br > *rh { f = f.min(*rh / (tr + br)); }
-                [tl, tr, br, bl] = [tl * f, tr * f, br * f, bl * f];
-                if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
-                    write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"/>",
-                        num(*rx), num(*ry), num(*rw), num(*rh), color(*c)).ok();
-                } else if tl == tr && tr == br && br == bl {
-                    write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{}\"/>",
-                        num(*rx), num(*ry), num(*rw), num(*rh), num(tl), num(tl), color(*c)).ok();
-                } else {
-                    let (x0, y0, x1, y1) = (*rx, *ry, *rx + *rw, *ry + *rh);
-                    write!(
-                        out,
-                        "<path fill=\"{}\" d=\"M{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} Z\"/>",
-                        color(*c),
-                        num(x0 + tl), num(y0),
-                        num(x1 - tr), num(tr), num(tr), num(x1), num(y0 + tr),
-                        num(y1 - br), num(br), num(br), num(x1 - br), num(y1),
-                        num(x0 + bl), num(bl), num(bl), num(x0), num(y1 - bl),
-                        num(y0 + tl), num(tl), num(tl), num(x0 + tl), num(y0),
-                    ).ok();
+                flush(&mut body, &mut fill);
+                write_svg_rect(&mut body, [*rx, *ry, *rw, *rh], *radii, &color(*c));
+            }
+            crate::shape::Op::FillGradient { points: pts, gradient: g } => {
+                flush(&mut body, &mut fill);
+                if pts.len() >= 3 && !g.is_empty() {
+                    let paint = add_grad(g, pts_bounds(pts));
+                    write!(body, "<path fill=\"{paint}\" d=\"M{}Z\"/>", points(pts).replace(' ', "L")).ok();
+                }
+            }
+            crate::shape::Op::FillCompoundGradient { .. } | crate::shape::Op::FillAreaGradient { .. } => {
+                let (contours, rule, g) = match op {
+                    crate::shape::Op::FillCompoundGradient { contours, rule, gradient } => (contours.as_slice(), *rule, gradient),
+                    crate::shape::Op::FillAreaGradient { area, gradient } => (area.contours(), area.rule(), gradient),
+                    _ => unreachable!(),
+                };
+                flush(&mut body, &mut fill);
+                let mut d = String::new();
+                let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+                for pts in contours {
+                    write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
+                    let cb = pts_bounds(pts);
+                    b = [b[0].min(cb[0]), b[1].min(cb[1]), b[2].max(cb[2]), b[3].max(cb[3])];
+                }
+                if !d.is_empty() && !g.is_empty() {
+                    let paint = add_grad(g, b);
+                    let attr = if rule == crate::shape::FillRule::EvenOdd {
+                        " fill-rule=\"evenodd\""
+                    } else {
+                        ""
+                    };
+                    write!(body, "<path fill=\"{paint}\"{attr} d=\"{d}\"/>").ok();
+                }
+            }
+            crate::shape::Op::RectGradient { rect: [rx, ry, rw, rh], radii, gradient: g } => {
+                flush(&mut body, &mut fill);
+                if !g.is_empty() {
+                    let paint = add_grad(g, [*rx, *ry, *rx + *rw, *ry + *rh]);
+                    write_svg_rect(&mut body, [*rx, *ry, *rw, *rh], *radii, &paint);
                 }
             }
         }
     }
-    flush(&mut out, &mut fill);
+    flush(&mut body, &mut fill);
+    if !defs.is_empty() {
+        write!(out, "<defs>{defs}</defs>").ok();
+    }
+    out.push_str(&body);
     out.push_str("</svg>");
     out
+}
+
+fn write_svg_rect(out: &mut String, [rx, ry, rw, rh]: [f32; 4], radii: [f32; 4], fill: &str) {
+    let [mut tl, mut tr, mut br, mut bl] = radii.map(|r| r.max(0.0));
+    let mut f = 1.0f32;
+    if tl + tr > rw { f = f.min(rw / (tl + tr)); }
+    if bl + br > rw { f = f.min(rw / (bl + br)); }
+    if tl + bl > rh { f = f.min(rh / (tl + bl)); }
+    if tr + br > rh { f = f.min(rh / (tr + br)); }
+    [tl, tr, br, bl] = [tl * f, tr * f, br * f, bl * f];
+    if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
+        write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{fill}\"/>",
+            num(rx), num(ry), num(rw), num(rh)).ok();
+    } else if tl == tr && tr == br && br == bl {
+        write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{fill}\"/>",
+            num(rx), num(ry), num(rw), num(rh), num(tl), num(tl)).ok();
+    } else {
+        let (x0, y0, x1, y1) = (rx, ry, rx + rw, ry + rh);
+        write!(
+            out,
+            "<path fill=\"{fill}\" d=\"M{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} Z\"/>",
+            num(x0 + tl), num(y0),
+            num(x1 - tr), num(tr), num(tr), num(x1), num(y0 + tr),
+            num(y1 - br), num(br), num(br), num(x1 - br), num(y1),
+            num(x0 + bl), num(bl), num(bl), num(x0), num(y1 - bl),
+            num(y0 + tl), num(tl), num(tl), num(x0 + tl), num(y0),
+        ).ok();
+    }
 }

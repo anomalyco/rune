@@ -504,12 +504,20 @@ impl RuntimeCore {
                 if let Some((mask, _)) = rounded { outer_clip = intersect(outer_clip, mask); }
                 compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], turn_pivot, outer_clip))
             };
+            let direct_shape_turn = own_turn.and_then(|angle| {
+                can_direct_rotate_shape(
+                    &self.tree.nodes, i, next, &p, rounded, &self.scene, &self.tree.node_index, default_ring,
+                )
+                .then_some((angle, turn_pivot))
+            });
             if let Some(angle) = own_turn {
-                if !pinh.skip_paint() {
-                    open_turned_layer(&mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
-                        (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded));
-                } else {
-                    (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
+                if direct_shape_turn.is_none() {
+                    if !pinh.skip_paint() {
+                        open_turned_layer(&mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
+                            (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded));
+                    } else {
+                        (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
+                    }
                 }
                 pinh.clip = NO_CLIP;
                 pcold.fade = [0.0; 4];
@@ -545,7 +553,7 @@ impl RuntimeCore {
                         && screen_r[1] <= vis_clip[3].min(vp[3]) + m
                 }
                 Some(t) => {
-                    let lc = intersect(pinh.clip, clip);
+                    let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
                     let oc = t.outer_clip;
                     r[2] >= lc[0] - m && r[0] <= lc[2] + m && r[3] >= lc[1] - m && r[1] <= lc[3] + m
                         && screen_r[2] >= oc[0].max(vp[0]) - m
@@ -569,7 +577,7 @@ impl RuntimeCore {
                 None => home[2] > clip[0].max(vp[0] - filter_margin) && home[0] < clip[2].min(vp[2] + filter_margin)
                     && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
                 Some(t) => {
-                    let lc = intersect(pinh.clip, clip);
+                    let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
                     let sh = t.bbox(home);
                     let oc = t.outer_clip;
                     home[2] > lc[0] - filter_margin && home[0] < lc[2] + filter_margin
@@ -655,7 +663,7 @@ impl RuntimeCore {
                     effect_emitted, cover, scale_motion,
                     snap_rest: snap_rest.as_ref(),
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
-                    loop_vis, gliding, turn_index,
+                    loop_vis, gliding, turn_index, direct_shape_turn,
                     // An inactive window's field keeps its focus and its IME area but draws no
                     // caret, as a native field and a browser's: keys go to another window.
                     caret: input_caret.map(|(caret, _)| caret).filter(|_| self.caret_window_focused()),
@@ -782,7 +790,7 @@ impl RuntimeCore {
                 if self.paint.unturned_drawn.is_empty() {
                     self.paint.unturned_drawn.resize(n_nodes, ([0.0; 4], NO_CLIP));
                 }
-                self.paint.unturned_drawn[i] = (r.map(|v| v / s), full_clip);
+                self.paint.unturned_drawn[i] = (r.map(|v| v / s), if direct_shape_turn.is_some() { NO_CLIP } else { full_clip });
             }
             let group_rect = if hover_owner {
                 if !group_hidden { rect_pt } else { intersect(rect_pt, pcold.group_rect) }

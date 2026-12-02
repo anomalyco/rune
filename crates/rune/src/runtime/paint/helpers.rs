@@ -407,6 +407,77 @@ pub(in crate::runtime) fn fades(looping: Option<rune_motion::LoopSpec>) -> bool 
     matches!(looping.map(|l| l.kind), Some(rune_motion::LoopKind::Opacity { .. } | rune_motion::LoopKind::OpacityCycle(_) | rune_motion::LoopKind::Sequence(_)))
 }
 
+/// Whether rotated node `i` is a pure vector-shape leaf whose geometry can rotate directly
+/// about its pivot without allocating an offscreen `Kind::Layer` pass.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn can_direct_rotate_shape(
+    nodes: &[Node],
+    i: usize,
+    next: Option<usize>,
+    p: &rune_motion::Presented,
+    rounded: Option<([f32; 4], [f32; 4])>,
+    scene: &Scene,
+    node_index: &node_index::NodeIndex,
+    default_ring: Option<usize>,
+) -> bool {
+    let n = &nodes[i];
+    if !n.vis.has_shape()
+        || rounded.is_some()
+        || !p.mask.is_none()
+        || p.blur > 0.0
+        || n.vis_flags.cache()
+        || default_ring == Some(i)
+    {
+        return false;
+    }
+    if next.is_some_and(|j| nodes[j].parent == Some(i))
+        || nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
+        || scene
+            .exiting()
+            .iter()
+            .any(|&eid| node_index.get(&eid).is_some_and(|&ci| nodes[ci].parent == Some(i)))
+    {
+        return false;
+    }
+    let store = scene.store();
+    if store.is_animating(n.id, P_FILL)
+        || store.is_animating(n.id, P_BORDER)
+        || store.is_animating(n.id, P_HOVER_C)
+        || store.is_animating(n.id, P_PRESS_C)
+    {
+        return false;
+    }
+    let v = &n.vis;
+    v.fill.a == 0.0
+        && v.hover_fill.is_none()
+        && v.press_fill.is_none()
+        && v.hover().a == 0.0
+        && v.press().a == 0.0
+        && v.border_width() == 0.0
+        && v.border_bottom.is_none()
+        && v.hover_border.is_none()
+        && v.press_border.is_none()
+        && v.gradient.is_none()
+        && v.radial.is_none()
+        && v.outline.is_none()
+        && v.shadows.is_empty()
+        && v.icon.is_none()
+        && v.pixels.is_none()
+        && v.surface.is_none()
+        && v.grid.is_none()
+        && v.effect.is_none()
+        && v.backdrop_blur == 0.0
+        && v.clip.is_none()
+        && v.clip_radius.is_none()
+        && v.cutouts.is_empty()
+        && v.cold.get().is_none_or(|c| c.web_image.is_none())
+        && n.text.is_none()
+        && n.input.is_none()
+        && n.material.is_none()
+        && n.sticky.is_none()
+        && n.focus.get().is_none_or(|f| !f.enabled && f.fill.is_none() && f.highlight.is_none() && f.border.is_none())
+}
+
 /// How many separate things node `n` paints itself (fill, border, gradient, shape, image,
 /// shadows, words), which can lie one over another.
 pub(in crate::runtime) fn own_paints(n: &Node) -> usize {

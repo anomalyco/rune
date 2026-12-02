@@ -31,8 +31,10 @@ impl El {
     /// text, icons, images, [`Self::effect`] slots, [`Self::native_surface`] and
     /// [`Self::video`] all turn. Layout keeps the upright box, so siblings don't move.
     /// A change springs on the element's layout spring (or [`Self::rotate_motion`]); under
-    /// Reduce Motion, and in an instant transaction, it lands at once. While turned, the
-    /// subtree draws into an isolated layer that composites turned (on Windows DirectComposition,
+    /// Reduce Motion, and in an instant transaction, it lands at once. A leaf element that paints
+    /// only a vector [`Shape`] turns its geometry directly about its [`origin`](Self::origin)
+    /// without allocating an offscreen layer; any other turned subtree draws into an isolated
+    /// layer that composites turned (on Windows DirectComposition,
     /// a playing [`Self::video`] leaves its upright hardware video layer and draws in that
     /// isolated layer). OS-composited views placed outside Rune's layer tree—native
     /// [`Self::system_material`] backdrop views and any external child view (such as a platform
