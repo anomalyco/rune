@@ -1,0 +1,1 @@
+- Web: `rune::process_age` works in a browser, as how long the page has existed since the start of its navigation (fetching and compiling the module included), so launch marks are placed from the same start as natively. It was native-only, so an app calling it didn't build for the web.

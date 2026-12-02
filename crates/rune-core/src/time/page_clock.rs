@@ -78,6 +78,12 @@ impl Monotonic {
     }
 }
 
+/// How long the page has existed: `performance.now()` counts from the start of its navigation
+/// (`performance.timeOrigin`). Read raw, not kept monotonic as [`Instant`] is. `None` for a reading
+/// that isn't a finite, non-negative time.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn page_age() -> Option<Duration> { Duration::try_from_secs_f64(js::performance_now() / 1000.0).ok() }
+
 #[cfg(target_arch = "wasm32")]
 mod js {
     use wasm_bindgen::prelude::*;
