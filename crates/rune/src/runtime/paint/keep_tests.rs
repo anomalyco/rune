@@ -710,3 +710,124 @@ fn paint_order_scratch_unresolved_anchor_and_scroll_paths_reuse_and_rest_cleanly
     assert!(rt.paint.order_base_rank.capacity() <= 32);
     assert!(rt.paint.order_above.capacity() <= 16);
 }
+
+#[test]
+fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
+    fn view(dissolving: &bool, _: &mut Cx<bool>) -> El {
+        let child = crate::memo("child", (), || {
+            el().key("child").size(32.0, 32.0).opacity(0.5).fill(Color::WHITE)
+        });
+        let root = el().key("root").size(64.0, 32.0).child(child);
+        if *dissolving { root.dissolve() } else { root }
+    }
+
+    let make = || Runtime::new(false, view, (64.0, 32.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+    }
+
+    for (step, &(dissolving, expect_clean)) in [
+        (true, false),
+        (true, true),
+        (false, false),
+        (false, true),
+        (true, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.state = dissolving;
+            r.invalidate();
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+
+        let child = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("child")).unwrap();
+        assert_eq!(
+            strict.core().paint.keep.clean[child],
+            expect_clean,
+            "step {step} dissolving={dissolving}: clean mismatch"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "step {step} dissolving={dissolving}");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "step {step} dissolving={dissolving}: force_copy instances differ from fresh paint"
+        );
+    }
+}
+
+#[test]
+fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
+    fn view(sibling_alpha: &f32, _: &mut Cx<f32>) -> El {
+        let kept = crate::memo("kept", (), || {
+            el().key("kept")
+                .size(32.0, 32.0)
+                .child(el().key("g1").size(16.0, 16.0).fill(Color::WHITE))
+                .child(el().key("g2").size(16.0, 16.0).fill(Color::BLACK))
+        });
+        let sibling = el().key("sibling").size(32.0, 32.0).opacity(*sibling_alpha).fill(Color::WHITE);
+        el().key("root").size(64.0, 32.0).dissolve().child(kept).child(sibling)
+    }
+
+    let make = || Runtime::new(1.0f32, view, (64.0, 32.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+    }
+
+    for (step, &(alpha, expect_dissolve, expect_clean)) in [
+        (0.5f32, true, false),
+        (0.4, true, true),
+        (1.0, false, false),
+        (1.0, false, true),
+        (0.5, true, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|s, tx| {
+                *s = alpha;
+                tx.instant();
+            });
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+
+        let root = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("root")).unwrap();
+        assert_eq!(
+            strict.core().paint.dissolve_scratch()[root],
+            expect_dissolve,
+            "step {step} alpha={alpha}: root dissolve state mismatch"
+        );
+        let kept = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("kept")).unwrap();
+        assert_eq!(
+            strict.core().paint.keep.clean[kept],
+            expect_clean,
+            "step {step} alpha={alpha}: clean mismatch"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "step {step} alpha={alpha}");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "step {step} alpha={alpha}: force_copy instances differ from fresh paint"
+        );
+    }
+}
