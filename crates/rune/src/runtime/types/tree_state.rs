@@ -1,0 +1,244 @@
+//! Retained node tree, id/key lookup tables, and per-commit node capability flags.
+
+use super::*;
+
+/// Retained node tree, id/key lookup tables and per-commit node capability flags.
+/// Ordered hot-first under `#[repr(C)]` so `nodes`, per-commit capability flags and `node_index`
+/// sit at offset 0 (landing inside `RuntimeCore`'s 128-byte `disp8` window).
+#[repr(C)]
+pub(crate) struct TreeState {
+    pub(crate) nodes: Vec<Node>,
+    /// Some element is `El::sticky_top` or `El::sticky_bottom` (see `runtime/scroll/sticky.rs`).
+    pub(in crate::runtime) has_sticky: bool,
+    pub(in crate::runtime) has_dissolve: bool,
+    /// Some element is `El::raise`d: paint order isn't tree order.
+    pub(in crate::runtime) has_raise: bool,
+    /// Some element sets `El::paint_order`: its siblings paint out of tree order.
+    pub(in crate::runtime) has_paint_order: bool,
+    /// Some element is `El::anchored` / `El::above`.
+    pub(in crate::runtime) has_above: bool,
+    pub(in crate::runtime) has_cache: bool,
+    /// Some picture sizes a side from its image's ratio (`pixel_aspect`).
+    pub(in crate::runtime) has_pixel_aspect: bool,
+    pub(in crate::runtime) has_drawn_layout: bool,
+    pub(in crate::runtime) has_mount: bool,
+    pub(in crate::runtime) has_key_up: bool,
+    pub(in crate::runtime) has_any_press: bool,
+    pub(in crate::runtime) has_link_hover: bool,
+    pub(in crate::runtime) has_link_help: bool,
+    pub(in crate::runtime) has_icon_help: bool,
+    pub(in crate::runtime) has_pointer_lock: bool,
+    pub(in crate::runtime) has_hover_alone: bool,
+    pub(in crate::runtime) has_hover_share: bool,
+    pub(in crate::runtime) has_hover_change: bool,
+    pub(in crate::runtime) has_group_motion: bool,
+    pub(in crate::runtime) has_hover_or_press_visuals: bool,
+    pub(in crate::runtime) has_live_pixels: bool,
+    pub(in crate::runtime) node_index: NodeIndex,
+    /// The node ids the last build indexed its scratch by.
+    pub(in crate::runtime) built_ids: Vec<NodeId>,
+    /// Bumped whenever `nodes` may be replaced or renumbered, and its value at the last build:
+    /// equal, `built_ids` still names `nodes` without comparing them.
+    nodes_gen: u64,
+    built_nodes_gen: u64,
+    /// The last commit's node buffer, emptied, for the next flatten to fill: an app of a few
+    /// thousand elements otherwise maps and faults in megabytes every commit.
+    pub(in crate::runtime) spare_nodes: Vec<Node>,
+    pub(in crate::runtime) next_id: u64,
+    /// The node index the app's view returned when the playground is attached.
+    app_root: usize,
+    pub(in crate::runtime) path_ids: HashMap<String, NodeId>,
+    /// Pictures whose image changed shape since the last commit, which lays them out at once.
+    pub(in crate::runtime) aspect_snap: Vec<NodeId>,
+    /// `inh_scratch` and `row_dy` index `nodes`: no commit since the last build.
+    pub(in crate::runtime) built: bool,
+    /// Whether this runtime has an attached playground (`hooks.playground.is_some()`).
+    pub(crate) has_playground: bool,
+    pub(in crate::runtime) exit_mask: exit_mask::Mask,
+    pub(in crate::runtime) key_index: key_index::KeyIndex,
+    /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
+    pub(in crate::runtime) fade_stops: [f32; 2],
+    /// Incremented on each `build()`, for invalidating cached hover snapshots.
+    pub(in crate::runtime) build_gen: u64,
+    /// The nodes each frame's scans visit (`node_lists.rs`).
+    pub(in crate::runtime) lists: super::super::node_lists::KeptLists,
+}
+
+impl TreeState {
+    // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
+    // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
+    #[inline]
+    pub(in crate::runtime) fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            has_sticky: false,
+            has_dissolve: false,
+            has_raise: false,
+            has_paint_order: false,
+            has_above: false,
+            has_cache: false,
+            has_pixel_aspect: false,
+            has_drawn_layout: false,
+            has_mount: false,
+            has_key_up: false,
+            has_any_press: false,
+            has_link_hover: false,
+            has_link_help: false,
+            has_icon_help: false,
+            has_pointer_lock: false,
+            has_hover_alone: false,
+            has_hover_share: false,
+            has_hover_change: false,
+            has_group_motion: false,
+            has_hover_or_press_visuals: false,
+            has_live_pixels: false,
+            built: false,
+            has_playground: false,
+            node_index: NodeIndex::default(),
+            path_ids: HashMap::default(),
+            spare_nodes: Vec::new(),
+            built_ids: Vec::new(),
+            nodes_gen: 0,
+            built_nodes_gen: u64::MAX,
+            aspect_snap: Vec::new(),
+            next_id: 1,
+            app_root: 0,
+            exit_mask: Default::default(),
+            key_index: Default::default(),
+            fade_stops: [0.0; 2],
+            build_gen: 0,
+            lists: Default::default(),
+        }
+    }
+
+    /// Whether any node in the tree is `El::sticky_top` or `El::sticky_bottom`.
+    #[inline]
+    pub(crate) fn has_sticky(&self) -> bool { self.has_sticky }
+    #[inline]
+    pub(in crate::runtime) fn has_drawn_layout(&self) -> bool { self.has_drawn_layout }
+    #[inline]
+    pub(in crate::runtime) fn is_built(&self) -> bool { self.built }
+    /// Marks this tree as hosting a live playground so [`Self::app_root`] tracks the story root.
+    #[inline]
+    pub(in crate::runtime) fn attach_playground(&mut self) { self.has_playground = true }
+
+    /// The node the app's view returned: the first, or with the playground attached, the one
+    /// above its bar or on its stage. Root handlers (window focus, paste, file drops) are there.
+    #[inline]
+    pub(crate) fn app_root(&self) -> usize {
+        if self.has_playground { self.app_root } else { self.view_root() }
+    }
+
+    /// The node the view returned: the first, or the first inside the frame that holds the
+    /// Windows caption buttons over it (`titlebar::frame`).
+    #[inline]
+    fn view_root(&self) -> usize {
+        usize::from(self.nodes.first().is_some_and(|n| n.key.as_deref() == Some(crate::titlebar::FRAME_KEY)))
+    }
+
+    pub(in crate::runtime) fn find_app_root(&mut self) {
+        let view_root = self.view_root();
+        if !self.has_playground { self.app_root = view_root; return; }
+        // A scrolling stage holds the root in a margin.
+        let margin = |k: Option<&str>| k == Some("playground-margin");
+        let wraps = |k: &str| k == "playground-closed" || margin(Some(k)) || crate::playground::is_stage(k);
+        let nodes = &self.nodes;
+        self.app_root = nodes.iter().position(|n| !margin(n.key.as_deref()) && n.parent.is_some_and(|p| nodes[p].key.as_deref().is_some_and(wraps))).unwrap_or(view_root);
+    }
+
+    /// The kept key index, when `nodes` are the current nodes as of `commit`.
+    #[inline]
+    pub(in crate::runtime) fn key_index_for(&self, nodes: &[Node], commit: u64) -> Option<&key_index::KeyIndex> {
+        self.key_index.get(nodes, commit)
+    }
+
+    /// Prepares the key index for `self.nodes` as of `commit` when `lookups` warrants it.
+    #[inline]
+    pub(in crate::runtime) fn prepare_key_index(&mut self, commit: u64, lookups: usize) {
+        self.key_index.prepare(&self.nodes, commit, lookups);
+    }
+
+    /// `self.nodes` changed without a commit: kept per-node answers no longer hold.
+    #[inline]
+    pub(in crate::runtime) fn nodes_replaced(&mut self) {
+        self.nodes_changed();
+        self.key_index.forget();
+        self.exit_mask.forget();
+        self.lists.forget();
+    }
+
+    /// `nodes` may be replaced or their ids renumbered.
+    #[inline]
+    pub(in crate::runtime) fn nodes_changed(&mut self) { self.nodes_gen = self.nodes_gen.wrapping_add(1); }
+    /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
+    #[inline]
+    pub(in crate::runtime) fn nodes_gen(&self) -> u64 { self.nodes_gen }
+
+    /// Whether `nodes` are the nodes the last build indexed its scratch by.
+    #[inline]
+    pub(in crate::runtime) fn built_matches(&self) -> bool {
+        let same = || self.nodes.iter().map(|n| n.id).eq(self.built_ids.iter().copied());
+        if self.nodes_gen == self.built_nodes_gen {
+            debug_assert!(same(), "nodes changed since the build without `nodes_changed`");
+            return true;
+        }
+        same()
+    }
+
+    /// A build indexed its scratch by `nodes`.
+    #[inline]
+    pub(in crate::runtime) fn note_built(&mut self) {
+        if self.nodes_gen == self.built_nodes_gen { return; }
+        self.built_ids.clear();
+        self.built_ids.extend(self.nodes.iter().map(|n| n.id));
+        self.built_nodes_gen = self.nodes_gen;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn index_of_id(&self, id: NodeId) -> Option<usize> { self.node_index.get(&id).copied() }
+    #[inline]
+    pub(in crate::runtime) fn node_by_id(&self, id: NodeId) -> Option<&Node> { self.nodes.get(*self.node_index.get(&id)?) }
+    #[inline]
+    pub(in crate::runtime) fn id_of_path(&self, path: &str) -> Option<NodeId> { self.path_ids.get(path).copied() }
+
+    /// Current node index for `path`, verified against `self.nodes` so stale ids return `None`.
+    #[inline]
+    pub(in crate::runtime) fn index_of_path(&self, path: &str) -> Option<usize> {
+        self.path_ids.get(path).and_then(|id| self.node_index.get(id)).copied().filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path))
+    }
+
+    /// Whether node `i` is `ancestor` or a descendant of `ancestor`.
+    #[inline]
+    pub(in crate::runtime) fn is_descendant(&self, i: usize, ancestor: usize) -> bool {
+        std::iter::successors(Some(i), |&p| self.nodes[p].parent).any(|p| p == ancestor)
+    }
+
+    /// Whether node `i` or an ancestor has a key `is` takes.
+    #[inline]
+    pub(in crate::runtime) fn under(&self, i: usize, is: impl Fn(&str) -> bool) -> bool {
+        std::iter::successors(Some(i), |&j| self.nodes[j].parent).any(|j| self.nodes[j].key.as_deref().is_some_and(&is))
+    }
+
+    /// The path of the element keyed `key`.
+    #[inline]
+    pub(in crate::runtime) fn key_path(&self, key: &str) -> Option<String> {
+        self.nodes.iter().find(|n| n.key.as_deref() == Some(key)).map(|n| n.path.clone())
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn selects_index(&self, selector: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| crate::flight::selects(selector, &n.path, n.key.as_deref()))
+    }
+
+    /// Index of the last node inside `root`'s contiguous pre-order subtree (`root` if leaf).
+    #[inline]
+    pub(in crate::runtime) fn subtree_end(&self, root: usize) -> usize {
+        (root + 1..self.nodes.len()).take_while(|&j| self.is_descendant(j, root)).last().unwrap_or(root)
+    }
+
+    /// Direct child of `parent` before `end` whose path equals `path`.
+    #[inline]
+    pub(in crate::runtime) fn direct_child_by_path(&self, parent: usize, end: usize, path: &str) -> Option<usize> {
+        (parent + 1..end).find(|&j| self.nodes[j].parent == Some(parent) && self.nodes[j].path == path)
+    }
+}
