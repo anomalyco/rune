@@ -1,19 +1,100 @@
-//! Host-testable lifetime gate and reentrant event pump for `RuneView`.
+//! Host-testable lifetime gate, reentrant event pump, UIKit lifecycle notification names,
+//! and Dynamic Type `UIContentSizeCategory` mapping for `RuneView`.
 //!
 //! Compiled on iOS and on every host test target so cross-thread wake liveness, monotonic
-//! teardown phases (`Live -> Destroying -> Deallocating`), and FIFO reentrant event deferral
+//! teardown phases (`Live -> Destroying -> Deallocating`), FIFO reentrant event deferral
 //! (for `rune_ios_view_destroy` or `didMoveToWindow` firing inside an active frame or focus
-//! callback) are verified off-device.
+//! callback), Dynamic Type scaling across every `UIContentSizeCategory` size, and lifecycle
+//! notification decoding are verified off-device.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::platform::text_scale;
 
 use super::machine::Event;
 
 const PHASE_LIVE: u8 = 0;
 const PHASE_DESTROYING: u8 = 1;
 const PHASE_DEALLOCATING: u8 = 2;
+
+/// Default iOS Dynamic Type scale factor (`UIContentSizeCategoryLarge`, 17 pt body).
+pub(crate) const DEFAULT_TEXT_SCALE: f32 = text_scale::DEFAULT;
+
+/// `UIApplicationWillResignActiveNotification`.
+pub(crate) const UI_APP_WILL_RESIGN_ACTIVE: &str = "UIApplicationWillResignActiveNotification";
+/// `UIApplicationDidBecomeActiveNotification`.
+pub(crate) const UI_APP_DID_BECOME_ACTIVE: &str = "UIApplicationDidBecomeActiveNotification";
+/// `UIApplicationDidEnterBackgroundNotification`.
+pub(crate) const UI_APP_DID_ENTER_BACKGROUND: &str = "UIApplicationDidEnterBackgroundNotification";
+/// `UIApplicationWillEnterForegroundNotification`.
+pub(crate) const UI_APP_WILL_ENTER_FOREGROUND: &str =
+    "UIApplicationWillEnterForegroundNotification";
+/// `UIApplicationWillTerminateNotification`.
+pub(crate) const UI_APP_WILL_TERMINATE: &str = "UIApplicationWillTerminateNotification";
+/// `UIApplicationDidReceiveMemoryWarningNotification`.
+pub(crate) const UI_APP_DID_RECEIVE_MEMORY_WARNING: &str =
+    "UIApplicationDidReceiveMemoryWarningNotification";
+/// `UIAccessibilityReduceMotionStatusDidChangeNotification`.
+pub(crate) const UI_A11Y_REDUCE_MOTION_CHANGED: &str =
+    "UIAccessibilityReduceMotionStatusDidChangeNotification";
+/// `UIContentSizeCategoryDidChangeNotification`.
+pub(crate) const UI_CONTENT_SIZE_CATEGORY_CHANGED: &str =
+    "UIContentSizeCategoryDidChangeNotification";
+
+/// Semantic UIKit system notification recognized by `RuneView`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleNotification {
+    WillResignActive,
+    DidBecomeActive,
+    DidEnterBackground,
+    WillEnterForeground,
+    WillTerminate,
+    DidReceiveMemoryWarning,
+    ReduceMotionChanged,
+    ContentSizeCategoryChanged,
+}
+
+/// All UIKit notification names observed by a live `RuneView`, paired with their decoded action.
+pub(crate) const OBSERVED_NOTIFICATIONS: &[(&str, LifecycleNotification)] = &[
+    (UI_APP_WILL_RESIGN_ACTIVE, LifecycleNotification::WillResignActive),
+    (UI_APP_DID_BECOME_ACTIVE, LifecycleNotification::DidBecomeActive),
+    (UI_APP_DID_ENTER_BACKGROUND, LifecycleNotification::DidEnterBackground),
+    (UI_APP_WILL_ENTER_FOREGROUND, LifecycleNotification::WillEnterForeground),
+    (UI_APP_WILL_TERMINATE, LifecycleNotification::WillTerminate),
+    (UI_APP_DID_RECEIVE_MEMORY_WARNING, LifecycleNotification::DidReceiveMemoryWarning),
+    (UI_A11Y_REDUCE_MOTION_CHANGED, LifecycleNotification::ReduceMotionChanged),
+    (UI_CONTENT_SIZE_CATEGORY_CHANGED, LifecycleNotification::ContentSizeCategoryChanged),
+];
+
+/// Decodes a UIKit `NSNotificationName` string into a [`LifecycleNotification`].
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) fn notification_from_name(name: &str) -> Option<LifecycleNotification> {
+    OBSERVED_NOTIFICATIONS
+        .iter()
+        .find_map(|&(observed, kind)| (observed == name).then_some(kind))
+}
+
+/// Maps an iOS `UIContentSizeCategory` string (both raw `UICTContentSizeCategory*` runtime
+/// values and symbolic `UIContentSizeCategory*` names) to a sanitized Dynamic Type text scale
+/// relative to Apple's default 17 pt `Large` body size (`1.0`).
+///
+/// Returns `None` for `UIContentSizeCategoryUnspecified` / `UICTContentSizeCategoryUnspecified`
+/// and unrecognized strings so callers can fall back to `UIFont` body size or keep the current
+/// scale.
+#[inline]
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) fn content_size_category_to_text_scale(category: &str) -> Option<f32> {
+    text_scale::from_ios_category(category)
+}
+
+/// Sanitizes an iOS Dynamic Type text scale factor, clamping positive finite values into
+/// `text_scale::MIN..=text_scale::MAX` and falling back to `1.0` for invalid values.
+#[inline]
+pub(crate) fn sanitize_text_scale(scale: f32) -> f32 {
+    text_scale::sanitize(scale).unwrap_or(DEFAULT_TEXT_SCALE)
+}
 
 /// Monotonic atomic lifecycle gate shared across threads for one `RuneView`.
 ///

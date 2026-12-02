@@ -287,6 +287,15 @@ impl<S: 'static> Runtime<S> {
     }
     #[inline(always)]
     pub fn scroll_at_bottom(&self, key: &str) -> Option<bool> { self.core().scroll_at_bottom(key) }
+    /// Scrolls the focused element's enclosing vertical scroll container (or, when no focused
+    /// ancestor is scrolled down, the largest visible scrolled-down vertical scroll container)
+    /// back to `y = 0`, gliding smoothly unless reduced motion is active (such as an iOS
+    /// status-bar tap). Returns `true` when a container moved or started gliding.
+    #[inline(always)]
+    pub fn scroll_to_top(&mut self) -> bool {
+        let (core, mut app) = self.split_mut();
+        core.scroll_to_top(&mut app)
+    }
 
     // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
 

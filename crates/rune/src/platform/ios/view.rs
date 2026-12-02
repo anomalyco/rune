@@ -21,9 +21,7 @@ use crate::platform::main_queue;
 use crate::runtime::Waker;
 use crate::tooling::AppSpec;
 
-use super::display_link::{
-    DisplayLink, WakeSlot, register_lifecycle_observers, remove_lifecycle_observers,
-};
+use super::display_link::{DisplayLink, WakeSlot};
 use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::{self, EditAction};
 use super::insets;
@@ -31,6 +29,10 @@ use super::lifecycle::EventPump;
 use super::machine::{self, Effect, Event, State};
 use super::presses;
 use super::touch;
+
+mod lifecycle;
+mod tint;
+mod top;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {}
@@ -60,6 +62,7 @@ struct ViewInner {
     waker: Waker,
     display_link: DisplayLink,
     observers: Vec<Retained<AnyObject>>,
+    scroll_top: top::ScrollToTopSentinel,
 }
 
 struct ViewCell {
@@ -102,6 +105,10 @@ fn rune_view_class() -> &'static AnyClass {
             builder.add_method(
                 sel!(traitCollectionDidChange:),
                 trait_collection_did_change as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(tintColorDidChange),
+                tint::tint_color_did_change as extern "C" fn(*mut AnyObject, Sel),
             );
             builder.add_method(
                 sel!(touchesBegan:withEvent:),
@@ -308,11 +315,14 @@ unsafe fn run_event(
     let mut queue = VecDeque::from([initial]);
     while let Some(ev) = queue.pop_front() {
         if matches!(ev, Event::Destroy) {
-            // Clear the wake gate and detach notification observers BEFORE running touch-cancel,
+            // Clear the wake gate and detach observers and sentinel BEFORE running touch-cancel,
             // surface-detach, or shutdown callbacks so none can re-enter a tearing-down view.
             slot.mark_destroying();
-            // SAFETY: main-thread teardown of `NSNotificationCenter` observer tokens.
-            unsafe { remove_lifecycle_observers(&mut inner.observers) };
+            // SAFETY: main-thread teardown of `NSNotificationCenter` observers and sentinel.
+            unsafe {
+                lifecycle::remove_observers(&mut inner.observers);
+                inner.scroll_top.teardown();
+            }
         }
         let effects = machine::step(&mut inner.state, ev);
         for effect in effects {
@@ -345,8 +355,27 @@ unsafe fn run_event(
                 }
                 Effect::DetachSurface => inner.app.detach_layer(),
                 Effect::SetDark(dark) => inner.app.set_dark(dark),
+                Effect::SetAccent(accent) => inner.app.set_accent(accent),
+                Effect::SetReduceMotion(reduced) => inner.app.set_reduced_motion(reduced),
+                Effect::SetTextScale(scale) => inner.app.set_text_scale(scale),
                 Effect::SetSafeArea(insets) => inner.app.set_safe_area(insets),
                 Effect::SetKeyboardInset(points) => inner.app.set_keyboard_inset(points),
+                Effect::SetVisible(visible) => inner.app.set_visible(visible),
+                Effect::SetActive(active) => inner.app.set_active(active),
+                Effect::TrimMemory {
+                    all,
+                    memory_warning,
+                } => {
+                    if inner.app.trim_memory(all, memory_warning) && inner.state.can_draw() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
+                Effect::ScrollToTop => {
+                    if inner.app.scroll_to_top() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
+                Effect::WillTerminate => inner.app.will_terminate(),
                 Effect::Touch {
                     id,
                     phase,
@@ -394,10 +423,11 @@ unsafe fn run_event(
                 }
                 Effect::Shutdown => {
                     slot.mark_destroying();
-                    // SAFETY: main-thread teardown of QuartzCore link and notification observers.
+                    // SAFETY: main-thread teardown of QuartzCore link, sentinel, and observers.
                     unsafe {
                         inner.display_link.invalidate();
-                        remove_lifecycle_observers(&mut inner.observers);
+                        inner.scroll_top.teardown();
+                        lifecycle::remove_observers(&mut inner.observers);
                     }
                     inner.app.shutdown();
                 }
@@ -422,6 +452,13 @@ extern "C" fn layout_subviews(this: *mut AnyObject, _cmd: Sel) {
             return;
         };
         let (viewport, scale) = read_view_geometry(&*view);
+        let cell = cell_ptr(&*view);
+        if !cell.is_null()
+            && let Ok(guard) = (*cell).inner.try_borrow()
+            && let Some(inner) = guard.as_ref()
+        {
+            inner.scroll_top.sync_width(viewport.0);
+        }
         step_view_retained(&view, Event::LayoutChanged { viewport, scale });
         let safe_area = read_view_safe_area(&*view);
         step_view_retained(&view, Event::SafeAreaChanged(safe_area));
@@ -445,6 +482,7 @@ extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
         if window.is_null() {
             step_view_retained(&view, Event::WindowDetached);
         } else {
+            lifecycle::sync_system_preferences(&view);
             let (viewport, scale) = read_view_geometry(&*view);
             let safe_area = read_view_safe_area(&*view);
             let dark = read_view_dark(&*view).unwrap_or(true);
@@ -500,6 +538,10 @@ extern "C" fn trait_collection_did_change(
         if let Some(dark) = read_view_dark(&*view) {
             step_view_retained(&view, Event::TraitDarkChanged(dark));
         }
+        let text_scale = lifecycle::read_view_text_scale(&*view);
+        step_view_retained(&view, Event::TextScaleChanged(text_scale));
+        let accent = tint::read_view_accent(&*view);
+        step_view_retained(&view, Event::TintChanged(accent));
     }
 }
 
@@ -677,7 +719,10 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     });
     app.connect_waker(waker.clone());
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
-    let observers = unsafe { register_lifecycle_observers(Arc::clone(&slot)) };
+    let observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
+    let scroll_top = unsafe {
+        top::ScrollToTopSentinel::attach(&*view, Arc::clone(&slot), frame.size.width as f32)
+    };
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
         pump: EventPump::new(),
@@ -687,6 +732,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             waker,
             display_link: DisplayLink::default(),
             observers,
+            scroll_top,
         })),
     }));
     // SAFETY: `view_ptr` is the exclusively-owned, freshly initialized `RuneView`.
@@ -772,6 +818,24 @@ pub(super) unsafe fn dispatch_keyboard_inset(view: *mut c_void, points: f32) {
     }
     // SAFETY: main-thread call on a live `RuneView`.
     unsafe { step_view(view.cast::<AnyObject>(), Event::KeyboardInsetChanged(points)) };
+}
+
+/// Forwards a memory warning into a `RuneView` (must be called on the main thread).
+pub(super) unsafe fn dispatch_memory_warning(view: *mut c_void) {
+    if view.is_null() || MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: main-thread call on a live `RuneView`.
+    unsafe { step_view(view.cast::<AnyObject>(), Event::MemoryWarning) };
+}
+
+/// Triggers a status-bar-style scroll-to-top on a `RuneView` (must be called on the main thread).
+pub(super) unsafe fn dispatch_scroll_to_top(view: *mut c_void) {
+    if view.is_null() || MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: main-thread call on a live `RuneView`.
+    unsafe { step_view(view.cast::<AnyObject>(), Event::ScrollToTop) };
 }
 
 /// Tears down and releases a retained `RuneView *` returned by [`view`] / [`view_app`].

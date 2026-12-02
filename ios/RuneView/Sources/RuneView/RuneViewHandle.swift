@@ -53,5 +53,21 @@ public final class RuneViewHandle: @unchecked Sendable {
         let raw = Unmanaged.passUnretained(view).toOpaque()
         rune_ios_view_set_keyboard_inset(raw, clamped)
     }
+
+    /// Forwards a UIKit memory warning to trim Rune caches and invoke app memory-warning hooks.
+    @MainActor
+    public func memoryWarning() {
+        guard let view else { return }
+        let raw = Unmanaged.passUnretained(view).toOpaque()
+        rune_ios_view_memory_warning(raw)
+    }
+
+    /// Triggers a status-bar-style scroll-to-top on the focused or primary scrollable list.
+    @MainActor
+    public func scrollToTop() {
+        guard let view else { return }
+        let raw = Unmanaged.passUnretained(view).toOpaque()
+        rune_ios_view_scroll_to_top(raw)
+    }
 }
 #endif

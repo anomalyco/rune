@@ -1,17 +1,14 @@
-//! `CADisplayLink` pacing handle and `UIApplication` foreground/background notification
-//! observers for `RuneView`.
+//! `CADisplayLink` pacing handle and zeroing-weak `WakeSlot` liveness guard for `RuneView`.
 
 #![allow(unsafe_code)]
 
-use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use block2::RcBlock;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, NSObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_foundation::NSString;
 
 use crate::machine::Attempt;
@@ -50,7 +47,7 @@ unsafe impl Send for SendWeak {}
 unsafe impl Sync for SendWeak {}
 
 /// Thread-safe handle allowing background wakers, FFI wakes, timed main-queue callbacks,
-/// `CADisplayLink`, and notification observers to reach a live `RuneView` without ever
+/// `CADisplayLink`, delegates, and notification observers to reach a live `RuneView` without ever
 /// dereferencing a freed pointer or resurrecting a deallocating view.
 pub(super) struct WakeSlot {
     gate: ViewGate,
@@ -293,73 +290,3 @@ impl Drop for DisplayLink {
     }
 }
 
-/// Registers `UIApplication` foreground/background observers forwarding into `RuneView`.
-pub(super) unsafe fn register_lifecycle_observers(slot: Arc<WakeSlot>) -> Vec<Retained<AnyObject>> {
-    let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else {
-        return Vec::new();
-    };
-    // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton.
-    let center: Retained<AnyObject> = unsafe { msg_send![center_cls, defaultCenter] };
-    let pairs: &[(&str, Event)] = &[
-        ("UIApplicationDidEnterBackgroundNotification", Event::Backgrounded),
-        ("UIApplicationWillEnterForegroundNotification", Event::Foregrounded),
-        ("UIApplicationDidBecomeActiveNotification", Event::Foregrounded),
-    ];
-    let mut tokens = Vec::with_capacity(pairs.len());
-    for &(name, ref event) in pairs {
-        let slot_cb = Arc::clone(&slot);
-        let event = event.clone();
-        let block = RcBlock::new(move |_: *mut AnyObject| {
-            if MainThreadMarker::new().is_some() {
-                if let Some(view) = slot_cb.upgrade() {
-                    // SAFETY: UIKit delivers app lifecycle notifications on the main thread with a
-                    // strongly retained live `RuneView`.
-                    unsafe { step_view_retained(&view, event.clone()) };
-                }
-            } else if slot_cb.is_alive() {
-                let slot_main = Arc::clone(&slot_cb);
-                let event_main = event.clone();
-                main_queue::on_main(move || {
-                    if let Some(view) = slot_main.upgrade() {
-                        // SAFETY: main-queue dispatch with strongly retained live `RuneView`.
-                        unsafe { step_view_retained(&view, event_main) };
-                    }
-                });
-            }
-        });
-        let ns_name = NSString::from_str(name);
-        // SAFETY: `addObserverForName:object:queue:usingBlock:` returns a retained token we remove on teardown.
-        let token: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
-                &*center,
-                addObserverForName: &*ns_name,
-                object: ptr::null::<AnyObject>(),
-                queue: ptr::null::<AnyObject>(),
-                usingBlock: &*block
-            ]
-        };
-        if let Some(token) = token {
-            tokens.push(token);
-        }
-    }
-    tokens
-}
-
-/// Removes all notification tokens previously returned by [`register_lifecycle_observers`].
-pub(super) unsafe fn remove_lifecycle_observers(observers: &mut Vec<Retained<AnyObject>>) {
-    if observers.is_empty() {
-        return;
-    }
-    if let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") {
-        // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton.
-        let center: Retained<AnyObject> = unsafe { msg_send![center_cls, defaultCenter] };
-        for token in observers.drain(..) {
-            // SAFETY: each `token` was returned by `addObserverForName:object:queue:usingBlock:`.
-            unsafe {
-                let _: () = msg_send![&*center, removeObserver: &*token];
-            }
-        }
-    } else {
-        observers.clear();
-    }
-}

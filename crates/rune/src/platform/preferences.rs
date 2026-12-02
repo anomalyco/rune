@@ -542,7 +542,17 @@ pub(crate) fn read_increased_contrast_fallback() -> bool {
     unsafe { gnome_high_contrast().unwrap_or(false) }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(target_os = "ios")]
+pub(crate) fn reduced_motion() -> bool {
+    #[link(name = "UIKit", kind = "framework")]
+    unsafe extern "C" {
+        fn UIAccessibilityIsReduceMotionEnabled() -> objc2::runtime::Bool;
+    }
+    // SAFETY: `UIAccessibilityIsReduceMotionEnabled` is a standard UIKit C function taking no arguments.
+    unsafe { UIAccessibilityIsReduceMotionEnabled().as_bool() }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
 pub(crate) fn reduced_motion() -> bool { false }
 
 /// `RUNE_INCREASE_CONTRAST=1`: [`increased_contrast_with`] on, for captures and checks.

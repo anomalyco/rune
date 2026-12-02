@@ -1,5 +1,5 @@
-use crate::TouchPhase;
 use crate::machine::Attempt;
+use crate::{Color, SystemAccent, TouchPhase};
 
 use super::machine::{self, Effect, Event, LinkState, State, Surface};
 use super::touch::{
@@ -28,8 +28,13 @@ fn attach_starts_display_link_and_idle_frame_stops_it_for_zero_cpu_rest() {
         vec![
             Effect::AttachSurface { viewport: (393.0, 852.0), scale: 3.0 },
             Effect::SetDark(true),
+            Effect::SetAccent(SystemAccent::DEFAULT),
+            Effect::SetReduceMotion(false),
+            Effect::SetTextScale(1.0),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(0.0),
+            Effect::SetVisible(true),
+            Effect::SetActive(true),
             Effect::StartDisplayLink,
         ]
     );
@@ -52,7 +57,7 @@ fn attach_starts_display_link_and_idle_frame_stops_it_for_zero_cpu_rest() {
 }
 
 #[test]
-fn background_stops_display_link_cancels_touches_and_foreground_resumes() {
+fn background_stops_display_link_cancels_touches_trims_memory_and_foreground_resumes() {
     let mut s = State::default();
     let _ = collect(
         &mut s,
@@ -74,7 +79,7 @@ fn background_stops_display_link_cancels_touches_and_foreground_resumes() {
         },
     );
 
-    // Entering background MUST cancel active touches and stop CADisplayLink before Metal forbids drawables.
+    // Entering background MUST cancel active touches, stop CADisplayLink, notify hooks, and trim caches.
     let bg = collect(&mut s, Event::Backgrounded);
     assert_eq!(
         bg,
@@ -87,19 +92,162 @@ fn background_stops_display_link_cancels_touches_and_foreground_resumes() {
                 time_secs: 0.0,
             },
             Effect::StopDisplayLink,
+            Effect::SetActive(false),
+            Effect::SetVisible(false),
+            Effect::TrimMemory {
+                all: true,
+                memory_warning: false,
+            },
         ]
     );
     assert!(!s.can_draw());
     assert_eq!(s.link, LinkState::Stopped);
 
-    // A stray display-link tick or wake while backgrounded must never draw or start the link.
+    // A stray display-link tick, wake, or scroll-to-top while backgrounded must never draw or start the link.
     assert!(collect(&mut s, Event::DisplayLinkTick).is_empty());
     assert!(collect(&mut s, Event::Wake).is_empty());
+    assert!(collect(&mut s, Event::ScrollToTop).is_empty());
     assert_eq!(s.link, LinkState::Stopped);
 
-    // Returning to foreground starts the display link again because a wake was pending.
-    assert_eq!(collect(&mut s, Event::Foregrounded), vec![Effect::StartDisplayLink]);
+    // Returning to foreground restores visibility and starts the display link again.
+    assert_eq!(
+        collect(&mut s, Event::Foregrounded),
+        vec![Effect::SetVisible(true), Effect::StartDisplayLink]
+    );
     assert_eq!(s.link, LinkState::Running);
+
+    // Becoming active restores focus without restarting an already running link.
+    assert_eq!(collect(&mut s, Event::BecomeActive), vec![Effect::SetActive(true)]);
+}
+
+#[test]
+fn resign_active_and_become_active_toggle_focus_without_stopping_foreground_link() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert!(s.active);
+
+    assert_eq!(collect(&mut s, Event::ResignActive), vec![Effect::SetActive(false)]);
+    assert!(!s.active);
+    assert!(s.can_draw());
+    assert!(collect(&mut s, Event::ResignActive).is_empty());
+
+    assert_eq!(collect(&mut s, Event::BecomeActive), vec![Effect::SetActive(true)]);
+    assert!(s.active);
+    assert!(collect(&mut s, Event::BecomeActive).is_empty());
+}
+
+#[test]
+fn memory_warning_trims_caches_in_foreground_and_background_without_starting_background_link() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    assert_eq!(
+        collect(&mut s, Event::MemoryWarning),
+        vec![Effect::TrimMemory {
+            all: true,
+            memory_warning: true,
+        }]
+    );
+
+    let _ = collect(&mut s, Event::Backgrounded);
+    assert_eq!(
+        collect(&mut s, Event::MemoryWarning),
+        vec![Effect::TrimMemory {
+            all: true,
+            memory_warning: true,
+        }]
+    );
+    assert_eq!(s.link, LinkState::Stopped);
+}
+
+#[test]
+fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_after() {
+    let mut s = State::default();
+    let purple = SystemAccent::new(
+        Color { r: 0.6, g: 0.2, b: 0.9, a: 1.0 },
+        Color { r: 0.7, g: 0.3, b: 1.0, a: 1.0 },
+    );
+
+    // Events arriving before WindowAttached update state without emitting premature effects.
+    assert!(collect(&mut s, Event::TintChanged(purple)).is_empty());
+    assert!(collect(&mut s, Event::ReduceMotionChanged(true)).is_empty());
+    assert!(collect(&mut s, Event::TextScaleChanged(1.5)).is_empty());
+
+    let fx = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert!(fx.contains(&Effect::SetAccent(purple)));
+    assert!(fx.contains(&Effect::SetReduceMotion(true)));
+    assert!(fx.contains(&Effect::SetTextScale(1.5)));
+
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // Repeating identical values is a no-op.
+    assert!(collect(&mut s, Event::TintChanged(purple)).is_empty());
+    assert!(collect(&mut s, Event::ReduceMotionChanged(true)).is_empty());
+    assert!(collect(&mut s, Event::TextScaleChanged(1.5)).is_empty());
+
+    // Changing any preference updates and wakes the display link.
+    assert_eq!(
+        collect(&mut s, Event::ReduceMotionChanged(false)),
+        vec![Effect::SetReduceMotion(false), Effect::StartDisplayLink]
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    assert_eq!(
+        collect(&mut s, Event::TextScaleChanged(2.0)),
+        vec![Effect::SetTextScale(2.0), Effect::StartDisplayLink]
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    assert_eq!(
+        collect(&mut s, Event::TintChanged(SystemAccent::DEFAULT)),
+        vec![Effect::SetAccent(SystemAccent::DEFAULT), Effect::StartDisplayLink]
+    );
+}
+
+#[test]
+fn scroll_to_top_emits_only_when_attached_and_foreground() {
+    let mut s = State::default();
+    assert!(collect(&mut s, Event::ScrollToTop).is_empty());
+
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert_eq!(collect(&mut s, Event::ScrollToTop), vec![Effect::ScrollToTop]);
+
+    let _ = collect(&mut s, Event::Backgrounded);
+    assert!(collect(&mut s, Event::ScrollToTop).is_empty());
 }
 
 #[test]
@@ -188,8 +336,13 @@ fn zero_bounds_on_attach_defers_surface_until_layout_subviews() {
         vec![
             Effect::AttachSurface { viewport: (393.0, 852.0), scale: 3.0 },
             Effect::SetDark(false),
+            Effect::SetAccent(SystemAccent::DEFAULT),
+            Effect::SetReduceMotion(false),
+            Effect::SetTextScale(1.0),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(0.0),
+            Effect::SetVisible(true),
+            Effect::SetActive(true),
             Effect::StartDisplayLink,
         ]
     );
@@ -364,7 +517,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
 }
 
 #[test]
-fn window_detach_and_destroy_tear_down_cleanly_and_become_terminal() {
+fn window_detach_terminate_and_destroy_tear_down_cleanly_and_become_terminal() {
     let mut s = State::default();
     let _ = collect(
         &mut s,
@@ -378,7 +531,7 @@ fn window_detach_and_destroy_tear_down_cleanly_and_become_terminal() {
 
     assert_eq!(
         collect(&mut s, Event::WindowDetached),
-        vec![Effect::StopDisplayLink, Effect::DetachSurface]
+        vec![Effect::StopDisplayLink, Effect::SetVisible(false), Effect::DetachSurface]
     );
     assert_eq!(s.surface, Surface::Detached);
     assert!(!s.window_attached);
@@ -395,6 +548,10 @@ fn window_detach_and_destroy_tear_down_cleanly_and_become_terminal() {
     );
     assert!(matches!(reattach.first(), Some(Effect::AttachSurface { .. })));
 
+    // WillTerminate fires once; Destroy afterwards does not duplicate WillTerminate.
+    assert_eq!(collect(&mut s, Event::WillTerminate), vec![Effect::WillTerminate]);
+    assert!(collect(&mut s, Event::WillTerminate).is_empty());
+
     // Destroy stops link, detaches surface, emits Shutdown, and ignores all later events.
     assert_eq!(
         collect(&mut s, Event::Destroy),
@@ -403,5 +560,6 @@ fn window_detach_and_destroy_tear_down_cleanly_and_become_terminal() {
     assert!(s.destroyed);
     assert!(collect(&mut s, Event::Wake).is_empty());
     assert!(collect(&mut s, Event::Foregrounded).is_empty());
+    assert!(collect(&mut s, Event::MemoryWarning).is_empty());
     assert!(collect(&mut s, Event::DisplayLinkTick).is_empty());
 }

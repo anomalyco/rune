@@ -4,11 +4,12 @@
 //! full-screen `UIWindow` hosting a `RuneView`), or embed a `RuneView` directly inside an
 //! existing UIKit / SwiftUI app via [`view`] / [`view_app`] and the C FFI hooks in `ffi`.
 //!
-//! The pure lifecycle state machine (`machine`), lifetime/reentrancy helpers (`lifecycle`),
-//! simulator fallback pacing watchdog (`pacing`), hardware keyboard mapper and repeat state
-//! machine (`keys`), touch tracker (`touch`), and inset/scale/style conversions (`insets`)
-//! compile on every test target so foreground/background Metal safety, idle `CADisplayLink`
-//! pausing, simulator 60 Hz fallback pacing, safe-area inset ordering, appearance switches,
+//! The pure lifecycle state machine (`machine`), lifetime/reentrancy and Dynamic Type helpers
+//! (`lifecycle`), simulator fallback pacing watchdog (`pacing`), hardware keyboard mapper and
+//! repeat state machine (`keys`), tint conversion (`tint`), touch tracker (`touch`), and
+//! inset/scale/style conversions (`insets`) compile on every test target so foreground/background
+//! Metal safety, idle `CADisplayLink` pausing, simulator 60 Hz fallback pacing, safe-area inset
+//! ordering, appearance/tint/accessibility switches, memory warnings, status-bar scroll-to-top,
 //! touch cancellation, wake-slot liveness, reentrant teardown, and hardware keyboard
 //! mapping/repeat are verified off-device too.
 
@@ -40,6 +41,11 @@ pub(crate) mod pacing;
 mod pacing_tests;
 #[cfg(target_os = "ios")]
 mod presses;
+#[cfg(test)]
+mod scroll_top_tests;
+pub(crate) mod tint;
+#[cfg(test)]
+mod tint_tests;
 pub(crate) mod touch;
 #[cfg(test)]
 mod touch_tests;

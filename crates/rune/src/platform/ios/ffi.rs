@@ -52,6 +52,29 @@ pub unsafe extern "C" fn rune_ios_view_set_keyboard_inset(view_ptr: *mut c_void,
     unsafe { view::dispatch_keyboard_inset(view_ptr, points) };
 }
 
+/// Forwards an OS memory warning (`didReceiveMemoryWarning`) to a `RuneView`, trimming image
+/// atlases, text/layout caches, and GPU scratch buffers and invoking app `on_rest` /
+/// `on_memory_warning` hooks. Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_memory_warning(view_ptr: *mut c_void) {
+    // SAFETY: caller upholds the main-thread pointer contract.
+    unsafe { view::dispatch_memory_warning(view_ptr) };
+}
+
+/// Triggers a status-bar-style scroll-to-top on the focused or primary vertical scrollable list in
+/// `view`. Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_scroll_to_top(view_ptr: *mut c_void) {
+    // SAFETY: caller upholds the main-thread pointer contract.
+    unsafe { view::dispatch_scroll_to_top(view_ptr) };
+}
+
 /// Tears down a `RuneView`'s display link and Metal surface and releases the owned +1 reference
 /// returned by [`crate::ios::view`] / [`crate::ios::view_app`]. Must be called on the main thread.
 ///
