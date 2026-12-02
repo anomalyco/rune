@@ -103,6 +103,7 @@ fn prepare_text(
             cold.line_widgets.clear();
             cold.line_fills.clear();
             cold.text_indent = 0.0;
+            cold.hanging_indent = crate::text::HangingIndent::None;
             cold.advance_in = None;
             cold.live = None;
         }
@@ -175,6 +176,7 @@ fn prepare_text(
         ^ (u64::from(t.wrap_anywhere) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
         ^ ((t.elide as u64) << 7)
         ^ if t.cold.text_indent == 0.0 { 0 } else { u64::from(t.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) }
+        ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
         ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
         ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
         ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets));

@@ -174,6 +174,8 @@ pub use layout::hash::shape_key;
 pub use layout::hash::text_hash;
 #[doc(hidden)]
 pub use layout::id::LayoutId;
+#[doc(hidden)]
+pub use layout::indent::HangingIndent;
 pub use layout::line_metrics::last_line_fill;
 pub use layout::line_metrics::layout_height;
 #[doc(hidden)]

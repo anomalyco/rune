@@ -111,10 +111,12 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, n
     if lines.iter().any(|l| l.break_reason() == BreakReason::Emergency) {
         return None;
     }
-    // `ShouldOptimize`: a last line shorter than a third of the line, with no break inside it.
+    let cont_px = lines[1].metrics().indent + (lines[1].metrics().inline_min_coord - lines[0].metrics().inline_min_coord).max(0.0);
+    // `ShouldOptimize`: a last line shorter than a third of its available line width, with no break inside it.
     let last = &lines[n - 1];
     let m = last.metrics();
-    if m.advance - m.hanging_advance >= max_width / 3.0 {
+    let last_room = (max_width - cont_px).max(0.0);
+    if last_room <= 0.0 || m.advance - m.hanging_advance >= last_room / 3.0 {
         return None;
     }
     // Nor when the last line holds an isolate (`unicode-bidi: isolate`, as Desktop sets on inline
@@ -181,15 +183,16 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, n
     let orphan = cands.len() - 2;
     cands[orphan].penalty += ORPHANS_PENALTY;
     let width = css(max_width);
-    let first_indent = if first == 0 { css(lines[0].metrics().indent) } else { 0.0 };
-    if first_indent >= width {
+    let cont_indent = css(cont_px);
+    let first_indent = if first == 0 { css(lines[0].metrics().indent) } else { cont_indent };
+    if first_indent >= width || cont_indent >= width {
         return None;
     }
     let fit = width + EPSILON;
     // `SetupParameters` for unjustified text: twice the width times the font size per hyphen, and
     // twice that per line.
     let line_penalty = width * font_size * 4.0;
-    let breaks = optimal(&cands, fit, first_indent, line_penalty);
+    let breaks = optimal(&cands, fit, first_indent, cont_indent, line_penalty);
     if breaks.len() != window.len() {
         return None;
     }
@@ -209,15 +212,16 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, n
 }
 
 /// `ComputeScores` and `ComputeBreakPoints`: the candidates the lines end at, in order.
-fn optimal(cands: &[Candidate], fit: f32, first_indent: f32, line_penalty: f32) -> Vec<usize> {
+fn optimal(cands: &[Candidate], fit: f32, first_indent: f32, cont_indent: f32, line_penalty: f32) -> Vec<usize> {
     // (score, the candidate the line starts at, lines so far)
     let mut scores: Vec<(f32, usize, usize)> = vec![(0.0, 0, 0)];
     let mut active = 1;
+    let cont_fit = fit - cont_indent;
     for end in 1..cands.len() {
         let last = end == cands.len() - 1;
         let (mut best, mut best_prev, mut best_hope) = (f32::MAX, 0, 0.0f32);
         // Line 0 may have a different available width (`fit - first_indent`) than continuation
-        // lines (`fit`), so score start 0 directly without letting it advance `active`/`best_hope`.
+        // lines (`fit - cont_indent`), so score start 0 directly without letting it advance `active`/`best_hope`.
         {
             let delta = (fit - first_indent) - cands[end].if_break;
             let (width_score, extra) = if delta < 0.0 {
@@ -233,7 +237,7 @@ fn optimal(cands: &[Candidate], fit: f32, first_indent: f32, line_penalty: f32) 
                 best_prev = 0;
             }
         }
-        let start_edge = cands[end].if_break - fit;
+        let start_edge = cands[end].if_break - cont_fit;
         let mut start = active;
         while start < end {
             let cur = start;

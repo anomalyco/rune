@@ -355,7 +355,15 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         crate::el::Align::Center => d.push(("align-content", "center".into())),
         crate::el::Align::End => d.push(("align-content", "end".into())),
     }
-    if spec.cold.text_indent != 0.0 { d.push(("text-indent", px(spec.cold.text_indent))); }
+    if spec.cold.text_indent != 0.0 {
+        d.push(("text-indent", px(spec.cold.text_indent)));
+    } else {
+        match spec.cold.hanging_indent {
+            crate::text::HangingIndent::None => {}
+            crate::text::HangingIndent::Points(pt) => d.push(("text-indent", format!("{} hanging each-line", px(pt)))),
+            crate::text::HangingIndent::Chars(n) => d.push(("text-indent", format!("{n}ch hanging each-line"))),
+        }
+    }
     if let Some(grad) = spec.cold.text_gradient.as_deref().filter(|g| !g.is_empty()) {
         let stops: Vec<String> = grad.stops().iter().map(|&(t, c)| format!("{} {}%", color(c), num(t * 100.0))).collect();
         d.push(("background-image", format!("linear-gradient({}deg,{})", num(grad.angle().to_degrees()), stops.join(","))));

@@ -1,0 +1,1 @@
+- Add `El::hanging_indent`, `El::set_hanging_indent`, `El::hanging_indent_chars`, and `El::set_hanging_indent_chars` to indent every wrapped continuation line (in points or by the shaped width of each paragraph's first N characters) across multi-paragraph LTR and RTL selectable text, `by_line`, `dir_by_paragraph`, `max_lines`, accessibility runs, and CSS export (#3322).

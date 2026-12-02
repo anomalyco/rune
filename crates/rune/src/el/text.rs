@@ -259,6 +259,81 @@ impl El {
         }
         self
     }
+    /// Indents every wrapped continuation line of a [`text`](crate::text()), [`rich`], or
+    /// [`text_input`] element by `points` from its inline-start edge while keeping line 0 and
+    /// every line after an explicit `\n` flush at the start edge (matching CSS Text Module Level 3
+    /// `text-indent: <length> hanging each-line`).
+    ///
+    /// Mirrors to the right edge in right-to-left text. Zero or negative values clear any hanging
+    /// indent (including [`El::hanging_indent_chars`]) without allocating cold text state on plain
+    /// text. Non-finite values are ignored.
+    ///
+    /// ```no_run
+    /// # use rune::text;
+    /// let logs = text("web    | GET /health 200 OK ...\napi    | POST /jobs 201 Created ...")
+    ///     .w(320.0)
+    ///     .wrap_anywhere()
+    ///     .selectable(true)
+    ///     .hanging_indent(64.0);
+    /// ```
+    #[inline]
+    pub fn hanging_indent(mut self, points: f32) -> Self {
+        self.set_hanging_indent(points);
+        self
+    }
+    /// [`El::hanging_indent`] in place.
+    #[inline]
+    pub fn set_hanging_indent(&mut self, points: f32) -> &mut Self {
+        if let Some(next) = crate::text::HangingIndent::points(points)
+            && let Some(t) = &mut self.text
+        {
+            if next.is_none() {
+                if let Some(cold) = t.cold.get_mut_if_some() {
+                    cold.hanging_indent = next;
+                }
+            } else if t.cold.hanging_indent != next {
+                t.cold.hanging_indent = next;
+            }
+        }
+        self
+    }
+    /// Indents every wrapped continuation line of each paragraph by the shaped advance of that
+    /// paragraph's first `chars` Unicode scalar values (for example a fixed-column log prefix such
+    /// as `"web    | "`), while keeping line 0 and every line after an explicit `\n` flush at the
+    /// inline-start edge.
+    ///
+    /// Mirrors to the right edge in right-to-left text and tracks the paragraph's own font, size,
+    /// spans, and display scale. Passing `0` clears any hanging indent (including
+    /// [`El::hanging_indent`]) without allocating cold text state on plain text.
+    ///
+    /// ```no_run
+    /// # use rune::text;
+    /// let logs = text("web    | GET /health 200 OK ...\napi    | POST /jobs 201 Created ...")
+    ///     .w(320.0)
+    ///     .wrap_anywhere()
+    ///     .selectable(true)
+    ///     .hanging_indent_chars(9);
+    /// ```
+    #[inline]
+    pub fn hanging_indent_chars(mut self, chars: usize) -> Self {
+        self.set_hanging_indent_chars(chars);
+        self
+    }
+    /// [`El::hanging_indent_chars`] in place.
+    #[inline]
+    pub fn set_hanging_indent_chars(&mut self, chars: usize) -> &mut Self {
+        let next = crate::text::HangingIndent::chars(chars);
+        if let Some(t) = &mut self.text {
+            if next.is_none() {
+                if let Some(cold) = t.cold.get_mut_if_some() {
+                    cold.hanging_indent = next;
+                }
+            } else if t.cold.hanging_indent != next {
+                t.cold.hanging_indent = next;
+            }
+        }
+        self
+    }
     /// Outlines each glyph by `width` points outside its contour in `color`, drawn behind the
     /// glyph fills (matching CSS `paint-order: stroke fill`) so neighbouring glyphs never cover
     /// each other's fills and thin strokes stay crisp.

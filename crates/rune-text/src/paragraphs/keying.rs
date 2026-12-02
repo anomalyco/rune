@@ -119,7 +119,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             let fits = if near || has_span || words.is_empty() || printable == Some(false) || (spec.by_line && flow == Flow::Rtl) {
                 None
             } else if r.ascii.narrow(r.max_width) {
-                r.ascii.narrowest(words, floor)
+                spec.hanging_indent.is_none().then(|| r.ascii.narrowest(words, floor)).flatten()
             } else {
                 r.ascii.one_line(words, r.max_width, floor, printable == Some(true))
             };

@@ -493,6 +493,7 @@ fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
         line_widgets: &[],
         no_wrap_ranges: &[], span_styles: &[], element_features: &[],
         text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None,
         style,
         shape_key: None,
         wrap_anywhere: false,
