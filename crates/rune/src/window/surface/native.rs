@@ -91,6 +91,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drop_target: Option<crate::platform::wayland::drop::DropTarget>,
     /// Unwatched Wayland press/touch serial listener guard kept while `drag_out` is mounted or active.
     pub(in crate::window) drag_serial: Option<crate::platform::wayland::serial::wire::SerialGuard>,
+    /// Registers an X11 window for `DragItem::within_app` muting and origin-close drag cancel.
+    #[cfg(x11)]
+    pub(in crate::window) x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
     /// Per-surface Wayland behind-window blur controller, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.

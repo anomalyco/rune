@@ -1,0 +1,332 @@
+//! Cross-platform XDND v5 wire encoding, action atom mapping, and X11 MIME offer assembly.
+
+use crate::drag_out::{DragItem, DragOperation, DragOperations, DragOutcome};
+use crate::platform::wayland::drag_source::mime::{
+    MIME_TEXT_PLAIN, MIME_TEXT_UTF8, OfferedMime, offers_from_item,
+};
+
+/// Highest XDND protocol version spoken by Rune's X11 drag source.
+pub(crate) const XDND_VERSION: u32 = 5;
+
+/// X11 `UTF8_STRING` target name offered alongside `text/plain;charset=utf-8` for X11 apps.
+pub(crate) const TARGET_UTF8_STRING: &str = "UTF8_STRING";
+
+/// Interned X11 atom IDs required by an XDND v5 drag-out session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct XdndAtoms {
+    pub aware: u32,
+    pub selection: u32,
+    pub enter: u32,
+    pub position: u32,
+    pub status: u32,
+    pub type_list: u32,
+    pub action_list: u32,
+    pub action_description: u32,
+    pub drop: u32,
+    pub leave: u32,
+    pub finished: u32,
+    pub proxy: u32,
+    pub action_copy: u32,
+    pub action_move: u32,
+    pub action_link: u32,
+    pub action_ask: u32,
+    pub action_private: u32,
+    pub targets: u32,
+    pub timestamp: u32,
+    pub incr: u32,
+}
+
+/// XDND action atom abstraction independent of live X server atom numbering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum XdndAction {
+    #[default]
+    None,
+    Copy,
+    Move,
+    Link,
+    Ask,
+    Private,
+}
+
+impl XdndAction {
+    /// Converts this action to its interned X11 atom ID (`0` for `None`).
+    #[inline]
+    pub(crate) const fn to_atom(self, atoms: &XdndAtoms) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Copy => atoms.action_copy,
+            Self::Move => atoms.action_move,
+            Self::Link => atoms.action_link,
+            Self::Ask => atoms.action_ask,
+            Self::Private => atoms.action_private,
+        }
+    }
+
+    /// Decodes an X11 atom ID into an [`XdndAction`]. Unknown atoms map to `None`.
+    #[inline]
+    pub(crate) const fn from_atom(atom: u32, atoms: &XdndAtoms) -> Self {
+        if atom == 0 {
+            Self::None
+        } else if atom == atoms.action_copy {
+            Self::Copy
+        } else if atom == atoms.action_move {
+            Self::Move
+        } else if atom == atoms.action_link {
+            Self::Link
+        } else if atom == atoms.action_ask {
+            Self::Ask
+        } else if atom == atoms.action_private {
+            Self::Private
+        } else {
+            Self::None
+        }
+    }
+
+    /// Maps a Rune [`DragOperation`] to its XDND action.
+    #[inline]
+    pub(crate) const fn from_operation(op: DragOperation) -> Self {
+        match op {
+            DragOperation::Copy => Self::Copy,
+            DragOperation::Move => Self::Move,
+            DragOperation::Link => Self::Link,
+            DragOperation::Ask => Self::Ask,
+        }
+    }
+
+    /// Resolves the requested XDND action for the current keyboard modifiers among `offered`.
+    #[inline]
+    pub(crate) fn resolve_for_mods(offered: DragOperations, mods: crate::Mods) -> Self {
+        offered.resolve(mods).map_or(Self::None, Self::from_operation)
+    }
+
+    /// Builds the `XdndActionList` (`ATOM[]`) and NUL-separated `XdndActionDescription`
+    /// (`STRING`) properties placed on the source window for `XdndActionAsk` menus.
+    ///
+    /// If `offered` only contains `Ask` (no concrete operations), advertises `Copy`, `Move`,
+    /// and `Link` so targets such as Dolphin/Nautilus still present a valid action menu.
+    pub(crate) fn action_list(offered: DragOperations, atoms: &XdndAtoms) -> (Vec<u32>, Vec<u8>) {
+        let mut action_atoms = Vec::with_capacity(3);
+        let mut desc = Vec::new();
+        let concrete = offered.intersection(DragOperations::ALL);
+        let list = if concrete.is_empty() && offered.contains(DragOperation::Ask) {
+            DragOperations::ALL
+        } else {
+            concrete
+        };
+        if list.contains(DragOperation::Copy) {
+            action_atoms.push(atoms.action_copy);
+            desc.extend_from_slice(b"Copy\0");
+        }
+        if list.contains(DragOperation::Move) {
+            action_atoms.push(atoms.action_move);
+            desc.extend_from_slice(b"Move\0");
+        }
+        if list.contains(DragOperation::Link) {
+            action_atoms.push(atoms.action_link);
+            desc.extend_from_slice(b"Link\0");
+        }
+        (action_atoms, desc)
+    }
+
+    /// Resolves the final [`DragOutcome`] when `XdndFinished` arrives.
+    ///
+    /// - Under XDND v5, `accepted == false` always reports `DragOutcome::Cancelled` (including
+    ///   when the user dismisses a target's `XdndActionAsk` popup menu).
+    /// - Under XDND v3..=4, `XdndFinished` has no accepted bit or action field, so the action
+    ///   from the last accepted `XdndStatus` is used.
+    /// - When accepted with `Private` (winit's own X11 drop receiver sends `XdndActionPrivate`)
+    ///   or an unresolved `None`/`Ask` action, falls back conservatively to `Copied` if `Copy`
+    ///   was offered, else `Moved` if only `Move`, else `Linked` if only `Link`, else `Copied`.
+    #[inline]
+    pub(crate) const fn finished_outcome(
+        accepted: bool,
+        finished_action: Self,
+        status_action: Self,
+        offered: DragOperations,
+        target_version: u32,
+    ) -> DragOutcome {
+        if target_version >= 5 && !accepted {
+            return DragOutcome::Cancelled;
+        }
+        let chosen = if target_version >= 5 && !matches!(finished_action, Self::None) {
+            finished_action
+        } else {
+            status_action
+        };
+        match chosen {
+            Self::Copy => DragOutcome::Copied,
+            Self::Move => DragOutcome::Moved,
+            Self::Link => DragOutcome::Linked,
+            Self::Private | Self::None | Self::Ask => {
+                if offered.contains(DragOperation::Copy) {
+                    DragOutcome::Copied
+                } else if offered.contains(DragOperation::Move) {
+                    DragOutcome::Moved
+                } else if offered.contains(DragOperation::Link) {
+                    DragOutcome::Linked
+                } else {
+                    DragOutcome::Copied
+                }
+            }
+        }
+    }
+}
+
+/// Decoded `XdndStatus` client message sent by the drop target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct XdndStatusMsg {
+    pub target: u32,
+    pub accepted: bool,
+    pub want_position: bool,
+    /// Optional root-coordinate suppression rectangle `[x, y, w, h]` when `!want_position`
+    /// and `w > 0 && h > 0`.
+    pub suppress_rect: Option<[i32; 4]>,
+    pub action: XdndAction,
+}
+
+/// Decoded `XdndFinished` client message sent by the drop target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct XdndFinishedMsg {
+    pub target: u32,
+    pub accepted: bool,
+    pub action: XdndAction,
+}
+
+/// Parses an `XdndAware` `ATOM` property's 32-bit values into the negotiated XDND version
+/// (clamped to [`XDND_VERSION`]), or `None` if the window is not XDND-aware (`version == 0`).
+#[inline]
+pub(crate) fn parse_xdnd_aware_version(values: &[u32]) -> Option<u32> {
+    let raw = *values.first()?;
+    (raw > 0).then(|| raw.min(XDND_VERSION))
+}
+
+/// Encodes `XdndEnter` `data.l[0..5]` per XDND v5:
+/// - `l[0]`: source window XID
+/// - `l[1]`: `(version << 24) | (types.len() > 3)`
+/// - `l[2..5]`: first up to 3 offered target atoms (zero-padded)
+#[inline]
+pub(crate) fn encode_enter(source_window: u32, target_version: u32, type_atoms: &[u32]) -> [u32; 5] {
+    let version = target_version.min(XDND_VERSION);
+    let more_than_three = u32::from(type_atoms.len() > 3);
+    [
+        source_window,
+        (version << 24) | more_than_three,
+        type_atoms.first().copied().unwrap_or(0),
+        type_atoms.get(1).copied().unwrap_or(0),
+        type_atoms.get(2).copied().unwrap_or(0),
+    ]
+}
+
+/// Decodes the `XdndEnter` flags word (`data.l[1]`) into `(version, more_than_three)`.
+#[cfg(test)]
+#[inline]
+pub(crate) const fn decode_enter_flags(flags: u32) -> (u32, bool) {
+    (flags >> 24, (flags & 1) != 0)
+}
+
+/// Encodes `XdndPosition` `data.l[0..5]` per XDND v5:
+/// - `l[0]`: source window XID
+/// - `l[1]`: 0 (reserved)
+/// - `l[2]`: `((x as u16 as u32) << 16) | (y as u16 as u32)` in root coordinates
+/// - `l[3]`: X server timestamp
+/// - `l[4]`: requested action atom
+#[inline]
+pub(crate) const fn encode_position(
+    source_window: u32,
+    root_x: i16,
+    root_y: i16,
+    timestamp: u32,
+    action_atom: u32,
+) -> [u32; 5] {
+    let x = if root_x < 0 { 0u32 } else { root_x as u16 as u32 };
+    let y = if root_y < 0 { 0u32 } else { root_y as u16 as u32 };
+    let packed = (x << 16) | y;
+    [source_window, 0, packed, timestamp, action_atom]
+}
+
+/// Decodes `XdndPosition` `data.l[2]` back into root `(x, y)`.
+#[cfg(test)]
+#[inline]
+pub(crate) const fn decode_position_coords(packed: u32) -> (i16, i16) {
+    (((packed >> 16) & 0xFFFF) as u16 as i16, (packed & 0xFFFF) as u16 as i16)
+}
+
+/// Decodes `XdndStatus` `data.l[0..5]` sent by a target window.
+#[inline]
+pub(crate) const fn decode_status(data: [u32; 5], atoms: &XdndAtoms) -> XdndStatusMsg {
+    let target = data[0];
+    let accepted = (data[1] & 1) != 0;
+    let want_position = (data[1] & 2) != 0;
+    let rx = ((data[2] >> 16) & 0xFFFF) as i32;
+    let ry = (data[2] & 0xFFFF) as i32;
+    let rw = ((data[3] >> 16) & 0xFFFF) as i32;
+    let rh = (data[3] & 0xFFFF) as i32;
+    let suppress_rect = if !want_position && rw > 0 && rh > 0 {
+        Some([rx, ry, rw, rh])
+    } else {
+        None
+    };
+    let action = if accepted {
+        XdndAction::from_atom(data[4], atoms)
+    } else {
+        XdndAction::None
+    };
+    XdndStatusMsg { target, accepted, want_position, suppress_rect, action }
+}
+
+/// Encodes `XdndLeave` `data.l[0..5]`.
+#[inline]
+pub(crate) const fn encode_leave(source_window: u32) -> [u32; 5] {
+    [source_window, 0, 0, 0, 0]
+}
+
+/// Encodes `XdndDrop` `data.l[0..5]`.
+#[inline]
+pub(crate) const fn encode_drop(source_window: u32, timestamp: u32) -> [u32; 5] {
+    [source_window, 0, timestamp, 0, 0]
+}
+
+/// Decodes `XdndFinished` `data.l[0..5]` per XDND v5 (and v3..=4 fallback).
+#[inline]
+pub(crate) const fn decode_finished(
+    data: [u32; 5],
+    target_version: u32,
+    atoms: &XdndAtoms,
+) -> XdndFinishedMsg {
+    let target = data[0];
+    let accepted = if target_version >= 5 { (data[1] & 1) != 0 } else { true };
+    let action = if target_version >= 5 && accepted {
+        XdndAction::from_atom(data[2], atoms)
+    } else {
+        XdndAction::None
+    };
+    XdndFinishedMsg { target, accepted, action }
+}
+
+/// Returns whether root point `(x, y)` lies inside `rect = [rx, ry, rw, rh]`.
+#[inline]
+pub(crate) const fn point_in_rect(x: i32, y: i32, rect: [i32; 4]) -> bool {
+    x >= rect[0]
+        && y >= rect[1]
+        && x < rect[0].saturating_add(rect[2])
+        && y < rect[1].saturating_add(rect[3])
+}
+
+/// Assembles X11 XDND offered MIME/target entries from a [`DragItem`].
+///
+/// Reuses the shared RFC 2483 `text/uri-list` and custom-MIME-precedence assembly from
+/// `platform::wayland::drag_source::mime`, and appends X11's `UTF8_STRING` target whenever
+/// plain text is offered (unless already supplied explicitly via `DragItem::data`).
+pub(crate) fn x11_offers_from_item(item: &DragItem) -> Vec<OfferedMime> {
+    let mut offers = offers_from_item(item);
+    let has_utf8_string = offers.iter().any(|o| o.mime == TARGET_UTF8_STRING);
+    if !has_utf8_string
+        && let Some(text_bytes) = offers
+            .iter()
+            .find(|o| o.mime == MIME_TEXT_UTF8 || o.mime == MIME_TEXT_PLAIN)
+            .map(|o| o.bytes.clone())
+    {
+        offers.push(OfferedMime { mime: TARGET_UTF8_STRING.to_owned(), bytes: text_bytes });
+    }
+    offers
+}

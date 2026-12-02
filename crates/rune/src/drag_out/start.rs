@@ -34,12 +34,14 @@ pub(crate) fn begin_from(
     rt: &crate::runtime::RuntimeCore,
     start: DragOutStart,
     source: Option<SnapshotSource<'_>>,
-    wake: impl FnOnce() + 'static,
+    wake: impl Fn() + Send + Sync + 'static,
 ) {
     let image = capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
     let (sink, path) = (rt.drag_end_sink(), start.path.clone());
-    super::begin(window, start, image, Box::new(move |outcome| {
+    let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake);
+    let wake_done = wake.clone();
+    super::begin(window, start, image, wake, Box::new(move |outcome| {
         sink.borrow_mut().push((path, outcome));
-        wake();
+        wake_done();
     }));
 }

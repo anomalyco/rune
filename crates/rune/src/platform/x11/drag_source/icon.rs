@@ -1,0 +1,308 @@
+//! X11 floating drag-preview icon pixel preparation and click-through ARGB window.
+//!
+//! Pixel conversion, hotspot scaling, and visual selection are pure and cross-platform so unit
+//! tests verify them on every host. The live override-redirect X11 window is gated behind
+//! `#[cfg(x11)]`.
+
+use crate::drag_out::DragImage;
+
+/// Hard pixel dimension cap for an X11 floating drag preview window.
+pub(crate) const MAX_ICON_DIM: u32 = 2048;
+
+/// Hard decoded byte cap for an X11 drag preview window (16 MiB).
+pub(crate) const MAX_ICON_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decoded premultiplied BGRA8 icon ready to upload to a 32-bit ARGB (or 24-bit BGRX) X11 pixmap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreparedX11Icon {
+    pub width: u16,
+    pub height: u16,
+    /// Premultiplied B, G, R, A pixels in LSB-first X11 ZPixmap order.
+    pub bgra_premul: Vec<u8>,
+    /// Pointer hotspot offset in physical pixels from the icon's top-left corner.
+    pub hotspot: (i16, i16),
+}
+
+/// Converts straight RGBA8 pixels to premultiplied BGRA8 (X11 32-bit TrueColor LSB-first).
+pub(crate) fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        let r = ((u16::from(px[0]) * a + 127) / 255) as u8;
+        let g = ((u16::from(px[1]) * a + 127) / 255) as u8;
+        let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
+        out.extend_from_slice(&[b, g, r, px[3]]);
+    }
+    out
+}
+
+/// Decodes `image` into a [`PreparedX11Icon`] with its physical hotspot offset.
+#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+pub(crate) fn prepare_x11_icon(
+    image: &DragImage,
+    bounds: [f32; 4],
+    press: (f32, f32),
+    window_scale: f32,
+) -> Option<PreparedX11Icon> {
+    let decoded = image::load_from_memory(image.png_data()).ok()?.to_rgba8();
+    let (w, h) = decoded.dimensions();
+    if w == 0 || h == 0 || w > MAX_ICON_DIM || h > MAX_ICON_DIM {
+        return None;
+    }
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if byte_len > MAX_ICON_BYTES {
+        return None;
+    }
+    let scale = if window_scale.is_finite() && window_scale > 0.0 { window_scale } else { 1.0 };
+    let natural_points = (w as f32 / scale, h as f32 / scale);
+    let (hx, hy) = match image.hotspot_point() {
+        Some((x, y)) => (
+            (x * scale).round().clamp(0.0, w as f32) as i16,
+            (y * scale).round().clamp(0.0, h as f32) as i16,
+        ),
+        None => {
+            let [fx, fy, fw, fh] = image.frame(bounds, press, natural_points);
+            (
+                (((press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i16,
+                (((press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i16,
+            )
+        }
+    };
+    let bgra_premul = rgba_to_premultiplied_bgra(decoded.as_raw());
+    Some(PreparedX11Icon {
+        width: w as u16,
+        height: h as u16,
+        bgra_premul,
+        hotspot: (hx, hy),
+    })
+}
+
+/// Pure X11 visual entry for picking a 32-bit ARGB or 24-bit BGRX visual without a live X server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisualCandidate {
+    pub visual_id: u32,
+    pub depth: u8,
+    pub true_color: bool,
+    pub rgb_masks: (u32, u32, u32),
+}
+
+/// Picks a 32-bit ARGB TrueColor visual when available, otherwise falls back to a 24-bit TrueColor
+/// visual with standard RGB masks.
+pub(crate) fn choose_drag_visual(
+    lsb_first: bool,
+    visuals: &[VisualCandidate],
+    root_visual: u32,
+) -> Option<(u32, u8)> {
+    if !lsb_first {
+        return None;
+    }
+    if let Some(argb) = visuals.iter().find(|v| {
+        v.depth == 32 && v.true_color && v.rgb_masks == (0x00ff_0000, 0x0000_ff00, 0x0000_00ff)
+    }) {
+        return Some((argb.visual_id, 32));
+    }
+    visuals
+        .iter()
+        .find(|v| {
+            v.visual_id == root_visual
+                && v.depth == 24
+                && v.true_color
+                && v.rgb_masks == (0x00ff_0000, 0x0000_ff00, 0x0000_00ff)
+        })
+        .map(|v| (v.visual_id, 24))
+}
+
+#[cfg(x11)]
+pub(super) mod window {
+    use x11rb::connection::{Connection, RequestConnection};
+    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+    use x11rb::protocol::xproto::{
+        AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+        ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder,
+        PropMode, StackMode, VisualClass, WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    use super::{PreparedX11Icon, VisualCandidate, choose_drag_visual};
+
+    const PUT_IMAGE_HEADER: usize = 24;
+
+    /// Floating click-through override-redirect X11 window showing a [`PreparedX11Icon`].
+    pub(crate) struct DragIconWindow {
+        window: u32,
+        colormap: Option<u32>,
+        hotspot: (i16, i16),
+    }
+
+    impl DragIconWindow {
+        pub(crate) fn create(
+            conn: &RustConnection,
+            screen_index: usize,
+            icon: &PreparedX11Icon,
+            root_x: i16,
+            root_y: i16,
+        ) -> Option<Self> {
+            let setup = conn.setup();
+            let screen = setup.roots.get(screen_index)?;
+            let visuals: Vec<VisualCandidate> = screen
+                .allowed_depths
+                .iter()
+                .flat_map(|d| {
+                    d.visuals.iter().map(move |v| VisualCandidate {
+                        visual_id: v.visual_id,
+                        depth: d.depth,
+                        true_color: v.class == VisualClass::TRUE_COLOR,
+                        rgb_masks: (v.red_mask, v.green_mask, v.blue_mask),
+                    })
+                })
+                .collect();
+            let (visual_id, depth) = choose_drag_visual(
+                setup.image_byte_order == ImageOrder::LSB_FIRST,
+                &visuals,
+                screen.root_visual,
+            )?;
+            let has_pixmap_fmt = setup
+                .pixmap_formats
+                .iter()
+                .any(|f| f.depth == depth && f.bits_per_pixel == 32);
+            if !has_pixmap_fmt {
+                return None;
+            }
+            let colormap = if visual_id != screen.root_visual {
+                let cm = conn.generate_id().ok()?;
+                conn.create_colormap(ColormapAlloc::NONE, cm, screen.root, visual_id).ok()?;
+                Some(cm)
+            } else {
+                None
+            };
+            let window = conn.generate_id().ok()?;
+            let mut aux = CreateWindowAux::new()
+                .override_redirect(1)
+                .save_under(1)
+                .background_pixel(0)
+                .border_pixel(0)
+                .event_mask(EventMask::NO_EVENT);
+            if let Some(cm) = colormap {
+                aux = aux.colormap(cm);
+            }
+            let x = root_x.saturating_sub(icon.hotspot.0);
+            let y = root_y.saturating_sub(icon.hotspot.1);
+            if conn
+                .create_window(
+                    depth,
+                    window,
+                    screen.root,
+                    x,
+                    y,
+                    icon.width,
+                    icon.height,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual_id,
+                    &aux,
+                )
+                .is_err()
+            {
+                if let Some(cm) = colormap {
+                    let _ = conn.free_colormap(cm);
+                }
+                return None;
+            }
+            // Mark as EWMH DND window so compositors suppress focus/drop-shadow animations.
+            if let (Ok(c_type), Ok(c_dnd)) = (
+                conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE"),
+                conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DND"),
+            ) && let (Ok(r_type), Ok(r_dnd)) = (c_type.reply(), c_dnd.reply())
+            {
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    window,
+                    r_type.atom,
+                    AtomEnum::ATOM,
+                    &[r_dnd.atom],
+                );
+            }
+            // Empty X SHAPE input region makes the drag preview completely click-through.
+            let _ = conn.shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                window,
+                0,
+                0,
+                &[],
+            );
+            // Upload pixels into a backing pixmap and bind as background_pixmap so the server
+            // repaints automatically on moves with zero Expose round-trips.
+            let pixmap = conn.generate_id().ok()?;
+            let gc = conn.generate_id().ok()?;
+            if conn.create_pixmap(depth, pixmap, window, icon.width, icon.height).is_err()
+                || conn.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0)).is_err()
+            {
+                let _ = conn.destroy_window(window);
+                if let Some(cm) = colormap {
+                    let _ = conn.free_colormap(cm);
+                }
+                return None;
+            }
+            let most = conn.maximum_request_bytes().saturating_sub(PUT_IMAGE_HEADER);
+            let stride = usize::from(icon.width) * 4;
+            let mut row_y = 0u16;
+            while row_y < icon.height && stride > 0 && stride <= most {
+                let rows = ((most / stride) as u16).max(1).min(icon.height - row_y);
+                let start = usize::from(row_y) * stride;
+                let end = start + usize::from(rows) * stride;
+                if conn
+                    .put_image(
+                        ImageFormat::Z_PIXMAP,
+                        pixmap,
+                        gc,
+                        icon.width,
+                        rows,
+                        0,
+                        row_y as i16,
+                        0,
+                        depth,
+                        &icon.bgra_premul[start..end],
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                row_y += rows;
+            }
+            let _ = conn.change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().background_pixmap(pixmap),
+            );
+            let _ = conn.free_gc(gc);
+            let _ = conn.free_pixmap(pixmap);
+            let _ = conn.map_window(window);
+            let _ = conn.clear_area(false, window, 0, 0, icon.width, icon.height);
+            let _ = conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            Some(Self { window, colormap, hotspot: icon.hotspot })
+        }
+
+        #[inline]
+        pub(crate) fn xid(&self) -> u32 {
+            self.window
+        }
+
+        pub(crate) fn move_to(&self, conn: &RustConnection, root_x: i16, root_y: i16) {
+            let x = i32::from(root_x) - i32::from(self.hotspot.0);
+            let y = i32::from(root_y) - i32::from(self.hotspot.1);
+            let _ = conn.configure_window(
+                self.window,
+                &ConfigureWindowAux::new().x(x).y(y).stack_mode(StackMode::ABOVE),
+            );
+        }
+
+        pub(crate) fn destroy(self, conn: &RustConnection) {
+            let _ = conn.destroy_window(self.window);
+            if let Some(cm) = self.colormap {
+                let _ = conn.free_colormap(cm);
+            }
+        }
+    }
+}
