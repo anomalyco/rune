@@ -1,0 +1,1 @@
+- Fix X11 XDND drag-out ending immediately as `DragOutcome::Cancelled`: map the dedicated off-screen `InputOnly` override-redirect source window before calling `GrabPointer` and `GrabKeyboard` so X11 marks it viewable, and unmap it when grabs release on drop or cancel while keeping the window alive for post-drop selection transfers.

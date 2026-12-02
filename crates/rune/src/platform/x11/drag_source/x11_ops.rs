@@ -23,6 +23,7 @@ use super::icon::PreparedX11Icon;
 use super::icon::window::DragIconWindow;
 use super::machine::TargetInfo;
 use super::protocol::{XdndAction, XdndAtoms, parse_xdnd_aware_version};
+use super::setup::{GrabSessionOps, PointerGrabOutcome, SourceWindowSpec, acquire_drag_session};
 use crate::Mods;
 use crate::platform::wayland::pipe::timeout_ms;
 
@@ -307,11 +308,173 @@ pub(super) struct SessionSetup {
 pub(super) fn cleanup_setup(setup: SessionSetup) {
     setup.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
     setup.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+    setup.conn.unmap_window(setup.source_window).ok();
     if let Some(icon) = setup.icon_window {
         icon.destroy(&setup.conn);
     }
     setup.conn.destroy_window(setup.source_window).ok();
     setup.conn.flush().ok();
+}
+
+struct X11GrabOps<'a> {
+    conn: &'a RustConnection,
+    window: &'a winit::window::Window,
+    root: u32,
+    atoms: &'a XdndAtoms,
+    offered_ops: crate::drag_out::DragOperations,
+    offers: &'a [(u32, Arc<[u8]>)],
+}
+
+impl GrabSessionOps for X11GrabOps<'_> {
+    fn create_source_window(&mut self, spec: SourceWindowSpec) -> Option<u32> {
+        let source_window = self.conn.generate_id().ok()?;
+        let mut aux = CreateWindowAux::new()
+            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::KEY_PRESS | EventMask::KEY_RELEASE);
+        if spec.override_redirect {
+            aux = aux.override_redirect(1);
+        }
+        let class = if spec.input_only {
+            WindowClass::INPUT_ONLY
+        } else {
+            WindowClass::INPUT_OUTPUT
+        };
+        self.conn
+            .create_window(
+                0,
+                source_window,
+                self.root,
+                spec.x,
+                spec.y,
+                spec.width,
+                spec.height,
+                0,
+                class,
+                0,
+                &aux,
+            )
+            .ok()?
+            .check()
+            .ok()?;
+        Some(source_window)
+    }
+
+    fn write_xdnd_properties(&mut self, source_window: u32) {
+        let type_atoms: Vec<u32> = self.offers.iter().map(|(a, _)| *a).collect();
+        self.conn
+            .change_property32(
+                PropMode::REPLACE,
+                source_window,
+                self.atoms.type_list,
+                AtomEnum::ATOM,
+                &type_atoms,
+            )
+            .ok();
+        let (action_atoms, action_desc) = XdndAction::action_list(self.offered_ops, self.atoms);
+        if !action_atoms.is_empty() {
+            self.conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    source_window,
+                    self.atoms.action_list,
+                    AtomEnum::ATOM,
+                    &action_atoms,
+                )
+                .ok();
+            self.conn
+                .change_property8(
+                    PropMode::REPLACE,
+                    source_window,
+                    self.atoms.action_description,
+                    AtomEnum::STRING,
+                    &action_desc,
+                )
+                .ok();
+        }
+    }
+
+    fn acquire_timestamp(&mut self, source_window: u32) -> u32 {
+        acquire_timestamp(self.conn, source_window, self.atoms.timestamp)
+    }
+
+    fn claim_selection(&mut self, source_window: u32, timestamp: u32) -> bool {
+        if self.conn.set_selection_owner(source_window, self.atoms.selection, timestamp).is_err() {
+            return false;
+        }
+        self.conn
+            .get_selection_owner(self.atoms.selection)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.owner == source_window)
+    }
+
+    fn map_source_window(&mut self, source_window: u32) -> bool {
+        self.conn
+            .map_window(source_window)
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some()
+    }
+
+    fn ungrab_origin_pointer(&mut self) {
+        ungrab_winit_pointer(self.window);
+    }
+
+    fn grab_pointer(&mut self, grab_window: u32) -> PointerGrabOutcome {
+        let status = self
+            .conn
+            .grab_pointer(
+                false,
+                grab_window,
+                EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE | EventMask::BUTTON_PRESS,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.status);
+        match status {
+            Some(GrabStatus::SUCCESS) => PointerGrabOutcome::Success,
+            Some(GrabStatus::NOT_VIEWABLE) => PointerGrabOutcome::NotViewable,
+            Some(GrabStatus::ALREADY_GRABBED) => PointerGrabOutcome::AlreadyGrabbed,
+            _ => PointerGrabOutcome::Other,
+        }
+    }
+
+    fn grab_keyboard(&mut self, grab_window: u32) {
+        self.conn
+            .grab_keyboard(
+                false,
+                grab_window,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .ok();
+    }
+
+    fn query_root_pointer(&mut self) -> Option<(i16, i16, Mods, bool)> {
+        let ptr = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some((
+            ptr.root_x,
+            ptr.root_y,
+            mods_from_mask(ptr.mask),
+            ptr.mask.contains(KeyButMask::BUTTON1),
+        ))
+    }
+
+    fn ungrab_input(&mut self) {
+        self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+    }
+
+    fn destroy_source_window(&mut self, source_window: u32) {
+        self.conn.unmap_window(source_window).ok();
+        self.conn.destroy_window(source_window).ok();
+        self.conn.flush().ok();
+    }
 }
 
 pub(super) fn setup_session(
@@ -326,10 +489,7 @@ pub(super) fn setup_session(
     let screen_index = screen_hint
         .filter(|&s| s < conn.setup().roots.len())
         .unwrap_or(default_screen);
-    let screen = conn.setup().roots.get(screen_index)?;
-    let root = screen.root;
-    let root_depth = screen.root_depth;
-    let root_visual = screen.root_visual;
+    let root = conn.setup().roots.get(screen_index)?.root;
 
     let atoms = intern_xdnd_atoms(&conn)?;
 
@@ -350,110 +510,20 @@ pub(super) fn setup_session(
         return None;
     }
 
-    // Create dedicated unmapped source window owning XdndSelection and receiving XDND replies.
-    let source_window = conn.generate_id().ok()?;
-    let aux = CreateWindowAux::new()
-        .override_redirect(1)
-        .event_mask(EventMask::PROPERTY_CHANGE | EventMask::KEY_PRESS | EventMask::KEY_RELEASE);
-    conn.create_window(
-        root_depth,
-        source_window,
+    let mut ops = X11GrabOps {
+        conn: &conn,
+        window,
         root,
-        -100,
-        -100,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        root_visual,
-        &aux,
-    )
-    .ok()?;
-
-    // Write XdndTypeList, XdndActionList, and XdndActionDescription onto source_window.
-    let type_atoms: Vec<u32> = offers.iter().map(|(a, _)| *a).collect();
-    conn.change_property32(
-        PropMode::REPLACE,
-        source_window,
-        atoms.type_list,
-        AtomEnum::ATOM,
-        &type_atoms,
-    ).ok();
-    let (action_atoms, action_desc) = XdndAction::action_list(offered_ops, &atoms);
-    if !action_atoms.is_empty() {
-        conn.change_property32(
-            PropMode::REPLACE,
-            source_window,
-            atoms.action_list,
-            AtomEnum::ATOM,
-            &action_atoms,
-        ).ok();
-        conn.change_property8(
-            PropMode::REPLACE,
-            source_window,
-            atoms.action_description,
-            AtomEnum::STRING,
-            &action_desc,
-        ).ok();
-    }
-
-    let timestamp = acquire_timestamp(&conn, source_window, atoms.timestamp);
-
-    // Claim XdndSelection ownership and verify per ICCCM.
-    conn.set_selection_owner(source_window, atoms.selection, timestamp).ok()?;
-    let owner = conn.get_selection_owner(atoms.selection).ok()?.reply().ok()?.owner;
-    if owner != source_window {
-        conn.destroy_window(source_window).ok();
-        conn.flush().ok();
-        return None;
-    }
-
-    // Release winit's implicit ButtonPress pointer grab on the UI thread before our private
-    // connection grabs the pointer (otherwise GrabPointer fails with AlreadyGrabbed).
-    ungrab_winit_pointer(window);
-
-    let grab = conn
-        .grab_pointer(
-            false,
-            source_window,
-            EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE | EventMask::BUTTON_PRESS,
-            GrabMode::ASYNC,
-            GrabMode::ASYNC,
-            x11rb::NONE,
-            x11rb::NONE,
-            x11rb::CURRENT_TIME,
-        )
-        .ok()?
-        .reply()
-        .ok()?;
-    if grab.status != GrabStatus::SUCCESS {
-        conn.destroy_window(source_window).ok();
-        conn.flush().ok();
-        return None;
-    }
-
-    // Best-effort keyboard grab for Escape cancellation and modifier updates.
-    conn.grab_keyboard(
-        false,
-        source_window,
-        x11rb::CURRENT_TIME,
-        GrabMode::ASYNC,
-        GrabMode::ASYNC,
-    ).ok();
-
-    // Confirm primary button is still pressed; if already released during handoff, cancel cleanly.
-    let ptr = conn.query_pointer(root).ok()?.reply().ok()?;
-    if !ptr.mask.contains(KeyButMask::BUTTON1) {
-        conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-        conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-        conn.destroy_window(source_window).ok();
-        conn.flush().ok();
-        return None;
-    }
+        atoms: &atoms,
+        offered_ops,
+        offers: &offers,
+    };
+    let acquired = acquire_drag_session(&mut ops)?;
 
     let escape_keycode = find_escape_keycode(&conn);
+    let (root_x, root_y, _) = acquired.initial_pointer;
     let icon_window = icon.and_then(|img| {
-        DragIconWindow::create(&conn, screen_index, img, ptr.root_x, ptr.root_y)
+        DragIconWindow::create(&conn, screen_index, img, root_x, root_y)
     });
     let max_direct_bytes = (conn.maximum_request_bytes() / 4).clamp(4096, 262_144);
     conn.flush().ok();
@@ -461,14 +531,14 @@ pub(super) fn setup_session(
     Some(SessionSetup {
         conn,
         root,
-        source_window,
+        source_window: acquired.source_window,
         atoms,
         offers,
-        timestamp,
+        timestamp: acquired.timestamp,
         max_direct_bytes,
         escape_keycode,
         icon_window,
-        initial_pointer: (ptr.root_x, ptr.root_y, mods_from_mask(ptr.mask)),
+        initial_pointer: acquired.initial_pointer,
     })
 }
 
