@@ -4,7 +4,7 @@
 
 use rune::{Phase, PointerEvent, ScrollPos};
 
-use super::{ARROW_STEP, Bar, PAGE_DELAY, PAGE_EVERY, offset_along, thumb_along};
+use super::{ARROW_STEP, Bar, PAGE_DELAY, PAGE_EVERY, Track, offset_along, thumb_along};
 use crate::grip::Grip;
 
 /// How long the thumb rests before the next move counts as a fine nudge (100 ms).
@@ -62,19 +62,20 @@ pub(super) fn page_step(visible: f32, pitch: f32) -> Option<f32> {
     }
 }
 
-fn scroll_page(target: &str, at: ScrollPos, x: bool, pitch: f32, toward: i32, tx: &mut rune::Tx) {
-    let a = usize::from(!x);
-    if let Some(step) = page_step(at.viewport[a], pitch) {
+fn scroll_page(target: &str, at: ScrollPos, t: Track, toward: i32, tx: &mut rune::Tx) {
+    let a = t.along();
+    // Rows under `track_offset(top, ..)` (such as a sticky header) are not in view; page by the
+    // visible span below `top` so a page does not jump past unseen rows.
+    let visible = (at.viewport[a] - t.top).max(0.0);
+    let step = page_step(visible, t.row_pitch)
+        .or_else(|| (t.x || t.top > 0.0).then(|| (visible * 0.9).max(1.0)));
+    if let Some(step) = step {
         let to = (at.offset[a] + step * toward as f32).clamp(0.0, at.max[a]);
-        if x {
+        if t.x {
             tx.scroll_bar_to(target, to, at.offset[1]);
         } else {
             tx.scroll_bar_to(target, at.offset[0], to);
         }
-    } else if x {
-        let step = (at.viewport[0] * 0.9).max(1.0);
-        let to = (at.offset[0] + step * toward as f32).clamp(0.0, at.max[0]);
-        tx.scroll_bar_to(target, to, at.offset[1]);
     } else {
         tx.scroll_bar_page(target, toward);
     }
@@ -174,7 +175,8 @@ impl Bar {
                 } else {
                     let on_thumb = t.thumb_only || (top..=top + h).contains(&y);
                     // Following Chromium (`Scrollbar::MouseDown`), a track press on either axis
-                    // pages toward itself (90% of the viewport), or jumps there under
+                    // pages toward itself (90% of the visible viewport below `track_offset`'s top),
+                    // or jumps there under
                     // `system_scroller_jumps` / the platform jump modifier (Shift on Windows and
                     // `ScrollBarStyle::windows`, Option/Alt elsewhere). A press on the thumb holds
                     // it where it was caught; a jump centres it there.
@@ -196,7 +198,7 @@ impl Bar {
                 self.widen();
                 match press {
                     BarPress::Pages { toward } => {
-                        scroll_page(target, at, t.x, t.row_pitch, toward, tx);
+                        scroll_page(target, at, t, toward, tx);
                         tx.drag_repeat_after(PAGE_DELAY);
                     }
                     BarPress::Arrow { toward } => {
@@ -253,7 +255,7 @@ impl Bar {
                     Some(BarPress::Pages { toward }) if tx.drag_repeat() => {
                         tx.drag_repeat_after(PAGE_EVERY);
                         if (toward < 0 && y < top) || (toward > 0 && y > top + h) {
-                            scroll_page(target, at, t.x, t.row_pitch, toward, tx);
+                            scroll_page(target, at, t, toward, tx);
                         }
                     }
                     // Line stepping repeats while held over the arrow button.

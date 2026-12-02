@@ -1,0 +1,1 @@
+- **Scroll bar track paging excludes `track_offset`'s top offset.** `rune-kit` scroll bar track presses now page by `(viewport - top).max(0.0)` on both steered (`ScrollBarStyle::row_pitch`) and linear paths (vertical and horizontal), so short viewports with a sticky header do not skip past rows under the header. (#3202)
