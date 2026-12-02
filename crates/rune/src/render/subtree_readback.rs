@@ -114,14 +114,18 @@ impl SubtreeReadbackQueue {
         if self.in_flight.is_empty() {
             return false;
         }
-        if gpu_lost {
+        if gpu_lost
+            || device.is_some_and(|device| {
+                matches!(
+                    rune_gpu::health::poll(device, wgpu::PollType::Poll),
+                    Err(rune_gpu::health::PollFailed::Lost)
+                )
+            })
+        {
             for item in self.in_flight.drain(..) {
                 rt.resolve_subtree_capture(item.id, Err("GPU device lost".into()));
             }
             return true;
-        }
-        if let Some(device) = device {
-            let _ = rune_gpu::health::poll(device, wgpu::PollType::Poll);
         }
         let mut completed = false;
         let mut i = 0;
