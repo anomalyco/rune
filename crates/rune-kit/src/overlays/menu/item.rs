@@ -13,6 +13,9 @@ use super::{
 };
 use crate::{Kit, State};
 
+/// Width and height of each trailing accessory column (check indicator or submenu chevron).
+const TRAILING_SLOT: f32 = 16.0;
+
 pub struct MenuItem {
     key: Option<String>,
     label: String,
@@ -211,8 +214,14 @@ impl MenuItem {
         self
     }
 
+    /// Number of 16 pt trailing accessory columns this item occupies (check indicator and/or
+    /// submenu chevron).
+    pub(super) fn trailing_slots(&self) -> u8 {
+        u8::from(self.checked.is_some()) + u8::from(self.sub.is_some())
+    }
+
     pub(super) fn build(self, k: &Kit, style: MenuStyle, fallback_key: String, row_hover: Option<RowHover>, tree: &Closers, layer: &mut Vec<El>) -> El {
-        let MenuStyle { standard, look } = style;
+        let MenuStyle { standard, look, trailing_slots } = style;
         let key = self.key.unwrap_or(fallback_key);
         let a11y_name = self.a11y_label.unwrap_or_else(|| self.label.clone());
         let c = &k.c;
@@ -287,8 +296,10 @@ impl MenuItem {
             // One highlight for pointer and keys, landing at once like NSMenu's.
             e = e.focus_highlight(hover);
         }
+        let has_checked = self.checked.is_some();
+        let has_sub = self.sub.is_some();
         e = e.child(content);
-        if self.shortcut.is_some() || self.badge.is_some() || self.checked.is_some() || self.sub.is_some() {
+        if self.shortcut.is_some() || self.badge.is_some() || has_checked || has_sub || trailing_slots > 0 {
             e = e.child(spacer().a11y_hidden());
         }
         if let Some(s) = self.shortcut {
@@ -313,7 +324,9 @@ impl MenuItem {
             let mark = icon(k.glyph.check_small, 14.0)
                 .color(if standard { c.std_icon } else { c.icon_base })
                 .opacity(if on { 1.0 } else { 0.0 });
-            e = e.child(el().key("indicator").size(16.0, 16.0).center().child(mark).a11y_hidden());
+            e = e.child(el().key("indicator").size(TRAILING_SLOT, TRAILING_SLOT).center().child(mark).a11y_hidden());
+        } else if trailing_slots >= 2 {
+            e = e.child(el().key("indicator-slot").size(TRAILING_SLOT, TRAILING_SLOT).a11y_hidden());
         }
         let sub_open = self.sub.as_ref().is_some_and(|s| s.1);
         let toggle = self.sub.as_ref().and(self.sub_toggle.clone()).filter(|_| !disabled);
@@ -358,11 +371,12 @@ impl MenuItem {
         }
         if let Some((entries, open)) = self.sub {
             // It points where the submenu opens: left, right to left (`menu.css`).
-            e = e.child(icon(k.glyph.caret_right, 16.0).key("chevron").a11y_hidden().mirror_in_rtl().color(if standard {
+            let chevron = icon(k.glyph.caret_right, TRAILING_SLOT).key("chevron").a11y_hidden().mirror_in_rtl().color(if standard {
                 c.std_icon
             } else {
                 c.text_faint
-            }));
+            });
+            e = e.child(el().size(TRAILING_SLOT, TRAILING_SLOT).center().child(chevron).a11y_hidden());
             if open {
                 let min_width = if self.sub_min_width.is_finite() { self.sub_min_width.max(0.0) } else { 0.0 };
                 let label = (!a11y_name.trim().is_empty()).then_some(a11y_name);
@@ -386,6 +400,10 @@ impl MenuItem {
                 layer.push(anchored(k, surface, &key, self.sub_placement, 0.0));
                 layer.extend(deeper);
             }
+        } else if trailing_slots >= 2 {
+            e = e.child(el().key("chevron-slot").size(TRAILING_SLOT, TRAILING_SLOT).a11y_hidden());
+        } else if trailing_slots == 1 && !has_checked {
+            e = e.child(el().key("trailing-slot").size(TRAILING_SLOT, TRAILING_SLOT).a11y_hidden());
         }
         e = k.disabled_dim(e, disabled && !standard);
         // A popup opens on its checked item (NSPopUpButton).

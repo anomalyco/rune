@@ -1,0 +1,1 @@
+- `rune-kit` `Menu` / `context_menu` / `Menu::from_popup_menu`: reserve a matching 16 pt trailing accessory column on plain rows whenever any item in the same menu surface has a check indicator or submenu chevron (and two columns if an item carries both), so shortcut labels end on one vertical edge across mixed checkable, plain and submenu rows.
