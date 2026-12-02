@@ -435,6 +435,50 @@ fn nested_paint_contained_inside_paint_contained_self_does_not_double_count_orig
 }
 
 #[test]
+fn paint_contained_self_position_spring_and_retarget_never_jumps() {
+    // Springing the SelfOrigin node's own origin (10.4 -> 20.7, then mid-flight retarget -> 30.2)
+    // must start, retarget, and land without a 1 px pop on either the card or its inner child.
+    fn view(x: &f32, _: &mut Cx<f32>) -> El {
+        el().size(240.0, 120.0).child(
+            el().key("card")
+                .absolute(*x, 10.4)
+                .size(40.0, 30.0)
+                .motion(Spring::new(0.4, 0.0))
+                .paint_contained_self()
+                .fill(Color::BLACK.alpha(0.5))
+                .child(el().key("inner").absolute(2.2, 2.2).size(16.0, 12.0).fill(Color::BLACK.alpha(0.9))),
+        )
+    }
+
+    for scale in [1.0f32, 1.25, 1.375] {
+        let mut rt = Runtime::new(10.4f32, view, (240.0, 120.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let xs = |rt: &Runtime<f32>| {
+            let card = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.5).abs() < 0.02).unwrap().rect[0];
+            let inner = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.9).abs() < 0.02).unwrap().rect[0];
+            (card, inner)
+        };
+        let mut prev = xs(&rt);
+        rt.state = 20.7;
+        rt.invalidate();
+        for f in 0..160 {
+            if f == 20 {
+                // Retarget mid-flight to a different fractional rest.
+                rt.state = 30.2;
+                rt.invalidate();
+            }
+            rt.frame(1.0 / 120.0);
+            let cur = xs(&rt);
+            assert!((cur.0 - prev.0).abs() < 0.8, "scale={scale} f={f}: card jumped {} -> {}", prev.0, cur.0);
+            assert!((cur.1 - prev.1).abs() < 0.8, "scale={scale} f={f}: inner jumped {} -> {}", prev.1, cur.1);
+            prev = cur;
+        }
+        assert_eq!(prev.0.fract(), 0.0, "scale={scale}: card must land snapped");
+        assert_eq!(prev.1.fract(), 0.0, "scale={scale}: inner must land snapped");
+    }
+}
+
+#[test]
 fn paint_contained_self_keeps_split_pane_second_child_and_inner_scroll_rigid() {
     fn view(first_h: &f32, _: &mut Cx<f32>) -> El {
         let second = col()
@@ -472,12 +516,15 @@ fn paint_contained_self_keeps_split_pane_second_child_and_inner_scroll_rigid() {
                 assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
             }
         }
-        // Also scroll the inner scroll viewport while split-second stays put (with force_copy enabled).
-        rt.paint.keep.force_copy = true;
+        // Scroll the inner scroll viewport while split-second stays put: verify PaintKeep both
+        // reuses inner rows (last_kept > 0) and matches fresh paint byte-for-byte.
+        let mut reused = false;
         for _ in 0..8 {
             rt.wheel(100.0, 180.0, -0.37);
             rt.frame(1.0 / 60.0);
+            reused |= rt.paint.keep.last_kept > 0;
         }
+        assert!(reused, "scale={scale}: expected PaintKeep reuse inside split-second inner scroll");
         assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch in split-second scroll");
     }
 }

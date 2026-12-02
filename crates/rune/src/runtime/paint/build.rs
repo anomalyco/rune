@@ -59,6 +59,7 @@ impl RuntimeCore {
         self.paint.inh_cold.clear();
         self.paint.turn_scratch.clear();
         self.paint.unturned_drawn.clear();
+        self.paint.self_origin_delta.clear();
         self.paint.inh_scratch.resize(n_nodes, Inh::default());
         self.paint.drawn.clear();
         self.paint.drawn.resize(n_nodes, [0.0; 4]);
@@ -430,9 +431,14 @@ impl RuntimeCore {
             let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let gliding = snaps && (rest.is_some() || press_gliding || !unscaled);
+            let mut self_origin_delta = if n.above.is_some() || is_flight || self.paint.self_origin_delta.is_empty() {
+                [0.0; 2]
+            } else {
+                node_parent.map_or([0.0; 2], |p| self.paint.self_origin_delta[p])
+            };
             // `El::paint_contained_self`: establish a fresh rigid containment root at this node's
-            // own resting window origin so it and its subtree move by one shared `round(origin * s)`
-            // shift without popping across spring resizes, `press_offset`, or `press_scale`.
+            // own resting window origin; when that origin itself glides, carry `live - rest` so
+            // `Glides::glide` starts and retargets without a 1 px pop.
             if can_snap
                 && !is_flight
                 && n.above.is_none()
@@ -442,17 +448,28 @@ impl RuntimeCore {
                 && n.vis.cold.get().and_then(|c| c.paint_contain) == Some(crate::el::PaintContain::SelfOrigin)
             {
                 let own_rest = rest.or_else(|| (animating && !steps).then(|| self.scene.rest(n.id)).flatten());
+                let press_by = if steps { [0.0; 2] } else { press_off_by };
                 let (ox, oy) = match own_rest {
-                    Some(rt) => (rt.x + pinh.dx - press_off_by[0], rt.y + pinh.dy - press_off_by[1]),
-                    None => (raw_edges[0] - press_off_by[0], raw_edges[1] - press_off_by[1]),
+                    Some(rt) => (rt.x + pinh.dx - press_by[0], rt.y + pinh.dy - press_by[1]),
+                    None => (raw_edges[0] - press_by[0], raw_edges[1] - press_by[1]),
                 };
                 if ox.is_finite() && oy.is_finite() {
-                    pcold.contain_self(&mut pinh.rigid, [grid(ox, s), grid(oy, s)]);
+                    let rest_o = [grid(ox, s), grid(oy, s)];
+                    let live_o = [grid(raw_edges[0], s), grid(raw_edges[1], s)];
+                    pcold.contain_self(&mut pinh.rigid, rest_o);
+                    self_origin_delta = [live_o[0] - rest_o[0], live_o[1] - rest_o[1]];
                 }
+            }
+            if self_origin_delta != [0.0; 2] && cover.is_none() {
+                if self.paint.self_origin_delta.is_empty() {
+                    self.paint.self_origin_delta.resize(n_nodes, [0.0; 2]);
+                }
+                self.paint.self_origin_delta[i] = self_origin_delta;
             }
             // A node the visibility test below culls paints nothing, and any clip it hands down is
             // off screen too, so it keeps its exact edges.
             let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
+            let rigid_start = [rigid[0] + self_origin_delta[0] * s, rigid[1] + self_origin_delta[1] * s];
             let snap_layer = if can_snap && opens_snap_layer {
                 self.paint.pixel_snap.layer(n.id, (r_exact, raw_edges.map(snap_px)), rigid, pinh.in_cache() || n.vis_flags.cache())
             } else {
@@ -466,7 +483,7 @@ impl RuntimeCore {
                 let motion = pixel_snap::motion(&p, rest, s, n.above.is_some(), self.paint.row_h[i] >= 0.0);
                 let motion = pixel_snap::with_offset_motion(motion, raw_edges, press_off_by, s);
                 let raw = if unscaled { r_exact } else { raw_edges.map(snap_px) };
-                self.paint.pixel_snap.snapped(n.id, motion, (r_exact, raw), rigid, (snap_layer, sc), pcold.snap_parent)
+                self.paint.pixel_snap.snapped(n.id, motion, (r_exact, raw), (rigid, rigid_start), (snap_layer, sc), pcold.snap_parent)
             };
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
                 let (hr, a) = pixel_snap::hairline(r, r_exact);
