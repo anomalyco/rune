@@ -30,7 +30,9 @@ pub struct AppSpec<S: 'static> {
     /// mono use, and `("Inter", "IBM Plex Mono")` on web when `fonts` is empty).
     pub fonts: &'static [&'static [u8]],
     pub families: (&'static str, &'static str),
-    /// Called once with a waker other threads use when new data arrives.
+    /// Called once at startup with a waker other threads use when new data arrives.
+    /// With `rune/hot` enabled, also re-runs through the patch table after each live edit
+    /// before the view recommits so theme and font edits take effect without a restart.
     pub setup: Option<fn(&mut S, Waker)>,
     /// Called at the start of every frame with seconds since start (virtual when headless;
     /// skipped when a resting timer's poll already stood for it) so background data and timers
@@ -237,8 +239,21 @@ pub(crate) fn runtime_for_configured<S: 'static>(
         rt.configure(config);
     }
     if let Some(f) = spec.setup {
+        #[cfg(feature = "hot")]
+        {
+            rt.hooks.setup = Some((f, waker.clone()));
+        }
         crate::marks::mark("app.setup");
-        let ((), setup) = crate::with_scene_setup(|| crate::text::lend(&mut rt.text, || f(&mut rt.state, waker)));
+        let ((), setup) = crate::with_scene_setup(|| {
+            crate::text::lend(&mut rt.text, || {
+                #[cfg(feature = "hot")]
+                if crate::hot::enabled() {
+                    crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
+                    return;
+                }
+                f(&mut rt.state, waker);
+            })
+        });
         rt.core_mut().frame.merge_scene_setup(setup);
         crate::marks::mark("app.setup.done");
     }

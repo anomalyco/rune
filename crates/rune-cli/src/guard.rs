@@ -1,14 +1,538 @@
 //! Embedded Rust syntax-contract guard for live hot patching.
 //!
-//! Only non-const, inert-attributed free function bodies (excluding `main`) and inherent `impl`
-//! method bodies may change without a restart. Any change to types, statics, constants, const fn
-//! bodies, function signatures, trait impls, imports, unknown attributes, or non-safe macros
-//! triggers a rebuild and restart.
+//! Non-const, inert-attributed free function bodies (excluding `main`), inherent `impl` method
+//! bodies, and value-only edits to `const` items (primitives, `&str`, fixed arrays, slices,
+//! tuples, and literal values in pure value constructors) may change without a restart when the
+//! constant is not pinned by a type, array length, const generic, enum discriminant, `const fn`,
+//! `static`, startup code, or non-safe macro. Any change to types, statics, layout-determining
+//! constants, const fn bodies, function signatures, trait impls, imports, unknown attributes, or
+//! non-safe macros triggers a rebuild and restart.
+
+use std::collections::HashSet;
 
 use quote::ToTokens;
 use syn::parse::Parser;
 use syn::visit::Visit;
-use syn::visit_mut::VisitMut;
+use syn::visit_mut::{self, VisitMut};
+
+const SAFE_MACROS: &[&str] = &[
+    "format", "format_args", "vec", "matches", "println", "eprintln",
+    "assert", "assert_eq", "debug_assert", "panic", "unreachable", "todo",
+];
+
+fn inert(attrs: &[syn::Attribute]) -> bool {
+    const INERT: &[&str] = &["doc", "inline", "cold", "allow"];
+    attrs.iter().all(|a| a.path().get_ident().is_some_and(|i| INERT.iter().any(|s| i == s)))
+}
+
+fn is_safe_macro(m: &syn::Macro) -> bool {
+    m.path.get_ident().is_some_and(|i| SAFE_MACROS.iter().any(|s| i == s))
+}
+
+fn is_concat_of_literals(m: &syn::Macro) -> bool {
+    if !m.path.is_ident("concat") { return false; }
+    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+        .parse2(m.tokens.clone())
+        .is_ok_and(|args| args.iter().all(|arg| matches!(arg, syn::Expr::Lit(_))))
+}
+
+fn unwrap_type(mut ty: &syn::Type) -> &syn::Type {
+    loop {
+        match ty {
+            syn::Type::Group(g) => ty = &g.elem,
+            syn::Type::Paren(p) => ty = &p.elem,
+            _ => return ty,
+        }
+    }
+}
+
+fn primitive_ident(ty: &syn::Type) -> Option<&syn::Ident> {
+    let syn::Type::Path(p) = unwrap_type(ty) else { return None; };
+    if p.qself.is_some() { return None; }
+    let segs: Vec<_> = p.path.segments.iter().collect();
+    match segs.as_slice() {
+        [only] if only.arguments.is_empty() => Some(&only.ident),
+        [root, prim, only]
+            if (root.ident == "core" || root.ident == "std")
+                && root.arguments.is_empty()
+                && prim.ident == "primitive"
+                && prim.arguments.is_empty()
+                && only.arguments.is_empty() => Some(&only.ident),
+        _ => None,
+    }
+}
+
+/// Types that can serve as Rust const-generic parameters, array lengths, or enum discriminants.
+fn is_const_generic_scalar(ty: &syn::Type) -> bool {
+    primitive_ident(ty).is_some_and(|id| {
+        matches!(
+            id.to_string().as_str(),
+            "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+                | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+                | "bool" | "char"
+        )
+    })
+}
+
+fn is_primitive_type(ty: &syn::Type) -> bool {
+    is_const_generic_scalar(ty)
+        || primitive_ident(ty).is_some_and(|id| matches!(id.to_string().as_str(), "f32" | "f64"))
+}
+
+fn is_static_or_elided_ref(r: &syn::TypeReference) -> bool {
+    r.mutability.is_none() && r.lifetime.as_ref().is_none_or(|lt| lt.ident == "static")
+}
+
+/// Primitive, `&str`, fixed arrays, slices, or tuples built strictly from them.
+fn is_value_type(ty: &syn::Type) -> bool {
+    let ty = unwrap_type(ty);
+    if is_primitive_type(ty) { return true; }
+    match ty {
+        syn::Type::Reference(r) if is_static_or_elided_ref(r) => {
+            let elem = unwrap_type(&r.elem);
+            if primitive_ident(elem).is_some_and(|id| id == "str") { return true; }
+            match elem {
+                syn::Type::Slice(s) => is_value_type(&s.elem),
+                syn::Type::Array(a) => is_value_type(&a.elem),
+                _ => false,
+            }
+        }
+        syn::Type::Array(a) => is_value_type(&a.elem),
+        syn::Type::Tuple(t) => t.elems.iter().all(is_value_type),
+        _ => false,
+    }
+}
+
+fn is_forbidden_const_type(ty: &syn::Type) -> bool {
+    match unwrap_type(ty) {
+        syn::Type::BareFn(_) | syn::Type::TraitObject(_) | syn::Type::ImplTrait(_)
+        | syn::Type::Ptr(_) | syn::Type::Macro(_) | syn::Type::Infer(_)
+        | syn::Type::Never(_) | syn::Type::Verbatim(_) => true,
+        syn::Type::Reference(r) => r.mutability.is_some() || is_forbidden_const_type(&r.elem),
+        syn::Type::Array(a) => is_forbidden_const_type(&a.elem),
+        syn::Type::Slice(s) => is_forbidden_const_type(&s.elem),
+        syn::Type::Tuple(t) => t.elems.iter().any(is_forbidden_const_type),
+        _ => false,
+    }
+}
+
+fn is_pure_const_expr(expr: &syn::Expr, allow_constructors: bool) -> bool {
+    match expr {
+        syn::Expr::Lit(l) => l.attrs.is_empty(),
+        syn::Expr::Unary(u) => u.attrs.is_empty()
+            && matches!(u.op, syn::UnOp::Neg(_) | syn::UnOp::Not(_))
+            && is_pure_const_expr(&u.expr, allow_constructors),
+        syn::Expr::Binary(b) => b.attrs.is_empty()
+            && is_pure_const_expr(&b.left, allow_constructors)
+            && is_pure_const_expr(&b.right, allow_constructors),
+        syn::Expr::Cast(c) => c.attrs.is_empty()
+            && is_pure_const_expr(&c.expr, allow_constructors)
+            && is_primitive_type(&c.ty),
+        syn::Expr::Paren(p) => p.attrs.is_empty() && is_pure_const_expr(&p.expr, allow_constructors),
+        syn::Expr::Group(g) => g.attrs.is_empty() && is_pure_const_expr(&g.expr, allow_constructors),
+        syn::Expr::Array(a) => a.attrs.is_empty() && a.elems.iter().all(|e| is_pure_const_expr(e, allow_constructors)),
+        syn::Expr::Repeat(r) => r.attrs.is_empty()
+            && is_pure_const_expr(&r.expr, allow_constructors)
+            && is_pure_const_expr(&r.len, false),
+        syn::Expr::Reference(r) => r.attrs.is_empty()
+            && r.mutability.is_none()
+            && is_pure_const_expr(&r.expr, allow_constructors),
+        syn::Expr::Tuple(t) => t.attrs.is_empty() && t.elems.iter().all(|e| is_pure_const_expr(e, allow_constructors)),
+        syn::Expr::Path(p) => p.attrs.is_empty()
+            && p.qself.is_none()
+            && p.path.segments.iter().all(|s| s.arguments.is_empty()),
+        syn::Expr::Macro(m) => m.attrs.is_empty() && is_concat_of_literals(&m.mac),
+        syn::Expr::Struct(s) if allow_constructors => s.attrs.is_empty()
+            && s.qself.is_none()
+            && s.fields.iter().all(|f| f.attrs.is_empty() && is_pure_const_expr(&f.expr, true))
+            && s.rest.as_deref().is_none_or(|e| is_pure_const_expr(e, true)),
+        syn::Expr::Call(c) if allow_constructors => c.attrs.is_empty()
+            && matches!(&*c.func, syn::Expr::Path(p) if p.qself.is_none() && p.attrs.is_empty())
+            && c.args.iter().all(|e| is_pure_const_expr(e, true)),
+        syn::Expr::MethodCall(m) if allow_constructors => m.attrs.is_empty()
+            && is_pure_const_expr(&m.receiver, true)
+            && m.args.iter().all(|e| is_pure_const_expr(e, true)),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstScrubMode {
+    None,
+    WholeValue,
+    LiteralLeaves,
+}
+
+fn const_scrub_mode(
+    ident: &syn::Ident,
+    vis: &syn::Visibility,
+    attrs: &[syn::Attribute],
+    generics: &syn::Generics,
+    ty: &syn::Type,
+    expr: &syn::Expr,
+    has_external_mod: bool,
+    has_crate_context: bool,
+) -> ConstScrubMode {
+    if ident == "_" || !inert(attrs) || !generics.params.is_empty()
+        || generics.where_clause.is_some() || is_forbidden_const_type(ty)
+    {
+        return ConstScrubMode::None;
+    }
+    let may_escape = !matches!(vis, syn::Visibility::Inherited) || has_external_mod;
+    if is_const_generic_scalar(ty) && may_escape && !has_crate_context {
+        return ConstScrubMode::None;
+    }
+    if is_value_type(ty) && is_pure_const_expr(expr, false) {
+        ConstScrubMode::WholeValue
+    } else if !is_const_generic_scalar(ty) && is_pure_const_expr(expr, true) {
+        ConstScrubMode::LiteralLeaves
+    } else {
+        ConstScrubMode::None
+    }
+}
+
+fn normalize_lit(lit: &mut syn::Lit) {
+    *lit = match lit {
+        syn::Lit::Int(i) => syn::parse_str::<syn::Lit>(&format!("0{}", i.suffix())).unwrap_or_else(|_| syn::parse_quote!(0)),
+        syn::Lit::Float(f) => syn::parse_str::<syn::Lit>(&format!("0.0{}", f.suffix())).unwrap_or_else(|_| syn::parse_quote!(0.0)),
+        syn::Lit::Str(_) => syn::parse_quote!(""),
+        syn::Lit::ByteStr(_) => syn::parse_quote!(b""),
+        syn::Lit::CStr(_) => syn::parse_quote!(c""),
+        syn::Lit::Byte(_) => syn::parse_quote!(b'\0'),
+        syn::Lit::Char(_) => syn::parse_quote!('_'),
+        syn::Lit::Bool(_) => syn::parse_quote!(false),
+        _ => return,
+    };
+}
+
+fn scrub_constructor_literals(expr: &mut syn::Expr) {
+    match expr {
+        syn::Expr::Lit(l) => normalize_lit(&mut l.lit),
+        syn::Expr::Unary(u) => {
+            if matches!(u.op, syn::UnOp::Neg(_))
+                && let syn::Expr::Lit(l) = &mut *u.expr
+                && matches!(l.lit, syn::Lit::Int(_) | syn::Lit::Float(_))
+            {
+                normalize_lit(&mut l.lit);
+                *expr = syn::Expr::Lit(l.clone());
+                return;
+            }
+            scrub_constructor_literals(&mut u.expr);
+        }
+        syn::Expr::Binary(b) => { scrub_constructor_literals(&mut b.left); scrub_constructor_literals(&mut b.right); }
+        syn::Expr::Cast(c) => scrub_constructor_literals(&mut c.expr),
+        syn::Expr::Paren(p) => scrub_constructor_literals(&mut p.expr),
+        syn::Expr::Group(g) => scrub_constructor_literals(&mut g.expr),
+        syn::Expr::Array(a) => a.elems.iter_mut().for_each(scrub_constructor_literals),
+        syn::Expr::Repeat(r) => scrub_constructor_literals(&mut r.expr), // Keep `r.len` exact.
+        syn::Expr::Reference(r) => scrub_constructor_literals(&mut r.expr),
+        syn::Expr::Tuple(t) => t.elems.iter_mut().for_each(scrub_constructor_literals),
+        syn::Expr::Struct(s) => {
+            for f in &mut s.fields { scrub_constructor_literals(&mut f.expr); }
+            if let Some(rest) = &mut s.rest { scrub_constructor_literals(rest); }
+        }
+        syn::Expr::Call(c) => c.args.iter_mut().for_each(scrub_constructor_literals),
+        syn::Expr::MethodCall(m) => {
+            scrub_constructor_literals(&mut m.receiver);
+            m.args.iter_mut().for_each(scrub_constructor_literals);
+        }
+        syn::Expr::Macro(m) if is_concat_of_literals(&m.mac) => m.mac.tokens = quote::quote!(""),
+        _ => {}
+    }
+}
+
+fn collect_token_stream_idents(tokens: impl ToTokens, out: &mut HashSet<String>) {
+    let ts = tokens.to_token_stream();
+    let _ = (|input: syn::parse::ParseStream<'_>| -> syn::Result<()> {
+        fn walk(input: syn::parse::ParseStream<'_>, out: &mut HashSet<String>) -> syn::Result<()> {
+            while !input.is_empty() {
+                if input.peek(syn::token::Paren) {
+                    let c; syn::parenthesized!(c in input); walk(&c, out)?;
+                } else if input.peek(syn::token::Brace) {
+                    let c; syn::braced!(c in input); walk(&c, out)?;
+                } else if input.peek(syn::token::Bracket) {
+                    let c; syn::bracketed!(c in input); walk(&c, out)?;
+                } else if let Ok(ident) = input.parse::<syn::Ident>() {
+                    out.insert(ident.to_string());
+                } else {
+                    let _ = input.step(|cur| cur.token_tree().map(|(_, rest)| ((), rest)).ok_or_else(|| cur.error("eof")));
+                }
+            }
+            Ok(())
+        }
+        walk(input, out)
+    })
+    .parse2(ts);
+}
+
+fn collect_non_doc_attr_idents(attrs: &[syn::Attribute], out: &mut HashSet<String>) {
+    for attr in attrs {
+        if !attr.path().is_ident("doc") { collect_token_stream_idents(attr, out); }
+    }
+}
+
+fn collect_use_rename_idents(tree: &syn::UseTree, out: &mut HashSet<String>) {
+    match tree {
+        syn::UseTree::Path(p) => collect_use_rename_idents(&p.tree, out),
+        syn::UseTree::Rename(r) => { out.insert(r.ident.to_string()); }
+        syn::UseTree::Group(g) => g.items.iter().for_each(|i| collect_use_rename_idents(i, out)),
+        syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
+    }
+}
+
+fn visit_safe_macro_args<V: for<'a> Visit<'a>>(visitor: &mut V, m: &syn::Macro) -> bool {
+    if !is_safe_macro(m) { return false; }
+    if m.path.is_ident("vec") {
+        let tokens = &m.tokens;
+        if let Ok(expr) = syn::parse2::<syn::Expr>(quote::quote!([#tokens])) {
+            visitor.visit_expr(&expr);
+            return true;
+        }
+    } else if let Ok(args) = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated.parse2(m.tokens.clone()) {
+        for arg in args { visitor.visit_expr(&arg); }
+        return true;
+    }
+    false
+}
+
+#[derive(Default)]
+struct BodyPinned {
+    pinned: HashSet<String>,
+    local_consts: Vec<(String, bool, HashSet<String>)>,
+}
+
+impl<'ast> Visit<'ast> for BodyPinned {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if let syn::Item::Const(c) = item {
+            collect_non_doc_attr_idents(&c.attrs, &mut self.pinned);
+            collect_token_stream_idents(&c.generics, &mut self.pinned);
+            collect_token_stream_idents(&c.ty, &mut self.pinned);
+            let mut init_idents = HashSet::new();
+            collect_token_stream_idents(&c.expr, &mut init_idents);
+            let mode = const_scrub_mode(&c.ident, &syn::Visibility::Inherited, &c.attrs, &c.generics, &c.ty, &c.expr, false, true);
+            self.local_consts.push((c.ident.to_string(), mode != ConstScrubMode::None, init_idents));
+        } else {
+            collect_token_stream_idents(item, &mut self.pinned);
+        }
+    }
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        if !visit_safe_macro_args(self, m) { collect_token_stream_idents(m, &mut self.pinned); }
+    }
+}
+
+fn propagate_pinned(pinned: &mut HashSet<String>, consts: &[(String, bool, HashSet<String>)]) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (name, eligible, init_idents) in consts {
+            if !eligible || pinned.contains(name) {
+                for id in init_idents {
+                    if pinned.insert(id.clone()) { changed = true; }
+                }
+            }
+        }
+    }
+}
+
+struct FileAnalysis {
+    pinned: HashSet<String>,
+    consts: Vec<(String, bool, HashSet<String>)>,
+    has_external_mod: bool,
+}
+
+fn analyze_fn(sig: &syn::Signature, attrs: &[syn::Attribute], block: &syn::Block, is_free_main: bool, pinned: &mut HashSet<String>) {
+    collect_non_doc_attr_idents(attrs, pinned);
+    collect_token_stream_idents(sig, pinned);
+    if is_free_main || sig.constness.is_some() || !inert(attrs) {
+        collect_token_stream_idents(block, pinned);
+    } else {
+        let mut body = BodyPinned::default();
+        body.visit_block(block);
+        propagate_pinned(&mut body.pinned, &body.local_consts);
+        pinned.extend(body.pinned);
+    }
+}
+
+fn analyze_const(
+    ident: &syn::Ident,
+    vis: &syn::Visibility,
+    attrs: &[syn::Attribute],
+    generics: &syn::Generics,
+    ty: &syn::Type,
+    expr: &syn::Expr,
+    has_external_mod: bool,
+    has_crate_context: bool,
+    out: &mut FileAnalysis,
+) {
+    collect_non_doc_attr_idents(attrs, &mut out.pinned);
+    collect_token_stream_idents(generics, &mut out.pinned);
+    collect_token_stream_idents(ty, &mut out.pinned);
+    let mut init_idents = HashSet::new();
+    collect_token_stream_idents(expr, &mut init_idents);
+    let mode = const_scrub_mode(ident, vis, attrs, generics, ty, expr, has_external_mod, has_crate_context);
+    out.consts.push((ident.to_string(), mode != ConstScrubMode::None, init_idents));
+}
+
+fn analyze_items(items: &[syn::Item], has_external_mod: bool, has_crate_context: bool, out: &mut FileAnalysis) {
+    for item in items {
+        match item {
+            syn::Item::Mod(m) => {
+                collect_non_doc_attr_idents(&m.attrs, &mut out.pinned);
+                if let Some((_, sub)) = &m.content { analyze_items(sub, has_external_mod, has_crate_context, out); }
+            }
+            syn::Item::Use(u) => {
+                collect_non_doc_attr_idents(&u.attrs, &mut out.pinned);
+                collect_use_rename_idents(&u.tree, &mut out.pinned);
+            }
+            syn::Item::Fn(f) => analyze_fn(&f.sig, &f.attrs, &f.block, f.sig.ident == "main", &mut out.pinned),
+            syn::Item::Impl(i) => {
+                collect_non_doc_attr_idents(&i.attrs, &mut out.pinned);
+                collect_token_stream_idents(&i.generics, &mut out.pinned);
+                if let Some((_, path, _)) = &i.trait_ { collect_token_stream_idents(path, &mut out.pinned); }
+                collect_token_stream_idents(&i.self_ty, &mut out.pinned);
+                if i.trait_.is_some() || !inert(&i.attrs) {
+                    i.items.iter().for_each(|m| collect_token_stream_idents(m, &mut out.pinned));
+                } else {
+                    for member in &i.items {
+                        match member {
+                            syn::ImplItem::Fn(f) => analyze_fn(&f.sig, &f.attrs, &f.block, false, &mut out.pinned),
+                            syn::ImplItem::Const(c) => analyze_const(&c.ident, &c.vis, &c.attrs, &c.generics, &c.ty, &c.expr, has_external_mod, has_crate_context, out),
+                            other => collect_token_stream_idents(other, &mut out.pinned),
+                        }
+                    }
+                }
+            }
+            syn::Item::Const(c) => analyze_const(&c.ident, &c.vis, &c.attrs, &c.generics, &c.ty, &c.expr, has_external_mod, has_crate_context, out),
+            other => collect_token_stream_idents(other, &mut out.pinned),
+        }
+    }
+}
+
+fn file_has_external_mod(items: &[syn::Item]) -> bool {
+    items.iter().any(|item| match item {
+        syn::Item::Mod(m) => m.content.as_ref().is_none_or(|(_, sub)| file_has_external_mod(sub)),
+        _ => false,
+    })
+}
+
+fn analyze_file(ast: &syn::File, has_crate_context: bool) -> FileAnalysis {
+    let has_external_mod = file_has_external_mod(&ast.items);
+    let mut out = FileAnalysis { pinned: HashSet::new(), consts: Vec::new(), has_external_mod };
+    collect_non_doc_attr_idents(&ast.attrs, &mut out.pinned);
+    analyze_items(&ast.items, has_external_mod, has_crate_context, &mut out);
+    out
+}
+
+fn collect_crate_pinned<'a>(other_sources: impl IntoIterator<Item = &'a str>) -> Option<HashSet<String>> {
+    let mut pinned = HashSet::new();
+    let mut consts = Vec::new();
+    for src in other_sources {
+        let ast = syn::parse_file(src).ok()?;
+        let analysis = analyze_file(&ast, true);
+        pinned.extend(analysis.pinned);
+        consts.extend(analysis.consts);
+    }
+    propagate_pinned(&mut pinned, &consts);
+    Some(pinned)
+}
+
+#[derive(Default)]
+struct Contracts {
+    items: Vec<String>,
+    block_pinned: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for Contracts {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if let syn::Item::Const(c) = item {
+            let mode = const_scrub_mode(&c.ident, &syn::Visibility::Inherited, &c.attrs, &c.generics, &c.ty, &c.expr, false, true);
+            if mode != ConstScrubMode::None && !self.block_pinned.contains(&c.ident.to_string()) {
+                return;
+            }
+        }
+        self.items.push(item.to_token_stream().to_string());
+    }
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        if !visit_safe_macro_args(self, m) {
+            self.items.push(m.to_token_stream().to_string());
+        }
+    }
+}
+
+struct Scrub {
+    contracts: Contracts,
+    pinned: HashSet<String>,
+    has_external_mod: bool,
+    has_crate_context: bool,
+}
+
+impl Scrub {
+    fn body(&mut self, sig: &syn::Signature, attrs: &[syn::Attribute], block: &mut syn::Block) {
+        if sig.constness.is_some() || !inert(attrs) { return; }
+        let mut body_pinned = BodyPinned::default();
+        body_pinned.visit_block(block);
+        propagate_pinned(&mut body_pinned.pinned, &body_pinned.local_consts);
+        self.contracts.block_pinned = body_pinned.pinned;
+        self.contracts.visit_block(block);
+        self.contracts.block_pinned.clear();
+        *block = syn::parse_quote!({});
+    }
+
+    fn scrub_const(&self, ident: &syn::Ident, vis: &syn::Visibility, attrs: &[syn::Attribute], generics: &syn::Generics, ty: &syn::Type, expr: &mut syn::Expr) {
+        if self.pinned.contains(&ident.to_string()) { return; }
+        match const_scrub_mode(ident, vis, attrs, generics, ty, expr, self.has_external_mod, self.has_crate_context) {
+            ConstScrubMode::None => {}
+            ConstScrubMode::WholeValue => *expr = syn::parse_quote!(()),
+            ConstScrubMode::LiteralLeaves => scrub_constructor_literals(expr),
+        }
+    }
+}
+
+impl VisitMut for Scrub {
+    fn visit_item_fn_mut(&mut self, f: &mut syn::ItemFn) {
+        if f.sig.ident == "main" { return; }
+        self.body(&f.sig, &f.attrs, &mut f.block);
+    }
+
+    fn visit_item_const_mut(&mut self, c: &mut syn::ItemConst) {
+        self.scrub_const(&c.ident, &c.vis, &c.attrs, &c.generics, &c.ty, &mut c.expr);
+    }
+
+    fn visit_item_impl_mut(&mut self, i: &mut syn::ItemImpl) {
+        if i.trait_.is_some() || !inert(&i.attrs) { return; }
+        for item in &mut i.items {
+            match item {
+                syn::ImplItem::Fn(f) => self.body(&f.sig, &f.attrs, &mut f.block),
+                syn::ImplItem::Const(c) => self.scrub_const(&c.ident, &c.vis, &c.attrs, &c.generics, &c.ty, &mut c.expr),
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_item_mod_mut(&mut self, m: &mut syn::ItemMod) {
+        if !inert(&m.attrs) { return; }
+        visit_mut::visit_item_mod_mut(self, m);
+    }
+}
+
+fn contract_with_pinned(src: &str, crate_pinned: Option<&HashSet<String>>) -> Result<String, syn::Error> {
+    let mut ast = syn::parse_file(src)?;
+    let has_crate_context = crate_pinned.is_some();
+    let mut analysis = analyze_file(&ast, has_crate_context);
+    if let Some(extra) = crate_pinned { analysis.pinned.extend(extra.iter().cloned()); }
+    propagate_pinned(&mut analysis.pinned, &analysis.consts);
+    let mut scrub = Scrub {
+        contracts: Contracts::default(),
+        pinned: analysis.pinned,
+        has_external_mod: analysis.has_external_mod,
+        has_crate_context,
+    };
+    scrub.visit_file_mut(&mut ast);
+    Ok(format!("{}\n{:?}", ast.to_token_stream(), scrub.contracts.items))
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardOutcome {
@@ -17,116 +541,40 @@ pub enum GuardOutcome {
     SyntaxError(String),
 }
 
-#[derive(Default)]
-struct Contracts(Vec<String>);
-
-impl<'ast> Visit<'ast> for Contracts {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        // Local types, statics, functions and imports are also contracts. Do not erase them.
-        self.0.push(item.to_token_stream().to_string());
-    }
-
-    fn visit_macro(&mut self, m: &'ast syn::Macro) {
-        // Unknown macros could expand to persistent types/statics. Keep their entire invocation.
-        const SAFE: &[&str] = &[
-            "format",
-            "format_args",
-            "vec",
-            "matches",
-            "println",
-            "eprintln",
-            "assert",
-            "assert_eq",
-            "debug_assert",
-            "panic",
-            "unreachable",
-            "todo",
-        ];
-        if m.path
-            .get_ident()
-            .is_some_and(|ident| SAFE.iter().any(|s| ident == s))
-        {
-            // syn does not visit macro tokens. Parse their expressions explicitly so a
-            // local type/static or nested unknown macro cannot hide inside vec!/format!.
-            if m.path.is_ident("vec") {
-                let tokens = &m.tokens;
-                if let Ok(expr) = syn::parse2::<syn::Expr>(quote::quote!([#tokens])) {
-                    self.visit_expr(&expr);
-                    return;
-                }
-            } else if let Ok(args) =
-                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                    .parse2(m.tokens.clone())
-            {
-                for arg in args {
-                    self.visit_expr(&arg);
-                }
-                return;
-            }
-        }
-        self.0.push(m.to_token_stream().to_string());
-    }
-}
-
-fn inert(attrs: &[syn::Attribute]) -> bool {
-    // Unknown attributes can expand a body into types or statics, even on an ordinary function.
-    const INERT: &[&str] = &["doc", "inline", "cold", "allow"];
-    attrs.iter().all(|a| {
-        a.path()
-            .get_ident()
-            .is_some_and(|ident| INERT.iter().any(|s| ident == s))
-    })
-}
-
-#[derive(Default)]
-struct Scrub(Contracts);
-
-impl Scrub {
-    fn body(&mut self, sig: &syn::Signature, attrs: &[syn::Attribute], block: &mut syn::Block) {
-        // Const bodies can determine persistent layouts.
-        if sig.constness.is_some() || !inert(attrs) {
-            return;
-        }
-        self.0.visit_block(block);
-        *block = syn::parse_quote!({});
-    }
-}
-
-impl VisitMut for Scrub {
-    fn visit_item_fn_mut(&mut self, f: &mut syn::ItemFn) {
-        if f.sig.ident == "main" {
-            return;
-        }
-        self.body(&f.sig, &f.attrs, &mut f.block);
-    }
-
-    fn visit_item_impl_mut(&mut self, i: &mut syn::ItemImpl) {
-        // Inherent method bodies are layout neutral like free fn bodies. Trait impls stay
-        // exact (dispatch tables), as do impl attributes, headers, generics and other items.
-        if i.trait_.is_some() || !inert(&i.attrs) {
-            return;
-        }
-        for item in &mut i.items {
-            if let syn::ImplItem::Fn(f) = item {
-                self.body(&f.sig, &f.attrs, &mut f.block);
-            }
-        }
-    }
-}
-
-/// Computes the persistent layout/ABI contract fingerprint of a Rust source file.
+/// Computes the persistent layout/ABI contract fingerprint of a single Rust source file.
 pub fn contract(src: &str) -> Result<String, syn::Error> {
-    let mut ast = syn::parse_file(src)?;
-    let mut scrub = Scrub::default();
-    scrub.visit_file_mut(&mut ast);
-    Ok(format!("{}\n{:?}", ast.to_token_stream(), scrub.0.0))
+    contract_with_pinned(src, None)
 }
 
-/// Compares a source file before and after an edit to decide whether live patching is safe.
+/// Compares a source file before and after an edit in single-file mode (without sibling crate
+/// files) to decide whether live patching is safe.
 pub fn check_edit(before: &str, after: &str) -> GuardOutcome {
-    match (contract(before), contract(after)) {
+    check_edit_with_pinned(before, after, None)
+}
+
+/// Compares a source file before and after an edit while checking sibling crate `.rs` files for
+/// cross-file layout, static, const-fn, discriminant, or macro references to edited constants.
+pub fn check_edit_in_crate<'a>(
+    before: &str,
+    after: &str,
+    other_sources: impl IntoIterator<Item = &'a str>,
+) -> GuardOutcome {
+    let crate_pinned = collect_crate_pinned(other_sources);
+    check_edit_with_pinned(before, after, crate_pinned.as_ref())
+}
+
+fn check_edit_with_pinned(
+    before: &str,
+    after: &str,
+    crate_pinned: Option<&HashSet<String>>,
+) -> GuardOutcome {
+    match (contract_with_pinned(before, crate_pinned), contract_with_pinned(after, crate_pinned)) {
         (Ok(a), Ok(b)) if a == b => GuardOutcome::Compatible,
         (Ok(_), Ok(_)) => GuardOutcome::RestartNeeded,
         (_, Err(e)) | (Err(e), _) => GuardOutcome::SyntaxError(e.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "guard_tests.rs"]
+mod tests;

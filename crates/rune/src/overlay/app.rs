@@ -181,7 +181,18 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
 
     fn run_setup(&mut self, waker: Waker) {
         if let Some(setup) = self.setup.take() {
-            crate::text::lend(&mut self.rt.text, || setup(&mut self.rt.state, waker));
+            #[cfg(feature = "hot")]
+            {
+                self.rt.hooks.setup = Some((setup, waker.clone()));
+            }
+            crate::text::lend(&mut self.rt.text, || {
+                #[cfg(feature = "hot")]
+                if crate::hot::enabled() {
+                    crate::hot::patched_or_original!("setup", setup, &mut self.rt.state, waker);
+                    return;
+                }
+                setup(&mut self.rt.state, waker);
+            });
         }
     }
 
@@ -509,7 +520,18 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
     fn has_poll(&self) -> bool { self.rt.poll.is_some() }
     fn run_setup(&mut self, waker: Waker) {
         if let Some(setup) = self.setup.take() {
-            crate::text::lend(&mut self.rt.text, || setup(&mut self.rt.state, waker));
+            #[cfg(feature = "hot")]
+            {
+                self.rt.hooks.setup = Some((setup, waker.clone()));
+            }
+            crate::text::lend(&mut self.rt.text, || {
+                #[cfg(feature = "hot")]
+                if crate::hot::enabled() {
+                    crate::hot::patched_or_original!("setup", setup, &mut self.rt.state, waker);
+                    return;
+                }
+                setup(&mut self.rt.state, waker);
+            });
         }
     }
     fn notify_availability(&mut self, availability: super::Availability) -> bool {
