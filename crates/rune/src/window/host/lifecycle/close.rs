@@ -107,6 +107,7 @@ impl Host {
                     native.materials.teardown(native.mode.handover_mut());
                 }
                 w.native.drop_target = None;
+                self.menus.detach_window();
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
             }
@@ -274,6 +275,8 @@ impl Host {
             native.materials.teardown(native.mode.handover_mut());
         }
         self.reset_frame_presented();
+        #[cfg(target_os = "windows")]
+        self.menus.detach_window();
         self.win = None;
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);

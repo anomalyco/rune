@@ -714,14 +714,24 @@ pub(super) fn restored_borders(hwnd: HWND, dpi: u32) -> RECT {
     custom_borders(b)
 }
 
-/// What a standard frame adds around the client area at `dpi`, each edge as a positive width.
+/// What a standard frame adds around the client area at `dpi`, each edge as a positive width,
+/// including the attached Win32 menu bar height (`bMenu = TRUE`) when the window has one.
 fn borders(hwnd: HWND, dpi: u32) -> RECT {
-    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: reads a live window's styles, and fills `r`.
+    // SAFETY: reads a live window's styles and menu attachment state.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        AdjustWindowRectExForDpi(&mut r, style, 0, ex, dpi);
+        let has_menu = (style & WS_CHILD) == 0 && !GetMenu(hwnd).is_null();
+        borders_for_styles(style, ex, has_menu, dpi)
+    }
+}
+
+/// Non-client border thicknesses at `dpi` for a window with `style`, `ex`, and `has_menu`.
+pub(super) fn borders_for_styles(style: u32, ex: u32, has_menu: bool, dpi: u32) -> RECT {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: pure Win32 calculation into stack `RECT`.
+    unsafe {
+        AdjustWindowRectExForDpi(&mut r, style, i32::from(has_menu), ex, dpi);
     }
     RECT { left: -r.left, top: -r.top, right: r.right, bottom: r.bottom }
 }
