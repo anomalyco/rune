@@ -68,6 +68,7 @@ fn stub_node(id: u64) -> Node {
         in_flow: true,
         collapsing: false,
         moved_stub: true,
+        text_epoch: 0,
         epoch: 0,
     }
 }

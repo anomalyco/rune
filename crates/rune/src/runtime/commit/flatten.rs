@@ -536,6 +536,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         in_flow,
         collapsing: false,
         moved_stub: false,
+        text_epoch: 0,
         epoch: crate::runtime::paint_keep::next_epoch(),
     });
     if t.nodes[me].focus.caret_browsing

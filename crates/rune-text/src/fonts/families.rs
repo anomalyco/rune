@@ -189,6 +189,15 @@ impl TextSystem {
             || (self.slot_system_mono[0] && matches!(family, rune_core::tok::Family::Sans | rune_core::tok::Family::Named(_)))
     }
 
+    /// Generation counter incremented whenever [`Self::drop_shaped`] clears shaped caches (font
+    /// families, runtime faces, async fallbacks, script fallbacks, emoji family, or language
+    /// changes). Retained text layouts from an older epoch must be re-shaped.
+    #[doc(hidden)]
+    #[inline]
+    pub fn text_epoch(&self) -> u64 {
+        self.shaped_epoch
+    }
+
     /// Drops every layout, run and measurement shaped so far, for new families or a new
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {
