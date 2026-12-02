@@ -277,7 +277,11 @@ impl RuntimeCore {
                     item.test_id = test_id;
                     push(&mut out, item);
                 }
-                i = end;
+                if n.text.as_deref().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
+                    i += 1;
+                } else {
+                    i = end;
+                }
                 last_flow_parent = None;
                 continue;
             }

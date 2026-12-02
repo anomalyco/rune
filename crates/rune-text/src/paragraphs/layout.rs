@@ -21,7 +21,7 @@ impl TextSystem {
         let forced = spec.paragraphs_flow();
         let has_custom_code = !spec.code_block.is_default() && spec.blocks.contains(&Block::Code);
         // One paragraph and no pills, as most drafts are: one layout in its own direction.
-        if !spec.by_line && !has_custom_code && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && !spec.content.contains('\n') {
+        if !spec.by_line && !has_custom_code && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && !spec.content.contains('\n') {
             let flow = forced.or_else(|| flow_of(spec.content, &[])).unwrap_or(spec.plaintext_flow());
             let shape = spec.shape_key.map(|k| hash::directed(k, flow.base()));
             let single = TextInput { shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, dir: TextDir::Fixed(flow), ..*spec };
@@ -79,7 +79,7 @@ impl TextSystem {
         // recolour costs no full scan and never re-defers already-shaped paragraphs.
         let layout_spans: Vec<Span> = span::layout_spans(spec.spans).cloned().collect();
         let layout_disjoint = layout_spans.len() <= 1 || layout_spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start);
-        let no_pills_or_blocks = spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.no_wrap_ranges.is_empty() && spec.span_styles.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
+        let no_pills_or_blocks = spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && spec.no_wrap_ranges.is_empty() && spec.span_styles.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
         let disjoint_spans = spec.spans.len() <= 1 || spec.spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start);
         let forced = spec.paragraphs_flow();
         let start_flow = forced.unwrap_or(spec.plaintext_flow());
@@ -144,6 +144,20 @@ impl TextSystem {
         let item_count = items.len();
         let active_blocks = &spec.blocks[..item_count.min(spec.blocks.len())];
         let code_vgap = f64::from(spec.code_block.margin_y_px(scale) + spec.code_block.layout_pad_y_px(scale));
+        let sorted_widgets: Vec<LineWidgetRun> = if spec.line_widgets.is_empty() {
+            Vec::new()
+        } else {
+            let mut v = spec.line_widgets.to_vec();
+            v.sort_by_key(|w| w.at);
+            v
+        };
+        let mut placed_widgets: Vec<PlacedLineWidget> = Vec::with_capacity(sorted_widgets.len());
+        let mut w_cursor = 0usize;
+        let next_starts: Vec<usize> = if sorted_widgets.is_empty() {
+            Vec::new()
+        } else {
+            items.iter().map(|(f, _)| f.0).collect()
+        };
         let (mut paragraphs, mut y) = (Vec::with_capacity(item_count), 0.0f64);
         let (mut width, mut full_width) = (0.0f32, 0.0f32);
         for (k, ((a, b, flow, key, isolates, run), kept)) in items.into_iter().enumerate() {
@@ -203,6 +217,56 @@ impl TextSystem {
                     self.layout_input(&para_in, scale, max_width, align, Keep::Owned)
                 }
             };
+            let para_w_start = w_cursor;
+            if !sorted_widgets.is_empty() {
+                while w_cursor < sorted_widgets.len() && (sorted_widgets[w_cursor].at as usize) < a {
+                    w_cursor += 1;
+                }
+                let next_a = next_starts.get(k + 1).copied();
+                while w_cursor < sorted_widgets.len() {
+                    let at = sorted_widgets[w_cursor].at as usize;
+                    if next_a.map_or(at <= b, |na| at < na) {
+                        w_cursor += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let para_widgets = &sorted_widgets[para_w_start..w_cursor];
+            let reused_exact = matches!((kept, again), (Some(_), None));
+            let last_li = layout.len().saturating_sub(1);
+            let mut widget_lines: Vec<(usize, LineWidgetRun)> = Vec::new();
+            let mut interior_gaps: Vec<(usize, f64)> = Vec::new();
+            let mut total_interior_gap = 0.0f64;
+            if !para_widgets.is_empty() {
+                widget_lines.reserve(para_widgets.len());
+                for &w in para_widgets {
+                    let li = if a == b || layout.len() <= 1 {
+                        last_li
+                    } else {
+                        let local_shaped = types::shaped(&isolates, (w.at as usize).clamp(a, b) - a);
+                        let mut found_li = last_li;
+                        for (idx, l) in layout.lines().enumerate() {
+                            let r = l.text_range();
+                            if r.start <= r.end && local_shaped < r.end {
+                                found_li = idx;
+                                break;
+                            }
+                        }
+                        found_li
+                    };
+                    widget_lines.push((li, w));
+                    if li < last_li {
+                        let gap_px = f64::from(w.height) * f64::from(scale);
+                        total_interior_gap += gap_px;
+                        if let Some(last) = interior_gaps.last_mut().filter(|(prev_li, _)| *prev_li == li) {
+                            last.1 += gap_px;
+                        } else {
+                            interior_gaps.push((li, gap_px));
+                        }
+                    }
+                }
+            }
             // A paragraph kept as it was keeps its measures too: touching 2,000 layouts to read
             // them again costs more than the edit.
             let (mut height, mut widths) = match (kept, again) {
@@ -211,17 +275,42 @@ impl TextSystem {
             };
             let want_frac = if layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
             let have_frac = match (kept, again) { (Some(o), None) => o.y_frac, _ => 0.0 };
-            if (want_frac - have_frac).abs() > 1e-5 {
-                line_break::rebreak_at_y(Rc::make_mut(&mut layout), blocks, para_code, para_indent, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac));
+            if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !interior_gaps.is_empty()) {
+                line_break::rebreak_at_y_with_gaps(Rc::make_mut(&mut layout), blocks, para_code, para_indent, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &interior_gaps);
                 self.layout_ids.build(&layout);
-                (height, widths) = (if a == b { layout.height().max(line) } else { layout.height() }, [layout.width(), layout.full_width()]);
+                let base_h = if a == b { layout.height().max(line) } else { layout.height() };
+                (height, widths) = (base_h + total_interior_gap as f32, [layout.width(), layout.full_width()]);
             }
             let py = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
+            if !interior_gaps.is_empty() {
+                let mut prev_li = usize::MAX;
+                let mut wy = 0.0f32;
+                for &(li, w) in &widget_lines {
+                    if li < last_li {
+                        if li != prev_li {
+                            prev_li = li;
+                            wy = py + layout.get(li).map_or(0.0, |l| l.metrics().block_max_coord);
+                        }
+                        let gh = w.height * scale;
+                        placed_widgets.push(PlacedLineWidget { child: w.child, y: wy, height: gh });
+                        wy += gh;
+                    }
+                }
+            }
             (width, full_width) = (width.max(widths[0]), full_width.max(widths[1]));
             paragraphs.push(Paragraph { start: a, end: b, y: py, y_frac: want_frac, height, widths, pad, flow, key, isolates, layout, shaped: true, lines: 1, run: false });
             y += f64::from(height);
             if is_last_code && code_vgap > 0.0 {
                 y += code_vgap;
+            }
+            if !widget_lines.is_empty() {
+                for &(li, w) in &widget_lines {
+                    if li == last_li {
+                        let gh = w.height * scale;
+                        placed_widgets.push(PlacedLineWidget { child: w.child, y: y.round() as f32, height: gh });
+                        y += f64::from(gh);
+                    }
+                }
             }
         }
         let (asc, desc) = self.primary_extents(style.family, style.weight, style.italic).unwrap_or((0.8, 0.2));
@@ -238,7 +327,7 @@ impl TextSystem {
             style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, byte_order: spec.is_byte_order(), ascii,
         }));
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
-        ParagraphLayout { paragraphs, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, keyed, lazy }
+        ParagraphLayout { paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, keyed, lazy }
     }
 }
 

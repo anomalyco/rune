@@ -41,9 +41,22 @@ impl TextLayout {
     }
 }
 
+/// A full-width block widget reserved after a visual line in a [`ParagraphLayout`], in device px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedLineWidget {
+    /// Direct child ordinal on the text element (`El::line_widget`).
+    pub child: u32,
+    /// Top of the reserved gap in layout device px relative to the text origin.
+    pub y: f32,
+    /// Height of the reserved gap in layout device px.
+    pub height: f32,
+}
+
 /// A by-paragraph field's paragraphs, top to bottom, in device px.
 pub struct ParagraphLayout {
     pub paragraphs: Vec<Paragraph>,
+    /// Placed full-width block widgets (`El::line_widget`), empty when none are attached.
+    pub line_widgets: Vec<PlacedLineWidget>,
     pub(crate) width: f32,
     pub(super) full_width: f32,
     pub(super) height: f32,
@@ -93,8 +106,8 @@ impl ParagraphLayout {
     /// Rebuilds this layout after filling waiting paragraphs, preserving all metadata fields
     /// (exhaustive destructure prevents field drift across fills).
     pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
-        let Self { paragraphs: _, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
-        Self { paragraphs, width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
+        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
+        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
     }
 
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
@@ -226,7 +239,7 @@ impl<'a> Piece<'a> {
 }
 
 /// Its shaped text's byte at byte `local` of a paragraph with these isolated pills.
-fn shaped(isolates: &[(u32, u32)], local: usize) -> usize {
+pub(super) fn shaped(isolates: &[(u32, u32)], local: usize) -> usize {
     local + isolates.iter().map(|&(a, b)| ISOLATE * (usize::from((a as usize) < local) + usize::from(b as usize <= local))).sum::<usize>()
 }
 

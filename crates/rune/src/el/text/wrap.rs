@@ -291,16 +291,25 @@ impl El {
     /// Keep a text field to one line: long text scrolls sideways under the caret instead of
     /// wrapping. Fields are multi-line by default.
     pub fn single_line(mut self) -> Self {
+        let mut dropped = Vec::new();
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.single_line = true;
             i.edit.set_single_line(true);
+            dropped.extend(i.line_widgets.drain(..).map(|w| w.child as usize));
             if let Some(t) = &mut self.text {
                 t.wrap = false;
                 t.wrap_anywhere = false;
+                if !t.cold.line_widgets.is_empty() {
+                    t.cold.line_widgets.clear();
+                    t.shape = None;
+                }
                 if i.edit.is_masked() {
                     t.replace_content(i.edit.display().0);
                 }
             }
+        }
+        if !dropped.is_empty() {
+            self.drop_widget_children(dropped);
         }
         self
     }

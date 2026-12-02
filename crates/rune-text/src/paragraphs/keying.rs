@@ -165,6 +165,16 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         for ss in span_styles_in(spec.span_styles, a, b, &isolates) {
             (0x7370_616e_7374_7901u64, ss).hash(&mut h);
         }
+        if !spec.line_widgets.is_empty() {
+            let next_a = if start <= z { Some(start) } else { None };
+            for w in spec.line_widgets {
+                let at = w.at as usize;
+                let in_para = at >= a && next_a.map_or(at <= b, |na| at < na);
+                if in_para {
+                    (0x6c69_6e65_7769_6467u64, at.min(b) - a, w.height.to_bits()).hash(&mut h);
+                }
+            }
+        }
         found.push((a, b, flow, h.finish(), isolates, None));
     }
     close(&mut run, found);

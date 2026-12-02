@@ -168,6 +168,21 @@ pub fn mix_inline_boxes(key: u64, inline_boxes: &[InlineBoxRun]) -> u64 {
     h.finish()
 }
 
+/// Mixes `El::line_widget` block-widget slots into a [`shape_key`]. Returns `key` unchanged when
+/// `line_widgets` is empty, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_line_widgets(key: u64, line_widgets: &[crate::LineWidgetRun]) -> u64 {
+    if line_widgets.is_empty() {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x6c69_6e65_7769_6467u64).hash(&mut h);
+    for w in line_widgets {
+        (w.at, w.height.to_bits()).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// [`shape_key`] for a paragraph laid out in `base`: left to right keeps the key, the others
 /// salt it, as their bidi levels shape the same text differently.
 #[doc(hidden)]

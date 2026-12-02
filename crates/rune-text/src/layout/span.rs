@@ -364,6 +364,16 @@ pub struct InlineBoxRun {
     pub child: u32,
 }
 
+/// A full-width block widget reserved below the visual line holding UTF-8 byte offset `at` of a
+/// text field, bound to direct child ordinal `child` (`El::line_widget`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineWidgetRun {
+    pub at: u32,
+    pub height: f32,
+    pub child: u32,
+}
+
 const fn nonneg_pt(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }

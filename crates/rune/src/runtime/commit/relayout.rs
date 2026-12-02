@@ -416,7 +416,7 @@ impl Measurement<'_> {
                 }
             }
             lay_out_text(text, &mut nodes[i], w, scale);
-            if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some()) {
+            if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()) {
                 inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
             }
         }

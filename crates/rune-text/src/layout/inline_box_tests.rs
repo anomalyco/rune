@@ -329,6 +329,7 @@ fn measure_inline_matches_layout_to_the_bit() {
             pills: &[],
             span_boxes: &[],
             inline_boxes: &runs,
+        line_widgets: &[],
         no_wrap_ranges: &[], span_styles: &[], element_features: &[],
             text_indent: 0.0,
             style,

@@ -224,6 +224,8 @@ pub struct InputSpec {
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
+    /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
+    pub(crate) line_widgets: Vec<crate::text::LineWidgetRun>,
     pub(crate) rich_style: crate::edit::RichStyle,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
@@ -319,6 +321,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         decoration_strikes: Vec::new(),
         decoration_overlines: Vec::new(),
         line_fills: Vec::new(),
+        line_widgets: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,
@@ -414,12 +417,16 @@ impl El {
             input.concealed_override = None;
             input.replacements_override = None;
             let single = input.single_line;
+            let dropped: Vec<usize> = input.line_widgets.drain(..).map(|w| w.child as usize).collect();
             if let Some(text) = &mut self.text {
                 text.replace_content(input.edit.display().0);
                 text.redacted = true;
                 if !single {
                     text.wrap_anywhere = true;
                 }
+            }
+            if !dropped.is_empty() {
+                self.drop_widget_children(dropped);
             }
             self.sync_input_pills();
             self.sync_input_rich();
