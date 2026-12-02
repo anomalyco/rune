@@ -40,7 +40,6 @@ impl RuntimeCore {
         if self.default_button_key(app, ev, one, layer_scope) { return true; }
         one.physical_key = physical_key;
         if self.playground_nav(app, ev, one) { return true; }
-        if app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) { return true; }
         if self.focused_input().is_some() {
             self.edit.input_click.clear_last();
         }
@@ -48,8 +47,10 @@ impl RuntimeCore {
             return true;
         }
         // Escape the focused element passed on closes the topmost open surface that asks
-        // (`El::on_escape`), wherever focus is, before a field's blur or a modal's dismissal.
+        // (`El::on_escape`), wherever focus is, before a field's blur, a modal's dismissal or
+        // the window's `on_key`.
         if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one, layer_scope) { return true; }
+        if app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) { return true; }
         let mut layer_tried = false;
         if let Some(layer) = layer_scope && ev.key == crate::Key::Escape {
             layer_tried = true;

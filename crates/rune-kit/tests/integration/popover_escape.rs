@@ -176,3 +176,86 @@ fn by_default_escape_leaves_a_popover_open() {
     press(&mut rt, Key::Escape);
     assert!(rt.state.open);
 }
+
+#[derive(Default)]
+struct WindowKeys {
+    open: bool,
+    popover_escape: bool,
+    window_escapes: usize,
+    window_other: Vec<Key>,
+}
+
+fn window_keys_view(s: &WindowKeys, _: &mut Cx<WindowKeys>) -> El {
+    let mut k = Kit::neutral(true);
+    k.popover_escape = s.popover_escape;
+    let mut layer = Vec::new();
+    let trigger = Button::new("Open").on_press(|s: &mut WindowKeys| s.open = true).build(&k).key("open");
+    let body = Popover::new("details").trigger(trigger).open(s.open)
+        .on_close(|s: &mut WindowKeys| s.open = false)
+        .child(Button::new("Close").on_press(|s: &mut WindowKeys| s.open = false).build(&k).key("close"))
+        .build(&k, &mut layer);
+    root(body, layer)
+}
+
+#[test]
+fn escape_closes_a_popover_before_window_on_key_when_nothing_is_focused() {
+    let mut rt = Runtime::new(
+        WindowKeys { open: true, popover_escape: true, ..WindowKeys::default() },
+        window_keys_view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(|s, ev, _| {
+        if ev.key == Key::Escape {
+            s.window_escapes += 1;
+            true
+        } else {
+            s.window_other.push(ev.key.clone());
+            true
+        }
+    });
+    rt.frame(0.0);
+    assert!(!rt.has_focus());
+
+    // Non-Escape and modified Escape still reach window on_key first when nothing is focused.
+    rt.key(KeyEvent { key: Key::Tab, mods: Default::default() });
+    rt.frame(0.0);
+    assert!(rt.state.open);
+    assert!(!rt.has_focus(), "window on_key still runs before Tab traversal");
+    assert_eq!(rt.state.window_other, [Key::Tab]);
+
+    rt.key(KeyEvent { key: Key::Escape, mods: rune::Mods { shift: true, ..Default::default() } });
+    rt.frame(0.0);
+    assert!(rt.state.open, "modified Escape does not dismiss on_escape");
+    assert_eq!(rt.state.window_escapes, 1);
+
+    // Unmodified Escape closes the popover instead of going to window on_key.
+    rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+    rt.frame(0.0);
+    assert!(!rt.state.open, "unmodified Escape closes the popover with nothing focused");
+    assert_eq!(rt.state.window_escapes, 1, "window on_key does not see the Escape that closed the popover");
+
+    // Once closed, Escape reaches window on_key as usual.
+    rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.window_escapes, 2);
+}
+
+#[test]
+fn default_kit_still_sends_unfocused_escape_to_window_on_key() {
+    let mut rt = Runtime::new(
+        WindowKeys { open: true, popover_escape: false, ..WindowKeys::default() },
+        window_keys_view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(|s, ev, _| {
+        if ev.key == Key::Escape { s.window_escapes += 1; true } else { false }
+    });
+    rt.frame(0.0);
+    assert!(!rt.has_focus());
+    rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+    rt.frame(0.0);
+    assert!(rt.state.open, "default Kit keeps popover_escape off");
+    assert_eq!(rt.state.window_escapes, 1);
+}
