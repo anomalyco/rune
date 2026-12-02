@@ -71,3 +71,4 @@ jobs:
       # and rune-i18n (`icu_provider/sync`) do not alter the core feature set.
       - run: cargo test -p rune-ref
       - run: cargo test -p rune-i18n
+      - run: cargo test -p rune-cli --all-targets --no-fail-fast

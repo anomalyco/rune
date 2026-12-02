@@ -1,0 +1,1 @@
+- CI: run `rune-cli` unit and integration tests (`cargo test -p rune-cli --all-targets --no-fail-fast`) in the scheduled and manual Linux, Windows, and macOS test workflows.

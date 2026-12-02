@@ -69,6 +69,8 @@ jobs:
         run: >-
           cargo test -p rune -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-mermaid -p rune-kit
           --lib --no-fail-fast
+      - name: Run rune-cli unit and integration tests
+        run: cargo test -p rune-cli --all-targets --no-fail-fast
 
   windows-tests:
     needs: changes
@@ -87,3 +89,5 @@ jobs:
         run: >-
           cargo test -p rune -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-mermaid -p rune-kit
           --lib --no-fail-fast
+      - name: Run rune-cli unit and integration tests
+        run: cargo test -p rune-cli --all-targets --no-fail-fast
