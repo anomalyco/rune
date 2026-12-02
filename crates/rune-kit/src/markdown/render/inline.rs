@@ -254,7 +254,9 @@ impl Renderer {
     pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color) -> El {
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item.
-        let mut e = rich(inl.text.clone(), self.spans(inl, style)).font(style).color(color).exact_lines();
+        // Greedy wrapping matches browser prose layout and guarantees a streamed reply never
+        // re-breaks lines or changes height on the frame streaming ends.
+        let mut e = rich(inl.text.clone(), self.spans(inl, style)).font(style).color(color).exact_lines().wrap_greedy();
         if self.wrap_anywhere {
             e = e.wrap_anywhere();
         }

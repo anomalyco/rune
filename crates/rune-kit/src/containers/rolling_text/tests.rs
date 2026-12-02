@@ -1,0 +1,251 @@
+use super::memory::{self, MAX_BYTES, MAX_LABELS, Opts, diff, pair_runs, stored};
+use super::tokens::{Kind, split};
+use super::wheel::{self, Cascade, collapse, entry_ranks, roll_target};
+use super::*;
+use unicode_segmentation::UnicodeSegmentation;
+
+const OPTS: Opts = Opts { duration: 0.5, stagger: None, cascade: Cascade::Outward, trailing: false, flip: false, reduced: false };
+const FONT: TextStyle = TextStyle::new(13.0, 400.0);
+
+fn keys(text: &str) -> Vec<String> {
+    split(text).tokens.into_iter().map(|t| if t.key.is_empty() { format!("'{}'", t.text) } else { t.key }).collect()
+}
+
+#[test]
+fn digits_are_keyed_by_place_around_the_decimal_point() {
+    assert_eq!(keys("5"), ["n0d0"]);
+    assert_eq!(keys("15"), ["n0d1", "n0d0"]);
+    assert_eq!(keys("$9.9"), ["n0c$", "n0d0", "n0p", "n0d-1"]);
+    assert_eq!(keys("$10.9"), ["n0c$", "n0d1", "n0d0", "n0p", "n0d-1"]);
+    assert_eq!(keys("1,000"), ["n0d3", "n0g3", "n0d2", "n0d1", "n0d0"]);
+    assert_eq!(keys("-$42.10"), ["n0s-", "n0c$", "n0d1", "n0d0", "n0p", "n0d-1", "n0d-2"]);
+    assert_eq!(keys("+$42.10")[0], "n0s+");
+}
+
+#[test]
+fn prose_around_numbers_is_literal_and_numbers_count_from_the_left() {
+    assert_eq!(keys("Used 12 tools"), ["'U'", "'s'", "'e'", "'d'", "' '", "n0d1", "n0d0", "' '", "'t'", "'o'", "'o'", "'l'", "'s'"]);
+    assert_eq!(keys("0:30"), ["n0d0", "':'", "n1d1", "n1d0"]);
+    assert_eq!(keys("2 files, 1 search")[..3], ["n0d0", "' '", "'f'"]);
+    assert!(keys("2 files, 1 search").contains(&"n1d0".to_string()), "a comma before a space is prose");
+    assert_eq!(keys("1,2"), ["n0d0", "','", "n1d0"], "a group needs three digits");
+    assert_eq!(keys("x-1")[1], "'-'", "a hyphen after a word is no sign");
+    assert_eq!(keys("v1.2.3"), ["'v'", "n0d0", "n0p", "n0d-1", "'.'", "n1d0"]);
+}
+
+#[test]
+fn magnitude_trend_ignores_sign_like_rolling_number() {
+    let m = |t: &str| split(t).numbers.remove(0);
+    assert_eq!(m("9").trend(&m("10")), 1);
+    assert_eq!(m("1,000").trend(&m("999")), -1);
+    assert_eq!(m("$9.99").trend(&m("$10.00")), 1);
+    assert_eq!(m("1.5").trend(&m("1.50")), 0);
+    assert_eq!(m("-5").trend(&m("-6")), 1, "a negative number growing rolls up, as its digits do");
+    assert_eq!(m("+$42.10").trend(&m("-$42.10")), 0);
+}
+
+#[test]
+fn wheels_roll_only_the_way_the_number_moves() {
+    assert_eq!(roll_target(9, 0, 1), 10, "9 → 10: one face up");
+    assert_eq!(roll_target(0, 9, -1), -1, "0 → 9 counting down: one face down");
+    assert_eq!(roll_target(5, 5, 1), 5, "an unchanged digit holds");
+    assert_eq!(roll_target(14, 8, -1), 8);
+    assert_eq!(roll_target(3, 7, 1), 7);
+    assert_eq!(roll_target(3, 7, -1), -3);
+    assert_eq!(roll_target(2, 9, 0), -1, "no direction: the short way");
+    assert_eq!(wheel::face(-1), '9');
+    assert_eq!(wheel::face(23), '3');
+}
+
+#[test]
+fn new_glyphs_cascade_outward_from_the_digits_that_stay() {
+    let r = entry_ranks(&[false, false, true, true], Cascade::Outward);
+    assert_eq!(r, [2, 1, 0, 0]);
+    let r = entry_ranks(&[true, false, false, true], Cascade::Outward);
+    assert_eq!(r, [0, 1, 1, 0]);
+    assert_eq!(entry_ranks(&[false, false, false], Cascade::Outward), [1, 2, 3], "left to right when nothing stays");
+    assert_eq!(entry_ranks(&[false, true, false], Cascade::End), [2, 0, 1]);
+    assert_eq!(entry_ranks(&[false, true, false], Cascade::None), [1, 0, 1]);
+}
+
+#[test]
+fn new_columns_slide_from_the_next_kept_edge_and_trailing_ones_from_the_end() {
+    let pos = |k: &str| match k { "a" => Some((0.0, 10.0)), "b" => Some((10.0, 10.0)), _ => None };
+    let starts = collapse(&["x", "a", "y", "b", "z"], &pos, 0.0);
+    assert_eq!(starts, [Some(0.0), None, Some(10.0), None, Some(20.0)]);
+    assert_eq!(collapse(&["x"], &|_| None, -30.0), [Some(-30.0)]);
+}
+
+#[test]
+fn the_entrance_holds_for_fourteen_percent_then_rises_without_overshoot() {
+    let e = wheel::ENTRANCE.as_slice();
+    assert_eq!(e.len(), 49);
+    assert!(e.iter().take_while(|p| p[0] <= wheel::HOLD).all(|p| p[1] == 0.0), "holds below the slot");
+    assert!(e.windows(2).all(|w| w[1][1] >= w[0][1] && w[1][0] > w[0][0]), "rises monotonically");
+    assert_eq!(e[48], [1.0, 1.0]);
+}
+
+#[test]
+fn the_spring_is_rolling_numbers_critically_damped_curve() {
+    let s = wheel::spring(0.5);
+    assert!((s.omega() - 20.0).abs() < 1e-3 && s.bounce == 0.0);
+    assert!((wheel::duration_of(RollingText::SPRING) - 0.5).abs() < 1e-5);
+    // x(t) = (d + 10d·t)·e^(−10t) in durations, from rest.
+    for t in [0.1_f32, 0.25, 0.5] {
+        let (x, _) = s.sample(1.0, 0.0, 0.0, t * 0.5);
+        let want = (1.0 + 10.0 * t) * (-10.0 * t).exp();
+        assert!((x - want).abs() < 1e-3, "t {t}: {x} vs {want}");
+    }
+}
+
+fn plan(key: &str, text: &str) -> memory::Plan {
+    memory::plan(key, text, FONT, OPTS)
+}
+
+fn wheel_of<'a>(p: &'a memory::Plan, token: &str) -> &'a memory::Wheel {
+    p.cols.iter().find(|c| c.token == token).and_then(|c| c.wheel.as_ref()).unwrap()
+}
+
+#[test]
+fn a_carry_rolls_every_changed_wheel_one_face_up_together() {
+    plan("carry", "199");
+    let p = plan("carry", "200");
+    for (place, moved) in [("n0d2", 1), ("n0d1", 1), ("n0d0", 1)] {
+        let w = wheel_of(&p, place);
+        assert_eq!((w.moved, w.delay), (moved, 0.0), "{place}");
+    }
+    assert!(p.cols.iter().all(|c| !c.enters && c.delay == 0.0), "the digits that stay roll together, with no lag");
+    let p = plan("carry", "199");
+    assert_eq!(wheel_of(&p, "n0d0").moved, -1, "and back down one face");
+}
+
+#[test]
+fn growing_past_a_thousand_keeps_the_wheels_and_brings_a_digit_and_a_separator() {
+    plan("grow", "999");
+    let p = plan("grow", "1,000");
+    let entering: Vec<&str> = p.cols.iter().filter(|c| c.enters).map(|c| c.token.as_str()).collect();
+    assert_eq!(entering, ["n0d3", "n0g3"]);
+    let one = &p.cols[0];
+    assert_eq!(one.dx, 0.0, "the new 1 slides out from where the old 9 was: the left edge");
+    let comma = &p.cols[1];
+    let one_w = rune::text::advance("1", FONT);
+    assert!((comma.dx + one_w).abs() < 0.01, "the comma slides out from there too: {} vs {one_w}", comma.dx);
+    assert_eq!(comma.delay, 0.0, "the comma sits next to the 9s that stay; it waits only for the hold");
+    assert!(one.delay > 0.0 && one.delay <= 0.5 * 0.3, "the 1 cascades after it: {}", one.delay);
+    assert_eq!(p.cols.iter().filter(|c| c.wheel.as_ref().is_some_and(|w| w.moved == 1)).count(), 3);
+}
+
+#[test]
+fn unchanged_digits_hold_and_decimals_keep_their_places() {
+    plan("cash", "$9.9");
+    let p = plan("cash", "$10.9");
+    assert_eq!(wheel_of(&p, "n0d-1").moved, 0, ".9 holds");
+    assert_eq!(wheel_of(&p, "n0d0").moved, 1, "9 → 0 rolls one face up");
+    assert!(p.cols.iter().find(|c| c.token == "n0d1").unwrap().enters);
+}
+
+#[test]
+fn a_changed_sign_crossfades_in_its_role() {
+    plan("sign", "+$42.10");
+    let p = plan("sign", "-$42.10");
+    let minus = p.cols.iter().find(|c| c.token == "n0s-").unwrap();
+    assert!(minus.enters && minus.replaces && minus.dx.abs() < 0.01, "the minus crossfades where the plus was");
+    assert!(p.kiss);
+    assert!(p.cols.iter().filter_map(|c| c.wheel.as_ref()).all(|w| w.moved == 0), "the digits hold");
+}
+
+#[test]
+fn a_plural_s_fades_in_and_the_count_rolls() {
+    plan("plural", "Used 1 tool");
+    let p = plan("plural", "Used 2 tools");
+    assert_eq!(wheel_of(&p, "n0d0").moved, 1);
+    let entering: Vec<&str> = p.cols.iter().filter(|c| c.enters).map(|c| c.text.as_str()).collect();
+    assert_eq!(entering, ["s"]);
+    assert!(!p.cols.last().unwrap().replaces);
+}
+
+#[test]
+fn a_new_label_shows_whole_and_the_same_text_changes_nothing() {
+    let p = plan("whole", "12 files");
+    assert!(p.cols.iter().all(|c| !c.enters));
+    let again = plan("whole", "12 files");
+    assert!(again.cols.iter().all(|c| !c.enters));
+    assert_eq!(p.cols.iter().map(|c| c.id).collect::<Vec<_>>(), again.cols.iter().map(|c| c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_burst_keeps_the_faces_the_reel_may_still_be_between() {
+    plan("burst", "1");
+    for n in ["2", "3", "4", "5", "14", "8"] {
+        plan("burst", n);
+    }
+    let w = wheel_of(&plan("burst", "8"), "n0d0").clone();
+    assert_eq!(w.target, 8, "14 → 8 rolls down six faces, not up four");
+    assert_eq!(w.span(), (4, 15));
+}
+
+#[test]
+fn memory_is_bounded_and_a_label_built_every_frame_keeps_its_own() {
+    for i in 0..3_000 {
+        plan("busy", &format!("{}", i % 7));
+        plan(&format!("row-{i}"), "0:30");
+        assert!(stored().0 <= MAX_LABELS && stored().1 <= MAX_BYTES);
+    }
+    let first = plan("busy", "3");
+    let again = plan("busy", "3");
+    assert!(again.cols[0].id == first.cols[0].id, "the busy label kept its memory");
+}
+
+#[test]
+fn long_labels_are_bounded_by_bytes() {
+    let long = "x".repeat(2_000);
+    for i in 0..200 {
+        plan(&format!("long-{i}"), &long);
+        assert!(stored().1 <= MAX_BYTES);
+    }
+}
+
+fn kept(old: &str, new: &str) -> String {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.graphemes(true).collect(), new.graphemes(true).collect());
+    diff(&o, &n, false).iter().zip(&n).map(|(m, c)| if m.is_some() { *c } else { "_" }).collect()
+}
+
+#[test]
+fn prose_keeps_its_prefixes_suffixes_and_runs() {
+    assert_eq!(kept("Copy password", "Copied, clears in 0:30"), "Cop___________________");
+    assert_eq!(kept("Save draft", "Saved draft"), "Save_ draft");
+    assert_eq!(kept("xxabyy", "xqqqabzyy"), "x___ab_yy");
+    assert_eq!(kept("e\u{301}x", "e\u{301}y"), "e\u{301}_");
+}
+
+#[test]
+fn replaced_prose_pairs_within_each_changed_run() {
+    let m = [Some(0), None, None, Some(2)];
+    assert_eq!(pair_runs(3, &m, false), [None, Some(1), None, None]);
+    assert_eq!(pair_runs(3, &m, true), [None, None, Some(1), None]);
+}
+
+#[test]
+fn bidi_text_is_one_text() {
+    assert!(tokens::bidi("אב 12") && !tokens::bidi("Used 12 tools"));
+    let _ = Kind::Symbol;
+}
+
+/// In a right-to-left window a count keeps its digits in reading order (12, not 21).
+#[test]
+fn digits_keep_their_order_in_a_right_to_left_window() {
+    fn view(label: &&'static str, _: &mut rune::Cx<&'static str>) -> El {
+        let k = Kit::neutral(true);
+        rune::col().dir(Direction::Rtl).w(300.0).child(RollingText::new("rtl-count", *label).build(&k))
+    }
+    let mut rt = rune::Runtime::new("12", view, (300.0, 100.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let top = els.iter().find(|e| e.key.as_deref() == Some("rtl-count")).unwrap().rect[1];
+    // Each wheel's face at rest sits level with the label; the rest of its reel is clipped away.
+    let mut cells: Vec<(String, f32)> = els.into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("rtl-count.") && k.contains(".t.")) && (e.rect[1] - top).abs() < 0.5)
+        .map(|e| (e.text.clone().unwrap_or_default(), e.rect[0])).collect();
+    cells.sort_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(cells.into_iter().map(|c| c.0).collect::<String>(), "12");
+}

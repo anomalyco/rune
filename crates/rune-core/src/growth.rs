@@ -29,20 +29,32 @@ pub struct StreamEdge {
     pub overflow: bool,
     /// Word fade-in duration in seconds (0 = words appear at once).
     pub word_fade: f32,
+    /// Hold back the unfilled fraction of the final wrapped line (`stream_height_lag`).
+    /// Disable when `clip` is true and you want slow-streaming lines full-height once opened
+    /// rather than clipped through their descenders while filling left-to-right.
+    pub line_lag: bool,
+    /// Optional override for `pace::TRAIL` (half the steady trailing cushion in points; 0 = default).
+    pub trail: f32,
+    /// Optional acceleration cap while streaming (pt/s^2; 0 = `pace::ACCEL`). Bounds velocity
+    /// lurches when a tall block (table row, code card) mounts in one frame.
+    pub accel: f32,
 }
 
 pub mod edge {
     use super::StreamEdge;
     pub const FEATHER: StreamEdge = StreamEdge {
         name: "feather",
-        mask_max: 28.0,
-        floor: 18.0,
-        shrink: 1.8 * 60.0,
+        mask_max: 24.0,
+        floor: 0.0,
+        shrink: 300.0,
         catch_up: 1.0,
         duration: 1.0,
         clip: true,
         overflow: false,
-        word_fade: 0.18,
+        word_fade: 0.10,
+        line_lag: true,
+        trail: 0.0,
+        accel: 0.0,
     };
     pub const FAST_FEATHER: StreamEdge = StreamEdge {
         name: "fast-feather",
@@ -54,6 +66,9 @@ pub mod edge {
         clip: true,
         overflow: false,
         word_fade: 0.18,
+        line_lag: true,
+        trail: 0.0,
+        accel: 0.0,
     };
     pub const NO_MASK: StreamEdge = StreamEdge {
         name: "no-mask",
@@ -65,6 +80,9 @@ pub mod edge {
         clip: false,
         overflow: false,
         word_fade: 0.0,
+        line_lag: true,
+        trail: 0.0,
+        accel: 0.0,
     };
     pub const WORD_FADE: StreamEdge = StreamEdge {
         name: "word-fade",
@@ -76,6 +94,9 @@ pub mod edge {
         clip: false,
         overflow: false,
         word_fade: 0.36,
+        line_lag: true,
+        trail: 0.0,
+        accel: 0.0,
     };
     pub const ALL: [StreamEdge; 4] = [FEATHER, FAST_FEATHER, NO_MASK, WORD_FADE];
 }
@@ -111,27 +132,52 @@ pub mod caps {
     pub const APPROACH_MIN: f32 = 3.0;
 }
 
-/// A streaming row's climb (`El::streaming`): one critically damped follower whose stiffness
-/// tracks how fast its target has been rising, so a slow stream creeps on steadily between
-/// words and lines, a fast one keeps up, and the speed never kicks up from rest per arrival.
-/// It trails by `2 × rate / ω` (`2 × TRAIL` once the rate sets ω), held back under the feather.
+/// A streaming row's C^2 jerk-limited climb (`El::streaming`): a 3-state (h, v, a) plant with
+/// a 2-pole arrival rate estimator, rate-adaptive cushion C_0(r) (C_0(0) = 0 on pauses and
+/// 1-line replies), and a lookahead jerk-limited zero-overshoot braking barrier v_stop(d_stop).
 pub mod pace {
-    /// Seconds the arrival rate is averaged over.
-    pub const WINDOW: f32 = 0.5;
-    /// Half the points a steady stream's climb trails its text by.
-    pub const TRAIL: f32 = 4.0;
-    /// Least stiffness (1/s) while the stream runs: a slow one creeps rather than stopping.
-    pub const MIN: f32 = 2.5;
-    /// Least stiffness once the stream has ended, reached over [`LAND_RAMP`] seconds, so the
-    /// last of it lands in under half a second.
+    /// 1st-pole arrival-rate time constant (s); unit DC gain into `raw_rate`.
+    pub const TAU_RATE: f32 = 0.50;
+    /// 2nd-pole smoothing time constant (s) from `raw_rate` into `rate`.
+    pub const TAU_SMOOTH: f32 = 0.12;
+    /// Legacy alias kept for external readers.
+    pub const WINDOW: f32 = TAU_RATE;
+    /// Base rate-adaptive cushion (pt) at moderate-to-high token rates.
+    pub const C_BASE: f32 = 6.0;
+    /// Scale on the braking stopping-envelope cushion term.
+    pub const K_ENV: f32 = 0.52;
+    /// Half-saturation rate (pt/s) for the C_0(r) cushion (ensures C_0(0) = 0).
+    pub const R_0: f32 = 6.0;
+    /// Maximum steady-state cushion (pt).
+    pub const C_CAP: f32 = 28.8;
+    /// Proportional cushion gain while streaming (1/s).
+    pub const K_P_STREAM: f32 = 6.0;
+    /// Proportional landing gain once the stream ends (1/s).
+    pub const K_P_LAND: f32 = 90.0;
+    /// Smoothstep blend duration into landing gain once streaming ends (s).
+    pub const LAND_RAMP: f32 = 0.02;
+    /// Velocity-to-acceleration feedback gain (1/s).
+    pub const K_V: f32 = 25.0;
+    /// Acceleration limits (pt/s^2): upward pickup and downward braking.
+    pub const A_UP: f32 = 6000.0;
+    pub const A_BRAKE: f32 = 8000.0;
+    /// Jerk limits (pt/s^3): C^2 smooth pickup and responsive braking.
+    pub const J_UP: f32 = 300_000.0;
+    pub const J_BRAKE: f32 = 400_000.0;
+    /// Streaming velocity ceiling (pt/s; covers ~450 tok/s without saturation).
+    pub const V_MAX: f32 = 960.0;
+    /// Seconds without a new word that make the next one a restart rather than a steady creep.
+    pub const RESTART_AFTER: f32 = 0.4;
+    /// Legacy alias kept for internal restart bookkeeping.
+    pub const RESTART_DECAY: f32 = 0.25;
+    /// Legacy aliases kept for compatibility.
+    pub const TRAIL: f32 = 5.2;
+    pub const MIN: f32 = 10.0;
+    pub const STEADY: f32 = 3.0;
     pub const LAND: f32 = 18.0;
-    pub const LAND_RAMP: f32 = 0.15;
-    /// Least speed (points per second) once the stream has ended: it stops rather than creeps.
     pub const LAND_MIN: f32 = 8.0;
-    /// Most stiffness, for the fastest stream.
     pub const MAX: f32 = 40.0;
-    /// Hardest change of speed (points per second squared).
-    pub const ACCEL: f32 = 6000.0;
+    pub const ACCEL: f32 = A_UP;
 }
 
 pub const SUBSTEP: f32 = 1.0 / 240.0;
@@ -212,8 +258,9 @@ pub(crate) enum Pace {
     #[default]
     Rest,
     /// Climbing on the arrival rate: from a row's first streaming frame until it rests off the
-    /// stream. `ended` counts the seconds since the stream stopped feeding it.
-    Climbing { ended: f32 },
+    /// stream. `ended` counts the seconds since the stream stopped feeding it, and `restart`
+    /// says this climb is the first word after a pause (see [`pace::RESTART_AFTER`]).
+    Climbing { ended: f32, restart: f32 },
 }
 
 /// Where a glide's spring stops.
@@ -296,11 +343,15 @@ pub struct GrowTrack {
     pub give: Option<f32>,
     /// Whether it climbs on its stream's pace.
     pub(crate) pace: Pace,
-    /// Points per second the target has been rising at, averaged over [`pace::WINDOW`].
-    ///
-    /// It sits beside [`Pace`] rather than inside it because it outlives a restarted climb: a
-    /// streaming row snapped to a new height keeps the rate it had when the pace picks up again.
+    /// Points per second the target has been rising at (2nd-pole smoothed rate r_hat).
     pub(crate) rate: f32,
+    /// 1st-pole arrival-rate impulse accumulator q (pt/s).
+    pub(crate) raw_rate: f32,
+    /// Current vertical acceleration a (pt/s^2) for C^2 jerk-limited streaming climbs.
+    pub(crate) a: f32,
+    /// Whether this track was moving on the previous frame (for `El::on_growth_settled` edge detection).
+    #[doc(hidden)]
+    pub was_moving: bool,
 }
 
 /// A row within this many points of its height, moving slower than `SETTLE_V` points a second,
@@ -311,7 +362,7 @@ const SETTLE_V: f32 = 1.5;
 
 impl GrowTrack {
     pub fn settled(h: f32) -> GrowTrack {
-        GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0 }
+        GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, was_moving: false }
     }
 
     #[doc(hidden)]
@@ -325,6 +376,13 @@ impl GrowTrack {
     }
 
     fn at_rest(&self, remaining: f32) -> bool {
+        if self.paced() {
+            return if self.streaming {
+                remaining.abs() <= SETTLE && self.v.abs() <= SETTLE_V && self.a.abs() <= 10.0
+            } else {
+                remaining.abs() <= 1.0 / 32.0 && self.v.abs() <= 0.75 && self.a.abs() <= 25.0
+            };
+        }
         // Closing slack under a pinned stack and rows on a reflow override position the
         // viewport: their last step remains visible. A fold glide lands as other rows do:
         // its spring's tail under a sixteenth of a point creeps in steps the pixel snap
@@ -338,11 +396,21 @@ impl GrowTrack {
     pub fn retarget(&mut self, target: f32) {
         if (target - self.target).abs() > 1e-4 {
             let lift = self.lift();
-            if !self.moving() {
+            // `age` here is how long a resting row has waited: a word after a real pause gets
+            // the higher floor; one in a steady slow stream keeps creeping.
+            let moving = self.moving();
+            let restart = self.streaming && !moving && self.age > pace::RESTART_AFTER;
+            if !moving {
                 self.age = 0.0;
             }
             if self.streaming {
-                self.rate += (target - self.target).max(0.0) / pace::WINDOW;
+                let dt_h = (target - self.target).max(0.0);
+                if dt_h > 1e-4 {
+                    self.raw_rate += dt_h / pace::TAU_RATE;
+                }
+                if restart && let Pace::Climbing { restart: r, .. } = &mut self.pace {
+                    *r = pace::RESTART_DECAY;
+                }
             }
             self.target = target;
             self.span = (target - self.h).abs();
@@ -402,8 +470,20 @@ impl GrowTrack {
     /// much on the way; the rest then lands at once, all of it lifted, which the end takes up.
     #[doc(hidden)]
     pub fn ride_up(&mut self, rise: f32) {
+        self.ride_up_within(rise, f32::INFINITY);
+    }
+
+    /// [`Self::ride_up`], with the spring's travel capped at `sweep` points: the rest lands at
+    /// once out of view ([`Stage::StopAt`]), so opening a very tall fold at a pinned end never
+    /// drags thousands of points of it across the viewport. Its contents ease to their layout
+    /// over the visible part rather than chasing the whole remaining distance.
+    #[doc(hidden)]
+    pub fn ride_up_within(&mut self, rise: f32, sweep: f32) {
         let (from, h) = (self.lift(), self.h);
-        let stage = (h + rise.max(0.0)).min(self.target);
+        let full = rise.max(0.0);
+        let capped = full > sweep.max(0.0);
+        let travel = if capped { sweep.max(0.0) } else { full };
+        let stage = (h + travel).min(self.target);
         let (d, end) = (stage - h, self.target - stage);
         let b = if d > 1.0 / 64.0 { (end - from) / d } else { 0.0 };
         self.lift = Lift::Easing { a: if d > 1.0 / 64.0 { from - b * h } else { end }, b };
@@ -463,6 +543,15 @@ impl GrowTrack {
         self.stage.is_set()
     }
 
+    /// Where the glide stops when it stops short of its target (`Stage::StopAt`).
+    #[doc(hidden)]
+    pub fn stop_at(&self) -> Option<f32> {
+        match self.stage {
+            Stage::Free => None,
+            Stage::StopAt(at) => Some(at),
+        }
+    }
+
     /// The same row kind, restarted at `h` with nothing else carried over.
     #[doc(hidden)]
     pub fn restarted(&self, h: f32) -> GrowTrack {
@@ -486,7 +575,7 @@ impl GrowTrack {
         if streaming {
             // `paced |= streaming`: a row already off its stream climbs again from where it was.
             if self.pace == Pace::Rest {
-                self.pace = Pace::Climbing { ended: 0.0 };
+                self.pace = Pace::Climbing { ended: 0.0, restart: 0.0 };
             }
         }
         let glide = glide.filter(|_| !streaming);
@@ -510,6 +599,7 @@ impl GrowTrack {
     /// [`Self::step`] for `dt` seconds, at most a `SUBSTEP`.
     #[doc(hidden)]
     pub fn step_by(&mut self, dt: f32, spring: Spring, edge: &StreamEdge, carrying_tail: bool) {
+        let prev_h = self.h;
         let spring = spring.with_duration(spring.duration.max(self.duration) * edge.duration.max(0.05));
         let aim = self.stage.aim(self.target);
         let rem = aim - self.h;
@@ -520,12 +610,27 @@ impl GrowTrack {
             self.lift = Lift::None;
             self.h = self.target;
             self.v = 0.0;
+            self.a = 0.0;
             self.stage = Stage::Free;
         } else if self.at_rest(rem) {
             self.h = self.target;
             self.v = 0.0;
+            self.a = 0.0;
+            // Time still passes while a paced row rests, so a word after a pause can tell the
+            // pause from a steady stream's next word; a retarget at rest clears it.
+            if self.paced() { self.age += dt; }
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem > 0.0 {
-            self.climb(rem, carrying_tail, dt);
+            self.climb(dt);
+        } else if matches!(self.pace, Pace::Climbing { .. }) && rem <= 0.0 {
+            // Window-wider rewrap shrank target below h: reset streaming acceleration and fall through.
+            self.a = 0.0;
+            let (x, _v) = spring.sample(self.h, self.v, self.target, dt);
+            let lim = caps::MAX * dt;
+            let d = (x - self.h).clamp(-lim, lim);
+            let landed = d <= rem;
+            self.h = if landed { self.target } else { self.h + d };
+            self.v = if landed { 0.0 } else { d / dt };
+            self.age += dt;
         } else if !self.streaming && let Motion::Fold { spring: own, .. } = self.motion {
             // A fold: its own spring for its own time, however far, from the velocity it has.
             let (x, v) = own.sample(self.h, self.v, aim, dt);
@@ -574,7 +679,11 @@ impl GrowTrack {
         }
         // Feather: aims for min(max, max(floor, 1.5 × left to grow)); grows ≤ MASK_GROW/s.
         let left = (self.target - self.h).max(0.0);
-        let aim = if left > 0.25 {
+        let aim = if self.streaming || self.paced() {
+            // Continuous zero-tail feather: covers incoming wraps smoothly and reaches 0.00 pt
+            // on the exact frame h lands (so card bottom borders hit 100% alpha immediately).
+            if left > 1.0 / 32.0 { edge.mask_max.min(2.0 * left) } else { 0.0 }
+        } else if left > 0.25 {
             edge.mask_max.min(edge.floor.max(1.5 * left))
         } else {
             0.0
@@ -593,42 +702,97 @@ impl GrowTrack {
             let aim = if left > 0.25 && !riding { feather.unwrap_or(edge.mask_max).min(depth) } else { 0.0 };
             self.mask = if aim <= self.mask || self.linear_edge { aim } else { (self.mask + FOLD_FEATHER_GROW * dt).min(aim) };
         } else if aim > self.mask {
-            self.mask = if self.linear_edge { aim } else { (self.mask + caps::MASK_GROW * dt).min(aim) };
+            if self.streaming || self.paced() {
+                // Monotonic-alpha law: growing the bottom feather by at most dh = (h - prev_h)
+                // guarantees (h - mask) never moves upward, so already-visible text never flashes
+                // or dims when a new line wraps below it.
+                let dh = (self.h - prev_h).max(0.0);
+                self.mask = (self.mask + dh.min(caps::MASK_GROW * dt)).min(aim);
+            } else {
+                self.mask = if self.linear_edge { aim } else { (self.mask + caps::MASK_GROW * dt).min(aim) };
+            }
         } else {
             self.mask = (self.mask - edge.shrink * dt).max(aim);
         }
-        self.rate *= (-dt / pace::WINDOW).exp();
+        if !matches!(self.pace, Pace::Climbing { .. }) {
+            self.raw_rate *= (-dt / pace::TAU_RATE).exp();
+            self.rate += (self.raw_rate - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
+        }
         if !self.moving() {
+            if !self.stage.is_set() {
+                self.h = self.target;
+                self.v = 0.0;
+                self.a = 0.0;
+            }
             // A glide that shut keeps its contents lifted until what it folded away has left.
             if !self.shut() { self.lift = Lift::None; }
             if !self.streaming {
                 self.pace = Pace::Rest;
                 self.rate = 0.0;
+                self.raw_rate = 0.0;
+                self.a = 0.0;
             }
         }
     }
 
-    /// One substep of a streaming row's climb `rem` points short of its target (see [`pace`]).
-    fn climb(&mut self, rem: f32, carrying_tail: bool, dt: f32) {
-        let Pace::Climbing { ended } = &mut self.pace else { return };
+    /// One substep of the C^2 rate-adaptive cushion controller (`Pace::Climbing`).
+    fn climb(&mut self, dt: f32) {
+        let Pace::Climbing { ended, restart } = &mut self.pace else { return };
+        // 1. 2-pole arrival rate filter (unit DC gain, 0 pt/s step on retarget).
+        self.raw_rate *= (-dt / pace::TAU_RATE).exp();
+        self.rate += (self.raw_rate - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
+        // 2. C^1 smoothstep landing blend once streaming finishes.
         *ended = if self.streaming { 0.0 } else { *ended + dt };
-        let landing = (*ended / pace::LAND_RAMP).min(1.0);
-        let w = (self.rate / pace::TRAIL).clamp(pace::MIN + (pace::LAND - pace::MIN) * landing, pace::MAX);
-        let a = (w * w * rem - 2.0 * w * self.v).clamp(-pace::ACCEL, pace::ACCEL);
-        let mut cap = if rem > caps::LONG_DISTANCE { caps::MAX_LONG } else { caps::MAX };
-        if carrying_tail {
-            cap = cap.min(caps::CARRYING_TAIL);
+        let boost = (*restart / pace::RESTART_DECAY).clamp(0.0, 1.0);
+        *restart = (*restart - dt).max(0.0);
+        let u = (*ended / pace::LAND_RAMP).clamp(0.0, 1.0);
+        let lambda = u * u * (3.0 - 2.0 * u);
+        // 3. Global jerk-limited stopping envelope s_env(v) & inverse v_stop(d).
+        let beta = (pace::A_BRAKE * pace::A_BRAKE) / pace::J_BRAKE;
+        let rc = self.rate.min(pace::V_MAX);
+        let s_env = (rc * rc) / (2.0 * pace::A_BRAKE) + (rc * pace::A_BRAKE) / (2.0 * pace::J_BRAKE);
+        // 4. Rate-adaptive cushion C_eff(r, lambda); C_0(0) = 0 on pauses & 1-line replies.
+        let c0 = (pace::C_BASE * (rc / (rc + pace::R_0)) + pace::K_ENV * s_env).min(pace::C_CAP);
+        let c_eff = c0 * (1.0 - lambda);
+        let v_ff = rc * (1.0 - lambda);
+        // 5. Lookahead zero-overshoot velocity reference.
+        let h_z = if self.a > 0.0 {
+            let t0 = self.a / pace::J_BRAKE;
+            self.h + self.v * t0 + (self.a * self.a * self.a) / (6.0 * pace::J_BRAKE * pace::J_BRAKE)
+        } else {
+            self.h
+        };
+        let rem = (self.target - self.h).max(0.0);
+        let d_stop = (self.target - h_z).max(0.0);
+        let v_stop = ((beta * beta + 8.0 * pace::A_BRAKE * d_stop).sqrt() - beta) * 0.5;
+        let k_floor = 2.0 + (pace::K_P_STREAM - 2.0) * boost;
+        let k_stream = (rc / 3.0).clamp(k_floor, pace::K_P_STREAM);
+        let v_track = if rem >= c_eff {
+            let k_p = k_stream + (pace::K_P_LAND - k_stream) * lambda;
+            v_ff + k_p * (rem - c_eff)
+        } else {
+            let creep = (v_ff / c_eff.max(1e-3)).clamp(k_floor, k_floor.max(3.6));
+            let k_p = creep + (pace::K_P_LAND - creep) * lambda;
+            k_p * rem
+        };
+        let v_ref = v_track.min(v_stop).min(pace::V_MAX);
+        // 6. Jerk-limited C^2 integration (no post-integration velocity corners).
+        let a_cmd = (pace::K_V * (v_ref - self.v)).clamp(-pace::A_BRAKE, pace::A_UP);
+        self.a += (a_cmd - self.a).clamp(-pace::J_BRAKE * dt, pace::J_UP * dt);
+        let v_next = self.v + self.a * dt;
+        if v_next <= 0.0 {
+            self.v = 0.0;
+            self.a = 0.0;
+        } else {
+            self.v = v_next;
         }
-        // No faster than braking at ACCEL still stops on the target. Once the stream has ended,
-        // no slower than LAND_MIN, so the last of it lands rather than crawling; while it runs,
-        // no floor, which would outrun a reveal rising a fraction of a point a word.
-        let v = (self.v + a * dt).max(pace::LAND_MIN * landing).min(cap.min((2.0 * pace::ACCEL * rem).sqrt()));
-        if v * dt >= rem {
+        let next_h = self.h + self.v * dt;
+        if next_h >= self.target {
             self.h = self.target;
             self.v = 0.0;
+            self.a = 0.0;
         } else {
-            self.h += v * dt;
-            self.v = v;
+            self.h = next_h;
         }
         self.age += dt;
     }

@@ -370,7 +370,9 @@ impl MotionState {
         now: f64,
         time_scaled: bool,
         was_present: bool,
-        instant: bool,
+        // This commit snaps its own changes (`Tx::instant`, `Tx::settle`), so a live text's
+        // rewrite shows whole. An unprompted commit snaps layout but still fades appended words.
+        snapped: bool,
         unprompted: bool,
         virtual_mount: bool,
         reduced_motion: bool,
@@ -379,7 +381,7 @@ impl MotionState {
         // A text that has never faded here starts level with its content, or at none when
         // it is entering. A state that outlived its node (an instant parent unmount keeps
         // the reveal, and its path, for the child's return) keeps its words.
-        let mounted_late = !was_present && !instant && !unprompted && !virtual_mount;
+        let mounted_late = !was_present && !snapped && !unprompted && !virtual_mount;
         let (st, vacant) = match self.reveals.entry(id) {
             Entry::Occupied(st) => (st.into_mut(), false),
             Entry::Vacant(st) => {
@@ -387,7 +389,7 @@ impl MotionState {
                 (st.insert(RevealPhase::Idle { shown }), true)
             }
         };
-        let arrival = if instant || (!was_present && virtual_mount) || content.len() < st.shown() || !content.is_char_boundary(st.shown()) {
+        let arrival = if snapped || (!was_present && virtual_mount) || content.len() < st.shown() || !content.is_char_boundary(st.shown()) {
             Arrival::Replaced
         } else if !vacant {
             Arrival::Kept
@@ -736,10 +738,19 @@ impl RuntimeCore {
                 let r = std::mem::take(&mut g.restore);
                 if r > 0.0 { restored.push((ci, *id, r)); }
                 if let Some(share) = g.give { gave.push((*id, (h0 - g.h) * share)); }
-                if !g.moving() { g.give = None; }
+                let now_moving = g.moving();
+                if !now_moving { g.give = None; }
+                if g.was_moving && !now_moving {
+                    if let Some(&ri) = self.tree.node_index.get(id)
+                        && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
+                    {
+                        self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
+                    }
+                }
+                g.was_moving = now_moving;
                 stack.grown += (g.h - h0).max(0.0);
                 st_growing |= g.target > g.h + 1.0 / 128.0;
-                st_moving |= g.moving() || (g.h - h0).abs() > 1e-5;
+                st_moving |= now_moving || (g.h - h0).abs() > 1e-5;
                 st_moving |= stack.slides.step(*id, g, spec.spring, steps);
             }
             stack.order.retain(|id| {

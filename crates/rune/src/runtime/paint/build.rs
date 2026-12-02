@@ -354,7 +354,7 @@ impl RuntimeCore {
             let cover = if is_flight && n.local.w > 0.0 && n.local.h > 0.0 {
                 pose::flight_cover(self.motion.launches(), node_id, n, rect_pt, sc)
             } else { None };
-            let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
+            let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             let can_snap = !snap_disabled && p.transform.rotate == 0.0
                 && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                     && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
@@ -526,6 +526,17 @@ impl RuntimeCore {
             } else {
                 1.0
             };
+            let mut growth_card_clamped = false;
+            if let Some([inset_b, min_h]) = n.vis.cold.get().and_then(|c| c.growth_card)
+                && let Some(gb) = pcold.growth_bottom
+            {
+                let target_b = (gb - inset_b * sc * s).max(r[1] + min_h * sc * s);
+                if r[3] > target_b + 0.5 && target_b >= r[1] {
+                    r[3] = target_b;
+                    r_exact[3] = target_b;
+                    growth_card_clamped = true;
+                }
+            }
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
             // `El::rotate`: this subtree draws into a layer turned about its origin.
             // The layer takes the clips from above; the node's own clips apply inside, upright.
@@ -575,6 +586,25 @@ impl RuntimeCore {
                     (r[3] - ins[3]).min(clip[3]),
                 ];
                 inherit_fade(&mut fade, &mut fade_origin, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
+            }
+            let row_mask = self.paint.row_mask[i];
+            let mut growth_bottom = pcold.growth_bottom;
+            if row_mask >= 0.0 {
+                clip[3] = clip[3].min(r[3]);
+                // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its top.
+                if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) { clip[1] = clip[1].max(r[1]); }
+                inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
+                if self.motion.grows.get(&n.id).is_some_and(|g| g.streaming || g.paced()) {
+                    growth_bottom = Some(r[3]);
+                }
+            }
+            if growth_card_clamped {
+                // Keep the bordered card's rounded bottom edge crisp and 100% opaque at `r[3]`
+                // instead of fading its side borders off into space.
+                fade[3] = 0.0;
+                if let Some(gb) = pcold.growth_bottom && r[3] <= gb + 1.0 {
+                    clip[3] = clip[3].max(r[3] + 1.0);
+                }
             }
             let m = filter_margin + 2.0;
             let visible = match node_turn {
@@ -727,7 +757,7 @@ impl RuntimeCore {
                 group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
                 hit_press_off, press_off_by, anchor, anchor_to, blur, m, visible, isolate,
                 in_cache, open_cache, skip_paint, is_flight, raised, own_scale_moving,
-                scale_motion, cover, own_turn, node_turn, turn_index,
+                scale_motion, cover, own_turn, node_turn, turn_index, growth_bottom,
             });
         }
         self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient)

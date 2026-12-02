@@ -77,6 +77,7 @@ pub(crate) struct Handlers {
     pub app_drag: Option<Box<crate::app_drag::AppDragSourceSpec>>,
     pub app_drop: Option<Box<crate::app_drag::AppDropSpec>>,
     pub on_at_bottom: Option<AtBottomFn>,
+    pub on_growth_settled: Option<PressFn>,
     /// `on_far_from_bottom`: its least distance, the key of the frame whose height counts in
     /// place of the viewport's own (`on_far_from_bottom_under`), and its handler.
     pub on_far_from_bottom: Option<(f32, Option<std::rc::Rc<str>>, AtBottomFn)>,
@@ -211,6 +212,7 @@ impl Empty for Handlers {
         app_drag: None,
         app_drop: None,
         on_at_bottom: None,
+        on_growth_settled: None,
         on_far_from_bottom: None,
         on_visible_rows: None,
         on_layout: None,

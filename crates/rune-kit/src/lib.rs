@@ -60,7 +60,7 @@ pub use containers::keybind::Keybind;
 pub use containers::keybind::KeybindVariant;
 pub use containers::list::List;
 pub use containers::list::ListItem;
-pub use containers::rolling_text::RollingText;
+pub use containers::rolling_text::{Cascade, RollingText};
 pub use containers::table::Cell;
 pub use containers::table::SortDir;
 pub use containers::table::Table;

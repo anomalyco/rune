@@ -56,6 +56,9 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) row_dy: Vec<f32>,
     pub(in crate::runtime) row_h: Vec<f32>,
     pub(in crate::runtime) row_mask: Vec<f32>,
+    /// Highest opaque bottom-edge position `h - mask` presented on each growing row, so
+    /// `withheld` and `rewrap` never pull the bottom feather upward over already-revealed ink.
+    pub(in crate::runtime) edge_top: HashMap<NodeId, f32>,
     /// The scale each node's text drew at (its own and its ancestors'), for text hit tests.
     pub(crate) drawn_scale: Vec<f32>,
     /// Per node: it drew inside its clip and the window in the last build.
@@ -185,6 +188,7 @@ impl PaintState {
             row_dy: Vec::new(),
             row_h: Vec::new(),
             row_mask: Vec::new(),
+            edge_top: HashMap::default(),
             drawn_scale: Vec::new(),
             seen: Vec::new(),
             video_signature: 0,

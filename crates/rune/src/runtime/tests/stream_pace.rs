@@ -73,6 +73,38 @@ fn climb(at: &[f64], width: f32) -> (Vec<f32>, Vec<f32>) {
     (ys, lags)
 }
 
+/// The streamed height lag belongs only to a row whose last visible element is the wrapped
+/// text. A row that ends in an image, rule, diagram, table or code card is as tall as its layout
+/// says, never shortened by an earlier paragraph's unfilled last line.
+#[test]
+fn only_a_row_ending_in_its_wrapped_text_holds_back_the_last_line() {
+    #[derive(Default)]
+    struct S {
+        text: String,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let prose = || crate::el::text(s.text.clone()).wrap().w_full().reveal(0.18);
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default())
+            .child(col().key("plain").w_full().streaming(true).child(prose()))
+            .child(col().key("trailing").w_full().streaming(true).child(prose()).child(el().key("tail").w_full().h(40.0)));
+        col().w_full().h_full().child(stack)
+    }
+    let mut rt = Runtime::new(S::default(), view, (260.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.text = "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen ends short.".to_owned());
+    rt.frame(0.0);
+    let row = |key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+    let target = |key: &str| {
+        let n = row(key);
+        (rt.motion.grows.get(&n.id).unwrap().target, n.target[3] - n.target[1])
+    };
+    let (plain, plain_h) = target("plain");
+    let (trailing, trailing_h) = target("trailing");
+    assert!(plain < plain_h - 1.0, "a text ending the row holds its last line's lag back: {plain} of {plain_h}");
+    assert!((trailing - trailing_h).abs() < 0.5, "a row ending in another element keeps its full height: {trailing} of {trailing_h}");
+}
+
 /// Once a reply overflows, a pinned timeline climbs without resting until its last word lands,
 /// however fast or unevenly the words come: no stop and kick per line or per word. A steady
 /// stream trails its text by under a line, and the last of it lands within half a second.
@@ -86,8 +118,11 @@ fn a_stream_climbs_steadily_at_any_pace() {
         // (Drawn rects move in 1/128 pt steps, so a climb has to be underway to show each frame.)
         let first = steps.iter().position(|&d| d > 0.02).expect("the reply overflows");
         let last = (at[at.len() - 1] * 120.0) as usize;
-        let rests: Vec<usize> = (first..last).filter(|&k| steps[k] < 0.005).collect();
-        assert!(rests.is_empty(), "{name}: rests {} times, first at frame {:?}", rests.len(), rests.first());
+        // Drawn rects move in 1/128 pt steps, so at a wide window's slowest climb a single
+        // frame can round to no movement. A stop is a run of them: two quiet frames together.
+        let quiet: Vec<usize> = (first..last).filter(|&k| steps[k] < 0.005).collect();
+        let stalls: Vec<(usize, usize)> = quiet.windows(2).filter(|w| w[1] == w[0] + 1).map(|w| (w[0], w[1])).collect();
+        assert!(stalls.is_empty(), "{name}: rests {} times, stalls at {:?}", quiet.len(), stalls);
         if name != "fast" {
             let most = lags.iter().copied().fold(0.0, f32::max);
             assert!(most < 20.0, "{name}: trails its text by {most} pt");
@@ -95,4 +130,39 @@ fn a_stream_climbs_steadily_at_any_pace() {
         let landed = last + 60;
         assert!(lags[landed..].iter().all(|&l| l < 0.05), "{name}: still {} pt short 0.5 s after the last word", lags[landed]);
     }
+}
+
+/// Streaming table columns inside a growth row glide horizontally on an unprompted SSE commit
+/// instead of snapping in a single frame.
+#[test]
+fn streaming_table_columns_glide_horizontally_on_unprompted_commit() {
+    #[derive(Default)]
+    struct S {
+        wide: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let w0 = if s.wide { 220.0 } else { 80.0 };
+        let spring = crate::Spring::new(0.20, 0.0);
+        let row_el = crate::el::row().key("r0").w_full()
+            .child(el().key("c0").w(w0).h(24.0).animate_layout().animated_changes().frame_motion(spring))
+            .child(el().key("c1").grow(1.0).h(24.0).animate_layout().animated_changes().frame_motion(spring));
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default())
+            .child(col().key("reply").w_full().streaming(true).child(row_el));
+        col().w_full().h_full().child(stack)
+    }
+    let mut rt = Runtime::new(S::default(), view, (420.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let x_of = |rt: &Runtime<S>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("c1")).unwrap().rect[0];
+    let x0 = x_of(&rt);
+    assert!((x0 - 80.0).abs() < 0.5, "initial c1 x={x0}");
+    // Unprompted SSE-style commit (no tx.animate()):
+    rt.state.wide = true;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let x1 = x_of(&rt);
+    assert!(x1 > x0 + 0.5 && x1 < 200.0, "c1 must glide smoothly rather than snap on frame 1: x0={x0} x1={x1}");
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    let x_end = x_of(&rt);
+    assert!((x_end - 220.0).abs() < 0.5, "c1 must land at 220.0: x_end={x_end}");
 }

@@ -108,6 +108,51 @@ fn live_tail_motion_gate() {
 }
 
 #[test]
+fn live_tail_climb_fires_on_growth_settled_once_on_visual_rest() {
+    #[derive(Default)]
+    struct S {
+        lines: usize,
+        streaming: bool,
+        settled_calls: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let reply = el()
+            .key("reply")
+            .w_full()
+            .h(s.lines as f32 * 22.4)
+            .streaming(s.streaming)
+            .on_growth_settled(|s: &mut S| s.settled_calls += 1);
+        let tail = el().key("tail").w_full().h(36.0);
+        let stack = col().key("rows").w_full().growth(GrowthSpec::default()).child(reply).child(tail);
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+    let mut rt = Runtime::new(S { lines: 1, streaming: true, settled_calls: 0 }, view, (420.0, 260.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    for n in 2..=6 {
+        rt.update(|s, tx| {
+            s.lines = n;
+            tx.grow_visible_tail("rows");
+        });
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    rt.update(|s, tx| {
+        s.streaming = false;
+        tx.grow_visible_tail("rows");
+    });
+    assert_eq!(rt.state.settled_calls, 0, "must not fire before C^2 climb finishes landing");
+    for _ in 0..45 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.settled_calls, 1, "must fire exactly once when streaming row lands");
+    let row = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reply")).unwrap();
+    let g = &rt.motion.grows[&row.id];
+    assert!(!g.moving() && (g.h - g.target).abs() < 1e-3 && g.mask == 0.0, "landed cleanly: {g:?}");
+    assert!(!g.linear_edge, "pinned streaming row must use smoothstep (linear_edge == false)");
+}
+
+#[test]
 fn live_tail_motion_gate_instant_controls() {
     for case in [Case::InstantDelivery, Case::GeometryOnly, Case::Narrow, Case::Rewrapping, Case::BelowList, Case::InstantChild] { record(case); }
 }

@@ -48,8 +48,21 @@ impl RuntimeCore {
                     let folded = landed && self.holds_exiting(ri);
                     if landed && !folded { emptied.push(*id); }
                     if spec.edge.clip && !overflows && (g.h < g.target - 0.01 || g.mask > 0.01 || withheld > 0.01 || rewrap || g.shutting_fold() || folded) {
-                        self.paint.row_mask[ri] = g.mask.max(withheld.min(spec.edge.floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
+                        let mut want = g.mask.max(withheld.min(spec.edge.floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
+                        if (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
+                            if let Some(&top) = self.paint.edge_top.get(id) {
+                                want = want.min((g.h - top).max(0.0));
+                            }
+                            let top = self.paint.edge_top.entry(*id).or_insert(f32::NEG_INFINITY);
+                            *top = (*top).max(g.h - want);
+                        } else {
+                            self.paint.edge_top.remove(id);
+                        }
+                        self.paint.row_mask[ri] = want;
+                    } else {
+                        self.paint.edge_top.remove(id);
                     }
+
                     let lift = if landed && !folded { 0.0 } else { g.lift() };
                     if lift > 0.0 {
                         self.paint.push_row_lift(ri, lift);

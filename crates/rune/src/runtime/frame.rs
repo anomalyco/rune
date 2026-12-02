@@ -73,6 +73,7 @@ impl RuntimeCore {
                     | Action::Visible(..)
                     | Action::VisibleRows(..)
                     | Action::AtBottom(..)
+                    | Action::GrowthSettled(..)
                     | Action::FarFromBottom(..)
             ))
     }

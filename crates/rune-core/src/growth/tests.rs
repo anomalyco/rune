@@ -265,6 +265,37 @@ fn a_fold_reopened_by_what_it_was_cut_by_still_feathers() {
 }
 
 #[test]
+fn a_paused_stream_picks_up_without_a_sluggish_quarter_second() {
+    // The stream rests (its rate decays to nothing) and then a word lands: the pace floor, not
+    // the stale rate, sets how quickly it starts again.
+    let mut t = GrowTrack::settled(0.0);
+    t.set_kind(true, false, None);
+    for _ in 0..240 {
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert!(!t.moving());
+    t.retarget(5.0);
+    for _ in 0..24 {
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert!(t.h > 0.6, "0.1 s after a pause it has climbed {}, not a tenth of a point", t.h);
+}
+
+#[test]
+fn a_paused_streams_feather_collapses_in_a_tenth_of_a_second() {
+    let mut t = GrowTrack::settled(100.0);
+    t.mask = edge::FEATHER.mask_max;
+    for _ in 0..24 {
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert!(t.mask <= 14.0, "0.1 s after the stream stops the feather is already thinning: {}", t.mask);
+    for _ in 0..24 {
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert_eq!(t.mask, 0.0, "0.2 s after it stops it is gone, before the stream could visibly restart");
+}
+
+#[test]
 fn retarget_keeps_velocity() {
     let mut t = GrowTrack::settled(0.0);
     t.retarget(100.0);
@@ -288,4 +319,76 @@ fn a_linear_edge_feathers_at_once_while_others_ramp() {
     }
     assert_eq!(linear.mask, edge::FEATHER.mask_max, "the linear edge takes its full feather");
     assert!(ramped.mask <= caps::MASK_GROW * SUBSTEP + 1e-4, "the default edge ramps: {}", ramped.mask);
+}
+
+#[test]
+fn streaming_feather_top_never_moves_upward() {
+    let mut t = GrowTrack { linear_edge: true, ..GrowTrack::settled(0.0) };
+    t.set_kind(true, false, None);
+    let edge = StreamEdge { mask_max: 32.0, floor: 22.0, shrink: 110.0, trail: 16.0, accel: 1100.0, ..edge::FEATHER };
+    let mut best_opaque = 0.0f32;
+    for target in [22.4f32, 44.8, 67.2, 112.2, 132.2] {
+        t.retarget(target);
+        for _ in 0..80 {
+            t.step(GROWTH, &edge, false);
+            let opaque_top = t.h - t.mask;
+            assert!(
+                opaque_top + 1e-3 >= best_opaque,
+                "feather top moved upward (flash!): {best_opaque} -> {opaque_top} (h={}, mask={})",
+                t.h, t.mask
+            );
+            best_opaque = best_opaque.max(opaque_top);
+        }
+    }
+}
+
+#[test]
+fn streaming_block_jump_stays_jerk_bounded() {
+    let mut t = GrowTrack { linear_edge: true, ..GrowTrack::settled(0.0) };
+    t.set_kind(true, false, None);
+    let edge = StreamEdge { mask_max: 32.0, floor: 22.0, shrink: 110.0, trail: 18.0, accel: 1000.0, ..edge::FEATHER };
+    t.retarget(22.4);
+    for _ in 0..48 { t.step(GROWTH, &edge, false); }
+    t.retarget(67.4); // +45 pt code card mount in a single frame
+    let mut max_step_60 = 0.0f32;
+    for _ in 0..40 {
+        let prev = t.h;
+        for _ in 0..4 { t.step(GROWTH, &edge, false); } // 1 frame at 60 fps (4 substeps)
+        max_step_60 = max_step_60.max(t.h - prev);
+    }
+    assert!(max_step_60 < 4.5, "code card mount lurched too hard: {max_step_60:.2} pt/frame");
+}
+
+#[test]
+fn streaming_c2_zero_overshoot_and_exact_pause_landing() {
+    // 5 tok/s + 3 s pause + single-line "Done." must land at exact 0.000 pt with zero overshoot
+    // and zero residual feather.
+    let mut t = GrowTrack::settled(0.0);
+    t.set_kind(true, false, None);
+    let edge = edge::FEATHER;
+    t.retarget(22.4);
+    for _ in 0..720 { // 3 s pause while still streaming
+        t.step(GROWTH, &edge, false);
+        assert!(t.h <= t.target + 1e-4, "overshoot during pause: {} > {}", t.h, t.target);
+    }
+    assert!((t.target - t.h).abs() < 0.05, "paused 1-line reply stalled short: {}", t.target - t.h);
+    assert!(t.mask <= 0.01, "paused reply kept stale feather: {}", t.mask);
+    // Resume into 300 tok/s burst (+22.4 pt every 45 ms), then end stream.
+    for k in 2..=12 {
+        t.retarget(k as f32 * 22.4);
+        for _ in 0..11 {
+            t.step(GROWTH, &edge, false);
+            assert!(t.h <= t.target + 1e-4, "overshoot during burst: {} > {}", t.h, t.target);
+        }
+    }
+    t.set_kind(false, false, None);
+    let mut frames_60 = 0;
+    while t.moving() && frames_60 < 60 {
+        for _ in 0..4 { t.step(GROWTH, &edge, false); }
+        frames_60 += 1;
+    }
+    assert!(!t.moving(), "must settle within 1 s after burst");
+    assert!(frames_60 <= 12, "landing too slow after burst: {frames_60} frames");
+    assert_eq!(t.h, t.target);
+    assert_eq!(t.mask, 0.0);
 }

@@ -143,6 +143,10 @@ impl Dev {
             words: Vec::new(),
             fade,
         });
+        // Finished words leave the list (under the longer of the two fades, which is opaque
+        // under both); their alpha was 1 either way.
+        let was_fade = st.fade;
+        prune_words(&mut st.words, now, was_fade.max(fade));
         st.fade = fade;
         if instant || content.len() < st.len || !content.is_char_boundary(st.len) {
             st.len = content.len();
@@ -175,12 +179,11 @@ impl Dev {
         }
     }
 
-    /// `reveals_active`'s step, as it was.
+    /// `reveals_active`'s step, as it was, plus the finished prefix leaving.
     fn tick(&mut self, now: f64) {
         let Some(st) = &mut self.state else { return };
-        let fade = st.fade as f64;
-        let done = st.words.iter().take_while(|w| now - w.1 >= fade).count();
-        if done > 0 && done == st.words.len() {
+        prune_words(&mut st.words, now, st.fade);
+        if st.words.is_empty() {
             st.words.clear();
         }
     }
@@ -211,9 +214,21 @@ impl Dev {
     }
 }
 
-/// `word_starts`, as it was.
+/// Drops the words fully shown at `now`.
+fn prune_words(words: &mut Vec<(u32, f64)>, now: f64, fade: f32) {
+    let done = if fade <= 0.0 {
+        words.partition_point(|w| now >= w.1)
+    } else {
+        words.partition_point(|w| now - w.1 >= f64::from(fade))
+    };
+    if done > 0 {
+        words.drain(..done);
+    }
+}
+
+/// `word_starts`, as it was, but for the byte before `from` carrying the word across a split.
 fn word_starts(s: &str, from: usize, out: &mut Vec<u32>) {
-    let mut prev_space = true;
+    let mut prev_space = s.get(..from).and_then(|p| p.chars().next_back()).is_none_or(char::is_whitespace);
     for (i, c) in s[from..].char_indices() {
         let space = c.is_whitespace();
         if !space && prev_space {
@@ -523,6 +538,39 @@ fn an_unprompted_commit_lands_a_new_text_whole() {
     rt.frame(0.0);
     let id = rt.tree.nodes.iter().find(|n| n.path == "root/t").unwrap().id;
     assert!(rt.motion.reveals_map().get(&id).is_some_and(|p| p.caught_up(7)), "no input caused it, so it shows whole");
+}
+
+/// A live text that grows during a commit no input caused keeps fading its appended words:
+/// only an explicit `Tx::instant` (or a rewrite that cuts the old end) shows them whole.
+#[test]
+fn an_unprompted_append_keeps_a_live_text_fading() {
+    #[derive(Default)]
+    struct S {
+        content: String,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("root").w(300.0).child(text(s.content.clone()).key("t").w_full().wrap().reveal(FADE))
+    }
+    let mut rt = Runtime::new(S { content: "hello".to_owned() }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.frame(0.0);
+    let id = rt.tree.nodes.iter().find(|n| n.path == "root/t").unwrap().id;
+    assert!(rt.motion.reveals_map().get(&id).is_some_and(|p| p.caught_up(5)), "the first commit lands it whole");
+    rt.update(|s, _| s.content = "hello world".to_owned());
+    rt.frame(1.0 / 60.0);
+    let phase = rt.motion.reveals_map().get(&id).expect("a live text keeps reveal state");
+    assert!(phase.fading(), "an unprompted append keeps fading: {phase:?}");
+    assert_eq!(phase.shown(), "hello world".len());
+    assert!(phase.words().iter().any(|w| w.0 == 6), "the appended word fades: {:?}", phase.words());
+    rt.update(|s, tx| {
+        s.content = "hello world again".to_owned();
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.motion.reveals_map().get(&id).is_some_and(|p| p.caught_up("hello world again".len())),
+        "an explicit instant still shows the rewrite whole",
+    );
 }
 
 /// A byte that no longer starts a word shows whole: dev's boundary check clears the fade rather

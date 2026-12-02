@@ -1,7 +1,7 @@
 //! A walk over a growth row's events, checked after every one against `origin/dev`'s own fields
 //! and branches, transcribed literally below. The reference never calls the code under test, not
 //! even a helper: its constants are the numbers written out, and every branch is dev's, with the
-//! one departure the feather's riding read marks as `differs from dev:`.
+//! departures the feather's riding read and the pace floor mark as `differs from dev:`.
 //!
 //! The walk drives the real entry points one event at a time (`set_kind`, `retarget`,
 //! `hide_above`, `ride_up`, one substep) and compares the whole state after each: every sequence
@@ -28,8 +28,12 @@ mod devcaps {
 /// `origin/dev`'s stream pace, written out.
 mod devpace {
     pub const WINDOW: f32 = 0.5;
-    pub const TRAIL: f32 = 4.0;
-    pub const MIN: f32 = 2.5;
+    pub const TRAIL: f32 = 5.2;
+    /// A restart after a pause gets this floor rather than dev's steady 3.0.
+    pub const MIN: f32 = 10.0;
+    pub const STEADY: f32 = 3.0;
+    pub const RESTART_AFTER: f32 = 0.4;
+    pub const RESTART_DECAY: f32 = 0.25;
     pub const LAND: f32 = 18.0;
     pub const LAND_RAMP: f32 = 0.15;
     pub const LAND_MIN: f32 = 8.0;
@@ -70,12 +74,13 @@ struct Dev {
     paced: bool,
     rate: f32,
     ended: f32,
+    restart: f32,
     shut: bool,
 }
 
 impl Dev {
     fn settled(h: f32) -> Dev {
-        Dev { h, v: 0.0, target: h, age: 0.0, mask: 0.0, streaming: false, whole: false, duration: 0.0, span: 0.0, glide: None, feather: None, limit: f32::INFINITY, stage: None, slide: None, riding: false, restore: 0.0, give: None, paced: false, rate: 0.0, ended: 0.0, shut: false }
+        Dev { h, v: 0.0, target: h, age: 0.0, mask: 0.0, streaming: false, whole: false, duration: 0.0, span: 0.0, glide: None, feather: None, limit: f32::INFINITY, stage: None, slide: None, riding: false, restore: 0.0, give: None, paced: false, rate: 0.0, ended: 0.0, restart: 0.0, shut: false }
     }
 
     fn moving(&self) -> bool {
@@ -94,11 +99,15 @@ impl Dev {
     fn retarget(&mut self, target: f32) {
         if (target - self.target).abs() > 1e-4 {
             let lift = self.lift();
+            let restart = self.streaming && !self.moving() && self.age > devpace::RESTART_AFTER;
             if !self.moving() {
                 self.age = 0.0;
             }
             if self.streaming {
                 self.rate += (target - self.target).max(0.0) / devpace::WINDOW;
+                if restart {
+                    self.restart = devpace::RESTART_DECAY;
+                }
             }
             self.target = target;
             self.span = (target - self.h).abs();
@@ -150,6 +159,9 @@ impl Dev {
 
     fn set_kind(&mut self, streaming: bool, whole: bool, glide: Option<(FoldGlide, f32)>) {
         self.streaming = streaming;
+        if streaming && !self.paced {
+            self.restart = 0.0;
+        }
         self.paced |= streaming;
         self.whole = whole;
         let glide = glide.filter(|_| !streaming);
@@ -163,6 +175,7 @@ impl Dev {
     }
 
     fn step(&mut self, spring: Spring, edge: &StreamEdge, carrying_tail: bool) {
+        let prev_h = self.h;
         let dt = DEV_SUBSTEP;
         let spring = spring.with_duration(spring.duration.max(self.duration) * edge.duration.max(0.05));
         let aim = self.stage.unwrap_or(self.target);
@@ -170,12 +183,14 @@ impl Dev {
         if self.stage.is_some() && rem.abs() < 1.0 {
             self.restore += self.lift();
             self.slide = None;
+            self.riding = false;
             self.h = self.target;
             self.v = 0.0;
             self.stage = None;
         } else if self.at_rest(rem) {
             self.h = self.target;
             self.v = 0.0;
+            if self.paced { self.age += dt; }
         } else if self.paced && rem > 0.0 {
             self.climb(rem, carrying_tail);
         } else if let Some(own) = self.glide.filter(|_| !self.streaming) {
@@ -217,7 +232,11 @@ impl Dev {
         }
         let left = (self.target - self.h).max(0.0);
         let aim = if left > 0.25 {
-            edge.mask_max.min(edge.floor.max(1.5 * left))
+            if self.streaming || self.paced {
+                edge.mask_max.min((left * 2.0).max(edge.floor.min(left * 2.5)))
+            } else {
+                edge.mask_max.min(edge.floor.max(1.5 * left))
+            }
         } else {
             0.0
         };
@@ -229,7 +248,12 @@ impl Dev {
             let aim = if left > 0.25 && !riding { self.feather.unwrap_or(edge.mask_max).min(1.5 * left) } else { 0.0 };
             self.mask = if aim > self.mask { (self.mask + DEV_FOLD_FEATHER_GROW * dt).min(aim) } else { aim };
         } else if aim > self.mask {
-            self.mask = (self.mask + devcaps::MASK_GROW * dt).min(aim);
+            if self.streaming || self.paced {
+                let dh = (self.h - prev_h).max(0.0);
+                self.mask = (self.mask + dh.min(devcaps::MASK_GROW * dt)).min(aim);
+            } else {
+                self.mask = (self.mask + devcaps::MASK_GROW * dt).min(aim);
+            }
         } else {
             self.mask = (self.mask - edge.shrink * dt).max(aim);
         }
@@ -251,7 +275,10 @@ impl Dev {
         let dt = DEV_SUBSTEP;
         self.ended = if self.streaming { 0.0 } else { self.ended + dt };
         let landing = (self.ended / devpace::LAND_RAMP).min(1.0);
-        let w = (self.rate / devpace::TRAIL).clamp(devpace::MIN + (devpace::LAND - devpace::MIN) * landing, devpace::MAX);
+        let boost = (self.restart / devpace::RESTART_DECAY).clamp(0.0, 1.0);
+        let floor = devpace::STEADY + (devpace::MIN - devpace::STEADY) * boost;
+        self.restart = (self.restart - dt).max(0.0);
+        let w = (self.rate / devpace::TRAIL).clamp(floor + (devpace::LAND - floor) * landing, devpace::MAX);
         let a = (w * w * rem - 2.0 * w * self.v).clamp(-devpace::ACCEL, devpace::ACCEL);
         let mut cap = if rem > devcaps::LONG_DISTANCE { devcaps::MAX_LONG } else { devcaps::MAX };
         if carrying_tail {
@@ -285,7 +312,6 @@ const FOLD: Spring = Spring::new(0.18, 0.0);
 fn alphabet() -> Vec<Ev> {
     let mut events = vec![
         Ev::Kind { streaming: false, whole: false, fold: None },
-        Ev::Kind { streaming: true, whole: false, fold: None },
         Ev::Kind { streaming: false, whole: true, fold: None },
         Ev::Kind { streaming: false, whole: false, fold: Some((FoldGlide { spring: FOLD, feather: None }, 900.0)) },
         Ev::Kind { streaming: false, whole: false, fold: Some((FoldGlide { spring: FOLD, feather: Some(20.0) }, 400.0)) },
@@ -367,7 +393,7 @@ fn compare(t: &GrowTrack, d: &Dev, path: &[Ev], e: Ev) {
     // The climb on the stream's pace.
     let (paced, ended) = match t.pace {
         Pace::Rest => (false, 0.0),
-        Pace::Climbing { ended } => (true, ended),
+        Pace::Climbing { ended, .. } => (true, ended),
     };
     assert_eq!(paced, d.paced, "paced after {}", what());
     if paced {

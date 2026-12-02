@@ -90,6 +90,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) own_turn: Option<f32>,
     pub(super) node_turn: Option<Turn>,
     pub(super) turn_index: u32,
+    pub(super) growth_bottom: Option<f32>,
 }
 
 impl RuntimeCore {
@@ -221,7 +222,7 @@ impl RuntimeCore {
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, blur, m, visible, isolate, in_cache,
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
-            own_turn, node_turn, turn_index,
+            own_turn, node_turn, turn_index, growth_bottom,
         } = d;
             let eff_brightness = {
                 let n = &self.tree.nodes[i];
@@ -293,13 +294,6 @@ impl RuntimeCore {
                 clip = intersect(r, clip);
             }
             let n = &self.tree.nodes[i];
-            let mask = self.paint.row_mask[i];
-            if mask >= 0.0 {
-                clip[3] = clip[3].min(r[3]);
-                // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its top.
-                if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) { clip[1] = clip[1].max(r[1]); }
-                inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
-            }
             let mut dy = pinh.dy;
             let snap_off = snap_disabled || turn_index != 0;
             let mut next_rigid = pinh.rigid;
@@ -388,6 +382,7 @@ impl RuntimeCore {
             next_cold.press_off_by = if cover.is_some() { [0.0; 2] } else { press_off_by };
             next_cold.snap_offset = if cover.is_some() { [0.0; 2] } else { off_d_rest };
             next_cold.snap_layer = if cover.is_some() { 0 } else { snap_layer };
+            next_cold.growth_bottom = growth_bottom;
             next_cold.snap_parent = snap_rest.filter(|_| {
                 cover.is_none()
                     && next_rigid == pinh.rigid
