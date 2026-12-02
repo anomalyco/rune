@@ -306,6 +306,8 @@ fn compute_base(r: &Renderer) -> (u64, u64) {
         highlighter: _, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _, on_task: _,
         #[cfg(feature = "mermaid")]
         diagram_frame: _,
+        #[cfg(feature = "mermaid")]
+        diagram_frame_key: _,
         code_frame: _, diff_frame: _, quote_frame: _, images: _, on_image: _,
         tentative: _, current_block_key: _, trailing_last_line: _, flow: _,
     } = r;
@@ -400,10 +402,15 @@ impl Renderer {
 
     fn can_memo_flags(&self, flags: u8) -> bool {
         if flags & HAS_MATH != 0 { return false; }
-        if flags & HAS_CODE != 0 && (!self.highlighter.is_builtin() || self.code_frame.as_ref().is_some_and(|w| w.frame.is_some() || w.wrap.is_some())) { return false; }
+        if flags & HAS_CODE != 0
+            && (!self.highlighter.is_builtin()
+                || self.code_frame.as_ref().is_some_and(|w| (w.frame.is_some() && w.frame_key.is_none()) || (w.wrap.is_some() && w.wrap_key.is_none())))
+        {
+            return false;
+        }
         if flags & HAS_MERMAID != 0 {
             #[cfg(feature = "mermaid")]
-            if self.diagram_frame.is_some() { return false; }
+            if self.diagram_frame.is_some() && self.diagram_frame_key.is_none() { return false; }
             if !self.highlighter.is_builtin() { return false; }
         }
         if flags & HAS_IMAGE != 0 && (self.images.is_some() || self.on_image.is_some()) { return false; }
@@ -462,9 +469,18 @@ impl Renderer {
                     (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines, &inl.text).hash(h),
                     (Block::Para(inl), _) => { 1u8.hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
                     (Block::Heading(level, inl), _) => { (2u8, *level).hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
-                    (Block::Code(code), _) => { if !self.can_memo_flags(HAS_CODE) { return false; } (3u8, self.wrap_code_default(), code).hash(h); }
+                    (Block::Code(code), _) => {
+                        if !self.can_memo_flags(HAS_CODE) { return false; }
+                        let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
+                        (3u8, self.wrap_code_default(), keys, code).hash(h);
+                    }
                     (Block::Diff(src), map_opt) => { if !self.can_memo_flags(HAS_DIFF) { return false; } let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(h); }
-                    (Block::Mermaid(src), _) => { if !self.can_memo_flags(HAS_MERMAID) { return false; } (5u8, src).hash(h); }
+                    (Block::Mermaid(src), _) => {
+                        if !self.can_memo_flags(HAS_MERMAID) { return false; }
+                        #[cfg(feature = "mermaid")]
+                        self.diagram_frame_key.hash(h);
+                        (5u8, src).hash(h);
+                    }
                     (Block::Rule, _) => 6u8.hash(h),
                     (Block::Image { src, alt, title }, _) => { if !self.can_memo_flags(HAS_IMAGE) { return false; } (7u8, src, alt, title).hash(h); }
                     (Block::Quote(inner), map_opt) => {
@@ -513,7 +529,12 @@ impl Renderer {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
                 p.digest.hash(&mut h);
-                if p.flags & HAS_CODE != 0 { self.wrap_code_default().hash(&mut h); }
+                if p.flags & HAS_CODE != 0 {
+                    let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
+                    (self.wrap_code_default(), keys).hash(&mut h);
+                }
+                #[cfg(feature = "mermaid")]
+                if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(&mut h); }
                 for url in &p.links { self.hash_link_url(url, &mut h); }
             }
             None => if !self.hash_block_direct(b, Some(map), &mut h) { return None; },
@@ -546,7 +567,12 @@ impl Renderer {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
                 p.digest.hash(&mut h);
-                if p.flags & HAS_CODE != 0 { self.wrap_code_default().hash(&mut h); }
+                if p.flags & HAS_CODE != 0 {
+                    let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
+                    (self.wrap_code_default(), keys).hash(&mut h);
+                }
+                #[cfg(feature = "mermaid")]
+                if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(&mut h); }
                 for url in &p.links { self.hash_link_url(url, &mut h); }
             }
             None => {

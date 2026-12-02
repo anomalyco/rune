@@ -157,3 +157,21 @@ fn rest_keeps_only_what_the_last_commit_used() {
     assert_eq!(c.len(), 0);
     assert_eq!(c.bytes(), 0);
 }
+
+#[test]
+fn a_cold_multiline_burst_caps_builds_and_caches_the_line_before() {
+    reset();
+    let style = DiagramStyle::neutral(true);
+    let mut src = String::from("flowchart TD\n");
+    for i in 0..30 {
+        src.push_str(&format!("  N{i}[Node {i}] --> N{}[Node {}]\n", i + 1, i + 1));
+    }
+    src.push_str("  N30 --> Tail");
+    growing(&src, &style, None).unwrap();
+    assert_eq!(BUILDS.get(), 2, "cold 32-line burst must only build before + last, never replay all 32 lines");
+    // Subsequent tokens arriving on the last line reuse the cached line before and cost 1 build.
+    let before = BUILDS.get();
+    src.push_str(" --> Extra");
+    growing(&src, &style, None).unwrap();
+    assert_eq!(BUILDS.get() - before, 1, "subsequent token on last line reuses cached prefix");
+}
