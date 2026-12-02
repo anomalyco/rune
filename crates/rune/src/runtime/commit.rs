@@ -717,6 +717,7 @@ pub(super) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
     let w = style.size().width;
     if w.is_auto() || w == Dimension::percent(1.0) {
         style.set_width(Dimension::max_content());
+        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
         if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
     }
     style.set_flex_shrink(0.0);

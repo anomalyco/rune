@@ -152,6 +152,9 @@ fn apply_scroll_x_child(style: &mut CompactStyle, sx: ScrollXChild) {
             let w_full = w == Dimension::percent(1.0);
             if w.is_auto() || w_full {
                 style.set_width(Dimension::max_content());
+                if !vertical && style.flex_basis() == Dimension::ZERO {
+                    style.set_flex_basis(auto());
+                }
                 if w_full && style.min_size().width.is_auto() {
                     style.set_min_width(percent(1.0));
                 }

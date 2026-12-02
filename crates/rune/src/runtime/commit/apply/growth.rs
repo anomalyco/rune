@@ -51,6 +51,10 @@ impl RuntimeCore {
         exit_parents: &mut HashSet<NodeId>,
     ) {
         let cid = nodes[c].id;
+        if self.commit.virtuals.get(&nodes[c].path).is_some_and(|v| !v.uses_growth_rows()) {
+            self.motion.stacks.remove(&cid);
+            return;
+        }
         let instant = instant || nodes[c].instant_changes;
         let cut = cut || nodes[c].instant_changes;
         // A reader away from the tail is anchored using measured row heights. Land those

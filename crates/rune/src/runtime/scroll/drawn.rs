@@ -294,6 +294,7 @@ impl RuntimeCore {
         }
         let virtual_before = self.commit.virtuals
             .get(&self.tree.nodes[container].path)
+            .filter(|v| v.uses_growth_rows())
             .map_or(0.0, |v| grid(v.before, self.env.scale));
         let last = (container + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent >= Some(container))

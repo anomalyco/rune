@@ -103,8 +103,114 @@ impl El {
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        self.cold_mut().virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
+        let cold = self.cold_mut();
+        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
+        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
         self.virtualize(estimated_row_height)
+    }
+
+    /// Horizontal counterpart to [`El::virtual_rows`]: windows `count` items along the X axis
+    /// inside a [`scroll_x`](El::scroll_x) or [`scroll_xy`](El::scroll_xy) viewport.
+    ///
+    /// Only items intersecting the horizontal viewport plus overscan are built and mounted,
+    /// and horizontal scrolling takes the cheap `CommitKind::Remount` fast path without
+    /// re-running `view`. Unlike vertical [`El::virtual_rows`], `.growth(GrowthSpec)` is optional
+    /// (if present, vertical growth stacking is skipped so items never stack diagonally).
+    ///
+    /// Works with [`El::virtual_rows_version`], [`El::virtual_rows_append_only`],
+    /// [`El::virtual_overscan`] and [`El::on_visible_rows`].
+    ///
+    /// ```
+    /// # use rune::{El, el, row};
+    /// # struct App { count: usize }
+    /// # let s = App { count: 10_000 };
+    /// # let _ =
+    /// row().key("strip").size(800.0, 120.0).scroll_x().child(
+    ///     row().key("cols").h_full().gap(8.0).virtual_cols(
+    ///         s.count,
+    ///         96.0,
+    ///         |_: &App, i| format!("c{i}").into(),
+    ///         |_: &App, _| el().size(96.0, 96.0),
+    ///     ),
+    /// )
+    /// # ;
+    /// ```
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn virtual_cols<S: 'static>(
+        mut self,
+        count: usize,
+        estimated_col_width: f32,
+        key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        build: impl Fn(&S, usize) -> El + 'static,
+    ) -> Self {
+        if matches!(
+            self.style.flex_direction(),
+            taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
+        ) {
+            self.style.set_flex_direction(taffy::style::FlexDirection::Row);
+        }
+        let cold = self.cold_mut();
+        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Horizontal);
+        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
+        self.virtualize(estimated_col_width)
+    }
+
+    /// Virtualized 2D wrapped grid of `count` tiles inside a vertical [`scroll`](El::scroll) or
+    /// [`scroll_xy`](El::scroll_xy) viewport.
+    ///
+    /// Each tile has width `cell_size.0` and estimated height `cell_size.1`; row and column gaps
+    /// come from this element's [`El::gap`] / [`El::gaps`]. By default the column count is
+    /// derived automatically from the container's available width and reflows on resize without
+    /// re-keying tiles (preserving tile `NodeId`s, memos, and scroll anchor); pass
+    /// [`El::virtual_grid_cols`] to lock a fixed column count.
+    ///
+    /// Only tiles belonging to grid rows in the vertical viewport plus overscan are built and
+    /// mounted, and scrolling takes the `CommitKind::Remount` fast path without re-running `view`.
+    ///
+    /// ```
+    /// # use rune::{El, ScrollSpec, col, el};
+    /// # struct App { count: usize }
+    /// # let s = App { count: 20_000 };
+    /// # let _ =
+    /// col().key("scroll").size(800.0, 600.0).scroll(ScrollSpec { stick_bottom: false }).child(
+    ///     col().key("grid").w_full().gap(8.0).virtual_grid(
+    ///         s.count,
+    ///         (96.0, 96.0),
+    ///         |_: &App, i| format!("t{i}").into(),
+    ///         |_: &App, _| el().size(96.0, 96.0),
+    ///     ),
+    /// )
+    /// # ;
+    /// ```
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn virtual_grid<S: 'static>(
+        mut self,
+        count: usize,
+        cell_size: (f32, f32),
+        key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        build: impl Fn(&S, usize) -> El + 'static,
+    ) -> Self {
+        let cell_w = if cell_size.0.is_finite() { cell_size.0.max(1.0) } else { 1.0 };
+        let cell_h = if cell_size.1.is_finite() { cell_size.1.max(1.0) } else { 1.0 };
+        let prev_cols = self.cold.virtual_grid.and_then(|g| g.cols);
+        let cold = self.cold_mut();
+        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
+        cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cell_h, cols: prev_cols });
+        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
+        self.virtualize(cell_h)
+    }
+
+    /// Locks an [`El::virtual_grid`] container to a fixed column count (`cols.max(1)`) instead
+    /// of deriving columns from the container's available width. May be called before or after
+    /// [`El::virtual_grid`].
+    pub fn virtual_grid_cols(mut self, cols: usize) -> Self {
+        let cols = Some(cols.max(1));
+        let cold = self.cold_mut();
+        match &mut cold.virtual_grid {
+            Some(g) => g.cols = cols,
+            None => cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w: 0.0, cell_h: 0.0, cols }),
+        }
+        self
     }
 
     /// Tells [`El::virtual_rows`] its keys are those of the last commit that gave the same

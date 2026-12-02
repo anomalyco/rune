@@ -255,7 +255,7 @@ impl RuntimeCore {
             .take_while(|&p| p != s)
             .find_map(|r| {
                 let c = self.tree.nodes[r].parent?;
-                self.commit.virtuals.contains_key(&self.tree.nodes[c].path).then(|| (
+                self.commit.virtuals.get(&self.tree.nodes[c].path).is_some_and(|v| !v.horizontal).then(|| (
                     self.tree.nodes[c].path.clone(),
                     self.tree.nodes[r].key.clone().unwrap_or_default(),
                     self.tree.nodes[i].target[1] - self.tree.nodes[r].target[1],
@@ -477,8 +477,9 @@ impl RuntimeCore {
         let lookup = |vr: &Option<(String, String, f32)>| {
             let (v_path, row_key, in_row) = vr.as_ref()?;
             let v = self.commit.virtuals.get(v_path)?;
+            if v.horizontal { return None; }
             let idx = v.index_of(row_key)?;
-            Some(f64::from(v.top + v.pad_top + v.prefix(idx) + *in_row))
+            Some(f64::from(v.top + v.pad_top + v.item_offset(idx) + *in_row))
         };
         if let Some(laid) = lookup(&k.virtual_row) {
             return Some(laid);

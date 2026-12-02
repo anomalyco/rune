@@ -368,6 +368,20 @@ impl ScrollState {
         }
     }
 
+    /// Anchor-preserving horizontal offset shift for horizontal virtual lists.
+    pub(in crate::runtime) fn shift_anchor_x(&mut self, delta: f32) {
+        if delta == 0.0 { return; }
+        let delta = f64::from(delta);
+        let before = self.x.offset;
+        self.x.offset = (self.x.offset + delta).max(0.0);
+        if (self.x.offset - before).abs() > 1e-6 {
+            self.note_source(crate::ScrollSource::Programmatic);
+        }
+        if let XMotion::Glide { aim, .. } = &mut self.x.motion {
+            *aim = (*aim + delta).max(0.0);
+        }
+    }
+
     /// Records an anchor-preserving vertical offset shift (points) so stationary rows keep their
     /// sub-pixel snap phase across reflow, `keep_on_screen`, `scroll_anchor`, and fold adjustments.
     pub(in crate::runtime) fn note_anchor_shift(&mut self, delta: f64) {

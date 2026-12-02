@@ -102,7 +102,7 @@ pub(super) fn virtual_list_blocker(
     if !(list_node.id == list_id
         && list_node.path == path
         && list_node.virtual_list
-        && list_node.growth.is_some()
+        && (list_node.growth.is_some() || !v.uses_growth_rows())
         && list_node.scroll.is_none())
     {
         return Some(RemountBlocker::ListNode);
@@ -118,7 +118,7 @@ pub(super) fn virtual_list_blocker(
         n.id == scroll_id
             && n.path == v.scroll_path
             && n.scroll.is_some()
-            && n.scroll_axes.y()
+            && if v.horizontal { n.scroll_axes.x() } else { n.scroll_axes.y() }
             && n.growth.is_none()
     }) {
         return Some(RemountBlocker::ScrollViewport);

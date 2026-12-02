@@ -119,6 +119,10 @@ pub(crate) struct ElCold {
     pub(crate) scroll_edges: ScrollEdges,
     pub(crate) growth: Option<Box<GrowthSpec>>,
     pub(crate) virtual_estimate: Option<f32>,
+    /// Axis of a virtual list (`None` for `.virtualize(..)`, which auto-detects from layout/scroll).
+    pub(crate) virtual_axis: Option<crate::el::virtual_list::VirtualAxis>,
+    /// 2D wrapped virtual grid configuration (`El::virtual_grid` / `El::virtual_grid_cols`).
+    pub(crate) virtual_grid: Option<crate::el::virtual_list::VirtualGridSpec>,
     /// Rows `El::virtual_rows` builds at layout time, in place of `children`.
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
@@ -210,6 +214,8 @@ impl Empty for ElCold {
         scroll_edges: ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false },
         growth: None,
         virtual_estimate: None,
+        virtual_axis: None,
+        virtual_grid: None,
         virtual_rows: None,
         virtual_rows_version: None,
         virtual_rows_append_only: false,
