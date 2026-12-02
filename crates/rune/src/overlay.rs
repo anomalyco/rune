@@ -319,6 +319,7 @@ pub(in crate::overlay) struct OverlayCore {
     shared: Arc<SharedCore>,
     clipboard: crate::clipboard::Client,
     frame_capture: crate::frame::capture::CaptureClient,
+    pub(in crate::overlay) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     popup: crate::popup_menu::Presenter,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
@@ -477,6 +478,7 @@ impl OverlayCore {
         rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current());
         rt.wall_start = Some(crate::time::now());
         rt.host.native_overlay = true;
+        rt.set_subtree_capture_hosted(true);
         rt.host.nonactivating_overlay = !options.keys.takes_keys();
         rt.set_os_drag(crate::drag_out::supported_overlay());
         rt.set_pointer_lock_supported(false);
@@ -500,6 +502,7 @@ impl OverlayCore {
             shared,
             clipboard: Default::default(),
             frame_capture: Default::default(),
+            subtree_readbacks: Default::default(),
             popup: Default::default(),
             surface: Default::default(),
             release: Release::new(release_after),

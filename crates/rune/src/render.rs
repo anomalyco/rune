@@ -54,6 +54,7 @@ mod windfoil_metallib;
 pub(crate) mod csd_corners;
 pub(crate) mod gpu_events;
 pub(crate) mod layer_blur;
+pub(crate) mod subtree_readback;
 pub(crate) mod surface_alpha;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod translucency;

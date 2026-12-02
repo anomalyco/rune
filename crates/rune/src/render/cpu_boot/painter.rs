@@ -115,6 +115,27 @@ impl CpuPainter {
         }
     }
 
+    /// Captures the isolated element subtree named `key` from `rt` into straight-alpha sRGB
+    /// [`Pixels`](crate::Pixels) at `rt`'s physical scale, with transparent background outside the
+    /// element and excluding surrounding siblings, ancestor backgrounds, and overlays.
+    ///
+    /// Uses this painter's worker pool without disturbing its retained window buffer or tile cache.
+    pub fn capture_subtree<S: 'static>(
+        &mut self,
+        rt: &mut crate::Runtime<S>,
+        key: &str,
+    ) -> Result<crate::Pixels, String> {
+        self.capture_subtree_core(rt.core_mut(), key)
+    }
+
+    pub(crate) fn capture_subtree_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        key: &str,
+    ) -> Result<crate::Pixels, String> {
+        super::subtree::paint_subtree_pixels(rt, key, Some(&self.pool))
+    }
+
     /// The buffer's pixels are no longer the last frame's (a new buffer): the next frame paints
     /// every tile. A buffer that keeps its row pitch when the window resizes needn't: tiles
     /// whole in both sizes keep what they held, and only those that changed paint.

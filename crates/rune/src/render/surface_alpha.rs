@@ -18,6 +18,35 @@ pub(crate) fn straight_alpha(pixels: &mut [u8]) {
     }
 }
 
+/// Converts premultiplied RGBA8/BGRA8 target pixels in place into straight-alpha sRGB RGBA8
+/// pixels suitable for [`Pixels::set`](crate::Pixels::set).
+///
+/// On `*Srgb` targets (`srgb_target == true`), the bytes hold `srgb_encode(linear_rgb * a)` and
+/// are un-premultiplied in linear light. On non-sRGB targets (`srgb_blend == true` and
+/// `CpuPainter`), the bytes hold `srgb_encode(linear_rgb) * a` and divide directly in the encoded
+/// domain.
+pub(crate) fn premul_to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
+    if bgra {
+        for p in pixels.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+    }
+    if srgb_target {
+        straight_alpha(pixels);
+    } else {
+        for p in pixels.as_chunks_mut::<4>().0 {
+            let a = p[3];
+            if a == 0 {
+                p[..3].fill(0);
+            } else if a != 255 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct AlphaSurface {
     pub view: wgpu::TextureView,
     // Keeps the backing texture alive for view/bind; resize() reads its extent on non-wasm32.

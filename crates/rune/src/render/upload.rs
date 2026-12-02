@@ -372,7 +372,7 @@ impl Renderer {
         self.prepare_with_precision(device, queue, atlas, instances, viewport, bytes);
     }
 
-    fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+    pub(super) fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32), byte_source: bool) {
         if self.springs.is_some() { assert_eq!(instances.len(), self.spring_instances); }
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.

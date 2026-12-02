@@ -637,7 +637,16 @@ impl ApplicationHandler<Wake> for Browser {
             Wake::HandoverBuilt => { self.on_handover_built(); return; }
             Wake::HandoverDone(attempt) => { self.on_handover_done(attempt); return; }
             Wake::HandoverTimeout(attempt) => { self.on_handover_timeout(attempt); return; }
-            Wake::App => self.poll_handover_timeout(),
+            Wake::App => {
+                self.poll_handover_timeout();
+                if let Some(r) = &mut *self.running.borrow_mut()
+                    && let Some(side) = r.draw.gpu_mut()
+                    && side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), r.app.rt_mut())
+                {
+                    r.full_redraw = true;
+                    if let Some(window) = self.window.as_ref() { window.request_redraw(); }
+                }
+            }
             Wake::Live => {
                 if let Some(r) = &mut *self.running.borrow_mut() && r.app.rt().live_pending() {
                     r.full_redraw = true;

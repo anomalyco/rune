@@ -39,6 +39,7 @@ mod scroll;
 #[doc(hidden)]
 pub mod record;
 mod shade;
+pub(crate) mod subtree;
 pub(crate) mod tool;
 
 #[cfg(test)]

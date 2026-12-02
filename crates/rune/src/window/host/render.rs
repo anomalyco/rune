@@ -651,6 +651,9 @@ pub(super) fn submit_and_present_window(
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(); }
         renderer.warm_effects(&gpu.device);
+        submit_gpu_subtree_captures(host);
+    } else {
+        host.subtree_readbacks.fail_all(host.app.rt_mut(), "GPU device lost");
     }
     #[cfg(feature = "frame-profile")]
     profile.build_frame(
@@ -676,6 +679,37 @@ pub(super) fn should_commit_rebind(
     lost: bool,
 ) -> bool {
     polled.is_ok() && !lost
+}
+
+/// Polls any in-flight non-blocking GPU subtree captures and requests a redraw once any complete.
+pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
+    if host.subtree_readbacks.is_empty() {
+        return false;
+    }
+    let device = host.gpu.as_ref().map(|(g, _)| &g.device);
+    let lost = host.gpu.as_ref().is_none_or(|(g, _)| g.is_lost());
+    let done = host.subtree_readbacks.poll(device, lost, host.app.rt_mut());
+    if done && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
+    done
+}
+
+/// Submits any pending `Tx::capture_subtree` requests against the live GPU device/renderer without
+/// blocking the UI thread, waking the host via `WakeEvent::App` when readback completes.
+pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
+    let _ = poll_subtree_captures(host);
+    if !host.app.rt().has_pending_subtree_captures() {
+        return;
+    }
+    let Some((gpu, renderer)) = host.gpu.as_mut() else { return };
+    let handle = host.native_handle.clone();
+    let resolved_now = host.subtree_readbacks.submit(gpu, renderer, host.app.rt_mut(), move || {
+        handle.send(crate::window::WakeEvent::App);
+    });
+    if resolved_now && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
 }
 
 /// Finalizes post-present status after submission, presentation, and any synchronous GPU wait.

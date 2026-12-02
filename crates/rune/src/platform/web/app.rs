@@ -306,6 +306,7 @@ impl<S: 'static> TypedWebApp<S> {
                 let _startup = observability.scope_stages(None);
                 super::super::web_math::start_web_runtime(app, viewport, env, wake.clone(), live_wake)
             };
+            rt.core_mut().set_subtree_capture_hosted(true);
             rt.core_mut().host.keep_awake = keep_awake;
             rt.core_mut().host.web_automation = automation;
             let menus = crate::native_menu::MenuGuard::attach(&shared, false);

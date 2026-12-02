@@ -273,6 +273,19 @@ impl CpuCanvas {
     /// Whether the most recently painted CPU frame used degraded fallback mode.
     pub(super) fn last_degraded(&self) -> bool { self.last_degraded }
 
+    /// Fulfills any pending `Tx::capture_subtree` requests on this CPU canvas painter.
+    pub(super) fn capture_pending_subtrees(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        if !rt.has_pending_subtree_captures() {
+            return false;
+        }
+        let requests = rt.take_subtree_captures();
+        for (id, key) in requests {
+            let res = self.painter.capture_subtree_core(rt, &key);
+            rt.resolve_subtree_capture(id, res);
+        }
+        true
+    }
+
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.
     pub(super) fn pixels(&self) -> &[u8] { &self.buffer }
 

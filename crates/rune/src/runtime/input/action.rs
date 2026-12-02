@@ -88,6 +88,8 @@ pub(in crate::runtime) enum Action {
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
     FrameCaptured(u64, Result<crate::FramePixels, crate::CaptureError>),
+    /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
+    SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
     /// A text field's menu: the field, the window point it opens at, and the window point where a
     /// press asked for it (none from the keyboard).
@@ -264,6 +266,7 @@ fn handler_name(action: &Action) -> &'static str {
         Action::FileDialog(..) => "a file dialog callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
         Action::FrameCaptured(..) => "a `capture_frame` callback",
+        Action::SubtreeCapture(..) => "a `capture_subtree` callback",
         _ => "a handler",
     })
 }
@@ -681,6 +684,7 @@ impl RuntimeCore {
                 true
             }
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
+            Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
             Action::CopyImageDone(id, result) => {
                 if let Some(f) = self.edit.take_copy_image_callback(id) {
                     f(app.states(), result, one);

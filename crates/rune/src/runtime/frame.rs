@@ -691,6 +691,7 @@ impl RuntimeCore {
             self.frame.idle_frame_ends(self.clock, self.animating, clear, self.viewport, self.env.scale, self.paint.srgb_blend(), self.transparent, self.images.copies, &self.instances, opaque, title);
         }
         self.interaction_built();
+        self.fulfill_headless_subtree_captures();
         if !end_of_frame.open_urls.is_empty() { self.open_urls(end_of_frame.open_urls); }
         if !end_of_frame.open_paths.is_empty() { self.open_paths(end_of_frame.open_paths); }
         if !end_of_frame.haptics.is_empty() {

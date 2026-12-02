@@ -4,6 +4,7 @@ use super::*;
 mod layers;
 pub(in crate::runtime) mod pose;
 mod primitives;
+pub(in crate::runtime) mod subtree;
 
 impl RuntimeCore {
     pub(in crate::runtime) fn build(&mut self) -> bool {
@@ -213,7 +214,7 @@ impl RuntimeCore {
             }
             if raised {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                self.reopen_raised_layers(node_parent, &mut pinh, &mut pc, &mut layers, s);
+                self.reopen_raised_layers(node_parent, None, &mut pinh, &mut pc, &mut layers, s);
                 pcold_buf = Some(pc);
             }
             let flight_dest = if is_flight {
@@ -607,7 +608,7 @@ impl RuntimeCore {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, own_turn,
+                additive_parent, is_flight, allow_cache: true, own_turn,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash, glyph_count,
                 clip: &mut clip,

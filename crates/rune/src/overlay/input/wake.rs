@@ -19,9 +19,16 @@ impl OverlayCore {
     pub(in crate::overlay) fn clipboard_due(&mut self, app: &mut dyn OverlayApp) {
         #[cfg(target_os = "linux")]
         self.primary_due(app);
+        let sub = if !self.subtree_readbacks.is_empty() {
+            let device = self.gpu.as_deref().map(|g| &g.device);
+            let lost = self.gpu.as_deref().is_none_or(|g| g.is_lost());
+            self.subtree_readbacks.poll(device, lost, app.rt_mut())
+        } else {
+            false
+        };
         let cb = self.clipboard.receive_core(app.rt_mut());
         let cap = self.frame_capture.receive_core(app.rt_mut());
-        if !cb && !cap { return; }
+        if !cb && !cap && !sub { return; }
         self.dirty = true;
         if self.frameless() { self.advance(app); }
     }

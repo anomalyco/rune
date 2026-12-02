@@ -452,6 +452,17 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
     if !overlay.prewarm && gpu_live {
         live.presented_once = true;
     }
+    if gpu_live && overlay.app.rt().has_pending_subtree_captures()
+        && let (Some(gpu), Some(renderer)) = (overlay.core.gpu.as_deref(), overlay.core.renderer.as_mut())
+    {
+        let shared = overlay.core.shared.clone();
+        let resolved = overlay.core.subtree_readbacks.submit(gpu, renderer, overlay.app.rt_mut(), move || {
+            shared.wake();
+        });
+        if resolved { overlay.core.dirty = true; }
+    } else if !gpu_live {
+        overlay.core.subtree_readbacks.fail_all(overlay.app.rt_mut(), "GPU device lost");
+    }
     #[cfg(target_os = "macos")]
     let next_tick = live.pacing.as_ref().filter(|p| !overlay.prewarm && p.paced()).map(|p| submitted + Duration::from_secs_f64(1.0 / p.refresh_hz()));
     #[cfg(not(target_os = "macos"))]

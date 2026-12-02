@@ -520,7 +520,11 @@ impl FrameHost for WebFrameHost<'_> {
         let _submit = StageGuard::enter(FrameStage::Submit);
         let mut complete_handover = false;
         match (&mut self.r.draw, prepared) {
-            (Draw::Cpu { .. }, PreparedWeb::Cpu) => {}
+            (Draw::Cpu { cpu, .. }, PreparedWeb::Cpu) => {
+                if cpu.capture_pending_subtrees(self.r.app.rt_mut()) {
+                    self.r.full_redraw = true;
+                }
+            }
             (Draw::HandingOver { cpu, side, seq, state, barrier }, PreparedWeb::HandingOver { gpu, flipping }) => {
                 use super::web_math::handover_machine::{HandoverEffect, HandoverEvent};
                 if let Some(prepared_gpu) = gpu {
@@ -561,6 +565,19 @@ impl FrameHost for WebFrameHost<'_> {
                 let window = self.window;
                 let _ = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 self.drawn = true;
+                let rt = self.r.app.rt_mut();
+                if side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), rt) {
+                    self.r.full_redraw = true;
+                }
+                if rt.has_pending_subtree_captures() {
+                    let proxy = self.proxy.clone();
+                    let resolved_now = side.subtree_readbacks.submit(&side.gpu, &mut side.renderer, rt, move || {
+                        proxy.send_event(Wake::App).ok();
+                    });
+                    if resolved_now || (web_math::needs_device_poll(side.backend) && !side.subtree_readbacks.is_empty()) {
+                        self.r.full_redraw = true;
+                    }
+                }
             }
             _ => {}
         }
@@ -645,7 +662,7 @@ impl FrameHost for WebFrameHost<'_> {
                 comp_animating,
             )
         };
-        if wants_frame || self.r.app.rt().has_pending_frame_captures() || self.retry_handover || self.handover_completed {
+        if wants_frame || self.r.app.rt().has_pending_frame_captures() || self.retry_handover || self.handover_completed || self.r.full_redraw {
             self.window.request_redraw();
         }
         self.try_gpu_came = (self.r.presented || self.r.cpu_blocked_on_gpu) && !handing;

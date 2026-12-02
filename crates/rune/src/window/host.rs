@@ -181,6 +181,7 @@ pub(in crate::window) struct Host {
     pub(in crate::window) files: FileDrop,
     pub(in crate::window) clipboard: crate::clipboard::Client,
     pub(in crate::window) frame_capture: crate::frame::capture::CaptureClient,
+    pub(in crate::window) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     pub(in crate::window) secure_input: crate::input::secure_input::SecureInput,
     pub(in crate::window) ime: crate::input::host_events::ImeSync,
     /// While a new window's first frame is drawn: its text input starts once that frame is with
@@ -573,6 +574,7 @@ impl Host {
             track_presented || observability.wants_stages(),
             Some(native_handle.key()),
         );
+        app.rt_mut().set_subtree_capture_hosted(true);
         app.rt_mut().host.set_resize_anchor(resize_anchor);
         app.rt_mut().host.keep_awake = keep_awake;
         native_handle.seed_keep_awake(keep_awake);
@@ -732,6 +734,7 @@ impl Host {
             files: FileDrop::default(),
             clipboard,
             frame_capture,
+            subtree_readbacks: Default::default(),
             secure_input: Default::default(),
             ime_waits: false,
             #[cfg(target_os = "macos")]
