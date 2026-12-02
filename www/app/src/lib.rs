@@ -29,6 +29,8 @@ pub const REPO: &str = "https://github.com/anomalyco/rune";
 pub const DOCS: &str = "https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md";
 /// The home page, relative to the site's host.
 pub const BRAND: &str = "/rune/";
+/// The live interactive component gallery, relative to the site's host.
+pub const COMPONENTS: &str = "/rune/components/";
 /// The commit the Cargo line pins: the one the site was built from.
 pub const REV: &str = match option_env!("RUNE_REV") {
     Some(rev) => rev,

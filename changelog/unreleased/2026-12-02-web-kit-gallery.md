@@ -1,0 +1,1 @@
+- `kit-gallery` now targets `wasm32-unknown-unknown` with an interactive explorer shell (searchable story sidebar, light/dark appearance toggle, OpenCode/Neutral/Palette theme switcher, reduced-motion toggle, and URL hash deep-linking) and deploys live at `/rune/components/` via `www/` (`--explorer` enables the same shell on desktop).

@@ -8,7 +8,7 @@ use crate::code::{self, HELLO_TEST, HELLO_VIEW, RETARGET};
 use crate::tokens::*;
 use crate::ui::{Button, button, hairline, intro, linked, nav_link, prose};
 use crate::wordmark::{Glow, wordmark};
-use crate::{BRAND, DOCS, REPO, REV, State};
+use crate::{BRAND, COMPONENTS, DOCS, REPO, REV, State};
 
 /// A section: its heading (an anchor at `id`) and what follows.
 pub fn section(id: &str, title: &str, bp: Bp) -> El {
@@ -101,7 +101,8 @@ pub fn topbar(s: &State, glow: Glow) -> El {
         .child(row().key("brand").href(BRAND).label("Rune home").h(28.0).center_y()
             .on_hover_change(|s: &mut State, on: bool, _tx: &mut Tx| if on { let now = s.clock_now(); s.glints.brand(now) })
             .child(wordmark(&s.glyphs, 2.0, glow)))
-        .child(row().key("nav").role("navigation").label("Rune").gap(24.0)
+        .child(row().key("nav").role("navigation").label("Rune").gap(20.0)
+            .child(nav_link("nav-components", "Components", COMPONENTS, TEXT_14))
             .child(nav_link("nav-guide", "Guide", DOCS, TEXT_14))
             .child(nav_link("nav-github", "GitHub", REPO, TEXT_14)))
 }
@@ -270,6 +271,7 @@ pub fn cta(bp: Bp, copied: bool) -> El {
         .child(copyline)
         .child(row().key("actions").flex_wrap().gap(12.0).mt(32.0)
             .child(button("cta-guide", "Read the guide", DOCS, Button::Primary))
+            .child(button("cta-components", "Try components live", COMPONENTS, Button::Secondary))
             .child(button("cta-examples", "Browse the examples", &format!("{REPO}/tree/dev/examples"), Button::Secondary)))
 }
 

@@ -6,10 +6,12 @@ the part in view. The same app writes its own static HTML with `--html`, which i
 crawlers, readers without WebGPU and readers without JavaScript get.
 
 - `bun run build`: builds `app/` to wasm (`src/wasm/`, size-optimized with LTO and `wasm-opt`), typechecks, bundles
-  `src/main.ts` and the Worker with Vite, then runs the native app with `--html` to write `index.html` and `404.html`,
-  and adds `robots.txt`, `sitemap.xml` and `llms.txt`, into `.cloudflare/output/v0/workers/default/assets/` (Build
-  Output for the `cf` CLI). `--mode dev` builds for dev.anoma.ly: `noindex` on every page and a `Disallow: /`
-  robots.txt. `--no-opt` skips the size passes for a quicker, larger build.
+  `src/main.ts` and the Worker with Vite, compiles `examples/kit-gallery` to wasm into `components/` (served at
+  `/rune/components/` as a live interactive component playground), runs the native app with `--html` to write
+  `index.html` and `404.html`, and adds `robots.txt`, `sitemap.xml` and `llms.txt`, into
+  `.cloudflare/output/v0/workers/default/assets/` (Build Output for the `cf` CLI). `--mode dev` builds for
+  dev.anoma.ly: `noindex` on every page and a `Disallow: /` robots.txt. `--no-opt` skips the size passes for a
+  quicker, larger build.
 - `bun run serve`: serves the build through `worker.ts` with brotli, close to what Cloudflare does, at
   `http://127.0.0.1:4253/rune/`. It caches compressed files, so restart it after a build.
 - `bun run check`: typecheck only. `cargo test -p rune-www` tests the app.

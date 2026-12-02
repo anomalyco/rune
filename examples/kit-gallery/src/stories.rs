@@ -123,7 +123,7 @@ macro_rules! stories {
                 s.table_menu = None;
             }
             if $id == "rune-image--decode" {
-                s.images.enter(true);
+                s.images.enter(cfg!(not(target_arch = "wasm32")));
             }
             if $id == "rune-tree--lazy-branches" {
                 s.lazy_files = crate::lazy_files();

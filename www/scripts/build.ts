@@ -36,6 +36,13 @@ await $`vite build --mode ${values.mode}`.cwd(www)
 
 const dir = getWorkerAssetsDir(www)
 const built = readFileSync(join(dir, "index.html"), "utf8")
+
+// Build the interactive rune-kit component gallery directly into assets/components/ so it stays
+// out of the home page's bundle while deploying under /rune/components/.
+const gallerySize = values["no-opt"] ? {} : { CARGO_PROFILE_RELEASE_OPT_LEVEL: "s", CARGO_PROFILE_RELEASE_LTO: "thin" }
+await $`scripts/web-build.sh kit-gallery --out ${join(dir, "components")} --no-html ${opt}`
+  .cwd(repo)
+  .env({ ...env, ...gallerySize })
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 
 const jsonld = {
@@ -82,6 +89,17 @@ const notFound = head("/404", "Not found · Rune", "There's no page here.", buil
   .replace(/\s*<link rel="canonical"[^>]*>/, "")
 await page("404.html", notFound, { RUNE_WWW_PAGE: "404" })
 
+const componentsTemplate = readFileSync(join(www, "components.html"), "utf8")
+const componentsHtml = head(
+  "/components/",
+  "Components · Rune",
+  "Interactive rune-kit component gallery compiled to WebAssembly with Rune. Browse every component, switch light and dark themes, and test controls live in your browser.",
+  componentsTemplate,
+)
+  .replaceAll("__BASE_URL__", `${BASE_PATH}/`)
+  .replaceAll("__REV__", rev)
+writeFileSync(join(dir, "components", "index.html"), componentsHtml)
+
 // Dev is for checking before release: keep it out of search.
 writeFileSync(
   join(dir, "robots.txt"),
@@ -90,7 +108,7 @@ writeFileSync(
 if (production) {
   writeFileSync(
     join(dir, "sitemap.xml"),
-    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>${origin}/</loc></url>\n</urlset>\n`,
+    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>${origin}/</loc></url>\n  <url><loc>${origin}/components/</loc></url>\n</urlset>\n`,
   )
 }
 
@@ -114,6 +132,7 @@ writeFileSync(
     `- [crates/rune/README.md](${REPO}/blob/dev/crates/rune/README.md): the framework guide`,
     `- [WEB.md](${REPO}/blob/dev/WEB.md): building a Rune app for the browser`,
     `- [CHANGELOG.md](${REPO}/blob/dev/CHANGELOG.md): what changed, newest first`,
+    `- [Components](${origin}/components/): live interactive rune-kit component gallery built with Rune for WebAssembly`,
     `- [www/app](${REPO}/tree/dev/www/app): this page's source`,
     "",
     "## Use it",

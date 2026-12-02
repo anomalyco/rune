@@ -96,6 +96,7 @@ function navGroups(pathname: string): NavGroup[] {
     {
       label: "Source",
       items: [
+        { href: "https://anoma.ly/rune/components/", label: "Component gallery" },
         { href: REPO, label: "GitHub" },
         { href: `${REPO}/blob/dev/PLAN.md`, label: "Plan" },
         { href: `${REPO}/tree/dev/research`, label: "Research notes" },

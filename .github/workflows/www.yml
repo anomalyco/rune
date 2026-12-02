@@ -12,6 +12,8 @@ on:
     paths:
       - "www/**"
       - "crates/**"
+      - "themes/opencode/**"
+      - "examples/kit-gallery/**"
       - "scripts/web-build.sh"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -20,6 +22,7 @@ on:
   pull_request:
     paths:
       - "www/**"
+      - "examples/kit-gallery/**"
       - "scripts/web-build.sh"
       - "rust-toolchain.toml"
       - ".github/workflows/www.yml"
@@ -111,7 +114,9 @@ jobs:
           sudo dpkg -i ~/.debs/*.deb
       - name: Test the page
         working-directory: .
-        run: cargo test -p rune-www
+        run: |
+          cargo test -p rune-www
+          cargo test -p kit-gallery explorer
       - name: Build
         run: bun run build --mode "$MODE"
       - name: Cloudflare token
