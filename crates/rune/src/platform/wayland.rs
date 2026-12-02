@@ -4,6 +4,8 @@ pub(crate) mod drag_source;
 pub(crate) mod drop;
 #[cfg(any(test, all(feature = "native-file-dialog", target_os = "linux")))]
 pub(crate) mod foreign;
+#[cfg(test)]
+mod keyboard_repeat_tests;
 pub(crate) mod output;
 pub(crate) mod pipe;
 pub(crate) mod pipe_write;
