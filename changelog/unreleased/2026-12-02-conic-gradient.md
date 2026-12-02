@@ -1,0 +1,1 @@
+- Add `El::conic_gradient(center, from_angle, stops)` for CSS-convention conic (sweep) gradient fills (`0` radians at 12 o'clock increasing clockwise, applied directly without springing, up to 16 stops with `P_RADIAL` Oklab colour springs, rounded-corner clipping, `CpuPainter` parity, and CSS `conic-gradient(from <angle>rad at <cx>% <cy>%, ...)` export).

@@ -270,6 +270,40 @@ impl El {
         self
     }
 
+    /// A conic (sweep) gradient painted over the fill and clipped to the element's rounded
+    /// corners, matching CSS `conic-gradient(from <from_angle>rad at <cx>% <cy>%, ...)`.
+    ///
+    /// `center` is in normalized element coordinates (`[0.5, 0.5]` is the centre, `[0.0, 0.0]`
+    /// top-left). `from_angle` is in radians following CSS convention: `0.0` starts at 12 o'clock
+    /// and sweeps clockwise (`FRAC_PI_2` at 3 o'clock, `PI` at 6 o'clock, `3 * FRAC_PI_2` at 9
+    /// o'clock), matching [`El::linear_gradient`]. `from_angle` is applied directly every frame
+    /// without springing (like [`El::border_dash_phase`]), so wrapping past `TAU` never springs
+    /// backwards. `stops` are up to 16 `(position, color)` pairs along `0.0..=1.0` around one
+    /// full turn. The first 8 stops' colours spring in Oklab when changed; all interpolate in
+    /// premultiplied colour across the quad, matching [`El::radial_gradient`] and
+    /// [`El::linear_gradient`].
+    pub fn conic_gradient(
+        mut self,
+        center: [f32; 2],
+        from_angle: f32,
+        stops: impl AsRef<[(f32, Color)]>,
+    ) -> Self {
+        let valid = center[0].is_finite() && center[1].is_finite() && from_angle.is_finite();
+        let r = valid
+            .then(|| {
+                normalize_gradient_stops(
+                    GradientGeometry::Conic { center, from_angle },
+                    stops.as_ref(),
+                )
+            })
+            .flatten()
+            .map(Box::new);
+        if r.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().radial = r;
+        }
+        self
+    }
+
     /// Paints `shape` (strokes and fills in this element's points, origin top-left) over the
     /// fill and under any text. It does not affect layout or hit testing.
     pub fn shape(mut self, shape: Shape) -> Self {

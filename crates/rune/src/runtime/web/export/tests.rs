@@ -96,6 +96,32 @@ fn radial_gradients_scale_with_the_box_and_soft_clips_become_masks() {
 }
 
 #[test]
+fn conic_gradient_css_export() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let red = crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let blue = crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        crate::col().key("root").w_full().role("main")
+            .child(crate::col().key("zero").w(100.0).h(100.0)
+                .conic_gradient([0.5, 0.5], 0.0, [(0.0, red), (1.0, blue)]))
+            .child(crate::col().key("rot").w(100.0).h(100.0)
+                .conic_gradient([0.25, 0.75], std::f32::consts::FRAC_PI_2, [(0.0, red), (0.5, blue), (1.0, red)]))
+    }
+    let mut rt = Runtime::new((), view, (400.0, 600.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let bgs: Vec<&str> = nodes
+        .iter()
+        .flat_map(|n| n.decls.iter())
+        .filter(|(k, _)| *k == "background")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(bgs, vec![
+        "conic-gradient(from 0rad at 50% 50%,#ff0000 0%,#0000ff 100%)",
+        "conic-gradient(from 1.57rad at 25% 75%,#ff0000 0%,#0000ff 50%,#ff0000 100%)",
+    ]);
+}
+
+#[test]
 fn text_that_wraps_anywhere_breaks_inside_a_long_word() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         crate::row().key("root").w_full().role("main")
