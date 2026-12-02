@@ -7,10 +7,11 @@
 //! per-move lock cost.
 
 use std::any::{Any, TypeId};
+use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::el::{El, PointerEvent, Tx};
 use crate::states::{States, StatesRef, downcast};
@@ -484,7 +485,7 @@ impl El {
     }
 }
 
-// ── Process-global cross-window drag session ─────────────────────────────────────────────────
+// ── UI-thread cross-window drag session ──────────────────────────────────────────────────────
 
 /// Unique runtime-instance identifier used to route cross-window drag outcomes back to the
 /// originating window and clean up on window close.
@@ -511,23 +512,24 @@ impl ActiveAppDrag {
     }
 }
 
-#[derive(Default)]
 struct GlobalAppDrag {
     active: Option<ActiveAppDrag>,
     pending_ends: Vec<(AppDragWindowId, AppDragId, PayloadDragOutcome)>,
 }
 
+impl GlobalAppDrag {
+    const fn new() -> Self {
+        Self { active: None, pending_ends: Vec::new() }
+    }
+}
+
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DRAG_ID: AtomicU64 = AtomicU64::new(1);
-static APP_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
-static APP_DRAG_PENDING_ENDS: AtomicUsize = AtomicUsize::new(0);
-static GLOBAL_APP_DRAG: Mutex<GlobalAppDrag> = Mutex::new(GlobalAppDrag {
-    active: None,
-    pending_ends: Vec::new(),
-});
 
-fn lock_global() -> std::sync::MutexGuard<'static, GlobalAppDrag> {
-    GLOBAL_APP_DRAG.lock().unwrap_or_else(|e| e.into_inner())
+// All windows in a Rune event loop share the UI thread, so thread-local storage shares drags
+// across every window of the app without mutexes and isolates parallel test threads completely.
+thread_local! {
+    static APP_DRAG: RefCell<GlobalAppDrag> = const { RefCell::new(GlobalAppDrag::new()) };
 }
 
 pub(crate) fn alloc_window_id() -> AppDragWindowId {
@@ -540,30 +542,26 @@ pub(crate) fn alloc_drag_id() -> AppDragId {
     AppDragId(NonZeroU64::new(raw).expect("app drag id exhausted"))
 }
 
-/// Fast lock-free check used by pointer hot paths so idle windows never lock the global mutex.
+/// Fast lock-free check used by pointer hot paths on the UI thread.
 #[inline]
 pub(crate) fn is_globally_active() -> bool {
-    APP_DRAG_ACTIVE.load(Ordering::Acquire)
+    APP_DRAG.with(|slot| slot.borrow().active.is_some())
 }
 
 /// Fast lock-free check for cross-window end outcomes awaiting delivery to their source window.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn has_pending_ends() -> bool {
-    APP_DRAG_PENDING_ENDS.load(Ordering::Acquire) > 0
+    APP_DRAG.with(|slot| !slot.borrow().pending_ends.is_empty())
 }
 
 pub(crate) fn publish_global(drag: ActiveAppDrag) {
-    let mut g = lock_global();
-    g.active = Some(drag);
-    APP_DRAG_ACTIVE.store(true, Ordering::Release);
+    let prev = APP_DRAG.with(|slot| slot.borrow_mut().active.replace(drag));
+    drop(prev);
 }
 
 pub(crate) fn peek_global() -> Option<ActiveAppDrag> {
-    if !is_globally_active() {
-        return None;
-    }
-    lock_global().active.clone()
+    APP_DRAG.with(|slot| slot.borrow().active.clone())
 }
 
 pub(crate) fn active_info() -> Option<ActiveAppDragInfo> {
@@ -571,48 +569,34 @@ pub(crate) fn active_info() -> Option<ActiveAppDragInfo> {
 }
 
 pub(crate) fn is_global_id(id: AppDragId) -> bool {
-    if !is_globally_active() {
-        return false;
-    }
-    lock_global().active.as_ref().is_some_and(|d| d.id == id)
+    APP_DRAG.with(|slot| slot.borrow().active.as_ref().is_some_and(|d| d.id == id))
 }
 
 pub(crate) fn take_global() -> Option<ActiveAppDrag> {
-    if !is_globally_active() {
-        return None;
-    }
-    let mut g = lock_global();
-    let taken = g.active.take();
-    APP_DRAG_ACTIVE.store(false, Ordering::Release);
-    taken
+    APP_DRAG.with(|slot| slot.borrow_mut().active.take())
 }
 
 pub(crate) fn take_global_if_id(id: AppDragId) -> Option<ActiveAppDrag> {
-    if !is_globally_active() {
-        return None;
-    }
-    let mut g = lock_global();
-    if g.active.as_ref().is_some_and(|d| d.id == id) {
-        let taken = g.active.take();
-        APP_DRAG_ACTIVE.store(false, Ordering::Release);
-        taken
-    } else {
-        None
-    }
+    APP_DRAG.with(|slot| {
+        let mut g = slot.borrow_mut();
+        if g.active.as_ref().is_some_and(|d| d.id == id) {
+            g.active.take()
+        } else {
+            None
+        }
+    })
 }
 
 pub(crate) fn clear_global_if_owner(window: AppDragWindowId, id: AppDragId) -> bool {
-    if !is_globally_active() {
-        return false;
-    }
-    let mut g = lock_global();
-    if g.active.as_ref().is_some_and(|d| d.source_window == window && d.id == id) {
-        g.active = None;
-        APP_DRAG_ACTIVE.store(false, Ordering::Release);
-        true
-    } else {
-        false
-    }
+    let cleared = APP_DRAG.with(|slot| {
+        let mut g = slot.borrow_mut();
+        if g.active.as_ref().is_some_and(|d| d.source_window == window && d.id == id) {
+            g.active.take()
+        } else {
+            None
+        }
+    });
+    cleared.is_some()
 }
 
 pub(crate) fn push_pending_end(
@@ -620,53 +604,42 @@ pub(crate) fn push_pending_end(
     id: AppDragId,
     outcome: PayloadDragOutcome,
 ) {
-    let mut g = lock_global();
-    g.pending_ends.push((source_window, id, outcome));
-    APP_DRAG_PENDING_ENDS.store(g.pending_ends.len(), Ordering::Release);
+    APP_DRAG.with(|slot| slot.borrow_mut().pending_ends.push((source_window, id, outcome)));
 }
 
 pub(crate) fn drain_pending_ends(
     source_window: AppDragWindowId,
 ) -> Vec<(AppDragId, PayloadDragOutcome)> {
-    if APP_DRAG_PENDING_ENDS.load(Ordering::Acquire) == 0 {
-        return Vec::new();
-    }
-    let mut g = lock_global();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < g.pending_ends.len() {
-        if g.pending_ends[i].0 == source_window {
-            let (_, id, outcome) = g.pending_ends.remove(i);
-            out.push((id, outcome));
-        } else {
-            i += 1;
+    APP_DRAG.with(|slot| {
+        let mut g = slot.borrow_mut();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < g.pending_ends.len() {
+            if g.pending_ends[i].0 == source_window {
+                let (_, id, outcome) = g.pending_ends.remove(i);
+                out.push((id, outcome));
+            } else {
+                i += 1;
+            }
         }
-    }
-    APP_DRAG_PENDING_ENDS.store(g.pending_ends.len(), Ordering::Release);
-    out
+        out
+    })
 }
 
 pub(crate) fn has_pending_ends_for(source_window: AppDragWindowId) -> bool {
-    if APP_DRAG_PENDING_ENDS.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    lock_global().pending_ends.iter().any(|(w, _, _)| *w == source_window)
+    APP_DRAG.with(|slot| slot.borrow().pending_ends.iter().any(|(w, _, _)| *w == source_window))
 }
 
 pub(crate) fn clear_pending_ends_for(source_window: AppDragWindowId) {
-    if APP_DRAG_PENDING_ENDS.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let mut g = lock_global();
-    g.pending_ends.retain(|(w, _, _)| *w != source_window);
-    APP_DRAG_PENDING_ENDS.store(g.pending_ends.len(), Ordering::Release);
+    APP_DRAG.with(|slot| slot.borrow_mut().pending_ends.retain(|(w, _, _)| *w != source_window));
 }
 
 #[cfg(test)]
 pub(crate) fn reset_global_for_test() {
-    let mut g = lock_global();
-    g.active = None;
-    g.pending_ends.clear();
-    APP_DRAG_ACTIVE.store(false, Ordering::Release);
-    APP_DRAG_PENDING_ENDS.store(0, Ordering::Release);
+    let prev = APP_DRAG.with(|slot| {
+        let mut g = slot.borrow_mut();
+        g.pending_ends.clear();
+        g.active.take()
+    });
+    drop(prev);
 }
