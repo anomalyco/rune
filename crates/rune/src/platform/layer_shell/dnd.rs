@@ -226,13 +226,13 @@ impl DndState {
 
     fn start_read(&mut self, offer: OfferId, attempt: Attempt, phase: ReadPhase) {
         let Some(wl_offer) = self.offers.get(&offer) else {
-            let _ = self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error });
+            self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error }).ok();
             self.reply_pending.store(true, Ordering::Release);
             self.wake();
             return;
         };
         let (Some((read_fd, write_fd)), Some(cancel)) = (make_pipe(), CancelToken::new()) else {
-            let _ = self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error });
+            self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error }).ok();
             self.reply_pending.store(true, Ordering::Release);
             self.wake();
             return;
@@ -266,7 +266,7 @@ impl DndState {
                 self.readers.insert(attempt, ActiveReader { cancel, done, thread: Some(thread) });
             }
             Err(_) => {
-                let _ = self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error });
+                self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error }).ok();
                 self.reply_pending.store(true, Ordering::Release);
                 self.wake();
             }
@@ -280,7 +280,7 @@ impl DndState {
                 let Some(fd) = self.pending_fds.remove(&fd_id) else { return };
                 let Some(cancel) = WriteCancel::new() else {
                     drop(fd);
-                    let _ = self.writer_done_tx.send(drag_id);
+                    self.writer_done_tx.send(drag_id).ok();
                     self.reply_pending.store(true, Ordering::Release);
                     self.wake();
                     return;
@@ -302,7 +302,7 @@ impl DndState {
                             MAX_PIPE_WRITE_BYTES,
                             PIPE_WRITE_TIMEOUT,
                         );
-                        let _ = done_tx.send(drag_id);
+                        done_tx.send(drag_id).ok();
                         reply_pending.store(true, Ordering::Release);
                         if let Some(wake) = wake {
                             wake();
@@ -318,7 +318,7 @@ impl DndState {
                         }
                     }
                     Err(_) => {
-                        let _ = self.writer_done_tx.send(drag_id);
+                        self.writer_done_tx.send(drag_id).ok();
                         self.reply_pending.store(true, Ordering::Release);
                         self.wake();
                     }

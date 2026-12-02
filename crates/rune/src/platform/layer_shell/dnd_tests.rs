@@ -394,7 +394,7 @@ fn spawn_dnd_compositor(
                             let bytes = out.shared.lock().unwrap().receive_payload.clone();
                             if let (Some(fd), Some(bytes)) = (fd, bytes) {
                                 let mut file = std::fs::File::from(fd);
-                                let _ = file.write_all(&bytes);
+                                file.write_all(&bytes).ok();
                             }
                             out.update(|s| s.events.push(DndWire::OfferReceive { offer_id: sender, mime }));
                         }
@@ -443,7 +443,7 @@ fn layer_shell_v1_data_device_is_destroyed_client_side_and_shm_is_not_bound_eage
 
     // Sync roundtrip to flush teardown, then verify v1 never sent wl_data_device.release.
     let mut q = conn.new_event_queue::<()>();
-    let _ = q.roundtrip(&mut ());
+    q.roundtrip(&mut ()).ok();
     let events = log.shared.lock().unwrap().events.clone();
     assert!(!events.iter().any(|e| matches!(e, DndWire::DataDeviceRelease { .. })),
         "wl_data_device v1 has no release request and must be destroyed client-side");
