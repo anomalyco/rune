@@ -66,7 +66,7 @@ impl OverlayCore {
         };
         let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
         crate::drag_out::begin_from(&window, rt, start, source, move || {
-            if let Some(wake) = wake { wake(); }
+            if let Some(wake) = &wake { wake(); }
         });
         // The system drag swallows the button release, so let go of the panel's capture now
         // rather than after its missed-release grace: the panel turns click-through outside

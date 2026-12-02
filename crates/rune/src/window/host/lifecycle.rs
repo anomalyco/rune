@@ -374,6 +374,8 @@ impl Host {
     /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
     /// hidden window first, so a reveal in the same turn sees what `poll` changed.
     pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
+        #[cfg(x11)]
+        crate::platform::x11::drag_source::pump();
         if self.poll_gpu_loss() {
             self.drain_terminal(event_loop, wake);
             return;

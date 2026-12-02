@@ -235,6 +235,8 @@ fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance
     {
         crate::platform::wayland::primary_selection::wire::shutdown();
         crate::platform::wayland::drop::shutdown();
+        #[cfg(x11)]
+        crate::platform::x11::drag_source::shutdown();
         crate::platform::wayland::backdrop::shutdown();
         crate::platform::wayland::presentation::shutdown();
         crate::platform::wayland::serial::wire::shutdown();

@@ -1,0 +1,22 @@
+//! Native X11 XDND v5 drag-out backend (`XdndAware`, `XdndEnter`, `XdndPosition`,
+//! `XdndStatus`, `XdndDrop`, `XdndSelection`, `XdndLeave`, `XdndFinished`).
+//!
+//! Protocol message encoding, action atom mapping, offer assembly, drag-icon pixel preparation,
+//! and the explicit XDND v5 state machine live in cross-platform submodules so every transition
+//! runs unit tests on all hosts without an X server. The live `x11rb` wire driver lives in
+//! `wire` and is gated behind `#[cfg(x11)]`.
+
+pub(crate) mod icon;
+pub(crate) mod machine;
+pub(crate) mod protocol;
+#[cfg(x11)]
+mod wire;
+#[cfg(x11)]
+mod x11_ops;
+
+#[cfg(x11)]
+pub(crate) use wire::{WindowGuard, begin_drag, pump, shutdown};
+
+#[cfg(test)]
+#[path = "drag_source/tests.rs"]
+mod tests;

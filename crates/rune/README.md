@@ -2729,8 +2729,10 @@ any colliding built-in MIME type), payloads stream off the UI thread over non-bl
 (Wayland has no Link action; macOS and Windows ignore `Ask`). `DragItem::on_image` delivers the
 element snapshot or custom drag image cross-platform as the session starts.
 
-macOS, Windows, and Linux Wayland run native OS drag sessions; on Linux X11 `drag_out` is ignored
-and the element keeps its press and `on_drag` behaviour. Headless runs record `drag-out <path>` in
+macOS, Windows, Linux Wayland (`wl_data_source`), and Linux X11 (XDND v5 over `x11rb` when the
+`x11` feature is enabled: `text/uri-list`, custom MIME payloads with ICCCM `INCR` chunking,
+Copy/Move/Link/Ask actions, click-through drag preview icon, and `within_app` muting) run native
+OS drag sessions. Headless runs record `drag-out <path>` in
 `--trace` and mark the node `dragOut` in `--tree`. `examples/drag-out` drags a file, an app,
 text, and (under `--scene custom-mime`) a Copy/Move item with custom MIME payloads and a custom
 hotspot icon.
@@ -2793,7 +2795,7 @@ while it's over the window (drawing a frame only when that changes the target), 
 drops. On macOS that's
 `NSWindow.mouseLocationOutsideOfEventStream`, on Windows `GetCursorPos` and on X11
 `QueryPointer`. Where no sample is possible it uses the last pointer position, else the root.
-macOS, Windows and X11. Wayland reports no file drags in winit 0.30, and the web build has no
+macOS, Windows, Wayland (`wl_data_device` / `wl_data_offer`) and X11; the web build has no
 paths to give.
 
 Headless scripts drag and drop files at a point or the centre of an element's shown part:

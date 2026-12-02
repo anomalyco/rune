@@ -379,6 +379,10 @@ impl Host {
             wayland_present: (self.wayland && self.frame_presented.wanted())
                 .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
                 .flatten(),
+            #[cfg(x11)]
+            x11_drag_window: (!self.wayland)
+                .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
+                .flatten(),
             float_on_open: float_on_open::State::new(self.float_on_open),
             ..Default::default()
         };
