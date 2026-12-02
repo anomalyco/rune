@@ -52,6 +52,8 @@ mod meta;
 mod view;
 
 #[cfg(test)]
+mod leading_tests;
+#[cfg(test)]
 mod tests;
 
 pub use file_tree::{FileNode, FileTree, file_icon, natural_cmp};
