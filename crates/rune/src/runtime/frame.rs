@@ -448,6 +448,7 @@ impl RuntimeCore {
         self.report_visible_rows();
         // Hosts take a drag-out inside the move that asked for it; by now nothing will.
         self.drop_drag_out_request();
+        self.sync_remote_app_drag();
         let ended: Vec<_> = self.pointer.drag_ends.borrow_mut().drain(..).collect();
         let queue = order_drag_ends(std::mem::take(&mut self.frame.queue), ended, &mut self.pointer.drags_open);
         let queue = self.hold_files(queue, ran || self.commit.dirty);

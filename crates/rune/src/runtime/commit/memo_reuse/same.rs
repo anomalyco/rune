@@ -209,6 +209,38 @@ fn same_drop(
     }
 }
 
+fn same_app_drag(
+    a: &Option<Box<crate::app_drag::AppDragSourceSpec>>,
+    b: &Option<Box<crate::app_drag::AppDragSourceSpec>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            opt_rc_eq(&x.payload, &y.payload)
+                && x.preview == y.preview
+                && opt_rc_eq(&x.on_start, &y.on_start)
+                && opt_rc_eq(&x.on_end, &y.on_end)
+        }
+        _ => false,
+    }
+}
+
+fn same_app_drop(
+    a: &Option<Box<crate::app_drag::AppDropSpec>>,
+    b: &Option<Box<crate::app_drag::AppDropSpec>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.required_type == y.required_type
+                && opt_rc_eq(&x.accepts, &y.accepts)
+                && opt_rc_eq(&x.on_hover, &y.on_hover)
+                && opt_rc_eq(&x.on_drop, &y.on_drop)
+        }
+        _ => false,
+    }
+}
+
 fn same_handlers(
     a: &crate::cold::Cold<crate::el::Handlers>,
     b: &crate::cold::Cold<crate::el::Handlers>,
@@ -252,6 +284,8 @@ fn same_handlers(
         on_drag_start,
         on_drag_end,
         drop,
+        app_drag,
+        app_drop,
         on_at_bottom,
         on_far_from_bottom,
         on_visible_rows,
@@ -324,6 +358,8 @@ fn same_handlers(
         && opt_rc_eq(&a.on_drag_start, on_drag_start)
         && opt_rc_eq(&a.on_drag_end, on_drag_end)
         && same_drop(&a.drop, drop)
+        && same_app_drag(&a.app_drag, app_drag)
+        && same_app_drop(&a.app_drop, app_drop)
         && opt_rc_eq(&a.on_at_bottom, on_at_bottom)
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,

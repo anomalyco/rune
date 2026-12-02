@@ -203,6 +203,10 @@ impl AnyHost for Host {
         if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
+    fn app_drag_outside_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<(i32, i32)> { self.host_app_drag_outside_screen(pos) }
+    fn app_drag_last_outside_screen(&self) -> Option<(i32, i32)> { self.host_app_drag_last_outside_screen() }
+    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.host_deliver_cross_window_app_drag(sx, sy, release) }
+    fn wake_if_app_drag_pending(&mut self) { self.host_wake_if_app_drag_pending() }
 }
 
 /// Whether a host's turn is inside its app's turn scope now.

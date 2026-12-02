@@ -148,6 +148,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.handlers.on_drag.is_some()
             || self.drags_out(n)
+            || n.handlers.app_drag.is_some()
             || self.is_selectable(i)
             || self.textbox_input(i).is_some()
         {
@@ -197,7 +198,7 @@ impl RuntimeCore {
         }
         let i = self.live_index(&held.path)?;
         let n = &self.tree.nodes[i];
-        if n.handlers.on_drag.is_some() || self.drags_out(n) {
+        if n.handlers.on_drag.is_some() || self.drags_out(n) || n.handlers.app_drag.is_some() {
             return None;
         }
         let mut p = n.parent;

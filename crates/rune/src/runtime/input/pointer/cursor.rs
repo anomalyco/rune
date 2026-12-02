@@ -35,6 +35,9 @@ impl RuntimeCore {
         self.refresh_hover(x, y);
         if drag_move {
             self.host.titlebar.move_pointer(x, y);
+            if crate::app_drag::is_globally_active() {
+                self.app_drag_pointer_move(x, y);
+            }
         }
         let Some(held) = self.pointer.press.held() else {
             if self.edit.selectable.phase.drag_active() {
@@ -45,6 +48,9 @@ impl RuntimeCore {
         };
         let (path, at) = (held.path.clone(), held.at);
         if held.drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path) {
+            return;
+        }
+        if self.step_pending_app_drag(app, (x, y)) {
             return;
         }
         let claimed = drag_move && self.try_claim_mouse_drag(x, y);
@@ -118,6 +124,7 @@ impl RuntimeCore {
             || self.selection_drag_snapshot() != prev_sel
             || (!prev_edge && self.edit.selectable.edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
+            || crate::app_drag::is_globally_active()
             || self.interaction_changes()
             || self.help_changes()
     }
@@ -155,6 +162,8 @@ impl RuntimeCore {
             || self.pointer.autoscroll_armed()
             || self.pointer.touch_hold_deadline().is_some()
             || self.dragging_files()
+            || !self.pointer.app_drag.is_idle()
+            || self.pointer.app_drag.has_hover()
     }
 
     pub fn pointer_leave(&mut self) {
@@ -168,6 +177,9 @@ impl RuntimeCore {
             self.pointer.pos = None;
         } else {
             self.pointer.set_left(true);
+        }
+        if self.pointer.app_drag.has_hover() || crate::app_drag::is_globally_active() {
+            self.app_drag_pointer_leave();
         }
         self.refresh_hover_within();
         self.refresh_link_hover(false);
