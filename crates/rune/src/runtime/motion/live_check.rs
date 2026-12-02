@@ -220,7 +220,7 @@ impl NodePrint {
             }
         };
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 15] = [
+        let parts: [TextPart; 17] = [
             ("text", |t| key(|h| t.cold.live.is_none().then_some(&t.content).hash(h)), Some(snippet)),
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
@@ -274,6 +274,10 @@ impl NodePrint {
                 (f.start, f.end, f.bg, f.left_bar.map(|(w, c)| (w.to_bits(), c)), f.radius.to_bits()).hash(h)
             }), None),
             ("no-wrap ranges", |t| key(|h| t.cold.no_wrap_ranges.hash(h)), None),
+            ("text stroke", |t| key(|h| t.cold.text_stroke.map(|s| (s.width.to_bits(), rgba(s.color))).hash(h)), None),
+            ("text shadows", |t| key(|h| for sh in &t.cold.text_shadows {
+                (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
+            }), None),
         ];
         parts.iter().find(|(_, k, _)| k(a) != k(b)).map(|&(what, _, show)| Difference {
             path: self.path.clone(),

@@ -1,6 +1,7 @@
 //! Rich text leaf painting: layout origin, glyph emission and translation-independent quad reuse.
 
 mod deco;
+mod effects;
 mod field;
 
 use super::{clip::band_line_range, icon::IconPaint, *};
@@ -175,6 +176,7 @@ impl RuntimeCore {
         if let Some(at) = leaf.inline_image_wake {
             self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
         }
+        self.text.set_glyph_effect(None);
         self.text.set_emit(crate::text::outline::Emit::Atlas);
         Some(text_start)
     }
@@ -187,6 +189,9 @@ impl RuntimeCore {
         let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return };
         let flow = laid.view();
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
+        let has_fx = spec.has_glyph_effects();
+        let fx_bleed_px = if has_fx { spec.effect_bleed_pt() * s } else { 0.0 };
+        let lands = self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()));
         let packed_fade = crate::render::pack_fade(fade, clip, clip);
         for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
             let layout = piece.layout;
@@ -201,6 +206,41 @@ impl RuntimeCore {
             let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
             let mut copied = false;
             let mut quads = None;
+            let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
+            let band = if tk > 1e-4 {
+                let pad = 2.0 * em * s + fx_bleed_px + 2.0 / raster.max(1e-4);
+                (shown[0] - origin[1]) / tk - pad..(shown[1] - origin[1]) / tk + pad
+            } else {
+                f32::NEG_INFINITY..f32::INFINITY
+            };
+            let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
+            if has_fx {
+                self.paint.text_quads.remove(n.id, piece.index);
+                if !lands {
+                    let ep = effects::EffectPiece {
+                        node_id: n.id,
+                        piece: &piece,
+                        spec,
+                        run_layout: n.run_layout.as_deref(),
+                        tabular,
+                        origin,
+                        r_origin,
+                        band: band.clone(),
+                        reveal,
+                    };
+                    effects::paint_text_effects(
+                        leaf,
+                        &ep,
+                        &mut self.text,
+                        &mut self.paint,
+                        &mut self.instances,
+                        &self.scene,
+                        tk / raster,
+                        glyph_count,
+                    );
+                    self.paint.glyph_scratch.clear();
+                }
+            }
             let zoom = if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
                 && let Some(x) = r.x(*at)
             {
@@ -214,14 +254,7 @@ impl RuntimeCore {
                 }
                 tk / raster
             } else {
-                let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
                 let margin = (2.0 * em * s + 4.0).max(16.0);
-                let band = if tk > 1e-4 {
-                    let pad = 2.0 * em * s + 2.0 / raster.max(1e-4);
-                    (shown[0] - origin[1]) / tk - pad..(shown[1] - origin[1]) / tk + pad
-                } else {
-                    f32::NEG_INFINITY..f32::INFINITY
-                };
                 let bytes = reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
                 let secret = spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure());
                 if secret {
@@ -232,8 +265,8 @@ impl RuntimeCore {
                     && glide == [0.0; 2]
                     && !bytes
                     && !place_masks
-                    && !self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()));
-                let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
+                    && !has_fx
+                    && !lands;
                 let emit_key = self.text.emit_key();
                 if let Some(l) = shared.filter(|_| still && !direct && !secret)
                     && let Some(layout_id) = self.text.layout_id(l)
@@ -300,7 +333,6 @@ impl RuntimeCore {
             };
             self.text.set_glide([0.0; 2]);
             let base = premul(color, o, srgb);
-            let lands = self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()));
             let cacheable = quads.is_some() && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
             let mut any_culled = false;
             let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];

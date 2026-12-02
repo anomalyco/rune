@@ -256,6 +256,8 @@ pub use positioned::PositionedText;
 #[doc(hidden)]
 pub use raster::coretext_match;
 pub use raster::coretext_match::FontSmoothing;
+#[doc(hidden)]
+pub use raster::effects::GlyphEffect;
 pub use raster::macos::smoothing::ApplePipeline;
 pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
@@ -424,6 +426,8 @@ pub struct TextSystem {
     glide: [f32; 2],
     /// How the glyphs placed next draw ([`Self::begin_text`], [`Self::set_emit`]).
     emit: outline::Emit,
+    /// Optional outline stroke or drop-shadow mask mode for subsequent glyph placements.
+    glyph_effect: Option<GlyphEffect>,
     /// Each painted text's raster path (`outline::RasterPath`), by node.
     paths: outline::Paths,
     /// What each face (font, index) is, for drawing it from outlines.

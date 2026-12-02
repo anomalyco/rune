@@ -44,7 +44,15 @@ impl TextSystem {
         let mut h = rune_motion::Fx::default();
         (self.atlas.clock, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
+        self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
         h.finish()
+    }
+
+    /// Sets an optional per-glyph mask effect (outline stroke or drop-shadow mask) for
+    /// subsequent glyph placements; pass `None` to restore normal fill rasterization.
+    #[doc(hidden)]
+    pub fn set_glyph_effect(&mut self, effect: Option<GlyphEffect>) {
+        self.glyph_effect = effect;
     }
 
     /// Marks the atlas page `quad` samples as drawn this frame, as emitting it did, so a quad

@@ -4,7 +4,7 @@
 //! `<clipPath>` definitions and `clip-path="url(#...)"` on groups and shapes). What
 //! `defs`, `clipPath`, `mask` and the like hold doesn't paint directly.
 
-mod aaa;
+pub(crate) mod aaa;
 pub(crate) mod anim;
 mod area;
 mod clip;

@@ -32,6 +32,7 @@ impl TextSystem {
         self.paths.begin_frame();
         self.glyph_cache.begin_frame();
         self.ink_spans.clear();
+        self.glyph_effect = None;
         if self.color_bytes > COLOR_GLYPH_BUDGET {
             let before = self.color_glyphs.len();
             self.color_glyphs.retain(|_, c| c.used);
