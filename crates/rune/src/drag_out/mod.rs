@@ -34,6 +34,8 @@ mod windows;
 mod start;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use start::{SnapshotSource, begin_from};
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use start::capture_and_notify;
 
 /// Whether a host window on this platform starts OS drag sessions (`wayland` selects Linux
 /// Wayland `wl_data_source`; non-Wayland desktop Unix uses X11 XDND v5 when built with `x11`).
