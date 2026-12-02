@@ -16,7 +16,9 @@ use crate::platform::main_queue;
 
 use super::lifecycle::ViewGate;
 use super::machine::Event;
-use super::pacing::{Effect as PacingEffect, Event as PacingEvent, Pacer};
+use super::pacing::{
+    Effect as PacingEffect, Event as PacingEvent, Pacer, resolve_display_link_target,
+};
 use super::view::step_view_retained;
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -114,8 +116,15 @@ unsafe fn apply_pacing_event(
             PacingEffect::DeliverTick => {
                 if let Some(view) = slot.upgrade() {
                     // SAFETY: caller guarantees main-thread execution with a strongly retained
-                    // live `RuneView`.
-                    unsafe { step_view_retained(&view, Event::DisplayLinkTick) };
+                    // live `RuneView`. Fallback ticks have no `CADisplayLink.targetTimestamp`.
+                    unsafe {
+                        step_view_retained(
+                            &view,
+                            Event::DisplayLinkTick {
+                                target_timestamp: None,
+                            },
+                        )
+                    };
                 }
             }
         }
@@ -169,13 +178,26 @@ define_class!(
 
     impl DisplayLinkTarget {
         #[unsafe(method(onDisplayLink:))]
-        fn on_display_link(&self, _link: *mut AnyObject) {
+        fn on_display_link(&self, link: *mut AnyObject) {
             if cfg!(target_abi = "sim") {
                 record_pacing_event(&self.ivars().pacer, PacingEvent::NativeTick);
             }
             if let Some(view) = self.ivars().slot.upgrade() {
+                let target_timestamp = if link.is_null() {
+                    None
+                } else {
+                    // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on the main thread;
+                    // `targetTimestamp`, `timestamp`, and `duration` are standard `CFTimeInterval`
+                    // (`f64`) properties on iOS 10+.
+                    unsafe {
+                        let target: f64 = msg_send![&*link, targetTimestamp];
+                        let timestamp: f64 = msg_send![&*link, timestamp];
+                        let duration: f64 = msg_send![&*link, duration];
+                        resolve_display_link_target(target, timestamp, duration)
+                    }
+                };
                 // SAFETY: main-thread `CADisplayLink` callback with strongly retained live `RuneView`.
-                unsafe { step_view_retained(&view, Event::DisplayLinkTick) };
+                unsafe { step_view_retained(&view, Event::DisplayLinkTick { target_timestamp }) };
             }
         }
     }
@@ -289,4 +311,3 @@ impl Drop for DisplayLink {
         }
     }
 }
-

@@ -3,7 +3,11 @@ use std::time::Duration;
 use crate::machine::Attempt;
 use crate::time::{Instant, now};
 
-use super::pacing::{Effect, Event, FALLBACK_PERIOD, Pacer, State, WATCHDOG_TIMEOUT};
+use super::pacing::{
+    Effect, Event, FALLBACK_PERIOD, MAX_TARGET_LEAD_SECS, MAX_TOUCH_AGE_SECS, Pacer, State,
+    TargetPacer, TargetPhase, WATCHDOG_TIMEOUT, resolve_display_link_target, touch_instant,
+    touch_to_frame_latency,
+};
 
 fn collect(pacer: &mut Pacer, event: Event) -> Vec<Effect> {
     pacer.step(event).into_iter().collect()
@@ -25,6 +29,10 @@ fn expect_timer_then_tick(effects: &[Effect]) -> (Attempt, Duration) {
 
 fn t(base: Instant, dur: Duration) -> Instant {
     base + dur
+}
+
+fn micros(d: Duration) -> i64 {
+    d.as_micros() as i64
 }
 
 #[test]
@@ -385,4 +393,188 @@ fn idempotent_calls_paused_native_tick_and_terminal_invalidation() {
     assert!(collect(&mut p, Event::NativeTick).is_empty());
     assert!(collect(&mut p, Event::TimerFired { attempt: a2, now: t1 }).is_empty());
     assert!(collect(&mut p, Event::Invalidate).is_empty());
+}
+
+#[test]
+fn steady_120hz_pacing_cancels_callback_jitter_and_preserves_exact_cadence() {
+    let base = now();
+    let media_base = 1_000.0;
+    let period = 1.0 / 120.0; // 8.333333 ms
+
+    // Simulated main-thread callback jitter (early and late callbacks in seconds).
+    let jitters = [0.0, 0.000_45, -0.000_30, 0.001_10, -0.000_20, 0.000_05];
+    let mut pacer = TargetPacer::default();
+    let mut targets = Vec::new();
+
+    for (frame, &jitter) in jitters.iter().enumerate() {
+        let elapsed = frame as f64 * period + jitter;
+        let tick_now = base + Duration::from_secs_f64(elapsed.max(0.0));
+        let media_now = media_base + elapsed.max(0.0);
+        let target_ts = media_base + (frame as f64 + 1.0) * period;
+
+        let paced = pacer.next_target(tick_now, media_now, Some(target_ts));
+        assert!(paced.from_display_link);
+        targets.push(paced.target);
+    }
+
+    for pair in targets.windows(2) {
+        let dt_us = micros(pair[1].duration_since(pair[0]));
+        let expected_us = (period * 1_000_000.0).round() as i64;
+        assert!(
+            (dt_us - expected_us).abs() <= 2,
+            "120 Hz target delta should stay locked at ~{expected_us} us despite callback jitter, got {dt_us} us"
+        );
+    }
+}
+
+#[test]
+fn wrap_and_jump_clamping_keep_targets_bounded_and_monotonic() {
+    let base = now();
+    let mut pacer = TargetPacer::default();
+
+    // Frame 1: normal 60 Hz frame.
+    let f1 = pacer.next_target(base, 500.0, Some(500.0 + 1.0 / 60.0));
+    assert!(f1.from_display_link);
+    assert_eq!(f1.target, base + Duration::from_secs_f64(1.0 / 60.0));
+
+    // Frame 2: bogus huge forward jump (+30 s) must clamp to MAX_TARGET_LEAD_SECS ahead of now.
+    let t2 = base + Duration::from_millis(16);
+    let f2 = pacer.next_target(t2, 500.016, Some(530.016));
+    assert!(f2.from_display_link);
+    assert_eq!(f2.target, t2 + Duration::from_secs_f64(MAX_TARGET_LEAD_SECS));
+
+    // Frame 3: clock wrap / backward targetTimestamp must never regress below f2.target.
+    let t3 = base + Duration::from_millis(32);
+    let f3 = pacer.next_target(t3, 500.032, Some(1.0));
+    assert!(f3.from_display_link);
+    assert_eq!(
+        f3.target, f2.target,
+        "backward wrap must clamp monotonically to previous target"
+    );
+
+    // Frame 4: non-finite / zero targetTimestamp falls back to now, still clamped monotonically.
+    let t4 = base + Duration::from_millis(48);
+    let f4_nan = pacer.next_target(t4, 500.048, Some(f64::NAN));
+    assert!(!f4_nan.from_display_link);
+    assert_eq!(f4_nan.target, f2.target);
+
+    let f4_inf = pacer.next_target(t4, 500.048, Some(f64::INFINITY));
+    assert!(!f4_inf.from_display_link);
+    assert_eq!(f4_inf.target, f2.target);
+
+    let f4_zero = pacer.next_target(t4, 500.048, Some(0.0));
+    assert!(!f4_zero.from_display_link);
+    assert_eq!(f4_zero.target, f2.target);
+
+    // Frame 5: once wall time catches up past the clamped future target, pacing resumes cleanly.
+    let t5 = base + Duration::from_millis(200);
+    let f5 = pacer.next_target(t5, 500.200, Some(500.208));
+    assert!(f5.from_display_link);
+    assert_eq!(f5.target, t5 + Duration::from_millis(8));
+    assert!(f5.target > f2.target);
+}
+
+#[test]
+fn target_pacer_pause_resume_and_fallback_timer_ticks_stay_monotonic() {
+    let base = now();
+    let mut pacer = TargetPacer::default();
+    assert_eq!(pacer.phase(), TargetPhase::Idle);
+    assert_eq!(pacer.last_target(), None);
+
+    // Pausing before any frame stays Idle.
+    pacer.pause();
+    assert_eq!(pacer.phase(), TargetPhase::Idle);
+
+    // First paced frame targets base + 16.67 ms.
+    let f1 = pacer.next_target(base, 10.0, Some(10.0 + 1.0 / 60.0));
+    assert!(matches!(pacer.phase(), TargetPhase::Active { last_media: Some(_), .. }));
+
+    // Pause transitions to Paused while retaining last_target.
+    pacer.pause();
+    assert_eq!(pacer.phase(), TargetPhase::Paused { last_target: f1.target });
+
+    // Quick resume 4 ms later with a fallback timer tick (target_timestamp = None) must not step
+    // backwards earlier than f1.target.
+    let t_quick = base + Duration::from_millis(4);
+    let f2 = pacer.next_target(t_quick, 10.004, None);
+    assert!(!f2.from_display_link);
+    assert_eq!(f2.target, f1.target);
+    assert_eq!(
+        pacer.phase(),
+        TargetPhase::Active { last_target: f1.target, last_media: None }
+    );
+
+    // Next fallback tick 20 ms after base advances cleanly to now.
+    let t_fb = base + Duration::from_millis(20);
+    let f3 = pacer.next_target(t_fb, 10.020, None);
+    assert!(!f3.from_display_link);
+    assert_eq!(f3.target, t_fb);
+
+    // Long pause (e.g. backgrounded for 10 seconds) then resume on CADisplayLink jumps cleanly
+    // to the new display target.
+    pacer.pause();
+    let t_long = base + Duration::from_secs(10);
+    let f4 = pacer.next_target(t_long, 20.0, Some(20.008));
+    assert!(f4.from_display_link);
+    assert_eq!(f4.target, t_long + Duration::from_millis(8));
+    assert_eq!(pacer.last_target(), Some(f4.target));
+}
+
+#[test]
+fn resolve_display_link_target_prefers_target_timestamp_then_timestamp_plus_duration() {
+    // Prefers targetTimestamp even when timestamp + duration differs (ProMotion).
+    assert_eq!(resolve_display_link_target(100.008, 100.000, 0.016), Some(100.008));
+
+    // Falls back to timestamp + duration when targetTimestamp is zero/invalid.
+    assert_eq!(resolve_display_link_target(0.0, 100.000, 0.016), Some(100.016));
+    assert_eq!(resolve_display_link_target(f64::NAN, 100.000, 0.016), Some(100.016));
+
+    // Returns None when simulator reports all zeros or non-finite values.
+    assert_eq!(resolve_display_link_target(0.0, 0.0, 0.0), None);
+    assert_eq!(resolve_display_link_target(0.0, 100.0, 0.0), None);
+    assert_eq!(resolve_display_link_target(0.0, 0.0, 0.016), None);
+    assert_eq!(resolve_display_link_target(-1.0, -2.0, 0.016), None);
+    assert_eq!(resolve_display_link_target(f64::INFINITY, f64::INFINITY, 0.016), None);
+}
+
+#[test]
+fn touch_instant_and_touch_to_frame_latency_match_media_clock_delta() {
+    // Anchor at a safe offset from process start so checked_sub succeeds on every OS.
+    let anchor = now() + Duration::from_secs(10);
+
+    // Hardware touch occurred at media 200.000, delivered on main thread 3 ms later at 200.003.
+    let touch_at = touch_instant(anchor, 200.003, 200.000);
+    assert_eq!(touch_at, anchor - Duration::from_millis(3));
+
+    // Display link fires 2 ms after touch delivery (media 200.005) targeting 200.013333 (120 Hz).
+    let mut pacer = TargetPacer::default();
+    let tick_now = anchor + Duration::from_millis(2);
+    let paced = pacer.next_target(tick_now, 200.005, Some(200.013_333));
+
+    // End-to-end touch-to-frame latency equals 200.013333 - 200.000 = 13.333 ms.
+    let latency = touch_to_frame_latency(touch_at, paced.target);
+    assert!(
+        (micros(latency) - 13_333).abs() <= 2,
+        "expected ~13333 us touch-to-frame latency, got {} us",
+        micros(latency)
+    );
+
+    // Synthesized zero, negative, non-finite, or future touch timestamps fall back to now.
+    assert_eq!(touch_instant(anchor, 200.0, 0.0), anchor);
+    assert_eq!(touch_instant(anchor, 200.0, -5.0), anchor);
+    assert_eq!(touch_instant(anchor, 200.0, f64::NAN), anchor);
+    assert_eq!(touch_instant(anchor, 200.0, 200.5), anchor);
+    assert_eq!(touch_instant(anchor, f64::NAN, 199.0), anchor);
+
+    // Extremely stale touch timestamps clamp to MAX_TOUCH_AGE_SECS.
+    assert_eq!(
+        touch_instant(anchor, 200.0, 100.0),
+        anchor - Duration::from_secs_f64(MAX_TOUCH_AGE_SECS)
+    );
+
+    // Touch-to-frame latency saturates at zero if target is not after touch_at.
+    assert_eq!(
+        touch_to_frame_latency(anchor + Duration::from_millis(5), anchor),
+        Duration::ZERO
+    );
 }

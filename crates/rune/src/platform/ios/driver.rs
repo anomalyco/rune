@@ -10,6 +10,7 @@ use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::platform::embed::{EmbedFrame, LayerHost};
 use crate::runtime::Waker;
+use crate::time::Instant;
 use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
 use crate::{ColorScheme, Haptic, KeyModifierState, Mods, PhysicalInput, SystemAccent, TouchPhase};
@@ -64,7 +65,7 @@ pub(super) trait IosApp {
     fn keys_lost(&mut self);
     fn can_perform_edit_action(&mut self, action: EditAction) -> bool;
     fn perform_edit_action(&mut self, action: EditAction) -> bool;
-    fn frame(&mut self) -> Option<EmbedFrame>;
+    fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
     fn take_haptics(&mut self) -> Vec<Haptic>;
     fn shutdown(&mut self);
 }
@@ -247,6 +248,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.shared.set_visible(false);
         self.handle.set_non_winit_scale(None);
         if let Some(host) = &mut self.host {
+            let _ = host.take_haptics();
             host.runtime_mut().window_focus(false);
             host.runtime_mut().set_live_visible(false);
             host.detach_surface();
@@ -431,11 +433,11 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         handled
     }
 
-    fn frame(&mut self) -> Option<EmbedFrame> {
+    fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {
         let host = self.host.as_mut()?;
         let _ = host.receive_clipboard();
         let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
-        let out = host.frame();
+        let out = host.frame_at(at);
         if out.drew && !self.ready_notified {
             self.ready_notified = true;
             self.handle.set_ready(true);

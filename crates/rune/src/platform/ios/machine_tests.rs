@@ -40,7 +40,14 @@ fn attach_starts_display_link_and_idle_frame_stops_it_for_zero_cpu_rest() {
     );
     assert_eq!(s.link, LinkState::Running);
 
-    assert_eq!(collect(&mut s, Event::DisplayLinkTick), vec![Effect::DrawFrame]);
+    assert_eq!(
+        collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(12.008) }),
+        vec![Effect::DrawFrame { target_timestamp: Some(12.008) }]
+    );
+    assert_eq!(
+        collect(&mut s, Event::DisplayLinkTick { target_timestamp: None }),
+        vec![Effect::DrawFrame { target_timestamp: None }]
+    );
 
     // While animating, display link stays running with no redundant StartDisplayLink.
     assert!(
@@ -104,7 +111,7 @@ fn background_stops_display_link_cancels_touches_trims_memory_and_foreground_res
     assert_eq!(s.link, LinkState::Stopped);
 
     // A stray display-link tick, wake, or scroll-to-top while backgrounded must never draw or start the link.
-    assert!(collect(&mut s, Event::DisplayLinkTick).is_empty());
+    assert!(collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(1.516) }).is_empty());
     assert!(collect(&mut s, Event::Wake).is_empty());
     assert!(collect(&mut s, Event::ScrollToTop).is_empty());
     assert_eq!(s.link, LinkState::Stopped);
@@ -561,5 +568,5 @@ fn window_detach_terminate_and_destroy_tear_down_cleanly_and_become_terminal() {
     assert!(collect(&mut s, Event::Wake).is_empty());
     assert!(collect(&mut s, Event::Foregrounded).is_empty());
     assert!(collect(&mut s, Event::MemoryWarning).is_empty());
-    assert!(collect(&mut s, Event::DisplayLinkTick).is_empty());
+    assert!(collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(9.0) }).is_empty());
 }

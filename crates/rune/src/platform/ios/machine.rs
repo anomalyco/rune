@@ -160,8 +160,8 @@ pub(crate) enum Event {
     TextScaleChanged(f32),
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
-    /// `CADisplayLink` vsync callback fired on the main thread.
-    DisplayLinkTick,
+    /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
+    DisplayLinkTick { target_timestamp: Option<f64> },
     /// Outcome of [`Effect::DrawFrame`].
     FrameDone {
         animating: bool,
@@ -244,7 +244,7 @@ pub(crate) enum Effect {
         secs: f64,
     },
     KeysLost,
-    DrawFrame,
+    DrawFrame { target_timestamp: Option<f64> },
     Shutdown,
 }
 
@@ -547,9 +547,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 effects.push(Effect::ScrollToTop);
             }
         }
-        Event::DisplayLinkTick => {
+        Event::DisplayLinkTick { target_timestamp } => {
             if state.can_draw() {
-                effects.push(Effect::DrawFrame);
+                effects.push(Effect::DrawFrame { target_timestamp });
             } else {
                 ensure_link_stopped(state, &mut effects);
             }

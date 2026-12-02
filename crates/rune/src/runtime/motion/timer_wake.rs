@@ -114,7 +114,7 @@ impl FrameState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn frame_target(&self) -> Option<crate::time::Instant> {
+    pub(crate) fn frame_target(&self) -> Option<crate::time::Instant> {
         self.frame_target
     }
 

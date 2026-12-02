@@ -24,9 +24,11 @@ use crate::tooling::AppSpec;
 use super::display_link::{DisplayLink, WakeSlot};
 use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::{self, EditAction};
+use super::haptics::HapticEngine;
 use super::insets;
 use super::lifecycle::EventPump;
 use super::machine::{self, Effect, Event, State};
+use super::pacing::{self, TargetPacer};
 use super::presses;
 use super::touch;
 
@@ -61,6 +63,8 @@ struct ViewInner {
     app: Box<dyn IosApp>,
     waker: Waker,
     display_link: DisplayLink,
+    pacer: TargetPacer,
+    haptics: HapticEngine,
     observers: Vec<Retained<AnyObject>>,
     scroll_top: top::ScrollToTopSentinel,
 }
@@ -353,7 +357,11 @@ unsafe fn run_event(
                     unsafe { sync_metal_layer_metrics(view, viewport, scale) };
                     inner.app.resize(viewport, scale);
                 }
-                Effect::DetachSurface => inner.app.detach_layer(),
+                Effect::DetachSurface => {
+                    inner.pacer.pause();
+                    let _ = inner.app.take_haptics();
+                    inner.app.detach_layer();
+                }
                 Effect::SetDark(dark) => inner.app.set_dark(dark),
                 Effect::SetAccent(accent) => inner.app.set_accent(accent),
                 Effect::SetReduceMotion(reduced) => inner.app.set_reduced_motion(reduced),
@@ -382,12 +390,20 @@ unsafe fn run_event(
                     x,
                     y,
                     time_secs,
-                } => inner.app.touch(id, phase, x, y, time_secs),
+                } => {
+                    let now = crate::time::now();
+                    let media_now = pacing::current_media_time();
+                    let arrived = pacing::touch_instant(now, media_now, time_secs);
+                    crate::input::time::record_last(now);
+                    let _input = crate::input::time::scope(Some(arrived));
+                    inner.app.touch(id, phase, x, y, time_secs);
+                }
                 Effect::StartDisplayLink => {
                     // SAFETY: main-thread display-link control.
                     unsafe { inner.display_link.set_paused(slot, false) };
                 }
                 Effect::StopDisplayLink => {
+                    inner.pacer.pause();
                     // SAFETY: main-thread display-link control.
                     unsafe { inner.display_link.set_paused(slot, true) };
                 }
@@ -407,14 +423,22 @@ unsafe fn run_event(
                     schedule_key_repeat(Arc::clone(slot), attempt, secs);
                 }
                 Effect::KeysLost => inner.app.keys_lost(),
-                Effect::DrawFrame => {
-                    if let Some(frame) = inner.app.frame() {
-                        let _ = inner.app.take_haptics();
+                Effect::DrawFrame { target_timestamp } => {
+                    let paced = inner.pacer.next_target(
+                        crate::time::now(),
+                        pacing::current_media_time(),
+                        target_timestamp,
+                    );
+                    if let Some(frame) = inner.app.frame_at(paced.target) {
+                        let haptics = inner.app.take_haptics();
+                        // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
+                        unsafe { inner.haptics.flush(view, haptics, frame.drew) };
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
                             wake_after_secs: frame.wake_after_secs,
                         });
                     } else {
+                        let _ = inner.app.take_haptics();
                         queue.push_back(Event::FrameDone {
                             animating: false,
                             wake_after_secs: None,
@@ -423,6 +447,9 @@ unsafe fn run_event(
                 }
                 Effect::Shutdown => {
                     slot.mark_destroying();
+                    inner.pacer.pause();
+                    let _ = inner.app.take_haptics();
+                    inner.haptics.clear();
                     // SAFETY: main-thread teardown of QuartzCore link, sentinel, and observers.
                     unsafe {
                         inner.display_link.invalidate();
@@ -731,6 +758,8 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             app,
             waker,
             display_link: DisplayLink::default(),
+            pacer: TargetPacer::default(),
+            haptics: HapticEngine::default(),
             observers,
             scroll_top,
         })),
