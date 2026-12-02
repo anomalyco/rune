@@ -68,6 +68,7 @@ struct RotationSlot {
 pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) at: usize,
     pub(in crate::runtime) node_id: NodeId,
+    pub(in crate::runtime) scope_id: u64,
     pub(in crate::runtime) ic: &'static crate::text::Icon,
     pub(in crate::runtime) sized: (u32, f32),
     pub(in crate::runtime) origin: [f32; 2],
@@ -76,6 +77,7 @@ pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) facing: crate::text::Facing,
     pub(in crate::runtime) stroke_scale: f32,
     pub(in crate::runtime) rate: crate::AnimRate,
+    pub(in crate::runtime) playback: crate::AnimPlayback,
     pub(in crate::runtime) rect: [f32; 4],
 }
 
@@ -406,22 +408,25 @@ impl RuntimeCore {
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
     fn icon_slots_ready(&self) -> bool {
-        self.paint.keep.cycles.icons.iter().all(|s| self.text.icon_anim_slots_ready_with_rate(s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.node_id.0))
+        self.paint.keep.cycles.icons.iter().all(|s| {
+            self.text.icon_anim_slots_ready_with_playback(s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
+        })
     }
 
     /// Evaluates animated SVG icon slots at `t` into `predicted` for `RUNE_LOOP_CHECK=1`.
-    /// Updates the in-place double-buffered atlas tiles so the ordinary frame running immediately
-    /// after reuses the exact same timestamp and tile slot.
+    /// Updates the in-place double-buffered atlas tiles without mutating stored playback clocks so
+    /// the ordinary frame running immediately after advances identically and reuses the tile slot.
     fn predict_icon_slots(&mut self, t: f64, predicted: &mut [Instance]) {
         let count = self.paint.keep.cycles.icons.len();
         for idx in 0..count {
             let s = self.paint.keep.cycles.icons[idx];
-            let mount_t = if self.text.icon_anim_is_finite(s.ic) {
-                self.paint.icon_mount_time(s.node_id, s.ic as *const crate::text::Icon as usize, t)
-            } else {
-                0.0
-            };
-            let Some(anim) = self.text.animated_icon_quad_in_place_with_rate(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, t, mount_t, s.node_id.0) else {
+            let Some((dur, is_indef)) = self.text.icon_anim_clip_info(s.ic) else { continue };
+            let ic_ptr = s.ic as *const crate::text::Icon as usize;
+            let mut clock = self.paint.icon_playback_clock(s.node_id, s.scope_id, ic_ptr);
+            let sample = clock.advance(s.playback, dur, is_indef, t, self.reduced_motion);
+            let mount_t = if s.playback.is_auto() && !is_indef { t - sample.sample_t } else { 0.0 };
+            let input = crate::text::PlaybackInput { playback: s.playback, clock, reduced_motion: self.reduced_motion };
+            let Some(anim) = self.text.animated_icon_quad_in_place_with_playback(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, t, mount_t, input, s.scope_id) else {
                 continue;
             };
             let next = icon_inst(&anim.quad, s.origin, s.draw_side, s.turn, [0.0; 4], [0.0; 4], [0.0; 4]);
@@ -444,12 +449,18 @@ impl RuntimeCore {
         let count = self.paint.keep.cycles.icons.len();
         for idx in 0..count {
             let s = self.paint.keep.cycles.icons[idx];
-            let mount_t = if self.text.icon_anim_is_finite(s.ic) {
-                self.paint.icon_mount_time(s.node_id, s.ic as *const crate::text::Icon as usize, self.t)
+            let Some((dur, is_indef)) = self.text.icon_anim_clip_info(s.ic) else { continue };
+            let ic_ptr = s.ic as *const crate::text::Icon as usize;
+            let (mount_t, clock_snap) = if s.playback.is_auto() && is_indef && !self.paint.has_icon_playback_clock(s.node_id, s.scope_id, ic_ptr) {
+                (0.0, crate::PlaybackClock::new())
             } else {
-                0.0
+                let clock = self.paint.icon_playback_clock_mut(s.node_id, s.scope_id, ic_ptr);
+                let sample = clock.advance(s.playback, dur, is_indef, self.t, self.reduced_motion);
+                let mt = if s.playback.is_auto() && !is_indef { self.t - sample.sample_t } else { 0.0 };
+                (mt, *clock)
             };
-            let Some(anim) = self.text.animated_icon_quad_in_place_with_rate(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, self.t, mount_t, s.node_id.0) else {
+            let input = crate::text::PlaybackInput { playback: s.playback, clock: clock_snap, reduced_motion: self.reduced_motion };
+            let Some(anim) = self.text.animated_icon_quad_in_place_with_playback(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, self.t, mount_t, input, s.scope_id) else {
                 continue;
             };
             match anim.state {

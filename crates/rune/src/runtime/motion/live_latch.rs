@@ -441,6 +441,11 @@ impl timer_wake::FrameState {
                         |b| { let [s, e] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(s, e) }, op,
                         |_, _| false,
                     ),
+                    Property::IconProgress => apply(
+                        scene, node.id, P_ICON_PROGRESS, enter, leave,
+                        |b| f32::decode(b).clamp(0.0, 1.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
                     Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                         let bits = match op {
                             LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,

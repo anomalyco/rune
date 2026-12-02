@@ -139,6 +139,30 @@ impl El {
         self
     }
 
+    /// Configures application-controlled playback for a monochrome animated SVG [`icon`] on this
+    /// element: play, pause, speed (including reverse `< 0.0`), loop mode (`Once`, `Loop`,
+    /// `PingPong`), restart tokens, and explicit progress or timestamp seeks.
+    ///
+    /// Composes cleanly with [`El::icon_anim_fps`] and [`El::live_icon_progress`] (which takes
+    /// precedence while bound). Under reduced motion, automatic playback pauses at rest (or snaps
+    /// to its target endpoint when [`AnimPlayback::snap_on_reduced_motion`] is set), while
+    /// explicit progress and seconds seeks are always honored. On a text element with pills or
+    /// inline icons, this also sets the fallback playback for any pill or inline icon that does
+    /// not set its own.
+    pub fn icon_playback(mut self, playback: crate::AnimPlayback) -> Self {
+        if playback != crate::AnimPlayback::AUTO || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().icon_playback = playback;
+        }
+        self
+    }
+
+    /// Holds a monochrome animated SVG [`icon`] at normalized `progress` in `0.0..=1.0` of its
+    /// clip duration (shorthand for `self.icon_playback(AnimPlayback::progress(progress))`).
+    /// For 120 Hz zero-rebuild scrubbing from a handler, see [`El::live_icon_progress`].
+    pub fn icon_progress(self, progress: f32) -> Self {
+        self.icon_playback(crate::AnimPlayback::progress(progress))
+    }
+
     /// A border whose colour runs from `top` at the top edge to `bottom` at the bottom edge,
     /// e.g. a top-lit hairline rim. Drawn like [`El::border`], inside the box over the fill.
     /// Replaces any `border`, and `border` replaces it.

@@ -11,21 +11,23 @@
 
 mod eval;
 pub(crate) mod parse;
+mod slot;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
-use rune_motion::AnimRate;
+use rune_motion::{AnimPlayback, AnimRate, PlaybackClock};
 use swash::zeno::Point;
 
 use super::{Facing, Icon};
-use crate::atlas::{ATLAS_SIZE, Atlas, AtlasGlyph, GlyphQuad, InPlaceAtlas};
+use crate::atlas::{ATLAS_SIZE, Atlas, GlyphQuad, InPlaceAtlas};
 use eval::{LayerPool, NodeOverrides, RenderScope};
 pub(super) use eval::local_ctm_is_safe;
 use parse::CompiledAnim;
 pub(crate) use parse::{CompileOutcome, compile, may_be_animated};
+use slot::{EvalResult, ProbedFrame, ProbedMeta, SlotEntry, SlotKey, make_quad, slot_key, touch_entry_slots};
 
 /// Hard cap on distinct compiled animation plans retained per `TextSystem`.
 const MAX_CACHED_PLANS: usize = 256;
@@ -52,8 +54,8 @@ pub enum AnimState {
     /// quantized pixel change during active motion (at the configured capped rate) or after a
     /// flat hold / `begin` wait / discrete plateau / timed `<set>`.
     WaitingUntil(f64),
-    /// All finite tracks have finished (or `<set>` without `dur` has already applied): stop
-    /// scheduling frames and re-enable `El::cache` / `PaintKeep`.
+    /// All finite tracks have finished (or `<set>` without `dur` has already applied), or
+    /// playback is paused/seeked: stop scheduling frames and re-enable `El::cache` / `PaintKeep`.
     Finished,
 }
 
@@ -68,6 +70,22 @@ pub struct AnimatedQuad {
     pub changed: bool,
 }
 
+/// Playback sampling inputs for [`AnimatedIcons::frame_quad_controlled`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackInput {
+    pub playback: AnimPlayback,
+    pub clock: PlaybackClock,
+    pub reduced_motion: bool,
+}
+
+impl PlaybackInput {
+    #[inline]
+    pub const fn auto() -> Self {
+        Self { playback: AnimPlayback::AUTO, clock: PlaybackClock::new(), reduced_motion: false }
+    }
+}
+
 /// Result of rendering an icon's static `t = 0` resting frame when SMIL tags are present.
 pub(crate) enum RestCoverage {
     /// Compiled animated SVG rendered at `t = 0.0`.
@@ -76,92 +94,6 @@ pub(crate) enum RestCoverage {
     StaticFallback,
     /// Hostile/cap-exceeding or malformed SVG (caller must return empty coverage).
     Rejected,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct SlotKey {
-    icon_ptr: usize,
-    px_packed: u32,
-    stroke_scale: u16,
-    /// Canonical [`AnimRate::fps`] bit pattern so instances with distinct rates never alias.
-    rate_bits: u32,
-    /// `0` for indefinite lockstep icons (shared across all instances); node id for finite icons.
-    scope: u64,
-}
-
-/// Speculatively rasterized next frame discovered while probing ahead for a pixel change.
-struct ProbedFrame {
-    t: f64,
-    sample_t: f64,
-    raw_state: AnimState,
-    cov: Vec<u8>,
-}
-
-#[derive(Clone, Copy)]
-struct ProbedMeta {
-    t: f64,
-    sample_t: f64,
-    raw_state: AnimState,
-}
-
-struct EvalResult {
-    state: AnimState,
-    /// When forward probing found a differing frame, its pixels sit in `self.scratch_probe_cov`.
-    probed: Option<ProbedMeta>,
-    /// True when the icon changed on the very next capped step tick (`k == 1`).
-    changes_every_tick: bool,
-}
-
-struct SlotEntry {
-    slots: [Option<(AtlasGlyph, u64)>; 2],
-    cur: u8,
-    /// `Atlas::upload_gen` at the time `slots[cur]` was last written, so missed drawables are
-    /// detected per-slot without horizontal shelf aliasing.
-    last_write_gen: u64,
-    last_cov: Vec<u8>,
-    last_t: f64,
-    last_sample_t: f64,
-    last_state: AnimState,
-    /// Cached next frame found during forward probing so waking at `next.t` reuses `next.cov`
-    /// with zero re-rasterization.
-    next: Option<ProbedFrame>,
-    /// True when the icon changed on the immediate next `1/30 s` tick so steady-state active
-    /// ticks skip speculative probing until pixels stop changing every tick.
-    changes_every_tick: bool,
-    last_use: u64,
-    used: bool,
-}
-
-impl SlotEntry {
-    #[inline]
-    fn decoded_bytes(&self) -> usize {
-        self.last_cov.len() + self.next.as_ref().map_or(0, |n| n.cov.len())
-    }
-
-    #[inline]
-    fn pending_upload(&self, upload_gen: u64) -> bool {
-        upload_gen > 0 && self.last_write_gen == upload_gen
-    }
-
-    #[inline]
-    fn matches_next(&self, t: f64, sample_t: f64, needed: usize) -> bool {
-        self.next.as_ref().is_some_and(|n| {
-            (n.t - t).abs() <= 1e-9 && (n.sample_t - sample_t).abs() <= 1e-9 && n.cov.len() == needed
-        })
-    }
-
-    #[inline]
-    fn can_reuse(&self, t: f64, sample_t: f64) -> bool {
-        let same_ts = (self.last_sample_t - sample_t).abs() <= 1e-9;
-        let still_waiting = sample_t >= self.last_sample_t
-            && t >= self.last_t
-            && match self.last_state {
-                AnimState::Finished => true,
-                AnimState::WaitingUntil(wake) => t + 1e-6 < wake,
-                AnimState::Moving => false,
-            };
-        same_ts || still_waiting
-    }
 }
 
 #[derive(Default)]
@@ -224,12 +156,31 @@ impl AnimatedIcons {
         self.plans.get(&icon_ptr).is_some_and(|p| !p.has_indefinite)
     }
 
+    /// Natural clip duration (seconds) and whether any track repeats indefinitely.
+    #[inline]
+    pub(crate) fn clip_info(&self, icon_ptr: usize) -> Option<(f64, bool)> {
+        self.plans.get(&icon_ptr).map(|p| (p.duration(), p.has_indefinite))
+    }
+
     /// Whether the animation for `icon_ptr` is still live (moving or waiting for a future segment)
     /// at runtime time `t` (with `mount_t` used for finite-only icons).
     pub(crate) fn is_live_at(&self, icon_ptr: usize, t: f64, mount_t: f64) -> bool {
         let Some(plan) = self.plans.get(&icon_ptr) else { return false };
         let sample_t = if plan.has_indefinite { t } else { (t - mount_t).max(0.0) };
         plan.state_at(sample_t, t) != AnimState::Finished
+    }
+
+    /// Whether the animation for `icon_ptr` is live under `input` at runtime time `t`.
+    pub(crate) fn is_live_controlled(&self, icon_ptr: usize, t: f64, input: PlaybackInput) -> bool {
+        let Some(plan) = self.plans.get(&icon_ptr) else { return false };
+        if input.playback.is_auto() {
+            if input.reduced_motion {
+                return false;
+            }
+            let sample = input.clock.peek(input.playback, plan.duration(), plan.has_indefinite, t, false);
+            return plan.state_at(sample.sample_t, t) != AnimState::Finished;
+        }
+        input.clock.is_live(input.playback, plan.duration(), plan.has_indefinite, t, input.reduced_motion)
     }
 
     /// Renders `icon_ptr`'s `t = 0.0` resting frame (for reduced motion / static fallback),
@@ -264,6 +215,7 @@ impl AnimatedIcons {
         facing: Facing,
         stroke_scale: f32,
         rate: AnimRate,
+        playback: AnimPlayback,
         scope_id: u64,
     ) -> bool {
         if px == 0 || px + 4 > ATLAS_SIZE {
@@ -271,7 +223,7 @@ impl AnimatedIcons {
         }
         let Some(plan) = self.plans.get(&icon_ptr) else { return false };
         let (scale_q, _) = super::stroke_scale::quantize(stroke_scale);
-        let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, plan.has_indefinite, scope_id);
+        let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, plan.has_indefinite, playback, scope_id);
         let Some(entry) = self.slots.get(&key) else { return false };
         entry.slots.iter().all(|slot| {
             slot.is_some_and(|(s, epoch)| s.w == px + 2 && s.h == px + 2 && atlas.page_gen(s.page) == epoch)
@@ -334,6 +286,7 @@ impl AnimatedIcons {
                             Some(existing) => {
                                 existing.t = meta.t;
                                 existing.sample_t = meta.sample_t;
+                                existing.hold_end = meta.hold_end;
                                 existing.raw_state = meta.raw_state;
                                 existing.cov.resize(need, 0);
                                 existing.cov.copy_from_slice(&self.scratch_probe_cov);
@@ -342,6 +295,7 @@ impl AnimatedIcons {
                                 entry.next = Some(ProbedFrame {
                                     t: meta.t,
                                     sample_t: meta.sample_t,
+                                    hold_end: meta.hold_end,
                                     raw_state: meta.raw_state,
                                     cov: self.scratch_probe_cov.clone(),
                                 });
@@ -367,10 +321,9 @@ impl AnimatedIcons {
         }
     }
 
-    /// Evaluates `icon_ptr`'s compiled AST at `(t, sample_t)` into `self.scratch_cov`, reusing a
-    /// cached probed frame when `(t, sample_t)` matches `entry.next`, skipping speculative lookahead
-    /// for icons that change on every `1/30 s` tick, and otherwise probing forward for the next
-    /// quantized pixel change (caching that probed frame in `self.scratch_probe_cov`).
+    /// Evaluates `icon_ptr`'s compiled AST at `(t, sample_t, hold_end)` into `self.scratch_cov`,
+    /// reusing a cached probed frame when matched and probing forward along the active playback
+    /// direction/speed for capped sampling rates.
     #[allow(clippy::too_many_arguments)]
     fn eval_into_scratch(
         &mut self,
@@ -383,6 +336,9 @@ impl AnimatedIcons {
         rate: AnimRate,
         t: f64,
         sample_t: f64,
+        hold_end: bool,
+        advancing: bool,
+        input: PlaybackInput,
     ) -> Option<EvalResult> {
         let needed = (px as usize).checked_mul(px as usize)?;
         if !self.plans.contains_key(&icon_ptr) {
@@ -390,9 +346,14 @@ impl AnimatedIcons {
         }
         self.scratch_cov.resize(needed, 0);
 
-        let (prev_fast, prev_last_t, hit_next) = match self.slots.get(&key) {
-            Some(e) => (Some(e.changes_every_tick), Some(e.last_t), e.matches_next(t, sample_t, needed)),
-            None => (None, None, false),
+        let (prev_fast, prev_last_t, prev_pb, hit_next) = match self.slots.get(&key) {
+            Some(e) => (
+                Some(e.changes_every_tick),
+                Some(e.last_t),
+                Some(e.last_playback),
+                e.matches_next(t, sample_t, hold_end, input.playback, needed),
+            ),
+            None => (None, None, None, false),
         };
 
         let raw_state = if hit_next {
@@ -402,13 +363,14 @@ impl AnimatedIcons {
         } else {
             self.scratch_buf.resize(needed, 0);
             let plan = self.plans.get(&icon_ptr)?;
-            let rs = plan.render_into(
+            let rs = plan.render_into_at(
                 px,
                 snapped_size,
                 Point::new(0.0, 0.0),
                 stroke_scale,
                 sample_t,
                 t,
+                hold_end,
                 &mut self.scratch_cov,
                 &mut self.scratch_buf,
                 &mut self.scratch_layers,
@@ -422,7 +384,13 @@ impl AnimatedIcons {
             if facing == Facing::Mirrored {
                 self.scratch_cov.chunks_exact_mut(px as usize).for_each(<[u8]>::reverse);
             }
-            rs
+            if input.playback.is_auto() {
+                rs
+            } else if advancing {
+                AnimState::Moving
+            } else {
+                AnimState::Finished
+            }
         };
 
         if raw_state != AnimState::Moving {
@@ -435,15 +403,16 @@ impl AnimatedIcons {
             return Some(EvalResult { state: AnimState::Moving, probed: None, changes_every_tick: false });
         };
 
-        // Skip speculative probing when this icon already changes on every `step` tick and
-        // produced new quantized pixels now (1 raster per frame instead of 2).
-        let skip_probe = if hit_next {
-            prev_fast == Some(true)
-        } else {
-            prev_fast == Some(true)
-                && prev_last_t.is_some_and(|lt| t >= lt && (t - lt) <= step * 2.0)
-                && self.slots.get(&key).is_some_and(|e| e.last_cov.as_slice() != self.scratch_cov.as_slice())
-        };
+        // Skip speculative probing when this icon already changes on every `step` tick under the
+        // same playback config and produced new quantized pixels now (1 raster instead of 2).
+        let skip_probe = prev_pb == Some(input.playback)
+            && if hit_next {
+                prev_fast == Some(true)
+            } else {
+                prev_fast == Some(true)
+                    && prev_last_t.is_some_and(|lt| t >= lt && (t - lt) <= step * 2.0)
+                    && self.slots.get(&key).is_some_and(|e| e.last_cov.as_slice() != self.scratch_cov.as_slice())
+            };
         if skip_probe {
             return Some(EvalResult {
                 state: AnimState::WaitingUntil(t + step),
@@ -452,25 +421,33 @@ impl AnimatedIcons {
             });
         }
 
-        // Pace `Moving` through `WaitingUntil` at `rate`, probing ahead so the next wake lands
-        // on a timestamp where quantized coverage bytes actually differ from `scratch_cov`.
+        // Pace `Moving` through `WaitingUntil` at `rate`, probing ahead along the active playback
+        // trajectory so the next wake lands on a timestamp where quantized coverage bytes differ.
         self.scratch_probe_cov.resize(needed, 0);
         self.scratch_buf.resize(needed, 0);
         let plan = self.plans.get(&icon_ptr)?;
+        let dur = plan.duration();
+        let is_indef = plan.has_indefinite;
         let mut chosen = AnimState::WaitingUntil(t + MAX_PIXEL_PROBES as f64 * step);
         let mut probed = None;
         let mut changes_every_tick = false;
         for k in 1..=MAX_PIXEL_PROBES {
             let dt = k as f64 * step;
-            let pt = sample_t + dt;
             let rt = t + dt;
-            let ps = plan.render_into(
+            let (pt, p_hold, p_adv) = if input.playback.is_auto() {
+                (sample_t + dt, false, true)
+            } else {
+                let s = input.clock.peek(input.playback, dur, is_indef, rt, input.reduced_motion);
+                (s.sample_t, s.hold_end, s.advancing)
+            };
+            let rs = plan.render_into_at(
                 px,
                 snapped_size,
                 Point::new(0.0, 0.0),
                 stroke_scale,
                 pt,
                 rt,
+                p_hold,
                 &mut self.scratch_probe_cov,
                 &mut self.scratch_buf,
                 &mut self.scratch_layers,
@@ -484,10 +461,17 @@ impl AnimatedIcons {
             if facing == Facing::Mirrored {
                 self.scratch_probe_cov.chunks_exact_mut(px as usize).for_each(<[u8]>::reverse);
             }
+            let ps = if input.playback.is_auto() {
+                rs
+            } else if p_adv {
+                AnimState::Moving
+            } else {
+                AnimState::Finished
+            };
             if self.scratch_probe_cov.as_slice() != self.scratch_cov.as_slice() {
                 chosen = AnimState::WaitingUntil(rt);
-                probed = Some(ProbedMeta { t: rt, sample_t: pt, raw_state: ps });
-                changes_every_tick = k == 1;
+                probed = Some(ProbedMeta { t: rt, sample_t: pt, hold_end: p_hold, raw_state: ps });
+                changes_every_tick = k == 1 && ps == AnimState::Moving;
                 break;
             }
             match ps {
@@ -505,11 +489,29 @@ impl AnimatedIcons {
         Some(EvalResult { state: chosen, probed, changes_every_tick })
     }
 
-    /// Evaluates `icon_ptr` at runtime time `t` (using `mount_t` when finite-only) during a full
-    /// paint, allocating its double-buffered glyph-atlas tile pair when needed and flipping
-    /// between them ONLY when the quantized coverage bytes changed.
+    /// Legacy auto-playback wrapper around [`Self::frame_quad_controlled`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn frame_quad(
+        &mut self,
+        atlas: &mut Atlas,
+        icon_ptr: usize,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        t: f64,
+        mount_t: f64,
+        scope_id: u64,
+    ) -> Option<AnimatedQuad> {
+        self.frame_quad_controlled(atlas, icon_ptr, sized, origin, facing, stroke_scale, rate, t, mount_t, PlaybackInput::auto(), scope_id)
+    }
+
+    /// Evaluates `icon_ptr` at runtime time `t` under `input` during a full paint, allocating its
+    /// double-buffered glyph-atlas tile pair when needed and flipping between them ONLY when the
+    /// quantized coverage bytes changed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frame_quad_controlled(
         &mut self,
         atlas: &mut Atlas,
         icon_ptr: usize,
@@ -520,18 +522,17 @@ impl AnimatedIcons {
         rate: AnimRate,
         t: f64,
         mount_t: f64,
+        input: PlaybackInput,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
-        let (key, sample_t, snapped_size, stroke_scale) =
-            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, scope_id)?;
+        let (key, sample_t, hold_end, advancing, snapped_size, stroke_scale) =
+            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, input, scope_id)?;
 
-        // Same timestamp, active hold/paced interval, or finished finite animation: reuse the
-        // current atlas slot with zero re-rasterization or probing.
         let use_seq = self.next_use();
         if let Some(entry) = self.slots.get_mut(&key)
             && let Some((slot, epoch)) = entry.slots[entry.cur as usize]
             && atlas.page_gen(slot.page) == epoch
-            && entry.can_reuse(t, sample_t)
+            && entry.can_reuse(t, sample_t, input.playback, hold_end)
         {
             entry.used = true;
             entry.last_use = use_seq;
@@ -540,14 +541,14 @@ impl AnimatedIcons {
             return Some(AnimatedQuad { quad: make_quad(slot, origin, px), state: entry.last_state, changed: pending });
         }
 
-        // For a brand-new slot, verify slot/byte capacity BEFORE spending CPU rasterizations or
-        // allocating glyph-atlas tiles.
         let needed = (px as usize).checked_mul(px as usize)?;
         if !self.slots.contains_key(&key) && !self.evict_for(Some(key), 1, needed) {
             return None;
         }
 
-        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t)?;
+        let eval = self.eval_into_scratch(
+            key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t, hold_end, advancing, input,
+        )?;
         let state = eval.state;
 
         if self.slots.contains_key(&key) {
@@ -564,8 +565,6 @@ impl AnimatedIcons {
                 (valid_cur, same_cov, next_idx, atlas.upload_gen)
             };
 
-            // If pixels are identical to what the active slot already holds, skip atlas write and
-            // skip UV flip (zero upload, zero GPU/DWM damage).
             if let Some((slot, _)) = valid_cur
                 && same_cov
             {
@@ -575,6 +574,8 @@ impl AnimatedIcons {
                     entry.last_use = use_seq;
                     entry.last_t = t;
                     entry.last_sample_t = sample_t;
+                    entry.last_hold_end = hold_end;
+                    entry.last_playback = input.playback;
                     entry.last_state = state;
                     touch_entry_slots(atlas, &entry.slots);
                     entry.pending_upload(upload_gen)
@@ -583,8 +584,6 @@ impl AnimatedIcons {
                 return Some(AnimatedQuad { quad: make_quad(slot, origin, px), state, changed: pending });
             }
 
-            // Write into the OTHER slot of the double-buffered pair so UV flips and Windows
-            // `Damage::plan` / `arm_loop` sees ONLY this icon's `KIND_GLYPH` instance change.
             let existing_target = self.slots.get(&key)?.slots[next_idx];
             let placed = match existing_target {
                 Some((slot, epoch)) if atlas.write_bordered(slot, epoch, px, &self.scratch_cov) => (slot, epoch),
@@ -599,14 +598,11 @@ impl AnimatedIcons {
             {
                 atlas.touch(other.page, other.w * other.h);
             }
-            self.record_written(key, next_idx, use_seq, t, sample_t, state, upload_gen)?;
+            self.record_written(key, next_idx, use_seq, t, sample_t, hold_end, input.playback, state, upload_gen)?;
             self.store_probed(key, eval.probed, eval.changes_every_tick);
             return Some(AnimatedQuad { quad: make_quad(placed.0, origin, px), state, changed: true });
         }
 
-        // First allocation for this (icon, size, facing, scope): pre-allocate both double-buffer
-        // slots during full paint so steady `loop_step` ticks never allocate or evict any live
-        // glyph page. Only commit budget after placement succeeds.
         let first = atlas.put_bordered(px, &self.scratch_cov)?;
         let (slots, active) = match atlas.put_bordered(px, &self.scratch_cov) {
             Some(second) if atlas.page_gen(first.0.page) == first.1 => ([Some(first), Some(second)], first),
@@ -624,6 +620,8 @@ impl AnimatedIcons {
                 last_cov,
                 last_t: t,
                 last_sample_t: sample_t,
+                last_hold_end: hold_end,
+                last_playback: input.playback,
                 last_state: state,
                 next: None,
                 changes_every_tick: eval.changes_every_tick,
@@ -635,10 +633,28 @@ impl AnimatedIcons {
         Some(AnimatedQuad { quad: make_quad(active.0, origin, px), state, changed: true })
     }
 
-    /// Loop-step variant of [`Self::frame_quad`] taking [`InPlaceAtlas`], which by construction
-    /// cannot allocate in or evict from the glyph atlas or inflate `Shelf::live_texels`.
+    /// Legacy auto-playback wrapper around [`Self::frame_quad_in_place_controlled`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn frame_quad_in_place(
+        &mut self,
+        atlas: InPlaceAtlas<'_>,
+        icon_ptr: usize,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        t: f64,
+        mount_t: f64,
+        scope_id: u64,
+    ) -> Option<AnimatedQuad> {
+        self.frame_quad_in_place_controlled(atlas, icon_ptr, sized, origin, facing, stroke_scale, rate, t, mount_t, PlaybackInput::auto(), scope_id)
+    }
+
+    /// Loop-step variant of [`Self::frame_quad_controlled`] taking [`InPlaceAtlas`], which by
+    /// construction cannot allocate in or evict from the glyph atlas or inflate `Shelf::live_texels`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frame_quad_in_place_controlled(
         &mut self,
         mut atlas: InPlaceAtlas<'_>,
         icon_ptr: usize,
@@ -649,16 +665,17 @@ impl AnimatedIcons {
         rate: AnimRate,
         t: f64,
         mount_t: f64,
+        input: PlaybackInput,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
-        let (key, sample_t, snapped_size, stroke_scale) =
-            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, scope_id)?;
+        let (key, sample_t, hold_end, advancing, snapped_size, stroke_scale) =
+            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, input, scope_id)?;
 
         let use_seq = self.next_use();
         if let Some(entry) = self.slots.get_mut(&key)
             && let Some((slot, epoch)) = entry.slots[entry.cur as usize]
             && atlas.page_gen(slot.page) == epoch
-            && entry.can_reuse(t, sample_t)
+            && entry.can_reuse(t, sample_t, input.playback, hold_end)
         {
             entry.used = true;
             entry.last_use = use_seq;
@@ -669,7 +686,9 @@ impl AnimatedIcons {
         if !self.slots.contains_key(&key) {
             return None;
         }
-        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t)?;
+        let eval = self.eval_into_scratch(
+            key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t, hold_end, advancing, input,
+        )?;
         let state = eval.state;
         let upload_gen = atlas.upload_gen();
 
@@ -687,6 +706,8 @@ impl AnimatedIcons {
                 entry.last_use = use_seq;
                 entry.last_t = t;
                 entry.last_sample_t = sample_t;
+                entry.last_hold_end = hold_end;
+                entry.last_playback = input.playback;
                 entry.last_state = state;
                 entry.pending_upload(upload_gen)
             };
@@ -697,7 +718,7 @@ impl AnimatedIcons {
         if !atlas.write_bordered(slot, epoch, px, &self.scratch_cov) {
             return None;
         }
-        self.record_written(key, next_idx, use_seq, t, sample_t, state, upload_gen)?;
+        self.record_written(key, next_idx, use_seq, t, sample_t, hold_end, input.playback, state, upload_gen)?;
         self.store_probed(key, eval.probed, eval.changes_every_tick);
         Some(AnimatedQuad { quad: make_quad(slot, origin, px), state, changed: true })
     }
@@ -713,18 +734,26 @@ impl AnimatedIcons {
         rate: AnimRate,
         t: f64,
         mount_t: f64,
+        input: PlaybackInput,
         scope_id: u64,
-    ) -> Option<(SlotKey, f64, f32, f32)> {
+    ) -> Option<(SlotKey, f64, bool, bool, f32, f32)> {
         if px == 0 || px + 4 > ATLAS_SIZE {
             return None;
         }
-        let is_indefinite = self.plans.get(&icon_ptr)?.has_indefinite;
-        let sample_t = if is_indefinite { t } else { (t - mount_t).max(0.0) };
+        let plan = self.plans.get(&icon_ptr)?;
+        let is_indefinite = plan.has_indefinite;
+        let (sample_t, hold_end, advancing) = if input.playback.is_auto() {
+            let st = if is_indefinite { t } else { (t - mount_t).max(0.0) };
+            (st, false, true)
+        } else {
+            let s = input.clock.peek(input.playback, plan.duration(), is_indefinite, t, input.reduced_motion);
+            (s.sample_t, s.hold_end, s.advancing)
+        };
         let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
         let snapped_size = px as f32 - short as f32 / 64.0;
         let (scale_q, stroke_scale) = super::stroke_scale::quantize(stroke_scale);
-        let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, is_indefinite, scope_id);
-        Some((key, sample_t, snapped_size, stroke_scale))
+        let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, is_indefinite, input.playback, scope_id);
+        Some((key, sample_t, hold_end, advancing, snapped_size, stroke_scale))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -735,6 +764,8 @@ impl AnimatedIcons {
         use_seq: u64,
         t: f64,
         sample_t: f64,
+        hold_end: bool,
+        playback: AnimPlayback,
         state: AnimState,
         upload_gen: u64,
     ) -> Option<()> {
@@ -743,6 +774,8 @@ impl AnimatedIcons {
         entry.last_use = use_seq;
         entry.last_t = t;
         entry.last_sample_t = sample_t;
+        entry.last_hold_end = hold_end;
+        entry.last_playback = playback;
         entry.last_state = state;
         entry.cur = next_idx as u8;
         entry.last_write_gen = upload_gen;
@@ -752,33 +785,5 @@ impl AnimatedIcons {
         }
         entry.last_cov.copy_from_slice(&self.scratch_cov);
         Some(())
-    }
-}
-
-fn touch_entry_slots(atlas: &mut Atlas, slots: &[Option<(AtlasGlyph, u64)>; 2]) {
-    for &(slot, epoch) in slots.iter().flatten() {
-        if atlas.page_gen(slot.page) == epoch {
-            atlas.touch(slot.page, slot.w * slot.h);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn slot_key(icon_ptr: usize, px: u32, size: f32, facing: Facing, stroke_scale: u16, rate: AnimRate, is_indefinite: bool, scope_id: u64) -> SlotKey {
-    let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
-    let px_packed = px | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31);
-    let scope = if is_indefinite { 0 } else { scope_id };
-    SlotKey { icon_ptr, px_packed, stroke_scale, rate_bits: rate.fps().to_bits(), scope }
-}
-
-fn make_quad(a: AtlasGlyph, origin: [f32; 2], px: u32) -> GlyphQuad {
-    GlyphQuad {
-        rect: [origin[0], origin[1], px as f32, px as f32],
-        uv: [(a.x + 1) as f32, (a.page as u32 * ATLAS_SIZE + a.y + 1) as f32],
-        ink: 0,
-        byte: 0,
-        color: 0,
-        outline: None,
-        lcd: false,
     }
 }

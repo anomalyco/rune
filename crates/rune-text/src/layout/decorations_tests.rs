@@ -77,7 +77,7 @@ fn strike_decorations_per_box_metrics_when_pill_splits_a_line() {
     let origin = [0.0, 0.0];
     let text = "Big @tag small";
     let spans = [Span::new(0, 3).size(40.0)];
-    let pills = [PillChip { start: 4, end: 8, icon: None, icon_anim_rate: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
+    let pills = [PillChip { start: 4, end: 8, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
     let layout = ts.layout_blocks(text, &spans, &[], &pills, TextStyle::new(14.0, 400.0), scale, None, Alignment::Start);
     let line = layout.get(0).expect("single line");
     let (big_y, big_h) = expected_strike(&line, 0, origin[1], scale);
@@ -601,7 +601,7 @@ fn strike_decorations_scales_linearly_with_struck_ranges_and_boxes() {
             let ps = src.len() as u32;
             src.push('p');
             let pe = src.len() as u32;
-            pills.push(PillChip { start: ps, end: pe, icon: None, icon_anim_rate: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
+            pills.push(PillChip { start: ps, end: pe, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -659,7 +659,7 @@ fn highlight_decorations_scales_linearly_with_boxes_and_highlights() {
             let ps = src.len() as u32;
             src.push('p');
             let pe = src.len() as u32;
-            pills.push(PillChip { start: ps, end: pe, icon: None, icon_anim_rate: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
+            pills.push(PillChip { start: ps, end: pe, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -766,8 +766,8 @@ fn range_boxes_matches_linear_scan_across_multiline_pills_and_inline_only_lines(
     let p1 = src.find("@first").unwrap() as u32;
     let p2 = src.find("@second").unwrap() as u32;
     let pills = [
-        PillChip { start: p1, end: p1 + 6, icon: None, icon_anim_rate: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
-        PillChip { start: p2, end: p2 + 7, icon: None, icon_anim_rate: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+        PillChip { start: p1, end: p1 + 6, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+        PillChip { start: p2, end: p2 + 7, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
     ];
     let inline_at = src.find("zeta").unwrap() as u32;
     let ibox = [InlineBoxRun { at: inline_at, slot: InlineBox::new(180.0, 16.0), child: 0 }];

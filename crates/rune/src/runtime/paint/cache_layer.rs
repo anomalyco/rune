@@ -217,17 +217,28 @@ impl RuntimeCore {
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
-                        && (n.vis.icon.is_some_and(|(ic, _)| {
-                            let mount_t = self.paint.icon_mount_time(n.id, ic as *const crate::text::Icon as usize, self.t);
-                            self.text.icon_anim_live(ic, self.t, mount_t)
-                        }) || n.text.as_ref().is_some_and(|t| {
-                            t.cold.pills.iter().any(|p| {
-                                p.icon.is_some_and(|ic| {
-                                    let mount_t = self.paint.icon_mount_time(n.id, ic as *const crate::text::Icon as usize, self.t);
-                                    self.text.icon_anim_live(ic, self.t, mount_t)
+                        && {
+                            let el_pb = self
+                                .scene
+                                .get(n.id, P_ICON_PROGRESS)
+                                .map(crate::AnimPlayback::progress)
+                                .unwrap_or(n.vis.icon_playback);
+                            n.vis.icon.is_some_and(|(ic, _)| {
+                                let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic as *const crate::text::Icon as usize);
+                                let input = crate::text::PlaybackInput { playback: el_pb, clock, reduced_motion: false };
+                                self.text.icon_anim_live_with_playback(ic, self.t, input)
+                            }) || n.text.as_ref().is_some_and(|t| {
+                                t.cold.pills.iter().any(|p| {
+                                    p.icon.is_some_and(|ic| {
+                                        let scope = super::content::icon::pill_icon_scope(n.id, p.start);
+                                        let pb = p.icon_playback.unwrap_or(el_pb);
+                                        let clock = self.paint.icon_playback_clock(n.id, scope, ic as *const crate::text::Icon as usize);
+                                        let input = crate::text::PlaybackInput { playback: pb, clock, reduced_motion: false };
+                                        self.text.icon_anim_live_with_playback(ic, self.t, input)
+                                    })
                                 })
                             })
-                        })))
+                        })
                     || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
                     || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0)
                     || self.motion.reveal_fading(n.id)

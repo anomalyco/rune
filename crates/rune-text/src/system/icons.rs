@@ -20,6 +20,16 @@ impl TextSystem {
         self.animated_icons.is_finite(icon as *const Icon as usize)
     }
 
+    /// Natural clip duration in seconds and whether any track repeats indefinitely.
+    #[doc(hidden)]
+    pub fn icon_anim_clip_info(&mut self, icon: &'static Icon) -> Option<(f64, bool)> {
+        if self.icon_kind(icon) != IconKind::AnimatedMono {
+            return None;
+        }
+        let icon = icon::swapped(icon);
+        self.animated_icons.clip_info(icon as *const Icon as usize)
+    }
+
     /// Whether animated `icon` is still live (moving or waiting for a future segment) at runtime
     /// time `t` (with `mount_t` used for finite-duration icons).
     #[doc(hidden)]
@@ -29,6 +39,16 @@ impl TextSystem {
         }
         let icon = icon::swapped(icon);
         self.animated_icons.is_live_at(icon as *const Icon as usize, t, mount_t)
+    }
+
+    /// Whether animated `icon` is live under `input` at runtime time `t`.
+    #[doc(hidden)]
+    pub fn icon_anim_live_with_playback(&mut self, icon: &'static Icon, t: f64, input: PlaybackInput) -> bool {
+        if self.icon_kind(icon) != IconKind::AnimatedMono {
+            return false;
+        }
+        let icon = icon::swapped(icon);
+        self.animated_icons.is_live_controlled(icon as *const Icon as usize, t, input)
     }
 
     /// Whether both double-buffered atlas tiles for animated `icon` are already resident on
@@ -70,8 +90,24 @@ impl TextSystem {
         rate: AnimRate,
         scope_id: u64,
     ) -> bool {
+        self.icon_anim_slots_ready_with_playback(icon, sized, facing, stroke_scale, rate, AnimPlayback::AUTO, scope_id)
+    }
+
+    /// [`Self::icon_anim_slots_ready_with_rate`] with explicit [`AnimPlayback`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_anim_slots_ready_with_playback(
+        &self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        playback: AnimPlayback,
+        scope_id: u64,
+    ) -> bool {
         let icon = icon::swapped(icon);
-        self.animated_icons.slots_ready(&self.atlas, icon as *const Icon as usize, sized, facing, stroke_scale, rate, scope_id)
+        self.animated_icons.slots_ready(&self.atlas, icon as *const Icon as usize, sized, facing, stroke_scale, rate, playback, scope_id)
     }
 
     /// Evaluates monochrome animated `icon` into a double-buffered glyph-atlas tile, flipping
@@ -127,6 +163,26 @@ impl TextSystem {
         self.animated_icons.frame_quad(&mut self.atlas, icon as *const Icon as usize, sized, origin, facing, stroke_scale, rate, t, mount_t, scope_id)
     }
 
+    /// [`Self::animated_icon_quad_with_rate`] with explicit [`PlaybackInput`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn animated_icon_quad_with_playback(
+        &mut self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        t: f64,
+        mount_t: f64,
+        input: PlaybackInput,
+        scope_id: u64,
+    ) -> Option<AnimatedQuad> {
+        let icon = icon::swapped(icon);
+        self.animated_icons.frame_quad_controlled(&mut self.atlas, icon as *const Icon as usize, sized, origin, facing, stroke_scale, rate, t, mount_t, input, scope_id)
+    }
+
     /// Loop-step variant of [`Self::animated_icon_quad`] that updates only pre-allocated slots in
     /// place via [`atlas::InPlaceAtlas`] and cannot allocate in or evict from the glyph atlas.
     #[doc(hidden)]
@@ -178,6 +234,26 @@ impl TextSystem {
     ) -> Option<AnimatedQuad> {
         let icon = icon::swapped(icon);
         self.animated_icons.frame_quad_in_place(self.atlas.in_place(), icon as *const Icon as usize, sized, origin, facing, stroke_scale, rate, t, mount_t, scope_id)
+    }
+
+    /// [`Self::animated_icon_quad_in_place_with_rate`] with explicit [`PlaybackInput`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn animated_icon_quad_in_place_with_playback(
+        &mut self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        t: f64,
+        mount_t: f64,
+        input: PlaybackInput,
+        scope_id: u64,
+    ) -> Option<AnimatedQuad> {
+        let icon = icon::swapped(icon);
+        self.animated_icons.frame_quad_in_place_controlled(self.atlas.in_place(), icon as *const Icon as usize, sized, origin, facing, stroke_scale, rate, t, mount_t, input, scope_id)
     }
 
     /// The atlas quad for `icon` at `px` device pixels square, top-left at `origin`.

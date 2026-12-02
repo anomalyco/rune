@@ -15,7 +15,7 @@ fn plain_pill(start: usize, end: usize) -> PillChip {
         start: start as u32,
         end: end as u32,
         icon: None,
-        icon_anim_rate: None,
+        icon_anim_rate: None, icon_playback: None,
         image: None,
         bg: None,
         fg: None,
