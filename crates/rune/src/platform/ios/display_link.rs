@@ -9,17 +9,18 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::encode::{Encode, Encoding};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, NSObject};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
 use objc2_foundation::NSString;
 
 use crate::machine::Attempt;
 use crate::platform::main_queue;
 
+use super::lifecycle::ViewGate;
 use super::machine::Event;
 use super::pacing::{Effect as PacingEffect, Event as PacingEvent, Pacer};
-use super::view::step_view;
+use super::view::step_view_retained;
 
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
@@ -39,26 +40,58 @@ unsafe impl Encode for CaFrameRateRange {
         Encoding::Struct("CAFrameRateRange", &[f32::ENCODING, f32::ENCODING, f32::ENCODING]);
 }
 
-/// Thread-safe handle allowing background wakers and timed main-queue callbacks to reach a live
-/// `RuneView` without ever dereferencing a freed pointer. Both clearing (`dealloc`/`Destroy`) and
-/// reading happen exclusively on UIKit's main thread.
+/// Cross-thread wrapper around an Objective-C zeroing weak pointer to `RuneView`.
+struct SendWeak(Weak<AnyObject>);
+
+// SAFETY: Apple's Objective-C runtime synchronizes `objc_initWeak`, `objc_loadWeakRetained`, and
+// `objc_destroyWeak` behind global side-table locks; any loaded `Retained<AnyObject>` is only
+// dereferenced on UIKit's main thread.
+unsafe impl Send for SendWeak {}
+unsafe impl Sync for SendWeak {}
+
+/// Thread-safe handle allowing background wakers, FFI wakes, timed main-queue callbacks,
+/// `CADisplayLink`, and notification observers to reach a live `RuneView` without ever
+/// dereferencing a freed pointer or resurrecting a deallocating view.
 pub(super) struct WakeSlot {
-    view_ptr: Mutex<usize>,
+    gate: ViewGate,
+    weak: SendWeak,
 }
 
 impl WakeSlot {
-    pub(super) fn new(view: *mut AnyObject) -> Arc<Self> {
+    pub(super) fn new(view: &Retained<AnyObject>) -> Arc<Self> {
         Arc::new(Self {
-            view_ptr: Mutex::new(view as usize),
+            gate: ViewGate::new(),
+            weak: SendWeak(Weak::from_retained(view)),
         })
     }
 
-    pub(super) fn clear(&self) {
-        *self.view_ptr.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    #[inline]
+    pub(super) fn is_alive(&self) -> bool {
+        self.gate.is_wake_alive()
     }
 
-    pub(super) fn live_ptr(&self) -> *mut AnyObject {
-        (*self.view_ptr.lock().unwrap_or_else(|e| e.into_inner())) as *mut AnyObject
+    #[inline]
+    pub(super) fn can_retain(&self) -> bool {
+        self.gate.can_retain()
+    }
+
+    #[inline]
+    pub(super) fn mark_destroying(&self) {
+        self.gate.mark_destroying();
+    }
+
+    #[inline]
+    pub(super) fn mark_deallocating(&self) {
+        self.gate.mark_deallocating();
+    }
+
+    /// Loads a strongly retained `RuneView` if and only if teardown has not started and the
+    /// Objective-C runtime confirms the instance is still live.
+    pub(super) fn upgrade(&self) -> Option<Retained<AnyObject>> {
+        if !self.gate.is_wake_alive() {
+            return None;
+        }
+        self.weak.0.load()
     }
 }
 
@@ -82,11 +115,10 @@ unsafe fn apply_pacing_event(
                 schedule_fallback_timer(Arc::clone(pacer), Arc::clone(slot), attempt, delay);
             }
             PacingEffect::DeliverTick => {
-                let ptr = slot.live_ptr();
-                if !ptr.is_null() {
-                    // SAFETY: caller guarantees main-thread execution while `WakeSlot` points to
-                    // a live `RuneView`.
-                    unsafe { step_view(ptr, Event::DisplayLinkTick) };
+                if let Some(view) = slot.upgrade() {
+                    // SAFETY: caller guarantees main-thread execution with a strongly retained
+                    // live `RuneView`.
+                    unsafe { step_view_retained(&view, Event::DisplayLinkTick) };
                 }
             }
         }
@@ -104,8 +136,12 @@ fn schedule_fallback_timer(
     attempt: Attempt,
     delay: Duration,
 ) {
+    if !slot.is_alive() {
+        record_pacing_event(&pacer, PacingEvent::Invalidate);
+        return;
+    }
     main_queue::on_main_after(delay, move || {
-        if slot.live_ptr().is_null() {
+        if !slot.is_alive() {
             record_pacing_event(&pacer, PacingEvent::Invalidate);
             return;
         }
@@ -140,10 +176,9 @@ define_class!(
             if cfg!(target_abi = "sim") {
                 record_pacing_event(&self.ivars().pacer, PacingEvent::NativeTick);
             }
-            let ptr = self.ivars().slot.live_ptr();
-            if !ptr.is_null() {
-                // SAFETY: main-thread `CADisplayLink` callback while `WakeSlot` points to a live `RuneView`.
-                unsafe { step_view(ptr, Event::DisplayLinkTick) };
+            if let Some(view) = self.ivars().slot.upgrade() {
+                // SAFETY: main-thread `CADisplayLink` callback with strongly retained live `RuneView`.
+                unsafe { step_view_retained(&view, Event::DisplayLinkTick) };
             }
         }
     }
@@ -274,10 +309,20 @@ pub(super) unsafe fn register_lifecycle_observers(slot: Arc<WakeSlot>) -> Vec<Re
     for &(name, event) in pairs {
         let slot_cb = Arc::clone(&slot);
         let block = RcBlock::new(move |_: *mut AnyObject| {
-            let ptr = slot_cb.live_ptr();
-            if !ptr.is_null() {
-                // SAFETY: UIKit delivers app lifecycle notifications on the main thread while `slot` is live.
-                unsafe { step_view(ptr, event) };
+            if MainThreadMarker::new().is_some() {
+                if let Some(view) = slot_cb.upgrade() {
+                    // SAFETY: UIKit delivers app lifecycle notifications on the main thread with a
+                    // strongly retained live `RuneView`.
+                    unsafe { step_view_retained(&view, event) };
+                }
+            } else if slot_cb.is_alive() {
+                let slot_main = Arc::clone(&slot_cb);
+                main_queue::on_main(move || {
+                    if let Some(view) = slot_main.upgrade() {
+                        // SAFETY: main-queue dispatch with strongly retained live `RuneView`.
+                        unsafe { step_view_retained(&view, event) };
+                    }
+                });
             }
         });
         let ns_name = NSString::from_str(name);

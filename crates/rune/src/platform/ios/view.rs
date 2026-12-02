@@ -25,6 +25,7 @@ use super::display_link::{
 };
 use super::driver::{BoxedApp, IosApp};
 use super::insets;
+use super::lifecycle::EventPump;
 use super::machine::{self, Effect, Event, State};
 use super::touch;
 
@@ -53,13 +54,14 @@ unsafe impl Encode for UiEdgeInsets {
 struct ViewInner {
     state: State,
     app: Box<dyn IosApp>,
-    slot: Arc<WakeSlot>,
     waker: Waker,
     display_link: DisplayLink,
     observers: Vec<Retained<AnyObject>>,
 }
 
 struct ViewCell {
+    slot: Arc<WakeSlot>,
+    pump: EventPump,
     inner: RefCell<Option<ViewInner>>,
 }
 
@@ -141,6 +143,25 @@ unsafe fn set_cell_ptr(view: &mut AnyObject, ptr: *mut ViewCell) {
     }
 }
 
+/// Retains `view` strongly if it is an initialized, non-deallocating `RuneView`.
+///
+/// Checking `WakeSlot::can_retain` before calling `Retained::retain` ensures callbacks fired
+/// during `initWithFrame:` or `dealloc` never resurrect a deallocating Objective-C object.
+unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<AnyObject>> {
+    if view.is_null() {
+        return None;
+    }
+    // SAFETY: caller passes a live `RuneView *` on the main thread (possibly during
+    // `initWithFrame:` or `dealloc` before `[super dealloc]`). Reading `_runeState` does not
+    // touch its retain count.
+    let cell = unsafe { cell_ptr(&*view) };
+    if cell.is_null() || !unsafe { (*cell).slot.can_retain() } {
+        return None;
+    }
+    // SAFETY: `view` is a live, non-deallocating `RuneView *` on the main thread.
+    unsafe { Retained::retain(view) }
+}
+
 unsafe fn read_view_geometry(view: &AnyObject) -> ((f32, f32), f32) {
     // SAFETY: `bounds` and `contentScaleFactor` are standard `UIView` properties on main thread.
     let bounds: CGRect = unsafe { msg_send![view, bounds] };
@@ -200,42 +221,84 @@ unsafe fn sync_metal_layer_metrics(view: &AnyObject, viewport: (f32, f32), scale
 }
 
 fn schedule_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
+    if !slot.is_alive() {
+        return;
+    }
     let delay = Duration::from_secs_f64(secs.clamp(0.0, 3600.0));
     main_queue::on_main_after(delay, move || {
-        let ptr = slot.live_ptr();
-        if !ptr.is_null() {
-            // SAFETY: running on main queue while `WakeSlot` still holds a live `RuneView`.
-            unsafe { step_view(ptr, Event::WakeTimer(attempt)) };
+        if let Some(view) = slot.upgrade() {
+            // SAFETY: running on main queue with a strongly retained live `RuneView`.
+            unsafe { step_view_retained(&view, Event::WakeTimer(attempt)) };
         }
     });
 }
 
-pub(super) unsafe fn step_view(view: *mut AnyObject, event: Event) {
-    if view.is_null() {
+/// Retains `view` across the entire event so dropping the last external owner inside a callback
+/// cannot invoke `dealloc_view` while `ViewCell` is borrowed.
+unsafe fn step_view(view: *mut AnyObject, event: Event) {
+    let Some(keep_alive) = (unsafe { retain_live_view(view) }) else {
         return;
-    }
-    // SAFETY: caller guarantees `view` is a live `RuneView` on the main thread.
-    let cell = unsafe { cell_ptr(&*view) };
+    };
+    // SAFETY: `keep_alive` is a strongly retained live `RuneView` on the main thread.
+    unsafe { step_view_retained(&keep_alive, event) };
+    // `keep_alive` drops here after all `ViewCell` borrows inside `step_view_retained` end.
+}
+
+/// Steps a `RuneView` that the caller already holds strongly retained on the main thread.
+pub(super) unsafe fn step_view_retained(view: &Retained<AnyObject>, event: Event) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
     if cell.is_null() {
         return;
     }
-    // SAFETY: `cell` is owned by `RuneView` until `dealloc` on the main thread.
-    let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-        return;
-    };
-    let Some(inner) = guard.as_mut() else {
-        return;
-    };
-    // SAFETY: `view` is a live `RuneView` on the main thread.
-    unsafe { run_event(&*view, inner, event) };
+    // SAFETY: `cell` stays alive for at least as long as `view` is retained, and `view`
+    // outlives this entire call so `dealloc_view` cannot free `cell` while borrowed.
+    unsafe { step_view_inner(&**view, &*cell, event) };
 }
 
-unsafe fn run_event(view: &AnyObject, inner: &mut ViewInner, initial: Event) {
+/// Runs final teardown from `dealloc_view` without calling `Retained::retain` on the
+/// deallocating Objective-C object.
+unsafe fn step_view_dealloc(view: &AnyObject, cell: &ViewCell) {
+    // SAFETY: `dealloc_view` owns exclusive teardown of `view` before `[super dealloc]`.
+    unsafe { step_view_inner(view, cell, Event::Destroy) };
+}
+
+unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) {
+    if matches!(event, Event::Destroy) {
+        // Close the wake gate immediately (even when `Destroy` is deferred behind an active outer
+        // event) so async wakes and notification observers stop firing into teardown.
+        cell.slot.mark_destroying();
+    }
+    cell.pump.dispatch(event, |next_event| {
+        let Ok(mut guard) = cell.inner.try_borrow_mut() else {
+            return;
+        };
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        // SAFETY: `view` is live on the main thread (either strongly retained or inside `dealloc`).
+        unsafe { run_event(view, &cell.slot, inner, next_event) };
+    });
+}
+
+unsafe fn run_event(
+    view: &AnyObject,
+    slot: &Arc<WakeSlot>,
+    inner: &mut ViewInner,
+    initial: Event,
+) {
     let mut queue = vec![initial];
     let mut index = 0;
     while index < queue.len() {
         let ev = queue[index];
         index += 1;
+        if matches!(ev, Event::Destroy) {
+            // Clear the wake gate and detach notification observers BEFORE running touch-cancel,
+            // surface-detach, or shutdown callbacks so none can re-enter a tearing-down view.
+            slot.mark_destroying();
+            // SAFETY: main-thread teardown of `NSNotificationCenter` observer tokens.
+            unsafe { remove_lifecycle_observers(&mut inner.observers) };
+        }
         let effects = machine::step(&mut inner.state, ev);
         for effect in effects {
             match effect {
@@ -278,14 +341,14 @@ unsafe fn run_event(view: &AnyObject, inner: &mut ViewInner, initial: Event) {
                 } => inner.app.touch(id, phase, x, y, time_secs),
                 Effect::StartDisplayLink => {
                     // SAFETY: main-thread display-link control.
-                    unsafe { inner.display_link.set_paused(&inner.slot, false) };
+                    unsafe { inner.display_link.set_paused(slot, false) };
                 }
                 Effect::StopDisplayLink => {
                     // SAFETY: main-thread display-link control.
-                    unsafe { inner.display_link.set_paused(&inner.slot, true) };
+                    unsafe { inner.display_link.set_paused(slot, true) };
                 }
                 Effect::ScheduleWakeAfter { attempt, secs } => {
-                    schedule_wake_after(Arc::clone(&inner.slot), attempt, secs);
+                    schedule_wake_after(Arc::clone(slot), attempt, secs);
                 }
                 Effect::DrawFrame => {
                     if let Some(frame) = inner.app.frame() {
@@ -302,7 +365,7 @@ unsafe fn run_event(view: &AnyObject, inner: &mut ViewInner, initial: Event) {
                     }
                 }
                 Effect::Shutdown => {
-                    inner.slot.clear();
+                    slot.mark_destroying();
                     // SAFETY: main-thread teardown of QuartzCore link and notification observers.
                     unsafe {
                         inner.display_link.invalidate();
@@ -319,15 +382,21 @@ extern "C" fn layout_subviews(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
+    // Retain `this` across `super`, geometry/safe-area reads, and both dispatches so dropping
+    // the last external owner during `LayoutChanged` cannot free `this` before `SafeAreaChanged`.
+    let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit passes a live `RuneView *` on the main thread.
     unsafe {
         if let Some(superclass) = AnyClass::get(c"UIView") {
             let _: () = msg_send![super(&*this, superclass), layoutSubviews];
         }
-        let (viewport, scale) = read_view_geometry(&*this);
-        step_view(this, Event::LayoutChanged { viewport, scale });
-        let safe_area = read_view_safe_area(&*this);
-        step_view(this, Event::SafeAreaChanged(safe_area));
+        let Some(view) = keep_alive else {
+            return;
+        };
+        let (viewport, scale) = read_view_geometry(&*view);
+        step_view_retained(&view, Event::LayoutChanged { viewport, scale });
+        let safe_area = read_view_safe_area(&*view);
+        step_view_retained(&view, Event::SafeAreaChanged(safe_area));
     }
 }
 
@@ -335,20 +404,24 @@ extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
+    let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit passes a live `RuneView *` on the main thread.
     unsafe {
         if let Some(superclass) = AnyClass::get(c"UIView") {
             let _: () = msg_send![super(&*this, superclass), didMoveToWindow];
         }
-        let window: *mut AnyObject = msg_send![&*this, window];
+        let Some(view) = keep_alive else {
+            return;
+        };
+        let window: *mut AnyObject = msg_send![&*view, window];
         if window.is_null() {
-            step_view(this, Event::WindowDetached);
+            step_view_retained(&view, Event::WindowDetached);
         } else {
-            let (viewport, scale) = read_view_geometry(&*this);
-            let safe_area = read_view_safe_area(&*this);
-            let dark = read_view_dark(&*this).unwrap_or(true);
-            step_view(
-                this,
+            let (viewport, scale) = read_view_geometry(&*view);
+            let safe_area = read_view_safe_area(&*view);
+            let dark = read_view_dark(&*view).unwrap_or(true);
+            step_view_retained(
+                &view,
                 Event::WindowAttached {
                     viewport,
                     scale,
@@ -364,13 +437,17 @@ extern "C" fn safe_area_insets_did_change(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
+    let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit passes a live `RuneView *` on the main thread.
     unsafe {
         if let Some(superclass) = AnyClass::get(c"UIView") {
             let _: () = msg_send![super(&*this, superclass), safeAreaInsetsDidChange];
         }
-        let safe_area = read_view_safe_area(&*this);
-        step_view(this, Event::SafeAreaChanged(safe_area));
+        let Some(view) = keep_alive else {
+            return;
+        };
+        let safe_area = read_view_safe_area(&*view);
+        step_view_retained(&view, Event::SafeAreaChanged(safe_area));
     }
 }
 
@@ -382,13 +459,17 @@ extern "C" fn trait_collection_did_change(
     if this.is_null() {
         return;
     }
+    let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit passes a live `RuneView *` on the main thread.
     unsafe {
         if let Some(superclass) = AnyClass::get(c"UIView") {
             let _: () = msg_send![super(&*this, superclass), traitCollectionDidChange: previous];
         }
-        if let Some(dark) = read_view_dark(&*this) {
-            step_view(this, Event::TraitDarkChanged(dark));
+        let Some(view) = keep_alive else {
+            return;
+        };
+        if let Some(dark) = read_view_dark(&*view) {
+            step_view_retained(&view, Event::TraitDarkChanged(dark));
         }
     }
 }
@@ -397,24 +478,30 @@ unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
     if this.is_null() || touches.is_null() {
         return;
     }
-    // SAFETY: `NSSet.allObjects` returns an `NSArray<UITouch *>` on the main thread.
-    let all: *mut AnyObject = unsafe { msg_send![touches, allObjects] };
-    if all.is_null() {
+    // Retain `this` across the entire multi-touch batch so a handler on touch 0 dropping the last
+    // external owner cannot free `this` before touch 1 queries `locationInView:`.
+    let Some(view) = (unsafe { retain_live_view(this) }) else {
         return;
-    }
-    let count: usize = unsafe { msg_send![all, count] };
+    };
+    // SAFETY: `NSSet.allObjects` returns an `NSArray<UITouch *>` on the main thread.
+    let all: Option<Retained<AnyObject>> = unsafe { msg_send![touches, allObjects] };
+    let Some(all) = all else {
+        return;
+    };
+    let count: usize = unsafe { msg_send![&*all, count] };
+    let view_ptr = Retained::as_ptr(&view) as *mut AnyObject;
     for idx in 0..count {
-        let touch_obj: *mut AnyObject = unsafe { msg_send![all, objectAtIndex: idx] };
+        let touch_obj: *mut AnyObject = unsafe { msg_send![&*all, objectAtIndex: idx] };
         if touch_obj.is_null() {
             continue;
         }
-        let point: CGPoint = unsafe { msg_send![touch_obj, locationInView: this] };
+        let point: CGPoint = unsafe { msg_send![touch_obj, locationInView: view_ptr] };
         let raw_phase: isize = unsafe { msg_send![touch_obj, phase] };
         let timestamp: f64 = unsafe { msg_send![touch_obj, timestamp] };
         let id = touch::touch_id_from_ptr(touch_obj as usize);
         unsafe {
-            step_view(
-                this,
+            step_view_retained(
+                &view,
                 Event::Touch {
                     id,
                     raw_phase,
@@ -473,9 +560,12 @@ extern "C" fn dealloc_view(this: *mut AnyObject, _cmd: Sel) {
     }
     // SAFETY: `dealloc` runs once on the main thread before superclass teardown.
     unsafe {
-        step_view(this, Event::Destroy);
         let cell = cell_ptr(&*this);
         if !cell.is_null() {
+            // Mark deallocating and close the wake gate FIRST so callbacks during teardown
+            // never resurrect `this` via `Retained::retain` or re-enter through `WakeSlot`.
+            (*cell).slot.mark_deallocating();
+            step_view_dealloc(&*this, &*cell);
             set_cell_ptr(&mut *this, ptr::null_mut());
             let _ = Box::from_raw(cell);
         }
@@ -497,15 +587,17 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             .unwrap_or_else(|| panic!("rune: [RuneView initWithFrame:] returned nil"))
     };
     let view_ptr = Retained::as_ptr(&view) as *mut AnyObject;
-    let slot = WakeSlot::new(view_ptr);
+    let slot = WakeSlot::new(&view);
     let wake_slot = Arc::clone(&slot);
     let waker: Waker = Arc::new(move || {
+        if !wake_slot.is_alive() {
+            return;
+        }
         let slot = Arc::clone(&wake_slot);
         main_queue::on_main(move || {
-            let ptr = slot.live_ptr();
-            if !ptr.is_null() {
-                // SAFETY: running on main queue while `WakeSlot` still points to a live `RuneView`.
-                unsafe { step_view(ptr, Event::Wake) };
+            if let Some(view) = slot.upgrade() {
+                // SAFETY: running on main queue with a strongly retained live `RuneView`.
+                unsafe { step_view_retained(&view, Event::Wake) };
             }
         });
     });
@@ -513,10 +605,11 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
     let observers = unsafe { register_lifecycle_observers(Arc::clone(&slot)) };
     let cell = Box::into_raw(Box::new(ViewCell {
+        slot,
+        pump: EventPump::new(),
         inner: RefCell::new(Some(ViewInner {
             state: State::default(),
             app,
-            slot,
             waker,
             display_link: DisplayLink::default(),
             observers,
@@ -560,10 +653,23 @@ pub(super) unsafe fn dispatch_wake(view: *mut c_void) {
     if view.is_null() {
         return;
     }
-    let addr = view as usize;
+    // SAFETY: caller guarantees `view` is a live `RuneView *` for the duration of this FFI call.
+    // Reading `_runeState` and cloning `Arc<WakeSlot>` is read-only and thread-safe while `view`
+    // is live; `WakeSlot` pairs an atomic lifecycle gate with a zeroing Objective-C weak pointer
+    // so queued wakes arriving during or after destruction/deallocation are safely dropped.
+    let cell = unsafe { cell_ptr(&*view.cast::<AnyObject>()) };
+    if cell.is_null() {
+        return;
+    }
+    let slot = Arc::clone(unsafe { &(*cell).slot });
+    if !slot.is_alive() {
+        return;
+    }
     main_queue::on_main(move || {
-        // SAFETY: caller guarantees `view` stays alive across the FFI wake call.
-        unsafe { step_view(addr as *mut AnyObject, Event::Wake) };
+        if let Some(view) = slot.upgrade() {
+            // SAFETY: running on main queue with a strongly retained live `RuneView`.
+            unsafe { step_view_retained(&view, Event::Wake) };
+        }
     });
 }
 
@@ -600,8 +706,11 @@ pub(super) unsafe fn destroy_view(view: *mut c_void) {
         return;
     }
     // SAFETY: caller transfers ownership of the +1 retained `RuneView *` on the main thread.
-    unsafe {
-        step_view(view.cast::<AnyObject>(), Event::Destroy);
-        let _ = Retained::from_raw(view.cast::<AnyObject>());
-    }
+    // Holding the `Retained` across `step_view_retained` guarantees `view` stays alive until
+    // `Destroy` (or its deferral) returns, then releases the caller's +1 reference.
+    let Some(view) = (unsafe { Retained::from_raw(view.cast::<AnyObject>()) }) else {
+        return;
+    };
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    unsafe { step_view_retained(&view, Event::Destroy) };
 }
