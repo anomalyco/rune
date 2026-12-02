@@ -147,6 +147,20 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, opts into Playwright-compatible automation mode on the accessibility mirror:
+    /// mirrored controls become pointer-actionable (`pointer-events: auto`) with pointer and
+    /// secondary-button forwarding into the canvas pipeline without double-firing, and mirrored
+    /// text fields render as `<input>` / `<textarea>` controls with synced values (keeping
+    /// password fields empty in the DOM mirror) and direct value replacement for `fill()`,
+    /// `inputValue()` and `toHaveValue()`. Ignored on native.
+    ///
+    /// `globalThis.RUNE_AUTOMATION` read at mount overrides this setting without a rebuild
+    /// (truthy values other than `"0"`, `"false"` and `"off"` enable it). Defaults to `false`.
+    pub fn web_automation(mut self, enabled: bool) -> Self {
+        self.web_automation = enabled;
+        self
+    }
+
     /// Add a font file (TrueType or OpenType, not WOFF) to [`AppSpec::fonts`] by URL, so a web
     /// app shares one download with the page's own `@font-face`. On web the browser fetches
     /// it, relative to the page, while the GPU starts, and the first frame waits for it; a

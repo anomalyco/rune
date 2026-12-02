@@ -19,11 +19,11 @@ pub(super) fn clean_zero(v: f32) -> f32 {
 /// HTML tag `bridge.js` creates for `item`.
 pub(crate) fn item_tag(item: &A11yItem) -> String {
     match item.kind {
-        "group" => item.tag.unwrap_or("div").to_owned(),
+        "group" | "textbox" => item.tag.unwrap_or("div").to_owned(),
         "heading" => format!("h{}", item.level.unwrap_or(2)),
         "button" => "button".to_owned(),
         "link" => "a".to_owned(),
-        "image" | "progressbar" | "scroll_x" | "textbox" => "div".to_owned(),
+        "image" | "progressbar" | "scroll_x" => "div".to_owned(),
         _ => "p".to_owned(),
     }
 }
@@ -71,6 +71,7 @@ pub(crate) struct SentItem {
     pub dir: Option<&'static str>,
     pub custom_action: Option<String>,
     pub test_id: Option<String>,
+    pub secure: bool,
 }
 
 impl SentItem {
@@ -111,6 +112,7 @@ impl SentItem {
             dir: item.dir,
             custom_action: item.custom_action.clone(),
             test_id: item.test_id.clone(),
+            secure: item.secure,
         }
     }
 
@@ -147,6 +149,7 @@ impl SentItem {
             self.dir,
             self.custom_action.as_deref(),
             self.test_id.as_deref(),
+            self.secure,
         ))
     }
 }
@@ -184,6 +187,7 @@ pub(super) fn item_json_fields(
     dir: Option<&'static str>,
     custom_action: Option<&str>,
     test_id: Option<&str>,
+    secure: bool,
 ) -> serde_json::Map<String, Value> {
     let mut obj = serde_json::Map::new();
     obj.insert("k".into(), json!(kind));
@@ -251,6 +255,9 @@ pub(super) fn item_json_fields(
     }
     if let Some(ti) = test_id {
         obj.insert("ti".into(), json!(ti));
+    }
+    if secure {
+        obj.insert("sec".into(), json!(true));
     }
     if !runs.is_empty() {
         let out: Vec<Value> = runs.iter().map(|r| {

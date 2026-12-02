@@ -488,6 +488,34 @@ Its mobile DPR check exercises the Safari-style CSS-size fallback because Chromi
 emulation does not scale `devicePixelContentBoxSize`. This is not a real iPhone keyboard,
 dictation, autocorrect or Safari WebGPU test; those still need device verification.
 
+### Driving the mirror from Playwright
+
+In app mode the `[data-rune-a11y]` mirror is click-through (`pointer-events: none`) by default so
+`canvas[data-rune-canvas]` stays the single owner of pointer input, cursors, drags, selection and
+context menus. To run an existing Playwright suite with standard `click()`, `dblclick()`,
+`click({ button: 'right' })`, `hover()`, `check()`, `fill()`, `inputValue()` and `toHaveValue()`
+actionability checks unchanged, opt in before the wasm loads (without rebuilding the app) or via
+`App::web_automation(true)`:
+
+```js
+await page.addInitScript(() => {
+  globalThis.RUNE_AUTOMATION = true;
+});
+```
+
+When `RUNE_AUTOMATION` is enabled (any truthy value other than `"0"`, `"false"` or `"off"`),
+mirrored controls expose `pointer-events: auto` over their layout rectangles, forward pointer and
+secondary-button events to `canvas[data-rune-canvas]` without double-firing `a11y_press`, and
+render mirrored text fields as `<input>` / `<textarea>` elements with synced values (secure
+password fields keep their DOM value empty) and a direct value-replacement path so `fill()`,
+`inputValue()` and `toHaveValue()` work even on unfocused fields.
+
+When running without `RUNE_AUTOMATION`, read assertions against the mirror (`toBeVisible()`,
+`toHaveText()`, `getByRole()`, accessible names, `aria-*` states and `getByTestId()`) work
+directly, while interactions bypass the canvas hit-test with `click({ force: true })` or
+`dispatchEvent('click')` and enter text by focusing the control first and typing with
+`page.keyboard.type(...)`.
+
 The shell follows PLAN's winit-first approach, retaining winit 0.30's rAF and ResizeObserver
 implementation. Unlike research/11's proposed custom shell, it adds a document-aware
 textarea beside winit rather than replacing winit. This also defers PLAN's proposed switch
