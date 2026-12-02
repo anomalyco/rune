@@ -241,10 +241,30 @@ impl CompiledAnim {
         (acc, st)
     }
 
+    /// Natural clip duration in seconds: maximum end time across all tracks (single-cycle end
+    /// time `begin + dur` for indefinite tracks, `begin + dur * repeat` for finite tracks).
+    pub(super) fn duration(&self) -> f64 {
+        let mut max_end = 0.0f64;
+        for tr in &self.tracks {
+            let begin = (tr.begin as f64).max(0.0);
+            let end = if tr.is_set {
+                begin + tr.dur.map_or(0.0, |d| (d as f64).max(0.0))
+            } else {
+                let dur = (tr.dur.unwrap_or(1.0) as f64).max(0.0);
+                let rep = tr.repeat.map_or(1.0, |r| (r as f64).max(0.0));
+                begin + dur * rep
+            };
+            if end.is_finite() && end > max_end {
+                max_end = end;
+            }
+        }
+        max_end
+    }
+
     pub(super) fn state_at(&self, sample_t: f64, runtime_t: f64) -> AnimState {
         let mut state = AnimState::Finished;
         for tr in &self.tracks {
-            let s = tr.sample(sample_t, runtime_t).1;
+            let s = tr.sample(sample_t, runtime_t, false).1;
             state = merge_state(state, s);
         }
         state
@@ -265,6 +285,25 @@ impl CompiledAnim {
         overrides: &mut Vec<NodeOverrides>,
         scope_stack: &mut Vec<RenderScope>,
     ) -> AnimState {
+        self.render_into_at(px, size, origin, stroke_scale, sample_t, runtime_t, false, acc, buf, layers, overrides, scope_stack)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_into_at(
+        &self,
+        px: u32,
+        size: f32,
+        origin: Point,
+        stroke_scale: f32,
+        sample_t: f64,
+        runtime_t: f64,
+        hold_end: bool,
+        acc: &mut [u8],
+        buf: &mut [u8],
+        layers: &mut LayerPool,
+        overrides: &mut Vec<NodeOverrides>,
+        scope_stack: &mut Vec<RenderScope>,
+    ) -> AnimState {
         acc.fill(0);
         layers.reset();
         scope_stack.clear();
@@ -277,7 +316,7 @@ impl CompiledAnim {
 
         let mut combined_state = AnimState::Finished;
         for tr in &self.tracks {
-            let (val, st) = tr.sample(sample_t, runtime_t);
+            let (val, st) = tr.sample(sample_t, runtime_t, hold_end);
             combined_state = merge_state(combined_state, st);
             if let Some(sampled) = val
                 && let Some(ov) = overrides.get_mut(tr.target as usize)
@@ -577,8 +616,9 @@ impl Track {
     }
 
     /// Evaluates the track at `sample_t` (with `runtime_t` used to express `WaitingUntil` in the
-    /// runtime clock domain).
-    fn sample(&self, sample_t: f64, runtime_t: f64) -> (Option<SampledVal>, AnimState) {
+    /// runtime clock domain). When `hold_end` is true, an indefinite track sampled at its cycle
+    /// end evaluates `u = 1.0` instead of wrapping to `0.0`.
+    fn sample(&self, sample_t: f64, runtime_t: f64, hold_end: bool) -> (Option<SampledVal>, AnimState) {
         let begin = self.begin as f64;
         if sample_t < begin {
             let delta = (begin - sample_t).max(0.0);
@@ -616,6 +656,9 @@ impl Track {
             }
         }
 
+        if hold_end && self.repeat.is_none() && elapsed >= dur - 1e-9 {
+            return (Some(self.eval_u(1.0)), AnimState::Finished);
+        }
         let cycle = (elapsed / dur).floor();
         let cycle_start = begin + cycle * dur;
         let local = (elapsed - cycle * dur).clamp(0.0, dur);

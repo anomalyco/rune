@@ -223,6 +223,7 @@ pub struct PillStyle {
     pub(crate) fg: Option<Color>,
     pub(crate) icon: Option<&'static crate::Icon>,
     pub(crate) icon_anim_rate: Option<crate::AnimRate>,
+    pub(crate) icon_playback: Option<crate::AnimPlayback>,
     pub(crate) ring: Option<(Color, f32)>,
     pub(crate) radius: Option<f32>,
     pub(crate) pad_x: Option<f32>,
@@ -231,7 +232,7 @@ pub struct PillStyle {
 
 impl PillStyle {
     pub const fn new() -> Self {
-        Self { bg: None, fg: None, icon: None, icon_anim_rate: None, ring: None, radius: None, pad_x: None, margin_x: None }
+        Self { bg: None, fg: None, icon: None, icon_anim_rate: None, icon_playback: None, ring: None, radius: None, pad_x: None, margin_x: None }
     }
     /// The chip's colour.
     pub const fn bg(mut self, bg: Color) -> Self {
@@ -254,6 +255,18 @@ impl PillStyle {
     /// rate while active, or a positive rate (clamped to `>= 1.0` Hz) for timer-paced sampling.
     pub const fn icon_anim_fps(mut self, fps: f32) -> Self {
         self.icon_anim_rate = Some(crate::AnimRate::from_fps(fps));
+        self
+    }
+    /// Application-controlled playback for an animated monochrome leading icon (default
+    /// [`AnimPlayback::AUTO`], or the enclosing element's [`El::icon_playback`]).
+    pub const fn icon_playback(mut self, playback: crate::AnimPlayback) -> Self {
+        self.icon_playback = Some(playback);
+        self
+    }
+    /// Holds an animated monochrome leading icon at normalized `progress` in `0.0..=1.0`
+    /// (shorthand for `self.icon_playback(AnimPlayback::progress(progress))`).
+    pub const fn icon_progress(mut self, progress: f32) -> Self {
+        self.icon_playback = Some(crate::AnimPlayback::progress(progress));
         self
     }
     /// An inset `color` border ring `width` points wide around the chip (ignored when `width`
@@ -569,6 +582,13 @@ impl El {
     /// [`Tween`](crate::Tween) runs a countdown ring or a travelling dash without rebuilding.
     pub fn live_trim(mut self, value: impl Into<crate::live::Binding<[f32; 2]>>) -> Self {
         self.bind_live(crate::live::Bound::new(value, crate::live::Property::Trim)); self
+    }
+    /// Live normalized progress (`0.0..=1.0`) scrubbing a monochrome animated SVG [`icon`] at
+    /// display rate without rebuilding views (compatible with [`Tx::live_only`],
+    /// [`Live::smooth`](crate::Live::smooth), and [`Tween`](crate::Tween)). Takes precedence
+    /// over [`El::icon_playback`] while bound, and is honored even under reduced motion.
+    pub fn live_icon_progress(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::IconProgress)); self
     }
     pub fn live_fill(mut self, value: impl Into<crate::live::Binding<Color>>) -> Self {
         self.bind_live(crate::live::Bound::new(value, crate::live::Property::Fill)); self

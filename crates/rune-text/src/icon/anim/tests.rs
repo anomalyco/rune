@@ -215,7 +215,7 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
         atlas_slow.upload_gen += 1;
         if (2..MAX_PIXEL_PROBES).contains(&k_steps) {
             // Confirm next_cov is cached and advancing to wake does NOT re-render wake itself.
-            let key = slot_key(sptr, 24, 24.0, Facing::Upright, super::super::stroke_scale::DEFAULT_STROKE_SCALE_Q, AnimRate::ICON_DEFAULT, false, 1);
+            let key = slot_key(sptr, 24, 24.0, Facing::Upright, super::super::stroke_scale::DEFAULT_STROKE_SCALE_Q, AnimRate::ICON_DEFAULT, false, AnimPlayback::AUTO, 1);
             assert!(anim_slow.slots.get(&key).unwrap().next.is_some(), "probed next frame must be cached");
             let before_wake = anim_slow.rasterizations;
             let qw = anim_slow
@@ -248,7 +248,7 @@ fn mirrored_time_jump_and_in_place_updates_preserve_exact_pixels() {
         .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Mirrored, 1.0, AnimRate::ICON_DEFAULT, 0.0, 0.0, 1)
         .expect("prime mirrored");
     atlas.upload_gen = 1;
-    assert!(anim.slots_ready(&atlas, ptr, (24, 24.0), Facing::Mirrored, 1.0, AnimRate::ICON_DEFAULT, 1));
+    assert!(anim.slots_ready(&atlas, ptr, (24, 24.0), Facing::Mirrored, 1.0, AnimRate::ICON_DEFAULT, AnimPlayback::AUTO, 1));
 
     // Advance in-place to the probed wake timestamp (0 rasters!), then jump arbitrarily, then jump backwards.
     let AnimState::WaitingUntil(w1) = q0.state else { panic!("expected WaitingUntil") };
@@ -557,4 +557,163 @@ fn display_rate_preserves_flat_holds_finish_and_coexists_with_capped_rate_on_sam
     assert!(matches!(q_30.state, AnimState::WaitingUntil(_)), "30 Hz instance stays timer-paced");
     assert_eq!(q_disp.state, AnimState::Moving, "DISPLAY_RATE instance must not inherit 30 Hz WaitingUntil");
     assert_ne!(q_30.quad.uv, q_disp.quad.uv, "distinct rates must own independent slot pairs");
+}
+
+#[test]
+fn controlled_playback_play_pause_reverse_loops_seek_reduced_motion_and_rate_composition() {
+    // Non-cyclic opacity ramp with repeatCount="indefinite" (tests hold_end at progress=1.0 & PingPong apex).
+    const RAMP_INDEF_SVG: &str = r#"<rect x="2" y="2" width="20" height="20" fill="currentColor"><animate attributeName="opacity" values="0.1;1.0" dur="0.5s" repeatCount="indefinite"/></rect>"#;
+
+    let plan = compile_anim(RAMP_INDEF_SVG, 24.0);
+    let (cov_start, _) = plan.render_test(24, 0.0);
+    let (cov_mid, _) = plan.render_test(24, 0.25);
+    assert_ne!(cov_start, cov_mid, "ramp coverage must change over time");
+
+    let mut anim = AnimatedIcons::default();
+    let ptr = 0x6100usize;
+    assert!(anim.insert_plan(ptr, plan));
+    assert_eq!(anim.clip_info(ptr), Some((0.5, true)));
+    let mut atlas = Atlas::new();
+
+    // 1. Explicit progress(0.0 / 0.5 / 1.0) and seconds(0.25) stay Finished with zero wakes.
+    let mut clock = PlaybackClock::new();
+    let pb0 = AnimPlayback::progress(0.0);
+    clock.advance(pb0, 0.5, true, 0.0, false);
+    let q0 = anim
+        .frame_quad_controlled(
+            &mut atlas,
+            ptr,
+            (24, 24.0),
+            [0.0, 0.0],
+            Facing::Upright,
+            1.0,
+            AnimRate::ICON_DEFAULT,
+            0.0,
+            0.0,
+            PlaybackInput { playback: pb0, clock, reduced_motion: false },
+            101,
+        )
+        .expect("progress 0");
+    assert_eq!(q0.state, AnimState::Finished);
+    let cov0 = anim.slots.values().find(|e| e.last_playback == pb0).unwrap().last_cov.clone();
+    assert_eq!(cov0, cov_start);
+
+    atlas.upload_gen = 1;
+    let pb_half = AnimPlayback::progress(0.5);
+    clock.advance(pb_half, 0.5, true, 0.0, false);
+    let q_half = anim
+        .frame_quad_controlled(
+            &mut atlas,
+            ptr,
+            (24, 24.0),
+            [0.0, 0.0],
+            Facing::Upright,
+            1.0,
+            AnimRate::ICON_DEFAULT,
+            0.0,
+            0.0,
+            PlaybackInput { playback: pb_half, clock, reduced_motion: false },
+            101,
+        )
+        .expect("progress 0.5");
+    assert_eq!(q_half.state, AnimState::Finished);
+    assert!(q_half.changed, "progress seek must flip atlas slot");
+    assert_ne!(q_half.quad.uv, q0.quad.uv);
+    let cov_half = anim.slots.values().find(|e| e.last_playback == pb_half).unwrap().last_cov.clone();
+    assert_eq!(cov_half, cov_mid);
+
+    // progress(1.0) on an indefinite ramp must hold u = 1.0 (full opacity) instead of wrapping to 0.1.
+    atlas.upload_gen = 2;
+    let pb_end = AnimPlayback::progress(1.0);
+    clock.advance(pb_end, 0.5, true, 0.0, false);
+    let q_end = anim
+        .frame_quad_controlled(
+            &mut atlas,
+            ptr,
+            (24, 24.0),
+            [0.0, 0.0],
+            Facing::Upright,
+            1.0,
+            AnimRate::ICON_DEFAULT,
+            0.0,
+            0.0,
+            PlaybackInput { playback: pb_end, clock, reduced_motion: true },
+            101,
+        )
+        .expect("progress 1.0 under reduced motion");
+    assert_eq!(q_end.state, AnimState::Finished);
+    assert!(q_end.changed, "progress(1.0) must be honored under reduced motion and differ from 0.5");
+    let cov_end = anim.slots.values().find(|e| e.last_playback == pb_end).unwrap().last_cov.clone();
+    let max_start = cov_start.iter().copied().max().unwrap();
+    let max_end = cov_end.iter().copied().max().unwrap();
+    assert!(max_end > max_start * 4, "progress(1.0) must evaluate end opacity 1.0, not wrapped 0.1 ({max_end} vs {max_start})");
+
+    // 2. Reverse Once at 2x speed with capped 30 Hz AnimRate probes backward and finishes at 0.0.
+    let mut rev_clock = PlaybackClock::new();
+    let rev_pb = AnimPlayback::play().once().speed(-2.0);
+    rev_clock.advance(rev_pb, 0.5, true, 1.0, false);
+    let qr0 = anim
+        .frame_quad_controlled(
+            &mut atlas,
+            ptr,
+            (24, 24.0),
+            [0.0, 0.0],
+            Facing::Upright,
+            1.0,
+            AnimRate::ICON_DEFAULT,
+            1.0,
+            0.0,
+            PlaybackInput { playback: rev_pb, clock: rev_clock, reduced_motion: false },
+            102,
+        )
+        .expect("reverse start");
+    match qr0.state {
+        AnimState::WaitingUntil(w) => assert!((w - (1.0 + 1.0 / 30.0)).abs() < 1e-4, "expected 30 Hz reverse wake, got {w}"),
+        other => panic!("expected WaitingUntil for 30 Hz reverse playback, got {other:?}"),
+    }
+    atlas.upload_gen = 3;
+    rev_clock.advance(rev_pb, 0.5, true, 1.3, false);
+    let qr_done = anim
+        .frame_quad_controlled(
+            &mut atlas,
+            ptr,
+            (24, 24.0),
+            [0.0, 0.0],
+            Facing::Upright,
+            1.0,
+            AnimRate::ICON_DEFAULT,
+            1.3,
+            0.0,
+            PlaybackInput { playback: rev_pb, clock: rev_clock, reduced_motion: false },
+            102,
+        )
+        .expect("reverse end");
+    assert_eq!(qr_done.state, AnimState::Finished, "2x reverse over 0.5s clip must finish by +0.3s");
+
+    // 3. PingPong with DISPLAY_RATE returns Moving and bounces continuously.
+    let mut pp_clock = PlaybackClock::new();
+    let pp_pb = AnimPlayback::play().ping_pong();
+    pp_clock.advance(pp_pb, 0.5, true, 0.0, false);
+    let qpp0 = anim
+        .frame_quad_controlled(
+            &mut atlas,
+            ptr,
+            (24, 24.0),
+            [0.0, 0.0],
+            Facing::Upright,
+            1.0,
+            AnimRate::DISPLAY_RATE,
+            0.0,
+            0.0,
+            PlaybackInput { playback: pp_pb, clock: pp_clock, reduced_motion: false },
+            103,
+        )
+        .expect("ping pong display rate");
+    assert_eq!(qpp0.state, AnimState::Moving, "PingPong + DISPLAY_RATE must return Moving");
+
+    // 4. Default AUTO lockstep icon on the same icon_ptr uses scope=0 and never aliases controlled slots.
+    let q_auto = anim
+        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 1.0, AnimRate::ICON_DEFAULT, 0.0, 0.0, 101)
+        .expect("auto lockstep");
+    assert_ne!(q_auto.quad.uv, q_end.quad.uv, "AUTO lockstep must not alias controlled instance on same scope_id");
 }

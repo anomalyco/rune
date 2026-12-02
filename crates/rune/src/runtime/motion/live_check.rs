@@ -232,6 +232,7 @@ impl NodePrint {
                     p.end,
                     p.icon.map(|i| i.name),
                     p.icon_anim_rate,
+                    p.icon_playback,
                     p.image.as_ref().map(crate::pixels::Pixels::signature),
                     p.bg,
                     p.fg,

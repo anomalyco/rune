@@ -120,6 +120,7 @@ pub struct PillChip {
     pub end: u32,
     pub icon: Option<&'static Icon>,
     pub icon_anim_rate: Option<crate::AnimRate>,
+    pub icon_playback: Option<crate::AnimPlayback>,
     pub image: Option<rune_image::pixels::Pixels>,
     pub bg: Option<Color>,
     pub fg: Option<Color>,

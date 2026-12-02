@@ -96,6 +96,8 @@ pub use icon::anim::AnimState;
 #[doc(hidden)]
 pub use icon::anim::AnimatedQuad;
 #[doc(hidden)]
+pub use icon::anim::PlaybackInput;
+#[doc(hidden)]
 pub use icon::color::IconKind;
 pub use icon::icon_coverage;
 pub use icon::icon_coverage_placed;
@@ -157,6 +159,7 @@ pub use layout::pill_chips::bare_icons;
 #[doc(hidden)]
 pub use layout::pill_chips::pill_chips;
 #[doc(hidden)]
+pub use layout::pill_chips::PillIcon;
 pub use layout::pill_chips::pill_chips_with_images;
 #[doc(hidden)]
 pub use layout::pretty::pretty_wrap;
@@ -259,7 +262,11 @@ pub use raster::macos::smoothing::ApplePipeline;
 pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use raster::support::note_dual_source;
+pub use rune_motion::AnimLoop;
+pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;
+pub use rune_motion::PlaybackClock;
+pub use rune_motion::PlaybackSample;
 
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]

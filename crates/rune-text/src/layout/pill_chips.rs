@@ -46,6 +46,19 @@ pub fn bare_icons(layout: &Layout<Ink>, pills: &[PillChip], scale: f32, origin: 
     }
 }
 
+/// A leading monochrome icon collected by [`pill_chips_with_images`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct PillIcon {
+    pub icon: &'static Icon,
+    pub px: u32,
+    pub at: [f32; 2],
+    pub fg: Option<Color>,
+    pub rate: Option<AnimRate>,
+    pub playback: Option<AnimPlayback>,
+    pub start: u32,
+}
+
 /// The chip behind each pill in `layout` (device px, at `origin`), and each leading icon with
 /// its size in px and top-left corner. A pill whose label wraps draws one chip per line, the
 /// first to its line's end and the rest from the line's start.
@@ -61,11 +74,11 @@ pub fn pill_chips(
     out: &mut Vec<PaintedDeco>,
     icons: &mut Vec<(&'static Icon, u32, [f32; 2], Option<Color>)>,
 ) {
-    pill_chips_into(layout, pills, size, scale, origin, bg, out, |ic, px, at, fg, _| icons.push((ic, px, at, fg)), None);
+    pill_chips_into(layout, pills, size, scale, origin, bg, out, |pi| icons.push((pi.icon, pi.px, pi.at, pi.fg)), None);
 }
 
 /// `pill_chips` also collecting any leading full-colour Pixels images and per-pill icon animation
-/// sampling rates alongside monochrome icons.
+/// sampling rates and playback configs alongside monochrome icons.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn pill_chips_with_images(
@@ -76,10 +89,10 @@ pub fn pill_chips_with_images(
     origin: [f32; 2],
     bg: Color,
     out: &mut Vec<PaintedDeco>,
-    icons: &mut Vec<(&'static Icon, u32, [f32; 2], Option<Color>, Option<AnimRate>)>,
+    icons: &mut Vec<PillIcon>,
     images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
 ) {
-    pill_chips_into(layout, pills, size, scale, origin, bg, out, |ic, px, at, fg, rate| icons.push((ic, px, at, fg, rate)), Some(images));
+    pill_chips_into(layout, pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,7 +104,7 @@ fn pill_chips_into(
     origin: [f32; 2],
     bg: Color,
     out: &mut Vec<PaintedDeco>,
-    mut push_icon: impl FnMut(&'static Icon, u32, [f32; 2], Option<Color>, Option<AnimRate>),
+    mut push_icon: impl FnMut(PillIcon),
     mut images: Option<&mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>>,
 ) {
     if pills.is_empty() {
@@ -199,7 +212,15 @@ fn pill_chips_into(
                         images.push((pixels.clone(), px, at));
                     }
                 } else if let Some(icon) = pill.icon {
-                    push_icon(icon, px as u32, at, pill.fg, pill.icon_anim_rate);
+                    push_icon(PillIcon {
+                        icon,
+                        px: px as u32,
+                        at,
+                        fg: pill.fg,
+                        rate: pill.icon_anim_rate,
+                        playback: pill.icon_playback,
+                        start: pill.start,
+                    });
                 }
             }
         }

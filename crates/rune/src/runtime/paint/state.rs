@@ -44,8 +44,9 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) drawn_rect_wrote: bool,
     /// Earliest runtime timestamp when a flat-hold animated icon resumes moving (`wake_for_motion`).
     pub(super) icon_anim_wake: Option<f64>,
-    /// Mount time (runtime `t`) per `(NodeId, icon_ptr)` for finite-duration animated icons.
-    pub(super) icon_anim_mounts: HashMap<(NodeId, usize), f64>,
+    /// Per-instance playback clock keyed by `(NodeId, scope_id, icon_ptr)` for finite and
+    /// application-controlled animated icons.
+    pub(super) icon_anim_clocks: HashMap<(NodeId, u64, usize), crate::PlaybackClock>,
     /// Frame requested by scale settling or pixel snapping in the last paint.
     pub(super) scale_frame: Option<AnotherFrame>,
     /// Per node index this frame: presented row top dy, row height override, and bottom feather mask.
@@ -92,7 +93,7 @@ pub(crate) struct PaintState {
     pub(super) dissolve_scratch: Vec<bool>,
     pub(in crate::runtime) glyph_scratch: Vec<GlyphQuad>,
     pub(super) deco_scratch: Vec<PaintedDeco>,
-    pub(super) pill_icons_scratch: Vec<(&'static crate::text::Icon, u32, [f32; 2], Option<Color>, Option<crate::AnimRate>)>,
+    pub(super) pill_icons_scratch: Vec<crate::text::PillIcon>,
     pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
     pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
     pub(super) bare_all_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
@@ -166,7 +167,7 @@ impl PaintState {
             caret_blink_seen: false,
             drawn_rect_wrote: false,
             icon_anim_wake: None,
-            icon_anim_mounts: HashMap::default(),
+            icon_anim_clocks: HashMap::default(),
             scale_frame: None,
             row_dy: Vec::new(),
             row_h: Vec::new(),
@@ -272,7 +273,7 @@ impl PaintState {
         shrink_map(&mut self.node_caches, 16);
         shrink_map(&mut self.text_rows, 16);
         shrink_map(&mut self.static_scales, 16);
-        shrink_map(&mut self.icon_anim_mounts, 16);
+        shrink_map(&mut self.icon_anim_clocks, 16);
         shrink_map(&mut self.last_anchor_targets, 16);
         self.text_quads.rest(|id| node_index.contains_key(&id));
         self.keep.rest(live_nodes, live_inst);
@@ -422,13 +423,18 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn icon_mount_time(&self, id: NodeId, icon_ptr: usize, fallback: f64) -> f64 {
-        self.icon_anim_mounts.get(&(id, icon_ptr)).copied().unwrap_or(fallback)
+    pub(in crate::runtime) fn icon_playback_clock(&self, id: NodeId, scope_id: u64, icon_ptr: usize) -> crate::PlaybackClock {
+        self.icon_anim_clocks.get(&(id, scope_id, icon_ptr)).copied().unwrap_or_default()
     }
 
     #[inline]
-    pub(in crate::runtime) fn get_or_insert_icon_mount(&mut self, id: NodeId, icon_ptr: usize, now: f64) -> f64 {
-        *self.icon_anim_mounts.entry((id, icon_ptr)).or_insert(now)
+    pub(in crate::runtime) fn has_icon_playback_clock(&self, id: NodeId, scope_id: u64, icon_ptr: usize) -> bool {
+        self.icon_anim_clocks.contains_key(&(id, scope_id, icon_ptr))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn icon_playback_clock_mut(&mut self, id: NodeId, scope_id: u64, icon_ptr: usize) -> &mut crate::PlaybackClock {
+        self.icon_anim_clocks.entry((id, scope_id, icon_ptr)).or_default()
     }
 
     #[inline]

@@ -306,7 +306,7 @@ fn layout_cut_rich_preserves_pills_inline_images_and_padded_span_boxes() {
         start: 3,
         end: 8,
         icon: None,
-        icon_anim_rate: None,
+        icon_anim_rate: None, icon_playback: None,
         image: None,
         bg: None,
         fg: None,

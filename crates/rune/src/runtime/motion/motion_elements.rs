@@ -67,7 +67,7 @@ fn text_hash(text: &str) -> u64 {
 }
 
 fn intent(n: &Node) -> bool {
-    n.live.iter().any(|b| b.enter.is_none() && !b.property.is_color() && !matches!(b.property, crate::live::Property::Blur | crate::live::Property::Trim | crate::live::Property::RangeValue))
+    n.live.iter().any(|b| b.enter.is_none() && !b.property.is_color() && !matches!(b.property, crate::live::Property::Blur | crate::live::Property::Trim | crate::live::Property::RangeValue | crate::live::Property::IconProgress))
 }
 
 impl RuntimeCore {

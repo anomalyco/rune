@@ -824,8 +824,8 @@ impl RuntimeCore {
         if !self.paint.caret_blink_seen {
             self.edit.caret_blink.deactivate();
         }
-        if !self.paint.icon_anim_mounts.is_empty() {
-            self.paint.icon_anim_mounts.retain(|(id, _), _| self.tree.node_index.contains_key(id));
+        if !self.paint.icon_anim_clocks.is_empty() {
+            self.paint.icon_anim_clocks.retain(|(id, _, _), _| self.tree.node_index.contains_key(id));
         }
         if !self.paint.last_anchor_targets.is_empty() {
             self.paint.last_anchor_targets.retain(|id, _| self.tree.node_index.contains_key(id));

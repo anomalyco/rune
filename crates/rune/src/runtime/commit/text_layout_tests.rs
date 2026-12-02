@@ -92,7 +92,7 @@ fn pill(start: u32, end: u32) -> crate::text::PillChip {
         start,
         end,
         icon: None,
-        icon_anim_rate: None,
+        icon_anim_rate: None, icon_playback: None,
         image: None,
         bg: None,
         fg: None,
