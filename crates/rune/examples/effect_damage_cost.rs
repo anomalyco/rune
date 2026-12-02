@@ -17,7 +17,7 @@
 //!
 //! cargo run --profile perf -p rune --example effect_damage_cost --features frame-profile
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rune::compose::{Compositor, Frame};
 use rune::render::EffectSite;
@@ -31,10 +31,10 @@ const WARMUP: Duration = Duration::from_secs(2);
 enum Mode { Cpu, Slot, SlotQuiet, SlotPartial }
 
 fn mode() -> Mode {
-    match std::env::var("EFFECT_MODE").as_deref() {
-        Ok("cpu") => Mode::Cpu,
-        Ok("slot-quiet") => Mode::SlotQuiet,
-        Ok("slot-partial") => Mode::SlotPartial,
+    match rune::env::var("EFFECT_MODE").as_deref() {
+        Some("cpu") => Mode::Cpu,
+        Some("slot-quiet") => Mode::SlotQuiet,
+        Some("slot-partial") => Mode::SlotPartial,
         _ => Mode::Slot,
     }
 }
@@ -162,13 +162,13 @@ impl Compositor<State> for Pages {
 }
 
 /// The frames drawn over the measured stretch.
-struct Meter { start: Instant, from: Option<u64>, frames: u64 }
+struct Meter { start: rune::time::Instant, from: Option<u64>, frames: u64 }
 
 impl Meter {
-    fn new() -> Self { Self { start: Instant::now(), from: None, frames: 0 } }
+    fn new() -> Self { Self { start: rune::time::now(), from: None, frames: 0 } }
     fn frame(&mut self) {
         self.frames += 1;
-        let seconds: u64 = std::env::var("EFFECT_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
+        let seconds: u64 = rune::env::var("EFFECT_SECONDS").and_then(|s| s.parse().ok()).unwrap_or(10);
         let at = self.start.elapsed();
         match self.from {
             None if at >= WARMUP => self.from = Some(self.frames),
@@ -183,7 +183,7 @@ impl Meter {
 
 /// The window's size in points: 1180 x 860, or `EFFECT_WINDOW=WxH`.
 fn window() -> (f32, f32) {
-    std::env::var("EFFECT_WINDOW").ok().and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).unwrap_or((1180.0, 860.0))
+    rune::env::var("EFFECT_WINDOW").and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).unwrap_or((1180.0, 860.0))
 }
 
 fn main() {

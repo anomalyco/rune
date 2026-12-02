@@ -264,7 +264,7 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
         input.instances_only &= renderer.redraws_in_place(false).is_ok();
     }
     // Every frame, so a frame drawn whole leaves the renderer's kept frame behind.
-    let _ = renderer.damage_drawn();
+    renderer.damage_drawn().ok();
     let captures = overlay.app.rt_mut().take_frame_captures();
     if !captures.is_empty() {
         let (src_texture, can_copy) = match &live.alpha {
@@ -284,6 +284,7 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
             &mut |id, res| overlay.core.frame_capture.send(id, res),
         );
     }
+
     if let Some(alpha) = &live.alpha {
         alpha.draw(&mut prepared.encoder, &prepared.view);
     }

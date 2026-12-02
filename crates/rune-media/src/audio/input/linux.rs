@@ -253,10 +253,12 @@ fn open_pulse(device_id: Option<&str>, sample_rate: u32, channels: u16) -> Resul
         )
     };
     if handle.is_null() {
+        // SAFETY: `pa_strerror` returns a static NUL-terminated string (or NULL) for any error code.
         let msg = unsafe { (api.strerror)(err) };
         let desc = if msg.is_null() {
             format!("error {err}")
         } else {
+            // SAFETY: `msg` is non-null and NUL-terminated.
             unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned()
         };
         return Err(format!("pa_simple_new failed: {desc}"));
@@ -286,6 +288,7 @@ fn open_alsa(device_id: Option<&str>, sample_rate: u32, channels: u16) -> Result
         )
     };
     if rc < 0 {
+        // SAFETY: `handle` was opened above and is closed once on parameter setup failure.
         unsafe { let _ = (api.close)(handle); }
         return Err(alsa_err(api, rc));
     }
@@ -298,6 +301,7 @@ fn alsa_err(api: AlsaCaptureApi, rc: c_int) -> String {
     if ptr.is_null() {
         format!("ALSA error {rc}")
     } else {
+        // SAFETY: `ptr` is non-null and NUL-terminated.
         unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
     }
 }

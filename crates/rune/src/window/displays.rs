@@ -114,6 +114,7 @@ fn platform_primary_display_scale() -> Option<f32> {
     // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is a predefined handle; `prev` is
     // restored immediately after the query if non-null.
     let prev = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // SAFETY: queries the primary monitor handle and its effective DPI into local stack variables.
     let dpi = unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut x = 0u32;

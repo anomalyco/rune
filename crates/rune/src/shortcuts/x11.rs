@@ -297,13 +297,13 @@ impl Backend for Native {
             guard.bank.register(id, trigger)?;
         }
         if let Err(err) = self.set_xi2_raw_keys(true) {
-            let _ = self.double_taps.lock().unwrap().bank.unregister(id);
+            self.double_taps.lock().unwrap().bank.unregister(id).ok();
             return Err(err);
         }
         if let Err(e) = self.stop.write_all(&[1]) {
-            let _ = self.double_taps.lock().unwrap().bank.unregister(id);
+            self.double_taps.lock().unwrap().bank.unregister(id).ok();
             if self.double_taps.lock().unwrap().bank.is_empty() {
-                let _ = self.set_xi2_raw_keys(false);
+                self.set_xi2_raw_keys(false).ok();
             }
             return Err(error(e));
         }
@@ -319,7 +319,7 @@ impl Backend for Native {
                 guard.bank.is_empty()
             };
             if empty {
-                let _ = self.set_xi2_raw_keys(false);
+                self.set_xi2_raw_keys(false).ok();
             }
             return Ok(());
         }

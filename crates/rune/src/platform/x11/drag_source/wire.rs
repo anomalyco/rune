@@ -151,7 +151,7 @@ pub(crate) fn pump() {
 
 fn cancel_for_window(xid: u32) {
     let mut cancelled: Option<Done> = None;
-    let _ = UI_STATE.try_with(|cell| {
+    UI_STATE.try_with(|cell| {
         let mut st = cell.borrow_mut();
         if st.active.as_ref().is_some_and(|w| w.origin_window == xid)
             && let Some(mut worker) = st.active.take()
@@ -161,7 +161,7 @@ fn cancel_for_window(xid: u32) {
             st.completed.lock().unwrap_or_else(|e| e.into_inner()).retain(|(cid, _)| *cid != id);
             cancelled = st.pending_done.remove(&id);
         }
-    });
+    }).ok();
     if let Some(done) = cancelled {
         report_done(done, DragOutcome::Cancelled);
     }
@@ -170,14 +170,14 @@ fn cancel_for_window(xid: u32) {
 /// Cancels any live X11 drag-out worker and joins it with a short bound before event-loop exit.
 pub(crate) fn shutdown() {
     let mut cancelled: Vec<Done> = Vec::new();
-    let _ = UI_STATE.try_with(|cell| {
+    UI_STATE.try_with(|cell| {
         let mut st = cell.borrow_mut();
         if let Some(mut worker) = st.active.take() {
             worker.stop_and_join(CANCEL_SHUTDOWN);
         }
         st.completed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         cancelled.extend(st.pending_done.drain().map(|(_, d)| d));
-    });
+    }).ok();
     for done in cancelled {
         report_done(done, DragOutcome::Cancelled);
     }
@@ -381,7 +381,7 @@ fn run_worker(
             break;
         }
         if let Some(due) = deadline
-            && Instant::now() >= due
+            && crate::time::now() >= due
         {
             deadline = None;
             let fx = machine::step(&mut state, &setup.atoms, Event::Timeout);
@@ -390,7 +390,7 @@ fn run_worker(
         }
 
         let wait_ms = match deadline {
-            Some(due) => timeout_ms(due.saturating_duration_since(Instant::now())),
+            Some(due) => timeout_ms(due.saturating_duration_since(crate::time::now())),
             None => -1,
         };
         let mut pfds = [
@@ -583,7 +583,7 @@ fn execute_effects(
             Effect::SendEnter { target, source_window, type_atoms } => {
                 let data = encode_enter(source_window, target.version, &type_atoms);
                 let ev = ClientMessageEvent::new(32, target.window, atoms.enter, data);
-                let _ = conn.send_event(false, target.proxy, EventMask::NO_EVENT, ev);
+                conn.send_event(false, target.proxy, EventMask::NO_EVENT, ev).ok();
             }
             Effect::SendPosition { target, source_window, root_x, root_y, timestamp, action } => {
                 let data = encode_position(
@@ -594,17 +594,17 @@ fn execute_effects(
                     action.to_atom(atoms),
                 );
                 let ev = ClientMessageEvent::new(32, target.window, atoms.position, data);
-                let _ = conn.send_event(false, target.proxy, EventMask::NO_EVENT, ev);
+                conn.send_event(false, target.proxy, EventMask::NO_EVENT, ev).ok();
             }
             Effect::SendLeave { target, source_window } => {
                 let data = encode_leave(source_window);
                 let ev = ClientMessageEvent::new(32, target.window, atoms.leave, data);
-                let _ = conn.send_event(false, target.proxy, EventMask::NO_EVENT, ev);
+                conn.send_event(false, target.proxy, EventMask::NO_EVENT, ev).ok();
             }
             Effect::SendDrop { target, source_window, timestamp } => {
                 let data = encode_drop(source_window, timestamp);
                 let ev = ClientMessageEvent::new(32, target.window, atoms.drop, data);
-                let _ = conn.send_event(false, target.proxy, EventMask::NO_EVENT, ev);
+                conn.send_event(false, target.proxy, EventMask::NO_EVENT, ev).ok();
             }
             Effect::MoveDragIcon { root_x, root_y } => {
                 if let Some(icon) = &setup.icon_window {
@@ -612,8 +612,8 @@ fn execute_effects(
                 }
             }
             Effect::UngrabAndHideIcon => {
-                let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
-                let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+                conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+                conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
                 if let Some(icon) = setup.icon_window.take() {
                     icon.destroy(conn);
                 }
@@ -646,7 +646,7 @@ fn execute_effects(
                     target: target_atom,
                     property: if write_ok { property } else { x11rb::NONE },
                 };
-                let _ = conn.send_event(false, requestor, EventMask::NO_EVENT, notify);
+                conn.send_event(false, requestor, EventMask::NO_EVENT, notify).ok();
             }
             Effect::StartSelectionIncr {
                 requestor,
@@ -656,10 +656,10 @@ fn execute_effects(
                 time,
                 total_len,
             } => {
-                let _ = conn.change_window_attributes(
+                conn.change_window_attributes(
                     requestor,
                     &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-                );
+                ).ok();
                 let write_ok = conn
                     .change_property32(PropMode::REPLACE, requestor, property, atoms.incr, &[total_len])
                     .is_ok();
@@ -672,10 +672,10 @@ fn execute_effects(
                     target: target_atom,
                     property: if write_ok { property } else { x11rb::NONE },
                 };
-                let _ = conn.send_event(false, requestor, EventMask::NO_EVENT, notify);
+                conn.send_event(false, requestor, EventMask::NO_EVENT, notify).ok();
             }
             Effect::WriteIncrChunk { requestor, property, target_atom, bytes } => {
-                let _ = conn.change_property8(PropMode::REPLACE, requestor, property, target_atom, &bytes);
+                conn.change_property8(PropMode::REPLACE, requestor, property, target_atom, &bytes).ok();
             }
             Effect::RefuseSelection { requestor, selection, target_atom, time } => {
                 let notify = SelectionNotifyEvent {
@@ -687,17 +687,17 @@ fn execute_effects(
                     target: target_atom,
                     property: x11rb::NONE,
                 };
-                let _ = conn.send_event(false, requestor, EventMask::NO_EVENT, notify);
+                conn.send_event(false, requestor, EventMask::NO_EVENT, notify).ok();
             }
             Effect::ScheduleTimeout(dur) => {
-                *deadline = Some(Instant::now() + dur);
+                *deadline = Some(crate::time::now() + dur);
             }
             Effect::Complete { outcome: out, .. } => {
                 *deadline = None;
                 *outcome = Some(out);
             }
             Effect::Flush => {
-                let _ = conn.flush();
+                conn.flush().ok();
             }
         }
     }

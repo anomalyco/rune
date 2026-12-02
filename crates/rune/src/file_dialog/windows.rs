@@ -267,16 +267,20 @@ fn run_dialog(
             if kind == FileDialogKind::Open && multiple {
                 // SAFETY: `open_dialog` completed with `S_OK`.
                 let items = unsafe { open_dialog.GetResults().map_err(com_error)? };
+                // SAFETY: `items` is a live `IShellItemArray` on this STA thread.
                 let count = unsafe { items.GetCount().map_err(com_error)? };
                 let mut paths = Vec::with_capacity(count as usize);
                 for index in 0..count {
+                    // SAFETY: `index < count` on the live `IShellItemArray`.
                     let item = unsafe { items.GetItemAt(index).map_err(com_error)? };
+                    // SAFETY: `item` is a live `IShellItem` on this STA thread.
                     paths.push(unsafe { shell_item_path(&item)? });
                 }
                 Ok(DialogAnswer::Many(Some(paths)))
             } else {
                 // SAFETY: `dialog` completed with `S_OK`.
                 let item = unsafe { dialog.GetResult().map_err(com_error)? };
+                // SAFETY: `item` is a live `IShellItem` on this STA thread.
                 let path = unsafe { shell_item_path(&item)? };
                 Ok(DialogAnswer::Single(Some(path)))
             }
@@ -299,6 +303,7 @@ fn run_dialog(
             }
             // SAFETY: `dialog` completed with `S_OK`.
             let item = unsafe { dialog.GetResult().map_err(com_error)? };
+            // SAFETY: `item` is a live `IShellItem` on this STA thread.
             let path = unsafe { shell_item_path(&item)? };
             Ok(DialogAnswer::Single(Some(path)))
         }

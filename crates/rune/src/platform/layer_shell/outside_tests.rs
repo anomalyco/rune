@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wayland_client::{Connection, Proxy};
 use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
@@ -115,10 +115,10 @@ impl WireLog {
     }
 
     fn wait_for(&self, pred: impl Fn(&ServerShared) -> bool) -> ServerShared {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = crate::time::now() + Duration::from_secs(2);
         let mut s = self.shared.lock().unwrap();
         while !pred(&s) {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(crate::time::now()) else {
                 panic!("timed out waiting for wire condition; events: {:?}", s.events);
             };
             let (next, _) = self.notify.wait_timeout(s, remaining).unwrap();
@@ -564,8 +564,8 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
 
     // Wait for overlay configure, catcher create + configure + map, and pointer/touch binds.
     let mut mapped_catcher = None;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
+    let deadline = crate::time::now() + Duration::from_secs(2);
+    while crate::time::now() < deadline {
         host_read_once(&host);
         let _ = layer.dispatch();
         let snap = log.shared.lock().unwrap();
@@ -669,8 +669,8 @@ fn catcher_falls_back_to_wl_shm_when_single_pixel_absent_and_skips_when_viewport
         assert!(layer.supports_outside());
         layer.configure_outside("popover-catcher".into(), Some(OutsideArea::default()));
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
+        let deadline = crate::time::now() + Duration::from_secs(2);
+        while crate::time::now() < deadline {
             host_read_once(&host);
             let _ = layer.dispatch();
             if log.events().iter().any(|e| matches!(e, WireEvent::CreateShmBuffer { width: 1, height: 1, stride: 4, format: 0, .. })) {

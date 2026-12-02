@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wayland_client::{Connection, Proxy};
 use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
@@ -67,10 +67,10 @@ impl WireLog {
     }
 
     fn wait_for(&self, pred: impl Fn(&[WireEvent]) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = crate::time::now() + Duration::from_secs(2);
         let mut events = self.events.lock().unwrap();
         while !pred(&events) {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(crate::time::now()) else {
                 panic!("timed out waiting for wire event; recorded: {:?}", *events);
             };
             let (next, _) = self.notify.wait_timeout(events, remaining).unwrap();

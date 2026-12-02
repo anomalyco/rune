@@ -19,6 +19,12 @@ pub const STATE_CONTROL_ENV: &str = "RUNE_DEV_STATE_CONTROL";
 
 const DEFAULT_SAVE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Host-only monotonic clock helper (`rune-cli` does not depend on `rune-core`).
+#[allow(clippy::disallowed_methods)]
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
 struct Inner {
     clients: Mutex<Vec<TcpStream>>,
     closed: AtomicBool,
@@ -58,7 +64,7 @@ impl DevStateHandoff {
             closed: AtomicBool::new(false),
         });
         let accept_inner = Arc::clone(&inner);
-        let _ = thread::Builder::new()
+        thread::Builder::new()
             .name("rune-cli-dev-state".into())
             .spawn(move || {
                 for incoming in listener.incoming() {
@@ -68,7 +74,7 @@ impl DevStateHandoff {
                     let Ok(stream) = incoming else {
                         break;
                     };
-                    let _ = stream.set_nodelay(true);
+                    stream.set_nodelay(true).ok();
                     if let Ok(mut guard) = accept_inner.clients.lock() {
                         if accept_inner.closed.load(Ordering::Acquire) {
                             break;
@@ -76,7 +82,8 @@ impl DevStateHandoff {
                         guard.push(stream);
                     }
                 }
-            });
+            })
+            .ok();
 
         Ok(Self {
             state_file,
@@ -118,17 +125,17 @@ impl DevStateHandoff {
         if clients.is_empty() {
             return false;
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = monotonic_now() + timeout;
         let mut saved = false;
         for mut stream in clients {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(monotonic_now()) else {
                 break;
             };
             if remaining.is_zero() {
                 break;
             }
-            let _ = stream.set_write_timeout(Some(remaining));
-            let _ = stream.set_read_timeout(Some(remaining));
+            stream.set_write_timeout(Some(remaining)).ok();
+            stream.set_read_timeout(Some(remaining)).ok();
             if stream.write_all(b"SAVE\n").is_err() || stream.flush().is_err() {
                 continue;
             }
@@ -149,9 +156,9 @@ impl Drop for DevStateHandoff {
             guard.clear();
         }
         // Wake the blocked accept() thread so it observes `closed` and exits promptly.
-        let _ = TcpStream::connect_timeout(&self.control_addr, Duration::from_millis(50));
+        TcpStream::connect_timeout(&self.control_addr, Duration::from_millis(50)).ok();
         if let Some(dir) = self.owned_dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
+            std::fs::remove_dir_all(dir).ok();
         }
     }
 }
@@ -203,8 +210,8 @@ mod tests {
         });
 
         // Wait briefly for the accept loop to record the client.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
+        let deadline = monotonic_now() + Duration::from_secs(2);
+        while monotonic_now() < deadline {
             if !handoff.inner.clients.lock().unwrap().is_empty() {
                 break;
             }
@@ -223,8 +230,8 @@ mod tests {
     fn handoff_times_out_cleanly_when_client_does_not_reply() {
         let handoff = DevStateHandoff::new_with_path(None).unwrap();
         let _stuck = TcpStream::connect_timeout(&handoff.control_addr(), Duration::from_secs(2)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
+        let deadline = monotonic_now() + Duration::from_secs(2);
+        while monotonic_now() < deadline {
             if !handoff.inner.clients.lock().unwrap().is_empty() {
                 break;
             }

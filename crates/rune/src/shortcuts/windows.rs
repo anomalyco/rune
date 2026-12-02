@@ -240,7 +240,7 @@ impl Backend for Native {
     fn register_double_press(&mut self, id: ShortcutId, trigger: DoublePress, _wants_release: bool) -> Result<(), ShortcutError> {
         self.context.double_taps.borrow_mut().register(id, trigger)?;
         if let Err(err) = self.ensure_hook() {
-            let _ = self.context.double_taps.borrow_mut().unregister(id);
+            self.context.double_taps.borrow_mut().unregister(id).ok();
             return Err(err);
         }
         Ok(())

@@ -45,7 +45,7 @@ impl OverlayCore {
                 target: &view, format: renderer.format(), size,
                 dt: 0.0, update_ms: 0.0, ui: renderer,
             });
-            let _ = renderer.damage_drawn();
+            renderer.damage_drawn().ok();
             (enc, target)
         };
         // Pre-submit poll so a validation/destroy error inside `render_compositor` aborts before

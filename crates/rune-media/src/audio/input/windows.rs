@@ -186,7 +186,7 @@ pub(super) fn open_stream(
             let _com = match ComGuard::init() {
                 Ok(guard) => guard,
                 Err(err) => {
-                    let _ = ready_tx.send(Err(AudioInputError::OpenFailed(err)));
+                    ready_tx.send(Err(AudioInputError::OpenFailed(err))).ok();
                     return;
                 }
             };
@@ -197,7 +197,7 @@ pub(super) fn open_stream(
                     }
                 }
                 Err(err) => {
-                    let _ = ready_tx.send(Err(err));
+                    ready_tx.send(Err(err)).ok();
                 }
             }
         })

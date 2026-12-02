@@ -119,6 +119,7 @@ unsafe extern "system" fn procedure(
         // `Win32DisplayWatch::new` on this thread.
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WatcherState;
         if !ptr.is_null() {
+            // SAFETY: non-null `GWLP_USERDATA` points to the live `WatcherState` installed on this window.
             let state = unsafe { &*ptr };
             if !state.queued.swap(true, Ordering::AcqRel) {
                 (state.wake)();

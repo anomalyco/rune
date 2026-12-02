@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Cloak, CloakEvent, CloakSeam};
 
@@ -40,7 +40,7 @@ impl CloakSeam for FakeSeam {
 fn fullscreen_transition_cloak_disables_transitions_before_cloak_and_flushes_before_restoring() {
     let cloak = Cloak::default();
     let mut seam = FakeSeam::ok();
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
     let deadline = t0 + Duration::from_millis(250);
 
     cloak.apply_with(CloakEvent::Hold { until: deadline, activate: false, suppress_transitions: true }, &mut seam);
@@ -61,7 +61,7 @@ fn fullscreen_transition_cloak_disables_transitions_before_cloak_and_flushes_bef
 fn failed_transition_cloak_restores_transitions_immediately_without_leaking() {
     let cloak = Cloak::default();
     let mut seam = FakeSeam::deny_cloak();
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = crate::time::now() + Duration::from_millis(250);
 
     cloak.apply_with(CloakEvent::Hold { until: deadline, activate: true, suppress_transitions: true }, &mut seam);
     assert!(!cloak.held());
@@ -80,7 +80,7 @@ fn failed_transition_cloak_restores_transitions_immediately_without_leaking() {
 fn ordinary_launch_cloak_never_touches_transitions_or_dwm_flush() {
     let cloak = Cloak::default();
     let mut seam = FakeSeam::ok();
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = crate::time::now() + Duration::from_millis(250);
 
     cloak.apply_with(CloakEvent::Hold { until: deadline, activate: true, suppress_transitions: false }, &mut seam);
     cloak.apply_with(CloakEvent::Lift, &mut seam);
@@ -89,7 +89,7 @@ fn ordinary_launch_cloak_never_touches_transitions_or_dwm_flush() {
 
 #[test]
 fn upgrading_existing_cloak_to_suppress_transitions_and_timing_out_or_hiding_restores_transitions() {
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
     let d1 = t0 + Duration::from_millis(100);
     let d2 = t0 + Duration::from_millis(200);
 

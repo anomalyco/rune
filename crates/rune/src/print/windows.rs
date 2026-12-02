@@ -618,7 +618,7 @@ pub(super) mod native {
         if code > 32 {
             Ok(PrintOutcome::Submitted)
         } else {
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path).ok();
             Err(PrintError::Failed(format!(
                 "ShellExecuteW(\"print\") failed for .{ext} document (code {code})"
             )))

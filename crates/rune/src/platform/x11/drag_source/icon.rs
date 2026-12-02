@@ -205,7 +205,7 @@ pub(super) mod window {
                 .is_err()
             {
                 if let Some(cm) = colormap {
-                    let _ = conn.free_colormap(cm);
+                    conn.free_colormap(cm).ok();
                 }
                 return None;
             }
@@ -215,16 +215,16 @@ pub(super) mod window {
                 conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DND"),
             ) && let (Ok(r_type), Ok(r_dnd)) = (c_type.reply(), c_dnd.reply())
             {
-                let _ = conn.change_property32(
+                conn.change_property32(
                     PropMode::REPLACE,
                     window,
                     r_type.atom,
                     AtomEnum::ATOM,
                     &[r_dnd.atom],
-                );
+                ).ok();
             }
             // Empty X SHAPE input region makes the drag preview completely click-through.
-            let _ = conn.shape_rectangles(
+            conn.shape_rectangles(
                 SO::SET,
                 SK::INPUT,
                 ClipOrdering::UNSORTED,
@@ -232,7 +232,7 @@ pub(super) mod window {
                 0,
                 0,
                 &[],
-            );
+            ).ok();
             // Upload pixels into a backing pixmap and bind as background_pixmap so the server
             // repaints automatically on moves with zero Expose round-trips.
             let pixmap = conn.generate_id().ok()?;
@@ -240,9 +240,9 @@ pub(super) mod window {
             if conn.create_pixmap(depth, pixmap, window, icon.width, icon.height).is_err()
                 || conn.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0)).is_err()
             {
-                let _ = conn.destroy_window(window);
+                conn.destroy_window(window).ok();
                 if let Some(cm) = colormap {
-                    let _ = conn.free_colormap(cm);
+                    conn.free_colormap(cm).ok();
                 }
                 return None;
             }
@@ -272,15 +272,15 @@ pub(super) mod window {
                 }
                 row_y += rows;
             }
-            let _ = conn.change_window_attributes(
+            conn.change_window_attributes(
                 window,
                 &ChangeWindowAttributesAux::new().background_pixmap(pixmap),
-            );
-            let _ = conn.free_gc(gc);
-            let _ = conn.free_pixmap(pixmap);
-            let _ = conn.map_window(window);
-            let _ = conn.clear_area(false, window, 0, 0, icon.width, icon.height);
-            let _ = conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            ).ok();
+            conn.free_gc(gc).ok();
+            conn.free_pixmap(pixmap).ok();
+            conn.map_window(window).ok();
+            conn.clear_area(false, window, 0, 0, icon.width, icon.height).ok();
+            conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)).ok();
             Some(Self { window, colormap, hotspot: icon.hotspot })
         }
 
@@ -292,16 +292,16 @@ pub(super) mod window {
         pub(crate) fn move_to(&self, conn: &RustConnection, root_x: i16, root_y: i16) {
             let x = i32::from(root_x) - i32::from(self.hotspot.0);
             let y = i32::from(root_y) - i32::from(self.hotspot.1);
-            let _ = conn.configure_window(
+            conn.configure_window(
                 self.window,
                 &ConfigureWindowAux::new().x(x).y(y).stack_mode(StackMode::ABOVE),
-            );
+            ).ok();
         }
 
         pub(crate) fn destroy(self, conn: &RustConnection) {
-            let _ = conn.destroy_window(self.window);
+            conn.destroy_window(self.window).ok();
             if let Some(cm) = self.colormap {
-                let _ = conn.free_colormap(cm);
+                conn.free_colormap(cm).ok();
             }
         }
     }

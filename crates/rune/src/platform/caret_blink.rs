@@ -247,6 +247,7 @@ unsafe fn gnome_cursor_blink() -> LinuxBlinkRaw {
             Some(get(settings, key) != 0)
         })
     };
+    // SAFETY: `g_settings_get_int` matches GIO's C ABI and `settings` is valid for the closure.
     let cycle_ms = unsafe {
         super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink-time", |gio, settings, key| {
             let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_int\0").ok()?;

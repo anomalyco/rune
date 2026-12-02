@@ -268,7 +268,7 @@ mod linux {
                     device_id = u32_at(&payload, 0);
                 } else if sender_id == device_id && device_id != 0 && opcode == 0 && payload.len() >= 8 {
                     // zwp_primary_selection_device_v1.set_selection(source, serial)
-                    let _ = set_sel_tx.send((u32_at(&payload, 0), u32_at(&payload, 4)));
+                    set_sel_tx.send((u32_at(&payload, 0), u32_at(&payload, 4))).ok();
                 }
             }
         });

@@ -62,7 +62,7 @@ pub(crate) fn encode_pages(
         if i > 0 {
             kids.push(' ');
         }
-        let _ = write!(kids, "{page_obj} 0 R");
+        write!(kids, "{page_obj} 0 R").ok();
     }
     let pages_dict =
         format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n");
@@ -307,7 +307,7 @@ pub(crate) fn encode_pdf_text_string(text: &str) -> String {
         let mut s = String::with_capacity(text.len() * 4 + 6);
         s.push_str("<FEFF");
         for unit in text.encode_utf16() {
-            let _ = write!(s, "{unit:04X}");
+            write!(s, "{unit:04X}").ok();
         }
         s.push('>');
         s

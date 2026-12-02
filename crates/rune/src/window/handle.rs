@@ -400,7 +400,7 @@ impl WindowHandle {
     }
     pub(crate) fn seed_keep_awake(&self, keep_awake: bool) {
         let encoded = if keep_awake { 2 } else { 1 };
-        let _ = self.native.keep_awake.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire);
+        self.native.keep_awake.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire).ok();
     }
     pub(crate) fn set_keep_awake_state(&self, keep_awake: bool) {
         self.native.keep_awake.store(if keep_awake { 2 } else { 1 }, Ordering::Release);

@@ -108,7 +108,7 @@ thread_local! { static HOOK_CONTEXT: std::cell::RefCell<Option<(Observers, Track
 
 unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0 && kind as u32 == WM_MOUSEMOVE {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: for `WH_MOUSE_LL` with `code >= 0`, Windows passes a valid `MSLLHOOKSTRUCT` pointer in `data`.
             let point = unsafe { (*(data as *const MSLLHOOKSTRUCT)).pt };
             let cursor_before = super::pointer_position();
@@ -119,11 +119,13 @@ unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT
                 Some(crate::sync::lock_unpoisoned(observers).clone())
             }).unwrap_or_default();
             for observer in observers {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     observer.observe((point.x, point.y));
-                }));
+                }))
+                .ok();
             }
-        }));
+        }))
+        .ok();
     }
     // SAFETY: forwards the hook parameters unchanged to the next hook in the `WH_MOUSE_LL` chain.
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, kind, data) }

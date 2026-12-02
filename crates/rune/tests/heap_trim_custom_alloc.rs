@@ -27,6 +27,8 @@ mod mmap_alloc {
         ps
     }
 
+    // SAFETY: each allocation owns a unique anonymous `mmap` region aligned to at least
+    // `layout.align()`, and `dealloc` unmaps that exact region without aliasing.
     unsafe impl GlobalAlloc for MmapAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let size = layout.size().max(1);
@@ -63,7 +65,7 @@ mod mmap_alloc {
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            // Anonymous `mmap` pages are already zero-initialized by the kernel.
+            // SAFETY: delegates to `MmapAlloc::alloc`; anonymous `mmap` pages are kernel-zeroed.
             unsafe { self.alloc(layout) }
         }
 
@@ -88,6 +90,7 @@ mod mmap_alloc {
             let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
                 return ptr::null_mut();
             };
+            // SAFETY: `new_layout` is a valid `Layout` constructed above.
             let new_ptr = unsafe { self.alloc(new_layout) };
             if new_ptr.is_null() {
                 return ptr::null_mut();

@@ -42,10 +42,10 @@ impl DataControlBoard {
             .spawn(move || {
                 let _signal = SignalOnDrop(done_signal);
                 let Some((conn, globals, queue, state)) = connect_data_control() else {
-                    let _ = ready_tx.send(false);
+                    ready_tx.send(false).ok();
                     return;
                 };
-                let _ = ready_tx.send(true);
+                ready_tx.send(true).ok();
                 run_loop(conn, globals, queue, state, rx, wake_bg);
             })
             .ok()?;

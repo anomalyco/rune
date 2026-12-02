@@ -81,7 +81,7 @@ impl MockLockCompositor {
                         if manager_id == 0 {
                             send_done(&mut server, cb_id, 0).ok();
                         } else {
-                            let _ = tx.send(ServerEvent::SyncRequested { callback_id: cb_id });
+                            tx.send(ServerEvent::SyncRequested { callback_id: cb_id }).ok();
                         }
                     }
                 } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
@@ -96,7 +96,7 @@ impl MockLockCompositor {
                             compositor_id = new_id;
                         } else if name == 2 && advertise_manager {
                             manager_id = new_id;
-                            let _ = tx.send(ServerEvent::ManagerBound { manager_id });
+                            tx.send(ServerEvent::ManagerBound { manager_id }).ok();
                         }
                     }
                 } else if sender_id == compositor_id && compositor_id != 0 && opcode == 0 && payload.len() >= 4 {
@@ -106,37 +106,37 @@ impl MockLockCompositor {
                     // ext_session_lock_manager_v1.lock (opcode 1)
                     let lock_id = u32_at(&payload, 0);
                     lock_ids.push(lock_id);
-                    let _ = tx.send(ServerEvent::LockRequested { lock_id });
+                    tx.send(ServerEvent::LockRequested { lock_id }).ok();
                 } else if lock_ids.contains(&sender_id) {
                     match opcode {
-                        0 => { let _ = tx.send(ServerEvent::LockDestroy { lock_id: sender_id }); }
+                        0 => { tx.send(ServerEvent::LockDestroy { lock_id: sender_id }).ok(); }
                         1 if payload.len() >= 12 => {
                             let lock_surface_id = u32_at(&payload, 0);
                             let wl_surface_id = u32_at(&payload, 4);
                             let output_obj_id = u32_at(&payload, 8);
                             lock_surface_ids.push(lock_surface_id);
-                            let _ = tx.send(ServerEvent::GetLockSurface {
+                            tx.send(ServerEvent::GetLockSurface {
                                 lock_id: sender_id,
                                 lock_surface_id,
                                 wl_surface_id,
                                 output_obj_id,
-                            });
+                            }).ok();
                         }
-                        2 => { let _ = tx.send(ServerEvent::LockUnlockAndDestroy { lock_id: sender_id }); }
+                        2 => { tx.send(ServerEvent::LockUnlockAndDestroy { lock_id: sender_id }).ok(); }
                         _ => {}
                     }
                 } else if lock_surface_ids.contains(&sender_id) {
                     match opcode {
-                        0 => { let _ = tx.send(ServerEvent::LockSurfaceDestroy { lock_surface_id: sender_id }); }
+                        0 => { tx.send(ServerEvent::LockSurfaceDestroy { lock_surface_id: sender_id }).ok(); }
                         1 if payload.len() >= 4 => {
                             let serial = u32_at(&payload, 0);
-                            let _ = tx.send(ServerEvent::LockSurfaceAckConfigure { lock_surface_id: sender_id, serial });
+                            tx.send(ServerEvent::LockSurfaceAckConfigure { lock_surface_id: sender_id, serial }).ok();
                         }
                         _ => {}
                     }
                 } else if wl_surface_ids.contains(&sender_id) && opcode == 6 {
                     // wl_surface.commit (opcode 6)
-                    let _ = tx.send(ServerEvent::SurfaceCommit { wl_surface_id: sender_id });
+                    tx.send(ServerEvent::SurfaceCommit { wl_surface_id: sender_id }).ok();
                 }
             }
         });

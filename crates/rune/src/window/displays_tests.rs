@@ -83,6 +83,7 @@ fn primary_display_scale_queries_windows_before_window_and_restores_dpi_context(
     assert!(scale.is_finite() && scale > 0.0, "positive finite scale: {scale}");
     // SAFETY: both handles came from GetThreadDpiAwarenessContext on this thread.
     let after = unsafe { GetThreadDpiAwarenessContext() };
+    // SAFETY: `before` and `after` are valid DPI awareness context handles from this thread.
     assert_ne!(unsafe { AreDpiAwarenessContextsEqual(before, after) }, 0, "thread DPI awareness context must be preserved");
 }
 

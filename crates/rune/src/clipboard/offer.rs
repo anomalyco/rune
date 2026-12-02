@@ -54,7 +54,7 @@ impl LostNotice {
     pub(crate) fn fire(&self) {
         let cb = self.cb.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(f) = cb {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
         }
     }
 }

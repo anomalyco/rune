@@ -262,6 +262,7 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
 
     let Some(gpu) = Gpu::headless_wgpu() else { return };
     #[allow(unsafe_code)]
+    // SAFETY: borrows the live DX12 device to create a shared texture and shared fence for this test.
     let (tex_name, _tex_res, tex_handle, fence_name, fence, fence_handle) = unsafe {
         let hal = gpu.device.as_hal::<wgpu::hal::api::Dx12>().expect("DX12 backend");
         let raw = hal.raw_device();
@@ -295,6 +296,7 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
     impl Drop for CloseOnDrop {
         #[allow(unsafe_code)]
         fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid NT handle created by `CreateSharedHandle` and owned uniquely here.
             unsafe { CloseHandle(self.0) }.ok();
         }
     }
@@ -314,6 +316,7 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
     importer.submit(&gpu.queue, gpu.device.create_command_encoder(&Default::default()));
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
     #[allow(unsafe_code)]
+    // SAFETY: plain read of the completed fence value on the live shared D3D12 fence.
     let completed = unsafe { fence.GetCompletedValue() };
     assert!(completed >= 5, "release fence should reach 5, got {completed}");
 
