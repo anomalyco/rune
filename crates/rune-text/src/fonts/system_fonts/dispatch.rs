@@ -161,17 +161,13 @@ impl TextSystem {
             return;
         }
         let files = super::platform::fallback_family_files(&cjk, locale);
-        let families = (self.families.0.clone(), self.families.1.clone());
-        let prev = self.fallbacks.cjk_families.len();
-        super::register_system_cjk(
+        let added = super::load_files(
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             &mut self.font_files,
-            files,
-            (&families.0, &families.1),
-            &mut self.fallbacks.cjk_families,
+            files.into_iter().take(16),
         );
-        self.sync_system_cjk_from(prev);
+        self.record_system_cjk_ids(added);
     }
 
     #[cfg(not(windows))]

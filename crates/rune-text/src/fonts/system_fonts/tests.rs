@@ -7,8 +7,8 @@ fn bundled_font(name: &str) -> PathBuf {
 }
 
 /// A font file already loaded through `load_files` for another purpose still registers its
-/// cached `FamilyId`s as CJK fallbacks without reloading the file, while excluding primary
-/// families and deduplicating repeated calls.
+/// cached `FamilyId`s as CJK fallbacks without reloading the file, excluding only families shared
+/// by both sans and mono slots and deduplicating repeated calls.
 #[test]
 fn register_system_cjk_registers_already_loaded_files() {
     let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
@@ -21,6 +21,7 @@ fn register_system_cjk_registers_already_loaded_files() {
     let mono_ids = load_files(&mut collection, &mut aliases, &mut loaded, [mono_path.clone()]);
     assert_eq!(primary_ids.len(), 1);
     assert_eq!(mono_ids.len(), 1);
+    let primary_id = primary_ids[0];
     let mono_id = mono_ids[0];
     let faces_before = collection.family(mono_id).expect("loaded family").fonts().len();
 
@@ -30,11 +31,11 @@ fn register_system_cjk_registers_already_loaded_files() {
         &mut aliases,
         &mut loaded,
         vec![primary_path.clone(), mono_path.clone()],
-        ("Inter", "OtherMono"),
+        ("Inter", "Inter"),
         &mut all,
     );
 
-    assert_eq!(all, vec![mono_id], "cached non-primary family should be added to CJK fallbacks");
+    assert_eq!(all, vec![mono_id], "cached non-primary family should be added to CJK fallbacks while shared sans+mono primary is excluded");
     assert_eq!(collection.family(mono_id).expect("loaded family").fonts().len(), faces_before, "already-loaded file must not be reloaded");
     for script in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
         let registered: Vec<FamilyId> = collection.fallback_families(FallbackKey::new(Script::from_bytes(*script), None)).collect();
@@ -42,8 +43,13 @@ fn register_system_cjk_registers_already_loaded_files() {
     }
 
     // Calling again with the same already-loaded files keeps `all` deduplicated.
-    register_system_cjk(&mut collection, &mut aliases, &mut loaded, vec![primary_path, mono_path], ("Inter", "OtherMono"), &mut all);
+    register_system_cjk(&mut collection, &mut aliases, &mut loaded, vec![primary_path.clone(), mono_path.clone()], ("Inter", "Inter"), &mut all);
     assert_eq!(all, vec![mono_id]);
+
+    // A family present in `sans` alone (not `mono`) stays eligible so mono runs can fall back to it.
+    let mut sans_only = Vec::new();
+    register_system_cjk(&mut collection, &mut aliases, &mut loaded, vec![primary_path, mono_path], ("Inter", "OtherMono"), &mut sans_only);
+    assert_eq!(sans_only, vec![primary_id, mono_id], "sans-only family must remain eligible for CJK fallbacks");
 }
 
 /// After `apply_families` switches to missing families on a host with no system fonts, both
