@@ -56,7 +56,7 @@ JSON
     exit 0
 fi
 if [[ "\${1:-}" == "build" ]]; then
-    printf '%s\n' "$@" >> "${join(dir, 'cargo-args')}"
+    printf '%s\\n' "$@" >> "${join(dir, 'cargo-args')}"
     profile=release
     for ((i = 1; i <= $#; i++)); do
         if [[ "\${!i}" == "--profile" ]]; then
