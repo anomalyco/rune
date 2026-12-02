@@ -113,6 +113,64 @@ impl super::CommandEncoder {
             }
         })
     }
+
+    /// Resets the encoder's command pool and reclaims unused/discarded buffers.
+    ///
+    /// Separated from `crate::CommandEncoder::reset_all` so unit tests can exercise the
+    /// fallback path when `vkCreateCommandPool` fails.
+    unsafe fn reset_all_with<I, F>(&mut self, cmd_bufs: I, create_pool: F)
+    where
+        I: Iterator<Item = super::CommandBuffer>,
+        F: FnOnce(
+            &ash::Device,
+            &vk::CommandPoolCreateInfo<'_>,
+        ) -> ash::prelude::VkResult<vk::CommandPool>,
+    {
+        self.temp.clear();
+        // Delete framebuffers from the framebuffer cache
+        for (_, framebuffer) in self.framebuffers.drain() {
+            unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
+        }
+        // Rune: when the last submission used fewer command buffers than the pool holds
+        // (unused buffers still in `self.free` or discarded buffers in `self.discarded`),
+        // destroy and recreate the pool so drivers whose `vkTrimCommandPool` keeps peak host
+        // memory (such as NVIDIA) return it. None of the pool's buffers are pending here,
+        // which `reset_all` already requires. If creating the new pool fails, fall back to
+        // freeing unused buffers, resetting, and trimming the existing pool (gfx-rs/wgpu#10880).
+        self.free.append(&mut self.discarded);
+        if !self.free.is_empty() {
+            let vk_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(self.device.family_index)
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+            if let Ok(new_pool) = create_pool(&self.device.raw, &vk_info) {
+                for _ in cmd_bufs {}
+                self.free.clear();
+                unsafe { self.device.raw.destroy_command_pool(self.raw, None) };
+                self.raw = new_pool;
+                return;
+            }
+            unsafe { self.device.raw.free_command_buffers(self.raw, &self.free) };
+            self.free.clear();
+        }
+        self.free
+            .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
+        let _ = unsafe {
+            self.device
+                .raw
+                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
+        };
+        match self.device.extension_fns.maintenance1 {
+            Some(super::ExtensionFn::Extension(ref ext)) => unsafe {
+                ext.trim_command_pool(self.raw, vk::CommandPoolTrimFlagsKHR::empty());
+            },
+            Some(super::ExtensionFn::Promoted) => unsafe {
+                self.device
+                    .raw
+                    .trim_command_pool(self.raw, vk::CommandPoolTrimFlags::empty());
+            },
+            None => {}
+        }
+    }
 }
 
 impl crate::CommandEncoder for super::CommandEncoder {
@@ -180,35 +238,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
     where
         I: Iterator<Item = super::CommandBuffer>,
     {
-        self.temp.clear();
-        // Rune: free command buffers the last submission did not use (still in `self.free`)
-        // along with any discarded buffers, then reset and trim the pool (gfx-rs/wgpu#10880).
-        self.free.append(&mut self.discarded);
-        if !self.free.is_empty() {
-            unsafe { self.device.raw.free_command_buffers(self.raw, &self.free) };
-            self.free.clear();
-        }
-        self.free
-            .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
-        // Delete framebuffers from the framebuffer cache
-        for (_, framebuffer) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
-        }
-        let _ = unsafe {
-            self.device
-                .raw
-                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
-        };
-        match self.device.extension_fns.maintenance1 {
-            Some(super::ExtensionFn::Extension(ref ext)) => unsafe {
-                ext.trim_command_pool(self.raw, vk::CommandPoolTrimFlagsKHR::empty());
-            },
-            Some(super::ExtensionFn::Promoted) => unsafe {
-                self.device
-                    .raw
-                    .trim_command_pool(self.raw, vk::CommandPoolTrimFlags::empty());
-            },
-            None => {}
+        unsafe {
+            self.reset_all_with(cmd_bufs, |raw, vk_info| {
+                raw.create_command_pool(vk_info, None)
+            });
         }
     }
 
@@ -1520,22 +1553,13 @@ mod pool_trim_tests {
 
     use crate::{Adapter as _, CommandEncoder as _, Device as _, Instance as _};
 
-    fn run_submission(encoder: &mut super::super::CommandEncoder, passes: usize) -> usize {
-        let mut buffers = Vec::with_capacity(passes);
-        for _ in 0..passes {
-            // SAFETY: encoder is closed before each begin_encoding and open before end_encoding.
-            unsafe {
-                encoder.begin_encoding(None).unwrap();
-                buffers.push(encoder.end_encoding().unwrap());
-            }
-        }
-        // SAFETY: encoder is closed and all buffers were produced by this encoder and never submitted.
-        unsafe { encoder.reset_all(buffers.into_iter()) };
-        encoder.free.len()
-    }
+    static VULKAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    #[test]
-    fn pooled_encoder_reclaims_unused_command_buffers() {
+    fn open_test_encoder() -> Option<(
+        super::super::Instance,
+        crate::OpenDevice<super::super::Api>,
+        super::super::CommandEncoder,
+    )> {
         let instance = match unsafe {
             super::super::Instance::init(&crate::InstanceDescriptor {
                 name: "vulkan-pool-trim-test",
@@ -1549,13 +1573,13 @@ mod pool_trim_tests {
             Ok(instance) => instance,
             Err(err) => {
                 std::eprintln!("skipping Vulkan pool trim test: no Vulkan instance ({err})");
-                return;
+                return None;
             }
         };
         let mut adapters = unsafe { instance.enumerate_adapters(None) };
         if adapters.is_empty() {
             std::eprintln!("skipping Vulkan pool trim test: no Vulkan adapters");
-            return;
+            return None;
         }
         let idx = adapters
             .iter()
@@ -1576,7 +1600,7 @@ mod pool_trim_tests {
             )
         }
         .expect("open Vulkan device");
-        let mut encoder = unsafe {
+        let encoder = unsafe {
             open.device
                 .create_command_encoder(&crate::CommandEncoderDescriptor {
                     label: None,
@@ -1584,6 +1608,29 @@ mod pool_trim_tests {
                 })
         }
         .expect("create Vulkan command encoder");
+        Some((instance, open, encoder))
+    }
+
+    fn run_submission(encoder: &mut super::super::CommandEncoder, passes: usize) -> usize {
+        let mut buffers = Vec::with_capacity(passes);
+        for _ in 0..passes {
+            // SAFETY: encoder is closed before each begin_encoding and open before end_encoding.
+            unsafe {
+                encoder.begin_encoding(None).unwrap();
+                buffers.push(encoder.end_encoding().unwrap());
+            }
+        }
+        // SAFETY: encoder is closed and all buffers were produced by this encoder and never submitted.
+        unsafe { encoder.reset_all(buffers.into_iter()) };
+        encoder.free.len()
+    }
+
+    #[test]
+    fn pooled_encoder_reclaims_unused_command_buffers() {
+        let _guard = VULKAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
 
         if encoder
             .device
@@ -1603,34 +1650,99 @@ mod pool_trim_tests {
             assert!(encoder.device.extension_fns.maintenance1.is_none());
         }
 
+        let pool_initial = encoder.raw;
         let busy = run_submission(&mut encoder, 51);
-        let mut after = busy;
-        for _ in 0..1000 {
+        assert_eq!(busy, 51, "should allocate one command buffer at a time");
+        assert_eq!(
+            encoder.raw, pool_initial,
+            "growing submission should reuse the existing command pool"
+        );
+
+        let first_shrink = run_submission(&mut encoder, 1);
+        let pool_after_shrink = encoder.raw;
+        assert_ne!(
+            pool_after_shrink, pool_initial,
+            "shrinking submission should recreate the command pool"
+        );
+        assert_eq!(
+            first_shrink, 0,
+            "recreated command pool should start without cached command buffers"
+        );
+
+        let mut after = first_shrink;
+        for _ in 0..999 {
             after = run_submission(&mut encoder, 1);
+            assert_eq!(
+                encoder.raw, pool_after_shrink,
+                "steady-state submissions should reuse the recreated command pool"
+            );
         }
         std::eprintln!(
             "free command buffers: {busy} after 51-pass submission, {after} after 1000 one-pass submissions"
         );
-        assert_eq!(busy, 51, "should allocate one command buffer at a time");
         assert_eq!(
             after, 1,
             "unused command buffers from busy submission should be freed (kept {after} of {busy})"
         );
 
-        // Discarded encodings should also be freed on reset_all instead of accumulating.
+        // Discarded encodings should also trigger pool recreation instead of accumulating.
+        let pool_before_discard = encoder.raw;
         unsafe {
             encoder.begin_encoding(None).unwrap();
             encoder.discard_encoding();
             encoder.reset_all(core::iter::empty());
         }
+        assert_ne!(
+            encoder.raw, pool_before_discard,
+            "discarded command buffers should recreate the command pool"
+        );
         assert_eq!(
             encoder.free.len(),
             0,
             "discarded and unused command buffers should be freed on empty reset_all"
         );
 
-        // Encoding continues to work cleanly after trimming to zero.
+        // Encoding continues to work cleanly after recreating to zero.
         let reused = run_submission(&mut encoder, 2);
         assert_eq!(reused, 2);
+    }
+
+    #[test]
+    fn pool_recreate_failure_falls_back_to_free_and_trim() {
+        let _guard = VULKAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+
+        let busy = run_submission(&mut encoder, 51);
+        assert_eq!(busy, 51);
+        let pool_before = encoder.raw;
+
+        // Encode one command buffer (leaving 50 unused in `encoder.free`), then fail pool creation.
+        let buf = unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.end_encoding().unwrap()
+        };
+        unsafe {
+            encoder.reset_all_with(core::iter::once(buf), |_, _| {
+                Err(super::vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            });
+        }
+
+        assert_eq!(
+            encoder.raw, pool_before,
+            "existing command pool must be preserved when creating a replacement fails"
+        );
+        assert_eq!(
+            encoder.free.len(),
+            1,
+            "fallback path should free unused command buffers and keep the submitted one"
+        );
+        assert!(encoder.discarded.is_empty());
+
+        // Subsequent submissions continue to work cleanly on the retained pool.
+        let reused = run_submission(&mut encoder, 2);
+        assert_eq!(reused, 2);
+        assert_eq!(encoder.raw, pool_before);
     }
 }
