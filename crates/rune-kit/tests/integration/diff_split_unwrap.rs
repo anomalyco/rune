@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::runtime::ElementInfo;
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, ScrollBars, col, el};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, ScrollBars, TextStyle, col, el};
 use rune_kit::Kit;
 use rune_kit::diff::{Annotation, DiffMode, DiffState, DiffView, FileDiff, LineRange, LineRef, Side};
 
@@ -16,12 +16,13 @@ use crate::support::{find_key, tick};
 struct App {
     diff: DiffState,
     scroll_bar: bool,
+    code_font: Option<TextStyle>,
     runs: Arc<AtomicUsize>,
 }
 
 impl App {
     fn new(diff: DiffState, scroll_bar: bool) -> Self {
-        Self { diff, scroll_bar, runs: Arc::new(AtomicUsize::new(0)) }
+        Self { diff, scroll_bar, code_font: None, runs: Arc::new(AtomicUsize::new(0)) }
     }
 }
 
@@ -33,6 +34,9 @@ fn view(s: &App, _: &mut Cx<App>) -> El {
         .annotation(|_: &App, a: &Annotation| el().key(format!("note-{}", a.id)).w_full().h(48.0));
     if s.scroll_bar {
         diff = diff.scroll_bar(true);
+    }
+    if let Some(font) = s.code_font {
+        diff = diff.code_font(font);
     }
     col().w_full().h_full().child(diff.build(s, &k))
 }
@@ -364,4 +368,47 @@ fn split_unwrapped_selects_copies_and_pins_annotations_and_single_column_files()
     assert_eq!(rt.state.diff.selection(), Some(LineRange::line(0, LineRef::new(Side::Old, 2))));
     assert!(rt.selected_text().is_none(), "clicking stuck gutter does not select scrolled code underneath");
     assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
+#[test]
+fn split_unwrapped_reaches_trailing_end_with_wide_font_metrics_proportional_and_cjk() {
+    let k = Kit::neutral(true);
+    let tracked_mono = TextStyle { size: 13.0, line_height: 20.0, tracking: 3.0, ..k.ty.mono };
+    let proportional = TextStyle { size: 13.0, line_height: 20.0, ..k.ty.ui };
+
+    let cases: [(&str, String, Option<TextStyle>); 3] = [
+        ("tracked mono (wider than 0.6em)", "a line too wide for a split column ".repeat(5) + "!", Some(tracked_mono)),
+        ("proportional wide glyphs", "W".repeat(120) + "!", Some(proportional)),
+        ("wide CJK characters", "日本語の長いコード行を確認します".repeat(8) + "!", None),
+    ];
+
+    for (label, long, code_font) in cases {
+        let mut s = DiffState::new(vec![FileDiff::from_texts("wide.txt", "short\n", &format!("{long}\n"))]);
+        s.set_mode(DiffMode::Split);
+        s.set_wrap(false);
+
+        let mut app = App::new(s, true);
+        app.code_font = code_font;
+        let mut rt = Runtime::new(app, view, (400.0, 300.0), Env::new(true, 2.0));
+        rt.set_paint_keep_strict(true);
+        rt.set_system_scroll_bars(ScrollBars::Always);
+        rt.frame(0.0);
+        settle(&mut rt);
+
+        for _ in 0..30 {
+            rt.wheel_xy(200.0, 100.0, -400.0, 0.0);
+            settle(&mut rt);
+        }
+        let new_text = find(&rt, "df0.o1/new/code/text");
+        let new_pane = find(&rt, "df0.o1/new/code");
+        let text_right = new_text.rect[0] + new_text.rect[2];
+        let pane_right = new_pane.rect[0] + new_pane.rect[2];
+        assert!(
+            text_right <= pane_right + 1.0 && text_right >= new_pane.rect[0],
+            "{label}: trailing end reachable inside right pane: text={:?} pane={:?}",
+            new_text.rect,
+            new_pane.rect,
+        );
+        assert_eq!(rt.paint_keep_mismatches(), 0, "{label}: zero paint_keep mismatches");
+    }
 }

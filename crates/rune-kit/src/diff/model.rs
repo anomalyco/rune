@@ -533,11 +533,25 @@ impl FileDiff {
         Some((i64::from(t.len()) - added + removed).clamp(0, i64::from(u32::MAX)) as u32)
     }
 
-    /// The widest line it can show, in columns with tabs stopping every four.
-    pub(crate) fn columns(&self) -> u32 {
-        let hunks = self.hunks.iter().flat_map(|h| &h.lines).map(|l| columns(&l.text));
-        let texts = [&self.old_text, &self.new_text].into_iter().flatten().flat_map(|t| (1..=t.len()).filter_map(|n| t.line(n))).map(columns);
-        hunks.chain(texts).max().unwrap_or(0)
+    /// Calls `f` with every code line this file can display (its hunk lines and, when expandable,
+    /// its stored old and new texts). Files with no hunks display only a note row, so `f` is not
+    /// called for them.
+    pub(crate) fn for_each_line<'a>(&'a self, mut f: impl FnMut(&'a str)) {
+        if self.hunks.is_empty() {
+            return;
+        }
+        for h in &self.hunks {
+            for l in &h.lines {
+                f(&l.text);
+            }
+        }
+        for t in [&self.old_text, &self.new_text].into_iter().flatten() {
+            for n in 1..=t.len() {
+                if let Some(line) = t.line(n) {
+                    f(line);
+                }
+            }
+        }
     }
 
     /// The largest line number either side shows.
@@ -555,11 +569,6 @@ impl FileDiff {
         let texts = [&self.old_text, &self.new_text].into_iter().flatten().map(|t| t.len()).max().unwrap_or(0);
         hunks.max(texts)
     }
-}
-
-/// Columns `line` takes with tabs stopping every four.
-pub(crate) fn columns(line: &str) -> u32 {
-    line.chars().fold(0, |col, c| if c == '\t' { col + 4 - col % 4 } else { col + 1 })
 }
 
 /// Hunks of `old` to `new` with `options.context` lines around each change, merged when their

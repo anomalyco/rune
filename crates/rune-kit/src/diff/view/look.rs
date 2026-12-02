@@ -85,7 +85,7 @@ impl<S: 'static> DiffView<S> {
 
     /// The face code and line numbers draw in (by default the kit's mono at 13 pt on 20 pt
     /// lines). Each code line is the font's line height tall (1.25 × size when it is 0), and
-    /// a column is 0.6 × size wide, so pick a monospaced family.
+    /// horizontal scroll extents and line-number gutters follow the font's measured glyph widths.
     ///
     /// ```
     /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
@@ -137,7 +137,7 @@ impl Look {
             small: TextStyle { size: 12.0, line_height: 16.0, ..k.ty.mono },
             separator_text: TextStyle { size: font.size, line_height: GAP_H, ..k.ty.ui },
             separator: tint(bg, if dark { c.white } else { Color::BLACK }, if dark { 0.05 } else { 0.02 }),
-            adv: 0.6 * font.size,
+            adv: crate::diff::state::mono_advance(font),
             bg,
             text: c.text_base,
             muted: c.text_muted,
@@ -165,6 +165,7 @@ impl Look {
             [c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
         }
         look.font.hash(&mut h);
+        look.adv.to_bits().hash(&mut h);
         look.syntax.hash(&mut h);
         crate::tokens::kit::hash_anim_pair(look.hover_motion, &mut h);
         look.version = h.finish();

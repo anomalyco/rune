@@ -23,6 +23,7 @@ mod spans;
 
 pub use labels::DiffLabel;
 pub use line_info::FoldRow;
+pub(crate) use spans::expand_tabs;
 
 use actions::*;
 use look::Look;
@@ -502,6 +503,9 @@ impl View {
     }
 
     /// How wide unwrapped content is, so the list doesn't change width as rows are built.
+    /// Uses measured rendered line widths (cached per `(font, font_epoch)`) so the trailing end
+    /// of every line is reachable regardless of platform monospace metrics, wide scripts, tabs,
+    /// or custom `code_font` settings.
     /// In split mode, both panes stay inside the viewport while the list grows by the widest
     /// pane's horizontal overflow so `scroll_xy` drives synchronized horizontal scrolling.
     fn content_width(&self, st: &DiffState) -> f32 {
@@ -511,11 +515,11 @@ impl View {
             let half_w = ((w - 1.0) / 2.0).max(0.0);
             let overflow = (0..st.files().len())
                 .map(|f| {
-                    let cols = st.file_columns(f);
-                    if cols == 0 {
+                    let line_w = st.file_code_width(f, l.font);
+                    if line_w <= 0.0 {
                         return 0.0;
                     }
-                    let code_w = cols as f32 * l.adv + CODE_PAD.0 + CODE_PAD.1;
+                    let code_w = line_w + CODE_PAD.0 + CODE_PAD.1;
                     let col_w = if st.single_column(f).is_some() { w } else { half_w };
                     let avail = (col_w - self.gutter_w(st, f)).max(0.0);
                     (code_w - avail).max(0.0)
@@ -523,8 +527,15 @@ impl View {
                 .fold(0.0f32, f32::max);
             return w + overflow;
         }
-        let digits = (0..st.files().len()).map(|f| st.digits(f)).max().unwrap_or(3);
-        BAR + 2.0 * l.number_w(digits) + st.columns() as f32 * l.adv + CODE_PAD.0 + CODE_PAD.1
+        (0..st.files().len())
+            .map(|f| {
+                let line_w = st.file_code_width(f, l.font);
+                if line_w <= 0.0 {
+                    return 0.0;
+                }
+                BAR + 2.0 * l.number_w(st.digits(f)) + line_w + CODE_PAD.0 + CODE_PAD.1
+            })
+            .fold(0.0f32, f32::max)
     }
 
     /// The most a full-width part of a row (a header, an annotation) spans: the viewport, not
