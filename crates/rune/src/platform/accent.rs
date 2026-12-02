@@ -53,12 +53,37 @@ impl Default for SystemAccent {
 
 /// The user's accent and focus ring colours. On macOS, the accent picked in System Settings
 /// (`NSColor.controlAccentColor` and `keyboardFocusIndicatorColor`), read on the main thread
-/// and kept up to date while a window is open; elsewhere [`SystemAccent::DEFAULT`].
+/// and kept up to date while a window is open; on iOS, the active view's UIKit `tintColor`
+/// resolved for light and dark appearances; elsewhere [`SystemAccent::DEFAULT`].
 pub fn system_accent() -> SystemAccent {
     #[cfg(target_os = "macos")]
     return mac::current();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    return ios::current();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     SystemAccent::DEFAULT
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn set_ios_accent(accent: SystemAccent) {
+    ios::set_current(accent);
+}
+
+#[cfg(target_os = "ios")]
+mod ios {
+    use super::SystemAccent;
+    use std::sync::Mutex;
+
+    static CURRENT: Mutex<Option<SystemAccent>> = Mutex::new(None);
+
+    pub(super) fn current() -> SystemAccent {
+        let guard = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        guard.unwrap_or(SystemAccent::DEFAULT)
+    }
+
+    pub(super) fn set_current(accent: SystemAccent) {
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(accent);
+    }
 }
 
 /// Starts following accent changes (`NSSystemColorsDidChangeNotification`), once per process:

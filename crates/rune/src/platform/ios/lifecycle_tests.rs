@@ -413,3 +413,200 @@ fn panic_during_active_dispatch_unwinds_guard_so_dealloc_destroy_still_runs() {
     });
     assert_eq!(*ran.borrow(), vec![Event::DisplayLinkTick, Event::Destroy]);
 }
+
+
+#[test]
+fn maps_every_ui_content_size_category_symbolic_and_raw_value_monotonically() {
+    use super::lifecycle::{DEFAULT_TEXT_SCALE, content_size_category_to_text_scale};
+
+    // Every UIContentSizeCategory size from Apple's HIG (body pt size relative to 17 pt Large).
+    let ordered: &[(&str, &str, f64)] = &[
+        ("UIContentSizeCategoryExtraSmall", "UICTContentSizeCategoryXS", 14.0 / 17.0),
+        ("UIContentSizeCategorySmall", "UICTContentSizeCategoryS", 15.0 / 17.0),
+        ("UIContentSizeCategoryMedium", "UICTContentSizeCategoryM", 16.0 / 17.0),
+        ("UIContentSizeCategoryLarge", "UICTContentSizeCategoryL", 17.0 / 17.0),
+        ("UIContentSizeCategoryExtraLarge", "UICTContentSizeCategoryXL", 19.0 / 17.0),
+        ("UIContentSizeCategoryExtraExtraLarge", "UICTContentSizeCategoryXXL", 21.0 / 17.0),
+        ("UIContentSizeCategoryExtraExtraExtraLarge", "UICTContentSizeCategoryXXXL", 23.0 / 17.0),
+        (
+            "UIContentSizeCategoryAccessibilityMedium",
+            "UICTContentSizeCategoryAccessibilityM",
+            28.0 / 17.0,
+        ),
+        (
+            "UIContentSizeCategoryAccessibilityLarge",
+            "UICTContentSizeCategoryAccessibilityL",
+            33.0 / 17.0,
+        ),
+        (
+            "UIContentSizeCategoryAccessibilityExtraLarge",
+            "UICTContentSizeCategoryAccessibilityXL",
+            40.0 / 17.0,
+        ),
+        (
+            "UIContentSizeCategoryAccessibilityExtraExtraLarge",
+            "UICTContentSizeCategoryAccessibilityXXL",
+            47.0 / 17.0,
+        ),
+        (
+            "UIContentSizeCategoryAccessibilityExtraExtraExtraLarge",
+            "UICTContentSizeCategoryAccessibilityXXXL",
+            53.0 / 17.0,
+        ),
+    ];
+
+    assert_eq!(ordered.len(), 12);
+    let mut prev = 0.0_f32;
+    for &(symbolic, raw, expected) in ordered {
+        let sym_scale = content_size_category_to_text_scale(symbolic)
+            .unwrap_or_else(|| panic!("missing mapping for {symbolic}"));
+        let raw_scale = content_size_category_to_text_scale(raw)
+            .unwrap_or_else(|| panic!("missing mapping for {raw}"));
+        assert_eq!(sym_scale.to_bits(), raw_scale.to_bits(), "{symbolic} vs {raw}");
+        assert!(
+            (sym_scale - expected as f32).abs() < 1e-6,
+            "{symbolic}: got {sym_scale}, expected {expected}"
+        );
+        assert!(sym_scale > prev, "{symbolic} ({sym_scale}) must exceed previous ({prev})");
+        prev = sym_scale;
+    }
+
+    assert_eq!(
+        content_size_category_to_text_scale("UIContentSizeCategoryLarge"),
+        Some(DEFAULT_TEXT_SCALE)
+    );
+    assert_eq!(
+        content_size_category_to_text_scale("UICTContentSizeCategoryL"),
+        Some(DEFAULT_TEXT_SCALE)
+    );
+
+    assert_eq!(content_size_category_to_text_scale("UIContentSizeCategoryUnspecified"), None);
+    assert_eq!(content_size_category_to_text_scale("UICTContentSizeCategoryUnspecified"), None);
+    assert_eq!(content_size_category_to_text_scale(""), None);
+    assert_eq!(content_size_category_to_text_scale("UnknownCategory"), None);
+}
+
+#[test]
+fn sanitizes_dynamic_type_text_scale_bounds_and_invalid_values() {
+    use super::lifecycle::{DEFAULT_TEXT_SCALE, sanitize_text_scale};
+
+    assert_eq!(sanitize_text_scale(1.0), 1.0);
+    assert_eq!(sanitize_text_scale(2.35), 2.35);
+    assert_eq!(sanitize_text_scale(0.05), crate::platform::text_scale::MIN);
+    assert_eq!(sanitize_text_scale(20.0), crate::platform::text_scale::MAX);
+    assert_eq!(sanitize_text_scale(0.0), DEFAULT_TEXT_SCALE);
+    assert_eq!(sanitize_text_scale(-1.0), DEFAULT_TEXT_SCALE);
+    assert_eq!(sanitize_text_scale(f32::NAN), DEFAULT_TEXT_SCALE);
+    assert_eq!(sanitize_text_scale(f32::INFINITY), DEFAULT_TEXT_SCALE);
+}
+
+#[test]
+fn decodes_all_observed_uikit_lifecycle_notifications() {
+    use super::lifecycle::{
+        LifecycleNotification, OBSERVED_NOTIFICATIONS, UI_A11Y_REDUCE_MOTION_CHANGED,
+        UI_APP_DID_BECOME_ACTIVE, UI_APP_DID_ENTER_BACKGROUND, UI_APP_DID_RECEIVE_MEMORY_WARNING,
+        UI_APP_WILL_ENTER_FOREGROUND, UI_APP_WILL_RESIGN_ACTIVE, UI_APP_WILL_TERMINATE,
+        UI_CONTENT_SIZE_CATEGORY_CHANGED, notification_from_name,
+    };
+
+    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 8);
+    assert_eq!(
+        notification_from_name(UI_APP_WILL_RESIGN_ACTIVE),
+        Some(LifecycleNotification::WillResignActive)
+    );
+    assert_eq!(
+        notification_from_name(UI_APP_DID_BECOME_ACTIVE),
+        Some(LifecycleNotification::DidBecomeActive)
+    );
+    assert_eq!(
+        notification_from_name(UI_APP_DID_ENTER_BACKGROUND),
+        Some(LifecycleNotification::DidEnterBackground)
+    );
+    assert_eq!(
+        notification_from_name(UI_APP_WILL_ENTER_FOREGROUND),
+        Some(LifecycleNotification::WillEnterForeground)
+    );
+    assert_eq!(
+        notification_from_name(UI_APP_WILL_TERMINATE),
+        Some(LifecycleNotification::WillTerminate)
+    );
+    assert_eq!(
+        notification_from_name(UI_APP_DID_RECEIVE_MEMORY_WARNING),
+        Some(LifecycleNotification::DidReceiveMemoryWarning)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_REDUCE_MOTION_CHANGED),
+        Some(LifecycleNotification::ReduceMotionChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_CONTENT_SIZE_CATEGORY_CHANGED),
+        Some(LifecycleNotification::ContentSizeCategoryChanged)
+    );
+    assert_eq!(notification_from_name("UIDeviceOrientationDidChangeNotification"), None);
+}
+
+#[test]
+fn reduce_motion_and_dynamic_type_propagate_into_cx_and_invalidate_memos() {
+    use super::lifecycle::content_size_category_to_text_scale;
+    use crate::{Cx, El, Env, Runtime, el, memo, text};
+
+    struct Probe {
+        reduced: Rc<Cell<bool>>,
+        scale: Rc<Cell<f32>>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    let reduced = Rc::new(Cell::new(false));
+    let scale = Rc::new(Cell::new(0.0));
+    let memo_builds = Rc::new(Cell::new(0));
+
+    let mut rt = Runtime::new(
+        Probe {
+            reduced: reduced.clone(),
+            scale: scale.clone(),
+            memo_builds: memo_builds.clone(),
+        },
+        |s: &Probe, cx: &mut Cx<Probe>| -> El {
+            let rm = cx.system_reduced_motion();
+            let ts = cx.system_text_scale();
+            s.reduced.set(rm);
+            s.scale.set(ts);
+            let builds = s.memo_builds.clone();
+            el().size(390.0, 844.0).child(memo("ios-prefs", 0u8, move || {
+                builds.set(builds.get() + 1);
+                text(format!("{rm}:{ts:.2}"))
+            }))
+        },
+        (390.0, 844.0),
+        Env::new(true, 3.0),
+    );
+
+    rt.frame(0.0);
+    assert!(!reduced.get());
+    assert_eq!(scale.get(), 1.0);
+    assert_eq!(memo_builds.get(), 1);
+
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    assert!(reduced.get());
+    assert_eq!(memo_builds.get(), 2);
+
+    let ax_large = content_size_category_to_text_scale("UIContentSizeCategoryAccessibilityLarge")
+        .expect("AccessibilityLarge mapped");
+    rt.set_system_text_scale(ax_large);
+    rt.frame(0.0);
+    assert!((scale.get() - (33.0 / 17.0)).abs() < 1e-6);
+    assert_eq!(memo_builds.get(), 3);
+}
+
+#[test]
+fn app_on_memory_warning_builder_registers_hook() {
+    use crate::{App, AppSpec, el};
+
+    let spec = AppSpec::new("Mem", (390.0, 844.0), || 0u32, |_, _| el());
+    let app = App::new(spec).on_memory_warning(|count, _| {
+        *count += 1;
+        false
+    });
+    assert!(app.on_memory_warning.is_some());
+}

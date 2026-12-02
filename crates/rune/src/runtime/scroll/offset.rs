@@ -212,6 +212,62 @@ impl RuntimeCore {
         Some((v, f64::from(list.top + list.pad_top + list.prefix(index) + mid - at).max(0.0)))
     }
 
+    /// Picks the target vertical scroll container for a system "scroll to top" gesture (such as
+    /// tapping the iOS status bar):
+    /// 1. The nearest live, reachable vertical scroll ancestor of the focused element (including
+    ///    the focused element itself) that has room above its current offset (`offset > 0.5`).
+    /// 2. Otherwise, the largest-area live, reachable vertical scroll container currently scrolled
+    ///    down (`offset > 0.5`).
+    fn scroll_to_top_target(&self) -> Option<usize> {
+        let can_scroll_up = |i: usize| -> bool {
+            self.is_scroll_viewport(i, false)
+                && self.scroll.scrolls.get(&self.tree.nodes[i].id)
+                    .is_some_and(|st| st.max > 0.5 && st.offset > 0.5)
+        };
+        if let Some(focused) = self.focused_index()
+            && let Some(i) = std::iter::successors(Some(focused), |&p| self.tree.nodes[p].parent)
+                .find(|&p| can_scroll_up(p))
+        {
+            return Some(i);
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for i in 0..self.tree.nodes.len() {
+            if !can_scroll_up(i) {
+                continue;
+            }
+            let n = &self.tree.nodes[i];
+            let area = n.local.w.max(0.0) * n.local.h.max(0.0);
+            if best.is_none_or(|(_, best_area)| area > best_area) {
+                best = Some((i, area));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Scrolls the focused or primary vertical scroll container to the top (`y = 0.0`), gliding on
+    /// [`crate::tok::motion::GLIDE`] unless reduced motion is active. Returns `true` when a
+    /// container moved or started gliding.
+    pub(crate) fn scroll_to_top(&mut self, app: &mut dyn AppDriver) -> bool {
+        self.step_scroll(0.0);
+        let Some(i) = self.scroll_to_top_target() else {
+            return false;
+        };
+        let key = self.tree.nodes[i].path.clone();
+        self.scroll_to_offsets(
+            app,
+            vec![ScrollRequest {
+                key,
+                x: None,
+                y: Some(0.0),
+                glide: Some(crate::tok::motion::GLIDE),
+                anchor: ScrollAnchor::None,
+                source: crate::ScrollSource::Direct,
+                hand: true,
+            }],
+        );
+        true
+    }
+
     /// The viewport keyed (or pathed) `key`, or the nearest one around it, that scrolls
     /// horizontally (`x`) or vertically (`y`).
     fn scroll_viewport_on(&self, key: &str, x: bool, y: bool) -> Option<usize> {

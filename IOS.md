@@ -9,8 +9,9 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
   - Paced by a main-run-loop `CADisplayLink` (requesting 120 Hz on ProMotion via `CAFrameRateRange` on iOS 15+).
   - Forwards multi-touch `UITouch` streams (`touchesBegan` / `Moved` / `Ended` / `Cancelled`) into `Runtime::touch`.
   - Forwards `safeAreaInsetsDidChange` (`UIEdgeInsets` `top, left, bottom, right` mapped to Rune's `[top, right, bottom, left]`) into `Cx::safe_area()`.
-  - Follows `traitCollectionDidChange:` (`UIUserInterfaceStyle`) into `Cx::system_dark()`.
-  - Observes `UIApplicationDidEnterBackgroundNotification`, `UIApplicationWillEnterForegroundNotification`, and `UIApplicationDidBecomeActiveNotification` so Metal never acquires drawables in the background.
+  - Follows `traitCollectionDidChange:` (`UIUserInterfaceStyle` and `preferredContentSizeCategory`) and `tintColorDidChange` (`UIView.tintColor`) into `Cx::system_dark()`, `Cx::system_text_scale()`, and `Cx::accent()`.
+  - Observes `UIApplication` foreground/background/active/terminate/memory-warning notifications plus `UIAccessibilityReduceMotionStatusDidChangeNotification` and `UIContentSizeCategoryDidChangeNotification`, wiring `App::on_visibility`, `App::on_focus`, `App::on_rest`, `App::on_memory_warning`, `App::on_close`, and `App::on_quit`, trimming caches/atlases on background and memory warnings, and pausing `CADisplayLink` before Metal forbids drawables.
+  - Hosts a transparent `scrollsToTop` sentinel `UIScrollView` so tapping the status bar glides the focused or primary vertical scrollable list back to the top (`Runtime::scroll_to_top`).
 - **State machine (`crates/rune/src/platform/ios/machine.rs`)**:
   - Pure `rune::machine` state machine covering surface attachment, zero-size layout guards, rotation/resize, foreground/background trips, idle `CADisplayLink` pausing (0% CPU at rest), `Attempt`-checked timed wakes over `main_queue::on_main_after`, safe-area/keyboard insets, appearance changes, and touch cancellation.
   - Compiles and runs unit tests on every host target (Windows, Linux, macOS).

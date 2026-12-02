@@ -7,15 +7,16 @@ use std::sync::Arc;
 
 use crate::app::{App, RuntimeConfig, Shared};
 use crate::compose::Compositor;
+use crate::el::Tx;
 use crate::platform::embed::{EmbedFrame, LayerHost};
 use crate::runtime::Waker;
 use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
-use crate::{ColorScheme, Haptic, KeyModifierState, Mods, PhysicalInput, TouchPhase};
-
-use super::keys::MappedKey;
+use crate::{ColorScheme, Haptic, KeyModifierState, Mods, PhysicalInput, SystemAccent, TouchPhase};
 
 use super::edit_actions::EditAction;
+use super::keys::MappedKey;
+use super::lifecycle;
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
@@ -44,8 +45,19 @@ pub(super) trait IosApp {
     fn detach_layer(&mut self);
     fn resize(&mut self, viewport: (f32, f32), scale: f32);
     fn set_dark(&mut self, dark: bool);
+    fn set_accent(&mut self, accent: SystemAccent);
+    fn set_reduced_motion(&mut self, reduced: bool);
+    fn set_text_scale(&mut self, scale: f32);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
+    fn set_visible(&mut self, visible: bool);
+    fn set_active(&mut self, active: bool);
+    /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
+    /// true). Returns `true` when the runtime is stale and should redraw once visible.
+    fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool;
+    /// Scrolls the focused or primary vertical scrollable container to the top.
+    fn scroll_to_top(&mut self) -> bool;
+    fn will_terminate(&mut self);
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64);
     fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool);
     fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState);
@@ -72,10 +84,18 @@ pub(super) struct BoxedApp<S: 'static> {
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
     on_ready: Option<crate::app::OnWindow>,
+    on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
+    on_close: Option<fn(&mut S, &mut Tx)>,
+    on_quit: Option<fn(&mut S, &mut Tx)>,
     handle: WindowHandle,
     announced: bool,
     ready_notified: bool,
+    terminated: bool,
     system_dark: bool,
+    accent: SystemAccent,
+    reduced_motion: bool,
+    text_scale: f32,
     safe_area: [f32; 4],
     keyboard_inset: f32,
 }
@@ -87,6 +107,10 @@ impl<S: 'static> BoxedApp<S> {
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
         let on_ready = app.on_ready.take();
+        let on_rest = app.on_rest;
+        let on_memory_warning = app.on_memory_warning;
+        let on_close = app.on_close;
+        let on_quit = app.on_quit;
         let (spec, state, shared, runtime_config) = app.into_parts(None);
         Box::new(Self {
             pending: Some(PendingApp {
@@ -101,10 +125,18 @@ impl<S: 'static> BoxedApp<S> {
             on_window,
             on_window_released,
             on_ready,
+            on_rest,
+            on_memory_warning,
+            on_close,
+            on_quit,
             handle: WindowHandle::new("main"),
             announced: false,
             ready_notified: false,
+            terminated: false,
             system_dark: true,
+            accent: SystemAccent::DEFAULT,
+            reduced_motion: false,
+            text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
         })
@@ -113,9 +145,13 @@ impl<S: 'static> BoxedApp<S> {
     fn apply_env(&mut self, scale: f32) {
         let dark = effective_dark(self.color_scheme, self.system_dark);
         self.handle.set_non_winit_scale(Some(f64::from(scale)));
+        crate::platform::accent::set_ios_accent(self.accent);
         if let Some(host) = &mut self.host {
             let rt = host.runtime_mut();
             rt.set_system_dark(dark);
+            rt.set_system_accent(self.accent);
+            rt.set_system_reduced_motion(self.reduced_motion);
+            rt.set_system_text_scale(self.text_scale);
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
         }
@@ -232,6 +268,29 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
     }
 
+    fn set_accent(&mut self, accent: SystemAccent) {
+        self.accent = accent;
+        crate::platform::accent::set_ios_accent(accent);
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_accent(accent);
+        }
+    }
+
+    fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_reduced_motion(reduced);
+        }
+    }
+
+    fn set_text_scale(&mut self, scale: f32) {
+        let clean = lifecycle::sanitize_text_scale(scale);
+        self.text_scale = clean;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_text_scale(clean);
+        }
+    }
+
     fn set_safe_area(&mut self, insets: [f32; 4]) {
         self.safe_area = insets;
         if let Some(host) = &mut self.host {
@@ -243,6 +302,56 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.keyboard_inset = points;
         if let Some(host) = &mut self.host {
             host.runtime_mut().set_keyboard_inset(points);
+        }
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        self.shared.set_visible(visible);
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_live_visible(visible);
+        }
+    }
+
+    fn set_active(&mut self, active: bool) {
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().window_focus(active);
+        }
+    }
+
+    fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool {
+        let Some(host) = &mut self.host else {
+            return false;
+        };
+        host.trim_memory(all);
+        if let Some(on_rest) = self.on_rest {
+            let _ = host.runtime_mut().update_if(|s, tx| on_rest(s, tx));
+        }
+        if memory_warning
+            && let Some(on_memory_warning) = self.on_memory_warning
+        {
+            let _ = host.runtime_mut().update_if(|s, tx| on_memory_warning(s, tx));
+        }
+        host.runtime().stale()
+    }
+
+    fn scroll_to_top(&mut self) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|host| host.runtime_mut().scroll_to_top())
+    }
+
+    fn will_terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        if let Some(host) = &mut self.host {
+            if let Some(on_close) = self.on_close {
+                host.runtime_mut().update(|s, tx| on_close(s, tx));
+            }
+            if let Some(on_quit) = self.on_quit {
+                host.runtime_mut().update(|s, tx| on_quit(s, tx));
+            }
         }
     }
 
@@ -342,6 +451,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn shutdown(&mut self) {
+        self.will_terminate();
         self.detach_layer();
         self.ready_notified = false;
         self.handle.set_ready(false);

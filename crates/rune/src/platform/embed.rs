@@ -153,6 +153,8 @@ struct LayerHostCore {
     clock: FrameClock,
     suspended: bool,
     surface_health: EmbedSurfaceHealth,
+    #[cfg(target_os = "ios")]
+    last_system_text_scale: f32,
 }
 
 impl LayerHostCore {
@@ -183,6 +185,8 @@ impl LayerHostCore {
             clock: FrameClock::new(now),
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             surface_health: EmbedSurfaceHealth::default(),
+            #[cfg(target_os = "ios")]
+            last_system_text_scale: crate::platform::text_scale::DEFAULT,
         };
         Ok((core, size, scale, now))
     }
@@ -432,7 +436,11 @@ impl<S: 'static> LayerHost<S> {
         #[cfg(target_os = "ios")]
         {
             rt.set_touch_controls(true);
-            rt.set_system_text_scale(crate::platform::text_scale::current());
+            let text_scale = crate::platform::text_scale::current();
+            core.last_system_text_scale = text_scale;
+            rt.set_system_text_scale(text_scale);
+            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+            rt.set_system_accent(crate::system_accent());
             crate::platform::text_scale::follow_waker(text_scale_wake);
         }
         core.configure_runtime(rt.core_mut(), now);
@@ -457,7 +465,11 @@ impl<S: 'static> LayerHost<S> {
         let text_scale_wake = wake.clone();
         let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
         rt.set_touch_controls(true);
-        rt.set_system_text_scale(crate::platform::text_scale::current());
+        let text_scale = crate::platform::text_scale::current();
+        core.last_system_text_scale = text_scale;
+        rt.set_system_text_scale(text_scale);
+        rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+        rt.set_system_accent(crate::system_accent());
         crate::platform::text_scale::follow_waker(text_scale_wake);
         core.configure_runtime(rt.core_mut(), now);
         Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
@@ -617,11 +629,39 @@ impl<S: 'static> LayerHost<S> {
         self.core.resize(self.rt.core_mut(), viewport, scale);
     }
 
+    /// Releases cached glyph layouts, dormant scene slots, spare buffers, image atlas pages
+    /// (when `all` is true), and GPU scratch/staging allocations.
+    ///
+    /// Safe to call while backgrounded or in response to an OS memory warning
+    /// (`UIApplicationDidReceiveMemoryWarningNotification` on iOS). Never acquires a swapchain
+    /// drawable or blocks on the GPU.
+    pub fn trim_memory(&mut self, all: bool) {
+        let rt = self.rt.core_mut();
+        if all {
+            rt.drop_images();
+            if !rt.live_visible() {
+                rt.drop_hidden_masks();
+            }
+        }
+        rt.rest();
+        self.core.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        if all {
+            rune_gpu::health::poll(&self.core.gpu.device, wgpu::PollType::Poll).ok();
+            self.core.renderer.trim_uploads();
+        }
+    }
+
     /// Steps animations and layout to `Instant::now()` and presents one frame, following the
     /// shared `frame::host_step` order. Returns `drew: false` when suspended or detached.
     pub fn frame(&mut self) -> EmbedFrame {
         #[cfg(target_os = "ios")]
-        self.rt.set_system_text_scale(crate::platform::text_scale::cached());
+        {
+            let cached = crate::platform::text_scale::cached();
+            if cached.to_bits() != self.core.last_system_text_scale.to_bits() {
+                self.core.last_system_text_scale = cached;
+                self.rt.set_system_text_scale(cached);
+            }
+        }
         let _ = self.receive_clipboard();
         let out: EmbedFrame = embed_frame::run_embed_frame(self).into();
         self.flush_clipboard();

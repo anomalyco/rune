@@ -59,6 +59,11 @@ public final class RuneViewController: UIViewController {
         handle.pause()
     }
 
+    public override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        handle.memoryWarning()
+    }
+
     private func installKeyboardObservers() {
         let center = NotificationCenter.default
         let changeObserver = center.addObserver(

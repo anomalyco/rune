@@ -14,6 +14,8 @@ void rune_ios_view_wake(void *view);
 void rune_ios_view_pause(void *view);
 void rune_ios_view_resume(void *view);
 void rune_ios_view_set_keyboard_inset(void *view, float points);
+void rune_ios_view_memory_warning(void *view);
+void rune_ios_view_scroll_to_top(void *view);
 void rune_ios_view_destroy(void *view);
 
 #ifdef __cplusplus
