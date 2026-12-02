@@ -369,6 +369,7 @@ impl Host {
             app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.turn_scope,
         );
         let on_open_args = app.on_open_args.take();
+        let on_spotlight_open = app.on_spotlight_open.take();
         let on_geometry = app.on_window_geometry;
         let crate::window::placement::AppPlacement {
             on_placement,
@@ -421,7 +422,7 @@ impl Host {
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
         let typed = Box::new(TypedWindowApp {
-            rt, shared, comp, on_frame_drawn, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_geometry, on_placement, turn_scope,
+            rt, shared, comp, on_frame_drawn, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,

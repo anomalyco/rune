@@ -109,6 +109,7 @@ pub struct App<S: 'static> {
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
+    pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) single_instance_dbus: bool,
     pub(crate) shared: Arc<Shared<S>>,
@@ -227,6 +228,7 @@ impl<S: 'static> App<S> {
             on_open_url: None,
             on_open_files: None,
             on_open_args: None,
+            on_spotlight_open: None,
             single_instance_dbus: true,
             shared,
             #[cfg(not(target_arch = "wasm32"))]
