@@ -3,7 +3,7 @@
 
 use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead};
 
-use super::{FocusAsk, FullScreenRequest, SelectRequest, Shell};
+use super::{FocusAsk, FullScreenRequest, SelectRequest, Shell, SubtreeCaptureRequest};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TraceCalls {
@@ -64,6 +64,8 @@ pub(crate) struct TxCold {
     pub(crate) clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) frame_captures: Vec<crate::frame::capture::CaptureRequest>,
     pub(crate) pick_reads: Vec<PickRead>,
+    /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
+    pub(crate) subtree_captures: Vec<SubtreeCaptureRequest>,
     pub(crate) clear_secret: bool,
     /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
     pub(crate) urgent_frame: bool,
@@ -193,6 +195,7 @@ impl TxCold {
         for (stack, ink) in one.live_growth { self.grow_live(stack, ink); }
         self.tail_rooms.extend(one.tail_rooms);
         self.pick_reads.extend(one.pick_reads);
+        self.subtree_captures.extend(one.subtree_captures);
         self.paste |= one.paste;
         if one.primary_selection.is_some() { self.primary_selection = one.primary_selection; }
         self.clipboard_reads.extend(one.clipboard_reads);

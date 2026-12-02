@@ -795,6 +795,22 @@ impl super::OverlayCore {
         if presented {
             self.meter.presented();
             self.note_presented(submitted);
+            if app.rt().has_pending_subtree_captures() {
+                let rt = app.rt_mut();
+                let requests = rt.take_subtree_captures();
+                if let Some(cpu) = self.cpu.as_mut() {
+                    for (id, key) in requests {
+                        let res = cpu.engine.painter.capture_subtree_core(rt, &key);
+                        rt.resolve_subtree_capture(id, res);
+                    }
+                } else {
+                    for (id, key) in requests {
+                        let res = rt.capture_subtree_pixels_core(&key);
+                        rt.resolve_subtree_capture(id, res);
+                    }
+                }
+                self.dirty = true;
+            }
         }
         self.dirty = false;
         self.idle = super::frame::idle_after(app.rt(), animating, None);

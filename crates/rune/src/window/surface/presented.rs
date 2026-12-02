@@ -45,6 +45,7 @@ impl Presented {
         moving: bool, next_tick: Option<crate::time::Instant>, rests: bool, composed: bool) -> bool {
         let idle = !(moving || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some()
             || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures()
             || super::pacing::timer_wants_frame_core(rt, next_tick));
         if idle && rests { Self::record_core(this, rt, config, composed) } else { *this = None }
         idle
@@ -88,6 +89,7 @@ impl Presented {
         next_tick: Option<crate::time::Instant>) -> bool {
         !animating && !rt.has_pending_input() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && rt.host.window_frame.is_none()
             && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
             && !super::pacing::timer_wants_frame_core(rt, next_tick) && self.same_core(rt, config)
     }
 

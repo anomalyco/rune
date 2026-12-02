@@ -161,6 +161,8 @@ pub(crate) struct HostState {
     pub(in crate::runtime) next_file_dialog: u64,
     /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
     pub(crate) frame_captures: crate::frame::capture::CaptureQueue,
+    /// `Tx::capture_subtree` pending requests and callbacks.
+    pub(crate) subtree_captures: crate::runtime::subtree_capture::SubtreeCaptures,
     /// `Tx::announce`'s last words, for the accessibility tree's live region.
     pub(crate) announcement: crate::a11y::Announcement,
     /// `Tx::haptic` requests waiting for `Runtime::take_haptics`.
@@ -277,6 +279,7 @@ impl HostState {
             file_dialog_answers: Vec::new(),
             next_file_dialog: 0,
             frame_captures: Default::default(),
+            subtree_captures: Default::default(),
             announcement: Default::default(),
             haptics: Default::default(),
             a11y: None,

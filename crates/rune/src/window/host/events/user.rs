@@ -47,6 +47,7 @@ impl Host {
         match event {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
+                super::super::render::poll_subtree_captures(self);
                 self.drain(event_loop, true);
             }
             WakeEvent::DisplayTick(_) => {

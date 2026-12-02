@@ -58,6 +58,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) dissolve: bool,
     pub(super) additive_parent: bool,
     pub(super) is_flight: bool,
+    pub(super) allow_cache: bool,
     pub(super) own_turn: Option<f32>,
     pub(super) node_turn: Option<&'a Turn>,
     pub(super) next: Option<usize>,
@@ -178,6 +179,7 @@ impl RuntimeCore {
     pub(super) fn reopen_raised_layers(
         &mut self,
         node_parent: Option<usize>,
+        stop_at: Option<usize>,
         pinh: &mut Inh,
         pcold: &mut InhCold,
         layers: &mut Vec<(usize, usize, usize)>,
@@ -198,6 +200,7 @@ impl RuntimeCore {
         let mut parent = node_parent;
         while let Some(p) = parent {
             chain.push(p);
+            if stop_at == Some(p) { break; }
             parent = self.tree.nodes[p].parent;
         }
         for &p in chain.iter().rev() {
@@ -263,12 +266,12 @@ impl RuntimeCore {
         let NodeLayers {
             i, s, now, p, pinh, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
             effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
-            additive_parent, is_flight, own_turn, node_turn, next, scale_motion, vp,
+            additive_parent, is_flight, allow_cache, own_turn, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             layers, active_cache,
         } = node;
         let n = &self.tree.nodes[i];
-        if n.vis_flags.cache() && self.paint.cache_live_scratch[i]
+        if allow_cache && n.vis_flags.cache() && self.paint.cache_live_scratch[i]
             && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
         {
             entry.phase = RasterPhase::Live;
@@ -280,7 +283,7 @@ impl RuntimeCore {
         // live until it rests instead of trusting a partial content hash or allocating a
         // new raster on each commit. Live-only transforms still composite the old raster.
         let mut committed_scale_moving = false;
-        if n.vis_flags.cache() && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
+        if allow_cache && n.vis_flags.cache() && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
             && entry.commit_gen != self.commit.commit_gen()
         {
             if let Some(target) = scale_target {
@@ -292,7 +295,7 @@ impl RuntimeCore {
                 self.paint.scale_frame = Some(frame);
             }
         }
-        if n.vis_flags.cache() && active_cache.is_none() && !is_flight && !skip_paint && !self.paint.cache_live_scratch[i]
+        if allow_cache && n.vis_flags.cache() && active_cache.is_none() && !is_flight && !skip_paint && !self.paint.cache_live_scratch[i]
             && !committed_scale_moving && own_turn.is_none()
             && effective_opacity > 0.001 && w > 0.0 && h > 0.0
         {
