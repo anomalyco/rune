@@ -110,14 +110,30 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
-    assert!(
-        rune_manifest.contains(r#"png = ["rune-image/png", "dep:image", "dep:png"]"#),
-        "rune must forward png feature to rune-image/png and optional wasm32 image/png"
-    );
+    let png_feature = feature_list(&rune_manifest, "png").expect("rune manifest must declare a png feature");
+    for forwarded in ["rune-image/png", "rune-text/png", "dep:image", "dep:png"] {
+        assert!(
+            png_feature.contains(&forwarded),
+            "rune png feature must forward {forwarded}, got {png_feature:?}"
+        );
+    }
     assert!(
         rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
         "rune wasm32 png dependency must be optional"
     );
+}
+
+fn feature_list<'a>(manifest: &'a str, feature: &str) -> Option<Vec<&'a str>> {
+    manifest.lines().find_map(|line| {
+        let entries = line.strip_prefix(feature)?.strip_prefix(" = [")?.strip_suffix(']')?;
+        Some(
+            entries
+                .split(',')
+                .map(|entry| entry.trim().trim_matches('"'))
+                .filter(|entry| !entry.is_empty())
+                .collect(),
+        )
+    })
 }
 
 fn riff_webp_test(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
