@@ -356,6 +356,7 @@ pub use platform::macos::panel_bridge as macos_panel_bridge;
 pub use platform::preferences::Appearance;
 pub use platform::preferences::SystemContrast;
 pub use platform::preferences::last_appearance;
+pub use platform::preferences::leave_preferences_to_app;
 pub use platform::scroll_bars::ScrollBars;
 #[doc(hidden)]
 pub use platform::scroll_bars::current_runtime_id;

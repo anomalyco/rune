@@ -212,7 +212,7 @@ mod dbus {
         let watch = Watch { namespace: namespace.to_owned(), key: key.to_owned(), on_change, last: None };
         dispatch.send(Dispatch::Add(id, watch)).ok();
         reads_channel().0.try_send((namespace.to_owned(), key.to_owned())).ok();
-        crate::platform::portal_appearance::begin();
+        crate::platform::portal_appearance::begin_for_desktop_setting();
         id
     }
 

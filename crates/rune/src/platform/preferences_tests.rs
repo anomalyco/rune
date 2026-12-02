@@ -326,3 +326,110 @@ fn linux_dark_resolution_honors_cli_override_then_desktop_then_dark_default() {
     assert!(!resolve_linux_dark(None, Some(false)));
     assert!(resolve_linux_dark(None, None));
 }
+
+#[test]
+fn leave_preferences_to_app_skips_cached_pref_readers_and_stays_unstarted() {
+    let _: fn() = crate::leave_preferences_to_app;
+
+    static MOTION: CachedReducedMotion = CachedReducedMotion::new();
+    static DOUBLE_CLICK: CachedDoubleClick = CachedDoubleClick::new();
+    static CONTRAST: CachedPref<bool> = CachedPref::new(false);
+    static DARK: CachedPref<Option<bool>> = CachedPref::new(None);
+    static TEXT_SCALE: CachedPref<u32> = CachedPref::new(crate::platform::text_scale::DEFAULT.to_bits());
+    static BLINK: CachedPref<(Option<bool>, Option<u32>)> = CachedPref::new((None, None));
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    {
+        let _leave = test_overrides::set_left_to_app(true);
+        assert!(left_to_app());
+        assert!(!MOTION.get_or_init(|| { CALLS.fetch_add(1, Ordering::SeqCst); true }));
+        assert_eq!(DOUBLE_CLICK.get_or_init(|| { CALLS.fetch_add(1, Ordering::SeqCst); Some(1200) }), DEFAULT_DOUBLE_CLICK_SECS);
+        assert!(!CONTRAST.get_or_init_with("rune-increased-contrast", CachedPref::<bool>::FIRST_ANSWER, || { CALLS.fetch_add(1, Ordering::SeqCst); true }, || {}));
+        assert_eq!(DARK.get_or_init_with("rune-color-scheme", CachedPref::<Option<bool>>::FIRST_ANSWER, || { CALLS.fetch_add(1, Ordering::SeqCst); Some(false) }, || {}), None);
+        assert_eq!(
+            f32::from_bits(TEXT_SCALE.get_or_init_with("rune-text-scale", CachedPref::<u32>::FIRST_ANSWER, || { CALLS.fetch_add(1, Ordering::SeqCst); 1.5_f32.to_bits() }, || {})),
+            1.0,
+        );
+        assert_eq!(
+            BLINK.get_or_init_with("rune-caret-blink", CachedPref::<(Option<bool>, Option<u32>)>::FIRST_ANSWER, || { CALLS.fetch_add(1, Ordering::SeqCst); (Some(false), Some(800)) }, || {}),
+            (None, None),
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0, "no reader thread may spawn while left to app");
+        assert!(MOTION.is_unstarted());
+        assert!(DOUBLE_CLICK.is_unstarted());
+        assert!(CONTRAST.is_unstarted());
+        assert!(DARK.is_unstarted());
+        assert!(TEXT_SCALE.is_unstarted());
+        assert!(BLINK.is_unstarted());
+    }
+
+    // Dropping the scoped override restores normal off-thread reading.
+    assert!(!left_to_app());
+    let _ = MOTION.get_or_init(|| { CALLS.fetch_add(1, Ordering::SeqCst); true });
+    MOTION.wait_ready();
+    assert!(!MOTION.is_unstarted());
+    assert!(MOTION.get_or_init(|| false));
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cx_reduced_motion_still_overrides_per_view_when_preferences_left_to_app() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        override_rm: bool,
+        seen: Rc<Cell<bool>>,
+    }
+
+    let _leave = test_overrides::set_left_to_app(true);
+    let seen = Rc::new(Cell::new(false));
+    let mut rt = crate::Runtime::new(
+        State { override_rm: false, seen: seen.clone() },
+        |s: &State, cx: &mut crate::Cx<State>| -> crate::El {
+            cx.reduced_motion(s.override_rm);
+            s.seen.set(cx.is_reduced_motion());
+            crate::el().size(120.0, 40.0)
+        },
+        (120.0, 40.0),
+        crate::Env::new(true, 1.0),
+    );
+
+    rt.frame(0.0);
+    assert!(!seen.get());
+    assert!(!rt.core().reduced_motion);
+
+    rt.update(|s, _| s.override_rm = true);
+    rt.frame(0.016);
+    assert!(seen.get(), "Cx::reduced_motion(true) must override per view");
+    assert!(rt.core().reduced_motion);
+
+    rt.update(|s, _| s.override_rm = false);
+    rt.frame(0.016);
+    assert!(!seen.get(), "Cx::reduced_motion(false) must restore motion");
+    assert!(!rt.core().reduced_motion);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_preference_readers_return_defaults_without_io_when_left_to_app() {
+    let _leave = test_overrides::set_left_to_app(true);
+    assert_eq!(dark(), None);
+    assert!(!reduced_motion());
+    assert!(!increased_contrast_with(false));
+    assert_eq!(double_click_interval(), DEFAULT_DOUBLE_CLICK_SECS);
+    assert_eq!(crate::platform::text_scale::current(), crate::platform::text_scale::DEFAULT);
+    assert_eq!(
+        crate::platform::caret_blink::current(),
+        Some(crate::platform::caret_blink::CaretBlinkTiming::DEFAULT),
+    );
+    assert!(!read_reduced_motion_fallback());
+    assert_eq!(read_double_click_fallback(), None);
+    assert!(!read_increased_contrast_fallback());
+    assert_eq!(crate::platform::linux_color_scheme::read_color_scheme_fallback(), None);
+    assert_eq!(crate::platform::text_scale::read_linux_fallback(), None);
+    assert_eq!(
+        crate::platform::caret_blink::read_linux_fallback(),
+        crate::platform::caret_blink::LinuxBlinkRaw::default(),
+    );
+}

@@ -218,6 +218,9 @@ pub(crate) fn current() -> Option<CaretBlinkTiming> {
 /// is disabled.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_linux_fallback() -> LinuxBlinkRaw {
+    if super::preferences::left_to_app() {
+        return LinuxBlinkRaw::default();
+    }
     if super::preferences::is_kde_desktop()
         && let Some(ms) = super::preferences::read_kdeglobals().as_deref().and_then(parse_kdeglobals_cursor_blink_ms)
     {

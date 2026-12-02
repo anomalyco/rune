@@ -188,6 +188,9 @@ fn read_gtk_settings_ini_dark() -> Option<bool> {
 /// Called at most once per process, on a background worker thread; never spawns a subprocess.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_color_scheme_fallback() -> Option<bool> {
+    if crate::platform::preferences::left_to_app() {
+        return None;
+    }
     resolve_color_scheme_fallback(
         crate::platform::preferences::is_kde_desktop(),
         || crate::platform::preferences::read_kdeglobals().as_deref().and_then(parse_kdeglobals_dark),

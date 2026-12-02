@@ -4,6 +4,40 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(any(test, target_os = "linux"))]
+static LEAVE_TO_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells Rune to leave desktop appearance and accessibility preferences to the app instead of
+/// reading them from the desktop environment. Call once at startup, before `App::run` or the
+/// first window or overlay.
+///
+/// On Linux without `dbus`, Rune spawns no preference-reader threads and never loads
+/// `libgio-2.0.so.0` (GSettings); `dark()` stays unknown (`None`), `Cx::system_reduced_motion()`
+/// and `Cx::system_increased_contrast()` stay `false`, `Cx::system_text_scale()` stays `1.0`,
+/// the double-click interval stays `0.5` s, and caret blink stays `0.5` s on / `0.5` s off.
+///
+/// On Linux with `dbus`, this also skips starting the XDG Settings portal worker at launch (no
+/// D-Bus session connection and no GSettings fallback); the worker starts lazily only if the app
+/// explicitly calls [`desktop_setting`](crate::desktop_setting), and then only reads and forwards
+/// those app-watched keys without reading Rune's own preference keys or running fallbacks.
+///
+/// Per-view overrides such as [`Cx::reduced_motion`](crate::Cx::reduced_motion) continue to work
+/// as usual. On non-Linux platforms this is a safe no-op.
+pub fn leave_preferences_to_app() {
+    #[cfg(any(test, target_os = "linux"))]
+    LEAVE_TO_APP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the app called [`leave_preferences_to_app`] (or set the thread-local test override).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn left_to_app() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::left_to_app() {
+        return v;
+    }
+    LEAVE_TO_APP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn reduced_motion() -> bool {
     use objc2::{class, msg_send};
@@ -49,6 +83,9 @@ static FALLBACK_WINDOWS: std::sync::Mutex<Vec<std::sync::Weak<winit::window::Win
 /// non-default value after launch already fell back to the default.
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
 pub(crate) fn follow_fallback(window: &std::sync::Arc<winit::window::Window>) {
+    if left_to_app() {
+        return;
+    }
     let mut windows = FALLBACK_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
     windows.retain(|w| w.strong_count() > 0);
     windows.push(std::sync::Arc::downgrade(window));
@@ -155,6 +192,9 @@ impl<T: Copy + Eq + Send + Sync + 'static> CachedPref<T> {
         read: impl FnOnce() -> T + Send + 'static,
         on_late: impl FnOnce() + Send + 'static,
     ) -> T {
+        if left_to_app() {
+            return self.default;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match *state {
             CacheState::Ready { value, .. } => return value,
@@ -205,6 +245,11 @@ impl<T: Copy + Eq + Send + Sync + 'static> CachedPref<T> {
     }
 
     #[cfg(test)]
+    pub(super) fn is_unstarted(&self) -> bool {
+        matches!(*self.state.lock().unwrap_or_else(|e| e.into_inner()), CacheState::Unstarted)
+    }
+
+    #[cfg(test)]
     pub(super) fn wait_ready(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !matches!(*state, CacheState::Ready { .. }) {
@@ -246,6 +291,11 @@ impl CachedReducedMotion {
         on_late: impl FnOnce() + Send + 'static,
     ) -> bool {
         self.0.get_or_init_with("rune-reduced-motion", wait, read, on_late)
+    }
+
+    #[cfg(test)]
+    fn is_unstarted(&self) -> bool {
+        self.0.is_unstarted()
     }
 
     #[cfg(test)]
@@ -299,6 +349,11 @@ impl CachedDoubleClick {
             on_late,
         );
         f64::from(ms) / 1000.0
+    }
+
+    #[cfg(test)]
+    fn is_unstarted(&self) -> bool {
+        self.0.is_unstarted()
     }
 
     #[cfg(test)]
@@ -366,6 +421,9 @@ pub(super) fn read_kdeglobals() -> Option<String> {
 /// on a background worker thread.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_reduced_motion_fallback() -> bool {
+    if left_to_app() {
+        return false;
+    }
     // KDE exposes animation duration in kdeglobals; zero disables animation.
     if is_kde_desktop()
         && let Some(contents) = read_kdeglobals()
@@ -383,6 +441,9 @@ pub(crate) fn read_reduced_motion_fallback() -> bool {
 /// `dbus` feature. Called at most once per process, on a background worker thread.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_double_click_fallback() -> Option<u32> {
+    if left_to_app() {
+        return None;
+    }
     resolve_double_click_fallback(
         is_kde_desktop(),
         || read_kdeglobals().as_deref().and_then(parse_kdeglobals_double_click_ms),
@@ -398,6 +459,9 @@ pub(super) unsafe fn with_gsettings<T>(
     key: &std::ffi::CStr,
     read: impl FnOnce(&libloading::Library, *mut std::ffi::c_void, *const std::ffi::c_char) -> Option<T>,
 ) -> Option<T> {
+    if left_to_app() {
+        return None;
+    }
     use std::ffi::{c_char, c_void};
     type Ptr = *mut c_void;
     // SAFETY: signatures match GIO/GLib's public C API; every reference is released while
@@ -468,6 +532,9 @@ unsafe fn gnome_high_contrast() -> Option<bool> {
 /// most once per process, on a background worker thread.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_increased_contrast_fallback() -> bool {
+    if left_to_app() {
+        return false;
+    }
     // Optional GNOME GSettings, with schema lookup before constructing settings (missing
     // schemas otherwise abort GLib). No subprocess or required GNOME dependency.
     // SAFETY: `gnome_high_contrast` dynamically resolves GIO symbols, checks every pointer for
@@ -779,11 +846,13 @@ pub(crate) mod test_overrides {
         static CONTRAST: Cell<Option<Option<SystemContrast>>> = const { Cell::new(None) };
         static INCREASED_CONTRAST: Cell<Option<bool>> = const { Cell::new(None) };
         static REDUCED_TRANSPARENCY: Cell<Option<bool>> = const { Cell::new(None) };
+        static LEFT_TO_APP: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     pub(super) fn contrast() -> Option<Option<SystemContrast>> { CONTRAST.with(Cell::get) }
     pub(super) fn increased_contrast() -> Option<bool> { INCREASED_CONTRAST.with(Cell::get) }
     pub(super) fn reduced_transparency() -> Option<bool> { REDUCED_TRANSPARENCY.with(Cell::get) }
+    pub(super) fn left_to_app() -> Option<bool> { LEFT_TO_APP.with(Cell::get) }
 
     pub(crate) struct Guard {
         prev_contrast: Option<Option<SystemContrast>>,
@@ -816,6 +885,21 @@ pub(crate) mod test_overrides {
     pub(crate) fn set_reduced_transparency(reduced: bool) -> ReducedTransparencyGuard {
         let prev = REDUCED_TRANSPARENCY.with(|c| c.replace(Some(reduced)));
         ReducedTransparencyGuard { prev }
+    }
+
+    pub(crate) struct LeftToAppGuard {
+        prev: Option<bool>,
+    }
+
+    impl Drop for LeftToAppGuard {
+        fn drop(&mut self) {
+            LEFT_TO_APP.with(|c| c.set(self.prev));
+        }
+    }
+
+    pub(crate) fn set_left_to_app(leave: bool) -> LeftToAppGuard {
+        let prev = LEFT_TO_APP.with(|c| c.replace(Some(leave)));
+        LeftToAppGuard { prev }
     }
 }
 
