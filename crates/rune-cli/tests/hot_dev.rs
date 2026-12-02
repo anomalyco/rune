@@ -675,6 +675,63 @@ fn child_guard_spawn_interactive_stops_and_reaps_cleanly() {
     assert!(quick_guard.id().is_none());
 }
 
+#[test]
+fn classify_change_patches_value_only_consts_and_setup_but_restarts_cross_file_layouts() {
+    use rune_cli::dev::hot::{ChangeDecision, classify_change};
+    use rune_cli::watch::Snapshot;
+
+    let globs = vec!["src/**/*.rs".to_string()];
+    let theme_before = "pub const ACCENT: &str = \"#1264A3\"; pub const PAD: f32 = 12.0; pub const ACCENT_HEX: u32 = 0x1264A3; pub const MAX_ITEMS: usize = 8;";
+    let view_rs = "fn setup(s: &mut State, _w: Waker) { s.pad = crate::theme::PAD; } fn view() -> u32 { crate::theme::ACCENT_HEX }";
+    let state_rs = "pub struct State { pub pad: f32, pub items: [u8; crate::theme::MAX_ITEMS] }";
+
+    let mut before = Snapshot::new();
+    before.insert("app/src/theme.rs".into(), theme_before.as_bytes().to_vec());
+    before.insert("app/src/view.rs".into(), view_rs.as_bytes().to_vec());
+    before.insert("app/src/state.rs".into(), state_rs.as_bytes().to_vec());
+
+    // Value-only edits to &str, f32, and pub u32 (unused in layouts) hot-patch.
+    let mut after_theme = before.clone();
+    after_theme.insert(
+        "app/src/theme.rs".into(),
+        theme_before
+            .replace("#1264A3", "#E04F5F")
+            .replace("12.0", "16.0")
+            .replace("0x1264A3", "0xFF5500")
+            .into_bytes(),
+    );
+    assert_eq!(
+        classify_change("app", &globs, &before, &after_theme),
+        Some(ChangeDecision::Patch {
+            files: vec!["app/src/theme.rs".to_string()],
+        })
+    );
+
+    // Editing setup() body hot-patches.
+    let mut after_setup = before.clone();
+    after_setup.insert(
+        "app/src/view.rs".into(),
+        view_rs.replace("s.pad = crate::theme::PAD;", "s.pad = crate::theme::PAD + 4.0;").into_bytes(),
+    );
+    assert_eq!(
+        classify_change("app", &globs, &before, &after_setup),
+        Some(ChangeDecision::Patch {
+            files: vec!["app/src/view.rs".to_string()],
+        })
+    );
+
+    // Editing a pub usize const used in another file's array length triggers a restart.
+    let mut after_layout_const = before.clone();
+    after_layout_const.insert(
+        "app/src/theme.rs".into(),
+        theme_before.replace("= 8;", "= 16;").into_bytes(),
+    );
+    assert!(matches!(
+        classify_change("app", &globs, &before, &after_layout_const),
+        Some(ChangeDecision::Restart { .. })
+    ));
+}
+
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {

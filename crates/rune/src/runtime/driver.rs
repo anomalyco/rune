@@ -72,6 +72,10 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx);
     fn has_on_popup_menu(&self) -> bool;
     fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx);
+    #[cfg(feature = "hot")]
+    fn has_hot_setup(&self) -> bool;
+    #[cfg(feature = "hot")]
+    fn run_hot_setup(&mut self);
     fn playground(&self) -> Option<&dyn PlaygroundDriver>;
     fn playground_mut(&mut self) -> Option<&mut dyn PlaygroundDriver>;
     fn playground_apply(&mut self, clock: f64) -> bool;
@@ -90,6 +94,8 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    #[cfg(feature = "hot")]
+    pub(crate) setup: Option<(fn(&mut S, super::Waker), super::Waker)>,
     pub(crate) playground: Option<Box<crate::playground::Live<S>>>,
 }
 
@@ -105,6 +111,8 @@ impl<S: 'static> RuntimeHooks<S> {
             on_ime: None,
             on_field_menu: None,
             on_popup_menu: None,
+            #[cfg(feature = "hot")]
+            setup: None,
             playground: None,
         }
     }
@@ -281,6 +289,18 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx) {
         if let Some(f) = self.hooks.on_popup_menu {
             app_call!(f, self.state, req, tx);
+        }
+    }
+
+    #[cfg(feature = "hot")]
+    fn has_hot_setup(&self) -> bool {
+        self.hooks.setup.is_some()
+    }
+
+    #[cfg(feature = "hot")]
+    fn run_hot_setup(&mut self) {
+        if let Some((f, waker)) = &self.hooks.setup {
+            crate::hot::patched_or_original!("setup", *f, self.state, waker.clone());
         }
     }
 

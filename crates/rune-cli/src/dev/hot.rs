@@ -119,6 +119,9 @@ pub fn classify_change(
         });
     }
 
+    // Decode and syntax-check every modified file first so a mid-save syntax error in one file
+    // always reports WaitForSyntax rather than degrading crate-wide const checks on another file.
+    let mut parsed_edits = Vec::with_capacity(diff.modified.len());
     for key in &diff.modified {
         let old_bytes = before.get(key).map(Vec::as_slice).unwrap_or(&[]);
         let new_bytes = after.get(key).map(Vec::as_slice).unwrap_or(&[]);
@@ -129,7 +132,37 @@ pub fn classify_change(
                 reason: format!("non-UTF-8 edit in {key}"),
             });
         };
-        match guard::check_edit(old_src, new_src) {
+        if let Err(err) = guard::contract(new_src) {
+            return Some(ChangeDecision::WaitForSyntax {
+                file: key.clone(),
+                error: err.to_string(),
+            });
+        }
+        if let Err(err) = guard::contract(old_src) {
+            return Some(ChangeDecision::WaitForSyntax {
+                file: key.clone(),
+                error: err.to_string(),
+            });
+        }
+        parsed_edits.push((key, old_src, new_src));
+    }
+
+    for (key, old_src, new_src) in &parsed_edits {
+        let mut other_sources = Vec::new();
+        for (other_key, bytes) in before {
+            if other_key != *key
+                && other_key.ends_with(".rs")
+                && let Ok(src) = std::str::from_utf8(bytes)
+            {
+                other_sources.push(src);
+            }
+        }
+        for (other_key, _, other_new) in &parsed_edits {
+            if other_key != key {
+                other_sources.push(*other_new);
+            }
+        }
+        match guard::check_edit_in_crate(old_src, new_src, other_sources) {
             GuardOutcome::Compatible => {}
             GuardOutcome::RestartNeeded => {
                 return Some(ChangeDecision::Restart {
@@ -140,7 +173,7 @@ pub fn classify_change(
             }
             GuardOutcome::SyntaxError(err) => {
                 return Some(ChangeDecision::WaitForSyntax {
-                    file: key.clone(),
+                    file: (*key).clone(),
                     error: err,
                 });
             }

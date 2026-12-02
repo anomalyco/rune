@@ -4818,11 +4818,16 @@ Source edits here are relayed to the build Mac as before.
 ### Compatible edits and restart boundaries
 
 The launcher validates Rust syntax, then copies compatible edits into a private compiler
-mirror. It accepts function-body changes in Settings' `main.rs`, in free functions and in
-methods of inherent impls (`impl S { ... }`). Use stable keys to preserve node identity.
+mirror. It accepts function-body changes in free functions (excluding `main`) and methods of
+inherent impls (`impl S { ... }`), as well as value-only edits to `const` items (primitives,
+`&str`, fixed arrays, slices, tuples, and literal values in pure value constructors such as colors
+and text styles) when the constant is not used in a layout, type, array length, const generic,
+enum discriminant, `const fn`, `static`, startup code, or non-safe macro. Use stable keys to
+preserve node identity.
 
 **Restart needed** is printed before publishing changes to state/type declarations,
-function signatures, imports, constants, const-fn bodies, impl headers, trait impl methods, startup code, dependencies,
+function signatures, imports, statics, layout-determining or type/visibility-changed constants,
+const-fn bodies, impl headers, trait impl methods, startup code, dependencies,
 assets or framework code. This catches same-size field/type changes too; `size_of`
 alone cannot. Syntax errors stay outside the mirror until fixed. Stop and rerun the
 command after an incompatible change (`--local` and `scripts/rune-hot` rebuild and relaunch
@@ -4837,13 +4842,16 @@ locals can reset after any patch; use them only for disposable caches. Do not re
 view-owned trait objects in app state. Rune replaces its event-handler trait objects
 at the patch boundary. Arbitrary cached vtables, background callbacks and initializer
 edits do not hot-reload. Use this launcher, not raw `dx serve`, to keep the source guard.
-`poll` and `on_key` go through the patch table each call, like the view. `setup` runs once
-at startup, so edits to it, and to helpers only it calls, take effect after a restart.
+`poll` and `on_key` go through the patch table each call, like the view. `setup`
+(`AppSpec::setup` and `OverlaySpec::setup`) also re-runs through the patch table after each
+live edit before the view recommits (with the window's `TextSystem` lent and font-family
+updates applied), so theme, font, and setup edits take effect without a restart; guard any
+one-time startup work with a flag on app state.
 
 If a patched view panics, in any window or overlay, Rune logs it and renders the
 original startup view against the retained state, discarding the failed view's context
-changes and memo cache. A panicking patched `poll` or `on_key` falls back to the startup
-callback the same way, keeping whatever it changed before the panic. A later patch is
+changes and memo cache. A panicking patched `setup`, `poll` or `on_key` falls back to the
+startup callback the same way, keeping whatever it changed before the panic. A later patch is
 still attempted. Handler-closure panics are not caught; neither are panics in the
 original fallbacks. This recovery requires Rust's unwinding panic mode and does
 not undo interior-mutability side effects performed by a view before it panics.

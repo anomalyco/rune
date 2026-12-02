@@ -1126,10 +1126,13 @@ class Restart(Exception):
     """A local run's edit needs a new build."""
 
 
-def guarded(guard, before, after, name, local):
+def guarded(guard, before, after, name, local, crate_dir=None):
     """True when the guard accepts the edit. A refused declaration change relaunches a local run;
     a syntax error (exit 2) waits for the next save."""
-    code = subprocess.run([str(guard), str(before), str(after)]).returncode
+    cmd = [str(guard), str(before), str(after)]
+    if crate_dir is not None:
+        cmd.extend(["--crate-dir", str(crate_dir), "--edited", str(before)])
+    code = subprocess.run(cmd).returncode
     if code == 3:
         print(f"rune-dev: restart needed (guard): {name}" + ("" if local else "; rerun rune-dev to apply it"), flush=True)
         if local:
@@ -1260,9 +1263,10 @@ def run(args, handoff=None):
                     if opts.local:
                         raise Restart()
                     return
+                crate_dir = (mirror / crate) if crate else (mirror / "examples" / opts.example)
                 for p in changed:
                     candidate.write_bytes(current[p])
-                    if not guarded(guard, mirror / p, candidate, p, opts.local):
+                    if not guarded(guard, mirror / p, candidate, p, opts.local, crate_dir=crate_dir):
                         return
                 # All files validated from immutable bytes before publishing any of them.
                 for p in changed:

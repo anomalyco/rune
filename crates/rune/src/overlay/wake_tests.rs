@@ -288,6 +288,41 @@ fn a_live_edit_patch_wakes_a_hidden_overlay_and_its_next_frame_rebuilds_the_view
     assert_eq!(BUILDS.get(), built + 1, "that frame rebuilds the memo with the patched code");
 }
 
+#[cfg(feature = "hot")]
+#[test]
+fn a_live_edit_patch_reruns_overlay_setup_before_rebuilding_the_view() {
+    #[derive(Default)]
+    struct State { setups: usize, seen_in_view: std::cell::Cell<usize> }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.seen_in_view.set(s.setups);
+        crate::el().size(10.0, 10.0)
+    }
+    crate::hot::enable_for_tests();
+    let app = AppSpec::new("hot-overlay-setup", (30.0, 20.0), State::default, view);
+    let configured = OverlaySpec::new("hot-overlay-setup", app.size, view)
+        .options(Default::default())
+        .setup(|s, _| s.setups += 1);
+    let (mut overlay, _) = Overlay::new(configured, State::default(), &app);
+    overlay.rt.wall_start = None;
+    overlay.connect(Arc::new(|| {}), Arc::new(|| {}), Arc::new(|| {}), Rc::default());
+    let hub: &'static crate::hot::Hub = Box::leak(Box::default());
+    overlay.rt.frame.hot_mut().expect("connect attaches overlay to live edits").move_to(hub);
+    assert_eq!(overlay.rt.state.setups, 1, "setup runs once on connect");
+
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.advance();
+    assert_eq!(overlay.rt.state.setups, 1);
+    assert_eq!(overlay.rt.state.seen_in_view.get(), 1);
+
+    hub.patched();
+    overlay.advance();
+    assert_eq!(overlay.rt.state.setups, 2, "hot patch re-runs overlay setup");
+    assert_eq!(overlay.rt.state.seen_in_view.get(), 2, "overlay view sees updated setup state");
+
+    overlay.advance();
+    assert_eq!(overlay.rt.state.setups, 2, "later frames do not re-run overlay setup");
+}
+
 #[test]
 fn overlay_setup_runs_once_with_a_waker_that_redraws_the_overlay() {
     use std::sync::atomic::AtomicUsize;
