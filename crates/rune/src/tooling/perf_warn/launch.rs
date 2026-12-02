@@ -107,6 +107,13 @@ pub(crate) fn report(setup: f64, init: f64, view: f64, total: f64) -> Option<Str
     ))
 }
 
+/// [`process_age`] in a browser: how long the page has existed, from the start of its navigation,
+/// the time spent fetching and compiling the module included.
+#[cfg(target_arch = "wasm32")]
+pub fn process_age() -> Option<std::time::Duration> {
+    Some(crate::time::page_age())
+}
+
 /// How long this process has run, from the system's record of its start: with [marks](crate::marks),
 /// what places a launch's steps from the process's start, the time before `main` included.
 #[cfg(not(target_arch = "wasm32"))]
