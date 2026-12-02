@@ -383,6 +383,10 @@ impl Host {
         let _ = self.app.rt_mut().take_hold_frame();
         let shown = self.shown_win().is_some();
         let stale_before = self.app.rt().needs_commit();
+        #[cfg(target_os = "linux")]
+        if self.app.rt().edit.primary.wanted {
+            self.app.driver(|rt, app| rt.serve_primary(app));
+        }
         let clipboard = self.clipboard.receive_core(self.app.rt_mut());
         let answered = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut());
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
