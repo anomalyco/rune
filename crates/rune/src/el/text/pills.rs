@@ -175,6 +175,7 @@ impl El {
     pub(crate) fn sync_input_rich(&mut self) {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
         t.cold.rich_style = Some(inp.rich_style);
+        t.cold.code_block_style = inp.code_block_style;
         if inp.edit.is_plain()
             && inp.decorations.is_empty()
             && inp.decoration_strikes.is_empty()

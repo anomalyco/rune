@@ -266,6 +266,7 @@ pub(crate) struct TextCold {
     pub(crate) text_stroke: Option<TextStroke>,
     /// Glyph drop shadows drawn behind stroke and fills (`El::text_shadow`).
     pub(crate) text_shadows: Vec<TextShadow>,
+    pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) secure_revealed: bool,
 }
 
@@ -307,6 +308,7 @@ impl Empty for TextCold {
         rich_style: None,
         text_stroke: None,
         text_shadows: Vec::new(),
+        code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         secure_revealed: false,
     };
 }
@@ -378,6 +380,7 @@ impl TextSpec {
             content: &self.content,
             spans: &self.spans,
             blocks: &self.cold.blocks,
+            code_block: self.cold.code_block_style.layout(),
             pills: &self.cold.pills,
             span_boxes: &self.cold.span_boxes,
             inline_boxes: &self.cold.inline_boxes,
@@ -531,7 +534,7 @@ impl TextSpec {
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
-            && (self.by_line || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n'))
+            && (self.by_line || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 
     /// Zeroizes the shown string (spare capacity included) and shows `content` instead.

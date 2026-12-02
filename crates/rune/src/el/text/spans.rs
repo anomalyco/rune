@@ -237,4 +237,45 @@ impl El {
         }
         self
     }
+    fn update_code_block_style(mut self, f: impl FnOnce(crate::edit::CodeBlockStyle) -> crate::edit::CodeBlockStyle) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.code_block_style = f(inp.code_block_style);
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            t.cold.code_block_style = f(t.cold.code_block_style);
+        }
+        self
+    }
+    /// Set the [`CodeBlockStyle`](crate::CodeBlockStyle) (gutter line numbers, inner padding,
+    /// outer vertical spacing, and gutter colours) for [`Block::Code`](crate::Block::Code) runs
+    /// inside a rich [`text_input`].
+    pub fn code_block_style(self, style: crate::edit::CodeBlockStyle) -> Self {
+        self.update_code_block_style(|_| style)
+    }
+    /// Show 1-based right-aligned monospace line numbers in a left gutter inside every
+    /// [`Block::Code`](crate::Block::Code) run on a rich [`text_input`], shifting code text,
+    /// caret, selection, and hit-testing cleanly past the gutter.
+    pub fn code_line_numbers(self, on: bool) -> Self {
+        self.update_code_block_style(|s| s.line_numbers(on))
+    }
+    /// Inner horizontal (`pad_x`) and vertical (`pad_y`) padding in points inside each
+    /// [`Block::Code`](crate::Block::Code) background rectangle on a rich [`text_input`].
+    pub fn code_padding(self, pad_x: f32, pad_y: f32) -> Self {
+        self.update_code_block_style(|s| s.padding(pad_x, pad_y))
+    }
+    /// Outer vertical spacing (margin) in points above and below each contiguous
+    /// [`Block::Code`](crate::Block::Code) block on a rich [`text_input`].
+    pub fn code_spacing(self, margin_y: f32) -> Self {
+        self.update_code_block_style(|s| s.spacing(margin_y))
+    }
+    /// Set the colour of [`Block::Code`](crate::Block::Code) gutter line numbers when
+    /// [`El::code_line_numbers`] is enabled.
+    pub fn code_line_number_color(self, color: Color) -> Self {
+        self.update_code_block_style(|s| s.line_number_color(color))
+    }
+    /// Set the colour of the 1 pt vertical gutter divider between [`Block::Code`](crate::Block::Code)
+    /// line numbers and code text. Pass [`Color::TRANSPARENT`] to hide the divider.
+    pub fn code_gutter_divider(self, color: Color) -> Self {
+        self.update_code_block_style(|s| s.gutter_divider(color))
+    }
 }

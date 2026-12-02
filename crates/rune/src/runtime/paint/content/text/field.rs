@@ -36,7 +36,14 @@ impl RuntimeCore {
             } else {
                 (spec.cold.text_indent * s).clamp(-1e7, 1e7).round() * tk
             };
-            let pl_indent = spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti;
+            let code_layout = spec.cold.code_block_style.layout();
+            let pl_code = spec.cold.blocks.first() == Some(&crate::edit::Block::Code);
+            let pl_indent = if pl_code {
+                let digits = if code_layout.line_numbers { crate::text::code_run_digits(&spec.cold.blocks, 0) } else { 0 };
+                code_layout.line_geometry(spec.style.size, s, digits).text_x * tk + ti
+            } else {
+                spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti
+            };
             // A one-line field's placeholder stays on its line, cut by the field's clip, as its
             // text does; a multi-line field's wraps at its width.
             let wrap = (!inp.single_line).then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
@@ -64,7 +71,8 @@ impl RuntimeCore {
                 clip
             };
             let pl_h = crate::text::spec_height(&pl, pl_style, s, spec.exact_lines) * tk;
-            let pl_origin = [pl_x, text_y(spec, y0 - off[1], y1 - off[1], pl_h)];
+            let pl_vgap = if pl_code { (code_layout.margin_y_px(s) + code_layout.layout_pad_y_px(s)) * tk } else { 0.0 };
+            let pl_origin = [pl_x, text_y(spec, y0 - off[1], y1 - off[1], pl_h) + pl_vgap];
             let pl_r_origin = if scale_motion == ScaleMotion::Still { pl_origin } else { [0.0, 0.0] };
             self.paint.glyph_scratch.clear();
             self.text.set_glyph_inks(inp.placeholder_color, &[]);

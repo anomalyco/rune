@@ -123,6 +123,12 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.rich_style(style));
             self
         }
+        pub fn code_block_style(mut self, style: rune::CodeBlockStyle) -> Self { self.edits.visual(move |e| e.code_block_style(style)); self }
+        pub fn code_line_numbers(mut self, on: bool) -> Self { self.edits.visual(move |e| e.code_line_numbers(on)); self }
+        pub fn code_padding(mut self, pad_x: f32, pad_y: f32) -> Self { self.edits.visual(move |e| e.code_padding(pad_x, pad_y)); self }
+        pub fn code_spacing(mut self, margin_y: f32) -> Self { self.edits.visual(move |e| e.code_spacing(margin_y)); self }
+        pub fn code_line_number_color(mut self, color: Color) -> Self { self.edits.visual(move |e| e.code_line_number_color(color)); self }
+        pub fn code_gutter_divider(mut self, color: Color) -> Self { self.edits.visual(move |e| e.code_gutter_divider(color)); self }
         /// See [`El::line_fill`](rune::El::line_fill).
         pub fn line_fill(mut self, fill: rune::LineFill) -> Self {
             self.edits.visual(move |e| e.line_fill(fill));

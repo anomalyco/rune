@@ -52,6 +52,7 @@ mod reveal_chain;
 mod reveal_fps;
 mod reveal_phase;
 mod rich_blocks;
+mod rich_code_block;
 mod scroll_carried;
 mod scroll_children;
 mod scroll_growth;

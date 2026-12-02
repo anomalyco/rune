@@ -143,8 +143,13 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         }
         let isolates: Box<[(u32, u32)]> = spec.pills.iter().filter(|p| inside(p, a, b)).map(|p| (p.start - a as u32, p.end - a as u32)).collect();
         let flow = forced.or_else(|| flow_of(words, &isolates)).unwrap_or(last_flow);
+        let blk = spec.blocks.get(k).copied().unwrap_or(Block::Paragraph);
         let mut h = hash::KeyHasher::default();
-        (words, style_key, flow == Flow::Rtl, spec.blocks.get(k).copied().unwrap_or(Block::Paragraph)).hash(&mut h);
+        (words, style_key, flow == Flow::Rtl, blk).hash(&mut h);
+        if blk == Block::Code && !spec.code_block.is_default() {
+            let digits = if spec.code_block.line_numbers { crate::code_run_digits(spec.blocks, k) } else { 0 };
+            (spec.code_block.pad_x_bits(), spec.code_block.line_numbers, digits).hash(&mut h);
+        }
         hash_layout_spans(layout_spans, a, b, &isolates, disjoint_spans, &mut h);
         for p in pills_in(spec.pills, a, b, &isolates) {
             hash::hash_pill_layout(&p, &mut h);
