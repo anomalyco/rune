@@ -510,3 +510,130 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
         assert!(!super::key_modifier_state(&st, masks).xkb_meta());
     }
 }
+
+#[test]
+fn a_keyboard_surface_reuses_the_compiled_keymap_until_the_seat_sends_another() {
+    use xkbcommon::xkb;
+
+    const SHIFT: u32 = 1 << 0;
+    const MOD3: u32 = 1 << 5;
+    const MOD4: u32 = 1 << 6;
+
+    let keymap_src = |ad01_syms: &str, extra_symbols: &str| {
+        format!(
+            r#"xkb_keymap {{
+                xkb_keycodes "test" {{
+                    minimum = 8;
+                    maximum = 255;
+                    <LFSH> = 50;
+                    <CAPS> = 66;
+                    <LALT> = 64;
+                    <LWIN> = 133;
+                    <AD01> = 24;
+                }};
+                xkb_types "test" {{
+                    virtual_modifiers Alt, Super, Hyper, Meta;
+                    type "ONE_LEVEL" {{
+                        modifiers = none;
+                        level_name[Level1] = "Any";
+                    }};
+                    type "ALPHABETIC" {{
+                        modifiers = Shift;
+                        map[Shift] = Level2;
+                        level_name[Level1] = "Base";
+                        level_name[Level2] = "Caps";
+                    }};
+                }};
+                xkb_compat "test" {{
+                    virtual_modifiers Alt, Super, Hyper, Meta;
+                    interpret Alt_L+AnyOf(all) {{ virtualModifier = Alt; action = SetMods(modifiers=modMapMods); }};
+                    interpret Super_L+AnyOf(all) {{ virtualModifier = Super; action = SetMods(modifiers=modMapMods); }};
+                    interpret Hyper_L+AnyOf(all) {{ virtualModifier = Hyper; action = SetMods(modifiers=modMapMods); }};
+                    interpret Meta_L+AnyOf(all) {{ virtualModifier = Meta; action = SetMods(modifiers=modMapMods); }};
+                }};
+                xkb_symbols "test" {{
+                    key <LFSH> {{ [ Shift_L ] }};
+                    key <LALT> {{ [ Alt_L ] }};
+                    key <LWIN> {{ [ Super_L ] }};
+                    key <AD01> {{ type = "ALPHABETIC", [ {ad01_syms} ] }};
+                    modifier_map Shift {{ <LFSH> }};
+                    modifier_map Mod1 {{ <LALT> }};
+                    modifier_map Mod4 {{ <LWIN> }};
+                    {extra_symbols}
+                }};
+            }};"#
+        )
+    };
+
+    let us = keymap_src("q, Q", "");
+    let azerty = keymap_src(
+        "a, A",
+        r#"
+            key <CAPS> { [ Hyper_L ] };
+            modifier_map Mod3 { <CAPS> };
+        "#,
+    );
+    let key_ad01 = xkb::Keycode::new(24);
+
+    super::keymap::clear_cache_for_test();
+    assert_eq!(super::keymap::compilations_for_test(), 0);
+
+    // Same seat payload twice compiles once and hands back the same xkb_keymap handle.
+    let first = super::keymap::compile_keymap(us.clone()).expect("first us keymap");
+    let second = super::keymap::compile_keymap(us.clone()).expect("cached us keymap");
+    assert_eq!(super::keymap::compilations_for_test(), 1, "second surface must reuse cached keymap");
+    assert_eq!(first.keymap.get_raw_ptr(), second.keymap.get_raw_ptr());
+    assert!(first.mod_masks.super_active(MOD4));
+    assert!(!first.mod_masks.hyper_active(MOD3));
+
+    // Each surface still keeps an independent xkb::State over the shared xkb::Keymap.
+    let mut state_a = xkb::State::new(&first.keymap);
+    let state_b = xkb::State::new(&second.keymap);
+    state_a.update_mask(SHIFT, 0, 0, 0, 0, 0);
+    assert_eq!(state_a.key_get_one_sym(key_ad01).raw(), 'Q' as u32);
+    assert_eq!(state_b.key_get_one_sym(key_ad01).raw(), 'q' as u32);
+
+    // An uncompilable payload returns None and leaves the cached entry intact.
+    assert!(super::keymap::compile_keymap("not a valid xkb keymap".to_owned()).is_none());
+    assert_eq!(super::keymap::compilations_for_test(), 2);
+    let after_bad = super::keymap::compile_keymap(us.clone()).expect("preserved us keymap");
+    assert_eq!(super::keymap::compilations_for_test(), 2, "failed compile must not evict cached keymap");
+    assert_eq!(after_bad.keymap.get_raw_ptr(), first.keymap.get_raw_ptr());
+
+    // A layout change compiles the new payload, replaces the entry, updates modifier masks,
+    // and produces the new layout's keysym. Keep `first` alive so the allocator cannot reuse
+    // its address for `next`.
+    let next = super::keymap::compile_keymap(azerty.clone()).expect("azerty keymap");
+    assert_eq!(super::keymap::compilations_for_test(), 3);
+    assert_ne!(next.keymap.get_raw_ptr(), first.keymap.get_raw_ptr());
+    assert!(next.mod_masks.hyper_active(MOD3), "new keymap must refresh cached modifier masks");
+    let next_state = xkb::State::new(&next.keymap);
+    assert_eq!(next_state.key_get_one_sym(key_ad01).raw(), 'a' as u32);
+
+    let next_cached = super::keymap::compile_keymap(azerty.clone()).expect("cached azerty keymap");
+    assert_eq!(super::keymap::compilations_for_test(), 3);
+    assert_eq!(next_cached.keymap.get_raw_ptr(), next.keymap.get_raw_ptr());
+
+    // Cache is thread-local (libxkbcommon refcounts are not atomic), so another thread's
+    // compilations do not touch this thread's cache or counter.
+    let us_other = us.clone();
+    std::thread::spawn(move || {
+        super::keymap::clear_cache_for_test();
+        let compiled = super::keymap::compile_keymap(us_other).expect("worker keymap");
+        assert_eq!(super::keymap::compilations_for_test(), 1);
+        let st = xkb::State::new(&compiled.keymap);
+        assert_eq!(st.key_get_one_sym(key_ad01).raw(), 'q' as u32);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(super::keymap::compilations_for_test(), 3);
+
+    drop(state_a);
+    drop(state_b);
+    drop(first);
+    drop(second);
+    drop(after_bad);
+    drop(next_state);
+    drop(next);
+    drop(next_cached);
+}

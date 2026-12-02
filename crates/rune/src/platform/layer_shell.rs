@@ -36,6 +36,7 @@ mod compose;
 mod dead;
 mod devices;
 mod globals;
+mod keymap;
 mod outside;
 mod role;
 mod surface;

@@ -218,10 +218,9 @@ impl Dispatch<WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::Keymap { format: wayland_client::WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
                 if let Some(map) = read_keymap_fd(fd, size) {
-                    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-                    state.xkb = xkb::Keymap::new_from_string(&context, map, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS).map(|map| {
-                        state.xkb_mod_masks = crate::input::xkb_mods::resolve_keymap_masks(&map);
-                        let mut xkb_state = xkb::State::new(&map);
+                    state.xkb = keymap::compile_keymap(map).map(|compiled| {
+                        state.xkb_mod_masks = compiled.mod_masks;
+                        let mut xkb_state = xkb::State::new(&compiled.keymap);
                         if let Some(m) = state.mod_state {
                             xkb_state.update_mask(m.depressed, m.latched, m.locked, 0, 0, m.group);
                         }
