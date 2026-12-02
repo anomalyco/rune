@@ -65,6 +65,7 @@ impl TextEdit {
             self.marks.clear();
             self.blocks.clear();
             self.soft_breaks.clear();
+            self.concealed.clear();
             self.typing = Typing::Inherited;
             self.cancel_composition();
         } else if let Group::Unrecorded = self.group {
@@ -136,7 +137,13 @@ impl TextEdit {
             Masking::Hidden { multiline: false } => {
                 self.text[..Self::clamp_char_boundary(&self.text, byte)].chars().count() * '•'.len_utf8()
             }
-            Masking::Plain | Masking::Shown => byte.min(self.text.len()),
+            Masking::Plain | Masking::Shown => {
+                if self.has_concealed() {
+                    self.concealed_model_to_display(byte)
+                } else {
+                    byte.min(self.text.len())
+                }
+            }
         }
     }
 
@@ -147,7 +154,13 @@ impl TextEdit {
             Masking::Hidden { multiline: false } => {
                 self.text.char_indices().nth(byte / '•'.len_utf8()).map_or(self.text.len(), |(i, _)| i)
             }
-            Masking::Plain | Masking::Shown => byte.min(self.text.len()),
+            Masking::Plain | Masking::Shown => {
+                if self.has_concealed() {
+                    self.concealed_display_to_model(byte)
+                } else {
+                    byte.min(self.text.len())
+                }
+            }
         }
     }
 

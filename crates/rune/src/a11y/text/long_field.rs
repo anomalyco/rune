@@ -164,9 +164,10 @@ impl RuntimeCore {
         let preedit_info = input.edit.preedit().map(|(p, cur)| {
             let r = input.edit.range();
             let caret_in_pre = cur.map_or(p.len(), |(_, b)| b.min(p.len()));
-            (r.0, r.1, p.len(), caret_in_pre)
+            (input.edit.display_preedit_start(), input.edit.display_index(r.1), p.len(), caret_in_pre)
         });
-        let model_text = input.edit.text.as_str();
+        let concealed_plain = input.edit.has_concealed().then(|| input.edit.display_plain());
+        let model_text = concealed_plain.as_deref().unwrap_or(input.edit.text.as_str());
         let model_len = model_text.len();
         let map_disp = |d: usize, is_end: bool| -> usize {
             let Some((sel_a, sel_b, p_len, _)) = preedit_info else {

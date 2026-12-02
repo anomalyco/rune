@@ -1,0 +1,270 @@
+use std::hash::{Hash, Hasher};
+
+use super::*;
+
+fn key(k: Key) -> KeyEvent {
+    KeyEvent { key: k, mods: Mods::default() }
+}
+
+fn key_shift(k: Key) -> KeyEvent {
+    KeyEvent { key: k, mods: Mods { shift: true, ..Mods::default() } }
+}
+
+fn key_word(k: Key) -> KeyEvent {
+    let mods = if cfg!(target_os = "macos") {
+        Mods { alt: true, ..Mods::default() }
+    } else {
+        Mods { ctrl: true, ..Mods::default() }
+    };
+    KeyEvent { key: k, mods }
+}
+
+fn hash_of<T: Hash>(v: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+#[test]
+fn identity_map_fast_path_has_no_spans() {
+    let e = TextEdit::new("plain text");
+    let map = e.display_map();
+    assert!(map.is_identity());
+    assert!(map.spans().is_empty());
+    assert_eq!(map.model_len(), 10);
+    assert_eq!(map.display_len(), 10);
+    for i in 0..=10 {
+        assert_eq!(map.model_to_display(i), i);
+        assert_eq!(map.display_to_model(i), i);
+        assert_eq!(e.display_index(i), i);
+        assert_eq!(e.model_index(i), i);
+    }
+}
+
+#[test]
+fn canonicalize_sorts_merges_and_clamps_utf8_boundaries() {
+    // "hé🙂**ok**" => h(0..1), é(1..3), 🙂(3..7), **(7..9), ok(9..11), **(11..13)
+    let mut e = TextEdit::new("hé🙂**ok**");
+    // Out-of-order, mid-UTF-8, touching, overlapping, inverted, past-end.
+    e.set_concealed([11..99, 8..9, 7..8, 5..5, 6..2, 2..4]);
+    // 2..4 clamps via floor_char_boundary to 1..3 ("é"); 7..8 + 8..9 merge to 7..9; 11..99 clamps to 11..13.
+    assert_eq!(e.concealed(), &[1..3, 7..9, 11..13]);
+    assert_eq!(e.display().0, "h🙂ok");
+
+    let map = e.display_map();
+    assert_eq!(map.display_len(), "h🙂ok".len());
+    for d in 0..=map.display_len() {
+        let m_end = map.display_to_model(d);
+        let m_start = map.display_to_model_start(d);
+        assert_eq!(map.model_to_display(m_end), d, "trailing round-trip at d={d}");
+        assert_eq!(map.model_to_display(m_start), d, "leading round-trip at d={d}");
+        assert_eq!(e.model_index(d), m_end);
+        assert_eq!(e.model_index_start(d), m_start);
+    }
+    for m in 0..=e.text.len() {
+        assert_eq!(e.display_index(m), map.model_to_display(m));
+    }
+}
+
+#[test]
+fn display_map_round_trip_start_middle_end_of_line() {
+    let text = "**bold** and ~~strike~~";
+    // Conceal all four syntax markers: 0..2, 6..8, 13..15, 21..23.
+    let e = TextEdit::new(text).with_concealed([0..2, 6..8, 13..15, 21..23]);
+    let (shown, pre) = e.display();
+    assert_eq!(shown, "bold and strike");
+    assert_eq!(pre, None);
+
+    let map = e.display_map();
+    assert_eq!(map.spans().len(), 4);
+    // Start of line (d = 0): trailing edge is 2 (before b), leading edge is 0.
+    assert_eq!(map.display_to_model(0), 2);
+    assert_eq!(map.display_to_model_start(0), 0);
+    // After "bold" (d = 4): trailing edge is 8 (after closing **), leading edge is 6.
+    assert_eq!(map.display_to_model(4), 8);
+    assert_eq!(map.display_to_model_start(4), 6);
+    // End of line (d = 15): trailing edge is 23 (after closing ~~), leading edge is 21.
+    assert_eq!(map.display_to_model(15), 23);
+    assert_eq!(map.display_to_model_start(15), 21);
+
+    for d in 0..=shown.len() {
+        assert_eq!(map.model_to_display(map.display_to_model(d)), d);
+        assert_eq!(map.model_to_display(map.display_to_model_start(d)), d);
+    }
+}
+
+#[test]
+fn display_map_supports_non_empty_replacement_spans() {
+    // Anticipates #1080: model "a\\x00b" (6 bytes) -> display "aNULb" (5 bytes).
+    let map = DisplayMap::from_replacements(6, &[(1..5, 3)]);
+    assert_eq!(map.model_len(), 6);
+    assert_eq!(map.display_len(), 5);
+    assert_eq!(map.model_to_display(0), 0);
+    assert_eq!(map.model_to_display(1), 1);
+    assert_eq!(map.model_to_display(3), 1);
+    assert_eq!(map.model_to_display_end(3), 4);
+    assert_eq!(map.model_to_display(5), 4);
+    assert_eq!(map.model_to_display(6), 5);
+    assert_eq!(map.display_to_model(0), 0);
+    assert_eq!(map.display_to_model(1), 1);
+    assert_eq!(map.display_to_model(2), 5);
+    assert_eq!(map.display_to_model_start(2), 1);
+    assert_eq!(map.display_to_model(4), 5);
+    assert_eq!(map.display_to_model(5), 6);
+}
+
+#[test]
+fn caret_steps_cleanly_over_concealed_ranges_in_one_step() {
+    let mut e = TextEdit::new("a**b**c").with_concealed([1..3, 4..6]);
+    assert_eq!(e.display().0, "abc");
+    e.set_caret(0);
+
+    // Forward: 3 visible chars => 3 Right steps, never trapped inside concealed bytes.
+    let mut fwd = vec![e.focus];
+    for _ in 0..4 {
+        e.key(&key(Key::Right), None);
+        fwd.push(e.focus);
+    }
+    assert_eq!(fwd, vec![0, 3, 6, 7, 7]);
+
+    // Backward: exact mirror path.
+    let mut back = vec![e.focus];
+    for _ in 0..4 {
+        e.key(&key(Key::Left), None);
+        back.push(e.focus);
+    }
+    assert_eq!(back, vec![7, 6, 3, 0, 0]);
+}
+
+#[test]
+fn caret_at_leading_and_trailing_concealed_syntax_and_typing() {
+    let mut e = TextEdit::new("**bold**").with_concealed([0..2, 6..8]);
+    e.set_caret(0);
+    // Step across the 4 visible letters of "bold": lands at 8 (after closing **).
+    for _ in 0..4 {
+        e.key(&key(Key::Right), None);
+    }
+    assert_eq!(e.focus, 8);
+    // Typing at line end lands outside the closing **.
+    e.key(&key(Key::Text("!".into())), None);
+    assert_eq!(e.text, "**bold**!");
+    assert_eq!(e.concealed(), &[0..2, 6..8]);
+    assert_eq!(e.display().0, "bold!");
+
+    // Programmatic caret inside concealed range snaps out.
+    e.set_caret(1);
+    assert!(e.focus == 0 || e.focus == 2);
+}
+
+#[test]
+fn word_motion_and_home_end_skip_concealed_ranges() {
+    let mut e = TextEdit::new("hello **world** today").with_concealed([6..8, 13..15]);
+    assert_eq!(e.display().0, "hello world today");
+    e.set_caret(0);
+
+    // WordRight skips hidden ** punctuation.
+    e.key(&key_word(Key::Right), None);
+    let after_first = e.focus;
+    assert!(after_first == 5 || after_first == 8, "got {after_first}");
+    e.key(&key_word(Key::Right), None);
+    assert!(e.focus == 15 || e.focus == 16, "got {}", e.focus);
+    // End of line.
+    let mut e2 = TextEdit::new("### Heading").with_concealed([0..4]);
+    e2.set_line_home_end(true);
+    e2.set_caret(11);
+    e2.key(&key(Key::Home), None);
+    assert_eq!(e2.focus, 4);
+    e2.key(&key(Key::Text("My ".into())), None);
+    assert_eq!(e2.text, "### My Heading");
+}
+
+#[test]
+fn backspace_and_delete_at_concealed_boundaries_are_atomic_and_undoable() {
+    let mut e = TextEdit::new("a**b**c").with_concealed([1..3, 4..6]);
+    // Caret right after first concealed ** (byte 3): Backspace deletes 1..3 whole.
+    e.set_caret(3);
+    e.key(&key(Key::Backspace), None);
+    assert_eq!(e.text, "ab**c");
+    assert_eq!(e.focus, 1);
+    // Undo restores the deleted **.
+    e.undo();
+    assert_eq!(e.text, "a**b**c");
+
+    // Caret right before concealed ** (byte 1): Delete deletes 1..3 whole.
+    e.set_concealed([1..3, 4..6]);
+    e.set_caret(1);
+    e.key(&key(Key::Delete), None);
+    assert_eq!(e.text, "ab**c");
+    assert_eq!(e.focus, 1);
+}
+
+#[test]
+fn copy_and_shift_selection_preserve_full_model_text() {
+    let mut e = TextEdit::new("a**bold**c").with_concealed([1..3, 7..9]);
+    e.set_caret(0);
+    for _ in 0..6 {
+        e.key(&key_shift(Key::Right), None);
+    }
+    assert_eq!(e.range(), (0, 10));
+    assert_eq!(e.selected(), "a**bold**c");
+    assert_eq!(e.selected_all(), "a**bold**c");
+    let out = e.key(&KeyEvent { key: Key::Command('c'), mods: Mods::default() }, None);
+    assert_eq!(out.copy.as_deref(), Some("a**bold**c"));
+}
+
+#[test]
+fn ime_preedit_shifts_concealed_ranges_and_spans() {
+    let mut e = TextEdit::new("**bold** end").with_concealed([0..2, 6..8]);
+    e.set_caret(8);
+    e.ime(&Ime::Preedit("日本".into(), Some((0, 6)), Vec::new()));
+    let (shown, pre) = e.display();
+    assert_eq!(shown, "bold日本 end");
+    assert_eq!(pre, Some((4, 10)));
+    assert_eq!(e.display_preedit_start(), 4);
+    // Span covering model 0..12 ("**bold** end") splits around preedit 4..10.
+    assert_eq!(e.map_range_to_display(0, 12), vec![(0, 4), (10, 14)]);
+    // Span covering only concealed 0..2 vanishes.
+    assert_eq!(e.map_range_to_display(0, 2), Vec::<(u32, u32)>::new());
+}
+
+#[test]
+fn folded_lines_omit_hidden_newlines_and_keep_visible_blocks() {
+    let src = "fn f() {\n    body\n}\ntail";
+    let fold_start = "fn f() {\n".len();
+    let fold_end = "fn f() {\n    body\n}\n".len();
+    let mut e = TextEdit::from_parts(
+        src,
+        vec![],
+        vec![Block::Heading(1), Block::Code, Block::Code, Block::Paragraph],
+    )
+    .with_concealed([fold_start..fold_end]);
+    assert_eq!(e.display().0, "fn f() {\ntail");
+
+    let (_, _, _, blocks) = e.rich_display_specs(rune_core::tok::TextStyle::new(14.0, 400.0), RichStyle::default());
+    assert_eq!(blocks, vec![Block::Heading(1), Block::Paragraph]);
+
+    // Click / jump to start of "tail" (display offset 9) -> model offset 20, edit "tail", undo, reveal.
+    let tail_start = e.model_index("fn f() {\n".len());
+    assert_eq!(tail_start, fold_end);
+    e.set_caret(tail_start);
+    e.key(&key(Key::Text("!".into())), None);
+    assert_eq!(e.text, "fn f() {\n    body\n}\n!tail");
+    assert_eq!(e.display().0, "fn f() {\n!tail");
+    e.undo();
+    e.clear_concealed();
+    assert_eq!(e.text, src);
+    assert_eq!(e.display().0, src);
+}
+
+#[test]
+fn secure_field_clears_concealed_and_hash_tracks_concealed_changes() {
+    let mut e = TextEdit::new("**hi**");
+    let h0 = hash_of(&e);
+    e.set_concealed([0..2, 4..6]);
+    let h1 = hash_of(&e);
+    assert_ne!(h0, h1, "changing concealed ranges must invalidate TextEdit hash");
+    e.set_secure(true);
+    assert!(e.concealed().is_empty());
+    e.set_concealed([0..2]);
+    assert!(e.concealed().is_empty());
+}

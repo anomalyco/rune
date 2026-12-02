@@ -22,6 +22,7 @@ impl TextEdit {
         // A caret moving into a pill or horizontal rule steps over it, the way it was going.
         let forward = i > self.focus;
         let i = self.out_of_pill(i, forward);
+        let i = self.out_of_concealed(i, forward);
         let i = if extend {
             self.extend_out_of_rule(i, forward)
         } else {
@@ -32,6 +33,7 @@ impl TextEdit {
             self.anchor = i;
         }
         self.snap_to_pills();
+        self.snap_to_concealed();
         self.typing = Typing::Inherited;
         self.affinity = parley::Affinity::Downstream;
     }
@@ -286,6 +288,8 @@ impl TextEdit {
                             if self.is_masked() { 0 } else { self.text[..a].rfind('\n').map_or(0, |i| i + 1) }
                         } else if word {
                             self.prev_word(a)
+                        } else if self.has_concealed() {
+                            self.concealed_backspace_from(a)
                         } else {
                             prev_backspace(&self.text, a)
                         };
@@ -302,7 +306,13 @@ impl TextEdit {
                 if a != b || (self.is_hidden_multiline() && self.is_pristine()) {
                     self.replace(self.range(), "", EditKind::Delete);
                 } else if a < self.text.len() {
-                    let to = if word { self.next_word(a) } else { next_char(&self.text, a) };
+                    let to = if word {
+                        self.next_word(a)
+                    } else if self.has_concealed() {
+                        self.concealed_delete_to(a)
+                    } else {
+                        next_char(&self.text, a)
+                    };
                     self.replace((a, to), "", if word { EditKind::DeleteRun } else { EditKind::Delete });
                 }
             }
@@ -311,14 +321,14 @@ impl TextEdit {
             }
             Key::Left if !line && let Some(to) = self.visual_step(layout, false, word) => self.move_h(to, m.shift, false, layout),
             Key::Left => {
-                let i = if line { self.line_edge(layout, false) } else if word { self.prev_word(self.focus) } else { prev_char(&self.text, self.focus) };
+                let i = if line { self.line_edge(layout, false) } else if word { self.prev_word(self.focus) } else { self.prev_visible_char(self.focus) };
                 self.move_h((i, parley::Affinity::Downstream), m.shift, false, layout);
             }
             Key::Right if !read_only && !m.shift && !m.cmd && !m.alt && !m.ctrl && self.at_end_of_trailing_block() => self.leave_trailing_block(),
             Key::Down if !read_only && !m.shift && !m.cmd && !m.alt && !m.ctrl && self.at_end_of_trailing_block() => self.leave_trailing_block(),
             Key::Right if !line && let Some(to) = self.visual_step(layout, true, word) => self.move_h(to, m.shift, true, layout),
             Key::Right => {
-                let i = if line { self.line_edge(layout, true) } else if word { self.next_word(self.focus) } else { next_char(&self.text, self.focus) };
+                let i = if line { self.line_edge(layout, true) } else if word { self.next_word(self.focus) } else { self.next_visible_char(self.focus) };
                 self.move_h((i, parley::Affinity::Downstream), m.shift, true, layout);
             }
             // Home and End go to the text's ends on macOS unless `line_home_end` opts into
@@ -451,9 +461,9 @@ impl TextEdit {
             Landing::Edge => {
                 let forward = right == (flow == Flow::Ltr);
                 let i = match (forward, word) {
-                    (true, false) => next_char(&self.text, self.focus),
+                    (true, false) => self.next_visible_char(self.focus),
                     (true, true) => self.next_word(self.focus),
-                    (false, false) => prev_char(&self.text, self.focus),
+                    (false, false) => self.prev_visible_char(self.focus),
                     (false, true) => self.prev_word(self.focus),
                 };
                 (i, parley::Affinity::Downstream)
@@ -478,6 +488,16 @@ impl TextEdit {
         }
         if let Some(l) = layout {
             return self.model_index(l.line_edge(self.display_index(self.focus), end));
+        }
+        if self.has_concealed() {
+            let disp = self.display_plain();
+            let d = self.concealed_model_to_display(self.focus);
+            let edge = if end {
+                disp[d..].find('\n').map_or(disp.len(), |i| d + i)
+            } else {
+                disp[..d].rfind('\n').map_or(0, |i| i + 1)
+            };
+            return self.concealed_display_to_model(edge);
         }
         if end {
             self.text[self.focus..].find('\n').map_or(self.text.len(), |i| self.focus + i)

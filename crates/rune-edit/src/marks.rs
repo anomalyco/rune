@@ -14,8 +14,12 @@ impl TextEdit {
             self.marks.clear();
             self.blocks.clear();
             self.soft_breaks.clear();
+            self.concealed.clear();
             self.typing = Typing::Inherited;
             return;
+        }
+        if !self.concealed.is_empty() {
+            self.concealed = display_map::canonicalize_concealed(&self.text, std::mem::take(&mut self.concealed));
         }
         let line_count = 1 + count_newlines(self.text.as_bytes());
         if self.blocks.len() < line_count {

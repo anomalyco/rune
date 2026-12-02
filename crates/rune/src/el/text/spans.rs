@@ -23,6 +23,30 @@ impl El {
     pub fn decorations(self, spans: impl Into<Vec<Span>>) -> Self {
         self.spans(spans)
     }
+    /// Hide byte `ranges` of a [`text_input`]'s text without removing them from [`TextEdit::text`].
+    ///
+    /// Concealed bytes take no advance width and draw nothing; caret motion (character, word,
+    /// line, Home/End, Up/Down) and pointer hit-testing step over them so the caret rests only at
+    /// their outer edges; and accessibility exposes only the visible text with mapped selection
+    /// offsets. Selection paints around concealed ranges while copy, cut, find and undo still
+    /// operate on the full model text. Whole lines (including their `\n`) may be concealed for
+    /// code folding. Offsets are UTF-8 byte ranges into `edit.text` and shift across any active
+    /// IME preedit as [`El::spans`] do. Ignored on [`El::secure`] fields.
+    pub fn conceal(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+        let ranges: Vec<std::ops::Range<usize>> = ranges.into_iter().collect();
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if !inp.edit.is_secure() {
+                inp.edit.set_concealed(ranges);
+                inp.concealed_override = Some(inp.edit.concealed().to_vec());
+                if let Some(t) = &mut self.text {
+                    t.replace_content(inp.edit.display().0);
+                }
+                self.sync_input_pills();
+                self.sync_input_rich();
+            }
+        }
+        self
+    }
     /// An inset `color` border ring `width` points wide inside the rounded [`Span::bg`] of bytes
     /// `start..end`. Touching runs of the range on one line share one ring; wrapped lines each
     /// get their own. No background means no ring. Later overlapping rings win.

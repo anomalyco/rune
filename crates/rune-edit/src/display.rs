@@ -17,6 +17,9 @@ impl TextEdit {
         if s >= e {
             return Vec::new();
         }
+        if self.has_concealed() {
+            return self.display_map().map_range(s, e);
+        }
         let Some((p, _)) = self.preedit() else {
             return vec![(s as u32, e as u32)];
         };
@@ -59,17 +62,11 @@ impl TextEdit {
         // spans (`Block::Heading` size/bold and `Block::Code` mono) BEFORE inline marks so inline
         // marks layer cleanly on top. Borrow `&self.text` directly when no IME preedit is active.
         let spliced: String;
-        let disp_text: &str = match self.preedit() {
-            Some((p, _)) => {
-                let (a, b) = self.range();
-                let mut s = String::with_capacity(self.text.len() + p.len());
-                s.push_str(&self.text[..a]);
-                s.push_str(p);
-                s.push_str(&self.text[b..]);
-                spliced = s;
-                &spliced
-            }
-            None => &self.text,
+        let disp_text: &str = if self.has_concealed() || self.preedit().is_some() {
+            spliced = self.display().0;
+            &spliced
+        } else {
+            &self.text
         };
         let display_blocks = self.display_blocks(disp_text);
         let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
@@ -197,9 +194,8 @@ impl TextEdit {
         if let Some((p, _)) = self.preedit()
             && !p.is_empty()
         {
-            let (a, _) = self.range();
-            let ps = a as u32;
-            let pe = (a + p.len()) as u32;
+            let ps = self.display_preedit_start() as u32;
+            let pe = ps + p.len() as u32;
             let active = self.active_marks();
             for m in active.iter().filter(|m| !m.is_pill() && !matches!(m, Mark::Link(_))) {
                 push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
@@ -218,7 +214,7 @@ impl TextEdit {
         if self.secure {
             return Vec::new();
         }
-        if self.preedit().is_none() {
+        if self.preedit().is_none() && !self.has_concealed() {
             let t = &self.text;
             return self
                 .marks
@@ -248,6 +244,21 @@ impl TextEdit {
         if self.blocks.is_empty() {
             return vec![Block::Paragraph; line_count];
         }
+        if self.has_concealed() {
+            let map = self.display_map();
+            let mut out = Vec::with_capacity(line_count);
+            let mut line_start = 0usize;
+            for (i, b) in disp_text.bytes().enumerate() {
+                if b == b'\n' {
+                    let ml = self.line_of_byte(map.display_to_model(line_start));
+                    out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+                    line_start = i + 1;
+                }
+            }
+            let ml = self.line_of_byte(map.display_to_model(line_start));
+            out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+            return out;
+        }
         if self.preedit().is_none() {
             let mut out = self.blocks.clone();
             out.resize(line_count, Block::Paragraph);
@@ -264,22 +275,82 @@ impl TextEdit {
         out
     }
 
-    /// The text to lay out: committed text with any preedit spliced in at the caret, and the
-    /// byte range of the preedit within it.
+    /// Soft-break line indices mapped into `self.display().0` when whole lines are concealed.
+    #[doc(hidden)]
+    pub fn display_soft_breaks(&self) -> Vec<u32> {
+        if self.soft_breaks.is_empty() || !self.has_concealed() {
+            return self.soft_breaks.clone();
+        }
+        let (disp_text, _) = self.display();
+        let map = self.display_map();
+        let mut out = Vec::new();
+        let mut line_idx = 0u32;
+        for (i, b) in disp_text.bytes().enumerate() {
+            if b == b'\n' {
+                line_idx += 1;
+                let ml = self.line_of_byte(map.display_to_model(i + 1)) as u32;
+                if self.soft_breaks.binary_search(&ml).is_ok() {
+                    out.push(line_idx);
+                }
+            }
+        }
+        out
+    }
+
+    fn push_visible_slice(&self, out: &mut String, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let mut cur = start;
+        let first = self.concealed.partition_point(|r| r.end <= start);
+        for r in &self.concealed[first..] {
+            if r.start >= end {
+                break;
+            }
+            if r.start > cur {
+                out.push_str(&self.text[cur..r.start.min(end)]);
+            }
+            cur = r.end.min(end);
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            out.push_str(&self.text[cur..end]);
+        }
+    }
+
+    /// The text to lay out: committed text with any concealed ranges omitted and any preedit
+    /// spliced in at the caret, plus the byte range of the preedit within it.
     pub fn display(&self) -> (String, Option<(usize, usize)>) {
         if self.secure {
             return (self.masked_display(), None);
+        }
+        if !self.has_concealed() {
+            return match self.preedit() {
+                Some((p, _)) => {
+                    let (a, b) = self.range();
+                    let mut s = String::with_capacity(self.text.len() + p.len());
+                    s.push_str(&self.text[..a]);
+                    s.push_str(p);
+                    s.push_str(&self.text[b..]);
+                    (s, Some((a, a + p.len())))
+                }
+                None => (self.text.clone(), None),
+            };
         }
         match self.preedit() {
             Some((p, _)) => {
                 let (a, b) = self.range();
                 let mut s = String::with_capacity(self.text.len() + p.len());
-                s.push_str(&self.text[..a]);
+                self.push_visible_slice(&mut s, 0, a);
+                let pre_start = s.len();
                 s.push_str(p);
-                s.push_str(&self.text[b..]);
-                (s, Some((a, a + p.len())))
+                let pre_end = s.len();
+                self.push_visible_slice(&mut s, b, self.text.len());
+                (s, Some((pre_start, pre_end)))
             }
-            None => (self.text.clone(), None),
+            None => (self.display_plain(), None),
         }
     }
 }

@@ -56,8 +56,8 @@ pub(in crate::runtime) fn single_line_offset(prev: f32, inp: &crate::el::InputSp
 /// The display byte index the caret sits at, inside any IME preedit.
 pub(crate) fn caret_index(e: &crate::edit::TextEdit, content: &str) -> usize {
     match e.preedit() {
-        Some((p, Some((_, c)))) => (e.range().0 + c.min(p.len())).min(content.len()),
-        Some((p, None)) => (e.range().0 + p.len()).min(content.len()),
+        Some((p, Some((_, c)))) => (e.display_preedit_start() + c.min(p.len())).min(content.len()),
+        Some((p, None)) => (e.display_preedit_start() + p.len()).min(content.len()),
         None => e.display_index(e.focus).min(content.len()),
     }
 }

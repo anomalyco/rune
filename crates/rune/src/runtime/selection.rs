@@ -18,4 +18,6 @@ pub(crate) mod touch_ui;
 pub(super) mod visibility;
 
 #[cfg(test)]
+mod conceal_tests;
+#[cfg(test)]
 mod selection_extend_tests;

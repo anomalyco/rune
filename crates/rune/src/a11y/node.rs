@@ -176,6 +176,7 @@ impl RuntimeCore {
                     }
                 }
                 (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
+                if e.has_concealed() { e.concealed().hash(&mut h); }
                 if !long_field {
                     self.edit.input_scroll.get(&n.path).map(|v| v.to_bits()).hash(&mut h);
                 }
