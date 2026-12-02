@@ -614,6 +614,7 @@ fn execute_effects(
             Effect::UngrabAndHideIcon => {
                 conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
                 conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+                conn.unmap_window(setup.source_window).ok();
                 if let Some(icon) = setup.icon_window.take() {
                     icon.destroy(conn);
                 }
