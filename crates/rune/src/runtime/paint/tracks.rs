@@ -275,6 +275,23 @@ pub(in crate::runtime) fn commit_cold_paint(
         let was = prev_vis(old_nodes, vis, old).and_then(|o| o.outline.map(|w| w.color));
         commit_paint(scene, id, P_OUTLINE, was, ol.color, spring_c, instant);
     }
+    let was_b = prev_vis(old_nodes, vis, old).map(|o| o.brightness);
+    let to_b = vis.brightness;
+    if was_b != Some(to_b) || (instant && scene.store().has(id, P_BRIGHTNESS)) {
+        let anim = vis.brightness_motion.as_deref().copied().unwrap_or(spring_c.into());
+        let quiet = instant || matches!(anim.curve, rune_motion::Curve::Instant);
+        let tracked = scene.store().has(id, P_BRIGHTNESS);
+        if tracked || (was_b.is_some() && !quiet) {
+            if !tracked {
+                scene.set(id, P_BRIGHTNESS, was_b.unwrap_or(1.0));
+            }
+            if quiet {
+                scene.set(id, P_BRIGHTNESS, to_b);
+            } else if scene.store().target(id, P_BRIGHTNESS) != Some(to_b) {
+                scene.animate(id, P_BRIGHTNESS, to_b, anim);
+            }
+        }
+    }
 }
 
 /// True when `nodes[i]` has the same parent, frame, visual, text colour, transition and

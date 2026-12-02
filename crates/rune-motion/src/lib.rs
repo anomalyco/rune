@@ -112,6 +112,8 @@ pub use scene::Travel;
 pub use scene::WIDTH_LEAD;
 pub use sequence::Beat;
 pub use sequence::Sequence;
+pub use sequence::ShadowBeat;
+pub use sequence::ShadowSequence;
 pub use spring::Spring;
 pub use spring::SpringPair;
 pub use store::AnimationStore;

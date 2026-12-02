@@ -59,6 +59,7 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         97 => "press-offset-y",
         98 => "group-lit",
         99 => "icon-progress",
+        100 => "brightness",
         _ => "custom",
     }
 }
@@ -76,6 +77,8 @@ pub(in crate::runtime) const P_GROUP_LIT: Prop<f32> = Prop::custom(98, PropClass
 pub(in crate::runtime) const P_TRIM: Prop<rune_motion::Vec2> = Prop::custom(95, PropClass::Other);
 /// `El::live_icon_progress`'s presented normalized clip progress (0…1).
 pub(in crate::runtime) const P_ICON_PROGRESS: Prop<f32> = Prop::custom(99, PropClass::Other);
+/// `El::brightness`'s presented sRGB brightness multiplier (default `1.0`).
+pub(in crate::runtime) const P_BRIGHTNESS: Prop<f32> = Prop::custom(100, PropClass::Opacity);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -87,6 +90,7 @@ pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
 pub(in crate::runtime) fn paint_pose_springing(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
     store.is_animating(id, P_ICON_TURN)
         || store.is_animating(id, P_ICON_PROGRESS)
+        || store.is_animating(id, P_BRIGHTNESS)
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }

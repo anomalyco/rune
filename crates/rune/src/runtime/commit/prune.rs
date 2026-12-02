@@ -56,8 +56,8 @@ impl RuntimeCore {
                 hover_share |= vc.hover_share.is_some();
                 vc_group_motion = vc.group_motion.is_some();
                 group_motion |= vc_group_motion;
-                vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some();
-                vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some();
+                vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_brightness.is_some();
+                vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
                 live_pixels |= vc.pixels.is_some();
             }
             hover_or_press |= n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion;

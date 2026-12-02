@@ -488,6 +488,7 @@ impl RuntimeCore {
                     h.write_u64(paint_state_hash);
                     h.write_u64(self.paint.cache_paint_scratch[i]);
                     h.write_u32(pinh.group.to_bits());
+                    h.write_u32(pcold.brightness.to_bits());
                     h.finish()
                 };
                 let (scale, pass, frame) =

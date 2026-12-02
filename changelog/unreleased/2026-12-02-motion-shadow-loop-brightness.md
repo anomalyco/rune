@@ -1,0 +1,1 @@
+- Add `LoopSpec::scale`, `ShadowBeat`/`ShadowSequence` (`LoopSpec::shadow`, `El::shadow_sequence`), `Sequence::fps` / `LoopSpec::fps` pacing for scale, sequence and shadow loops, and sRGB `El::brightness` / `El::hover_brightness` / `El::press_brightness` / `El::brightness_motion` / `Color::brightness` filters.
