@@ -46,7 +46,8 @@ fn canonicalize_sorts_merges_and_clamps_utf8_boundaries() {
     // "hé🙂**ok**" => h(0..1), é(1..3), 🙂(3..7), **(7..9), ok(9..11), **(11..13)
     let mut e = TextEdit::new("hé🙂**ok**");
     // Out-of-order, mid-UTF-8, touching, overlapping, inverted, past-end.
-    e.set_concealed([11..99, 8..9, 7..8, 5..5, 6..2, 2..4]);
+    let inverted = Range { start: 6, end: 2 };
+    e.set_concealed([11..99, 8..9, 7..8, 5..5, inverted, 2..4]);
     // 2..4 clamps via floor_char_boundary to 1..3 ("é"); 7..8 + 8..9 merge to 7..9; 11..99 clamps to 11..13.
     assert_eq!(e.concealed(), &[1..3, 7..9, 11..13]);
     assert_eq!(e.display().0, "h🙂ok");
@@ -169,7 +170,7 @@ fn word_motion_and_home_end_skip_concealed_ranges() {
     e.key(&key_word(Key::Right), None);
     assert!(e.focus == 15 || e.focus == 16, "got {}", e.focus);
     // End of line.
-    let mut e2 = TextEdit::new("### Heading").with_concealed([0..4]);
+    let mut e2 = TextEdit::new("### Heading").with_concealed(std::iter::once(0..4));
     e2.set_line_home_end(true);
     e2.set_caret(11);
     e2.key(&key(Key::Home), None);
@@ -237,7 +238,7 @@ fn folded_lines_omit_hidden_newlines_and_keep_visible_blocks() {
         vec![],
         vec![Block::Heading(1), Block::Code, Block::Code, Block::Paragraph],
     )
-    .with_concealed([fold_start..fold_end]);
+    .with_concealed(std::iter::once(fold_start..fold_end));
     assert_eq!(e.display().0, "fn f() {\ntail");
 
     let (_, _, _, blocks) = e.rich_display_specs(rune_core::tok::TextStyle::new(14.0, 400.0), RichStyle::default());
@@ -265,6 +266,6 @@ fn secure_field_clears_concealed_and_hash_tracks_concealed_changes() {
     assert_ne!(h0, h1, "changing concealed ranges must invalidate TextEdit hash");
     e.set_secure(true);
     assert!(e.concealed().is_empty());
-    e.set_concealed([0..2]);
+    e.set_concealed(std::iter::once(0..2));
     assert!(e.concealed().is_empty());
 }
