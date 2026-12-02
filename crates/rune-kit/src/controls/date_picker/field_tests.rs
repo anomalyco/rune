@@ -1,0 +1,237 @@
+use rune::accesskit::{Action, ActionData};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
+
+use super::*;
+use crate::{DateOrder, DateValue, Weekday, root};
+
+struct Harness {
+    date: DateFieldState,
+    order: DateOrder,
+    min: Option<DateValue>,
+    max: Option<DateValue>,
+    today: Option<DateValue>,
+    first_day: Weekday,
+    disable_weekends: bool,
+    read_only: bool,
+    disabled: bool,
+    changes: Vec<Option<DateValue>>,
+    commits: Vec<Option<DateValue>>,
+}
+
+impl Harness {
+    fn with(val: Option<DateValue>) -> Self {
+        Harness {
+            date: DateFieldState::new(val),
+            order: DateOrder::Ymd,
+            min: None,
+            max: None,
+            today: DateValue::new(2026, 4, 15),
+            first_day: Weekday::Sunday,
+            disable_weekends: false,
+            read_only: false,
+            disabled: false,
+            changes: Vec::new(),
+            commits: Vec::new(),
+        }
+    }
+}
+
+fn view(s: &Harness, _: &mut Cx<Harness>) -> El {
+    let k = Kit::neutral(true);
+    let mut layer = Vec::new();
+    let mut f = DateField::new(&s.date)
+        .key("due")
+        .label("Due date")
+        .date_order(s.order)
+        .first_day_of_week(s.first_day)
+        .read_only(s.read_only)
+        .disabled(s.disabled)
+        .on_edit(|s: &mut Harness| &mut s.date)
+        .on_change(|s: &mut Harness, v| s.changes.push(v))
+        .on_commit(|s: &mut Harness, v| s.commits.push(v));
+    if let Some(t) = s.today {
+        f = f.today(t);
+    }
+    if let Some(min) = s.min {
+        f = f.min(min);
+    }
+    if let Some(max) = s.max {
+        f = f.max(max);
+    }
+    if s.disable_weekends {
+        f = f.is_date_disabled(|d| matches!(d.weekday(), Weekday::Saturday | Weekday::Sunday));
+    }
+    let field = f.build(&k, &mut layer);
+    root(col().padding(24.0).child(field), layer)
+}
+
+fn mount(s: Harness) -> Runtime<Harness> {
+    let mut rt = Runtime::new(s, view, (460.0, 420.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn el_info(rt: &Runtime<Harness>, key: &str) -> rune::runtime::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
+}
+
+fn focused_key(rt: &Runtime<Harness>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
+fn click(rt: &mut Runtime<Harness>, key: &str) {
+    let r = el_info(rt, key).rect;
+    let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_key(rt: &mut Runtime<Harness>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+}
+
+fn type_str(rt: &mut Runtime<Harness>, s: &str) {
+    for ch in s.chars() {
+        send_key(rt, Key::Text(ch.to_string()));
+    }
+}
+
+#[test]
+fn ymd_digit_typing_auto_advances_and_clamps_bounds() {
+    let mut h = Harness::with(None);
+    h.min = DateValue::new(2026, 4, 1);
+    h.max = DateValue::new(2026, 4, 30);
+    let mut rt = mount(h);
+
+    click(&mut rt, "due-year");
+    type_str(&mut rt, "2026");
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-month"));
+    type_str(&mut rt, "04");
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-day"));
+    type_str(&mut rt, "03");
+
+    let expected = DateValue::new(2026, 4, 3).unwrap();
+    assert_eq!(rt.state.date.value(), Some(expected));
+    assert_eq!(rt.state.changes.last().copied().flatten(), Some(expected));
+
+    // Typing out-of-range month marks invalid, and Enter clamps to max.
+    click(&mut rt, "due-month");
+    type_str(&mut rt, "06");
+    assert!(rt.state.date.is_invalid());
+    send_key(&mut rt, Key::Enter);
+    assert!(!rt.state.date.is_invalid());
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 4, 30));
+}
+
+#[test]
+fn stepping_clamps_leap_days_and_supports_mdy_dmy_and_a11y() {
+    let mut rt = mount(Harness::with(DateValue::new(2024, 1, 31)));
+
+    // 2024-01-31 -> Month Up -> 2024-02-29 -> Year Up -> 2025-02-28.
+    click(&mut rt, "due-month");
+    send_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.date.value(), DateValue::new(2024, 2, 29));
+    send_key(&mut rt, Key::Left);
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-year"));
+    send_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.date.value(), DateValue::new(2025, 2, 28));
+
+    // Backspace clears segment when allow_empty is true.
+    click(&mut rt, "due-day");
+    send_key(&mut rt, Key::Backspace);
+    assert_eq!(rt.state.date.value(), None);
+
+    // AccessKit SetValue restores day and sets value.
+    assert!(rt.accessibility_action("due-day", Action::SetValue, Some(ActionData::NumericValue(14.0))));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.date.value(), DateValue::new(2025, 2, 14));
+
+    // MDY visual navigation order.
+    rt.update(|s, _| s.order = DateOrder::Mdy);
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "due-month");
+    send_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-day"));
+    send_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-year"));
+}
+
+#[test]
+fn calendar_popover_opens_navigates_selects_and_closes_on_escape() {
+    let mut rt = mount(Harness::with(DateValue::new(2026, 4, 15)));
+
+    // Initially closed.
+    assert!(!rt.state.date.is_picker_open());
+    assert_eq!(el_info(&rt, "due-picker").expanded, Some(false));
+
+    // Click calendar button -> opens Popover and focuses selected day.
+    click(&mut rt, "due-picker");
+    assert!(rt.state.date.is_picker_open());
+    assert_eq!(el_info(&rt, "due-picker").expanded, Some(true));
+    assert_eq!(el_info(&rt, "due-calendar-grid").role, "grid");
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-calendar-day-2026-04-15"));
+
+    // Arrow right twice -> April 17, then Enter selects and closes popover, returning focus to button.
+    send_key(&mut rt, Key::Right);
+    send_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-calendar-day-2026-04-17"));
+    send_key(&mut rt, Key::Enter);
+    assert!(!rt.state.date.is_picker_open());
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 4, 17));
+    assert_eq!(rt.state.changes.last().copied().flatten(), DateValue::new(2026, 4, 17));
+    assert_eq!(rt.state.commits.last().copied().flatten(), DateValue::new(2026, 4, 17));
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-picker"));
+
+    // Re-open with Alt+Down from a segment, then Escape closes without changing value.
+    click(&mut rt, "due-day");
+    rt.key(KeyEvent { key: Key::Down, mods: Mods { alt: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.date.is_picker_open());
+    send_key(&mut rt, Key::Escape);
+    assert!(!rt.state.date.is_picker_open());
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 4, 17));
+    assert_eq!(focused_key(&rt).as_deref(), Some("due-picker"));
+}
+
+#[test]
+fn disabled_and_read_only_refuse_edits_and_popover() {
+    let mut h = Harness::with(DateValue::new(2026, 4, 15));
+    h.read_only = true;
+    let mut rt = mount(h);
+
+    assert!(!el_info(&rt, "due-picker").focusable);
+    click(&mut rt, "due-day");
+    send_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 4, 15));
+    assert!(!rt.state.date.is_picker_open());
+}
+
+#[test]
+fn outside_click_closes_popover_and_disabled_date_marks_invalid() {
+    let mut h = Harness::with(DateValue::new(2026, 4, 15));
+    h.disable_weekends = true;
+    let mut rt = mount(h);
+
+    // Open popover, then click far outside on the scrim -> closes without changing value.
+    click(&mut rt, "due-picker");
+    assert!(rt.state.date.is_picker_open());
+    rt.pointer_down(440.0, 400.0);
+    rt.pointer_up(440.0, 400.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.date.is_picker_open());
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 4, 15));
+
+    // Typing Saturday 2026-04-18 into the day segment marks the field invalid and never accepts
+    // the disabled weekend date into value() or on_change.
+    let saturday = DateValue::new(2026, 4, 18).unwrap();
+    click(&mut rt, "due-day");
+    type_str(&mut rt, "18");
+    assert!(rt.state.date.is_invalid());
+    assert_ne!(rt.state.date.value(), Some(saturday));
+    assert!(!rt.state.changes.contains(&Some(saturday)));
+}

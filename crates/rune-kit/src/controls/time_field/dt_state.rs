@@ -4,6 +4,7 @@ use super::TimeFieldState;
 use super::machine::{DateSegment, DateTimeSegment, DateTimeSpec, EditEvent, EditPhase, step, step_segment};
 use super::segment_ui::{FormattedSegment, next_field_id};
 use super::value::{DateTimeValue, DateValue, MAX_YEAR, MIN_YEAR, TimeValue, clamp_year};
+use crate::controls::date_picker::{DatePickerState, DatePopoverPhase};
 
 /// Default reference year used when stepping an empty year segment with `Up`/`Down`.
 const DEFAULT_STEP_YEAR: i32 = 2026;
@@ -20,6 +21,7 @@ pub struct DateTimeFieldState {
     day: Option<u8>,
     pub(super) time: TimeFieldState,
     pub(super) phase: EditPhase<DateTimeSegment>,
+    pub(super) popover: DatePopoverPhase,
     out_of_range: bool,
 }
 
@@ -40,6 +42,7 @@ impl DateTimeFieldState {
             day: None,
             time: TimeFieldState::empty(),
             phase: EditPhase::Idle,
+            popover: DatePopoverPhase::Closed,
             out_of_range: false,
         };
         s.set_value(value);
@@ -93,6 +96,37 @@ impl DateTimeFieldState {
         self.out_of_range
     }
 
+    /// Whether the built-in calendar popover (used by [`DateTimeField::build_with_picker`](super::DateTimeField::build_with_picker)) is open.
+    pub fn is_picker_open(&self) -> bool {
+        self.popover.is_open()
+    }
+
+    /// Current phase of the built-in calendar popover.
+    pub fn popover_phase(&self) -> &DatePopoverPhase {
+        &self.popover
+    }
+
+    /// The open calendar popover's [`DatePickerState`], if open.
+    pub fn picker(&self) -> Option<&DatePickerState> {
+        self.popover.picker()
+    }
+
+    /// Mutable access to the open calendar popover's [`DatePickerState`], if open.
+    pub fn picker_mut(&mut self) -> Option<&mut DatePickerState> {
+        self.popover.picker_mut()
+    }
+
+    /// Opens the built-in calendar popover anchored at the current date (or `fallback`), returning
+    /// the initial focused date.
+    pub fn open_picker(&mut self, fallback: Option<DateValue>) -> DateValue {
+        self.popover.open(self.date(), fallback, None, None)
+    }
+
+    /// Closes the built-in calendar popover.
+    pub fn close_picker(&mut self) {
+        self.popover.close();
+    }
+
     /// Programmatically sets the combined date-time value, syncing all segments.
     pub fn set_value(&mut self, value: Option<DateTimeValue>) {
         self.value = value;
@@ -111,6 +145,9 @@ impl DateTimeFieldState {
             }
         }
         self.out_of_range = false;
+        if let Some(picker) = self.popover.picker_mut() {
+            picker.set_selected(value.map(DateTimeValue::date));
+        }
         if let Some(seg) = self.phase.active_segment() {
             let _ = step(&mut self.phase, EditEvent::Settled(seg));
         }
@@ -133,6 +170,9 @@ impl DateTimeFieldState {
         }
         self.value = self.date().zip(self.time()).map(|(d, t)| DateTimeValue::new(d, t));
         self.out_of_range = false;
+        if let Some(picker) = self.popover.picker_mut() {
+            picker.set_selected(date);
+        }
     }
 
     /// Updates only the time portion, preserving the entered date and recomputing [`Self::value`].

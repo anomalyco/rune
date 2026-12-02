@@ -7,13 +7,15 @@
 //! `Left`/`Right` and `Tab`/`Shift+Tab` segment navigation, optional `min`/`max` bounds, and
 //! AccessKit `Increment`/`Decrement`/`SetValue` actions.
 
-mod bind;
+pub(crate) mod bind;
 mod date_time;
 mod dt_state;
-mod machine;
-mod segment_ui;
+pub(crate) mod machine;
+mod picker;
+pub(crate) mod segment_ui;
 mod state;
-mod value;
+pub(crate) mod value;
+mod wiring;
 
 use std::ops::RangeInclusive;
 use std::rc::Rc;
@@ -29,7 +31,7 @@ use crate::{Kit, State, glyphs};
 pub use date_time::DateTimeField;
 pub use dt_state::DateTimeFieldState;
 pub use state::TimeFieldState;
-pub use value::{DateOrder, DateTimeValue, DateValue, HourCycle, ParseDateTimeError, TimeValue};
+pub use value::{DateOrder, DateTimeValue, DateValue, HourCycle, ParseDateTimeError, TimeValue, Weekday};
 
 /// Segmented local time field (`role="group"` containing `role="spinbutton"` parts), styled with
 /// [`Kit::field_metrics`](crate::Kit).

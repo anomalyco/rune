@@ -7,21 +7,23 @@ use std::rc::Rc;
 
 use rune::{El, KeyEvent, Tx};
 
-pub(super) type Erased = dyn Any;
+pub(crate) type Erased = dyn Any;
 
-pub(super) type LensFn<St> = Rc<dyn for<'a> Fn(&'a mut Erased) -> &'a mut St>;
-pub(super) type ValueFn<V> = Rc<dyn Fn(&mut Erased, Option<V>, &mut Tx)>;
-pub(super) type TxFn = Rc<dyn Fn(&mut Erased, &mut Tx)>;
-pub(super) type FocusFn = Rc<dyn Fn(&mut Erased, bool, &mut Tx)>;
-pub(super) type KeyFn = Rc<dyn Fn(&mut Erased, &KeyEvent, &mut Tx) -> bool>;
-pub(super) type StepFn = Rc<dyn Fn(&mut Erased, i32, &mut Tx)>;
-pub(super) type StepLimitFn = Rc<dyn Fn(&mut Erased, bool, &mut Tx)>;
-pub(super) type SetFn = Rc<dyn Fn(&mut Erased, f64, &mut Tx)>;
+pub(crate) type LensFn<St> = Rc<dyn for<'a> Fn(&'a mut Erased) -> &'a mut St>;
+pub(crate) type OptLensFn<St> = Rc<dyn for<'a> Fn(&'a mut Erased) -> Option<&'a mut St>>;
+pub(crate) type ValueFn<V> = Rc<dyn Fn(&mut Erased, Option<V>, &mut Tx)>;
+pub(crate) type SelectFn<V> = Rc<dyn Fn(&mut Erased, V, &mut Tx)>;
+pub(crate) type TxFn = Rc<dyn Fn(&mut Erased, &mut Tx)>;
+pub(crate) type FocusFn = Rc<dyn Fn(&mut Erased, bool, &mut Tx)>;
+pub(crate) type KeyFn = Rc<dyn Fn(&mut Erased, &KeyEvent, &mut Tx) -> bool>;
+pub(crate) type StepFn = Rc<dyn Fn(&mut Erased, i32, &mut Tx)>;
+pub(crate) type StepLimitFn = Rc<dyn Fn(&mut Erased, bool, &mut Tx)>;
+pub(crate) type SetFn = Rc<dyn Fn(&mut Erased, f64, &mut Tx)>;
 
-const MIXED: &str = "TimeField/DateTimeField: on_edit and callbacks must take the same state type";
+const MIXED: &str = "TimeField/DateField/DatePicker/DateTimeField: on_edit and callbacks must take the same state type";
 
 #[allow(clippy::expect_used)]
-pub(super) fn state<S: 'static>(s: &mut Erased) -> &mut S {
+pub(crate) fn state<S: 'static>(s: &mut Erased) -> &mut S {
     s.downcast_mut::<S>().expect(MIXED)
 }
 
@@ -29,13 +31,23 @@ fn lens_fn<St, F: for<'a> Fn(&'a mut Erased) -> &'a mut St + 'static>(f: F) -> F
     f
 }
 
-pub(super) fn erase_lens<S: 'static, St: 'static>(
+fn opt_lens_fn<St, F: for<'a> Fn(&'a mut Erased) -> Option<&'a mut St> + 'static>(f: F) -> F {
+    f
+}
+
+pub(crate) fn erase_lens<S: 'static, St: 'static>(
     f: impl for<'a> Fn(&'a mut S) -> &'a mut St + 'static,
 ) -> LensFn<St> {
     Rc::new(lens_fn(move |s| f(state::<S>(s))))
 }
 
-pub(super) trait Bind {
+pub(crate) fn erase_opt_lens<S: 'static, St: 'static>(
+    f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut St> + 'static,
+) -> OptLensFn<St> {
+    Rc::new(opt_lens_fn(move |s| f(state::<S>(s))))
+}
+
+pub(crate) trait Bind {
     fn key(&self, e: El, f: KeyFn) -> El;
     fn focus_change(&self, e: El, f: FocusFn) -> El;
     fn focus_within_change(&self, e: El, f: FocusFn) -> El;
@@ -43,11 +55,12 @@ pub(super) trait Bind {
     fn step_limit(&self, e: El, f: StepLimitFn) -> El;
     fn set_value(&self, e: El, f: SetFn) -> El;
     fn press(&self, e: El, f: TxFn) -> El;
+    fn popover_close(&self, p: crate::Popover, f: TxFn) -> crate::Popover;
 }
 
 struct Typed<S>(PhantomData<fn(&mut S)>);
 
-pub(super) fn typed<S: 'static>() -> Rc<dyn Bind> {
+pub(crate) fn typed<S: 'static>() -> Rc<dyn Bind> {
     Rc::new(Typed::<S>(PhantomData))
 }
 
@@ -72,5 +85,8 @@ impl<S: 'static> Bind for Typed<S> {
     }
     fn press(&self, e: El, f: TxFn) -> El {
         e.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx))
+    }
+    fn popover_close(&self, p: crate::Popover, f: TxFn) -> crate::Popover {
+        p.on_close_tx(move |s: &mut S, tx: &mut Tx| f(s, tx))
     }
 }
