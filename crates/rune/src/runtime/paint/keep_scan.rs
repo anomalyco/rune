@@ -153,13 +153,22 @@ pub(super) fn fill_fits(rt: &mut RuntimeCore) {
 }
 
 #[inline]
-pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
+fn own_key_with(rt: &RuntimeCore, has_dissolve: bool, has_modal: bool, i: usize) -> u64 {
     let mut h = rune_motion::Fx::default();
     bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
-    let dissolve = ctx.has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
-    let modal = !ctx.has_modal || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1));
-    let own = h.finish();
+    let dissolve = has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
+    let additive_parent = has_dissolve
+        && rt.tree.nodes[i]
+            .parent
+            .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
+    let modal = !has_modal || rt.modal_member(i);
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2));
+    h.finish()
+}
+
+#[inline]
+pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
+    let own = own_key_with(rt, ctx.has_dissolve, ctx.has_modal, i);
     let k = &rt.paint.keep;
     let fit = k.fits[i] && dynamic_ok_with(rt, ctx, i, &k.ranged);
     (own, fit)
@@ -224,14 +233,9 @@ pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
     assert!(k.recs[hi..].iter().all(|r| r.inst.iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
-/// The per-node rows and modal membership paint reads besides the node.
+/// The per-node rows, dissolve flags and modal membership paint reads besides the node.
 pub(super) fn own_key(rt: &RuntimeCore, i: usize) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
-    let dissolve = rt.tree.has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
-    let modal = rt.active_modal().is_none() || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1));
-    h.finish()
+    own_key_with(rt, rt.tree.has_dissolve, rt.active_modal().is_some(), i)
 }
 
 /// What a node's own fields say: paint reads nothing for it that changes without a new epoch

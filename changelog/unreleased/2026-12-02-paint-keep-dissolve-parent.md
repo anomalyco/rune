@@ -1,0 +1,1 @@
+- Paint keep: include the parent's dissolve state (`additive_parent`) in each node's `own_key` so memoized children repaint with the right layer isolation and blend when an enclosing `El::dissolve()` parent starts or stops dissolving.
