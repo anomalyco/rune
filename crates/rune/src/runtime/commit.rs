@@ -519,6 +519,7 @@ pub(super) struct Measurement<'a> {
     pub(super) keyboard_inset: f32,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) keep_awake: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,

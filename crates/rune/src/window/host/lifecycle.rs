@@ -193,6 +193,23 @@ impl Host {
         }
     }
 
+    pub(in crate::window) fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.native_handle.set_keep_awake_state(keep_awake);
+        if self.app.rt_mut().set_keep_awake(keep_awake) {
+            if let Some(w) = self.win.as_ref().filter(|_| self.life.shown()) {
+                w.request_redraw();
+            }
+        }
+        let window = self.win.as_ref().filter(|_| self.life.shown() && !self.life.finished()).map(|w| &*w.window);
+        self.idle_inhibit.set_requested(keep_awake, window, self.wayland);
+    }
+
+    pub(in crate::window) fn sync_keep_awake(&mut self) {
+        let shown = self.life.shown() && !self.life.finished();
+        let window = self.win.as_ref().filter(|_| shown).map(|w| &*w.window);
+        self.idle_inhibit.set_shown(shown, window, self.wayland);
+    }
+
     pub(in crate::window) fn set_exclude_from_capture(&mut self, exclude: bool) {
         self.exclude_from_capture = Some(exclude);
         let Some(w) = &self.win else { return };
@@ -527,6 +544,7 @@ impl Host {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
+        self.apply_tx_keep_awake();
 
         if !self.gpu_loss_failed() {
             self.apply_tx_window_backdrop();

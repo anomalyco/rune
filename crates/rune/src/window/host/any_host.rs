@@ -159,6 +159,7 @@ impl AnyHost for Host {
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
     fn vanish(&mut self) {
+        self.idle_inhibit.release();
         if let Some(w) = self.shown_win() { w.hide(); }
     }
     fn release_window_hook(&mut self) { self.notify_window_released(); }
@@ -168,6 +169,7 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
+            self.idle_inhibit.release();
             self.flush_wayland_external_links(None);
             self.notify_window_released();
             self.win = None;
@@ -364,6 +366,7 @@ impl Host {
     }
 
     fn terminate_in_turn(&mut self) {
+        self.idle_inhibit.release();
         self.reset_frame_hold();
         self.shared.close_overlays();
         // Once: a window that already closed ran its hook then.

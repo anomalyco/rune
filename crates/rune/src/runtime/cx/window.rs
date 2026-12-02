@@ -202,6 +202,12 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn is_full_screen(&self) -> bool { self.core.is_full_screen() }
+    /// Whether this window currently requests keeping the display awake
+    /// ([`App::keep_awake`](crate::App::keep_awake),
+    /// [`Tx::set_keep_awake`](crate::Tx::set_keep_awake),
+    /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake)).
+    #[inline(always)]
+    pub fn keep_awake(&self) -> bool { self.core.keep_awake() }
     /// The whole-window system backdrop material currently active behind this window or overlay,
     /// as confirmed by the operating system.
     ///

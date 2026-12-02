@@ -86,6 +86,8 @@ pub(crate) struct TxCold {
     pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
     /// `Tx::set_window_aspect_ratio`: `Some(Some((w, h)))` sets, `Some(None)` clears.
     pub(crate) window_aspect_ratio: Option<Option<(f32, f32)>>,
+    /// `Tx::set_keep_awake`: requests keeping the display awake while this window is shown.
+    pub(crate) keep_awake: Option<bool>,
 
     /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
     pub(crate) represented_file: Option<Option<std::path::PathBuf>>,
@@ -234,6 +236,7 @@ impl TxCold {
         if one.resize_anchor.is_some() { self.resize_anchor = one.resize_anchor; }
         if one.window_size_limits.is_some() { self.window_size_limits = one.window_size_limits; }
         if one.window_aspect_ratio.is_some() { self.window_aspect_ratio = one.window_aspect_ratio; }
+        if one.keep_awake.is_some() { self.keep_awake = one.keep_awake; }
 
         if one.represented_file.is_some() { self.represented_file = one.represented_file; }
         if one.document_edited.is_some() { self.document_edited = one.document_edited; }

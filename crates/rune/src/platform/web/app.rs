@@ -37,6 +37,7 @@ pub(super) struct PendingApp {
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
     pub(super) srgb_blend: bool,
+    pub(super) keep_awake: bool,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
@@ -249,6 +250,7 @@ impl<S: 'static> TypedWebApp<S> {
         let fit_height = app.fit_content_height;
         let transparent = app.window_options.transparent;
         let srgb_blend = app.runtime.srgb_blend;
+        let keep_awake = app.keep_awake;
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
@@ -283,6 +285,8 @@ impl<S: 'static> TypedWebApp<S> {
                 let _startup = observability.scope_stages(None);
                 super::super::web_math::start_web_runtime(app, viewport, env, wake.clone(), live_wake)
             };
+            let mut rt = rt;
+            rt.core_mut().host.keep_awake = keep_awake;
             let menus = crate::native_menu::MenuGuard::attach(&shared, false);
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
             StartedWebApp {
@@ -309,6 +313,7 @@ impl<S: 'static> TypedWebApp<S> {
             fit_height,
             transparent,
             srgb_blend,
+            keep_awake,
             cpu_first,
             gpu_loss_policy,
             font_urls,

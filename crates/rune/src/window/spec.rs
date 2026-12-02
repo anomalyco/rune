@@ -189,6 +189,16 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         exclude_from_capture(exclude: bool);
+        /// Keep the display awake while this window is shown, like [`App::keep_awake`].
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, WindowSpec, el};
+        ///
+        /// let spec = WindowSpec::new("wall", AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+        ///     .keep_awake(true);
+        /// let _ = spec;
+        /// ```
+        keep_awake(keep_awake: bool);
         /// Preferred native light or dark chrome for this window, like [`App::color_scheme`].
         ///
         /// ```no_run

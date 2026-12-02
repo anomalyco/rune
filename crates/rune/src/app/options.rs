@@ -341,6 +341,29 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Requests that the platform keep the display awake while this window is shown (default
+    /// `false`). Toggle at runtime with [`Tx::set_keep_awake`](crate::Tx::set_keep_awake) or
+    /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake).
+    ///
+    /// Held while the window is shown and released cleanly on disable, hide, close, or drop:
+    /// macOS uses `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep)`,
+    /// Windows uses refcounted `SetThreadExecutionState`, Linux Wayland binds
+    /// `zwp_idle_inhibit_manager_v1` on the window's `wl_surface`, Linux X11 uses D-Bus
+    /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
+    /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+    ///     .keep_awake(true)
+    ///     .run();
+    /// ```
+    pub fn keep_awake(mut self, keep_awake: bool) -> Self {
+        self.keep_awake = keep_awake;
+        self
+    }
+
     /// Preferred native light or dark chrome for this window, applied on creation and retained
     /// across native recreation. Defaults to [`ColorScheme::System`](crate::ColorScheme::System).
     ///

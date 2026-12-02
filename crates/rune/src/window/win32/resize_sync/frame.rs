@@ -370,6 +370,7 @@ impl Host {
 
         let outcome = result?;
         if outcome.trace_finished {
+            self.idle_inhibit.release();
             self.life.finish();
             return Ok(outcome);
         }

@@ -99,7 +99,14 @@ impl Host {
     pub(in crate::window) fn apply_tx_aspect_ratio(&mut self) {
         if let Some(ratio) = self.app.rt_mut().host.window_aspect_ratio.take() {
             self.set_aspect_ratio(ratio);
+        }
+    }
 
+    /// `Tx::set_keep_awake`: applies a per-window keep-awake toggle requested since the shell
+    /// last checked, retaining it across native window recreation.
+    pub(in crate::window) fn apply_tx_keep_awake(&mut self) {
+        if let Some(keep_awake) = self.app.rt_mut().host.window_keep_awake.take() {
+            self.set_keep_awake(keep_awake);
         }
     }
 

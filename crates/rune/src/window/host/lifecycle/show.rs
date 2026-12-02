@@ -106,6 +106,7 @@ impl Host {
                     self.life.show();
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
+                    self.sync_keep_awake();
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),
                 RevealEffect::Number => if let Some(w) = &self.win {

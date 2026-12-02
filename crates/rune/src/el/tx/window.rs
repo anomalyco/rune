@@ -305,6 +305,23 @@ impl Tx {
         self.cold_mut().window_aspect_ratio = Some(crate::window::spec::sanitize_aspect_ratio(ratio));
     }
 
+    /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
+    /// shown (last call in a turn wins; retained across native window recreation).
+    ///
+    /// See [`App::keep_awake`](crate::App::keep_awake) for platform backends; read the current
+    /// requested state with [`crate::Cx::keep_awake`] or
+    /// [`WindowHandle::keeps_awake`](crate::WindowHandle::keeps_awake).
+    ///
+    /// ```no_run
+    /// use rune::{El, el};
+    ///
+    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_keep_awake(true));
+    /// let _ = button;
+    /// ```
+    pub fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.cold_mut().keep_awake = Some(keep_awake);
+    }
+
     /// Resize this window's content to `size` points, as an onboarding window changes height
     /// per step. The edge selected by [`App::resize_anchor`](crate::App::resize_anchor)
     /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both
