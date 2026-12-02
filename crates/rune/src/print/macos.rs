@@ -70,7 +70,7 @@ pub(super) mod live {
     use std::ptr::null_mut;
     use std::sync::OnceLock;
 
-    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::rc::{Allocated, Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{MainThreadMarker, msg_send};
     use objc2_app_kit::NSApplication;
@@ -181,7 +181,7 @@ pub(super) mod live {
         // SAFETY: `PDFDocument` is loaded from system PDFKit; `alloc`/`initWithData:` returns
         // a +1 retained document managed by `Retained`.
         unsafe {
-            let alloc: *mut AnyObject = msg_send![kit.pdf_document_cls, alloc];
+            let alloc: Allocated<AnyObject> = msg_send![kit.pdf_document_cls, alloc];
             let doc: Option<Retained<AnyObject>> = msg_send![alloc, initWithData: &*data];
             let Some(doc) = doc else {
                 return Ok(Err(PrintError::Invalid(
@@ -233,7 +233,7 @@ pub(super) mod live {
         // SAFETY: called on the main thread inside `autoreleasepool`; `rgba` outlives the
         // `NSBitmapImageRep` and `run_operation` call.
         unsafe {
-            let rep_alloc: *mut AnyObject = msg_send![rep_cls, alloc];
+            let rep_alloc: Allocated<AnyObject> = msg_send![rep_cls, alloc];
             let rep: Option<Retained<AnyObject>> = msg_send![
                 rep_alloc,
                 initWithBitmapDataPlanes: planes.as_mut_ptr(),
@@ -251,7 +251,7 @@ pub(super) mod live {
                 return Err(PrintError::Failed("NSBitmapImageRep init failed".into()));
             };
 
-            let img_alloc: *mut AnyObject = msg_send![image_cls, alloc];
+            let img_alloc: Allocated<AnyObject> = msg_send![image_cls, alloc];
             let img: Option<Retained<AnyObject>> =
                 msg_send![img_alloc, initWithSize: NSSize::new(f64::from(page.width()), f64::from(page.height()))];
             let Some(img) = img else {
@@ -259,7 +259,7 @@ pub(super) mod live {
             };
             let _: () = msg_send![&*img, addRepresentation: &*rep];
 
-            let view_alloc: *mut AnyObject = msg_send![view_cls, alloc];
+            let view_alloc: Allocated<AnyObject> = msg_send![view_cls, alloc];
             let view: Option<Retained<AnyObject>> = msg_send![view_alloc, initWithFrame: frame];
             let Some(view) = view else {
                 return Err(PrintError::Failed("NSImageView init failed".into()));
@@ -303,7 +303,7 @@ pub(super) mod live {
         // SAFETY: called on the main thread inside `autoreleasepool`; AppKit's
         // `initWithHTML:documentAttributes:` parses UTF-8 HTML into an attributed string.
         unsafe {
-            let alloc: *mut AnyObject = msg_send![attr_cls, alloc];
+            let alloc: Allocated<AnyObject> = msg_send![attr_cls, alloc];
             let attr: Option<Retained<AnyObject>> = msg_send![
                 alloc,
                 initWithHTML: &*data,
@@ -312,7 +312,7 @@ pub(super) mod live {
             let Some(attr) = attr else {
                 return Err(PrintError::Failed("AppKit could not parse HTML for printing".into()));
             };
-            let tv_alloc: *mut AnyObject = msg_send![text_view_cls, alloc];
+            let tv_alloc: Allocated<AnyObject> = msg_send![text_view_cls, alloc];
             let tv: Option<Retained<AnyObject>> = msg_send![tv_alloc, initWithFrame: frame];
             let Some(tv) = tv else {
                 return Err(PrintError::Failed("NSTextView init failed".into()));
