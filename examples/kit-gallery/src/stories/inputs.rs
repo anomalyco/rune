@@ -647,3 +647,40 @@ pub(super) fn select_step_closed(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
                 .color(k.c.text_muted),
         )
 }
+
+/// Scrubbable X / Y / Z `NumberField` row: drag any axis prefix sideways (Shift = 10×, Alt = 0.1×,
+/// Escape cancels) or click without moving to type.
+pub(super) fn number_field_scrub(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
+    let status = s.pick.get("nf-scrub-status").map_or(
+        "Drag X, Y, or Z sideways (Shift 10×, Alt 0.1×, Escape cancels); click to focus and type.",
+        String::as_str,
+    );
+    let axis = |idx: usize, name: &'static str, key: &'static str| {
+        NumberField::new(&s.scrub_xyz[idx])
+            .label(name)
+            .prefix(name)
+            .range(-100.0..=100.0)
+            .step(0.1)
+            .decimals(2)
+            .width(Some(112.0))
+            .scrub(true)
+            .on_edit(move |s: &mut G| &mut s.scrub_xyz[idx])
+            .on_scrub(move |s: &mut G, v, phase, _| {
+                s.pick.insert("nf-scrub-status".into(), format!("{name}: {v:.2} ({phase:?})"));
+            })
+            .build(k)
+            .key(key)
+    };
+    col()
+        .gap(10.0)
+        .items_start()
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(axis(0, "X", "scrub-x"))
+                .child(axis(1, "Y", "scrub-y"))
+                .child(axis(2, "Z", "scrub-z")),
+        )
+        .child(text(status).key("nf-scrub-status").font(k.ty.small).color(k.c.text_muted).wrap())
+}
