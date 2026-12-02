@@ -127,14 +127,29 @@ pub fn process_age() -> Option<std::time::Duration> {
     }
     #[cfg(target_os = "linux")]
     {
-        // Field 22 of /proc/self/stat is the start in clock ticks since boot; fields after the
-        // command's closing parenthesis start at field 3.
+        // Field 22 of /proc/self/stat is the start in clock ticks since boot (10 ms on most
+        // systems), so the age lies in the tick before `now - start`. Within it, the main
+        // thread's time on a CPU and waiting for one (/proc/self/schedstat, in ns) is the age
+        // until the thread first blocks, as before `main`; after that, the tick's middle. Fields
+        // after the command's closing parenthesis start at field 3.
         let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
         let start: f64 = stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()?;
         // SAFETY: sysconf reads a configuration value and takes no pointers.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-        let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
-        (ticks > 0.0).then(|| Duration::from_secs_f64((up - start / ticks).max(0.0)))
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `now` is a live, writable timespec.
+        if ticks <= 0.0 || unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut now) } != 0 { return None }
+        let now = now.tv_sec as f64 + now.tv_nsec as f64 * 1e-9;
+        let (latest, earliest) = (now - start / ticks, now - (start + 1.0) / ticks);
+        let ran = std::fs::read_to_string("/proc/self/schedstat").ok().and_then(|s| {
+            let mut ns = s.split_whitespace().map(|v| v.parse::<f64>().ok());
+            Some((ns.next()?? + ns.next()??) * 1e-9)
+        });
+        let age = match ran {
+            Some(ran) if ran >= earliest => ran.min(latest),
+            _ => (earliest + latest) / 2.0,
+        };
+        Some(Duration::from_secs_f64(age.max(0.0)))
     }
     #[cfg(windows)]
     {
