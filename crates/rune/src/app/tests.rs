@@ -542,3 +542,23 @@ fn on_quit_request_defaults_to_none_and_keeps_on_close_request_and_on_quit_indep
     assert_eq!(resp, crate::QuitResponse::Quit);
     assert_eq!(rt.state, 1);
 }
+
+#[test]
+fn task_pool_keep_threads_defaults_to_two_and_updates_pool() {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::task::set_keep_threads(self.0);
+        }
+    }
+
+    let initial = crate::task::keep_threads();
+    let _restore = Restore(initial);
+    assert_eq!(initial, 2);
+
+    let _app = App::new(spec()).task_pool_keep_threads(0);
+    assert_eq!(crate::task::keep_threads(), 0);
+
+    let _app = App::new(spec()).task_pool_keep_threads(4);
+    assert_eq!(crate::task::keep_threads(), 4);
+}

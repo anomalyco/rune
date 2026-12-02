@@ -27,9 +27,10 @@ static TIDY: OnceLock<fn()> = OnceLock::new();
 /// Sets what a thread that has waited [`IDLE`] with nothing to do runs, once per idle spell (at
 /// least [`IDLE_MIN_GAP`] after its previous tidy), before it waits again with no timer: an app's
 /// allocator giving back the pages that thread holds free (an allocator's per-thread heap gives
-/// back only when its own thread asks). Rune's task and service threads call it when set; an app's
-/// own long-lived threads call [`idle`]. Threads in an app that never sets a hook arm no tidy
-/// timer. The first call wins.
+/// back only when its own thread asks). Rune's task and service threads call it when set (and a
+/// retiring task-pool worker runs it on its way out whenever it ran work since its last tidy); an
+/// app's own long-lived threads call [`idle`]. Threads in an app that never sets a hook arm no
+/// tidy timer. The first call wins.
 pub fn on_idle(tidy: fn()) {
     TIDY.set(tidy).ok();
 }
@@ -42,48 +43,80 @@ pub fn idle() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_idle() -> bool {
+    TIDY.get().is_some()
+}
+
 /// Per-thread idle-tidy schedule (`pool` and [`serve`]): explicit two-state machine so a thread
-/// never arms a timer before work or without a hook, and never purges after every close burst.
+/// never arms a timer before work or without a hook, never purges after every close burst, and
+/// still tidies on exit when work ran since its last tidy.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub(crate) enum Tidy {
-    /// Waiting with no tidy timer; `last` is when this thread last ran the hook.
-    Parked { last: Option<crate::time::Instant> },
-    /// Work ran while a hook was set; run the hook once nothing arrives before `due`.
-    Armed { last: Option<crate::time::Instant>, due: crate::time::Instant },
+    /// No work ran since the last tidy; `last` is when this thread last ran the hook.
+    Idle { last: Option<crate::time::Instant> },
+    /// Work ran since the last tidy; run the hook once nothing arrives before `due`
+    /// (when a hook is installed), or unconditionally when a pool worker exits.
+    Pending { last: Option<crate::time::Instant>, due: crate::time::Instant },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Tidy {
     pub(crate) const fn new() -> Self {
-        Self::Parked { last: None }
+        Self::Idle { last: None }
+    }
+
+    pub(crate) fn on_work_with(
+        self,
+        now: crate::time::Instant,
+        idle: Duration,
+        min_gap: Duration,
+    ) -> Self {
+        let last = match self {
+            Self::Idle { last } | Self::Pending { last, .. } => last,
+        };
+        let due = last.map_or(now + idle, |prev| (prev + min_gap).max(now + idle));
+        Self::Pending { last, due }
     }
 
     pub(crate) fn on_work(self, now: crate::time::Instant) -> Self {
-        let last = match self {
-            Self::Parked { last } | Self::Armed { last, .. } => last,
-        };
-        if TIDY.get().is_none() {
-            return Self::Parked { last };
-        }
-        let due = last.map_or(now + IDLE, |prev| (prev + IDLE_MIN_GAP).max(now + IDLE));
-        Self::Armed { last, due }
+        self.on_work_with(now, IDLE, IDLE_MIN_GAP)
     }
 
-    pub(crate) fn wait(self, now: crate::time::Instant) -> Option<Duration> {
+    pub(crate) fn wait(self, now: crate::time::Instant, has_hook: bool) -> Option<Duration> {
+        if !has_hook {
+            return None;
+        }
         match self {
-            Self::Parked { .. } => None,
-            Self::Armed { due, .. } => Some(due.saturating_duration_since(now)),
+            Self::Idle { .. } => None,
+            Self::Pending { due, .. } => Some(due.saturating_duration_since(now)),
         }
     }
 
-    pub(crate) fn take_due(&mut self, now: crate::time::Instant) -> bool {
+    pub(crate) fn take_due(&mut self, now: crate::time::Instant, has_hook: bool) -> bool {
+        if !has_hook {
+            return false;
+        }
         match *self {
-            Self::Armed { due, .. } if now >= due => {
-                *self = Self::Parked { last: Some(now) };
+            Self::Pending { due, .. } if now >= due => {
+                *self = Self::Idle { last: Some(now) };
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn take_on_exit(&mut self, has_hook: bool) -> bool {
+        if !has_hook {
+            return false;
+        }
+        match *self {
+            Self::Pending { .. } => {
+                *self = Self::Idle { last: None };
+                true
+            }
+            Self::Idle { .. } => false,
         }
     }
 }
@@ -95,6 +128,23 @@ mod pool;
 
 mod queue;
 pub use queue::{Queue, queue};
+
+/// Sets how many idle worker threads the shared native task pool keeps alive indefinitely
+/// (`App::task_pool_keep_threads`). Ignored on the web.
+#[doc(hidden)]
+pub fn set_keep_threads(keep: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    pool::set_keep(keep);
+    #[cfg(target_arch = "wasm32")]
+    let _ = keep;
+}
+
+/// Current idle-thread floor of the shared native task pool.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn keep_threads() -> usize {
+    pool::keep()
+}
 
 /// Runs `work` off the UI thread: on a shared task thread, which takes `name` as its Windows
 /// thread description while it runs, or a task after the current event on the web. Fails only when
@@ -144,14 +194,14 @@ pub fn serve<T: Send + 'static>(
             let mut tidy = Tidy::new();
             loop {
                 // Without a hook, or before the first message and after a tidy, wait untimed.
-                let got = match tidy.wait(crate::time::now()) {
+                let got = match tidy.wait(crate::time::now(), has_idle()) {
                     Some(wait) => rx.recv_timeout(wait),
                     None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
                 let message = match got {
                     Ok(message) => message,
                     Err(RecvTimeoutError::Timeout) => {
-                        if tidy.take_due(crate::time::now()) {
+                        if tidy.take_due(crate::time::now(), has_idle()) {
                             idle();
                         }
                         continue;
