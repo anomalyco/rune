@@ -416,7 +416,7 @@ pub(crate) fn apply_wayland_configure_with_scale(
     )
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 fn apply_wayland_configure_inner(
     state: &mut WaylandResize,
     configured: (u32, u32),
@@ -644,6 +644,7 @@ impl super::OverlayCore {
     pub(super) fn apply_content_resize_gpu(
         &mut self,
         app: &mut dyn super::OverlayApp,
+        #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
         event_loop: Option<&winit::event_loop::ActiveEventLoop>,
         next: (f32, f32),
     ) -> bool {
@@ -653,6 +654,7 @@ impl super::OverlayCore {
         let scale = live.scale;
         match &mut live.backing {
             super::Backing::Window(window) => {
+                #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
                 let window = window.clone();
                 #[cfg(target_os = "macos")]
                 if let Some(panel) = &self.panel {

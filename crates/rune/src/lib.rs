@@ -367,6 +367,8 @@ pub use platform::desktop_settings::DesktopSettingWatch;
 pub use platform::desktop_settings::desktop_setting;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub use platform::embed;
+#[cfg(target_os = "ios")]
+pub use platform::ios;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use platform::macos::appearance as macos_appearance;

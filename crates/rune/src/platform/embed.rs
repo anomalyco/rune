@@ -24,7 +24,7 @@ use crate::time::Instant;
 use crate::tooling::AppSpec;
 #[cfg(target_vendor = "apple")]
 use crate::tooling::runtime_for;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::tooling::runtime_for_configured;
 use crate::window::Missed;
 
@@ -240,6 +240,43 @@ impl LayerHostCore {
         self.suspended = true;
     }
 
+    #[cfg(target_vendor = "apple")]
+    unsafe fn attach_core_animation_layer(
+        &mut self,
+        rt: &mut RuntimeCore,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(), String> {
+        if layer.is_null() {
+            return Err("null CAMetalLayer pointer".into());
+        }
+        // Drop any previous swapchain before creating a new surface.
+        self.surface = None;
+        // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
+        let surface = unsafe {
+            self.gpu
+                .instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                .map_err(|e| format!("create_surface_unsafe: {e}"))?
+        };
+        let scale = scale.max(1.0);
+        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
+        let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        let srgb_blend = rt.srgb_blend();
+        let (config, _) = crate::window::surface_config(&surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false)
+            .ok_or_else(|| "CAMetalLayer has no supported wgpu surface configuration".to_owned())?;
+        crate::window::configure(&surface, &self.gpu, &config)?;
+        let target_format = crate::window::blend_target(config.format, srgb_blend);
+        crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
+        self.surface = Some(AttachedSurface { surface, config });
+        self.surface_health.step(EmbedSurfaceEvent::Resized);
+        self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
+        rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
+        Ok(())
+    }
+
     #[cfg(target_os = "android")]
     unsafe fn attach_native_window(
         &mut self,
@@ -399,6 +436,46 @@ impl<S: 'static> LayerHost<S> {
         Ok(Self { core, compositor: None, rt })
     }
 
+    #[cfg(target_os = "ios")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn from_core_animation_layer_configured(
+        layer: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        config: Option<crate::app::RuntimeConfig<S>>,
+    ) -> Result<Self, String> {
+        // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
+        let (mut core, size, scale, now) = unsafe { LayerHostCore::from_core_animation_layer(layer, viewport, scale) }?;
+        let text_scale_wake = wake.clone();
+        let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
+        rt.set_touch_controls(true);
+        rt.set_system_text_scale(crate::platform::text_scale::current());
+        crate::platform::text_scale::follow_waker(text_scale_wake);
+        core.configure_runtime(rt.core_mut(), now);
+        Ok(Self { core, compositor: None, rt })
+    }
+
+    /// Reattaches a fresh `CAMetalLayer *` after [`Self::detach_surface`], keeping the existing
+    /// [`Runtime`] and app state intact.
+    ///
+    /// # Safety
+    /// `layer` must be a valid `CAMetalLayer` pointer that outlives the attached surface until
+    /// the next [`Self::detach_surface`] or drop.
+    #[cfg(target_vendor = "apple")]
+    pub unsafe fn attach_core_animation_layer(
+        &mut self,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(), String> {
+        // SAFETY: caller upholds `attach_core_animation_layer`'s safety contract.
+        unsafe { self.core.attach_core_animation_layer(self.rt.core_mut(), layer, viewport, scale) }
+    }
+
     /// Attaches a new Rune runtime and GPU surface to an Android `ANativeWindow *`.
     ///
     /// # Safety
@@ -471,9 +548,14 @@ impl<S: 'static> LayerHost<S> {
 
     /// Attaches a custom [`Compositor`] (e.g. for [`El::effect`](crate::El::effect) shader passes)
     /// and turns on `Runtime::track_marks` so `rt.marks` aligns with `rt.instances`.
-    pub fn with_compositor(mut self, compositor: impl Compositor<S>) -> Self {
+    pub fn with_compositor(self, compositor: impl Compositor<S>) -> Self {
+        self.with_boxed_compositor(Box::new(compositor))
+    }
+
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn with_boxed_compositor(mut self, compositor: Box<dyn Compositor<S>>) -> Self {
         self.rt.track_marks = true;
-        self.compositor = Some(Box::new(compositor));
+        self.compositor = Some(compositor);
         self
     }
 

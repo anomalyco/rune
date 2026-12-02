@@ -15,7 +15,7 @@ pub use resize_edges::ResizeEdges;
 pub use transient::{TransientOutcome, TransientParent};
 
 pub(crate) use transient::TransientSpec;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 pub(crate) use transient::is_valid_wayland_handle;
 
 pub(crate) use display::{OpenAs, PlaceRequest};

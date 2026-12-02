@@ -1,0 +1,271 @@
+//! Type-erased iOS app driver bridging `App<S>` and `LayerHost<S>` inside `RuneView`.
+
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use crate::app::{App, RuntimeConfig, Shared};
+use crate::compose::Compositor;
+use crate::platform::embed::{EmbedFrame, LayerHost};
+use crate::runtime::Waker;
+use crate::tooling::AppSpec;
+use crate::window::WindowHandle;
+use crate::{ColorScheme, Haptic, TouchPhase};
+
+#[inline]
+fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
+    match scheme {
+        ColorScheme::System => system_dark,
+        ColorScheme::Dark => true,
+        ColorScheme::Light => false,
+    }
+}
+
+/// Type-erased interface held by `RuneView` so Objective-C callbacks drive any `App<S>` without
+/// knowing `S`.
+pub(super) trait IosApp {
+    fn connect_waker(&mut self, wake: Waker);
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attach_layer(
+        &mut self,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        safe_area: [f32; 4],
+        keyboard_inset: f32,
+        wake: Waker,
+    ) -> Result<(), String>;
+    fn detach_layer(&mut self);
+    fn resize(&mut self, viewport: (f32, f32), scale: f32);
+    fn set_dark(&mut self, dark: bool);
+    fn set_safe_area(&mut self, insets: [f32; 4]);
+    fn set_keyboard_inset(&mut self, points: f32);
+    fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64);
+    fn frame(&mut self) -> Option<EmbedFrame>;
+    fn take_haptics(&mut self) -> Vec<Haptic>;
+    fn shutdown(&mut self);
+}
+
+struct PendingApp<S: 'static> {
+    spec: AppSpec<S>,
+    state: S,
+    runtime_config: RuntimeConfig<S>,
+}
+
+pub(super) struct BoxedApp<S: 'static> {
+    pending: Option<PendingApp<S>>,
+    host: Option<LayerHost<S>>,
+    shared: Arc<Shared<S>>,
+    color_scheme: ColorScheme,
+    compositor: Option<Box<dyn Compositor<S>>>,
+    on_window: Option<crate::app::OnWindow>,
+    on_window_released: Option<crate::app::OnWindow>,
+    on_ready: Option<crate::app::OnWindow>,
+    handle: WindowHandle,
+    announced: bool,
+    ready_notified: bool,
+    system_dark: bool,
+    safe_area: [f32; 4],
+    keyboard_inset: f32,
+}
+
+impl<S: 'static> BoxedApp<S> {
+    pub(super) fn new(mut app: App<S>) -> Box<dyn IosApp> {
+        let color_scheme = app.color_scheme;
+        let compositor = app.compositor.take();
+        let on_window = app.on_window.take();
+        let on_window_released = app.on_window_released.take();
+        let on_ready = app.on_ready.take();
+        let (spec, state, shared, runtime_config) = app.into_parts(None);
+        Box::new(Self {
+            pending: Some(PendingApp {
+                spec,
+                state,
+                runtime_config,
+            }),
+            host: None,
+            shared,
+            color_scheme,
+            compositor,
+            on_window,
+            on_window_released,
+            on_ready,
+            handle: WindowHandle::new("main"),
+            announced: false,
+            ready_notified: false,
+            system_dark: true,
+            safe_area: [0.0; 4],
+            keyboard_inset: 0.0,
+        })
+    }
+
+    fn apply_env(&mut self, scale: f32) {
+        let dark = effective_dark(self.color_scheme, self.system_dark);
+        self.handle.set_non_winit_scale(Some(f64::from(scale)));
+        if let Some(host) = &mut self.host {
+            let rt = host.runtime_mut();
+            rt.set_system_dark(dark);
+            rt.set_safe_area(self.safe_area);
+            rt.set_keyboard_inset(self.keyboard_inset);
+        }
+    }
+
+    fn announce_created(&mut self) {
+        if !self.announced {
+            self.announced = true;
+            if let Some(on_window) = self.on_window.as_mut() {
+                on_window(&self.handle);
+            }
+        }
+    }
+
+    fn notify_released(&mut self) {
+        if self.announced {
+            self.announced = false;
+            if let Some(on_released) = self.on_window_released.as_mut() {
+                on_released(&self.handle);
+            }
+        }
+    }
+}
+
+impl<S: 'static> Drop for BoxedApp<S> {
+    fn drop(&mut self) {
+        self.notify_released();
+    }
+}
+
+impl<S: 'static> IosApp for BoxedApp<S> {
+    fn connect_waker(&mut self, wake: Waker) {
+        self.shared.connect(wake);
+    }
+
+    unsafe fn attach_layer(
+        &mut self,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        safe_area: [f32; 4],
+        keyboard_inset: f32,
+        wake: Waker,
+    ) -> Result<(), String> {
+        self.system_dark = dark;
+        self.safe_area = safe_area;
+        self.keyboard_inset = keyboard_inset;
+        if let Some(host) = &mut self.host {
+            // SAFETY: caller guarantees `layer` is a valid live `CAMetalLayer` pointer.
+            unsafe { host.attach_core_animation_layer(layer, viewport, scale) }?;
+            let rt = host.runtime_mut();
+            rt.set_live_visible(true);
+            rt.window_focus(true);
+            self.shared.set_visible(true);
+            self.apply_env(scale);
+            return Ok(());
+        }
+        let Some(pending) = self.pending.take() else {
+            return Err("iOS host has neither a pending app nor a live LayerHost".into());
+        };
+        let eff_dark = effective_dark(self.color_scheme, dark);
+        // SAFETY: caller guarantees `layer` is a valid live `CAMetalLayer` pointer.
+        let mut host = unsafe {
+            LayerHost::from_core_animation_layer_configured(
+                layer,
+                &pending.spec,
+                pending.state,
+                viewport,
+                scale,
+                eff_dark,
+                wake,
+                Some(pending.runtime_config),
+            )
+        }?;
+        if let Some(compositor) = self.compositor.take() {
+            host = host.with_boxed_compositor(compositor);
+        }
+        {
+            let rt = host.runtime_mut();
+            rt.set_live_visible(true);
+            rt.window_focus(true);
+        }
+        self.host = Some(host);
+        self.shared.set_visible(true);
+        self.apply_env(scale);
+        self.announce_created();
+        Ok(())
+    }
+
+    fn detach_layer(&mut self) {
+        self.shared.set_visible(false);
+        self.handle.set_non_winit_scale(None);
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().window_focus(false);
+            host.runtime_mut().set_live_visible(false);
+            host.detach_surface();
+        }
+    }
+
+    fn resize(&mut self, viewport: (f32, f32), scale: f32) {
+        self.handle.set_non_winit_scale(Some(f64::from(scale)));
+        if let Some(host) = &mut self.host {
+            host.resize(viewport, scale);
+        }
+    }
+
+    fn set_dark(&mut self, dark: bool) {
+        self.system_dark = dark;
+        let eff_dark = effective_dark(self.color_scheme, dark);
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_dark(eff_dark);
+        }
+    }
+
+    fn set_safe_area(&mut self, insets: [f32; 4]) {
+        self.safe_area = insets;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_safe_area(insets);
+        }
+    }
+
+    fn set_keyboard_inset(&mut self, points: f32) {
+        self.keyboard_inset = points;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_keyboard_inset(points);
+        }
+    }
+
+    fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64) {
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().touch(id, phase, x, y, time_secs);
+        }
+    }
+
+    fn frame(&mut self) -> Option<EmbedFrame> {
+        let host = self.host.as_mut()?;
+        let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
+        let out = host.frame();
+        if out.drew && !self.ready_notified {
+            self.ready_notified = true;
+            self.handle.set_ready(true);
+            if let Some(on_ready) = self.on_ready.as_mut() {
+                on_ready(&self.handle);
+            }
+        }
+        Some(out)
+    }
+
+    fn take_haptics(&mut self) -> Vec<Haptic> {
+        self.host.as_mut().map_or_else(Vec::new, LayerHost::take_haptics)
+    }
+
+    fn shutdown(&mut self) {
+        self.detach_layer();
+        self.ready_notified = false;
+        self.handle.set_ready(false);
+        self.notify_released();
+        self.host = None;
+        self.pending = None;
+    }
+}

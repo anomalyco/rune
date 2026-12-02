@@ -1,0 +1,64 @@
+//! C FFI entrypoints for Swift / Objective-C hosts embedding a `RuneView`.
+//!
+//! An iOS static library crate exports its own app constructor calling [`super::view`] or
+//! [`super::view_app`], and Swift/Objective-C calls these lifecycle helpers on the returned
+//! `UIView *` pointer.
+
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+
+use super::view;
+
+/// Wakes a live `RuneView` from any thread (for example when Swift delivers asynchronous state).
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` returned by [`crate::ios::view`] / [`crate::ios::view_app`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_wake(view_ptr: *mut c_void) {
+    // SAFETY: caller upholds the pointer contract.
+    unsafe { view::dispatch_wake(view_ptr) };
+}
+
+/// Pauses `CADisplayLink` rendering on a `RuneView` (for example in a SwiftUI scene phase
+/// transition to `.background`). Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_pause(view_ptr: *mut c_void) {
+    // SAFETY: caller upholds the main-thread pointer contract.
+    unsafe { view::dispatch_pause(view_ptr) };
+}
+
+/// Resumes rendering on a paused `RuneView`. Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_resume(view_ptr: *mut c_void) {
+    // SAFETY: caller upholds the main-thread pointer contract.
+    unsafe { view::dispatch_resume(view_ptr) };
+}
+
+/// Reports the current software-keyboard bottom overlap height in points so `Cx::keyboard_inset()`
+/// updates without resizing the layout viewport. Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_set_keyboard_inset(view_ptr: *mut c_void, points: f32) {
+    // SAFETY: caller upholds the main-thread pointer contract.
+    unsafe { view::dispatch_keyboard_inset(view_ptr, points) };
+}
+
+/// Tears down a `RuneView`'s display link and Metal surface and releases the owned +1 reference
+/// returned by [`crate::ios::view`] / [`crate::ios::view_app`]. Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a +1 owned `RuneView *` not used again after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_destroy(view_ptr: *mut c_void) {
+    // SAFETY: caller transfers ownership of the retained `RuneView *` on the main thread.
+    unsafe { view::destroy_view(view_ptr) };
+}
