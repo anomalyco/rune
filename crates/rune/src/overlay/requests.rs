@@ -270,6 +270,9 @@ pub(super) struct Requests {
     pub xwayland_input: Option<bool>,
     pub inhibit_idle: Option<bool>,
     pub outside: Option<Option<crate::OutsideArea>>,
+    pub wayland_layer: Option<crate::WaylandLayer>,
+    pub exclusive_zone: Option<crate::ExclusiveZone>,
+    pub span_edge: Option<bool>,
     /// `OverlayHandle::activation_token` replies, started before this turn's show, hide, or
     /// `release_keys`, while the surface may still have the keys.
     #[cfg(not(target_arch = "wasm32"))]

@@ -69,6 +69,19 @@ impl ContentSizing {
     pub(crate) const fn fits_any(self) -> bool {
         !matches!(self, Self::Fixed)
     }
+
+    /// Strips any axis owned by the compositor (`stretched`) so content sizing fits only
+    /// client-sized axes and never fights a compositor-stretched bar or dock axis.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) const fn without_compositor_axes(self, stretched: super::wayland_layer::CompositorSizedAxes) -> Self {
+        match (self.fits_width() && !stretched.width, self.fits_height() && !stretched.height) {
+            (true, true) => Self::Fit,
+            (false, true) => Self::FitHeight,
+            (true, false) => Self::FitWidth,
+            (false, false) => Self::Fixed,
+        }
+    }
 }
 
 /// Optional `(min_size, max_size)` logical-point bounds for a content-sized root.
@@ -524,17 +537,6 @@ impl super::OverlayCore {
             .map_or(DEFAULT_MAX_PHYS_DIM, |g| g.device.limits().max_texture_dimension_2d)
     }
 
-    /// Whether content sizing is active (suppressed under `OverlayPlacement::FullScreen`).
-    pub(super) fn sizing_active(&self) -> bool {
-        self.sizing.mode.fits_any()
-            && !matches!(self.options.placement, Some(OverlayPlacement::FullScreen))
-    }
-
-    /// Active content-sizing mode, or `ContentSizing::Fixed` when suppressed (e.g. `FullScreen`).
-    pub(super) fn effective_sizing_mode(&self) -> ContentSizing {
-        if self.sizing_active() { self.sizing.mode } else { ContentSizing::Fixed }
-    }
-
     /// Non-committing pre-show / prewarm measurement at the target monitor's scale, work area,
     /// bounds, and planned `RendererKind`. Updates `self.canvas_size` and `self.at.size`.
     pub(super) fn fit_for_show_in(
@@ -542,9 +544,18 @@ impl super::OverlayCore {
         app: &mut dyn super::OverlayApp,
         event_loop: Option<&winit::event_loop::ActiveEventLoop>,
     ) {
-        if !self.sizing_active() {
-            app.rt_mut().host.content_sizing = ContentSizing::Fixed;
-            app.rt_mut().host.content_limits = (None, None);
+        self.fit_for_show_with_live(app, event_loop, self.has_live_wayland_layer_surface());
+    }
+
+    pub(super) fn fit_for_show_with_live(
+        &mut self,
+        app: &mut dyn super::OverlayApp,
+        event_loop: Option<&winit::event_loop::ActiveEventLoop>,
+        use_live_stretched_axis: bool,
+    ) {
+        let effective = self.effective_sizing_config();
+        if effective.mode.is_fixed() {
+            self.sync_runtime_sizing(app.rt_mut());
             return;
         }
         let (work_area, scale) = match event_loop {
@@ -567,27 +578,40 @@ impl super::OverlayCore {
         )
         .renderer_kind();
         let max_phys = self.max_phys_dim();
-        let limits = layout_limits(self.sizing, work_area, scale, max_phys);
+        let limits = layout_limits(effective, work_area, scale, max_phys);
+        let stretched = self.compositor_sized_axes();
         let base = match self.options.placement {
             Some(OverlayPlacement::Rect { width, height, .. }) => (width.max(1.0), height.max(1.0)),
-            _ => (self.canvas_size.0.max(1.0), self.canvas_size.1.max(1.0)),
+            _ => {
+                let inset = super::wayland_layer::inset_for_placement(self.at, self.options.placement);
+                super::wayland_layer::stretched_base_size(
+                    stretched,
+                    self.canvas_size,
+                    use_live_stretched_axis.then_some(self.at.size),
+                    work_area,
+                    inset,
+                )
+            }
         };
-        {
+        let mode_changed = {
             let rt = app.rt_mut();
+            let changed = rt.host.content_sizing != effective.mode;
             rt.set_renderer_kind(planned_kind);
-            rt.host.content_sizing = self.sizing.mode;
+            rt.host.content_sizing = effective.mode;
             rt.host.content_limits = limits;
             if rt.window_viewport() != base || (rt.window_scale() - scale).abs() > f32::EPSILON {
                 rt.set_viewport(base, scale);
             }
-        }
-        let fitted = if app.rt().stats.commits == 0 || app.rt().stale() {
-            let raw = app.measure_content();
-            resolve_content_size(self.sizing, self.options.placement, base, raw, work_area, scale, max_phys)
-        } else {
-            resolve_content_size(self.sizing, self.options.placement, base, self.canvas_size, work_area, scale, max_phys)
+            changed
         };
-        self.canvas_size = fitted;
+        let fitted = if mode_changed || app.rt().stats.commits == 0 || app.rt().stale() {
+            let raw = app.measure_content();
+            resolve_content_size(effective, self.options.placement, base, raw, work_area, scale, max_phys)
+        } else {
+            let current = (if stretched.width { base.0 } else { self.canvas_size.0 }, if stretched.height { base.1 } else { self.canvas_size.1 });
+            resolve_content_size(effective, self.options.placement, base, current, work_area, scale, max_phys)
+        };
+        self.record_client_size(fitted);
         self.at.size = fitted;
         app.rt_mut().set_viewport(fitted, scale);
     }
@@ -595,14 +619,15 @@ impl super::OverlayCore {
     /// Checks right after a runtime step whether a live content-sized overlay needs a
     /// same-frame resize before painting and presenting.
     pub(super) fn take_live_fit_resize(&mut self, rt: &mut crate::runtime::RuntimeCore) -> Option<(f32, f32)> {
-        if !self.sizing_active() {
+        let effective = self.effective_sizing_config();
+        if effective.mode.is_fixed() {
             rt.host.overlay_fit.take();
             return None;
         }
         let raw = rt.host.overlay_fit.take()?;
         let scale = self.live_scale().unwrap_or_else(|| rt.window_scale());
         let next = resolve_content_size(
-            self.sizing,
+            effective,
             self.options.placement,
             self.at.size,
             raw,
@@ -610,7 +635,7 @@ impl super::OverlayCore {
             scale,
             self.max_phys_dim(),
         );
-        self.canvas_size = next;
+        self.record_client_size(next);
         size_changed(self.at.size, next, scale).then_some(next)
     }
 
@@ -623,7 +648,7 @@ impl super::OverlayCore {
         next: (f32, f32),
     ) -> bool {
         self.at.size = next;
-        self.canvas_size = next;
+        self.record_client_size(next);
         let Some(live) = self.surface.live_mut() else { return false };
         let scale = live.scale;
         match &mut live.backing {
@@ -700,7 +725,7 @@ impl super::OverlayCore {
         if !matches!(self.surface.live().map(|l| &l.backing), Some(super::Backing::Layer(_))) {
             return WaylandContentResize::NotLayer;
         }
-        self.canvas_size = next;
+        self.record_client_size(next);
         let (action, commit_target) = plan_wayland_content_resize(&mut self.wayland_resize, self.at.size, next);
         if let Some(target) = commit_target
             && let Some(super::Live { backing: super::Backing::Layer(layer), .. }) = self.surface.live_mut()
@@ -722,7 +747,7 @@ impl super::OverlayCore {
         next: (f32, f32),
     ) {
         self.at.size = next;
-        self.canvas_size = next;
+        self.record_client_size(next);
         let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) else { return };
         if let Some(el) = event_loop
             && self.position_owner.is_managed()

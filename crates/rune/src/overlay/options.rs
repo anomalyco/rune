@@ -216,6 +216,7 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) max_size: Option<(f32, f32)>,
     pub(crate) outside_namespace: Option<String>,
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
+    pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
 }
 
 /// Holes left out of a layer-shell overlay's outside-press catcher, in the display's logical
@@ -742,6 +743,7 @@ impl<T: 'static> OverlaySpec<T> {
             frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, on_outside_press: None,
+            wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
         }
     }
 }
@@ -834,8 +836,24 @@ pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: 
         None => (at.edge, at.margin, at.align, at.inset),
     };
     let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
-    let x = match align { Align::Start => inset, Align::Center => (area.0 - w) / 2.0, Align::End => area.0 - w - inset };
-    let y = match edge { ScreenEdge::Top => margin, ScreenEdge::Bottom => area.1 - h - margin };
+    let (x, y) = match edge {
+        ScreenEdge::Top => (
+            match align { Align::Start => inset, Align::Center => (area.0 - w) / 2.0, Align::End => area.0 - w - inset },
+            margin,
+        ),
+        ScreenEdge::Bottom => (
+            match align { Align::Start => inset, Align::Center => (area.0 - w) / 2.0, Align::End => area.0 - w - inset },
+            area.1 - h - margin,
+        ),
+        ScreenEdge::Left => (
+            margin,
+            match align { Align::Start => inset, Align::Center => (area.1 - h) / 2.0, Align::End => area.1 - h - inset },
+        ),
+        ScreenEdge::Right => (
+            area.0 - w - margin,
+            match align { Align::Start => inset, Align::Center => (area.1 - h) / 2.0, Align::End => area.1 - h - inset },
+        ),
+    };
     [x, y, w, h]
 }
 

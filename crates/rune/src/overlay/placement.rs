@@ -131,14 +131,39 @@ fn position_in_with_pointer(
     let top = i64::from(wy);
     let right = left + i64::from(ww);
     let bottom = top + i64::from(wh);
-    let x = match align {
-        Align::Start => left + px(inset),
-        Align::Center => left + (i64::from(ww) - w) / 2,
-        Align::End => right - w - px(inset),
-    };
-    let y = match edge {
-        ScreenEdge::Top => top + px(margin),
-        ScreenEdge::Bottom => bottom - h - px(margin),
+    let (x, y) = match edge {
+        ScreenEdge::Top => (
+            match align {
+                Align::Start => left + px(inset),
+                Align::Center => left + (i64::from(ww) - w) / 2,
+                Align::End => right - w - px(inset),
+            },
+            top + px(margin),
+        ),
+        ScreenEdge::Bottom => (
+            match align {
+                Align::Start => left + px(inset),
+                Align::Center => left + (i64::from(ww) - w) / 2,
+                Align::End => right - w - px(inset),
+            },
+            bottom - h - px(margin),
+        ),
+        ScreenEdge::Left => (
+            left + px(margin),
+            match align {
+                Align::Start => top + px(inset),
+                Align::Center => top + (i64::from(wh) - h) / 2,
+                Align::End => bottom - h - px(inset),
+            },
+        ),
+        ScreenEdge::Right => (
+            right - w - px(margin),
+            match align {
+                Align::Start => top + px(inset),
+                Align::Center => top + (i64::from(wh) - h) / 2,
+                Align::End => bottom - h - px(inset),
+            },
+        ),
     };
     PhysicalPosition::new(
         x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
