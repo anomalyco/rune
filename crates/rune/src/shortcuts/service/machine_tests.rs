@@ -112,8 +112,12 @@ static CHORDS: LazyLock<[Shortcut; 2]> = LazyLock::new(|| [chord(X), chord(Y)]);
 fn chord(text: &str) -> Shortcut { text.parse().unwrap() }
 
 /// Claims on the chords these tests use, in order. Other tests share `NATIVE`.
-fn claims(native: &Mutex<Vec<(ShortcutId, Shortcut, &'static str)>>) -> Vec<(u32, &'static str)> {
-    native.lock().unwrap().iter().filter(|(_, s, _)| CHORDS.contains(s)).map(|(id, _, title)| (id.0, *title)).collect()
+trait AsChord { fn as_chord(&self) -> Option<&Shortcut>; }
+impl AsChord for Shortcut { fn as_chord(&self) -> Option<&Shortcut> { Some(self) } }
+impl AsChord for Trigger { fn as_chord(&self) -> Option<&Shortcut> { match self { Self::Chord(s) => Some(s), Self::DoublePress(_) => None } } }
+
+fn claims<T: AsChord>(native: &Mutex<Vec<(ShortcutId, T, &'static str)>>) -> Vec<(u32, &'static str)> {
+    native.lock().unwrap().iter().filter(|(_, s, _)| s.as_chord().is_some_and(|c| CHORDS.contains(c))).map(|(id, _, title)| (id.0, *title)).collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,7 +155,7 @@ impl Backend for Scripted {
 
 impl Drop for Scripted {
     fn drop(&mut self) {
-        let mut standing: Vec<u32> = claims(if self.0 == Side::Old { &OLD_NATIVE } else { &NATIVE }).into_iter().map(|(id, _)| id).collect();
+        let mut standing: Vec<u32> = if self.0 == Side::Old { claims(&OLD_NATIVE) } else { claims(&NATIVE) }.into_iter().map(|(id, _)| id).collect();
         standing.sort();
         RIG.with(|rig| rig.borrow_mut().note(self.0, Note::Closed(standing)));
     }
@@ -171,7 +175,7 @@ enum Start { Headless, NoBackend, EmptyBackend }
 
 fn old_engine(title: &'static str, start: Start) -> OldEngine {
     let native = matches!(start, Start::EmptyBackend).then(|| Box::new(Scripted(Side::Old)) as NativeBackend);
-    OldEngine { title, headless: matches!(start, Start::Headless), wayland: true, sink: Arc::new(|_, _| {}), connect: connect_old, native, registrations: HashMap::new() }
+    OldEngine { title, headless: matches!(start, Start::Headless), wayland: true, sink: Arc::new(|_, _, _| {}), connect: connect_old, native, registrations: HashMap::new() }
 }
 
 fn new_engine(title: &'static str, start: Start) -> Engine {
@@ -180,7 +184,7 @@ fn new_engine(title: &'static str, start: Start) -> Engine {
         Start::NoBackend => Bindings::Disconnected,
         Start::EmptyBackend => Bindings::Connected { native: Box::new(Scripted(Side::New)) as NativeBackend, registrations: HashMap::new() },
     };
-    Engine { title, wayland: true, sink: Arc::new(|_, _| {}), connect: connect_new, bindings }
+    Engine { title, wayland: true, sink: Arc::new(|_, _, _| {}), connect: connect_new, bindings }
 }
 
 /// Whether a backend is connected, and the sorted registrations.
@@ -192,13 +196,22 @@ fn listed(registrations: &HashMap<ShortcutId, Shortcut>) -> Vec<(u32, String)> {
     list
 }
 
+fn listed_triggers(registrations: &HashMap<ShortcutId, Trigger>) -> Vec<(u32, String)> {
+    let mut list: Vec<_> = registrations.iter().map(|(id, t)| match t {
+        Trigger::Chord(s) => (id.0, format!("{s:?}")),
+        Trigger::DoublePress(d) => (id.0, format!("{d:?}")),
+    }).collect();
+    list.sort();
+    list
+}
+
 fn old_view(engine: &OldEngine) -> EngineView { (engine.native.is_some(), listed(&engine.registrations)) }
 
 fn new_view(engine: &Engine) -> EngineView {
     match &engine.bindings {
-        Bindings::Virtual(registrations) => (false, listed(registrations)),
+        Bindings::Virtual(registrations) => (false, listed_triggers(registrations)),
         Bindings::Disconnected => (false, vec![]),
-        Bindings::Connected { registrations, .. } => (true, listed(registrations)),
+        Bindings::Connected { registrations, .. } => (true, listed_triggers(registrations)),
     }
 }
 
@@ -301,7 +314,7 @@ fn every_engine_sequence_matches_the_old_engine() {
 #[test]
 fn no_backend_connects_while_an_empty_backend_binds() {
     let (id, shortcut) = (ShortcutId(1), chord("ctrl+alt+shift+f22"));
-    let register = || BindEvent::Register { id, shortcut: shortcut.clone(), claimed: false };
+    let register = || BindEvent::Register { id, trigger: Trigger::Chord(shortcut.clone()), claimed: false };
 
     let mut none = Bindings::<()>::Disconnected;
     assert!(matches!(step_bindings(&mut none, register()).into_iter().next(), Some(BindEffect::Connect { .. })));
@@ -316,12 +329,12 @@ fn no_backend_connects_while_an_empty_backend_binds() {
 #[test]
 fn the_last_unregistration_closes_before_disclaiming_and_release_closes_first() {
     let (id, shortcut) = (ShortcutId(1), chord("ctrl+alt+shift+f22"));
-    let mut state = Bindings::Connected { native: (), registrations: HashMap::from([(id, shortcut.clone())]) };
+    let mut state = Bindings::Connected { native: (), registrations: HashMap::from([(id, Trigger::Chord(shortcut.clone()))]) };
     let effects: Vec<_> = step_bindings(&mut state, BindEvent::Unbound(id)).into_iter().collect();
     // differs from dev: the native goes first, so the claim outlives the grab it describes.
     assert!(matches!(effects.as_slice(), [BindEffect::Disconnect(()), BindEffect::Disclaim(_)]));
 
-    let mut state = Bindings::Connected { native: (), registrations: HashMap::from([(id, shortcut)]) };
+    let mut state = Bindings::Connected { native: (), registrations: HashMap::from([(id, Trigger::Chord(shortcut))]) };
     let effects: Vec<_> = step_bindings(&mut state, BindEvent::Release).into_iter().collect();
     assert!(matches!(effects.as_slice(), [BindEffect::Disconnect(()), BindEffect::DisclaimAll(_)]));
     assert!(matches!(state, Bindings::Disconnected));
@@ -341,8 +354,8 @@ const OWNER_WITHOUT_GRAB: &str = "an owner is on record for a chord no live engi
 const WAKE_LETS_GO: &str = "a call in its wake no longer keeps the engine's claims";
 const STALE_CLOSE_KEEPS: &str = "a replaced host's close left the newer host's engine and handlers";
 
-fn overlap_claims(native: &Mutex<Vec<(ShortcutId, Shortcut, &'static str)>>) -> Vec<u32> {
-    let mut claims: Vec<_> = native.lock().unwrap().iter().filter(|(_, s, _)| *s == *OVERLAP_CHORD).map(|(id, ..)| id.0).collect();
+fn overlap_claims<T: AsChord>(native: &Mutex<Vec<(ShortcutId, T, &'static str)>>) -> Vec<u32> {
+    let mut claims: Vec<_> = native.lock().unwrap().iter().filter(|(_, s, _)| s.as_chord() == Some(&*OVERLAP_CHORD)).map(|(id, ..)| id.0).collect();
     claims.sort();
     claims
 }

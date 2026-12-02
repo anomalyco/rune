@@ -14,7 +14,7 @@ fn mock_backend_errors_are_not_confused_with_conflicts() {
     }
     for error in [ShortcutError::Conflict, ShortcutError::Unsupported, ShortcutError::PermissionDenied, ShortcutError::Backend("disconnected".into())] {
         let bindings = Bindings::Connected { native: Box::new(Mock(error.clone())) as NativeBackend, registrations: HashMap::new() };
-        let mut engine = Engine { title: "mock", wayland: false, sink: Arc::new(|_, _| {}), connect: connect_unused, bindings };
+        let mut engine = Engine { title: "mock", wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings };
         assert_eq!(engine.register(ShortcutId(1), "ctrl+a".parse().unwrap()), Err(error));
         assert!(matches!(engine.bindings, Bindings::Disconnected));
     }
@@ -31,7 +31,7 @@ fn conflicts_name_the_app_that_holds_the_chord() {
         fn unregister(&mut self, _: ShortcutId) -> Result<(), ShortcutError> { Ok(()) }
     }
     let chord: Shortcut = "ctrl+alt+shift+f17".parse().unwrap();
-    let native = |title| Engine { title, wayland: false, sink: Arc::new(|_, _| {}), connect: connect_unused, bindings: Bindings::Connected { native: Box::new(Accept) as NativeBackend, registrations: HashMap::new() } };
+    let native = |title| Engine { title, wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings: Bindings::Connected { native: Box::new(Accept) as NativeBackend, registrations: HashMap::new() } };
     let (mut first, mut second) = (native("First"), native("Second"));
     first.register(ShortcutId(u32::MAX - 1), chord.clone()).unwrap();
     assert_eq!(second.register(ShortcutId(u32::MAX - 2), chord.clone()), Err(ShortcutError::Conflict),
@@ -146,7 +146,7 @@ fn activation_tokens_are_scoped_to_the_handler_and_shutdown_breaks_handle_cycles
         *state = true;
     }).unwrap();
     app.shared.shortcuts.control.call(move |engine| {
-        (engine.sink)(id, Some("compositor-token".into()));
+        (engine.sink)(id, ShortcutPhase::Pressed, Some("compositor-token".into()));
         Ok(())
     }).unwrap();
     let mut state = false;
@@ -176,7 +176,7 @@ impl Backend for Grab {
 // A desktop grab stands until the backend is gone, so the claim that names it must stand too.
 impl Drop for Grab {
     fn drop(&mut self) {
-        let held = NATIVE.lock().unwrap().iter().any(|(.., s, _)| *s == GRAB_CHORD.parse::<Shortcut>().unwrap());
+        let held = NATIVE.lock().unwrap().iter().any(|(.., t, _)| *t == Trigger::Chord(GRAB_CHORD.parse::<Shortcut>().unwrap()));
         RETIRED_WITH_CLAIM.lock().unwrap().push(held);
     }
 }
@@ -187,12 +187,12 @@ fn grab(_: bool, _: Sink) -> Result<NativeBackend, ShortcutError> { Ok(Box::new(
 fn a_backend_retires_before_its_chord_stops_naming_an_owner() {
     RETIRED_WITH_CLAIM.lock().unwrap().clear();
     let shortcut = GRAB_CHORD.parse::<Shortcut>().unwrap();
-    let mut engine = Engine { title: "Grab", wayland: false, sink: Arc::new(|_, _| {}), connect: grab, bindings: Bindings::Disconnected };
+    let mut engine = Engine { title: "Grab", wayland: false, sink: Arc::new(|_, _, _| {}), connect: grab, bindings: Bindings::Disconnected };
     let id = ShortcutId(0x7000_0001);
     engine.register(id, shortcut.clone()).unwrap();
     engine.unregister(id).unwrap();
     assert!(engine.bindings.find(&shortcut).is_none(), "the registration went");
-    assert!(!NATIVE.lock().unwrap().iter().any(|(.., s, _)| *s == shortcut), "the claim went with the registration");
+    assert!(!NATIVE.lock().unwrap().iter().any(|(.., t, _)| *t == Trigger::Chord(shortcut.clone())), "the claim went with the registration");
     assert_eq!(*RETIRED_WITH_CLAIM.lock().unwrap(), vec![true], "the backend saw its chord still claimed while it was alive");
 }
 
@@ -325,4 +325,156 @@ fn startup_batch_keeps_registering_after_backend_conflict() {
     drop(receiving);
     assert_eq!(state, 101);
     drop(guard);
+}
+
+#[test]
+fn hold_shortcut_emits_press_and_release_deduplicates_and_synthesizes_release_on_unregister() {
+    use crate::{GlobalShortcutEvent, Tx};
+
+    let app = App::new(AppSpec::new("hold", (100.0, 100.0), Vec::<(ShortcutId, ShortcutPhase)>::new, |_, _| el()))
+        .global_shortcut("ctrl+alt+a", |s, _| s.push((ShortcutId(0), ShortcutPhase::Pressed)))
+        .global_shortcut_hold("ctrl+alt+space", |s, ev: GlobalShortcutEvent, _| s.push((ev.id, ev.phase)));
+    let handle = app.handle();
+    let guard = Guard::attach(&app.shared, Arc::new(|| {}), true, false);
+    let mut state = Vec::new();
+    let drain = |state: &mut Vec<(ShortcutId, ShortcutPhase)>| {
+        let receiving = guard.receiving();
+        for f in app.shared.take().updates { f(state, &mut Tx::default()); }
+        drop(receiving);
+    };
+
+    // Press-only handler ignores Released phases cleanly.
+    let press_only: Shortcut = "ctrl+alt+a".parse().unwrap();
+    app.shared.shortcuts.fire_phase(&press_only, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.fire_phase(&press_only, ShortcutPhase::Released).unwrap();
+    drain(&mut state);
+    assert_eq!(state, vec![(ShortcutId(0), ShortcutPhase::Pressed)]);
+    state.clear();
+
+    // Hold handler receives Pressed once (repeat deduplicated) and Released once (orphan ignored).
+    let hold_chord: Shortcut = "ctrl+alt+space".parse().unwrap();
+    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
+    app.shared.shortcuts.fire_phase(&hold_chord, ShortcutPhase::Released).unwrap();
+    drain(&mut state);
+    assert_eq!(state.len(), 2);
+    assert_eq!(state[0].1, ShortcutPhase::Pressed);
+    assert_eq!(state[1].1, ShortcutPhase::Released);
+    assert_eq!(state[0].0, state[1].0);
+    state.clear();
+
+    // Runtime hold shortcut: unregistering while held synthesizes one Released.
+    let ptt: Shortcut = "ctrl+alt+p".parse().unwrap();
+    let id = handle.register_hold_shortcut(ptt.clone(), |s, ev, _| s.push((ev.id, ev.phase))).unwrap();
+    app.shared.shortcuts.fire_phase(&ptt, ShortcutPhase::Pressed).unwrap();
+    drain(&mut state);
+    assert_eq!(state, vec![(id, ShortcutPhase::Pressed)]);
+
+    // Even if a real release is already queued before unregister, handler observes exactly one Released.
+    app.shared.shortcuts.fire_phase(&ptt, ShortcutPhase::Released).unwrap();
+    handle.unregister_shortcut(id).unwrap();
+    drain(&mut state);
+    assert_eq!(state, vec![(id, ShortcutPhase::Pressed), (id, ShortcutPhase::Released)]);
+    state.clear();
+
+    // Unregistering when Pressed was queued but never yet delivered synthesizes nothing.
+    let id2 = handle.register_hold_shortcut(ptt.clone(), |s, ev, _| s.push((ev.id, ev.phase))).unwrap();
+    app.shared.shortcuts.fire_phase(&ptt, ShortcutPhase::Pressed).unwrap();
+    handle.unregister_shortcut(id2).unwrap();
+    drain(&mut state);
+    assert!(state.is_empty());
+
+    drop(guard);
+}
+
+#[test]
+fn double_press_registers_conflicts_cleanly_and_supports_hold_mode() {
+    use crate::{DoublePress, ShortcutModifier, Tx};
+    use std::time::Duration;
+
+    let app = App::new(AppSpec::new("double", (100.0, 100.0), Vec::<(&'static str, ShortcutPhase)>::new, |_, _| el()))
+        .global_double_press(ShortcutModifier::LeftAlt, |s, _| s.push(("left-alt", ShortcutPhase::Pressed)))
+        .global_double_press_hold(
+            DoublePress::new(ShortcutModifier::RightAlt).within(Duration::from_millis(300)),
+            |s, ev, _| s.push(("right-alt", ev.phase)),
+        );
+    let handle = app.handle();
+    let guard = Guard::attach(&app.shared, Arc::new(|| {}), true, false);
+    assert!(handle.take_shortcut_errors().is_empty());
+
+    // Side-agnostic Alt overlaps LeftAlt/RightAlt and fails with Conflict.
+    assert_eq!(handle.register_double_press(ShortcutModifier::Alt, |_, _| {}), Err(ShortcutError::Conflict));
+    // Zero interval is rejected.
+    assert!(matches!(
+        handle.register_double_press(DoublePress::new(ShortcutModifier::Shift).within(Duration::ZERO), |_, _| {}),
+        Err(ShortcutError::InvalidAccelerator(_))
+    ));
+
+    let mut state = Vec::new();
+    let drain = |state: &mut Vec<(&'static str, ShortcutPhase)>| {
+        let receiving = guard.receiving();
+        for f in app.shared.take().updates { f(state, &mut Tx::default()); }
+        drop(receiving);
+    };
+
+    // Press-only double-press fires on Pressed and ignores Released.
+    app.shared.shortcuts.fire_double_press(ShortcutModifier::LeftAlt, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.fire_double_press(ShortcutModifier::LeftAlt, ShortcutPhase::Released).unwrap();
+    // Hold double-press delivers both Pressed and Released.
+    app.shared.shortcuts.fire_double_press(ShortcutModifier::RightAlt, ShortcutPhase::Pressed).unwrap();
+    app.shared.shortcuts.fire_double_press(ShortcutModifier::RightAlt, ShortcutPhase::Released).unwrap();
+    drain(&mut state);
+    assert_eq!(
+        state,
+        vec![
+            ("left-alt", ShortcutPhase::Pressed),
+            ("right-alt", ShortcutPhase::Pressed),
+            ("right-alt", ShortcutPhase::Released),
+        ]
+    );
+
+    // Unregistering a runtime double-press-hold while held synthesizes Released.
+    state.clear();
+    let id = handle.register_double_press_hold(ShortcutModifier::RightCtrl, |s, ev, _| s.push(("right-ctrl", ev.phase))).unwrap();
+    app.shared.shortcuts.fire_double_press(ShortcutModifier::RightCtrl, ShortcutPhase::Pressed).unwrap();
+    drain(&mut state);
+    assert_eq!(state, vec![("right-ctrl", ShortcutPhase::Pressed)]);
+    handle.unregister_shortcut(id).unwrap();
+    drain(&mut state);
+    assert_eq!(state, vec![("right-ctrl", ShortcutPhase::Pressed), ("right-ctrl", ShortcutPhase::Released)]);
+
+    drop(guard);
+}
+
+#[test]
+fn native_backend_stays_connected_while_either_chord_or_double_press_is_registered() {
+    use crate::{DoublePress, ShortcutModifier};
+
+    static DROPS: AtomicU32 = AtomicU32::new(0);
+    struct TrackingBackend;
+    impl Backend for TrackingBackend {
+        fn register(&mut self, _: ShortcutId, _: &Shortcut) -> Result<(), ShortcutError> { Ok(()) }
+        fn register_double_press(&mut self, _: ShortcutId, _: DoublePress, _: bool) -> Result<(), ShortcutError> { Ok(()) }
+        fn unregister(&mut self, _: ShortcutId) -> Result<(), ShortcutError> { Ok(()) }
+    }
+    impl Drop for TrackingBackend {
+        fn drop(&mut self) { DROPS.fetch_add(1, Ordering::Relaxed); }
+    }
+    fn connect_tracking(_: bool, _: Sink) -> Result<NativeBackend, ShortcutError> { Ok(Box::new(TrackingBackend)) }
+
+    DROPS.store(0, Ordering::Relaxed);
+    let app = App::new(AppSpec::new("mixed", (10.0, 10.0), || (), |_, _| el()))
+        .global_shortcut_hold("ctrl+alt+super+f21", |_, _, _| {})
+        .global_double_press(ShortcutModifier::RightAlt, |_, _| {});
+    let handle = app.handle();
+    let guard = Guard::attach_with(&app.shared, Arc::new(|| {}), false, false, connect_tracking);
+    assert!(handle.take_shortcut_errors().is_empty());
+
+    let extra = handle.register_double_press(ShortcutModifier::LeftShift, |_, _| {}).unwrap();
+    handle.unregister_shortcut(extra).unwrap();
+    assert_eq!(DROPS.load(Ordering::Relaxed), 0, "backend stays alive while other triggers remain");
+    drop(guard);
+    assert_eq!(DROPS.load(Ordering::Relaxed), 1, "backend drops once host shuts down");
 }

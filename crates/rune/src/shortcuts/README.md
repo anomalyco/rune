@@ -31,6 +31,27 @@ let id = handle.register_shortcut("ctrl+alt+k".parse()?, |state, tx| {
 handle.unregister_shortcut(id)?;
 ```
 
+Hold-to-talk shortcuts opt into press and release phases (`ShortcutPhase::Pressed` /
+`ShortcutPhase::Released` via `GlobalShortcutEvent`), synthesizing a clean `Released`
+if unregistered while held:
+
+```rust,ignore
+let app = App::new(spec)
+    .global_shortcut_hold("ctrl+alt+space", |state, ev, _tx| {
+        state.talking = ev.phase == ShortcutPhase::Pressed;
+    })
+    .global_double_press(ShortcutModifier::Alt, |state, _tx| {
+        state.app_handle.open();
+    });
+```
+
+Modifier double-press (`App::global_double_press`, `App::global_double_press_hold`,
+`AppHandle::register_double_press`, `AppHandle::register_double_press_hold`) accepts
+a `ShortcutModifier` (side-agnostic `Alt`/`Ctrl`/`Shift`/`Super` or per-side
+`RightAlt`/`RightCtrl`/…) or `DoublePress::new(modifier).within(duration)` (default
+350 ms). Pressing any other key in between cancels the double-press; hold mode fires
+`Pressed` on the second press and `Released` on key-up.
+
 After a `Conflict`, `handle.shortcut_owner(&shortcut)` names the holder when Rune or
 the desktop knows it: this App or another Rune App in the process (its `AppSpec`
 title), or a macOS system shortcut ("Spotlight", "Mission Control", "Input Sources",

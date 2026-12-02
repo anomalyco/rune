@@ -1,7 +1,10 @@
-use super::{NativeBackend, Shortcut, ShortcutDetails, ShortcutError, ShortcutId, Sink};
+use super::{DoublePress, NativeBackend, Shortcut, ShortcutDetails, ShortcutError, ShortcutId, ShortcutPhase, Sink, Trigger};
 #[cfg(test)]
-use super::Backend;
-use crate::{Tx, app::Shared, runtime::Waker};
+use super::{Backend, ShortcutModifier};
+#[cfg(test)]
+use crate::Tx;
+use crate::{app::Shared, runtime::Waker};
+use delivery::{Delivery, Handler, queue_synthetic_release, sink};
 use machine::{AttachEffect, AttachEvent, Attachment, BindEffect, BindEvent, Bindings, step_attachment, step_bindings};
 use std::{collections::HashMap, rc::Rc, sync::{Arc, Mutex, OnceLock, PoisonError, Weak, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}};
 #[cfg(not(target_os = "linux"))]
@@ -11,12 +14,14 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(any(test, not(target_os = "linux")))]
 use std::sync::mpsc;
 
+mod delivery;
 mod machine;
 
-type Handler<S> = Arc<dyn Fn(&mut S, &mut Tx) + Send + Sync>;
+pub(super) use delivery::Handler as ShortcutHandler;
+
 /// The host routing handed a registration to (0 until then), so a close clears only the hosts it ends.
 type Stamp = Arc<AtomicU64>;
-type Pending<S> = (Result<Shortcut, ShortcutError>, ShortcutDetails, Handler<S>);
+type Pending<S> = (Result<Trigger, ShortcutError>, ShortcutDetails, Handler<S>);
 #[cfg(not(target_os = "linux"))]
 type Job = Box<dyn FnOnce(&mut Engine) + Send>;
 #[cfg(target_os = "linux")]
@@ -30,7 +35,7 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// Every App's native registrations in this process, with the App's title, so a conflict
 /// between two Apps can name its owner. Headless registrations stay out of it.
-static NATIVE: Mutex<Vec<(ShortcutId, Shortcut, &'static str)>> = Mutex::new(Vec::new());
+static NATIVE: Mutex<Vec<(ShortcutId, Trigger, &'static str)>> = Mutex::new(Vec::new());
 
 /// The Linux engine and the host that installed it. The wake travels with the engine, so a call
 /// that reaches the engine a newer host installed wakes that host, not the one it captured.
@@ -92,11 +97,17 @@ pub(crate) struct Hub<S> {
     pending: Mutex<Vec<Pending<S>>>,
     #[allow(clippy::type_complexity)]
     handlers: Arc<Mutex<HashMap<ShortcutId, (Stamp, Handler<S>)>>>,
+    active_delivery: Arc<Mutex<Option<Weak<Delivery<S>>>>>,
 }
 
 impl<S> Default for Hub<S> {
     fn default() -> Self {
-        Self { core: Arc::default(), pending: Mutex::default(), handlers: Arc::default() }
+        Self {
+            core: Arc::default(),
+            pending: Mutex::default(),
+            handlers: Arc::default(),
+            active_delivery: Arc::default(),
+        }
     }
 }
 
@@ -113,7 +124,7 @@ thread_local! {
 
 thread_local! {
     /// The generation of the host delivering updates on this thread, while it delivers them.
-    static RECEIVING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub(super) static RECEIVING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Runs as a drain is about to take the waiting calls, so a test can pause it there.
     #[cfg(all(test, not(target_os = "linux")))]
     static BEFORE_DEQUEUE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
@@ -168,56 +179,72 @@ struct Engine {
 impl Engine {
     #[cfg(test)]
     fn register(&mut self, id: ShortcutId, shortcut: Shortcut) -> Result<(), ShortcutError> {
-        self.register_with(id, shortcut, ShortcutDetails::default())
+        self.register_trigger(id, Trigger::Chord(shortcut), ShortcutDetails::default())
     }
 
-    fn register_with(&mut self, id: ShortcutId, shortcut: Shortcut, details: ShortcutDetails) -> Result<(), ShortcutError> {
-        // Another App in this process holds it; some backends (the portal) wouldn't refuse.
-        let claimed = !matches!(self.bindings, Bindings::Virtual(_)) && NATIVE.lock().unwrap().iter().any(|(_, s, _)| s == &shortcut);
-        self.apply(BindEvent::Register { id, shortcut, claimed }, &details)
+    fn register_trigger(&mut self, id: ShortcutId, trigger: Trigger, details: ShortcutDetails) -> Result<(), ShortcutError> {
+        // Another App in this process holds a conflicting trigger; some backends (the portal) wouldn't refuse.
+        let claimed = !matches!(self.bindings, Bindings::Virtual(_))
+            && NATIVE.lock().unwrap().iter().any(|(_, existing, _)| existing.conflicts_with(&trigger));
+        self.apply(BindEvent::Register { id, trigger, claimed }, &details)
     }
 
-    fn register_batch(&mut self, items: Vec<(ShortcutId, Shortcut, ShortcutDetails)>) -> Vec<Result<(), ShortcutError>> {
+    fn register_batch(&mut self, items: Vec<(ShortcutId, Trigger, ShortcutDetails)>) -> Vec<Result<(), ShortcutError>> {
         if items.is_empty() { return Vec::new(); }
         if items.len() == 1 {
-            let (id, shortcut, details) = items.into_iter().next().unwrap();
-            return vec![self.register_with(id, shortcut, details)];
+            let (id, trigger, details) = items.into_iter().next().unwrap();
+            return vec![self.register_trigger(id, trigger, details)];
         }
         if matches!(self.bindings, Bindings::Virtual(_)) {
-            return items.into_iter().map(|(id, shortcut, details)| self.register_with(id, shortcut, details)).collect();
+            return items.into_iter().map(|(id, trigger, details)| self.register_trigger(id, trigger, details)).collect();
         }
         let mut results = vec![Ok(()); items.len()];
-        let mut to_bind: Vec<(usize, ShortcutId, Shortcut, ShortcutDetails)> = Vec::new();
+        let mut chords: Vec<(usize, ShortcutId, Shortcut, ShortcutDetails)> = Vec::new();
+        let mut doubles: Vec<(usize, ShortcutId, DoublePress, ShortcutDetails)> = Vec::new();
+        let mut accepted: Vec<Trigger> = Vec::new();
         {
             let native_claims = NATIVE.lock().unwrap();
-            for (idx, (id, shortcut, details)) in items.into_iter().enumerate() {
-                let duplicate = native_claims.iter().any(|(_, s, _)| s == &shortcut)
-                    || self.bindings.find(&shortcut).is_some()
-                    || to_bind.iter().any(|(_, _, s, _)| s == &shortcut);
+            for (idx, (id, trigger, details)) in items.into_iter().enumerate() {
+                let duplicate = native_claims.iter().any(|(_, t, _)| t.conflicts_with(&trigger))
+                    || self.bindings.has_conflict(&trigger)
+                    || accepted.iter().any(|t| t.conflicts_with(&trigger));
                 if duplicate {
                     results[idx] = Err(ShortcutError::Conflict);
                 } else {
-                    to_bind.push((idx, id, shortcut, details));
+                    accepted.push(trigger.clone());
+                    match trigger {
+                        Trigger::Chord(shortcut) => chords.push((idx, id, shortcut, details)),
+                        Trigger::DoublePress(dp) => doubles.push((idx, id, dp, details)),
+                    }
                 }
             }
         }
-        if to_bind.is_empty() { return results; }
+        if chords.is_empty() && doubles.is_empty() { return results; }
         if matches!(self.bindings, Bindings::Disconnected) {
             match (self.connect)(self.wayland, self.sink.clone()) {
                 Ok(native) => self.bindings = Bindings::Connected { native, registrations: HashMap::new() },
                 Err(error) => {
-                    for (idx, ..) in to_bind { results[idx] = Err(error.clone()); }
+                    for (idx, ..) in chords { results[idx] = Err(error.clone()); }
+                    for (idx, ..) in doubles { results[idx] = Err(error.clone()); }
                     return results;
                 }
             }
         }
-        let batch_items: Vec<(ShortcutId, Shortcut, ShortcutDetails)> =
-            to_bind.iter().map(|(_, id, s, d)| (*id, s.clone(), d.clone())).collect();
-        let outcomes = self.native().register_batch(&batch_items);
         let empty = ShortcutDetails::default();
-        for ((idx, id, shortcut, _), outcome) in to_bind.into_iter().zip(outcomes) {
-            match outcome {
-                Ok(()) => { self.apply(BindEvent::Bound { id, shortcut }, &empty).ok(); }
+        if !chords.is_empty() {
+            let batch_items: Vec<(ShortcutId, Shortcut, ShortcutDetails)> =
+                chords.iter().map(|(_, id, s, d)| (*id, s.clone(), d.clone())).collect();
+            let outcomes = self.native().register_batch(&batch_items);
+            for ((idx, id, shortcut, _), outcome) in chords.into_iter().zip(outcomes) {
+                match outcome {
+                    Ok(()) => { self.apply(BindEvent::Bound { id, trigger: Trigger::Chord(shortcut) }, &empty).ok(); }
+                    Err(error) => results[idx] = Err(error),
+                }
+            }
+        }
+        for (idx, id, dp, details) in doubles {
+            match self.native().register_double_press(id, dp, details.wants_release) {
+                Ok(()) => { self.apply(BindEvent::Bound { id, trigger: Trigger::DoublePress(dp) }, &empty).ok(); }
                 Err(error) => results[idx] = Err(error),
             }
         }
@@ -236,7 +263,9 @@ impl Engine {
     fn owner(&self, shortcut: &Shortcut) -> Option<String> {
         if self.bindings.find(shortcut).is_some() { return Some(self.title.into()); }
         if matches!(self.bindings, Bindings::Virtual(_)) { return None; }
-        let other = NATIVE.lock().unwrap().iter().find(|(_, s, _)| s == shortcut).map(|(.., title)| (*title).into());
+        let other = NATIVE.lock().unwrap().iter()
+            .find(|(_, trigger, _)| matches!(trigger, Trigger::Chord(s) if s == shortcut))
+            .map(|(.., title)| (*title).into());
         other.or_else(|| super::system_owner(shortcut))
     }
 
@@ -255,19 +284,25 @@ impl Engine {
         for effect in step_bindings(&mut self.bindings, event) {
             match effect {
                 BindEffect::Refuse(error) => answer = Err(error),
-                BindEffect::Connect { id, shortcut } => answer = match (self.connect)(self.wayland, self.sink.clone()) {
-                    Ok(native) => self.apply(BindEvent::Opened { native, id, shortcut }, details),
+                BindEffect::Connect { id, trigger } => answer = match (self.connect)(self.wayland, self.sink.clone()) {
+                    Ok(native) => self.apply(BindEvent::Opened { native, id, trigger }, details),
                     Err(error) => Err(error),
                 },
-                BindEffect::Bind { id, shortcut } => answer = match self.native().register_with(id, &shortcut, details) {
-                    Ok(()) => self.apply(BindEvent::Bound { id, shortcut }, details),
-                    Err(error) => self.apply(BindEvent::Rejected(error), details),
-                },
+                BindEffect::Bind { id, trigger } => {
+                    let result = match &trigger {
+                        Trigger::Chord(shortcut) => self.native().register_with(id, shortcut, details),
+                        Trigger::DoublePress(dp) => self.native().register_double_press(id, *dp, details.wants_release),
+                    };
+                    answer = match result {
+                        Ok(()) => self.apply(BindEvent::Bound { id, trigger }, details),
+                        Err(error) => self.apply(BindEvent::Rejected(error), details),
+                    };
+                }
                 BindEffect::Unbind(id) => answer = match self.native().unregister(id) {
                     Ok(()) => self.apply(BindEvent::Unbound(id), details),
                     Err(error) => Err(error),
                 },
-                BindEffect::Claim { id, shortcut } => NATIVE.lock().unwrap().push((id, shortcut, self.title)),
+                BindEffect::Claim { id, trigger } => NATIVE.lock().unwrap().push((id, trigger, self.title)),
                 BindEffect::Disclaim(id) => NATIVE.lock().unwrap().retain(|(native, ..)| *native != id),
                 BindEffect::DisclaimAll(registrations) => NATIVE.lock().unwrap().retain(|(id, ..)| !registrations.contains_key(id)),
                 // Drop the connection/listener when the last registration goes away.
@@ -284,7 +319,7 @@ impl Drop for Engine {
 
 impl Control {
     /// Whether `generation` belongs to the newest host.
-    fn current(&self, generation: u64) -> bool { self.generation.load(Ordering::Relaxed) == generation }
+    pub(super) fn current(&self, generation: u64) -> bool { self.generation.load(Ordering::Relaxed) == generation }
 
     fn call<T: Send + 'static>(&self, f: impl FnOnce(&mut Engine) -> Result<T, ShortcutError> + Send + 'static) -> Result<T, ShortcutError> {
         self.call_stamped(None, f)
@@ -317,9 +352,6 @@ impl Control {
         #[cfg(target_os = "linux")]
         {
             let Some(AttachEffect::Run { .. }) = effect else { return Err(ShortcutError::NotRunning) };
-            // differs from dev: the routing wake only gates the call; the slot's host is woken.
-            // Letting routing's copy go here means a host the call no longer reaches isn't kept
-            // alive through another host's callback.
             drop(effect);
             let (shared, wake) = {
                 let slot = self.engine.lock().unwrap();
@@ -361,20 +393,25 @@ impl Control {
 }
 
 impl HubCore {
-    fn prepare_register(&self, shortcut: &Shortcut) -> Result<(ShortcutId, Stamp), ShortcutError> {
-        if !self.unmodified.load(Ordering::Relaxed) { shortcut.require_modifier()?; }
+    fn prepare_register(&self, trigger: &Trigger) -> Result<(ShortcutId, Stamp), ShortcutError> {
+        match trigger {
+            Trigger::Chord(shortcut) => {
+                if !self.unmodified.load(Ordering::Relaxed) { shortcut.require_modifier()?; }
+            }
+            Trigger::DoublePress(dp) => dp.validate()?,
+        }
         let id = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map(ShortcutId).map_err(|_| ShortcutError::Backend("shortcut id space exhausted".into()))?;
         Ok((id, Stamp::default()))
     }
 
-    fn commit_register(&self, id: ShortcutId, shortcut: Shortcut, details: ShortcutDetails, stamp: Stamp) -> Result<(), ShortcutError> {
-        self.control.call_stamped(Some(stamp), move |engine| engine.register_with(id, shortcut, details))
+    fn commit_register(&self, id: ShortcutId, trigger: Trigger, details: ShortcutDetails, stamp: Stamp) -> Result<(), ShortcutError> {
+        self.control.call_stamped(Some(stamp), move |engine| engine.register_trigger(id, trigger, details))
     }
 
     fn commit_register_batch(
         &self,
-        items: Vec<(ShortcutId, Shortcut, ShortcutDetails)>,
+        items: Vec<(ShortcutId, Trigger, ShortcutDetails)>,
         stamps: &[Stamp],
     ) -> Result<Vec<Result<(), ShortcutError>>, ShortcutError> {
         self.control.call_stamped_many(stamps, move |engine| Ok(engine.register_batch(items)))
@@ -405,26 +442,40 @@ impl HubCore {
     }
 
     pub(crate) fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> {
+        self.fire_phase(shortcut, ShortcutPhase::Pressed)
+    }
+
+    pub(crate) fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> {
         let shortcut = shortcut.clone();
         let (id, sink) = self.control.call(move |engine| {
             let id = engine.bindings.find(&shortcut).ok_or(ShortcutError::UnknownId)?;
             Ok((id, engine.sink.clone()))
         })?;
-        // Pressed as a backend would, holding nothing, so the press's wake runs under no lock.
-        sink(id, None);
+        // Pressed/released as a backend would, holding nothing, so the wake runs under no lock.
+        sink(id, phase, None);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        let (id, sink) = self.control.call(move |engine| {
+            let id = engine.bindings.find_double_press(modifier).ok_or(ShortcutError::UnknownId)?;
+            Ok((id, engine.sink.clone()))
+        })?;
+        sink(id, phase, None);
         Ok(())
     }
 }
 
 impl<S: 'static> Hub<S> {
-    pub(super) fn pending(&self, shortcut: Result<Shortcut, ShortcutError>, details: ShortcutDetails, handler: Handler<S>) {
-        self.pending.lock().unwrap().push((shortcut, details, handler));
+    pub(super) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler<S>) {
+        self.pending.lock().unwrap().push((trigger, details, handler));
     }
 
-    pub(super) fn register(&self, shortcut: Shortcut, details: ShortcutDetails, handler: Handler<S>) -> Result<ShortcutId, ShortcutError> {
-        let (id, stamp) = self.core.prepare_register(&shortcut)?;
+    pub(super) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler<S>) -> Result<ShortcutId, ShortcutError> {
+        let (id, stamp) = self.core.prepare_register(&trigger)?;
         self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
-        if let Err(e) = self.core.commit_register(id, shortcut, details, stamp) {
+        if let Err(e) = self.core.commit_register(id, trigger, details, stamp) {
             self.handlers.lock().unwrap().remove(&id);
             return Err(e);
         }
@@ -433,7 +484,17 @@ impl<S: 'static> Hub<S> {
 
     pub(super) fn unregister(&self, id: ShortcutId) -> Result<(), ShortcutError> {
         let handlers = self.handlers.clone();
-        self.core.unregister_engine(id, Box::new(move || { handlers.lock().unwrap().remove(&id); }))
+        let active_delivery = self.active_delivery.clone();
+        self.core.unregister_engine(id, Box::new(move || {
+            let removed = handlers.lock().unwrap().remove(&id);
+            if let Some((_, handler)) = removed
+                && handler.wants_release()
+                && let Some(delivery) = active_delivery.lock().unwrap().as_ref().and_then(Weak::upgrade)
+                && delivery.held.lock().unwrap().cancel(id) == Some(ShortcutPhase::Released)
+            {
+                queue_synthetic_release(delivery, id, handler);
+            }
+        }))
     }
 
     fn register_pending(&self) {
@@ -444,13 +505,13 @@ impl<S: 'static> Hub<S> {
         let mut ready_ids = Vec::new();
         let mut ready_items = Vec::new();
         let mut ready_stamps = Vec::new();
-        for (idx, (shortcut, details, handler)) in pending.into_iter().enumerate() {
-            match shortcut.and_then(|s| self.core.prepare_register(&s).map(|(id, stamp)| (id, stamp, s))) {
-                Ok((id, stamp, s)) => {
+        for (idx, (trigger, details, handler)) in pending.into_iter().enumerate() {
+            match trigger.and_then(|t| self.core.prepare_register(&t).map(|(id, stamp)| (id, stamp, t))) {
+                Ok((id, stamp, t)) => {
                     self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
                     ready_indices.push(idx);
                     ready_ids.push(id);
-                    ready_items.push((id, s, details));
+                    ready_items.push((id, t, details));
                     ready_stamps.push(stamp);
                 }
                 Err(error) => outcomes[idx] = Some(error),
@@ -516,64 +577,12 @@ impl Drop for Receiving {
     fn drop(&mut self) { RECEIVING.with(|receiving| receiving.set(self.0)); }
 }
 
-/// The host an engine's activations belong to.
-struct Delivery<S> {
-    shared: std::sync::Weak<Shared<S>>,
-    generation: u64,
-    wake: Waker,
-    live: std::sync::Weak<()>,
-    /// The host's presses, oldest first. Each activation queued for them runs the oldest, so
-    /// however hosts pass the activations along, this host runs its presses in the order they came.
-    pressed: Mutex<std::collections::VecDeque<(ShortcutId, Option<String>)>>,
-}
-
 /// A close part-way through.
 struct Closing {
     /// The last host the close ends: handlers stamped after it stay.
     ended: u64,
     /// This host was still the newest once routing closed. A stale close clears no handlers.
     current: bool,
-}
-
-/// What a backend calls when its chord is pressed: it queues the activation and wakes the
-/// engine's own host, never the window that connected last, which may have closed. A press for
-/// a host that has gone queues nothing, as its activation would run nothing.
-fn sink<S: 'static>(delivery: Arc<Delivery<S>>) -> Sink {
-    Arc::new(move |id, token| {
-        if delivery.live.strong_count() == 0 { return; }
-        if let Some(shared) = delivery.shared.upgrade() {
-            delivery.pressed.lock().unwrap().push_back((id, token));
-            shared.queue_update(deliver(delivery.clone()));
-            (delivery.wake)();
-        }
-    })
-}
-
-/// An activation, as an update: it runs the host's oldest press. It runs only on its own host's
-/// state, and only while that host is the newest. Another host delivering it leaves it for its own
-/// host, and wakes that host; an activation whose host was replaced or has gone runs nothing, and
-/// discards a press, so the host's presses are only those that can still run.
-#[allow(clippy::type_complexity)]
-fn deliver<S: 'static>(delivery: Arc<Delivery<S>>) -> Box<dyn FnOnce(&mut S, &mut Tx) -> bool + Send> {
-    Box::new(move |state, tx| {
-        // Once stale, a host's presses all are, so which one goes doesn't matter.
-        let discard = || { delivery.pressed.lock().unwrap().pop_front(); false };
-        let Some(shared) = delivery.shared.upgrade() else { return discard() };
-        if !shared.shortcuts.control.current(delivery.generation) { return discard(); }
-        if RECEIVING.with(|receiving| receiving.get()) != Some(delivery.generation) {
-            if delivery.live.strong_count() == 0 { return discard(); }
-            let wake = delivery.wake.clone();
-            shared.queue_update(deliver(delivery));
-            wake();
-            return false;
-        }
-        let Some((id, token)) = delivery.pressed.lock().unwrap().pop_front() else { return false };
-        let Some(handler) = shared.shortcuts.handlers.lock().unwrap().get(&id).map(|(_, handler)| handler.clone()) else { return false };
-        if token.is_some() { tx.cold_mut().shortcut_activation_token = token; }
-        handler(state, tx);
-        if let Some(cold) = tx.cold.as_deref_mut() { cold.shortcut_activation_token = None; }
-        true
-    })
 }
 
 impl Guard {
@@ -588,8 +597,18 @@ impl Guard {
     /// The first half of an attach: a new engine, with the next generation, replaces the one this
     /// thread (or, on Linux, the App) had.
     fn install<S: 'static>(shared: &Arc<Shared<S>>, wake: Waker, headless: bool, wayland: bool, connect: Connect) -> Attaching {
+        let active_delivery = shared.shortcuts.active_delivery.clone();
         Self::install_core(&shared.shortcuts.core, wake, headless, wayland, connect, &mut |generation, wake, live| {
-            sink(Arc::new(Delivery { shared: Arc::downgrade(shared), generation, wake, live, pressed: Mutex::default() }))
+            let delivery = Arc::new(Delivery {
+                shared: Arc::downgrade(shared),
+                generation,
+                wake,
+                live,
+                pressed: Mutex::default(),
+                held: Mutex::default(),
+            });
+            *active_delivery.lock().unwrap() = Some(Arc::downgrade(&delivery));
+            sink(delivery)
         })
     }
 
@@ -677,8 +696,8 @@ impl Guard {
         {
             let mut slot = self.control.engine.lock().unwrap();
             if slot.as_ref().is_some_and(|slot| slot.generation == self.generation) && let Some(own) = slot.take() {
-                // As on dev, the close ends every host counted by now. None installed since this
-                // one, or the slot would hold its engine.
+                // The close ends every host counted by now. None installed since this one, or the
+                // slot would hold its engine.
                 closing.ended = self.control.hosts.load(Ordering::Relaxed);
                 own.engine.lock().unwrap().release();
             }

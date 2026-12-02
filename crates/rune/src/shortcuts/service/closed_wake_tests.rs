@@ -126,14 +126,14 @@ fn a_press_wakes_its_own_host_and_never_a_closed_window() {
     drop(Guard::attach_with(&app.shared, second_wake, false, false, capture));
     let (first_before, second_before) = (first_wakes.load(Ordering::Relaxed), second_wakes.load(Ordering::Relaxed));
 
-    press(id, None);
+    press(id, ShortcutPhase::Pressed, None);
     assert_eq!(second_wakes.load(Ordering::Relaxed), second_before, "a press woke a window that had closed");
     assert_eq!(first_wakes.load(Ordering::Relaxed), first_before + 1, "a press wakes the host whose engine it came from");
     assert_eq!(app.shared.take().updates.len(), 1);
 
     // Once its host has gone too, a press queues and wakes nothing.
     drop(first);
-    press(id, None);
+    press(id, ShortcutPhase::Pressed, None);
     assert_eq!(first_wakes.load(Ordering::Relaxed), first_before + 1, "a press woke its closed host");
     assert!(app.shared.take().updates.is_empty(), "a press for a closed host was queued");
 }
