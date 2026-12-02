@@ -567,7 +567,23 @@ impl RuntimeCore {
             } else if rest.is_none() && !press_gliding && unscaled {
                 self.paint.pixel_snap.at_rest(n.id, r_paint_exact, rigid, pcold.snap_parent)
             } else {
-                let motion = pixel_snap::motion(&p, rest, s, n.above.is_some(), self.paint.row_h[i] >= 0.0);
+                let growth_row = self.paint.row_h[i] >= 0.0;
+                let motion = if off_d_rest != [0.0; 2]
+                    && unscaled
+                    && !is_flight
+                    && n.above.is_none()
+                    && let (Some(rest_key), Some(exact_rest)) = (rest, self.scene.exact_rest(n.id))
+                {
+                    let mut rest_edges = exact_rest.edges();
+                    rest_edges[0] += pinh.dx;
+                    rest_edges[2] += pinh.dx;
+                    rest_edges[1] += pinh.dy;
+                    rest_edges[3] += pinh.dy;
+                    let r_rest_paint = pixel_snap::offset_snap_rect(rest_edges, off_d_rest, [exact_rest.w, exact_rest.h], s);
+                    Some(pixel_snap::motion_from_px(r_paint_exact, r_rest_paint, rest_key, growth_row))
+                } else {
+                    pixel_snap::motion(&p, rest, s, n.above.is_some(), growth_row)
+                };
                 let motion = pixel_snap::with_offset_motion(motion, raw_edges, press_off_by, s);
                 let raw = if unscaled { r_paint_exact } else { raw_edges.map(snap_px) };
                 let snap_ctx = pixel_snap::RigidSnap {

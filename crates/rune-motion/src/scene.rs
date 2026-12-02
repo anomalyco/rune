@@ -556,6 +556,11 @@ impl Scene {
         let r = &self.rests[self.slot(id)?];
         r.moving.then(|| snap_rect(r.rect, self.store.pixel_scale()))
     }
+    /// Unquantized resting rect matching [`Self::rest`] (before 1/64 device-px snapping).
+    pub fn exact_rest(&self, id: NodeId) -> Option<Rect> {
+        let r = &self.rests[self.slot(id)?];
+        r.moving.then_some(r.rect)
+    }
     /// Root-space layout rect this frame (without this node's own offset or presence offset),
     /// snapped to the same 1/64 device-px grid as [`Presented::rect`].
     pub fn world(&self, id: NodeId) -> Option<Rect> {
