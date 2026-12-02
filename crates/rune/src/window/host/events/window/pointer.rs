@@ -252,6 +252,50 @@ impl Host {
             if let Some(l) = &self.win { l.request_redraw(); }
         }
     }
+
+    pub(in crate::window) fn host_app_drag_outside_screen(
+        &self,
+        pos: winit::dpi::PhysicalPosition<f64>,
+    ) -> Option<(i32, i32)> {
+        let rt = self.app.rt();
+        let s = rt.input_scale();
+        rt.app_drag_outside_screen_point(pos.x as f32 / s, pos.y as f32 / s)
+    }
+
+    pub(in crate::window) fn host_app_drag_last_outside_screen(&self) -> Option<(i32, i32)> {
+        let rt = self.app.rt();
+        let (x, y) = rt.pointer()?;
+        rt.app_drag_outside_screen_point(x, y)
+    }
+
+    pub(in crate::window) fn host_deliver_cross_window_app_drag(
+        &mut self,
+        sx: i32,
+        sy: i32,
+        release: bool,
+    ) -> bool {
+        if !self.life.shown() || self.win.is_none() { return false; }
+        if let Some((ox, oy)) = self.app.rt().window_point_from_screen(sx, sy) {
+            if release {
+                self.app.pointer_up(ox, oy);
+            } else {
+                self.app.pointer_move(ox, oy);
+            }
+            if let Some(w) = self.shown_win() { w.request_redraw(); }
+            return true;
+        }
+        if self.app.rt().has_app_drag_hover() {
+            self.app.rt_mut().pointer_leave();
+            if let Some(w) = self.shown_win() { w.request_redraw(); }
+        }
+        false
+    }
+
+    pub(in crate::window) fn host_wake_if_app_drag_pending(&mut self) {
+        if self.app.rt().has_app_drag_pending() && let Some(w) = self.shown_win() {
+            w.request_redraw();
+        }
+    }
 }
 
 /// Starts an armed OS drag-out session from a pointer or touch move event.

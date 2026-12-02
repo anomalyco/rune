@@ -660,7 +660,7 @@ impl RuntimeCore {
             self.edit.clear_input_click();
         }
         self.press_selection(target, x, y);
-        if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some()) {
+        if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some() || self.tree.nodes[t].handlers.app_drag.is_some()) {
             self.select_step(selectable::phase::Event::Release);
         }
         let Some(ti) = target else {

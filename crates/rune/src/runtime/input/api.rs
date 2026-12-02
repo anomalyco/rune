@@ -468,6 +468,15 @@ impl<S: 'static> Runtime<S> {
     pub fn drop_rejected_hovered(&self) -> Option<String> { self.core().drop_rejected_hovered() }
     #[inline(always)]
     pub fn drop_feedback(&self) -> Option<&crate::DropFeedback> { self.core().drop_feedback() }
+    /// Whether an in-app typed payload drag session is currently active in this process.
+    #[inline(always)]
+    pub fn is_app_dragging(&self) -> bool { self.core().is_app_dragging() }
+    /// Snapshot of the active in-app typed payload drag session, if any.
+    #[inline(always)]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> { self.core().active_app_drag() }
+    /// Key (or path when unkeyed) of the currently hovered in-app drop target in this window.
+    #[inline(always)]
+    pub fn app_drag_hovered(&self) -> Option<String> { self.core().app_drag_hovered() }
 
     #[inline(always)]
     pub(crate) fn take_drag_out(&mut self) -> Option<crate::drag_out::DragOutStart> { self.core_mut().take_drag_out() }

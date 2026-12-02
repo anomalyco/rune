@@ -401,6 +401,8 @@ pub(in crate::runtime) struct PointerState {
     pub(super) help: crate::runtime::help::HelpState,
     /// Files dragged over the window from another app (`drop_dispatch`).
     pub(super) file_drag: crate::runtime::drop_dispatch::FileDrag,
+    /// In-app typed payload drag and drop state (`runtime/input/app_drag.rs`).
+    pub(super) app_drag: crate::runtime::app_drag::AppDragState,
     pub(in crate::runtime) drag_out_request: Option<crate::drag_out::DragOutStart>,
     /// How OS drags ended, filled by the host's session callbacks between frames.
     pub(in crate::runtime) drag_ends: crate::drag_out::DragEnds,
@@ -448,6 +450,7 @@ impl PointerState {
             hover_hold: Default::default(),
             help: Default::default(),
             file_drag: Default::default(),
+            app_drag: crate::runtime::app_drag::AppDragState::new(),
             os_drag: true,
             buttons_down: 0,
             drag_out_request: None,
@@ -664,6 +667,7 @@ impl PointerState {
         let Some(held) = self.press.held_mut() else { return };
         let old = std::mem::replace(&mut held.path, next.to_owned());
         self.press_repeat.rebind(&old, next);
+        self.app_drag.rebind_path(&old, next);
         self.hover_dirty = true;
     }
 
@@ -695,6 +699,7 @@ impl PointerState {
         self.hover_within.clear();
         self.hover_delays.clear();
         self.forget_drop_targets();
+        self.app_drag.clear_for_stage();
         self.press_clicks.clear();
         self.pointer_lock.step(super::pointer_lock::LockEvent::Released);
         self.gesture_owners.clear();

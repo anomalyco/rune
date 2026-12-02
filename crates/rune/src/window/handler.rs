@@ -186,9 +186,35 @@ impl ApplicationHandler<WakeEvent> for Windows {
             {
                 host.closing_ends_app();
             }
+            let cross_window = crate::app_drag::is_globally_active().then(|| match &event {
+                WindowEvent::CursorMoved { position, .. } => this.hosts.iter().flatten()
+                    .find(|h| h.owns(id))
+                    .and_then(|h| h.app_drag_outside_screen(*position))
+                    .map(|p| (p, false)),
+                WindowEvent::MouseInput { state: winit::event::ElementState::Released, button: winit::event::MouseButton::Left, .. } => this.hosts.iter().flatten()
+                    .find(|h| h.owns(id))
+                    .and_then(|h| h.app_drag_last_outside_screen())
+                    .map(|p| (p, true)),
+                _ => None,
+            }).flatten();
+            let mut delivered_remote = false;
+            if let Some(((sx, sy), release)) = cross_window {
+                for host in this.hosts.iter_mut().flatten() {
+                    if !host.owns(id) {
+                        delivered_remote |= host.deliver_cross_window_app_drag(sx, sy, release);
+                    }
+                }
+            }
             if let Some(host) = this.hosts.iter_mut().flatten().find(|h| h.owns(id)) {
                 let _input = crate::input::time::arrived(&event);
-                host.window_event(event_loop, id, event);
+                if !(delivered_remote && matches!(event, WindowEvent::MouseInput { state: winit::event::ElementState::Released, button: winit::event::MouseButton::Left, .. })) {
+                    host.window_event(event_loop, id, event);
+                }
+            }
+            if crate::app_drag::has_pending_ends() || delivered_remote {
+                for host in this.hosts.iter_mut().flatten() {
+                    host.wake_if_app_drag_pending();
+                }
             }
             this.cleanup(event_loop);
         });

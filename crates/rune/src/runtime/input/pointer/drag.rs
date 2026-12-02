@@ -35,6 +35,7 @@ impl RuntimeCore {
     }
 
     fn cancel_drag_with(&mut self, escaped: bool) -> bool {
+        if self.cancel_app_drag_with(escaped) { return true; }
         if self.cancel_edge_drag_with(escaped) { return true; }
         if self.cancel_drag_at_with(self.pointer.pos, escaped) { return true; }
         if !self.edit.selectable.phase.dragging() || !self.pointer.press.is_held() || self.edit.input_click.captured() { return false; }

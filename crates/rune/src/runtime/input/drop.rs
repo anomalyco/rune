@@ -443,7 +443,7 @@ impl RuntimeCore {
         })
     }
 
-    fn drop_hit_chain(&self, at: Option<(f32, f32)>) -> Vec<usize> {
+    pub(super) fn drop_hit_chain(&self, at: Option<(f32, f32)>) -> Vec<usize> {
         let ok = |id: NodeId| self.tree.node_index.get(&id).copied()
             .filter(|&i| i < self.tree.nodes.len() && !self.subtree_exiting(i) && self.allowed(i));
         let start = match at {

@@ -18,7 +18,7 @@ impl RuntimeCore {
 
     /// Where the host reports how a drag-out ended; delivered to `on_drag_end` next frame.
     pub(crate) fn drag_end_sink(&self) -> crate::drag_out::DragEnds { self.pointer.drag_ends.clone() }
-    pub(crate) fn drag_ends_pending(&self) -> bool { !self.pointer.drag_ends.borrow().is_empty() }
+    pub(crate) fn drag_ends_pending(&self) -> bool { !self.pointer.drag_ends.borrow().is_empty() || self.has_app_drag_pending() }
 
     /// Whether this host can start OS drags. Without, `drag_out` elements act as if they had
     /// none.

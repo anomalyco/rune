@@ -106,6 +106,14 @@ pub(crate) trait AnyHost {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent);
     /// Raw relative mouse motion from the OS device while pointer lock may be active.
     fn pointer_motion(&mut self, _dx: f64, _dy: f64) {}
+    /// Desktop pixel coordinates when this host owns an active in-app drag and `pos` lies outside it.
+    fn app_drag_outside_screen(&self, _pos: winit::dpi::PhysicalPosition<f64>) -> Option<(i32, i32)> { None }
+    /// Last desktop pixel coordinates when this host owns an active in-app drag outside its bounds.
+    fn app_drag_last_outside_screen(&self) -> Option<(i32, i32)> { None }
+    /// Delivers a cross-window in-app drag move or release at desktop pixels `(sx, sy)`.
+    fn deliver_cross_window_app_drag(&mut self, _sx: i32, _sy: i32, _release: bool) -> bool { false }
+    /// Requests a redraw if this host has pending cross-window in-app drag outcomes or stale hover.
+    fn wake_if_app_drag_pending(&mut self) {}
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host owns a live Wayland layer-shell surface sharing winit's `wl_display`.
