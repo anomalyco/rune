@@ -236,3 +236,91 @@ fn date_order_mdy_and_dmy_navigate_in_visual_order() {
     send_key(&mut rt, Key::Right);
     assert_eq!(focused_key(&rt).as_deref(), Some("dt-year"));
 }
+
+#[test]
+fn build_with_picker_opens_calendar_popover_picks_date_and_preserves_time() {
+    use crate::{Weekday, root};
+
+    struct PickerApp {
+        dt: DateTimeFieldState,
+        min: Option<DateTimeValue>,
+        max: Option<DateTimeValue>,
+        changes: Vec<Option<DateTimeValue>>,
+        commits: Vec<Option<DateTimeValue>>,
+    }
+
+    fn picker_view(s: &PickerApp, _: &mut Cx<PickerApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut f = DateTimeField::new(&s.dt)
+            .key("sched")
+            .label("Meeting")
+            .today(DateValue::new(2026, 4, 15).unwrap())
+            .first_day_of_week(Weekday::Monday)
+            .on_edit(|s: &mut PickerApp| &mut s.dt)
+            .on_change(|s: &mut PickerApp, v| s.changes.push(v))
+            .on_commit(|s: &mut PickerApp, v| s.commits.push(v));
+        if let Some(min) = s.min {
+            f = f.min(min);
+        }
+        if let Some(max) = s.max {
+            f = f.max(max);
+        }
+        let el = f.build_with_picker(&k, &mut layer);
+        root(col().padding(24.0).child(el), layer)
+    }
+
+    let initial = DateTimeValue::new(DateValue::new(2026, 4, 15).unwrap(), TimeValue::hm(14, 30).unwrap());
+    let min = DateTimeValue::new(DateValue::new(2026, 4, 10).unwrap(), TimeValue::hm(9, 0).unwrap());
+    let max = DateTimeValue::new(DateValue::new(2026, 4, 20).unwrap(), TimeValue::hm(12, 0).unwrap());
+    let mut rt = Runtime::new(
+        PickerApp { dt: DateTimeFieldState::new(Some(initial)), min: Some(min), max: Some(max), changes: Vec::new(), commits: Vec::new() },
+        picker_view,
+        (480.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let find = |rt: &Runtime<PickerApp>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let click_key = |rt: &mut Runtime<PickerApp>, key: &str| {
+        let r = find(rt, key).rect;
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    };
+
+    assert!(!rt.state.dt.is_picker_open());
+    click_key(&mut rt, "sched-picker");
+    assert!(rt.state.dt.is_picker_open());
+    assert_eq!(find(&rt, "sched-calendar-grid").role, "grid");
+
+    // Out-of-bounds date (April 25) is ignored.
+    click_key(&mut rt, "sched-calendar-day-2026-04-25");
+    assert!(rt.state.dt.is_picker_open());
+    assert_eq!(rt.state.dt.value(), Some(initial));
+
+    // Clicking April 18 updates the date while preserving 14:30 and closes the popover.
+    click_key(&mut rt, "sched-calendar-day-2026-04-18");
+    let expected = DateTimeValue::new(DateValue::new(2026, 4, 18).unwrap(), TimeValue::hm(14, 30).unwrap());
+    assert!(!rt.state.dt.is_picker_open());
+    assert_eq!(rt.state.dt.value(), Some(expected));
+    assert_eq!(rt.state.changes.last().copied().flatten(), Some(expected));
+    assert_eq!(rt.state.commits.last().copied().flatten(), Some(expected));
+
+    // Clicking max date (April 20) clamps combined time 14:30 down to max 12:00.
+    click_key(&mut rt, "sched-picker");
+    click_key(&mut rt, "sched-calendar-day-2026-04-20");
+    assert!(!rt.state.dt.is_picker_open());
+    assert_eq!(rt.state.dt.value(), Some(max));
+
+    // Opening and pressing Escape closes without mutating the value.
+    click_key(&mut rt, "sched-picker");
+    assert!(rt.state.dt.is_picker_open());
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.dt.is_picker_open());
+    assert_eq!(rt.state.dt.value(), Some(max));
+}

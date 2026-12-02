@@ -27,7 +27,92 @@ pub enum HourCycle {
     H12,
 }
 
-/// Segment order for the date portion of [`DateTimeField`](super::DateTimeField).
+/// Day of the week for civil calendar grids ([`crate::DatePicker`]) and [`DateValue::weekday`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Weekday {
+    #[default]
+    Sunday,
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+}
+
+impl Weekday {
+    /// Zero-based index from Sunday (`Sunday = 0` .. `Saturday = 6`).
+    pub const fn num_days_from_sunday(self) -> u8 {
+        match self {
+            Weekday::Sunday => 0,
+            Weekday::Monday => 1,
+            Weekday::Tuesday => 2,
+            Weekday::Wednesday => 3,
+            Weekday::Thursday => 4,
+            Weekday::Friday => 5,
+            Weekday::Saturday => 6,
+        }
+    }
+
+    /// Zero-based index from Monday (`Monday = 0` .. `Sunday = 6`).
+    pub const fn num_days_from_monday(self) -> u8 {
+        (self.num_days_from_sunday() + 6) % 7
+    }
+
+    /// Resolves a Sunday-based day index modulo 7 (`0 = Sunday`, `1 = Monday`, ...).
+    pub const fn from_sunday_index(index: u8) -> Weekday {
+        match index % 7 {
+            0 => Weekday::Sunday,
+            1 => Weekday::Monday,
+            2 => Weekday::Tuesday,
+            3 => Weekday::Wednesday,
+            4 => Weekday::Thursday,
+            5 => Weekday::Friday,
+            _ => Weekday::Saturday,
+        }
+    }
+
+    /// The following day of the week.
+    pub const fn next(self) -> Weekday {
+        Self::from_sunday_index(self.num_days_from_sunday() + 1)
+    }
+
+    /// The preceding day of the week.
+    pub const fn prev(self) -> Weekday {
+        Self::from_sunday_index(self.num_days_from_sunday() + 6)
+    }
+
+    /// Two-letter English abbreviation for compact calendar column headers (`"Su"` .. `"Sa"`).
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Weekday::Sunday => "Su",
+            Weekday::Monday => "Mo",
+            Weekday::Tuesday => "Tu",
+            Weekday::Wednesday => "We",
+            Weekday::Thursday => "Th",
+            Weekday::Friday => "Fr",
+            Weekday::Saturday => "Sa",
+        }
+    }
+
+    /// Full English weekday name for screen-reader labels (`"Sunday"` .. `"Saturday"`).
+    pub const fn full_name(self) -> &'static str {
+        match self {
+            Weekday::Sunday => "Sunday",
+            Weekday::Monday => "Monday",
+            Weekday::Tuesday => "Tuesday",
+            Weekday::Wednesday => "Wednesday",
+            Weekday::Thursday => "Thursday",
+            Weekday::Friday => "Friday",
+            Weekday::Saturday => "Saturday",
+        }
+    }
+}
+
+/// Segment order for [`crate::DateField`] and the date portion of [`DateTimeField`](super::DateTimeField).
+///
+/// Defaults to [`DateOrder::Ymd`] (`YYYY-MM-DD`) to avoid `MM/DD` vs `DD/MM` ambiguity; call
+/// [`DateOrder::from_locale`] to pick a locale-appropriate order from a BCP 47 tag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DateOrder {
     /// ISO order: `YYYY-MM-DD`.
@@ -40,6 +125,39 @@ pub enum DateOrder {
 }
 
 impl DateOrder {
+    /// Chooses a conventional date segment order from a BCP 47 locale tag (such as `"en-US"`,
+    /// `"en-GB"`, `"de-DE"`, or `"ja-JP"`). Unrecognized or empty tags fall back to
+    /// [`DateOrder::Ymd`].
+    pub fn from_locale(locale: &str) -> DateOrder {
+        let trimmed = locale.trim();
+        if trimmed.is_empty() {
+            return DateOrder::Ymd;
+        }
+        let mut parts = trimmed.split(['-', '_']).filter(|p| !p.is_empty());
+        let lang = parts.next().unwrap_or("").to_ascii_lowercase();
+        let region = parts
+            .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+            .map(|p| p.to_ascii_uppercase());
+
+        if let Some(reg) = region.as_deref() {
+            return match reg {
+                "US" | "PH" | "FM" | "MH" | "PW" => DateOrder::Mdy,
+                "CN" | "JP" | "KR" | "TW" | "HK" | "SE" | "HU" | "LT" | "CA" => DateOrder::Ymd,
+                _ => DateOrder::Dmy,
+            };
+        }
+
+        match lang.as_str() {
+            "en" => DateOrder::Mdy,
+            "ja" | "zh" | "ko" | "hu" | "lt" | "eu" | "mn" | "sv" | "iso" => DateOrder::Ymd,
+            "fr" | "de" | "es" | "it" | "pt" | "nl" | "pl" | "ru" | "uk" | "da" | "nb" | "no"
+            | "fi" | "tr" | "cs" | "sk" | "ro" | "el" | "he" | "ar" | "id" | "vi" | "th" => {
+                DateOrder::Dmy
+            }
+            _ => DateOrder::Ymd,
+        }
+    }
+
     /// The visual separator placed between date segments for this order.
     pub(crate) const fn separator(self) -> &'static str {
         match self {
@@ -350,6 +468,72 @@ impl DateValue {
         Self::new(self.year, self.month, day)
     }
 
+    /// Day of the week for this civil date in the proleptic Gregorian calendar.
+    pub const fn weekday(self) -> Weekday {
+        // 1970-01-01 was a Thursday (index 4 from Sunday).
+        let serial = days_from_civil(self.year, self.month, self.day);
+        Weekday::from_sunday_index((serial + 4).rem_euclid(7) as u8)
+    }
+
+    /// First day of this date's calendar month (`day = 1`).
+    pub const fn first_of_month(self) -> DateValue {
+        DateValue { year: self.year, month: self.month, day: 1 }
+    }
+
+    /// Last day of this date's calendar month (`28..=31`).
+    pub const fn last_of_month(self) -> DateValue {
+        DateValue { year: self.year, month: self.month, day: Self::days_in_month(self.year, self.month) }
+    }
+
+    /// Full English month name for `month` (`1..=12`), or `""` if out of range.
+    pub const fn month_name(month: u8) -> &'static str {
+        match month {
+            1 => "January",
+            2 => "February",
+            3 => "March",
+            4 => "April",
+            5 => "May",
+            6 => "June",
+            7 => "July",
+            8 => "August",
+            9 => "September",
+            10 => "October",
+            11 => "November",
+            12 => "December",
+            _ => "",
+        }
+    }
+
+    /// Abbreviated English month name for `month` (`1..=12`), or `""` if out of range.
+    pub const fn month_short_name(month: u8) -> &'static str {
+        match month {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            12 => "Dec",
+            _ => "",
+        }
+    }
+
+    /// Human-readable full date label for assistive technology (e.g. `"Wednesday, April 15, 2026"`).
+    pub fn full_label(self) -> String {
+        format!(
+            "{}, {} {}, {:04}",
+            self.weekday().full_name(),
+            Self::month_name(self.month),
+            self.day,
+            self.year,
+        )
+    }
+
     /// Adds signed `days` to this civil date, returning `None` if the result falls outside
     /// `0001-01-01..=9999-12-31`.
     pub const fn add_days(self, days: i32) -> Option<DateValue> {
@@ -359,6 +543,35 @@ impl DateValue {
         };
         let (y, m, d) = civil_from_days(next);
         Self::new(y, m, d)
+    }
+
+    /// Adds signed `months` to this civil date, clamping `day` to the target month's length
+    /// (for example `2024-01-31 + 1 month -> 2024-02-29`, `2100-01-31 + 1 month -> 2100-02-28`).
+    /// Returns `None` if the resulting year falls outside `1..=9999`.
+    pub const fn add_months(self, months: i32) -> Option<DateValue> {
+        let total = (self.year as i64) * 12 + (self.month as i64 - 1) + (months as i64);
+        let next_year = total.div_euclid(12);
+        if next_year < MIN_YEAR as i64 || next_year > MAX_YEAR as i64 {
+            return None;
+        }
+        let y = next_year as i32;
+        let m = (total.rem_euclid(12) + 1) as u8;
+        let max_d = Self::days_in_month(y, m);
+        let d = if self.day > max_d { max_d } else { self.day };
+        Some(DateValue { year: y, month: m, day: d })
+    }
+
+    /// Adds signed `years` to this civil date, clamping Feb 29 to Feb 28 in non-leap years.
+    /// Returns `None` if the resulting year falls outside `1..=9999`.
+    pub const fn add_years(self, years: i32) -> Option<DateValue> {
+        let next_year = (self.year as i64) + (years as i64);
+        if next_year < MIN_YEAR as i64 || next_year > MAX_YEAR as i64 {
+            return None;
+        }
+        let y = next_year as i32;
+        let max_d = Self::days_in_month(y, self.month);
+        let d = if self.day > max_d { max_d } else { self.day };
+        Some(DateValue { year: y, month: self.month, day: d })
     }
 
     /// Formats using `order` (`"2026-04-15"`, `"04/15/2026"`, or `"15/04/2026"`).

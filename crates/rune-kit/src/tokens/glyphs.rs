@@ -1,6 +1,6 @@
 //! The small built-in glyphs components draw (check marks, chevrons, close, stars). Geometric
 //! shapes, not an icon catalog; a theme may replace any of them through `Kit::glyph`.
-//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS`, `PLUS`, `CLOCK` and `CALENDAR` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
+//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS`, `PLUS`, `CLOCK`, `CALENDAR`, `CHEVRON_LEFT`, `CHEVRON_RIGHT`, `CHEVRONS_LEFT` and `CHEVRONS_RIGHT` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
 
 use rune::Icon;
 
@@ -148,6 +148,30 @@ pub static CALENDAR: Icon = Icon {
     name: "kit-calendar",
     view: 16.0,
     body: r#"<rect x="2" y="3.5" width="12" height="10.5" rx="1.5" stroke="currentColor"/><path d="M2 6.5H14M5.5 2V4.5M10.5 2V4.5" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+/// A left-pointing chevron. Not a `Glyphs` slot: `icon(&glyphs::CHEVRON_LEFT, 16.0)`.
+pub static CHEVRON_LEFT: Icon = Icon {
+    name: "kit-chevron-left",
+    view: 16.0,
+    body: r#"<path d="M9.5 5L6.5 8L9.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// A right-pointing chevron. Not a `Glyphs` slot: `icon(&glyphs::CHEVRON_RIGHT, 16.0)`.
+pub static CHEVRON_RIGHT: Icon = Icon {
+    name: "kit-chevron-right",
+    view: 16.0,
+    body: r#"<path d="M6.5 5L9.5 8L6.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// Double left-pointing chevrons (previous year). Not a `Glyphs` slot: `icon(&glyphs::CHEVRONS_LEFT, 16.0)`.
+pub static CHEVRONS_LEFT: Icon = Icon {
+    name: "kit-chevrons-left",
+    view: 16.0,
+    body: r#"<path d="M8.5 5L5.5 8L8.5 11M11.5 5L8.5 8L11.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// Double right-pointing chevrons (next year). Not a `Glyphs` slot: `icon(&glyphs::CHEVRONS_RIGHT, 16.0)`.
+pub static CHEVRONS_RIGHT: Icon = Icon {
+    name: "kit-chevrons-right",
+    view: 16.0,
+    body: r#"<path d="M4.5 5L7.5 8L4.5 11M7.5 5L10.5 8L7.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// Four corners, for fitting a view to its pane. Not a `Glyphs` slot: `icon(&glyphs::FIT, 16.0)`.

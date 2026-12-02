@@ -5,21 +5,27 @@
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{Direction, El, HasPopup, Key, KeyEvent, TextStyle, Tx, el, icon, row};
+use rune::{El, KeyEvent, TextStyle, Tx, el, row};
 
 use super::DateTimeFieldState;
 use super::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, TxFn, ValueFn, erase_lens, state, typed};
 use super::machine::{
-    DateSegment, DateTimeSegment, DateTimeSpec, EditEffect, EditEvent, TimeSegment, TimeSpec,
-    date_segments, date_time_segments, neighbor, step, time_segments,
+    DateSegment, DateTimeSegment, DateTimeSpec, TimeSegment, TimeSpec, date_segments,
+    time_segments,
 };
 use super::segment_ui::{
     SegmentProps, build_segment, field_colors_and_height, leading_icon, seg_key, section_divider,
     separator,
 };
-use super::value::{DateOrder, DateTimeValue, HourCycle, MAX_YEAR, MIN_YEAR};
+use super::picker::{
+    DtPickerConfig, DtPickerHooks, DtPickerOptions, build_picker_button, make_toggle_handler,
+    wrap_with_picker_popover,
+};
+use super::value::{DateOrder, DateTimeValue, DateValue, HourCycle, Weekday};
+use super::wiring::DateTimeWiring;
 use crate::controls::text_input::field_shell;
-use crate::{Kit, State, glyphs};
+use crate::overlays::overlay::content_key;
+use crate::{Kit, Placement, State, glyphs};
 
 /// Combined segmented local date and time field (`role="group"` containing `role="spinbutton"`
 /// date and time parts), styled with [`Kit::field_metrics`](crate::Kit).
@@ -58,6 +64,7 @@ pub struct DateTimeField {
     date_picker_open: bool,
     date_picker_controls: Option<String>,
     on_date_picker_toggle: Option<TxFn>,
+    picker_opts: DtPickerOptions,
     label: Option<String>,
     description: Option<String>,
     large: bool,
@@ -95,6 +102,7 @@ impl DateTimeField {
             date_picker_open: false,
             date_picker_controls: None,
             on_date_picker_toggle: None,
+            picker_opts: DtPickerOptions::default(),
             label: None,
             description: None,
             large: false,
@@ -125,6 +133,31 @@ impl DateTimeField {
     /// Sets the date segment order (default [`DateOrder::Ymd`]).
     pub fn date_order(mut self, order: DateOrder) -> Self {
         self.order = order;
+        self
+    }
+    /// Sets the date segment order from a BCP 47 locale tag via [`DateOrder::from_locale`].
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.order = DateOrder::from_locale(locale);
+        self
+    }
+    /// Highlights `date` as today in [`Self::build_with_picker`]'s calendar popover.
+    pub fn today(mut self, date: DateValue) -> Self {
+        self.picker_opts.today = Some(date);
+        self
+    }
+    /// Sets the first weekday column in [`Self::build_with_picker`]'s calendar popover.
+    pub fn first_day_of_week(mut self, day: Weekday) -> Self {
+        self.picker_opts.first_day_of_week = day;
+        self
+    }
+    /// Marks matching dates as disabled in [`Self::build_with_picker`]'s calendar popover.
+    pub fn is_date_disabled(mut self, f: impl Fn(DateValue) -> bool + 'static) -> Self {
+        self.picker_opts.is_date_disabled = Some(Rc::new(f));
+        self
+    }
+    /// Placement of [`Self::build_with_picker`]'s calendar popover (default [`Placement::BottomStart`]).
+    pub fn placement(mut self, placement: Placement) -> Self {
+        self.picker_opts.placement = placement;
         self
     }
 
@@ -322,6 +355,14 @@ impl DateTimeField {
 
     /// Builds the combined date-time field element using semantic tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
+        self.build_inner(k, None)
+    }
+    /// Builds the date-time field with a built-in [`crate::DatePicker`] calendar [`crate::Popover`]
+    /// pushed into `layer` when open, updating the date while preserving entered time.
+    pub fn build_with_picker(self, k: &Kit, layer: &mut Vec<El>) -> El {
+        self.build_inner(k, Some(layer))
+    }
+    fn build_inner(self, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
         let disabled = self.visual_state == State::Disabled;
         let time_spec = TimeSpec::normalized(
             self.cycle,
@@ -345,8 +386,17 @@ impl DateTimeField {
         );
         let m = k.field_metrics();
         let prefix = self.key.clone().unwrap_or_else(|| format!("datetime-{}", self.state.id));
-        let has_picker = self.on_date_picker_toggle.is_some();
+        let built_in_picker = layer.is_some() && self.on_date_picker_toggle.is_none();
+        let has_picker = built_in_picker || self.on_date_picker_toggle.is_some();
         let show_leading = self.leading_icon.unwrap_or(!has_picker);
+        let popover_key = format!("{prefix}-popover");
+        let calendar_key = format!("{prefix}-calendar");
+        let picker_btn_key = seg_key(&prefix, "picker");
+        let picker_open = if built_in_picker {
+            !disabled && !self.read_only && self.state.is_picker_open()
+        } else {
+            self.date_picker_open
+        };
 
         let wire = (!disabled)
             .then(|| {
@@ -429,8 +479,8 @@ impl DateTimeField {
         if let Some(key) = self.key {
             box_el = box_el.key(key);
         }
-        if let Some(label) = self.label.filter(|l| !l.trim().is_empty()) {
-            box_el = box_el.label(label);
+        if let Some(label) = self.label.as_ref().filter(|l| !l.trim().is_empty()) {
+            box_el = box_el.label(label.clone());
         }
         if let Some(desc) = self.description.filter(|d| !d.trim().is_empty()) {
             box_el = box_el.description(desc);
@@ -444,335 +494,60 @@ impl DateTimeField {
         }
         box_el = box_el.child(seg_row);
 
-        if let Some(toggle) = self.on_date_picker_toggle {
-            let btn_side = (height - 6.0).clamp(18.0, 24.0);
-            let picker_disabled = disabled || self.read_only;
-            let icon_color = if picker_disabled { k.c.icon_faint } else { k.c.icon_muted };
-            let mut btn = row()
-                .key(seg_key(&prefix, "picker"))
-                .role("button")
-                .label("Choose date")
-                .has_popup(HasPopup::Dialog)
-                .expanded(self.date_picker_open)
-                .size(btn_side, btn_side)
-                .center()
-                .radius(k.radius.sm)
-                .child(icon(&glyphs::CALENDAR, 14.0).color(icon_color))
-                .disabled(picker_disabled);
-            if let Some(ctrl) = self.date_picker_controls.filter(|s| !s.is_empty()) {
-                btn = btn.controls(ctrl);
-            }
-            if !picker_disabled {
-                btn = k.interactive(btn.focusable(true).hit());
-                if let Some(bind) = &self.bind {
-                    btn = bind.press(btn, toggle);
-                }
-            }
-            box_el = box_el.child(btn);
+        if has_picker {
+            let toggle = self.on_date_picker_toggle.or_else(|| {
+                wire.as_ref().map(|w| {
+                    make_toggle_handler(
+                        Rc::clone(&w.lens),
+                        calendar_key.clone(),
+                        picker_btn_key.clone(),
+                        self.picker_opts.today,
+                        spec.min.map(DateTimeValue::date),
+                        spec.max.map(DateTimeValue::date),
+                    )
+                })
+            });
+            let controls = if built_in_picker { Some(content_key(&popover_key)) } else { self.date_picker_controls };
+            box_el = box_el.child(build_picker_button(
+                k,
+                picker_btn_key.clone(),
+                height,
+                picker_open,
+                controls,
+                disabled || self.read_only,
+                self.bind.as_ref(),
+                toggle,
+            ));
         }
 
         if let Some(w) = &wire {
             box_el = w.bind_container(box_el, self.on_focus_change);
         }
 
-        field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.is_focused())
-    }
-}
-
-struct DateTimeWiring {
-    bind: Rc<dyn Bind>,
-    lens: LensFn<DateTimeFieldState>,
-    on_change: Option<ValueFn<DateTimeValue>>,
-    on_commit: Option<ValueFn<DateTimeValue>>,
-    on_key: Option<KeyFn>,
-    spec: DateTimeSpec,
-    prefix: Rc<str>,
-    read_only: bool,
-}
-
-fn notify(
-    s: &mut Erased,
-    tx: &mut Tx,
-    changed: Option<Option<DateTimeValue>>,
-    committed: Option<DateTimeValue>,
-    on_change: &Option<ValueFn<DateTimeValue>>,
-    on_commit: &Option<ValueFn<DateTimeValue>>,
-) {
-    if let Some(v) = changed && let Some(cb) = on_change {
-        cb(s, v, tx);
-    }
-    if let Some(cb) = on_commit {
-        cb(s, committed, tx);
-    }
-}
-impl DateTimeWiring {
-    fn bind_container(&self, mut e: El, on_focus_change: Option<FocusFn>) -> El {
-        let first_seg = DateTimeSegment::Date(date_segments(self.spec.order)[0]);
-        let first_key = seg_key(&self.prefix, first_seg.key_suffix());
-        let (lens, prefix) = (Rc::clone(&self.lens), Rc::clone(&self.prefix));
-        e = self.bind.press(
-            e.hit(),
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let target = lens(s)
-                    .phase
-                    .active_segment()
-                    .map(|seg| seg_key(&prefix, seg.key_suffix()))
-                    .unwrap_or_else(|| first_key.clone());
-                tx.focus(target, false);
-            }),
-        ).role("group");
-
-        let (lens, on_change, on_commit, spec, read_only) = (
-            Rc::clone(&self.lens),
-            self.on_change.clone(),
-            self.on_commit.clone(),
-            self.spec,
-            self.read_only,
-        );
-        self.bind.focus_within_change(
-            e,
-            Rc::new(move |s: &mut Erased, within: bool, tx: &mut Tx| {
-                if !within {
-                    let effects = step(&mut lens(s).phase, EditEvent::FieldBlurred);
-                    if !read_only && !effects.is_empty() {
-                        let (changed, committed) = lens(s).commit(&spec);
-                        notify(s, tx, changed, committed, &on_change, &on_commit);
-                    }
-                }
-                if let Some(cb) = &on_focus_change {
-                    cb(s, within, tx);
-                }
-            }),
-        )
-    }
-
-    fn bind_segment(&self, mut e: El, seg: DateTimeSegment) -> El {
-        let lens = Rc::clone(&self.lens);
-        e = self.bind.focus_change(
-            e,
-            Rc::new(move |s: &mut Erased, focused: bool, _tx: &mut Tx| {
-                let ev = if focused { EditEvent::SegmentFocused(seg) } else { EditEvent::SegmentBlurred(seg) };
-                let _ = step(&mut lens(s).phase, ev);
-            }),
-        );
-
-
-
-        let (lens, on_change, on_commit, on_key, spec, prefix, read_only) = (
-            Rc::clone(&self.lens),
-            self.on_change.clone(),
-            self.on_commit.clone(),
-            self.on_key.clone(),
-            self.spec,
-            Rc::clone(&self.prefix),
-            self.read_only,
-        );
-        e = self.bind.key(
-            e,
-            Rc::new(move |s: &mut Erased, ev: &KeyEvent, tx: &mut Tx| {
-                if let Some(hook) = &on_key && hook(s, ev, tx) {
-                    return true;
-                }
-                handle_date_time_key(s, ev, tx, seg, &lens, &on_change, &on_commit, &spec, &prefix, read_only)
-            }),
-        );
-
-        if !self.read_only {
-            let (lens, on_change, on_commit, spec) = (
-                Rc::clone(&self.lens),
-                self.on_change.clone(),
-                self.on_commit.clone(),
-                self.spec,
-            );
-            e = self.bind.step(
-                e,
-                Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, &spec);
-                    notify(s, tx, changed, committed, &on_change, &on_commit);
-                }),
-            );
-
-            let (lens, on_change, on_commit, spec) = (
-                Rc::clone(&self.lens),
-                self.on_change.clone(),
-                self.on_commit.clone(),
-                self.spec,
-            );
-            e = self.bind.step_limit(
-                e,
-                Rc::new(move |s: &mut Erased, to_max: bool, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_limit_and_clamp(seg, to_max, &spec);
-                    notify(s, tx, changed, committed, &on_change, &on_commit);
-                }),
-            );
-
-            if seg != DateTimeSegment::Time(TimeSegment::Period) {
-                let (lens, on_change, on_commit, spec) = (
-                    Rc::clone(&self.lens),
-                    self.on_change.clone(),
-                    self.on_commit.clone(),
-                    self.spec,
-                );
-                e = self.bind.set_value(
-                    e,
-                    Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
-                        if let Some((changed, committed)) = lens(s).apply_a11y_set(seg, target, &spec) {
-                            notify(s, tx, changed, committed, &on_change, &on_commit);
-                        }
-                    }),
-                );
-            }
-        }
-
-        e
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_date_time_key(
-    s: &mut Erased,
-    ev: &KeyEvent,
-    tx: &mut Tx,
-    seg: DateTimeSegment,
-    lens: &LensFn<DateTimeFieldState>,
-    on_change: &Option<ValueFn<DateTimeValue>>,
-    on_commit: &Option<ValueFn<DateTimeValue>>,
-    spec: &DateTimeSpec,
-    prefix: &str,
-    read_only: bool,
-) -> bool {
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-        return false;
-    }
-    let segs = date_time_segments(spec.order, spec.time.cycle, spec.time.show_seconds);
-    let rtl = tx.key_direction() == Direction::Rtl;
-    match &ev.key {
-        Key::Left => {
-            let offset = if rtl { 1 } else { -1 };
-            if let Some(next) = neighbor(&segs, seg, offset) {
-                tx.focus(seg_key(prefix, next.key_suffix()), true);
-            }
-            true
-        }
-        Key::Right => {
-            let offset = if rtl { -1 } else { 1 };
-            if let Some(next) = neighbor(&segs, seg, offset) {
-                tx.focus(seg_key(prefix, next.key_suffix()), true);
-            }
-            true
-        }
-        Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
-            if read_only {
-                return true;
-            }
-            let delta = match ev.key {
-                Key::Up => 1,
-                Key::Down => -1,
-                Key::PageUp => 10,
-                Key::PageDown => -10,
-                _ => 0,
+        let field_el = field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.is_focused());
+        if let Some(layer) = layer && built_in_picker {
+            let hooks = wire.map(|w| DtPickerHooks {
+                bind: w.bind,
+                lens: w.lens,
+                on_change: w.on_change,
+                on_commit: w.on_commit,
+            });
+            let cfg = DtPickerConfig {
+                popover_key,
+                calendar_key,
+                picker_btn_key,
+                label: self.label,
+                placement: self.picker_opts.placement,
+                today: self.picker_opts.today,
+                first_day_of_week: self.picker_opts.first_day_of_week,
+                is_date_disabled: self.picker_opts.is_date_disabled,
+                spec,
+                open: picker_open,
+                full_width: self.width.is_none(),
             };
-            let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, spec);
-            notify(s, tx, changed, committed, on_change, on_commit);
-            true
+            return wrap_with_picker_popover(k, field_el, &self.state, cfg, hooks, layer);
         }
-        Key::Home | Key::End => {
-            if read_only {
-                return true;
-            }
-            let (changed, committed) = lens(s).apply_limit_and_clamp(seg, ev.key == Key::End, spec);
-            notify(s, tx, changed, committed, on_change, on_commit);
-            true
-        }
-        Key::Backspace | Key::Delete => {
-            if read_only {
-                return true;
-            }
-            let st = lens(s);
-            let _ = step(&mut st.phase, EditEvent::Settled(seg));
-            st.clear_segment(seg, spec);
-            let changed = st.sync_after_edit(spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            true
-        }
-        Key::Enter => {
-            if read_only {
-                return false;
-            }
-            let (changed, committed) = lens(s).commit(spec);
-            notify(s, tx, changed, committed, on_change, on_commit);
-            true
-        }
-        Key::Text(txt) => {
-            let is_sep = matches!((seg, txt.as_str()), (DateTimeSegment::Date(_), "-" | "/" | " ") | (DateTimeSegment::Time(_), ":"));
-            if is_sep {
-                if let Some(next) = neighbor(&segs, seg, 1) {
-                    tx.focus(seg_key(prefix, next.key_suffix()), true);
-                }
-                return true;
-            }
-            if read_only {
-                return false;
-            }
-            if seg == DateTimeSegment::Time(TimeSegment::Period) {
-                let ch = txt.chars().next();
-                let next_pm = match ch {
-                    Some('a' | 'A') => Some(false),
-                    Some('p' | 'P') => Some(true),
-                    Some(' ') => Some(!lens(s).time.pm_raw().unwrap_or(false)),
-                    _ => None,
-                };
-                if let Some(pm) = next_pm {
-                    let st = lens(s);
-                    let _ = step(&mut st.phase, EditEvent::Settled(seg));
-                    st.time.set_period(pm);
-                    if spec.is_bounded() && let Some(dt) = st.assembled(spec) {
-                        let clamped = spec.clamp(dt);
-                        st.sync_slots_from(clamped);
-                    }
-                    let changed = st.sync_after_edit(spec);
-                    if let Some(v) = changed && let Some(cb) = on_change {
-                        cb(s, v, tx);
-                    }
-                    return true;
-                }
-                return false;
-            }
-            let Some(digit) = txt.chars().next().filter(|c| txt.len() == 1 && c.is_ascii_digit()).and_then(|c| c.to_digit(10)) else {
-                return false;
-            };
-            let (max_digits, min, max, zero_to_max) = match seg {
-                DateTimeSegment::Date(DateSegment::Year) => (4, MIN_YEAR as u32, MAX_YEAR as u32, false),
-                DateTimeSegment::Date(DateSegment::Month) => (2, 1, 12, false),
-                DateTimeSegment::Date(DateSegment::Day) => (2, 1, u32::from(lens(s).max_day_for_current()), false),
-                DateTimeSegment::Time(TimeSegment::Hour) => match spec.time.cycle {
-                    HourCycle::H24 => (2, 0, 23, false),
-                    HourCycle::H12 => (2, 1, 12, true),
-                },
-                DateTimeSegment::Time(TimeSegment::Minute | TimeSegment::Second) => (2, 0, 59, false),
-                DateTimeSegment::Time(TimeSegment::Period) => unreachable!(),
-            };
-            let effects = step(
-                &mut lens(s).phase,
-                EditEvent::Digit { segment: seg, digit, max_digits, min, max, zero_to_max },
-            );
-            for eff in effects {
-                if let EditEffect::ApplyDigit { segment, value, advance } = eff {
-                    lens(s).apply_segment_number(segment, value, spec);
-                    let changed = lens(s).sync_after_edit(spec);
-                    if let Some(v) = changed && let Some(cb) = on_change {
-                        cb(s, v, tx);
-                    }
-                    if advance && let Some(next) = neighbor(&segs, segment, 1) {
-                        tx.focus(seg_key(prefix, next.key_suffix()), true);
-                    }
-                }
-            }
-            true
-        }
-        _ => false,
+        field_el
     }
 }
 

@@ -11,17 +11,17 @@ static NEXT_FIELD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a unique per-instance ID so multiple fields in the same window keep distinct
 /// segment keys for [`Tx::focus`](rune::Tx::focus) navigation.
-pub(super) fn next_field_id() -> u64 {
+pub(crate) fn next_field_id() -> u64 {
     NEXT_FIELD_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Builds the segment key for a field prefix and segment suffix.
-pub(super) fn seg_key(prefix: &str, suffix: &str) -> String {
+pub(crate) fn seg_key(prefix: &str, suffix: &str) -> String {
     format!("{prefix}-{suffix}")
 }
 
 /// Formatted display text and assistive-technology range/value metadata for one segment.
-pub(super) struct FormattedSegment {
+pub(crate) struct FormattedSegment {
     pub display: String,
     pub placeholder: bool,
     pub range: Option<(f64, f64, f64, f64)>,
@@ -29,7 +29,7 @@ pub(super) struct FormattedSegment {
 }
 
 /// Presentation parameters for a single editable segment pill.
-pub(super) struct SegmentProps {
+pub(crate) struct SegmentProps {
     pub key: String,
     pub label: &'static str,
     pub display: String,
@@ -47,7 +47,7 @@ pub(super) struct SegmentProps {
 }
 
 /// Builds a focusable `role="spinbutton"` segment styled with `Kit` tokens.
-pub(super) fn build_segment(k: &Kit, props: SegmentProps) -> El {
+pub(crate) fn build_segment(k: &Kit, props: SegmentProps) -> El {
     let c = &k.c;
     let mut fg = if props.placeholder { props.hint } else { props.ink };
     let mut seg = row()
@@ -86,23 +86,23 @@ pub(super) fn build_segment(k: &Kit, props: SegmentProps) -> El {
 }
 
 /// Builds a muted non-interactive separator (`:`, `-`, `/`) between segments.
-pub(super) fn separator(k: &Kit, glyph: &'static str, style: TextStyle, disabled: bool) -> El {
+pub(crate) fn separator(k: &Kit, glyph: &'static str, style: TextStyle, disabled: bool) -> El {
     let color = if disabled { k.c.text_faint } else { k.c.text_muted };
     text(glyph).font(style).color(color).unselectable().a11y_hidden()
 }
 
 /// Builds a subtle vertical divider between the date and time sections of `DateTimeField`.
-pub(super) fn section_divider(k: &Kit) -> El {
+pub(crate) fn section_divider(k: &Kit) -> El {
     el().key("divider").w(1.0).h(14.0).mx(4.0).fill(k.c.border_muted).self_center().a11y_hidden()
 }
 
 /// Builds a decorative leading icon inside the field box.
-pub(super) fn leading_icon(k: &Kit, glyph: &'static Icon, size: f32) -> El {
+pub(crate) fn leading_icon(k: &Kit, glyph: &'static Icon, size: f32) -> El {
     el().key("leading").center().child(icon(glyph, size).color(k.c.icon_muted)).a11y_hidden()
 }
 
 /// Computes resolved field height and text ink/hint colors matching `TextInput` and `NumberField`.
-pub(super) fn field_colors_and_height(
+pub(crate) fn field_colors_and_height(
     k: &Kit,
     large: bool,
     style: Option<TextStyle>,
