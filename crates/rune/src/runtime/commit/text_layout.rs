@@ -262,8 +262,9 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
             };
             if let Some(ph) = live_ph
                 && !spec.wrap
-                && let Some((sb, mut lw, lh)) = ph.single_line_size
+                && let Some((sb, ep, mut lw, lh)) = ph.single_line_size
                 && sb == scale.to_bits()
+                && ep == text.text_epoch()
             {
                 if (spec.truncate || spec.truncate_fade || spec.max_lines > 0)
                     && let AvailableSpace::Definite(a) = avail.width
@@ -285,6 +286,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
             } else if spec.cold.live.is_some()
                 && !spec.wrap
                 && nodes[i].elided.is_none()
+                && nodes[i].text_epoch == text.text_epoch()
                 && let Some(existing) = nodes[i].text_layout.as_ref()
             {
                 existing.clone()

@@ -251,8 +251,12 @@ impl Measurement<'_> {
                 );
             }
         }
-        // As flattening does: secure leaves don't keep a measurement.
-        for n in nodes.iter().filter(|n| n.text.as_ref().is_some_and(|t| t.redacted)) {
+        // As flattening does: secure leaves don't keep a measurement, and text leaves shaped at
+        // an older font/fallback epoch must re-measure in the new fonts.
+        let text_epoch = text.text_epoch();
+        for n in nodes.iter().filter(|n| {
+            n.text.as_ref().is_some_and(|t| t.redacted || n.text_epoch != text_epoch)
+        }) {
             taffy.mark_dirty_and_ancestors(
                 n.taffy,
                 std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
@@ -384,6 +388,9 @@ impl Measurement<'_> {
         for i in 0..nodes.len() {
             let Some(spec) = nodes[i].text.as_deref() else { continue };
             let w = (taffy.box_layout(nodes[i].taffy).w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
+            let prev_text_epoch = nodes[i].text_epoch;
+            let epoch_stale = prev_text_epoch != text.text_epoch();
+            let mut epoch_bumped = false;
             if spec.cold.live.is_some() {
                 while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= i {
                     span_idx += 1;
@@ -394,6 +401,7 @@ impl Measurement<'_> {
                     .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
                 let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
                 let kept_valid = nodes[i].text_layout.is_some()
+                    && !epoch_stale
                     && reused_old.is_some_and(|old| {
                         !width_sensitive || (old.local.w - old.inset[0] - old.inset[2]).max(0.0) == w
                     });
@@ -413,9 +421,13 @@ impl Measurement<'_> {
                 }
                 if reused_old.is_some() {
                     nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    epoch_bumped = true;
                 }
             }
             lay_out_text(text, &mut nodes[i], w, scale);
+            if !epoch_bumped && nodes[i].text_epoch != prev_text_epoch {
+                nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            }
             if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()) {
                 inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
             }
@@ -534,6 +546,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     if spec.positioned().is_some() {
         n.text_layout = None;
         n.elided = None;
+        n.text_epoch = text.text_epoch();
         return;
     }
     // A cell of a run draws from the run's layout (and keeps it cached) instead of its own.
@@ -541,6 +554,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     if let Some((r, _)) = run.filter(|(r, at)| r.x(*at).is_some()) {
         n.text_layout = Some(TextLayout::Single(r.layout.clone()));
         n.cold_mut().run_layout = Some(r);
+        n.text_epoch = text.text_epoch();
         return;
     }
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
@@ -555,6 +569,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
                 n.text_layout = Some(TextLayout::Paragraphs(p));
                 n.elided = None;
+                n.text_epoch = text.text_epoch();
                 return;
             }
         }
@@ -570,4 +585,5 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     }
     n.text_layout = Some(TextLayout::Single(layout));
     n.elided = elided;
+    n.text_epoch = text.text_epoch();
 }

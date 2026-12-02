@@ -5,6 +5,7 @@ use crate::{TextEdit, TextStyle, memo, row, text, text_input};
 use std::cell::Cell;
 
 mod live;
+mod text_epoch;
 
 thread_local! {
     static VIEWS: Cell<u32> = const { Cell::new(0) };

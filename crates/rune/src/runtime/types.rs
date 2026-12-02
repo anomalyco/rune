@@ -27,8 +27,8 @@ pub(in crate::runtime) struct LivePlaceholder {
     pub(in crate::runtime) shape: Option<(u32, u64)>,
     /// Authored placeholder `inline_boxes` (empty when the text has no `El::inline` children).
     pub(in crate::runtime) inline_boxes: Vec<crate::text::InlineBoxRun>,
-    /// Cached unwrapped `(scale_bits, width, height)` in logical points for `!spec.wrap`.
-    pub(in crate::runtime) single_line_size: Option<(u32, f32, f32)>,
+    /// Cached unwrapped `(scale_bits, text_epoch, width, height)` in logical points for `!spec.wrap`.
+    pub(in crate::runtime) single_line_size: Option<(u32, u64, f32, f32)>,
 }
 
 /// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
@@ -221,6 +221,9 @@ pub(crate) struct Node {
     pub(super) collapsing: bool,
     /// Placeholder left in `self.nodes` after `try_reuse_memo` moves a node into the new pass.
     pub(super) moved_stub: bool,
+    /// The [`crate::text::TextSystem::text_epoch`] that built `text_layout` (and `tabular_layout`).
+    /// Retained layouts from an older epoch are re-shaped on relayout/reuse and repaint in `PaintKeep`.
+    pub(super) text_epoch: u64,
     /// A new one each time it's built from its element; a node a region keeps keeps it
     /// (`paint_keep`).
     pub(super) epoch: u32,
@@ -312,6 +315,7 @@ impl Node {
             in_flow: old.in_flow,
             collapsing: false,
             moved_stub: true,
+            text_epoch: 0,
             epoch: 0,
         }
     }

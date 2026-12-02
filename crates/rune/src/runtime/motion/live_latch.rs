@@ -315,6 +315,7 @@ impl timer_wake::FrameState {
                                     let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
                                     Some((
                                         scale.to_bits(),
+                                        node.text_epoch,
                                         super::super::commit::text_layout::text_width(l.full_width()) / scale,
                                         super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
                                     ))
@@ -342,6 +343,7 @@ impl timer_wake::FrameState {
                                 cold.tabular_layout = None;
                                 node.text_layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
                             }
+                            node.text_epoch = text.text_epoch();
                         } else {
                             cold.tabular_layout = None;
                             layout_text_in_place = true;

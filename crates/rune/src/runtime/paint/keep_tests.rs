@@ -831,3 +831,107 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
         );
     }
 }
+#[test]
+fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
+    struct State {
+        sidebar_live: LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spinner = el()
+            .key("spinner")
+            .size(16.0, 16.0)
+            .fill(Color::WHITE)
+            .looping(LoopSpec::rotation(1.0));
+        let sidebar = col()
+            .key("sidebar")
+            .w(180.0)
+            .gap(4.0)
+            .child(text("\u{6F22}").key("live_cjk").live_text(&s.sidebar_live))
+            .child(text("\u{6F22}").key("static_cjk"));
+        col().w_full().h_full().padding(8.0).child(spinner).child(sidebar)
+    }
+
+    let make = || {
+        Runtime::new(
+            State { sidebar_live: LiveText::new("\u{6F22}") },
+            view,
+            (240.0, 160.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    let dt = 1.0 / 60.0;
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+        r.frame(dt);
+    }
+
+    let idx_of = |rt: &Runtime<State>, k: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+    };
+    let live_i = idx_of(&strict, "live_cjk");
+    let stat_i = idx_of(&strict, "static_cjk");
+    assert!(strict.core().paint.keep.on, "PaintKeep must be active on steady frames");
+    assert!(strict.core().paint.keep.clean[live_i], "steady live CJK label is kept");
+    assert!(strict.core().paint.keep.clean[stat_i], "steady static CJK label is kept");
+
+    let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
+    let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
+    let live_addr0 = strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address();
+    let stat_addr0 = strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address();
+
+    let (orig_sans, orig_mono) = {
+        let (s, m) = strict.text.families();
+        (s.to_owned(), m.to_owned())
+    };
+    let next_sans = if orig_sans == "monospace" { "sans-serif" } else { "monospace" };
+
+    // Simulate font-family / async-fallback arrival (`drop_shaped()` + `follow_font_families()` relayout).
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        assert!(r.core_mut().text.set_families(next_sans, &orig_mono));
+        r.core_mut().commit.layout.mark_all_dirty();
+        r.core_mut().commit.relayout = true;
+    }
+
+    let relayouts0 = strict.stats.relayouts;
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+
+    assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
+    assert_ne!(strict.core().tree.nodes[live_i].epoch, live_epoch0, "live CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.nodes[stat_i].epoch, stat_epoch0, "static CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address(), live_addr0);
+    assert_ne!(strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address(), stat_addr0);
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "force_copy PaintKeep must repaint fresh CJK quads after text_epoch relayout",
+    );
+
+    // Next steady frame resumes copying the newly painted sidebar cleanly.
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(strict.core().paint.keep.on);
+    assert!(strict.core().paint.keep.clean[live_i]);
+    assert!(strict.core().paint.keep.clean[stat_i]);
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches after settling");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "steady frame after relayout must match fresh paint byte-for-byte",
+    );
+
+    let _ = strict.core_mut().text.set_families(&orig_sans, &orig_mono);
+}
