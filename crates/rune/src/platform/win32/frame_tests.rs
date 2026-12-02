@@ -302,3 +302,22 @@ fn unframed_fullscreen_subclass_still_suppresses_erase_and_ncactivate_while_forw
     assert_eq!(unframed_action(WM_NCCALCSIZE), UnframedAction::Forward);
     assert_eq!(unframed_action(WM_NCHITTEST), UnframedAction::Forward);
 }
+
+#[test]
+fn standard_frame_borders_include_menu_bar_height_when_attached() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW};
+
+    for dpi in [96u32, 144u32] {
+        let without = super::borders_for_styles(WS_OVERLAPPEDWINDOW, WS_EX_APPWINDOW, false, dpi);
+        let with_menu = super::borders_for_styles(WS_OVERLAPPEDWINDOW, WS_EX_APPWINDOW, true, dpi);
+        assert_eq!(with_menu.left, without.left, "dpi {dpi}: left border unchanged");
+        assert_eq!(with_menu.right, without.right, "dpi {dpi}: right border unchanged");
+        assert_eq!(with_menu.bottom, without.bottom, "dpi {dpi}: bottom border unchanged");
+        assert!(
+            with_menu.top > without.top,
+            "dpi {dpi}: bMenu = TRUE must add menu bar height to top border (without={}, with={})",
+            without.top,
+            with_menu.top,
+        );
+    }
+}

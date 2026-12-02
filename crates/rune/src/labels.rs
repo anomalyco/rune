@@ -34,8 +34,8 @@ pub enum Label<'a> {
     /// it's named in the app's language ([`set_locale`]) where the platform can, else in
     /// English. The submenu lists them in the order of their names.
     Language(&'a str),
-    /// A top-level menu of the macOS menu bar, by the name its items give (`MenuItem::menu`):
-    /// Rune's own "Edit" and "Window", or one of the app's.
+    /// A top-level menu of the native menu bar (macOS and Windows), by the name its items give
+    /// (`MenuItem::menu`): Rune's own "Edit" and "Window", or one of the app's.
     Menu(&'a str),
     /// The Window menu's Minimize item (macOS) and the Windows custom-titlebar minimize button.
     Minimize,

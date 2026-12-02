@@ -107,7 +107,15 @@ impl Host {
         #[cfg(target_os = "windows")]
         let frame = self.titlebar.map(|t| self.app.rt().titlebar_set().over(t))
             .and_then(|t| crate::platform::win32::CustomFrame::install(&window, t.height(), t.has_controls()));
-        // While still hidden and after CustomFrame adjusted the non-client height, so both GPU
+        // Standard OS-decorated windows get a Win32 menu bar; custom-titlebar (`App::titlebar`)
+        // and borderless windows keep it unattached so Rune's custom chrome is not clobbered.
+        #[cfg(target_os = "windows")]
+        if frame.is_none() && self.titlebar.is_none() && !self.options.borderless {
+            self.menus.attach_window(&window);
+        } else {
+            self.menus.detach_window();
+        }
+        // While still hidden and after CustomFrame/menu bar adjusted the non-client height, so both GPU
         // and CPU-first windows appear centred on their first frame with no jump.
         #[cfg(target_os = "windows")]
         if center_on_create {

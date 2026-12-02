@@ -1,8 +1,14 @@
-//! Native application and Dock menus. One App owns the process-wide custom menu at a time:
-//! the one whose window last took focus, so with a window per App (`run_windows`) the menu bar
-//! holds the key window's items and they act in it. Default AppKit/winit items are preserved.
-//! Other native platforms return Unsupported; headless scripts use the same item lookup and
-//! action dispatch on every platform.
+//! Native application, window, and Dock menus.
+//!
+//! - **macOS:** one App owns the process-wide menu bar at a time (the one whose window last took
+//!   focus), preserving default AppKit/winit items.
+//! - **Windows:** each standard OS-decorated window (`!borderless && App::titlebar` unset) gets
+//!   its own Win32 menu bar holding the App's named top-level menus (`MenuItem::menu`) with
+//!   submenus, separators, checked/enabled states, `WM_COMMAND` dispatch, and keyboard
+//!   accelerators. Custom-titlebar (`App::titlebar`) and borderless windows keep the Win32 menu
+//!   bar unattached so Rune's custom chrome is not clobbered.
+//! - **Other native platforms** return `MenuError::Unsupported`; headless scripts use the same
+//!   item lookup and action dispatch on every platform.
 use std::sync::{Arc, Mutex, Weak};
 use crate::machine::{Attempt, Seq};
 use crate::{App, AppHandle, Shortcut, Tx, app::Shared};
@@ -23,6 +29,10 @@ mod tests;
 mod standard;
 #[cfg(target_os = "macos")]
 mod standard_macos;
+#[cfg(any(test, target_os = "windows"))]
+mod win32;
+
+const NATIVE_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 #[cfg(target_os = "macos")]
 pub(crate) use default_macos::set_layout_direction;
 #[cfg(target_os = "macos")]
@@ -316,7 +326,7 @@ impl CoreState {
     }
 
     fn check_set(&self, descriptions: &[Description]) -> Result<(), MenuError> {
-        if !cfg!(target_os = "macos") && !self.presence.headless() { return Err(MenuError::Unsupported); }
+        if !NATIVE_SUPPORTED && !self.presence.headless() { return Err(MenuError::Unsupported); }
         if !self.presence.running() { return Err(MenuError::NotRunning); }
         validate(descriptions)
     }
@@ -446,18 +456,22 @@ fn validate_entries<'a>(
 
 impl<S: 'static> App<S> {
     /// Add a custom native item at startup. Deferred failures (including Unsupported on
-    /// Windows/Linux) are available through AppHandle::take_menu_errors().
+    /// unsupported platforms such as Linux/web) are available through AppHandle::take_menu_errors().
+    /// On Windows, named menus (`MenuItem::menu`) attach as a Win32 menu bar on standard
+    /// OS-decorated windows; custom-titlebar (`App::titlebar`) and borderless windows keep the
+    /// Win32 menu bar unattached so Rune's custom chrome is not clobbered.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
         self.shared.menus.push(item);
         self
     }
 }
 impl<S: 'static> AppHandle<S> {
-    /// Replace all this App's custom items, preserving native defaults. Validates and queues
-    /// the new snapshot; enabled/checked changes reach AppKit on the next event-loop drain.
-    /// Native installation failures are retained by take_menu_errors(). On Windows/Linux this
-    /// returns Unsupported without changing anything (except inside a headless run). On macOS
-    /// the menus and standard items Rune made also take the app's current labels
+    /// Replace all this App's custom items, preserving native defaults on macOS and rebuilding
+    /// the attached Win32 menu bar on standard OS-decorated Windows windows. Validates and queues
+    /// the new snapshot; enabled/checked changes reach the native menu bar on the next event-loop
+    /// drain. Native installation failures are retained by take_menu_errors(). On unsupported
+    /// platforms (Linux, web, mobile) this returns Unsupported without changing anything (except
+    /// inside a headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         let mut actions = Vec::new();
@@ -656,6 +670,9 @@ pub(crate) struct MenuGuard {
     /// This guard's name in `BAR`.
     #[cfg(target_os = "macos")]
     id: u64,
+    /// Attached per-window Win32 menu bar on standard OS-decorated Windows windows.
+    #[cfg(target_os = "windows")]
+    win32: Option<win32::Native>,
 }
 
 /// Where this guard's items stand: not in the bar yet, or the set it last put there.
@@ -692,9 +709,52 @@ impl MenuGuard {
             placed: Placed::Fresh,
             #[cfg(target_os = "macos")]
             id: NEXT_GUARD.with(|n| n.replace(n.get() + 1)),
+            #[cfg(target_os = "windows")]
+            win32: None,
         };
         guard.drain();
         guard
+    }
+
+    /// Attaches a Win32 menu bar to a standard OS-decorated Windows `window` and installs any
+    /// queued items immediately. Custom-titlebar and borderless windows call `detach_window`
+    /// instead so Rune's custom chrome is not clobbered.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn attach_window(&mut self, window: &winit::window::Window) {
+        self.win32 = None;
+        let Some(hwnd) = crate::platform::win32::hwnd(window) else { return };
+        match win32::Native::new(hwnd) {
+            Ok(native) => {
+                self.win32 = Some(native);
+                self.placed = Placed::Fresh;
+                self.drain();
+            }
+            Err(error) => {
+                eprintln!("rune: {error}");
+                if let Some(core) = self.core.upgrade() {
+                    core.state.lock().unwrap().errors.push(error);
+                }
+            }
+        }
+    }
+
+    /// Detaches any active Win32 menu bar (for window release/teardown or custom-titlebar windows).
+    #[cfg(target_os = "windows")]
+    pub(crate) fn detach_window(&mut self) {
+        self.win32 = None;
+        self.placed = Placed::Fresh;
+    }
+
+    /// Matches a key press against the attached Win32 menu bar's enabled `key_equivalent` items.
+    /// Returns `(run, keys_first)` when an item matches.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn match_accelerator(
+        &self,
+        physical: Option<crate::PhysicalKeyCode>,
+        logical: Option<&crate::KeyEvent>,
+        mods: crate::Mods,
+    ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
+        self.win32.as_ref()?.match_accelerator(physical, logical, mods)
     }
 
     pub(crate) fn fire(&self, selector: &str) -> Result<(), MenuError> {
@@ -770,7 +830,21 @@ impl MenuGuard {
                     result
                 })
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            {
+                let Some(native) = &mut self.win32 else { return Ok(()); };
+                let weak = self.core.clone();
+                let dispatch = self.dispatch.clone();
+                let sink = Arc::new(move |id: &str| {
+                    if let Some(core) = weak.upgrade()
+                        && let Err(error) = enqueue_core(&core, &*dispatch, id, Some(revision))
+                    {
+                        eprintln!("rune: {error}");
+                    }
+                });
+                native.set(&descriptions, sink)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             { if descriptions.is_empty() { Ok(()) } else { Err(MenuError::Unsupported) } }
         });
         // The app's labels may have changed with its language since the menus were made.
