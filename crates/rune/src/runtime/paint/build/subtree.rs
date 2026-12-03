@@ -52,7 +52,7 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> Vec<bool> {
 
 /// Collects indices of nodes inside `root_idx`'s subtree in paint order, guaranteeing `root_idx`
 /// appears first when present.
-fn collect_subtree_order(
+pub(super) fn collect_subtree_order(
     nodes: &[Node],
     layer_paint_order: &[usize],
     root_idx: usize,

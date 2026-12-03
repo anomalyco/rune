@@ -237,6 +237,7 @@ fn same_app_drag(
         (Some(x), Some(y)) => {
             opt_rc_eq(&x.payload, &y.payload)
                 && x.preview == y.preview
+                && opt_rc_eq(&x.preview_el, &y.preview_el)
                 && opt_rc_eq(&x.on_start, &y.on_start)
                 && opt_rc_eq(&x.on_end, &y.on_end)
         }

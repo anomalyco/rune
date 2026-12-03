@@ -470,6 +470,7 @@ impl RuntimeCore {
         let held = self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y));
         self.frame.queue.observe_since(queued);
         self.update_help();
+        self.paint_app_drag_preview();
         self.paint.layer_scratch = layers;
         self.tree.built = true;
         self.tree.build_gen = self.tree.build_gen.wrapping_add(1);

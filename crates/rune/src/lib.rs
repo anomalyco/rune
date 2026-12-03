@@ -85,6 +85,7 @@ pub use app::WebIsland;
 pub use app_drag::ActiveAppDragInfo;
 pub use app_drag::AppDragId;
 pub use app_drag::AppDragPreview;
+pub use app_drag::DEFAULT_DRAG_PREVIEW_OPACITY;
 pub use app_drag::DragPayload;
 pub use app_drag::PayloadDragOutcome;
 pub use app_drag::PayloadHover;

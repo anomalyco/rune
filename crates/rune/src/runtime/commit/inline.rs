@@ -233,7 +233,7 @@ pub(crate) fn is_elided_inline_child(nodes: &[Node], i: usize) -> bool {
 /// Lays out and places every inline child and trailing-on-last-line child of text node
 /// `parent_idx` using its laid-out Parley coordinates, and zeroes any inline child whose box was
 /// elided by `truncate` or `max_lines`.
-pub(super) fn place_inline_children(
+pub(in crate::runtime) fn place_inline_children(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],

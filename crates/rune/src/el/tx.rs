@@ -71,6 +71,8 @@ pub struct Tx {
     pub(crate) focused_link: Option<Box<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     pub(crate) hover: Option<Rc<HoverSnapshot>>,
+    /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`].
+    pub(crate) app_drag_pointer: Option<[f32; 2]>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).
     pub(crate) commit: Commit,
     /// The motion this change's layout moves on ([`Tx::motion`], [`Tx::motion_curve`]).
@@ -517,5 +519,18 @@ impl Tx {
     /// Animate this change's colours with `spring` (a theme change uses `tok::motion::CALM`).
     pub fn color_motion(&mut self, spring: Spring) {
         self.color_motion = Some(spring);
+    }
+
+    /// Whether an in-app payload drag session is currently active in this process.
+    #[inline]
+    pub fn is_app_dragging(&self) -> bool {
+        crate::app_drag::is_globally_active()
+    }
+
+    /// Read-only snapshot of the currently active in-app payload drag session (including the
+    /// pointer's current position in this window's logical points, when inside the window).
+    #[inline]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
+        crate::app_drag::active_info_at(self.app_drag_pointer)
     }
 }

@@ -22,6 +22,13 @@ pub(super) mod text_layout;
 pub(super) mod watch;
 pub(super) mod why;
 
+/// Drag-read state captured during a view build (`Cx::is_app_dragging` / `Cx::active_app_drag`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AppDragCommitRead {
+    pub(super) mask: u8,
+    pub(super) drag: Option<(crate::AppDragId, Option<[f32; 2]>)>,
+}
+
 /// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
 /// `stick_bottom` viewports.
 #[repr(u8)]
@@ -597,6 +604,8 @@ pub(super) struct Measurement<'a> {
     pub(super) wm_state_read: bool,
     pub(super) primary_pointer: cx::PrimaryPointer,
     pub(super) primary_pointer_read: bool,
+    pub(super) app_drag_pointer: Option<[f32; 2]>,
+    pub(super) app_drag_read: u8,
     pub(super) layout_seen: layout_read::LayoutRects,
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
@@ -618,6 +627,7 @@ pub(super) struct Measured {
     pub(super) window_size_read: Option<bool>,
     pub(super) wm_state_read: Option<bool>,
     pub(super) primary_pointer_read: Option<bool>,
+    pub(super) app_drag_read: Option<AppDragCommitRead>,
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
     pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
