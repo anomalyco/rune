@@ -25,7 +25,7 @@ members = [
     "crates/rune-notify",
     "crates/rune-mermaid",
     "crates/rune-perf",
-    "crates/rune-luau",
+    "crates/rune-psychoscript",
     "crates/rune-taffy",
     "themes/opencode",
     "examples/android-gallery",
@@ -67,10 +67,10 @@ members = [
     "examples/motion-bento",
     "examples/motion-bento/chaos",
     "examples/site-scenes",
-    "examples/luau-panel",
+    "examples/psychoscript-panel",
 ]
 # Default cargo check/test targets: the core framework, libraries and theme.
-# Excludes examples/*, www/app, rune-luau (C++ Luau build via cc/mlua), rune-notify/rune-mac
+# Excludes examples/*, www/app, rune-psychoscript (optional pure-Rust JS scripting crate), rune-notify/rune-mac
 # (WinRT features on `windows`), rune-ref (`libm/force-soft-floats` and `serde/derive`), and
 # rune-i18n (`icu_provider/sync`, `writeable/default`, `smallvec/const_generics`); pass
 # `--workspace` to check everything.
@@ -219,7 +219,7 @@ rune-image = { path = "crates/rune-image", default-features = false }
 rune-kit = { path = "crates/rune-kit", default-features = false }
 rune-knobs = { path = "crates/rune-knobs" }
 rune-light = { path = "crates/rune-light" }
-rune-luau = { path = "crates/rune-luau" }
+rune-psychoscript = { path = "crates/rune-psychoscript" }
 rune-media = { path = "crates/rune-media", default-features = false }
 rune-mermaid = { path = "crates/rune-mermaid" }
 rune-motion = { path = "crates/rune-motion" }
@@ -252,6 +252,7 @@ parley = { version = "0.12", default-features = false }
 parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
 pollster = "1"
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "61fafe48ecbb060169c6c46ad84d216a0713a26c", default-features = false }
 resvg = { version = "0.45", default-features = false }
 rustc-hash = "2"
 serde = "1"

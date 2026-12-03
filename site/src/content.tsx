@@ -167,7 +167,7 @@ export const principles: Entry[] = [
       <>
         <p>
           Today structural Rust edits hot-patch on macOS via <code>rune/hot</code> (~8&nbsp;s median for Settings;
-          ~1&nbsp;s in the S1 minimal spike, goal 300&nbsp;ms) and <code>rune-luau</code> reloads Luau scripts. Live
+          ~1&nbsp;s in the S1 minimal spike, goal 300&nbsp;ms) and <code>rune-psychoscript</code> reloads JavaScript scripts. Live
           token and literal reload without rebuilding remains Target.
         </p>
         <p>
@@ -465,9 +465,9 @@ export const decisions: Decision[] = [
   },
   {
     area: "Hot reload",
-    chose: "Subsecond patches on macOS + rune-luau (Target: live values, split iPhone)",
+    chose: "Subsecond patches on macOS + rune-psychoscript (Target: live values, split iPhone)",
     rejected: "Mandatory view DSL, loading code on iOS devices",
-    why: "Core views stay plain Rust with opt-in rune/hot (~8 s Settings) and optional rune-luau; live token/literal reload and split iPhone dev mode are Target.",
+    why: "Core views stay plain Rust with opt-in rune/hot (~8 s Settings) and optional rune-psychoscript; live token/literal reload and split iPhone dev mode are Target.",
   },
 ]
 

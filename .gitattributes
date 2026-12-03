@@ -2,7 +2,6 @@
 # precompiled shaders are keyed to the WGSL's bytes (crates/rune/build.rs also reads CRLF as LF,
 # for checkouts made before this file), and a shell script with CRLF doesn't run.
 *.wgsl text eol=lf
-*.luau text eol=lf
 *.json text eol=lf
 *.jsonl text eol=lf
 *.mmd text eol=lf
