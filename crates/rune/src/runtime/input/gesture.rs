@@ -216,6 +216,7 @@ impl RuntimeCore {
         if !taken {
             if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
             if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
+            if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
             // Queued from an earlier frame: what lies under the pointer may have moved since.
             self.wheel_scroll_for(gesture, ev, phased, WheelStart::Unknown);
         } else if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() { self.trackpad_ended(self.now_clock()); }

@@ -193,6 +193,47 @@ fn overlay_wheel_settings_override_app_in_either_order() {
 }
 
 #[test]
+fn overlay_inherits_and_overrides_app_trackpad_momentum_in_either_order() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+
+    // Unset app and overlay default to the host platform's NATIVE_TRACKPAD_MOMENTUM.
+    let mut app_default = App::new(AppSpec::new("ov-tp-default", (120.0, 80.0), || (), view));
+    let _ = app_default.overlay(OverlaySpec::new("default", (120.0, 80.0), view), ());
+    assert_eq!(app_default.overlays[0].trackpad_momentum(), crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
+
+    // App::trackpad_momentum set before App::overlay (both false and true) is inherited,
+    // while ConfiguredOverlay::trackpad_momentum overrides it.
+    let mut app = App::new(AppSpec::new("ov-tp-before", (120.0, 80.0), || (), view))
+        .trackpad_momentum(false);
+    let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
+    let _ = app.overlay(
+        OverlaySpec::new("override-on", (120.0, 80.0), view)
+            .options(Default::default())
+            .trackpad_momentum(true),
+        (),
+    );
+    assert!(!app.overlays[0].trackpad_momentum());
+    assert!(app.overlays[1].trackpad_momentum());
+
+    // App::trackpad_momentum set after App::overlay (and via WindowSpec) updates inherited overlays
+    // without overwriting an explicit ConfiguredOverlay::trackpad_momentum override.
+    let mut app = App::new(AppSpec::new("ov-tp-after", (120.0, 80.0), || (), view));
+    let _ = app.overlay(
+        OverlaySpec::new("explicit-on", (120.0, 80.0), view)
+            .options(Default::default())
+            .trackpad_momentum(true),
+        (),
+    );
+    let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
+    let window = WindowSpec::from_app("main", app).trackpad_momentum(false);
+    assert!(window.app.overlays[0].trackpad_momentum());
+    assert!(!window.app.overlays[1].trackpad_momentum());
+    let window = window.trackpad_momentum(true);
+    assert!(window.app.overlays[0].trackpad_momentum());
+    assert!(window.app.overlays[1].trackpad_momentum());
+}
+
+#[test]
 fn overlay_app_forwards_release_compositor_gpu() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -499,6 +540,7 @@ fn an_overlay_added_through_the_handle_is_built_later_for_the_handle_already_giv
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
+            trackpad_momentum: app.runtime.trackpad_momentum,
         },
         app.runtime.emoji_family.clone(),
         app.prewarm_effects,
@@ -629,6 +671,7 @@ fn an_overlay_closed_before_build_is_skipped_and_drops_its_builder() {
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
+            trackpad_momentum: app.runtime.trackpad_momentum,
         },
         app.runtime.emoji_family.clone(),
         app.prewarm_effects,

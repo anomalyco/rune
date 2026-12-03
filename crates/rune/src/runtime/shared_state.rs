@@ -29,6 +29,7 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
+    pub(crate) trackpad_momentum: Option<bool>,
     pub(crate) tab_visits_controls: bool,
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
@@ -52,6 +53,7 @@ impl Default for SharedWindowDefaults {
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            trackpad_momentum: None,
             tab_visits_controls: false,
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
@@ -75,6 +77,7 @@ impl SharedWindowDefaults {
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
+            trackpad_momentum: app.runtime.trackpad_momentum,
             tab_visits_controls: app.runtime.tab_visits_controls,
             max_native_materials: app.runtime.max_native_materials,
             reveal_fps: app.runtime.reveal_fps,
@@ -413,6 +416,9 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     core.set_wheel_glide(defaults.wheel_glide);
     core.set_wheel_curve(defaults.wheel_curve);
     core.set_wheel_line(defaults.wheel_line);
+    if let Some(on) = defaults.trackpad_momentum {
+        core.set_trackpad_momentum(on);
+    }
     core.set_tab_visits_controls(defaults.tab_visits_controls);
     core.set_max_native_materials(defaults.max_native_materials);
     core.set_reveal_fps(defaults.reveal_fps);

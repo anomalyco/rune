@@ -330,6 +330,7 @@ impl<S: 'static> App<S> {
                 wheel_glide: self.runtime.wheel_glide,
                 wheel_curve: self.runtime.wheel_curve,
                 wheel_line: self.runtime.wheel_line,
+                trackpad_momentum: self.runtime.trackpad_momentum,
             };
             let (mut overlay, handle) = crate::overlay::OverlayHost::new(configured, state, &self.spec, defaults);
             overlay.set_prewarm_effects(self.prewarm_effects);

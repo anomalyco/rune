@@ -171,8 +171,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_wheel_glide(&mut self, on: bool) { self.core_mut().set_wheel_glide(on); }
     /// Whether phased trackpad scroll gestures synthesize elastic edge rubber-band and release
-    /// momentum coasting (enabled automatically on native Linux/BSD windows and overlays;
-    /// defaults to `false` on macOS, Windows, web, and headless runtimes).
+    /// momentum coasting (configured by [`App::trackpad_momentum`](crate::App::trackpad_momentum),
+    /// [`ConfiguredOverlay::trackpad_momentum`](crate::ConfiguredOverlay::trackpad_momentum), or
+    /// [`Tx::set_trackpad_momentum`](crate::Tx::set_trackpad_momentum); defaults to `true` on
+    /// native Linux/BSD windows and overlays and `false` on macOS, Windows, web, and headless
+    /// runtimes).
     #[inline(always)]
     pub fn trackpad_momentum(&self) -> bool { self.core().trackpad_momentum() }
     /// Turns synthesized trackpad rubber-band and release momentum on or off for this runtime.

@@ -164,8 +164,9 @@ impl RuntimeCore {
 
     #[inline]
     pub(crate) fn set_trackpad_momentum(&mut self, on: bool) {
+        let was = self.scroll.trackpad_momentum();
         self.scroll.set_trackpad_momentum(on);
-        if !on { self.cancel_trackpad_pan_clamped(); }
+        if !on && was { self.cancel_trackpad_pan_clamped(); }
     }
 
     #[inline]

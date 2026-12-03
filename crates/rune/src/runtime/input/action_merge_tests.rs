@@ -28,6 +28,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     base.set_font_smoothing(crate::text::FontSmoothing::Off);
     base.set_wheel_glide(true);
     base.set_wheel_curve(crate::WheelCurve::FastStart);
+    base.set_trackpad_momentum(true);
     base.fly_text("from", "to");
     base.grow_visible_tail("rows");
     base.set_drop_operation(Some(crate::DragOperation::Copy));
@@ -38,6 +39,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     later.stop_scroll("list");
     later.set_srgb_blend(false);
     later.set_wheel_glide(false);
+    later.set_trackpad_momentum(false);
     later.launch("composer", "message");
     later.unclipped_flights();
     later.grow_visible_tail_with_ink("rows");
@@ -54,6 +56,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     assert_eq!(cold.font_smoothing, Some(crate::text::FontSmoothing::Off), "an unset mode keeps the earlier one");
     assert_eq!(cold.wheel_glide, Some(false), "the later wheel_glide wins");
     assert_eq!(cold.wheel_curve, Some(crate::WheelCurve::FastStart), "an unset wheel_curve keeps the earlier one");
+    assert_eq!(cold.trackpad_momentum, Some(false), "the later trackpad_momentum wins");
     assert_eq!(cold.text_flights, [("from".to_owned(), "to".to_owned())]);
     assert_eq!(cold.launches.len(), 1);
     assert_eq!((cold.launches[0].0.as_str(), cold.launches[0].1.as_str()), ("composer", "message"));

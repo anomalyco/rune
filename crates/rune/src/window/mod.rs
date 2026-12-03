@@ -186,7 +186,7 @@ use host::Host;
 use chrome::uses_drag_regions;
 #[cfg(test)]
 use host::setup_waker;
-#[cfg(all(test, feature = "hot"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use host::app::{TypedWindowApp, WindowApp};
 #[cfg(test)]
 use state::{WakeFacts, WakeWork};
