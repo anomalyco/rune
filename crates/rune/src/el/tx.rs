@@ -143,6 +143,9 @@ pub struct Tx {
     pub(crate) selection: Option<Rc<crate::TextSelection>>,
     /// `Tx::live_only`: this handler changed nothing the view reads.
     pub(crate) live_only: bool,
+    /// `Tx::local_only`: this handler's changes only affect the active window, not peer shared
+    /// windows or sibling web islands.
+    pub(crate) local_only: bool,
     /// `Tx::clock`.
     pub(crate) clock: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
@@ -414,9 +417,40 @@ impl Tx {
         self.live_only = true;
     }
 
-    /// A handler that declined its event (`taken` false) takes back its `live_only`.
+    /// This handler's state changes only affect the window it ran in, not peer shared windows
+    /// ([`App::shared_window`](crate::App::shared_window), [`Tx::open_shared_window`]) or sibling
+    /// web islands ([`WebIsland`](crate::WebIsland)).
+    ///
+    /// Unlike [`Tx::live_only`], the active window still commits and rebuilds its own view
+    /// normally, while the shared revision is not bumped and peer windows are not woken. Use this
+    /// when per-window UI state (an open menu, hovered row, filter text, local selection) lives
+    /// in shared `S` and other windows do not read it.
+    ///
+    /// A handler that declines its event (returns `false`) takes back its `local_only`, and an
+    /// event or frame with multiple handlers stays local only if every handler that ran asked for
+    /// `local_only` (or `live_only`). Works across input handlers, `poll`, `update` / `update_if`,
+    /// `on_mount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
+    ///
+    /// For `Tx`-less handlers such as [`El::on_edit`], [`El::on_press`], and [`El::on_hover`],
+    /// mark the element (or its enclosing subtree) with [`El::local_only`]`(true)`.
+    pub fn local_only(&mut self) {
+        self.local_only = true;
+    }
+
+    /// Whether this transaction's changes stay local to the active window (either `live_only` or
+    /// `local_only`) and should not bump the shared revision or wake peer windows.
+    #[inline]
+    pub(crate) fn stays_local(&self) -> bool {
+        self.live_only || self.local_only
+    }
+
+    /// A handler that declined its event (`taken` false) takes back its `live_only` and
+    /// `local_only`.
     pub(crate) fn took(taken: bool, tx: &mut Tx) -> bool {
-        if !taken { tx.live_only = false; }
+        if !taken {
+            tx.live_only = false;
+            tx.local_only = false;
+        }
         taken
     }
 

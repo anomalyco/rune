@@ -155,7 +155,7 @@ use input::{
 use input::action::*;
 use input::pointer::CLICK_SLOP;
 
-pub(crate) use motion::live_check::fold_live;
+pub(crate) use motion::live_check::{fold_live, fold_local};
 pub use motion::motion_elements::MotionElement;
 #[cfg(test)]
 use motion::live_check;

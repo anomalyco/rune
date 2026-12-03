@@ -300,3 +300,9 @@ impl NodePrint {
 pub(crate) fn fold_live(live: &mut Option<bool>, took: bool, one: &Tx) {
     if took { *live = Some(live.unwrap_or(true) && one.live_only); }
 }
+
+/// Folds one handler's `Tx::local_only` / `Tx::live_only` into its event's: stays local when
+/// every handler that took the event asked for `local_only` or `live_only`.
+pub(crate) fn fold_local(local: &mut Option<bool>, took: bool, one: &Tx) {
+    if took { *local = Some(local.unwrap_or(true) && one.stays_local()); }
+}

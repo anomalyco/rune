@@ -168,8 +168,9 @@ impl RuntimeCore {
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.tree.built = was_built;
         self.nodes_replaced();
-        if let Some((dirty, mut cb_tx)) = cb {
+        if let Some((dirty, cb_shared, mut cb_tx)) = cb {
             changed |= dirty;
+            if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
         }
         if blurred && self.kbd.focus.path().is_none() {

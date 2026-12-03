@@ -249,6 +249,8 @@ pub struct InputSpec {
     pub(crate) reveal_caret_on_focus: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
+    /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
+    pub(crate) local_only: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
@@ -342,6 +344,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         spellcheck: false,
         reveal_caret_on_focus: false,
         read_only: false,
+        local_only: false,
         selection_style: None,
         input_mode: InputMode::Text,
         autofill: None,

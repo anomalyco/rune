@@ -31,14 +31,15 @@ impl RuntimeCore {
         commits0: u64,
         end_of_frame: &mut super::EndOfFrameRequests,
         max_rounds: usize,
-    ) -> usize {
+    ) -> (usize, bool) {
         if max_rounds == 0 || (!self.tree.has_mount && self.commit.mounted_seen_empty()) {
-            return 0;
+            return (0, false);
         }
         if self.commit.mounted_gen() == self.commit.commit_gen() {
-            return 0;
+            return (0, false);
         }
         let mut rounds_used = 0usize;
+        let mut any_shared = false;
         for _ in 0..max_rounds {
             let prev = self.commit.take_mounted_seen();
             let mut live_seen = HashSet::with_capacity_and_hasher(prev.len(), Default::default());
@@ -53,30 +54,32 @@ impl RuntimeCore {
                     }
                     live_seen.insert(n.id);
                     if !prev.contains(&n.id) {
-                        to_fire.push(f);
+                        to_fire.push((f, self.is_node_local_only(i)));
                     }
                 }
             }
             self.commit.set_mounted_seen(live_seen);
             if to_fire.is_empty() {
                 self.commit.set_mounted_gen(self.commit.commit_gen());
-                return rounds_used;
+                return (rounds_used, any_shared);
             }
             rounds_used += 1;
             let mut round_tx = Tx::default();
             let mut dirty = false;
-            for f in to_fire {
+            for (f, node_local) in to_fire {
                 let mut one = self.transaction(app);
                 if self.panic_recovery_enabled() {
                     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.states(), &mut one))) {
                         drop(one);
                         self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
                         dirty = true;
+                        any_shared = true;
                         break;
                     }
                 } else {
                     f(app.states(), &mut one);
                 }
+                if node_local { one.local_only = true; }
                 if std::mem::take(&mut one.live_only) {
                     one.commit = Commit::Animate;
                     one.motion = None;
@@ -84,6 +87,7 @@ impl RuntimeCore {
                     one.color_motion = None;
                 } else {
                     dirty = true;
+                    if !one.local_only { any_shared = true; }
                 }
                 merge(&mut round_tx, one);
             }
@@ -108,7 +112,7 @@ impl RuntimeCore {
 
             if !needs_commit {
                 self.commit.set_mounted_gen(self.commit.commit_gen());
-                return rounds_used;
+                return (rounds_used, any_shared);
             }
 
             let commit = if self.settled {
@@ -148,7 +152,7 @@ impl RuntimeCore {
             self.apply_keeps(app);
         }
         self.prune_mounted_seen_after_cap();
-        rounds_used
+        (rounds_used, any_shared)
     }
 
     /// After exhausting `max_rounds`, removes any node ids that are no longer live with

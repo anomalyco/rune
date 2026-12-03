@@ -1,6 +1,5 @@
 //! Pure-Rust multi-canvas island coordination: shared-state cell (`SharedStateCell<S>`),
-//! mutation-tracking `AppDriver` wrapper (`SharedDriver`), per-island runtime
-//! (`SharedIslandRuntime<S>`), and mounted canvas registry (`IslandRegistry`).
+//! per-island runtime (`SharedIslandRuntime<S>`), and mounted canvas registry (`IslandRegistry`).
 //!
 //! Lives in `platform/web_math` so it compiles on both `wasm32` and native `cargo test`.
 
@@ -10,10 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::app::{IslandHandle, Shared, WebIsland};
-use crate::edit::{Ime, KeyEvent};
-use crate::el::{El, Tx};
-use crate::runtime::{AppDriver, AppRefMut, Runtime, RuntimeCore, RuntimeHooks, ViewDriver};
-use crate::states::{States, StatesRef};
+use crate::edit::KeyEvent;
+use crate::el::Tx;
+use crate::runtime::{AppDriver, AppRefMut, Runtime, RuntimeCore, RuntimeHooks};
 use crate::text::TextSystem;
 use crate::{Env, Waker};
 
@@ -68,113 +66,7 @@ impl<S: 'static> SharedStateCell<S> {
     }
 }
 
-/// `AppDriver` wrapper around [`AppRefMut`] that distinguishes mutable state callbacks
-/// (`states`, `poll` returning true, key/focus/IME/menu hooks) from read-only view rebuilds
-/// (`ViewDriver::view`) so sibling view rebuilds never ping-pong invalidations back.
-pub(crate) struct SharedDriver<'a, S: 'static> {
-    inner: AppRefMut<'a, S>,
-    touched_mut: bool,
-}
 
-impl<'a, S: 'static> SharedDriver<'a, S> {
-    pub(crate) fn new(inner: AppRefMut<'a, S>) -> Self {
-        Self { inner, touched_mut: false }
-    }
-
-    pub(crate) fn touched_mut(&self) -> bool {
-        self.touched_mut
-    }
-}
-
-impl<S: 'static> ViewDriver for SharedDriver<'_, S> {
-    fn states_ref(&self) -> StatesRef<'_> { self.inner.states_ref() }
-    fn view(&self, cx: crate::runtime::CxCore, viewport: (f32, f32)) -> (El, crate::runtime::CxCore) {
-        self.inner.view(cx, viewport)
-    }
-    fn has_panic_fallback(&self) -> bool { self.inner.has_panic_fallback() }
-    fn panic_fallback(&self, report: &crate::PanicReport, cx: crate::runtime::CxCore, viewport: (f32, f32)) -> Option<(El, crate::runtime::CxCore)> {
-        self.inner.panic_fallback(report, cx, viewport)
-    }
-}
-
-impl<S: 'static> AppDriver for SharedDriver<'_, S> {
-    fn states(&mut self) -> States<'_> {
-        self.touched_mut = true;
-        self.inner.states()
-    }
-    fn has_poll(&self) -> bool { self.inner.has_poll() }
-    fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
-        let changed = self.inner.poll(clock, tx);
-        if changed { self.touched_mut = true; }
-        changed
-    }
-    fn has_on_key(&self) -> bool { self.inner.has_on_key() }
-    fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.inner.has_on_key() { self.touched_mut = true; }
-        self.inner.on_key(ev, tx)
-    }
-    fn has_on_key_capture(&self) -> bool { self.inner.has_on_key_capture() }
-    fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.inner.has_on_key_capture() { self.touched_mut = true; }
-        self.inner.on_key_capture(ev, tx)
-    }
-    fn has_on_focus(&self) -> bool { self.inner.has_on_focus() }
-    fn on_focus(&mut self, focused: bool, tx: &mut Tx) {
-        if self.inner.has_on_focus() { self.touched_mut = true; }
-        self.inner.on_focus(focused, tx);
-    }
-    fn has_on_mods(&self) -> bool { self.inner.has_on_mods() }
-    fn on_mods(&mut self, mods: crate::Mods, tx: &mut Tx) -> bool {
-        if self.inner.has_on_mods() { self.touched_mut = true; }
-        self.inner.on_mods(mods, tx)
-    }
-    fn has_on_visibility(&self) -> bool { self.inner.has_on_visibility() }
-    fn on_visibility(&mut self, visible: bool, tx: &mut Tx) {
-        if self.inner.has_on_visibility() { self.touched_mut = true; }
-        self.inner.on_visibility(visible, tx);
-    }
-    fn has_on_file_drag(&self) -> bool { self.inner.has_on_file_drag() }
-    fn on_file_drag(&mut self, active: bool, tx: &mut Tx) {
-        if self.inner.has_on_file_drag() { self.touched_mut = true; }
-        self.inner.on_file_drag(active, tx);
-    }
-    fn has_on_ime(&self) -> bool { self.inner.has_on_ime() }
-    fn on_ime(&mut self, ev: &Ime, tx: &mut Tx) -> bool {
-        if self.inner.has_on_ime() { self.touched_mut = true; }
-        self.inner.on_ime(ev, tx)
-    }
-    fn has_on_field_menu(&self) -> bool { self.inner.has_on_field_menu() }
-    fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx) {
-        if self.inner.has_on_field_menu() { self.touched_mut = true; }
-        self.inner.on_field_menu(req, tx);
-    }
-    fn has_on_popup_menu(&self) -> bool { self.inner.has_on_popup_menu() }
-    fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx) {
-        if self.inner.has_on_popup_menu() { self.touched_mut = true; }
-        self.inner.on_popup_menu(req, tx);
-    }
-    #[cfg(feature = "hot")]
-    fn has_hot_setup(&self) -> bool { self.inner.has_hot_setup() }
-    #[cfg(feature = "hot")]
-    fn run_hot_setup(&mut self) {
-        if self.inner.has_hot_setup() { self.touched_mut = true; }
-        self.inner.run_hot_setup();
-    }
-    fn has_on_panic(&self) -> bool { self.inner.has_on_panic() }
-    fn on_panic(&mut self, report: &crate::PanicReport, tx: &mut Tx) {
-        if self.inner.has_on_panic() { self.touched_mut = true; }
-        self.inner.on_panic(report, tx);
-    }
-    fn playground(&self) -> Option<&dyn crate::runtime::driver::PlaygroundDriver> { self.inner.playground() }
-    fn playground_mut(&mut self) -> Option<&mut dyn crate::runtime::driver::PlaygroundDriver> { self.inner.playground_mut() }
-    fn playground_apply(&mut self, clock: f64) -> bool {
-        let changed = self.inner.playground_apply(clock);
-        if changed { self.touched_mut = true; }
-        changed
-    }
-    fn playground_typing(&self) -> bool { self.inner.playground_typing() }
-    fn playground_played(&self) -> u64 { self.inner.playground_played() }
-}
 
 /// Inherited font and mirror defaults copied from a primary web app to its shared-state islands.
 #[derive(Clone)]
@@ -308,29 +200,26 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 
     pub(crate) fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let commits_before = self.core.stats.commits;
-        let dirty_before = self.core.needs_commit();
-        let touched_mut = {
+        let mut mutated = false;
+        {
             let mut state = self.state.state.borrow_mut();
-            let mut driver = SharedDriver::new(AppRefMut {
+            let mut driver = AppRefMut {
                 state: &mut *state,
                 poll: self.poll,
                 on_key: self.on_key,
                 hooks: &mut self.hooks,
-                state_mutated: None,
-            });
+                state_mutated: Some(&mut mutated),
+            };
             f(&mut self.core, &mut driver);
-            driver.touched_mut()
-        };
-        let state_changed = touched_mut
-            && (self.core.stats.commits > commits_before || (!dirty_before && self.core.needs_commit()));
-        if state_changed {
+        }
+        if mutated {
             self.seen_version = self.state.bump();
         }
     }
 
     /// Drains `AppHandle::update` / `update_if` closures against the shared state `S`.
-    /// Bumps the shared version when any update reports `changed == true`.
+    /// Bumps the shared version when any update mutates shared state without `Tx::local_only` /
+    /// `Tx::live_only`.
     pub(crate) fn drain_updates(&mut self) -> bool {
         let Some(shared) = self.shared.as_ref() else { return false };
         let updates = shared.take_updates();
@@ -340,29 +229,30 @@ impl<S: 'static> SharedIslandRuntime<S> {
         let mut any_changed = false;
         for update in updates {
             let mut state = self.state.state.borrow_mut();
+            let mut mutated = false;
             let mut app = AppRefMut {
                 state: &mut *state,
                 poll: self.poll,
                 on_key: self.on_key,
                 hooks: &mut self.hooks,
-                state_mutated: None,
+                state_mutated: Some(&mut mutated),
             };
             let (mut one, stall) = self.core.begin_update(&app);
-            let (changed, _) = if self.core.panic_recovery_enabled() {
+            if self.core.panic_recovery_enabled() {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
-                    Ok(changed) => self.core.finish_update(&mut app, stall, one, changed, false),
+                    Ok(changed) => { self.core.finish_update(&mut app, stall, one, changed, false); }
                     Err(payload) => {
                         drop(one);
                         stall.end_named("an `update` closure");
                         self.core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
-                        (true, None)
+                        mutated = true;
                     }
                 }
             } else {
                 let changed = update(app.state, &mut one);
-                self.core.finish_update(&mut app, stall, one, changed, false)
-            };
-            if changed {
+                self.core.finish_update(&mut app, stall, one, changed, false);
+            }
+            if mutated {
                 any_changed = true;
             }
         }

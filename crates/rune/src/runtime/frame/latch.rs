@@ -44,10 +44,11 @@ impl RuntimeCore {
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
+        let local_only = one.stays_local();
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         self.commit.dirty |= changed;
-        if changed {
+        if changed && !local_only {
             app.notify_state_changed();
         }
         if changed && !self.live_visible() {

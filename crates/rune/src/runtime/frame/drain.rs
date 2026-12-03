@@ -116,6 +116,7 @@ impl RuntimeCore {
         queue: ActionQueue,
         tx: &mut Tx,
         ran: &mut bool,
+        ran_shared: &mut bool,
         ran_layout: &mut bool,
         why: &mut u16,
         pointer_hover: &mut bool,
@@ -207,7 +208,7 @@ impl RuntimeCore {
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
-                *ran_layout |= self.run_action(app, action, tx);
+                *ran_layout |= self.run_action(app, action, tx).ran;
             } else {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
@@ -215,18 +216,19 @@ impl RuntimeCore {
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
                     self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
                 }
-                let r = self.run_action(app, action, tx);
+                let res = self.run_action(app, action, tx);
                 #[cfg(debug_assertions)]
-                let non_live = r && checks == self.frame.live_checks();
+                let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]
-                let non_live = r;
+                let non_live = res.ran;
                 #[cfg(debug_assertions)]
                 { *ran_other |= non_live; }
                 if !observer {
                     *handler_ran |= non_live;
                 }
-                *ran |= r;
-                if r { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
+                *ran |= res.ran;
+                *ran_shared |= res.shared;
+                if res.ran { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
             }
             if self.commit.panic.caught_in_frame() {
                 break;
@@ -239,6 +241,7 @@ impl RuntimeCore {
                 app,
                 tx,
                 ran,
+                ran_shared,
                 why,
                 handler_ran,
                 #[cfg(debug_assertions)]
@@ -259,6 +262,7 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         tx: &mut Tx,
         ran: &mut bool,
+        ran_shared: &mut bool,
         ran_layout: &mut bool,
         why: &mut u16,
         pointer_hover: &mut bool,
@@ -272,6 +276,7 @@ impl RuntimeCore {
             app: &'a mut dyn AppDriver,
             tx: &'a mut Tx,
             ran: &'a mut bool,
+            ran_shared: &'a mut bool,
             ran_layout: &'a mut bool,
             why: &'a mut u16,
             pointer_hover: &'a mut bool,
@@ -285,6 +290,7 @@ impl RuntimeCore {
             app,
             tx,
             ran,
+            ran_shared,
             ran_layout,
             why,
             pointer_hover,
@@ -312,6 +318,7 @@ impl RuntimeCore {
                         Some(changed) => {
                             if changed {
                                 *c.ran = true;
+                                if !one.stays_local() { *c.ran_shared = true; }
                                 #[cfg(debug_assertions)]
                                 { *c.ran_other = true; }
                                 *c.why |= CommitWhy::POLL;
@@ -321,6 +328,7 @@ impl RuntimeCore {
                         }
                         None => {
                             *c.ran = true;
+                            *c.ran_shared = true;
                             #[cfg(debug_assertions)]
                             { *c.ran_other = true; }
                             *c.why |= CommitWhy::DIRTY;
@@ -335,6 +343,7 @@ impl RuntimeCore {
                     c.app,
                     c.tx,
                     c.ran,
+                    c.ran_shared,
                     c.why,
                     c.handler_ran,
                     #[cfg(debug_assertions)]
@@ -354,6 +363,7 @@ impl RuntimeCore {
                         q,
                         c.tx,
                         c.ran,
+                        c.ran_shared,
                         c.ran_layout,
                         c.why,
                         c.pointer_hover,

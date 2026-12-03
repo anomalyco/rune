@@ -512,6 +512,7 @@ impl RuntimeCore {
         tx: &mut Tx,
         frame_had_input: bool,
         ran: &mut bool,
+        ran_shared: &mut bool,
         why: &mut u16,
     ) {
         if self.is_panicked() {
@@ -524,6 +525,7 @@ impl RuntimeCore {
             Some(changed) => {
                 if changed {
                     *ran = true;
+                    if !one.stays_local() { *ran_shared = true; }
                     *why |= CommitWhy::POLL;
                     self.commit.watch.meter.poll();
                 }
@@ -532,6 +534,7 @@ impl RuntimeCore {
             None => {
                 // Poll panicked: drop `one` and commit the fallback UI this frame.
                 *ran = true;
+                *ran_shared = true;
                 *why |= CommitWhy::DIRTY;
             }
         }

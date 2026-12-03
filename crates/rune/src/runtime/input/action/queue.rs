@@ -3,6 +3,94 @@
 use super::*;
 use crate::time::Instant;
 
+/// Outcome of running one queued [`Action`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct ActionResult {
+    /// Whether this window needs a view commit.
+    pub(in crate::runtime) ran: bool,
+    /// Whether shared state `S` may have changed for peer windows/islands (false for
+    /// `Tx::live_only`, `Tx::local_only`, `El::local_only`, and pure-local focus/hover/blur).
+    pub(in crate::runtime) shared: bool,
+}
+
+/// Whether node `i` in `nodes` (or its nearest ancestor setting `El::local_only`) is marked
+/// local-only, or its `InputSpec` carries `local_only`.
+pub(in crate::runtime) fn nodes_local_only(nodes: &[Node], i: usize) -> bool {
+    if let Some(local) = nodes[i].handlers.get().and_then(|h| h.local_only) {
+        return local;
+    }
+    if nodes[i].input.as_ref().is_some_and(|inp| inp.local_only) {
+        return true;
+    }
+    std::iter::successors(nodes[i].parent, |&p| nodes[p].parent)
+        .find_map(|k| nodes[k].handlers.get().and_then(|h| h.local_only))
+        .unwrap_or(false)
+}
+
+impl RuntimeCore {
+    #[inline]
+    pub(in crate::runtime) fn is_node_local_only(&self, i: usize) -> bool {
+        nodes_local_only(&self.tree.nodes, i)
+    }
+
+    pub(in crate::runtime) fn path_local_only(&self, path: &str) -> bool {
+        if let Some(i) = self.node_index(path).or_else(|| self.tree.find_path(path, |_| true)) {
+            return self.is_node_local_only(i);
+        }
+        self.commit.virtual_inputs.get(path).is_some_and(|inp| inp.local_only)
+    }
+
+    pub(in crate::runtime) fn focused_input_local_only(&self) -> bool {
+        match self.focused_index() {
+            Some(i) => self.is_node_local_only(i),
+            None => self.focused_input().is_some_and(|inp| inp.local_only),
+        }
+    }
+
+    /// Whether `action` targets a single element marked `El::local_only(true)`.
+    pub(super) fn action_local_only(&self, action: &Action) -> bool {
+        match action {
+            Action::WindowFocus(_) => {
+                let root = self.app_root();
+                self.tree.nodes.get(root).is_some() && self.is_node_local_only(root)
+            }
+            Action::Dismiss(p)
+            | Action::ScrimWheelDismiss(p)
+            | Action::PointerMove(p, _)
+            | Action::PointerLockMotion(p, _)
+            | Action::AtBottom(p, _)
+            | Action::GrowthSettled(p)
+            | Action::FarFromBottom(p, _)
+            | Action::VisibleRows(p, _)
+            | Action::Layout(p, _)
+            | Action::ScreenLayout(p, _)
+            | Action::DrawnLayout(p, ..)
+            | Action::Visible(p, _)
+            | Action::Hover(p)
+            | Action::HoverChange(p, _)
+            | Action::SelectionChange(p, _)
+            | Action::Press(p, ..)
+            | Action::DoublePress(p, _)
+            | Action::MiddlePress(p, _)
+            | Action::AnyPress(p, ..)
+            | Action::Link(p, ..)
+            | Action::LinkSecondary(p, ..)
+            | Action::LinkHover(p, ..)
+            | Action::SecondaryPress(p, _)
+            | Action::Drag(p, ..)
+            | Action::DragRepeat(p, ..)
+            | Action::DragStart(p)
+            | Action::DragEnd(p, _)
+            | Action::EdgeDrag(p, _)
+            | Action::Focus(p, ..)
+            | Action::FieldMenu(p, ..)
+            | Action::A11y(p, _) => self.path_local_only(p),
+            Action::HandleDrag(..) => self.focused_input_local_only(),
+            _ => false,
+        }
+    }
+}
+
 /// A queued action and when the input that queued it arrived (`Tx::input_time`): the arrival
 /// time its host dispatched the input under (`input_time::scope`), none for what layout,
 /// timers, updates and polls queue.

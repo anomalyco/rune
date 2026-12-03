@@ -168,6 +168,7 @@ impl RuntimeCore {
         }
         for i in chain {
             if let Some(f) = self.tree.nodes[i].focus.key_up.clone() && Tx::took(f(app.states(), ev, tx), tx) {
+                if self.is_node_local_only(i) { tx.local_only = true; }
                 if secure { log_event!(self, "key-up [redacted]") } else { log_event!(self, "key-up {:?}", ev.key) }
                 return true;
             }

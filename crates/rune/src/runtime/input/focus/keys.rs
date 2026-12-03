@@ -37,6 +37,7 @@ impl RuntimeCore {
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow == crate::el::Flow::Rtl);
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
+        if took && self.is_node_local_only(layer) { tx.local_only = true; }
         took
     }
 
@@ -47,6 +48,7 @@ impl RuntimeCore {
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took {
+            if self.is_node_local_only(layer) { tx.local_only = true; }
             if secure { log_event!(self, "key-up [redacted]") } else { log_event!(self, "key-up {:?}", ev.key) }
         }
         took
@@ -69,10 +71,11 @@ impl RuntimeCore {
                 && self.reachable(i)
                 && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
         }) else { return false };
-        if tx.key_repeat { return true; }
+        if tx.key_repeat { tx.local_only = true; return true; }
         let f = self.tree.nodes[i].handlers.on_press.clone().unwrap();
         log_event!(self, "default {}", self.tree.nodes[i].path);
         f(app.states(), tx);
+        if self.is_node_local_only(i) { tx.local_only = true; }
         true
     }
 
@@ -89,9 +92,10 @@ impl RuntimeCore {
                 && layer_scope.is_none_or(|l| self.node_inside_layer(i, l)))
             .then_some((i, f))
         }) else { return false };
-        if tx.key_repeat { return true; }
+        if tx.key_repeat { tx.local_only = true; return true; }
         log_event!(self, "escape {}", self.tree.nodes[i].path);
         f(app.states(), tx);
+        if self.is_node_local_only(i) { tx.local_only = true; }
         true
     }
 
@@ -139,9 +143,14 @@ impl RuntimeCore {
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
             let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return false; };
             if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() {
-                if tx.key_repeat { return true; }
+                if tx.key_repeat { tx.local_only = true; return true; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
-                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                    f(app.states(), tx);
+                    if self.is_node_local_only(i) { tx.local_only = true; }
+                } else {
+                    tx.local_only = true;
+                }
                 return true;
             }
             return false;
@@ -155,18 +164,28 @@ impl RuntimeCore {
         // they reach nothing else; navigation below keeps repeating.
         let repeat = tx.key_repeat;
         if ev.key == Key::Escape && let Some(i) = self.escape_modal() {
-            if repeat { return true; }
+            if repeat { tx.local_only = true; return true; }
             if let Some(f) = self.tree.nodes[i].handlers.modal.as_ref().and_then(|m| m.dismiss.clone()) {
                 self.set_focus(app, None, self.kbd.focus.keyboard());
                 f(app.states(), tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
+            } else {
+                tx.local_only = true;
             }
             return true;
         }
         if ev.key == Key::Function(6) {
-            return layer_scope.is_none() && self.cycle_landmark(app, ev.mods.shift, tx);
+            if layer_scope.is_none() && self.cycle_landmark(app, ev.mods.shift, tx) {
+                tx.local_only = true;
+                return true;
+            }
+            return false;
         }
         if ev.key == Key::Tab {
-            if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) { return true; }
+            if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) {
+                tx.local_only = true;
+                return true;
+            }
             let mut order = self.tab_order();
             let trap_modal = self.modal_tab_scope();
             if let Some(m) = trap_modal {
@@ -181,7 +200,10 @@ impl RuntimeCore {
                     || self.is_caret_browsing_node(&self.tree.nodes[i])
                     || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role)));
             }
-            if order.is_empty() { return trap_modal.is_some(); }
+            if order.is_empty() {
+                if trap_modal.is_some() { tx.local_only = true; return true; }
+                return false;
+            }
             let current = order.iter().position(|&i| self.kbd.focus.is(&self.tree.nodes[i].path));
             // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
             // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
@@ -203,6 +225,7 @@ impl RuntimeCore {
             };
             self.focus_and_reveal(app, target, tx);
             self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
+            tx.local_only = true;
             return true;
         }
         let Some(i) = self.focused_index() else { return false; };
@@ -223,10 +246,15 @@ impl RuntimeCore {
                 Key::PageDown => Some(-10), Key::PageUp => Some(10),
                 _ => None,
             };
-            if let Some(delta) = delta { step(app.states(), delta, tx); return true; }
+            if let Some(delta) = delta {
+                step(app.states(), delta, tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
+                return true;
+            }
             if matches!(ev.key, Key::Home | Key::End) {
                 let Some(f) = self.tree.nodes[i].focus.step_limit.clone() else { return false };
                 f(app.states(), ev.key == Key::End, tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
                 return true;
             }
         }
@@ -271,20 +299,31 @@ impl RuntimeCore {
                     self.kbd.type_select(&self.tree.nodes, &items, pos, t, now)
                 } else { None };
                 if let Some(next) = next {
-                    let n = &self.tree.nodes[items[next]];
+                    let target = items[next];
+                    let n = &self.tree.nodes[target];
                     let follows = n.role == "radio" || n.role == "tab" || self.tree.nodes[g].focus.follows;
                     let action = follows.then(|| n.handlers.on_press.clone()).flatten();
                     let path = n.path.clone();
                     self.set_focus(app, Some(path.clone()), true);
                     tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-                    if let Some(f) = action { f(app.states(), tx); }
+                    if let Some(f) = action {
+                        f(app.states(), tx);
+                        if self.is_node_local_only(target) { tx.local_only = true; }
+                    } else {
+                        tx.local_only = true;
+                    }
                     return true;
                 }
             }
         } else if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
-            if repeat { return true; }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+            if repeat { tx.local_only = true; return true; }
+            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                f(app.states(), tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
+            } else {
+                tx.local_only = true;
+            }
             return true;
         }
         if self.tree.nodes[i].input.is_none()
@@ -292,6 +331,7 @@ impl RuntimeCore {
             && !(self.pageable(i) && matches!(ev.key, Key::Up | Key::Down))
             && self.directional_focus_key(app, ev, i, layer_scope, tx)
         {
+            tx.local_only = true;
             return true;
         }
         // Space presses the focused control. Return presses only rows and links; for a button
@@ -299,10 +339,18 @@ impl RuntimeCore {
         let space = ev.key == Key::Text(" ".into()) && !self.scrolls_on_space(i);
         if self.tree.nodes[i].input.is_none() && (space || (ev.key == Key::Enter && self.takes_return(i))) {
             // A row the user cannot see highlighted (the pointer left it) chooses nothing.
-            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); return true; }
-            if repeat { return true; }
-            if self.link_key(app, i, tx) { return true; }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return true; }
+            if repeat { tx.local_only = true; return true; }
+            if self.link_key(app, i, tx) {
+                if self.is_node_local_only(i) { tx.local_only = true; }
+                return true;
+            }
+            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                f(app.states(), tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
+            } else {
+                tx.local_only = true;
+            }
             return true;
         }
         false

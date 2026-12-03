@@ -305,6 +305,7 @@ impl RuntimeCore {
             if matches!(step, Step::Down { .. }) && self.can_focus(i) {
                 self.set_focus(app, Some(path), false);
                 one.commit = one.commit.instant();
+                one.local_only = true;
                 return true;
             }
             return false;

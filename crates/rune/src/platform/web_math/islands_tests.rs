@@ -318,3 +318,172 @@ fn shared_web_island_exposes_canvas_id_as_window_key() {
     assert_eq!(sibling.state.state.borrow().press_key.as_deref(), Some("board"));
     assert_eq!(sibling.state.state.borrow().focus_key.as_deref(), Some("board"));
 }
+
+#[test]
+fn local_only_handler_el_poll_update_and_focus_in_island_a_do_not_dirty_island_b() {
+    use crate::{Key, KeyEvent, Mods, TextEdit, TextStyle, text_input};
+
+    #[derive(Default)]
+    struct LocalState {
+        shared: i32,
+        local_clicks: i32,
+        el_clicks: i32,
+        filter: TextEdit,
+        poll_local: bool,
+    }
+
+    fn island_a_view(s: &LocalState, _: &mut Cx<LocalState>) -> El {
+        col().key("a-root").w(240.0).h(200.0).children([
+            el().key("tx-local-btn")
+                .w(120.0)
+                .h(30.0)
+                .on_press_tx::<LocalState>(|st, tx| {
+                    st.local_clicks += 1;
+                    tx.local_only();
+                })
+                .child(text(format!("Local: {}", s.local_clicks))),
+            el().key("el-local-btn")
+                .w(120.0)
+                .h(30.0)
+                .on_press::<LocalState>(|st| {
+                    st.el_clicks += 1;
+                })
+                .local_only(true),
+            text_input(&s.filter, TextStyle::new(14.0, 400.0))
+                .on_edit(|st: &mut LocalState| &mut st.filter)
+                .local_only(true)
+                .key("local-field")
+                .w(160.0)
+                .h(30.0),
+            el().key("focus-only").focusable(true).w(120.0).h(30.0),
+            el().key("shared-btn")
+                .w(120.0)
+                .h(30.0)
+                .on_press::<LocalState>(|st| {
+                    st.shared += 1;
+                }),
+        ])
+    }
+
+    fn island_b_view(s: &LocalState, _: &mut Cx<LocalState>) -> El {
+        el().key("b-root").w(200.0).h(80.0).child(text(format!("Shared: {}", s.shared)))
+    }
+
+    fn poll_local(s: &mut LocalState, _: f64, tx: &mut crate::Tx) -> bool {
+        if s.poll_local {
+            s.poll_local = false;
+            s.local_clicks += 1;
+            tx.local_only();
+            true
+        } else {
+            false
+        }
+    }
+
+    let mut spec = AppSpec::new("LocalIslands", (240.0, 200.0), LocalState::default, island_a_view);
+    spec.poll = Some(poll_local);
+    let app = App::new(spec).canvas_id("a");
+    let handle = app.handle();
+    let wake: crate::Waker = Arc::new(|| {});
+    let (rt, shared, _, _, spec_fonts) = crate::platform::web_math::start_web_runtime(
+        app,
+        (240.0, 200.0),
+        Env::new(false, 1.0),
+        wake.clone(),
+        wake.clone(),
+    );
+    let defaults = SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+    };
+    let mut island_a = SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    let notifies = Rc::new(Cell::new(0u32));
+    let notify_ref = Rc::clone(&notifies);
+    island_a.set_on_mutate(move |_| notify_ref.set(notify_ref.get() + 1));
+    let mut island_b = island_a.spawn_sibling(
+        &WebIsland::new("b", island_b_view).size((200.0, 80.0)),
+        (200.0, 80.0),
+        Env::new(false, 1.0),
+        wake,
+    );
+
+    island_a.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    island_b.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    notifies.set(0);
+
+    // 1. Tx::local_only() press commits Island A without notifying Island B.
+    let commits_a = island_a.rt().stats.commits;
+    let (bx, by) = island_a.rt().find("tx-local-btn").unwrap();
+    island_a.with_driver(&mut |core, app| {
+        core.pointer_down(app, bx, by);
+        core.pointer_up(app, bx, by);
+        core.frame(app, 0.016);
+    });
+    assert_eq!(island_a.state.state.borrow().local_clicks, 1);
+    assert_eq!(island_a.rt().stats.commits, commits_a + 1, "Island A commits on tx.local_only()");
+    assert_eq!(notifies.get(), 0, "tx.local_only() must not notify sibling island");
+    assert!(!island_b.sync_from_shared());
+
+    // 2. El::local_only(true) on_press and text_input on_edit commit Island A without notifying Island B.
+    let (ex, ey) = island_a.rt().find("el-local-btn").unwrap();
+    let (fx, fy) = island_a.rt().find("local-field").unwrap();
+    island_a.with_driver(&mut |core, app| {
+        core.pointer_down(app, ex, ey);
+        core.pointer_up(app, ex, ey);
+        core.frame(app, 0.016);
+        core.pointer_down(app, fx, fy);
+        core.pointer_up(app, fx, fy);
+        core.frame(app, 0.016);
+        core.key(KeyEvent { key: Key::Text("q".into()), mods: Mods::default() });
+        core.frame(app, 0.016);
+    });
+    assert_eq!(island_a.state.state.borrow().el_clicks, 1);
+    assert_eq!(island_a.state.state.borrow().filter.text, "q");
+    assert_eq!(notifies.get(), 0, "El::local_only(true) on_press/on_edit must not notify sibling island");
+    assert!(!island_b.sync_from_shared());
+
+    // 3. Pure-local focus change does not notify Island B.
+    let (cx, cy) = island_a.rt().find("focus-only").unwrap();
+    island_a.with_driver(&mut |core, app| {
+        core.pointer_down(app, cx, cy);
+        core.pointer_up(app, cx, cy);
+        core.frame(app, 0.016);
+    });
+    assert_eq!(notifies.get(), 0, "pure-local FocusControl must not notify sibling island");
+    assert!(!island_b.sync_from_shared());
+
+    // 4. AppHandle::update + poll with tx.local_only() stay local to Island A.
+    handle.update(|s, tx| {
+        s.poll_local = true;
+        tx.local_only();
+    });
+    assert!(island_a.drain_updates());
+    assert_eq!(notifies.get(), 0, "local_only update must not notify sibling island");
+    island_a.with_driver(&mut |core, app| { core.frame(app, 0.016); });
+    assert_eq!(island_a.state.state.borrow().local_clicks, 2);
+    assert_eq!(notifies.get(), 0, "local_only poll must not notify sibling island");
+    assert!(!island_b.sync_from_shared());
+
+    // 5. Same-frame local + shared actions DO notify Island B.
+    let (sx, sy) = island_a.rt().find("shared-btn").unwrap();
+    island_a.with_driver(&mut |core, app| {
+        core.pointer_down(app, bx, by);
+        core.pointer_up(app, bx, by);
+        core.pointer_down(app, sx, sy);
+        core.pointer_up(app, sx, sy);
+        core.frame(app, 0.016);
+    });
+    assert_eq!(island_a.state.state.borrow().shared, 1);
+    assert_eq!(notifies.get(), 1, "shared action in same frame must notify sibling island");
+    assert!(island_b.sync_from_shared());
+}
