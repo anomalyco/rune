@@ -14,6 +14,9 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::num::NonZeroU64;
 use std::rc::{Rc, Weak};
 
+mod headless;
+pub(crate) use headless::HeadlessSharedState;
+
 use super::{AppDriver, AppRefMut, Env, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker};
 use crate::SharedWindowSpec;
 use crate::text::TextSystem;
@@ -381,17 +384,17 @@ impl<S: 'static> SharedRuntime<S> {
     }
 }
 
-/// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
-pub(crate) fn shared_runtime_for_spec<S: 'static>(
+/// Builds the per-window [`RuntimeCore`] and [`RuntimeHooks<S>`] for a shared secondary window
+/// described by `spec`, applying app-level `defaults` and window-level overrides.
+pub(crate) fn shared_window_parts<S: 'static>(
     spec: &SharedWindowSpec<S>,
-    shared: Rc<SharedState<S>>,
+    defaults: &SharedWindowDefaults,
     size: (f32, f32),
     env: Env,
     waker: Waker,
     font_smoothing_override: Option<crate::FontSmoothing>,
     respect_user_font_smoothing: bool,
-) -> SharedRuntime<S> {
-    let defaults = shared.defaults();
+) -> (RuntimeCore, RuntimeHooks<S>) {
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut core = RuntimeCore::new(size, env, text);
     core.motion.enable_motion_needs_cause();
@@ -406,8 +409,10 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     core.set_live_waker(waker.clone());
     #[cfg(feature = "hot")]
     if crate::hot::enabled() {
-        core.frame.set_hot(crate::hot::Session::connect(waker.clone()));
+        core.frame.set_hot(crate::hot::Session::connect(waker));
     }
+    #[cfg(not(feature = "hot"))]
+    let _ = waker;
     core.set_srgb_blend(spec.srgb_blend.unwrap_or(defaults.srgb_blend));
     let smoothing = font_smoothing_override
         .or(spec.font_smoothing)
@@ -435,6 +440,29 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     hooks.on_visibility = spec.on_visibility;
     hooks.on_ime = spec.on_ime;
 
+    (core, hooks)
+}
+
+/// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
+pub(crate) fn shared_runtime_for_spec<S: 'static>(
+    spec: &SharedWindowSpec<S>,
+    shared: Rc<SharedState<S>>,
+    size: (f32, f32),
+    env: Env,
+    waker: Waker,
+    font_smoothing_override: Option<crate::FontSmoothing>,
+    respect_user_font_smoothing: bool,
+) -> SharedRuntime<S> {
+    let defaults = shared.defaults();
+    let (core, hooks) = shared_window_parts(
+        spec,
+        &defaults,
+        size,
+        env,
+        waker.clone(),
+        font_smoothing_override,
+        respect_user_font_smoothing,
+    );
     let peer = shared.subscribe(waker);
     SharedRuntime::new(core, shared, peer, spec.poll, spec.on_key, hooks)
 }

@@ -24,6 +24,7 @@ impl<S: 'static> Runtime<S> {
             f(app.state, &mut one);
             core.finish_update(&mut app, stall, one, true, false);
         }
+        self.drain_headless_shared_windows();
     }
 
     /// `update` for a change that may be no change: `f` returns whether it changed state the
@@ -43,7 +44,7 @@ impl<S: 'static> Runtime<S> {
     fn update_inner(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool, ordered: bool) -> (bool, Option<std::num::NonZeroU64>) {
         let (core, mut app) = self.split_mut();
         let (mut one, stall) = core.begin_update(&app);
-        if core.panic_recovery_enabled() {
+        let out = if core.panic_recovery_enabled() {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
                 Ok(changed) => core.finish_update(&mut app, stall, one, changed, ordered),
                 Err(payload) => {
@@ -56,6 +57,8 @@ impl<S: 'static> Runtime<S> {
         } else {
             let changed = f(app.state, &mut one);
             core.finish_update(&mut app, stall, one, changed, ordered)
-        }
+        };
+        self.drain_headless_shared_windows();
+        out
     }
 }

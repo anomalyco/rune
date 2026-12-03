@@ -161,7 +161,6 @@ impl WindowHandle {
     }
 
     /// A headless run never binds a host; it takes the queued requests instead.
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn take_headless(&self) -> Vec<WakeEvent> {
         let queued = match &mut *crate::sync::lock_unpoisoned(&self.native.route) {
             Route::Unbound { queued } => std::mem::take(queued),

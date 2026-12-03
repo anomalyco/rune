@@ -636,7 +636,9 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), PopupMenuError> {
         let (core, mut app) = self.split_mut();
-        core.resolve_popup(&mut app, picked)
+        let out = core.resolve_popup(&mut app, picked);
+        self.drain_headless_shared_windows();
+        out
     }
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]

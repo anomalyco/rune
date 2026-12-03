@@ -402,6 +402,24 @@ macro_rules! runtime_core_fields {
                 };
                 (core, self.state, self.poll, self.on_key, self.hooks)
             }
+
+            /// Swaps this runtime's non-state parts (`RuntimeCore` prefix, `poll`, `on_key`, and
+            /// `hooks`) with another window's parts while keeping `self.state` in place.
+            pub(crate) fn swap_parts(
+                &mut self,
+                core: &mut RuntimeCore,
+                poll: &mut Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                on_key: &mut Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                hooks: &mut RuntimeHooks<S>,
+            ) {
+                $(
+                    $(#[cfg($($cfg)*)])*
+                    std::mem::swap(&mut self.$name, &mut core.$name);
+                )*
+                std::mem::swap(&mut self.poll, poll);
+                std::mem::swap(&mut self.on_key, on_key);
+                std::mem::swap(&mut self.hooks, hooks);
+            }
         }
 
         #[inline(always)]

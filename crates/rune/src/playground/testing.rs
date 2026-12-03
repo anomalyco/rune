@@ -7,20 +7,29 @@ use crate::{App, ElementInfo, Env, Runtime};
 impl<S: 'static> App<S> {
     /// A runtime for this app with no window, as a headless render builds it: the state from
     /// `AppSpec::init` (or [`App::init`]'s closure), `AppSpec::setup` given a waker that does
-    /// nothing, the app's fonts, `poll` and `on_key`, and its [`App::playground`] attached,
-    /// closed, if it's enabled (by default, in debug builds, so in `cargo test`). Nothing is
-    /// read from the command line. Call [`Runtime::frame`] to build the first frame.
+    /// nothing, the app's fonts, `poll` and `on_key`, any startup [`App::shared_window`] specs
+    /// materialized for [`Runtime::with_window`] / [`Runtime::shared_window_keys`] /
+    /// [`Runtime::request_close_window`], and its [`App::playground`] attached, closed, if it's
+    /// enabled (by default, in debug builds, so in `cargo test`). Nothing is read from the
+    /// command line. Call [`Runtime::frame`] to build the first frame.
     pub fn headless_runtime(mut self, size: (f32, f32), env: Env) -> Runtime<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
+        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&self);
+        let startup_shared: Vec<_> = std::mem::take(&mut self.windows)
+            .into_iter()
+            .filter_map(|w| w.into_shared_spec::<S>().ok())
+            .collect();
         crate::credentials::note_headless_runtime();
         let (spec, state, _, mut runtime) = self.into_parts(None);
         runtime.respect_user_font_smoothing = false;
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, std::sync::Arc::new(|| {}), Some(runtime));
+        rt.set_window_key(Some("main"));
         if let Some(playground) = playground.filter(Playground::is_enabled) {
             rt.attach_playground(Live::new(playground, &spec, false));
         }
         rt.headless_chrome(chrome, titlebar, borderless);
+        rt.attach_headless_shared_windows(shared_defaults, env, startup_shared);
         rt
     }
 }
