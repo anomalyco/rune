@@ -24,7 +24,10 @@ pub(crate) const BASE_EM: f32 = 0.125;
 pub(crate) const KEY: u64 = 0x6a75_7374_6966_7901;
 
 /// Justice's defaults, without letter spacing (Parley spaces a line only between its words) or
-/// optical margins (not yet measured from the font).
+/// optical margins (not yet measured from the font), and with the soft ending: a short last
+/// line costs in proportion to how short it is. Fit's ending prices any last line under a
+/// third of the measure like a line spaced several times past its limit, and a reply's long
+/// unbreakable code paths and links leave few ways around one.
 const OPTIONS: rune_justify::Options = rune_justify::Options {
     stretch: 0.6,
     shrink: 0.25,
@@ -37,7 +40,7 @@ const OPTIONS: rune_justify::Options = rune_justify::Options {
     protrusion: 0.0,
     adjacent_penalty: 100.0,
     last_line: 0.33,
-    ending: rune_justify::Ending::Fit,
+    ending: rune_justify::Ending::Soft,
     widow_penalty: 300.0,
     lines: None,
 };
@@ -74,9 +77,16 @@ pub(crate) fn plan(layout: &Layout<Ink>, text: &str, no_wrap: &[(usize, usize)],
     let mut para = Builder::new(base);
     let mut index = 0;
     for line in layout.lines() {
+        // A run split by style (a link's colour, bold) yields a glyph run per piece, each
+        // handing back the whole run: read each run's clusters once.
+        let mut read = None;
         for item in line.items() {
             match item {
                 PositionedLayoutItem::GlyphRun(g) => {
+                    let range = g.run().text_range();
+                    if read.replace(range.clone()) == Some(range) {
+                        continue;
+                    }
                     for c in g.run().clusters() {
                         let at = c.text_range().start;
                         if c.is_hard_line_break() {

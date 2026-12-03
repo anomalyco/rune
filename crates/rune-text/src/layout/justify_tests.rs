@@ -19,9 +19,14 @@ fn lines(layout: &parley::Layout<crate::Ink>, text: &str) -> Vec<(String, f32, V
     layout
         .lines()
         .map(|line| {
-            let (mut end, mut spaces) = (0.0f32, Vec::new());
+            let (mut end, mut spaces, mut read) = (0.0f32, Vec::new(), None);
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(g) = item {
+                    // Each piece of a run split by style hands back the whole run.
+                    let range = g.run().text_range();
+                    if read.replace(range.clone()) == Some(range) {
+                        continue;
+                    }
                     let mut x = g.offset();
                     for c in g.run().visual_clusters() {
                         if c.is_space_or_nbsp() {
@@ -144,5 +149,33 @@ fn rebreak_cost() {
         }
         let us = start.elapsed().as_secs_f64() * 1e6 / widths.len() as f64;
         println!("{} words, total_fit {total_fit}: {us:.1} µs per re-break", long.split(' ').count());
+    }
+}
+/// A link split from its run by style, with an icon before it, and a long unbreakable code
+/// path: each run reads once, and a short last line never buys a ruinously loose paragraph.
+#[test]
+fn styled_links_and_long_code_paths_keep_lines_within_reach() {
+    use crate::{BareIcon, PillChip};
+    let mut ts = TextSystem::default();
+    let space = natural_space(&mut ts);
+    let text = "Finished replies are set with total fit straight away, inline code like \u{202f}\u{202f}crates/rune-justify/src/solve.rs\u{202f}\u{202f} and links such as the design notes kept whole.";
+    let code = text.find('\u{202f}').unwrap();
+    let code_end = text.find(" and links").unwrap();
+    let link = text.find("the design").unwrap();
+    let link_end = link + "the design notes".len();
+    let pills = [PillChip { start: link as u32, end: link_end as u32, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: Some(Box::new(BareIcon { size: 14.0, gap: 4.0, radius: 0.0, image: None, replace: None, label: None, help: None })) }];
+    let no_wrap = [(code as u32, code_end as u32), (link as u32, link_end as u32)];
+    for pill in [false, true] {
+        let spec = TextInput { pills: if pill { &pills } else { &[] }, ..input(text, &no_wrap, true) };
+        let layout = ts.layout_for_spec(&spec, 1.0, Some(505.0), Alignment::Justify);
+        let set = lines(&layout, text);
+        for (i, (words, end, spaces)) in set.iter().enumerate() {
+            assert!(*end <= 505.6, "pill {pill} line {i} {words:?} ends at {end}");
+            let widest = spaces.iter().copied().fold(0.0f32, f32::max);
+            assert!(widest < space * 2.5, "pill {pill} line {i} {words:?}: {spaces:?} vs {space}");
+            if i + 1 == set.len() {
+                assert!(spaces.iter().all(|s| (s - space).abs() < 0.05), "pill {pill} last line {words:?}: {spaces:?}");
+            }
+        }
     }
 }
