@@ -323,6 +323,7 @@ impl Window {
         let min_size = spec.min_size;
         let dark = own.theme.as_deref() != Some("light");
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, Env::new(dark, scale), Arc::new(|| {}), Some(runtime));
+        rt.core_mut().set_window_key(Some(&key));
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false);
         }

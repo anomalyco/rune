@@ -249,6 +249,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         rt.motion.enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();
+        core.set_window_key(Some(&island.canvas_id));
         core.set_srgb_blend(defaults.srgb_blend);
         core.host.test_id_attribute = defaults.test_id_attribute.clone();
         core.set_subtree_capture_hosted(true);

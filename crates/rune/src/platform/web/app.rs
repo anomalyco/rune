@@ -276,7 +276,7 @@ pub(super) struct TypedWebApp<S: 'static> {
 impl<S: 'static> TypedWebApp<S> {
     pub(super) fn build_start(
         mut app: App<S>,
-        window_key: Option<&'static str>,
+        window_key: Option<String>,
         automation: bool,
         keep_awake: bool,
         #[cfg(debug_assertions)] restore_key: Option<String>,
@@ -288,7 +288,7 @@ impl<S: 'static> TypedWebApp<S> {
         let test_id_attribute = app.runtime.test_id_attribute.clone();
         Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
-            let observability = crate::frame::stage::HostObservability::new(app.observability.take(), window_key);
+            let observability = crate::frame::stage::HostObservability::new(app.observability.take(), window_key.as_deref());
             #[cfg(debug_assertions)]
             let restored = restore_key.as_deref().and_then(super::dev_state::take_stored);
             #[cfg(debug_assertions)]
@@ -303,6 +303,7 @@ impl<S: 'static> TypedWebApp<S> {
                 let _startup = observability.scope_stages(None);
                 super::super::web_math::start_web_runtime(app, viewport, env, wake.clone(), live_wake)
             };
+            rt.core_mut().set_window_key(window_key.as_deref());
             rt.core_mut().set_subtree_capture_hosted(true);
             rt.core_mut().host.keep_awake = keep_awake;
             rt.core_mut().host.web_automation = automation;
@@ -393,7 +394,7 @@ impl<S: 'static> TypedWebApp<S> {
         let restore_key = dev_state_key.clone();
         let start = Self::build_start(
             app,
-            Some("main"),
+            Some("main".into()),
             automation,
             keep_awake,
             #[cfg(debug_assertions)]

@@ -289,6 +289,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(crate) fn window_key(&self) -> Option<&str> {
+        self.window_key.as_deref()
+    }
+
+    pub(super) fn set_window_key(&mut self, key: Option<&str>) -> bool {
+        if self.window_key.as_deref() == key { return false; }
+        self.window_key = key.map(Rc::from);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
     pub(super) fn set_window_manager_state(&mut self, state: crate::WindowManagerState) -> bool {
         if state == self.wm_state { return false; }
         self.wm_state = state;
@@ -305,6 +317,20 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    /// The key of the window hosting this runtime, reported by [`Cx::window_key`] and
+    /// [`Tx::window_key`].
+    #[inline]
+    pub fn window_key(&self) -> Option<&str> {
+        self.host.window_key()
+    }
+
+    /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report; a change re-runs the view
+    /// and its memos.
+    #[inline]
+    pub fn set_window_key(&mut self, key: Option<&str>) {
+        if self.host.set_window_key(key) { self.commit.dirty = true; }
+    }
+
     /// Updates [`Cx::keep_awake`] and marks the view dirty when it changes; returns `true`
     /// when the state changed.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

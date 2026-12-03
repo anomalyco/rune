@@ -168,6 +168,7 @@ impl HostedWindow {
             let rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
             (spec, rt, shared, shortcuts, menus)
         };
+        rt.core_mut().set_window_key(Some(&key));
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false);
         }

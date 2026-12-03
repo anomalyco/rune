@@ -284,4 +284,5 @@ fn default_tx_window_flags() {
     let tx = Tx::default();
     assert!(tx.window_visible());
     assert!(!tx.window_maximized());
+    assert_eq!(tx.window_key(), None);
 }

@@ -431,6 +431,30 @@ impl Tx {
         !self.window_hidden
     }
 
+    /// The key of the window this handler or hook is running in: the key passed to
+    /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
+    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
+    /// (matching [`Cx::window_key`](crate::Cx::window_key) and
+    /// [`WindowHandle::key`](crate::WindowHandle::key)), or the `canvas_id` of a shared
+    /// [`WebIsland`](crate::WebIsland).
+    ///
+    /// Returns `None` for native overlays, standalone headless [`Runtime`](crate::Runtime)s
+    /// unless set with [`Runtime::set_window_key`](crate::Runtime::set_window_key), and a
+    /// standalone [`Tx::default`].
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// # fn view(_: &Option<String>, _: &mut Cx<Option<String>>) -> El { el() }
+    /// let mut rt = Runtime::new(None, view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("inspector"));
+    /// rt.update(|seen, tx| *seen = tx.window_key().map(str::to_owned));
+    /// assert_eq!(rt.state.as_deref(), Some("inspector"));
+    /// ```
+    #[inline]
+    pub fn window_key(&self) -> Option<&str> {
+        self.window_key.as_deref()
+    }
+
     /// Whether the host window is currently maximized (zoomed on macOS), as confirmed by the
     /// window system: the same state [`Cx::is_maximized`](crate::Cx::is_maximized) reports to
     /// views, for state code such as [`App::on_close`](crate::App::on_close),

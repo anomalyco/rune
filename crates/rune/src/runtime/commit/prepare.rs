@@ -72,6 +72,7 @@ impl RuntimeCore {
         let m = Measurement {
             app,
             env: self.env,
+            window_key: self.host.window_key.clone(),
             viewport: size,
             window_size: size,
             content_sizing: crate::ContentSizing::Fixed,

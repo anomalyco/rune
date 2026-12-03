@@ -388,6 +388,7 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut core = RuntimeCore::new(size, env, text);
     core.motion.enable_motion_needs_cause();
+    core.set_window_key(Some(&spec.key));
     core.host.window_title.start(&spec.title);
     core.set_system_contrast(crate::platform::preferences::contrast_preset());
     core.set_system_increased_contrast(crate::platform::preferences::increased_contrast_preset());

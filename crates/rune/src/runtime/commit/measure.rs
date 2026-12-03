@@ -73,6 +73,7 @@ impl RuntimeCore {
         let m = Measurement {
             app,
             env: self.env,
+            window_key: self.host.window_key.clone(),
             viewport: self.viewport,
             window_size: self.cx_window_size(),
             content_sizing: self.host.content_sizing,
@@ -336,6 +337,7 @@ impl Measurement<'_> {
         let scale = self.env.scale;
         let fresh_cx = |this: &Self| cx::CxCore {
             env: this.env,
+            window_key: this.window_key.clone(),
             titlebar_inset: this.titlebar_inset,
             chrome: this.chrome,
             maximized: this.maximized,

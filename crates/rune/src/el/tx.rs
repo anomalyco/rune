@@ -62,13 +62,13 @@ pub struct Tx {
     pub(crate) input_waiting: bool,
     pub(crate) physical_key: Option<crate::PhysicalKeyCode>,
     pub(crate) key_base: Option<char>,
-    pub(crate) focused: Option<String>,
+    pub(crate) focused: Option<Box<str>>,
     /// `Tx::text_focused`.
     pub(crate) text_focused: bool,
     /// Full tree path of the focused element, for [`Tx::focus_within`].
-    pub(crate) focused_path: Option<String>,
+    pub(crate) focused_path: Option<Box<str>>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
-    pub(crate) focused_link: Option<String>,
+    pub(crate) focused_link: Option<Box<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     pub(crate) hover: Option<Rc<HoverSnapshot>>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).
@@ -125,6 +125,8 @@ pub struct Tx {
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     pub(crate) window_hidden: bool,
+    /// Key of the host window (`Tx::window_key`).
+    pub(crate) window_key: Option<Rc<str>>,
     /// Confirmed maximized state of the host window (`Tx::window_maximized`).
     pub(crate) window_maximized: bool,
     /// Platform-applied programmatic pointer mode (`Tx::pointer_mode`).

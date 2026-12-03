@@ -93,7 +93,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let restore_key = dev_state_key.clone();
     let start = TypedWebApp::build_start(
         app,
-        None,
+        Some(window_key.clone()),
         automation,
         keep_awake,
         #[cfg(debug_assertions)]
