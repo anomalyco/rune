@@ -139,3 +139,18 @@ fn lr_single_incoming_arrows_center_vertically_on_target_nodes() {
         assert!((tip[1] - mid_y).abs() < 0.5, "arrow tip {tip:?} off vertical centre {mid_y} of [{min_y}..{max_y}]");
     }
 }
+
+#[test]
+fn multi_bend_curve_flows_through_monotonic_bends_without_flat_shelves() {
+    // Monotonic descent p0 -> p1 -> p2, then monotonic ascent p2 -> p3 -> p4: interior pass-through
+    // bends (p1, p3) keep non-zero Hermite slope instead of flattening into horizontal shelves.
+    let anchors = [[0.0, 0.0], [20.0, 40.0], [50.0, 100.0], [25.0, 160.0], [0.0, 200.0]];
+    let slopes = anchor_slopes(&anchors);
+    assert_eq!(slopes[0], 0.0, "leaves square along rank axis");
+    assert_eq!(slopes[4], 0.0, "arrives square along rank axis");
+    assert_eq!(slopes[2], 0.0, "local extremum flattens cleanly");
+    assert!(slopes[1] > 0.3, "descending bend keeps forward slope: {}", slopes[1]);
+    assert!(slopes[3] < -0.3, "ascending bend keeps return slope: {}", slopes[3]);
+    let pts = curve(&anchors);
+    assert!(sharpest_turn(&pts) < 12.0, "smooth without kinks: {}", sharpest_turn(&pts));
+}

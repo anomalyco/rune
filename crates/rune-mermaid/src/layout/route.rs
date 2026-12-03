@@ -329,10 +329,11 @@ impl<'a> Ctx<'a> {
         !inside(poly, p) && (0..poly.len()).all(|i| seg_dist(p, poly[i], poly[(i + 1) % poly.len()]) > gap)
     }
 
-    /// Whether the curve from `a` to `b` stays clear of every node but `ends` and of other labels.
-    fn clear(&self, edge: usize, a: [f32; 2], b: [f32; 2], ends: (usize, usize)) -> bool {
-        // Every point on `cubic(a, b)` lies within the convex hull of its control points, which is
-        // bounded by the segment's AABB.
+    /// Whether the cubic from `a` to `b` (with endpoint slopes `m0`, `m1`) stays clear of every
+    /// node but `ends`, other labels, and foreign clusters.
+    fn clear_segment(&self, edge: usize, a: [f32; 2], b: [f32; 2], m0: f32, m1: f32, ends: (usize, usize)) -> bool {
+        // Every point on a monotone Hermite / zero-slope cubic lies within the convex hull of its
+        // control points, which is bounded by the segment's AABB.
         let q = [a[0].min(b[0]) - 1e-3, a[1].min(b[1]) - 1e-3, a[0].max(b[0]) + 1e-3, a[1].max(b[1]) + 1e-3];
         let mut nodes: Vec<usize> = Vec::new();
         self.node_grid.query(q, |v| {
@@ -362,11 +363,31 @@ impl<'a> Ctx<'a> {
         if nodes.is_empty() && boxes.is_empty() && foreign.is_empty() {
             return true;
         }
-        cubic_samples_ok(a, b, |p| {
+        hermite_samples_ok(a, b, m0, m1, |p| {
             nodes.iter().all(|&v| self.clear_of(v, p, NODE_GAP))
                 && boxes.iter().all(|r| p[0] < r[0] || p[0] > r[2] || p[1] < r[1] || p[1] > r[3])
                 && foreign.iter().all(|r| p[0] < r[0] || p[0] > r[2] || p[1] < r[1] || p[1] > r[3])
         })
+    }
+
+    fn clear(&self, edge: usize, a: [f32; 2], b: [f32; 2], ends: (usize, usize)) -> bool {
+        self.clear_segment(edge, a, b, 0.0, 0.0, ends)
+    }
+
+    /// Flattens `anchors` with monotone Hermite slopes, falling back to zero slope at any interior
+    /// bend whose smoothed segment would clip a node, label, or foreign cluster.
+    fn curve_for(&self, edge: usize, anchors: &[[f32; 2]]) -> Vec<[f32; 2]> {
+        let mut slopes = anchor_slopes(anchors);
+        let ends = self.ends[edge];
+        for k in 0..anchors.len().saturating_sub(1) {
+            if (slopes[k] != 0.0 || slopes[k + 1] != 0.0)
+                && !self.clear_segment(edge, anchors[k], anchors[k + 1], slopes[k], slopes[k + 1], ends)
+            {
+                slopes[k] = 0.0;
+                slopes[k + 1] = 0.0;
+            }
+        }
+        curve_with_slopes(anchors, &slopes)
     }
 
     /// Edge `i`'s route, with its heads' insets `[start, end]` taken off the line.
@@ -389,7 +410,7 @@ impl<'a> Ctx<'a> {
             anchors[n - 1][1] -= s1 * insets[1];
         }
         Route {
-            curve: curve(&anchors).into_iter().map(|p| self.screen(p)).collect(),
+            curve: self.curve_for(i, &anchors).into_iter().map(|p| self.screen(p)).collect(),
             tip_start: self.screen(tip_start),
             tip_end: self.screen(tip_end),
             dir_start: self.screen([0.0, -s0]),
@@ -412,7 +433,7 @@ impl<'a> Ctx<'a> {
         if let (Some(l), Some(size), false) = (label, self.labels[i], twin) {
             // The label sits on the line where it crosses the label's rank, if the line runs
             // straight through it there; a slanted line would jog across the gap.
-            let line = curve(&anchors);
+            let line = self.curve_for(i, &anchors);
             let upright = |p: &[f32; 2]| match (along(&line, p[1] - size[1] / 2.0), along(&line, p[1] + size[1] / 2.0)) {
                 (Some(a), Some(b)) => (a - b).abs() < 1.0,
                 _ => false,
@@ -616,9 +637,21 @@ fn cubic_controls(a: [f32; 2], b: [f32; 2]) -> Option<([f32; 2], [f32; 2], usize
     Some((c1, c2, steps))
 }
 
-/// Tests every 3-point sample along `cubic(a, b)` (ending at `b`) without allocating, stopping at
-/// the first point where `ok` returns `false`.
-fn cubic_samples_ok(a: [f32; 2], b: [f32; 2], mut ok: impl FnMut([f32; 2]) -> bool) -> bool {
+/// Controls and sample count for a segment from `a` to `b` with endpoint slopes `m0`, `m1`.
+fn hermite_controls(a: [f32; 2], b: [f32; 2], m0: f32, m1: f32) -> Option<([f32; 2], [f32; 2], usize)> {
+    if m0 == 0.0 && m1 == 0.0 {
+        return cubic_controls(a, b);
+    }
+    let dy = b[1] - a[1];
+    let c1 = [a[0] + m0 * dy / 3.0, a[1] + dy / 3.0];
+    let c2 = [b[0] - m1 * dy / 3.0, b[1] - dy / 3.0];
+    let len = dist(a, c1) + dist(c1, c2) + dist(c2, b);
+    let steps = (len / 3.0).ceil().clamp(8.0, 96.0) as usize;
+    Some((c1, c2, steps))
+}
+
+/// Tests every 3-point sample along a Hermite/cubic segment from `a` to `b` (ending at `b`).
+fn hermite_samples_ok(a: [f32; 2], b: [f32; 2], m0: f32, m1: f32, mut ok: impl FnMut([f32; 2]) -> bool) -> bool {
     let seg_ok = |w0: [f32; 2], w1: [f32; 2], ok: &mut dyn FnMut([f32; 2]) -> bool| -> bool {
         let steps = (dist(w0, w1) / 3.0).ceil().max(1.0) as usize;
         for k in 0..steps {
@@ -628,7 +661,7 @@ fn cubic_samples_ok(a: [f32; 2], b: [f32; 2], mut ok: impl FnMut([f32; 2]) -> bo
         }
         true
     };
-    let Some((c1, c2, steps)) = cubic_controls(a, b) else {
+    let Some((c1, c2, steps)) = hermite_controls(a, b, m0, m1) else {
         return seg_ok(a, b, &mut ok) && ok(b);
     };
     let mut prev = a;
@@ -650,13 +683,55 @@ pub(crate) fn cubic(a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
     (0..=steps).map(|s| bezier(a, c1, c2, b, s as f32 / steps as f32)).collect()
 }
 
-/// The curve through `anchors`, one [`cubic`] per pair.
-pub(crate) fn curve(anchors: &[[f32; 2]]) -> Vec<[f32; 2]> {
+/// Monotone cubic Hermite (Fritsch–Carlson) slopes `dx/dy` at each anchor: zero at both ends
+/// (leaving and arriving square along the rank axis) and at extrema/flats, and weighted harmonic
+/// mean at monotonic pass-through bends so multi-segment curves sweep cleanly instead of pausing
+/// into horizontal shelves at every intermediate bend point.
+fn anchor_slopes(anchors: &[[f32; 2]]) -> Vec<f32> {
+    let n = anchors.len();
+    let mut slopes = vec![0.0f32; n];
+    if n < 3 {
+        return slopes;
+    }
+    let segs: Vec<(f32, f32)> = anchors
+        .windows(2)
+        .map(|w| {
+            let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+            let d = if dx.abs() < 0.25 || dy.abs() < 1e-4 { 0.0 } else { dx / dy };
+            (dy, d)
+        })
+        .collect();
+    for k in 1..n - 1 {
+        let (dy0, d0) = segs[k - 1];
+        let (dy1, d1) = segs[k];
+        if dy0 * dy1 > 0.0 && d0 * d1 > 0.0 {
+            let (h0, h1) = (dy0.abs(), dy1.abs());
+            let w1 = 2.0 * h1 + h0;
+            let w2 = h1 + 2.0 * h0;
+            slopes[k] = (w1 + w2) / (w1 / d0 + w2 / d1);
+        }
+    }
+    slopes
+}
+
+fn curve_with_slopes(anchors: &[[f32; 2]], slopes: &[f32]) -> Vec<[f32; 2]> {
     let mut out = vec![anchors[0]];
-    for w in anchors.windows(2) {
-        out.extend(cubic(w[0], w[1]).into_iter().skip(1));
+    for k in 0..anchors.len().saturating_sub(1) {
+        let (a, b) = (anchors[k], anchors[k + 1]);
+        match hermite_controls(a, b, slopes[k], slopes[k + 1]) {
+            None => out.push(b),
+            Some((c1, c2, steps)) => {
+                out.extend((1..=steps).map(|s| bezier(a, c1, c2, b, s as f32 / steps as f32)));
+            }
+        }
     }
     out
+}
+
+/// The curve through `anchors`: rank-axis tangents at the ends, monotone Hermite through interior
+/// bends so multi-segment routes flow without flat wobbles.
+pub(crate) fn curve(anchors: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    curve_with_slopes(anchors, &anchor_slopes(anchors))
 }
 
 /// Port offsets for the ends on one side of a node, `(.., port x, other end's x, ..)` sorted by
