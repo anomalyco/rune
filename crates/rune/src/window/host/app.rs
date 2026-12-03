@@ -247,7 +247,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let shared_state = app.shared_state.take();
         let (spec, state, shared, runtime) = app.into_parts(None);
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
-        rt.core_mut().set_trackpad_momentum(crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
+        rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         let rt = match shared_state {
             Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, waker.clone(), shared_defaults.clone()),
             None => HostRuntime::Owned(rt),

@@ -107,6 +107,8 @@ impl<S: 'static> WindowSpec<S> {
         wheel_curve(curve: crate::WheelCurve);
         /// Window points scrolled per mouse-wheel line/notch (`App::wheel_line`).
         wheel_line(points: f32);
+        /// Whether phased trackpad gestures synthesize edge rubber-band and release coasting (`App::trackpad_momentum`).
+        trackpad_momentum(on: bool);
         /// Maximum number of native `El::system_material` views this window may host at once
         /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), like
         /// [`App::max_native_materials`].

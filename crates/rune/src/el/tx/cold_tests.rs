@@ -85,7 +85,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 9] = [
+    let others: [(&str, Ask); 10] = [
         ("grow_visible_tail", |tx| tx.grow_visible_tail("rows")),
         ("grow_visible_tail_from", |tx| tx.grow_visible_tail_from("rows", "row", "panel")),
         ("unclipped_flights", |tx| tx.unclipped_flights()),
@@ -93,6 +93,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("set_font_smoothing", |tx| tx.set_font_smoothing(crate::text::FontSmoothing::default())),
         ("set_wheel_glide", |tx| tx.set_wheel_glide(false)),
         ("set_wheel_curve", |tx| tx.set_wheel_curve(crate::WheelCurve::FastStart)),
+        ("set_trackpad_momentum", |tx| tx.set_trackpad_momentum(false)),
         ("set_drop_operation", |tx| tx.set_drop_operation(None)),
         ("set_drop_description", |tx| tx.set_drop_description(None)),
     ];

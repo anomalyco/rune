@@ -641,6 +641,9 @@ impl PendingOverlay for OverlayHost {
     fn inherit_wheel_line(&mut self, points: Option<f32>) {
         OverlayHost::inherit_wheel_line(self, points);
     }
+    fn inherit_trackpad_momentum(&mut self, on: bool) {
+        OverlayHost::inherit_trackpad_momentum(self, on);
+    }
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects) {
         OverlayHost::set_prewarm_effects(self, effects);
     }
@@ -662,6 +665,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(test)]
     fn wheel_line(&self) -> Option<f32> {
         self.app.rt().wheel_line()
+    }
+    #[cfg(test)]
+    fn trackpad_momentum(&self) -> bool {
+        self.app.rt().trackpad_momentum()
     }
     #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>> {

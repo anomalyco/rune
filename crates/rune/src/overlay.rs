@@ -201,6 +201,7 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn inherit_wheel_glide(&mut self, on: bool);
     fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve);
     fn inherit_wheel_line(&mut self, points: Option<f32>);
+    fn inherit_trackpad_momentum(&mut self, on: bool);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
     #[cfg(test)]
@@ -211,6 +212,8 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn wheel_curve(&self) -> crate::WheelCurve;
     #[cfg(test)]
     fn wheel_line(&self) -> Option<f32>;
+    #[cfg(test)]
+    fn trackpad_momentum(&self) -> bool;
     #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>>;
 }

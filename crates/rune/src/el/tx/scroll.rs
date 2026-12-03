@@ -163,6 +163,15 @@ impl Tx {
     pub fn set_wheel_curve(&mut self, curve: crate::WheelCurve) {
         self.cold_mut().wheel_curve = Some(curve);
     }
+    /// Turns synthesized phased-trackpad rubber-band and release momentum coasting on or off for
+    /// this window from now on, as [`App::trackpad_momentum`](crate::App::trackpad_momentum)
+    /// configures at launch.
+    ///
+    /// Turning it off while a trackpad pan, overscroll rebound, or coast is active immediately
+    /// clamps any overscroll back into bounds and stops coasting.
+    pub fn set_trackpad_momentum(&mut self, on: bool) {
+        self.cold_mut().trackpad_momentum = Some(on);
+    }
     /// [`Tx::scroll_to`] without the glide. An app stepping its own glide calls it each frame:
     /// hover under a still pointer then holds while the content moves and resolves once the
     /// frame after the last step, as it does for a glide.

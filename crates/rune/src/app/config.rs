@@ -62,6 +62,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
+    pub(crate) trackpad_momentum: Option<bool>,
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
@@ -110,6 +111,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             wheel_glide: self.wheel_glide,
             wheel_curve: self.wheel_curve,
             wheel_line: self.wheel_line,
+            trackpad_momentum: self.trackpad_momentum,
             test_id_attribute: self.test_id_attribute.clone(),
             dev_stats: self.dev_stats,
             scene_setup: self.scene_setup.clone(),
@@ -144,6 +146,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            trackpad_momentum: None,
             test_id_attribute: None,
             dev_stats: None,
             scene_setup: None,
@@ -167,6 +170,7 @@ pub(crate) struct CoreConfig {
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
+    pub(crate) trackpad_momentum: Option<bool>,
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
@@ -188,6 +192,7 @@ impl crate::runtime::RuntimeCore {
             wheel_glide,
             wheel_curve,
             wheel_line,
+            trackpad_momentum,
             test_id_attribute,
             dev_stats,
             scene_setup,
@@ -210,6 +215,9 @@ impl crate::runtime::RuntimeCore {
         self.set_wheel_glide(wheel_glide);
         self.set_wheel_curve(wheel_curve);
         self.set_wheel_line(wheel_line);
+        if let Some(on) = trackpad_momentum {
+            self.set_trackpad_momentum(on);
+        }
         self.host.test_id_attribute = test_id_attribute;
         self.host.set_app_stats(dev_stats);
         if let Some(setup) = scene_setup {
@@ -249,6 +257,7 @@ impl<S: 'static> Runtime<S> {
             wheel_glide,
             wheel_curve,
             wheel_line,
+            trackpad_momentum,
             test_id_attribute,
             dev_stats,
             scene_setup,
@@ -282,6 +291,7 @@ impl<S: 'static> Runtime<S> {
             wheel_glide,
             wheel_curve,
             wheel_line,
+            trackpad_momentum,
             test_id_attribute,
             dev_stats,
             scene_setup,
@@ -395,6 +405,37 @@ impl<S: 'static> crate::App<S> {
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
             overlay.inherit_wheel_glide(on);
+        }
+        self
+    }
+
+    /// Controls whether phased trackpad scroll gestures synthesize elastic edge rubber-band and
+    /// release momentum coasting for this app's windows (including shared secondary windows) and
+    /// overlays.
+    ///
+    /// When unset, Rune enables synthesized trackpad momentum on native Linux/BSD windows and
+    /// overlays (where the platform does not supply OS momentum phases) and disables it on macOS,
+    /// Windows, iOS, Android, web, and headless runtimes. Pass `false` to opt out on Linux/BSD so
+    /// trackpad gestures scroll 1:1 clamped to each viewport's ends without rubber-banding or
+    /// coasting while keeping springs and transitions enabled.
+    ///
+    /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
+    /// unless overridden with
+    /// [`ConfiguredOverlay::trackpad_momentum`](crate::ConfiguredOverlay::trackpad_momentum).
+    /// [`Tx::set_trackpad_momentum`](crate::Tx::set_trackpad_momentum) switches it while running.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Chat", (720.0, 540.0), || (), |_, _| el()))
+    ///     .trackpad_momentum(false)
+    ///     .run();
+    /// ```
+    pub fn trackpad_momentum(mut self, on: bool) -> Self {
+        self.runtime.trackpad_momentum = Some(on);
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_trackpad_momentum(on);
         }
         self
     }
@@ -517,6 +558,7 @@ mod tests {
             .wheel_glide(false)
             .wheel_curve(crate::WheelCurve::FastStart)
             .wheel_line(60.0)
+            .trackpad_momentum(true)
             .test_id_attribute("data-qa")
             .dev_stats(stats)
     }
@@ -542,6 +584,7 @@ mod tests {
         assert!(!rt.wheel_glide());
         assert_eq!(rt.wheel_curve(), crate::WheelCurve::FastStart);
         assert_eq!(rt.wheel_line(), Some(60.0));
+        assert!(rt.trackpad_momentum());
         assert_eq!(rt.core().test_id_attribute(), "data-qa");
         assert_eq!(rt.host.app_stats.map(|f| f()).as_deref(), Some("ok"));
 
@@ -586,6 +629,7 @@ mod tests {
         assert!(cfg.wheel_glide);
         assert_eq!(cfg.wheel_curve, crate::WheelCurve::Chromium);
         assert_eq!(cfg.wheel_line, None);
+        assert_eq!(cfg.trackpad_momentum, None);
         assert_eq!(cfg.test_id_attribute, None);
         assert!(!cfg.recover_panics && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
         assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_file_drag.is_none() && cfg.on_ime.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());

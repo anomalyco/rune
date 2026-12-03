@@ -47,7 +47,7 @@ impl Host {
             args.font_smoothing.is_none(),
         );
         shared_rt.core.set_resize_edges_config(spec.resize_edges, spec.options.borderless);
-        shared_rt.core.set_trackpad_momentum(crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
+        shared_rt.core.set_trackpad_momentum(defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
 
         let SharedWindowSpec {
             size,
@@ -87,6 +87,7 @@ impl Host {
                 wheel_glide: defaults.wheel_glide,
                 wheel_curve: defaults.wheel_curve,
                 wheel_line: defaults.wheel_line,
+                trackpad_momentum: defaults.trackpad_momentum,
             },
             emoji_family: defaults.emoji_family.clone(),
             prewarm_effects: defaults.prewarm_effects,

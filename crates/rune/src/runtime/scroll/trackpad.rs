@@ -284,15 +284,25 @@ impl RuntimeCore {
         self.apply_trackpad_effects(effects);
     }
 
-    /// Cancels an active trackpad pan cleanly (clamping any overscroll back into bounds) when
-    /// reduced motion turns on or a conflicting scroll takes over.
+    /// Whether a synthesized trackpad pan, held catch, or coast/rebound is currently active.
+    #[inline]
+    pub(in crate::runtime) fn has_active_trackpad_scroll(&self) -> bool {
+        !matches!(self.scroll.trackpad_state(), State::Idle) || self.pointer.touch_scroll().is_some()
+    }
+
+    /// Cancels an active trackpad pan, held catch, or in-flight coast/rebound cleanly (clamping
+    /// any overscroll back into bounds) when reduced motion or trackpad momentum opt-out turns on.
     pub(in crate::runtime) fn cancel_trackpad_pan_clamped(&mut self) {
         if let Some((id, horizontal)) = self.scroll.trackpad_state().panning() {
             *self.scroll.trackpad_mut() = State::Idle;
             self.interrupt_scroll_coast(Some((id, horizontal)));
         } else if matches!(self.scroll.trackpad_state(), State::Armed { .. }) {
-            let effects = step(self.scroll.trackpad_mut(), Event::Lost);
-            self.apply_trackpad_effects(effects);
+            *self.scroll.trackpad_mut() = State::Idle;
+            if let Some(t) = self.pointer.touch_scroll() {
+                self.interrupt_scroll_coast(Some((t.id(), t.horizontal())));
+            }
+        } else if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() {
+            self.interrupt_scroll_coast(Some((id, horizontal)));
         }
     }
 
@@ -449,7 +459,7 @@ impl RuntimeCore {
                     st.offset < 0.0 || st.offset > st.max
                 }
             });
-            if overscrolled && !self.reduced_motion && !self.settled {
+            if overscrolled && self.scroll.trackpad_momentum() && !self.reduced_motion && !self.settled {
                 *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal });
             } else {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
