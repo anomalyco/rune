@@ -119,9 +119,7 @@ fn family_of(faces: &mut Faces, fcx: &mut FontContext, files: &LoadedFiles, data
     if let Some(found) = faces.map.get(&key) {
         return found.clone();
     }
-    let mut ids: Vec<FamilyId> = files.values().flatten().copied().collect();
-    ids.sort_unstable();
-    ids.dedup();
+    let ids: Vec<FamilyId> = files.family_ids();
     for id in ids {
         let Some(family) = fcx.collection.family(id) else { continue };
         if family.fonts().iter().any(|f| f.has_weight_axis()) {

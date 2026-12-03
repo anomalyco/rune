@@ -411,6 +411,8 @@ pub struct TextSystem {
     /// Bit `i` is set once `fallback::SCRIPT_FONTS[i]` has been looked up.
     scripts: u64,
     font_files: LoadedFiles,
+    /// Shared mutation coordinator when this text system shares the default font collection.
+    shared_fonts: Option<std::sync::Arc<system::shared_fonts::SharedCollectionState>>,
     /// The system fonts looked up so far, and the app's own (`load_fallbacks`).
     fallbacks: system_fonts::Fallbacks,
     /// The loaded system faces' families, for the face DirectWrite picks (`system_weight`).
