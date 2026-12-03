@@ -141,6 +141,11 @@ pub struct Live<T: LiveValue> { #[doc(hidden)] pub source: Arc<Source>, _t: Phan
 impl<T: LiveValue> Clone for Live<T> {
     fn clone(&self) -> Self { Self { source: self.source.clone(), _t: PhantomData } }
 }
+impl<T: LiveValue> std::fmt::Debug for Live<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Live").finish_non_exhaustive()
+    }
+}
 impl<T: LiveValue> Live<T> {
     pub fn new(value: T) -> Self {
         // Wasm without the atomics feature has one thread, so portable-atomic's fallback can't tear.

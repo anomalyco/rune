@@ -26,7 +26,15 @@ impl Tx {
     /// work as in [`Tx::fly_text`]. Under Reduce Motion, or when the destination was already
     /// mounted, it does nothing.
     pub fn launch(&mut self, source: impl Into<String>, destination: impl Into<String>) {
-        self.cold_mut().launches.push((source.into(), destination.into()));
+        self.cold_mut().launches.push((source.into(), destination.into(), None));
+    }
+
+    /// Like [`Self::launch`], and holds `gate` at `0.0` while this launch is waiting or airborne,
+    /// releasing `gate` back to `1.0` on the exact frame the last launch sharing it lands (or
+    /// misses under Reduce Motion). Lets captions such as `Pending` stay invisible while a bubble
+    /// flies through their band and fade in cleanly the moment it settles — with zero timers.
+    pub fn launch_gated(&mut self, source: impl Into<String>, destination: impl Into<String>, gate: crate::Live<f32>) {
+        self.cold_mut().launches.push((source.into(), destination.into(), Some(gate)));
     }
 
     /// The `El::matched` flights this change starts draw outside every clip until they land, as

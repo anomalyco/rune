@@ -349,6 +349,7 @@ impl RuntimeCore {
                     node_parent,
                     !is_root && !flight_in_place,
                     root_dy,
+                    s,
                     &mut pinh,
                     &mut pc,
                 );

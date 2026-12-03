@@ -113,6 +113,9 @@ impl RuntimeCore {
         // What this commit mounts or unmounts, and rows new to a growth stack, appear and go at
         // once when no input caused it (`Tx::unprompted`); what stays keeps its motion.
         let cut = instant || tx.unprompted;
+        if self.tracing() {
+            self.commit.note_commit_kind(tx.commit.trace_name(tx.unprompted));
+        }
         if tx.commit.snaps() && !first { self.commit.commit_why |= crate::runtime::CommitWhy::INSTANT; }
         // An instant change lands what it changes; motion an earlier change set going keeps on.
         let keeps_flights = tx.commit.snaps() && !tx.commit.lands() && !first && !concealing;
@@ -344,7 +347,8 @@ impl RuntimeCore {
                 && landing.contains(&id)
                 && self.motion.flying.iter().any(|f| f.0 == id && (f.1 != nodes[i].local || nodes[i].parent.is_some_and(|p| slid.get(p).copied().unwrap_or(false))))
             {
-                self.motion.land_flight(&mut self.scene, id);
+                let tracing = self.tracing();
+                self.motion.land_flight(&mut self.scene, id, tracing);
                 landed = true;
             }
             if was_present {
@@ -655,7 +659,8 @@ impl RuntimeCore {
         }
         arrivals.clear();
         if self.motion.launches().pending() {
-            self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, tx, instant, now, self.env.scale, self.reduced_motion);
+            let tracing = self.tracing();
+            self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, tx, instant, now, self.env.scale, self.reduced_motion, tracing);
         }
 
         // Scroll viewports: a new sticky viewport opens at the end.

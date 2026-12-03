@@ -107,7 +107,8 @@ impl RuntimeCore {
         let any_loop = self.refresh_node_flags();
         self.paint.prune_caches(self.tree.has_cache, &self.scene, &mut self.text.atlas.resident_caches);
         self.paint.prune_static_scales(&self.scene);
-        self.motion.prune_detached(&self.scene, &self.tree.node_index, REVEALS_KEPT);
+        let tracing = self.tracing();
+        self.motion.prune_detached(&self.scene, &self.tree.node_index, REVEALS_KEPT, tracing);
         if !self.scroll.scrolls.is_empty() {
             self.scroll.scrolls.retain(|id, _| self.scene.contains(*id));
         }
