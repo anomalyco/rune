@@ -151,7 +151,7 @@ impl<S: 'static> BoxedApp<S> {
         Box::new(Self {
             pending: Some(PendingApp {
                 spec,
-                state,
+                state: *state,
                 runtime_config,
             }),
             host: None,

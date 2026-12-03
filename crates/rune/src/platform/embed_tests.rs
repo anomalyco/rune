@@ -159,7 +159,7 @@ fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode() {
         LayerHost::from_core_animation_layer_configured(
             Retained::as_ptr(&layer1) as *mut std::ffi::c_void,
             &spec,
-            state,
+            *state,
             (100.0, 60.0),
             2.0,
             true,
