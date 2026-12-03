@@ -121,7 +121,10 @@ fn two_windows() -> (Desk, Log) {
     let members: Vec<Box<dyn Member>> = (0..2)
         .map(|i| Box::new(Fake { i, frame: [i as f32 * 100.0, 0.0, 100.0, 100.0], visible: true, log: log.clone() }) as Box<dyn Member>)
         .collect();
-    let desk = Desk { members, z: vec![0, 1], focus: Focus::of(Some(1), true), pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0 };
+    let desk = Desk {
+        members, opened_on_frame: vec![None; 2], z: vec![0, 1], focus: Focus::of(Some(1), true),
+        pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0,
+    };
     (desk, log)
 }
 
@@ -537,5 +540,103 @@ fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     for (i, (seq, outcome, window, hz)) in seen.iter().enumerate() {
         assert_eq!((*seq, *outcome, window.as_deref(), *hz), (i as u64, crate::FrameOutcome::Drawn, Some("main"), Some(30.0)));
     }
+}
+
+#[test]
+fn virtual_desktop_validates_crops_and_runs_dynamic_window_on_ready() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+    let dir = std::env::temp_dir().join(format!("rune-desktop-parity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backdrop = dir.join("backdrop.png");
+    ::image::RgbaImage::from_pixel(64, 64, ::image::Rgba([40, 40, 40, 255])).save(&backdrop).unwrap();
+
+    // 1. Out-of-bounds `--crop` in `--desktop` returns a clear validation error instead of empty tiles.
+    let strip_out = dir.join("strip.png");
+    let bad_crop_args = [
+        "--desktop", backdrop.to_str().unwrap(),
+        "--scale", "1", "--frames", "1",
+        "--crop", "48,48,32,32",
+        "--strip", strip_out.to_str().unwrap(),
+    ];
+    let bad_app = crate::App::new(crate::AppSpec::new("crop", (20.0, 20.0), || (), |_, _| crate::el()));
+    let Err(err) = crate::tooling::try_headless(bad_app, Args::parse_from(bad_crop_args.map(String::from).into())) else {
+        panic!("out-of-bounds --crop must fail validation in --desktop");
+    };
+    let err_msg = err.message();
+    assert!(
+        err_msg.contains("--crop") && err_msg.contains("outside the 64x64 frame"),
+        "unexpected error: {err_msg}"
+    );
+
+    // 2. Dynamically opened window (`open_window` from `main`'s `on_ready` at k = 1) runs its own
+    //    `on_ready` on k = 2 in `--desktop --realtime`.
+    let ready_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log_main = ready_log.clone();
+    let log_child = ready_log.clone();
+    let main_app = crate::App::new(crate::AppSpec::new("main", (24.0, 24.0), || (), |_, _| crate::el()))
+        .on_ready(move |h| {
+            log_main.borrow_mut().push(h.key().to_owned());
+            let log_c = log_child.clone();
+            let child = crate::App::new(crate::AppSpec::new("child", (20.0, 20.0), || (), |_, _| crate::el()))
+                .on_ready(move |ch| {
+                    log_c.borrow_mut().push(ch.key().to_owned());
+                });
+            crate::open_window(crate::WindowSpec::from_app("child", child));
+        });
+    let snap = dir.join("ready.png");
+    let ready_args = [
+        "--desktop", backdrop.to_str().unwrap(),
+        "--realtime", "--fps", "60", "--at", "0.05", "--scale", "1",
+        "--snap", snap.to_str().unwrap(),
+    ];
+    crate::tooling::try_headless(main_app, Args::parse_from(ready_args.map(String::from).into()))
+        .map_err(|e| e.message())
+        .expect("--desktop --realtime run");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(&*ready_log.borrow(), &["main".to_owned(), "child".to_owned()]);
+}
+
+#[test]
+fn feed_keycap_overlay_routes_keys_chords_physical_presses_and_clicks() {
+    use crate::input::keycaps::{Corner, Overlay};
+    use crate::{Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, PhysicalKeyCode, Shortcut};
+
+    let mut ov = Overlay::new((400.0, 300.0), 1.0, Some(Corner::default()), Some(true), true);
+    let ev = |t: f64, kind: Kind| Ev { t, kind, pos: Pos::Xy(120.0, 80.0) };
+
+    crate::tooling::feed_keycap_overlay(
+        &mut ov,
+        &ev(0.0, Kind::Key(KeyEvent { key: Key::Enter, mods: Mods::default() }, false)),
+        0.0,
+        0.0,
+    );
+    crate::tooling::feed_keycap_overlay(
+        &mut ov,
+        &ev(0.1, Kind::Shortcut(Shortcut::parse_on("Cmd+S", KeyPlatform::Mac).unwrap())),
+        0.0,
+        0.0,
+    );
+    crate::tooling::feed_keycap_overlay(
+        &mut ov,
+        &ev(
+            0.2,
+            Kind::Physical(PhysicalInput::Key {
+                key: PhysicalKeyCode::KeyK,
+                mods: Mods { cmd: true, ..Mods::default() },
+                pressed: true,
+                repeat: false,
+                text: None,
+                consumed_mods: Mods::default(),
+            }),
+        ),
+        0.0,
+        0.0,
+    );
+    crate::tooling::feed_keycap_overlay(&mut ov, &ev(0.25, Kind::Down), 120.0, 80.0);
+    assert!(
+        !ov.frame(0.26, 0.016, true).instances.is_empty(),
+        "keycap and pointer overlay must emit instances after scripted events"
+    );
 }
 

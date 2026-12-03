@@ -32,6 +32,8 @@ const PASSES: usize = 8;
 /// The windows, back to front, and which has the keyboard.
 struct Desk {
     members: Vec<Box<dyn Member>>,
+    /// Frame index on which each dynamically opened window was added (`None` for initial windows).
+    opened_on_frame: Vec<Option<usize>>,
     /// Indices into `members`, bottom first.
     z: Vec<usize>,
     focus: Focus,
@@ -54,56 +56,33 @@ enum Focus {
 
 impl Focus {
     fn of(key: Option<usize>, active: bool) -> Self {
-        match key {
-            Some(i) => Focus::Key { i, active },
-            None => Focus::None { active },
-        }
+        key.map_or(Focus::None { active }, |i| Focus::Key { i, active })
     }
 
     /// The window the app makes key again when it comes back, and which a pop-up menu, a file
     /// dialog and a shortcut try first.
     fn key(self) -> Option<usize> {
-        match self {
-            Focus::None { .. } => None,
-            Focus::Key { i, .. } => Some(i),
-        }
+        match self { Focus::None { .. } => None, Focus::Key { i, .. } => Some(i) }
     }
 
     /// The window that has the keyboard now: the key window while the app is frontmost.
     fn focused(self) -> Option<usize> {
-        match self {
-            Focus::Key { i, active: true } => Some(i),
-            Focus::None { .. } | Focus::Key { active: false, .. } => None,
-        }
+        match self { Focus::Key { i, active: true } => Some(i), _ => None }
     }
 
     fn active(self) -> bool {
-        match self {
-            Focus::None { active } | Focus::Key { active, .. } => active,
-        }
+        match self { Focus::None { active } | Focus::Key { active, .. } => active }
     }
 }
 
 /// The window a script's file drag is over.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Files {
-    None,
-    Over(usize),
-}
+enum Files { None, Over(usize) }
 
 impl Files {
-    fn of(window: Option<usize>) -> Self {
-        match window {
-            Some(i) => Files::Over(i),
-            None => Files::None,
-        }
-    }
-
+    fn of(window: Option<usize>) -> Self { window.map_or(Files::None, Files::Over) }
     fn window(self) -> Option<usize> {
-        match self {
-            Files::None => None,
-            Files::Over(i) => Some(i),
-        }
+        match self { Files::None => None, Files::Over(i) => Some(i) }
     }
 }
 
@@ -120,10 +99,7 @@ enum Pointer {
 
 impl Pointer {
     fn window(self) -> Option<usize> {
-        match self {
-            Pointer::Out => None,
-            Pointer::Over(i) | Pointer::Pressed(i) => Some(i),
-        }
+        match self { Pointer::Out => None, Pointer::Over(i) | Pointer::Pressed(i) => Some(i) }
     }
 }
 
@@ -186,7 +162,14 @@ impl Desk {
             || self.members.iter().any(|m| !m.finished() && m.has_pending_shared_windows())
     }
 
-    fn drain_opened(&mut self, args: &Args, desktop: &VirtualDesktop, selected: &mut Option<usize>, startup: bool) {
+    fn drain_opened(
+        &mut self,
+        args: &Args,
+        desktop: &VirtualDesktop,
+        selected: &mut Option<usize>,
+        opened_on_frame: Option<usize>,
+        startup: bool,
+    ) {
         while self.has_pending_opens() {
             let mut raw = crate::windows::take_opened();
             for m in &mut self.members {
@@ -212,6 +195,7 @@ impl Desk {
                 let idx = self.members.len();
                 let visible = member.visible();
                 self.members.push(member);
+                self.opened_on_frame.push(opened_on_frame);
                 self.z.push(idx);
                 let members = &self.members;
                 self.z.sort_by_key(|&j| members[j].on_top());
@@ -227,11 +211,23 @@ impl Desk {
         }
     }
 
+    /// Runs `on_ready` for each member whose first frame just completed (`k == 1` for initial
+    /// windows, `k == opened + 1` for dynamically opened windows), returning `true` if any ran.
+    fn run_ready_for_frame(&mut self, k: usize) -> bool {
+        let mut ran = false;
+        for i in 0..self.members.len() {
+            if self.opened_on_frame[i].map_or(k == 1, |opened| k == opened + 1) {
+                ran |= self.members[i].run_on_ready();
+            }
+        }
+        ran
+    }
+
     /// Applies what every window asked, again while draining one window makes requests of
     /// another (a focus change runs `on_focus`, which may close its window or update others).
-    fn drain(&mut self, args: &Args, desktop: &VirtualDesktop, t: f64, selected: &mut Option<usize>) {
+    fn drain(&mut self, args: &Args, desktop: &VirtualDesktop, t: f64, opened_on_frame: Option<usize>, selected: &mut Option<usize>) {
         for _ in 0..PASSES {
-            self.drain_opened(args, desktop, selected, false);
+            self.drain_opened(args, desktop, selected, opened_on_frame, false);
             let mut i = 0;
             while i < self.members.len() {
                 let changes = self.members[i].drain(desktop, t);
@@ -246,14 +242,14 @@ impl Desk {
 
     /// Steps, without time passing, each shown window whose frame no longer shows what this
     /// frame's handlers asked of it, so the frame draws their result rather than a frame later.
-    fn catch_up(&mut self, args: &Args, desktop: &VirtualDesktop, t: f64, selected: &mut Option<usize>) {
+    fn catch_up(&mut self, args: &Args, desktop: &VirtualDesktop, t: f64, opened_on_frame: Option<usize>, selected: &mut Option<usize>) {
         for _ in 0..PASSES {
             let mut stepped = false;
             for m in &mut self.members {
                 if m.visible() && m.stale() { m.advance(0.0); stepped = true; }
             }
             if !stepped { return; }
-            self.drain(args, desktop, t, selected);
+            self.drain(args, desktop, t, opened_on_frame, selected);
         }
     }
 
@@ -339,14 +335,14 @@ impl Desk {
     /// The app reopened: every window's `on_reopen` runs, then, unless one handled it or the app
     /// is an accessory, the default shows a window when none does (`reopen::target`) and
     /// activates the app with it in front.
-    fn reopen(&mut self, args: &Args, accessory: bool, desktop: &VirtualDesktop, t: f64, selected: &mut Option<usize>) {
+    fn reopen(&mut self, args: &Args, accessory: bool, desktop: &VirtualDesktop, t: f64, opened_on_frame: Option<usize>, selected: &mut Option<usize>) {
         let candidates = |desk: &Self| -> Vec<_> { desk.members.iter().map(|m| m.reopen_candidate()).collect() };
         let has_visible = crate::platform::reopen::has_visible(&candidates(self));
         let mut handled = false;
         for m in &mut self.members { handled |= m.reopen_hook(has_visible); }
         if handled || accessory { return; }
         // The default sees what the hooks did.
-        self.drain(args, desktop, t, selected);
+        self.drain(args, desktop, t, opened_on_frame, selected);
         if let Some(i) = crate::platform::reopen::target(&candidates(self)) {
             let changes = self.members[i].reopen();
             self.apply(i, changes);
@@ -404,14 +400,14 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
     let n = members.len();
     let mut desk = Desk {
-        members, z: (0..n).collect(), focus: Focus::of(None, true), pointer: Pointer::Out, files: Files::None,
-        origin: (primary[0], primary[1]), scale,
+        members, opened_on_frame: vec![None; n], z: (0..n).collect(), focus: Focus::of(None, true),
+        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale,
     };
     let members = &desk.members;
     desk.z.sort_by_key(|&i| members[i].on_top());
     let initial = desk.topmost_visible();
     desk.focus(initial, true);
-    desk.drain_opened(&args, &desktop, &mut selected, true);
+    desk.drain_opened(&args, &desktop, &mut selected, None, true);
     let mut trace = selected.and_then(|sel| {
         args.trace.as_ref().map(|p| {
             let f = desk.members[sel].frame();
@@ -467,7 +463,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut strip: Vec<Vec<u8>> = Vec::new();
-    let crops_px: Vec<[u32; 4]> = args.crops.iter().map(|c| c.map(|v| (v * scale).round() as u32)).collect();
+    let crops_px = crate::tooling::crops_px(&args.crops, scale, (wp, hp))?;
     let gap = (4.0 * scale) as u32;
     let mut frames_written = 0usize;
     let has_video = writer.has_video();
@@ -503,9 +499,9 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
 
     // Events at t = 0 find keys and hit elements in a laid-out first frame (see `headless_configured`).
     if script.iter().find(|e| !matches!(e.kind, Kind::Mark(_) | Kind::SelectWindow(_))).is_some_and(|e| e.t <= 1e-9) {
-        desk.drain(&args, &desktop, 0.0, &mut selected);
+        desk.drain(&args, &desktop, 0.0, None, &mut selected);
         for m in &mut desk.members { m.advance(0.0); }
-        desk.drain(&args, &desktop, 0.0, &mut selected);
+        desk.drain(&args, &desktop, 0.0, None, &mut selected);
     }
 
     let wall = crate::time::now();
@@ -542,11 +538,9 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     if desk.can_key(idx) { desk.focus(Some(idx), true); }
                 }
                 Kind::Focus(focused) => desk.set_active(*focused),
-                Kind::Reopen => desk.reopen(&args, accessory, &desktop, real_t, &mut selected),
+                Kind::Reopen => desk.reopen(&args, accessory, &desktop, real_t, Some(k), &mut selected),
                 Kind::Power(event) => {
-                    for member in &mut desk.members {
-                        member.power_hook(*event);
-                    }
+                    for member in &mut desk.members { member.power_hook(*event); }
                 }
                 Kind::CloseRequest => {
                     let i = desk.focus.key().or(selected).unwrap_or(0);
@@ -556,9 +550,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     let reason = reason.unwrap_or(crate::QuitReason::User);
                     crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
                         for member in &mut desk.members {
-                            if member.quit_requested(reason) == Some(crate::QuitResponse::Defer) {
-                                break;
-                            }
+                            if member.quit_requested(reason) == Some(crate::QuitResponse::Defer) { break; }
                         }
                     });
                 }
@@ -598,29 +590,20 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 }
             }
             if let Some((ov, _)) = overlay.as_mut() {
-                match &e.kind {
-                    Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
-                    Kind::Shortcut(chord) => ov.chord(e.t, chord),
-                    &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
-                        if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord) }
-                    }
-                    Kind::Down => ov.press(e.t, x, y),
-                    _ => {}
-                }
+                crate::tooling::feed_keycap_overlay(ov, e, x, y);
             }
-            desk.drain_opened(&args, &desktop, &mut selected, false);
+            desk.drain_opened(&args, &desktop, &mut selected, Some(k), false);
         }
-        if k == 1 && args.realtime {
-            for i in 0..desk.members.len() { desk.members[i].run_on_ready(); }
-            desk.drain_opened(&args, &desktop, &mut selected, false);
+        if args.realtime && desk.run_ready_for_frame(k) {
+            desk.drain_opened(&args, &desktop, &mut selected, Some(k), false);
         }
-        desk.drain(&args, &desktop, real_t, &mut selected);
+        desk.drain(&args, &desktop, real_t, Some(k), &mut selected);
         let step = if k == 0 { 0.0 } else { dt };
         for m in &mut desk.members { m.advance(step); }
         // Handlers that ran this frame may show, hide, place, focus or close windows, or update
         // a window that already stepped.
-        desk.drain(&args, &desktop, real_t, &mut selected);
-        desk.catch_up(&args, &desktop, real_t, &mut selected);
+        desk.drain(&args, &desktop, real_t, Some(k), &mut selected);
+        desk.catch_up(&args, &desktop, real_t, Some(k), &mut selected);
         if slots.len() < desk.members.len() {
             slots.resize_with(desk.members.len(), || None);
         }

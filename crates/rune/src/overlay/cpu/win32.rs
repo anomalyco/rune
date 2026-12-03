@@ -91,7 +91,11 @@ impl OverlayCore {
                 return false;
             }
         };
-        crate::window::displays::track(&window);
+        super::subscribe_cpu_window(
+            &window,
+            crate::window::displays::track,
+            crate::platform::text_scale::follow,
+        );
         self.dark = window.theme().map_or_else(
             || crate::platform::preferences::desktop_dark(&window).unwrap_or(true),
             |t| t == winit::window::Theme::Dark,

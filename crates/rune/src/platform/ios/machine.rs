@@ -50,7 +50,7 @@ pub(crate) struct State {
     pub(crate) link: LinkState,
     pub(crate) pending_wake: bool,
     pub(crate) wake_timer: Option<Attempt>,
-    next_attempt: u32,
+    wake_seq: Seq,
     pub(crate) dark: bool,
     pub(crate) accent: SystemAccent,
     pub(crate) reduced_motion: bool,
@@ -80,7 +80,7 @@ impl Default for State {
             link: LinkState::Stopped,
             pending_wake: false,
             wake_timer: None,
-            next_attempt: 1,
+            wake_seq: Seq::default(),
             dark: true,
             accent: SystemAccent::DEFAULT,
             reduced_motion: false,
@@ -106,12 +106,6 @@ impl State {
             && self.foreground
             && self.window_attached
             && matches!(self.surface, Surface::Attached { .. })
-    }
-
-    fn alloc_attempt(&mut self) -> Attempt {
-        let id = self.next_attempt;
-        self.next_attempt = self.next_attempt.wrapping_add(1).max(1);
-        Attempt(id)
     }
 }
 
@@ -571,7 +565,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     ensure_link_running(state, &mut effects);
                 } else {
                     ensure_link_stopped(state, &mut effects);
-                    let attempt = state.alloc_attempt();
+                    let attempt = state.wake_seq.next();
                     state.wake_timer = Some(attempt);
                     effects.push(Effect::ScheduleWakeAfter { attempt, secs });
                 }

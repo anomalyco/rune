@@ -456,3 +456,52 @@ fn engine_steady_fade_dpi_hide_and_initial_seam_failure() {
     let out_fail = fail_engine.paint_and_present("pill", 42, (0, 0), (64, 32), 255, rt.core_mut());
     assert!(matches!(out_fail, CpuPaintOutcome::SeamFailed { initial: true, .. }));
 }
+
+#[test]
+fn cpu_overlay_subscribes_text_scale_and_repaints_on_system_text_scale_change() {
+    let tracked = Cell::new(false);
+    let followed = Cell::new(false);
+    subscribe_cpu_window(
+        &99u32,
+        |w| {
+            assert_eq!(*w, 99);
+            tracked.set(true);
+        },
+        |w| {
+            assert_eq!(*w, 99);
+            followed.set(true);
+        },
+    );
+    assert!(tracked.get(), "prepare_cpu must track displays");
+    assert!(followed.get(), "prepare_cpu must follow OS text_scale updates");
+
+    let mut rt = Runtime::new(
+        Cell::new(0.0f32),
+        |seen: &Cell<f32>, cx: &mut Cx<Cell<f32>>| {
+            let ts = cx.system_text_scale();
+            seen.set(ts);
+            el().size(80.0, 32.0).child(
+                el().pin(Some(2.0), Some(2.0), None, None)
+                    .size((20.0 * ts).round(), 12.0)
+                    .fill(Color { r: 0.2, g: 0.7, b: 0.4, a: 1.0 }),
+            )
+        },
+        (80.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().transparent = true;
+    attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+    assert_eq!(rt.state.get(), 1.0);
+
+    let mut engine = CpuPaintEngine::new(TestLayeredSeam::default(), 1);
+    let first = engine.paint_and_present("scale-pill", 7, (0, 0), (80, 32), 255, rt.core_mut());
+    assert!(matches!(first, CpuPaintOutcome::Presented { degraded: None, .. }));
+
+    rt.set_system_text_scale(1.5);
+    rt.frame(1.0);
+    assert_eq!(rt.state.get(), 1.5);
+    let resized = engine.paint_and_present("scale-pill", 7, (0, 0), (80, 32), 255, rt.core_mut());
+    assert!(matches!(resized, CpuPaintOutcome::Presented { degraded: None, .. }));
+    assert_eq!(engine.presenter().seam().updates.len(), 2);
+}

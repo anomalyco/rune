@@ -6,9 +6,12 @@
 //! `lp` / `lpr` argument builders live outside `#[cfg(target_os = "linux")]` so they compile
 //! and run in unit tests on every platform.
 
-use super::{PageOrientation, PaperSize, PrintError, PrintOptions, PrintOutcome};
+use super::{PageOrientation, PaperSize, PrintOptions};
+#[cfg(any(test, feature = "dbus"))]
+use super::{PrintError, PrintOutcome};
 
 /// Points-to-millimeters conversion factor (`25.4 mm / 72 pt`).
+#[cfg(any(test, feature = "dbus"))]
 const PT_TO_MM: f64 = 25.4 / 72.0;
 
 /// Returns `true` when a graphical Linux session (`DISPLAY` or `WAYLAND_DISPLAY`) is set.
@@ -30,7 +33,7 @@ pub(super) fn paper_ppd_name(paper: PaperSize) -> String {
 }
 
 /// Orientation string expected by `org.freedesktop.portal.Print` (GTK PrintSettings / PageSetup).
-#[cfg_attr(not(any(test, feature = "dbus")), allow(dead_code))]
+#[cfg(any(test, feature = "dbus"))]
 pub(super) fn orientation_str(orientation: PageOrientation) -> &'static str {
     match orientation {
         PageOrientation::Portrait => "portrait",
@@ -39,7 +42,7 @@ pub(super) fn orientation_str(orientation: PageOrientation) -> &'static str {
 }
 
 /// Key-value string entries for `org.freedesktop.portal.Print.PreparePrint`'s `settings` dict.
-#[cfg_attr(not(any(test, feature = "dbus")), allow(dead_code))]
+#[cfg(any(test, feature = "dbus"))]
 pub(super) fn portal_print_settings(options: &PrintOptions) -> Vec<(&'static str, String)> {
     vec![
         ("orientation", orientation_str(options.page_orientation()).to_owned()),
@@ -49,7 +52,7 @@ pub(super) fn portal_print_settings(options: &PrintOptions) -> Vec<(&'static str
 
 /// Page setup values (millimeters + PPD name + orientation) for
 /// `org.freedesktop.portal.Print.PreparePrint`'s `page_setup` dict.
-#[cfg_attr(not(any(test, feature = "dbus")), allow(dead_code))]
+#[cfg(any(test, feature = "dbus"))]
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PortalPageSetup {
     pub ppd_name: String,
@@ -62,6 +65,7 @@ pub(super) struct PortalPageSetup {
     pub margin_right_mm: f64,
 }
 
+#[cfg(any(test, feature = "dbus"))]
 impl PortalPageSetup {
     pub(super) fn from_options(options: &PrintOptions) -> Self {
         let (short, long) = options.page_paper_size().portrait_points();
@@ -81,7 +85,7 @@ impl PortalPageSetup {
 }
 
 /// Classifies an XDG portal `Request::Response` numeric status code.
-#[cfg_attr(not(any(test, feature = "dbus")), allow(dead_code))]
+#[cfg(any(test, feature = "dbus"))]
 pub(super) fn classify_portal_response(code: u32) -> Result<PrintOutcome, PrintError> {
     match code {
         0 => Ok(PrintOutcome::Submitted),

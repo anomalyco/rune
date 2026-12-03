@@ -37,11 +37,9 @@ use crate::machine::Attempt;
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::drop::watch::{destroy_globals, seat_globals};
 use crate::platform::wayland::pipe::ReadOutcome;
-use crate::platform::wayland::pipe::unix::{
-    CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded,
-};
+use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
 use crate::platform::wayland::pipe_write::PIPE_WRITE_TIMEOUT;
-use crate::platform::wayland::pipe_write::unix::{WriteCancel, write_fd_bounded};
+use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_serial, latest_input};
 
 mod lazy;
@@ -66,37 +64,6 @@ enum DisplaySlot {
     Live(Box<Controller>),
 }
 
-struct ActiveWriter {
-    cancel: Arc<WriteCancel>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveWriter {
-    fn cancel_and_join(mut self) {
-        self.cancel.cancel();
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
-}
-
-struct ActiveReader {
-    attempt: Attempt,
-    cancel: Arc<CancelToken>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveReader {
-    fn cancel_and_join(mut self) {
-        self.cancel.cancel();
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
-}
-
 struct QueueState {
     machine: State,
     manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
@@ -110,7 +77,7 @@ struct QueueState {
     writers: Vec<ActiveWriter>,
     writer_done_tx: mpsc::Sender<()>,
     writer_done_rx: mpsc::Receiver<()>,
-    reader: Option<ActiveReader>,
+    reader: Option<(Attempt, ActiveReader)>,
     cancelled_readers: Vec<ActiveReader>,
     read_done_tx: mpsc::Sender<(Attempt, ReadOutcome)>,
     read_done_rx: mpsc::Receiver<(Attempt, ReadOutcome)>,
@@ -176,23 +143,12 @@ impl QueueState {
         while self.writer_done_rx.try_recv().is_ok() {
             let _ = machine::step(&mut self.machine, Event::WriterFinished);
         }
-        let mut i = 0;
-        while i < self.writers.len() {
-            if self.writers[i].done.is_done() {
-                if let Some(thread) = self.writers.swap_remove(i).thread { thread.join().ok(); }
-            } else { i += 1; }
-        }
-        let mut j = 0;
-        while j < self.cancelled_readers.len() {
-            if self.cancelled_readers[j].done.is_done() {
-                if let Some(thread) = self.cancelled_readers.swap_remove(j).thread { thread.join().ok(); }
-            } else { j += 1; }
-        }
-        if self.reader.as_ref().is_some_and(|r| r.done.is_done())
-            && let Some(mut r) = self.reader.take()
-            && let Some(thread) = r.thread.take()
+        ActiveWriter::reap_done(&mut self.writers);
+        ActiveReader::reap_done(&mut self.cancelled_readers);
+        if self.reader.as_ref().is_some_and(|(_, r)| r.is_done())
+            && let Some((_, r)) = self.reader.take()
         {
-            thread.join().ok();
+            r.join();
         }
     }
 
@@ -207,21 +163,24 @@ impl QueueState {
     }
 
     fn spawn_writer(&mut self, fd_id: WriteFdId, bytes: Arc<[u8]>) {
-        let (Some(fd), Some(cancel)) = (self.pending_fds.remove(&fd_id), WriteCancel::new().map(Arc::new)) else {
+        let Some(fd) = self.pending_fds.remove(&fd_id) else {
             let _ = machine::step(&mut self.machine, Event::WriterFinished);
             return;
         };
-        let (done_wait, done_signal) = DoneFlag::new();
-        let worker_cancel = Arc::clone(&cancel);
         let done_tx = self.writer_done_tx.clone();
-        let spawned = std::thread::Builder::new().name("rune-primary-write".into()).spawn(move || {
-            let _signal = SignalOnDrop(done_signal);
-            let _ = write_fd_bounded(fd, &bytes, &worker_cancel, MAX_PRIMARY_BYTES, PIPE_WRITE_TIMEOUT);
-            done_tx.send(()).ok();
-        });
-        match spawned {
-            Ok(thread) => self.writers.push(ActiveWriter { cancel, done: done_wait, thread: Some(thread) }),
-            Err(_) => { let _ = machine::step(&mut self.machine, Event::WriterFinished); }
+        if let Some(writer) = ActiveWriter::spawn(
+            "rune-primary-write",
+            fd,
+            bytes,
+            MAX_PRIMARY_BYTES,
+            PIPE_WRITE_TIMEOUT,
+            move || {
+                done_tx.send(()).ok();
+            },
+        ) {
+            self.writers.push(writer);
+        } else {
+            let _ = machine::step(&mut self.machine, Event::WriterFinished);
         }
     }
 
@@ -245,29 +204,28 @@ impl QueueState {
         drop(write_fd);
         self.needs_flush = true;
         if let Some(d) = deliver { self.pending_deliveries.insert(attempt, d); }
-        let (done_wait, done_signal) = DoneFlag::new();
-        let worker_cancel = Arc::clone(&cancel);
         let done_tx = self.read_done_tx.clone();
-        let spawned = std::thread::Builder::new().name("rune-primary-read".into()).spawn(move || {
-            let _signal = SignalOnDrop(done_signal);
-            if let Some(outcome) = read_fd_bounded(read_fd, &worker_cancel, MAX_PRIMARY_BYTES, PRIMARY_READ_TIMEOUT)
-                && done_tx.send((attempt, outcome)).is_ok()
-                && let Some(wake) = wake
-            {
-                wake();
-            }
-        });
-        match spawned {
-            Ok(thread) => {
-                if let Some(prev) = self.reader.replace(ActiveReader { attempt, cancel, done: done_wait, thread: Some(thread) }) {
-                    prev.cancel.cancel();
-                    self.cancelled_readers.push(prev);
+        if let Some(reader) = ActiveReader::spawn(
+            "rune-primary-read",
+            read_fd,
+            cancel,
+            MAX_PRIMARY_BYTES,
+            PRIMARY_READ_TIMEOUT,
+            move |outcome| {
+                if done_tx.send((attempt, outcome)).is_ok()
+                    && let Some(wake) = wake
+                {
+                    wake();
                 }
+            },
+        ) {
+            if let Some((_, prev)) = self.reader.replace((attempt, reader)) {
+                prev.cancel();
+                self.cancelled_readers.push(prev);
             }
-            Err(_) => {
-                self.pending_deliveries.remove(&attempt);
-                let _ = machine::step(&mut self.machine, Event::ReadFinished { attempt, outcome: ReadOutcome::Error });
-            }
+        } else {
+            self.pending_deliveries.remove(&attempt);
+            let _ = machine::step(&mut self.machine, Event::ReadFinished { attempt, outcome: ReadOutcome::Error });
         }
     }
 
@@ -320,10 +278,10 @@ impl QueueState {
                 }
                 Effect::CancelRead { attempt } => {
                     self.pending_deliveries.remove(&attempt);
-                    if self.reader.as_ref().is_some_and(|r| r.attempt == attempt)
-                        && let Some(prev) = self.reader.take()
+                    if self.reader.as_ref().is_some_and(|(cur, _)| *cur == attempt)
+                        && let Some((_, prev)) = self.reader.take()
                     {
-                        prev.cancel.cancel();
+                        prev.cancel();
                         self.cancelled_readers.push(prev);
                     }
                 }
@@ -565,9 +523,9 @@ impl Drop for Controller {
         self.state.pending_deliveries.clear();
         self.state.parked_delivery = None;
         self.state.pending_fds.clear();
-        if let Some(reader) = self.state.reader.take() { reader.cancel_and_join(); }
-        for reader in self.state.cancelled_readers.drain(..) { reader.cancel_and_join(); }
-        for writer in self.state.writers.drain(..) { writer.cancel_and_join(); }
+        if let Some((_, reader)) = self.state.reader.take() { reader.cancel_and_join(); }
+        ActiveReader::cancel_and_join_all(self.state.cancelled_readers.drain(..));
+        ActiveWriter::cancel_and_join_all(&mut self.state.writers);
         let _ = drain_queue(&mut self.queue, &mut self.state);
         let qh = self.queue.handle();
         let effects = machine::step(&mut self.state.machine, Event::Shutdown);

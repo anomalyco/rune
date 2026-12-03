@@ -570,3 +570,56 @@ fn window_detach_terminate_and_destroy_tear_down_cleanly_and_become_terminal() {
     assert!(collect(&mut s, Event::MemoryWarning).is_empty());
     assert!(collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(9.0) }).is_empty());
 }
+
+#[test]
+fn wake_timer_attempts_use_seq_and_ignore_superseded_timers() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(0.25),
+            }
+        ),
+        vec![
+            Effect::StopDisplayLink,
+            Effect::ScheduleWakeAfter {
+                attempt: Attempt(1),
+                secs: 0.25,
+            },
+        ]
+    );
+    assert_eq!(collect(&mut s, Event::Wake), vec![Effect::StartDisplayLink]);
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(0.5),
+            }
+        ),
+        vec![
+            Effect::StopDisplayLink,
+            Effect::ScheduleWakeAfter {
+                attempt: Attempt(2),
+                secs: 0.5,
+            },
+        ]
+    );
+    // Superseded `Attempt(1)` is ignored; current `Attempt(2)` restarts the display link.
+    assert!(collect(&mut s, Event::WakeTimer(Attempt(1))).is_empty());
+    assert_eq!(
+        collect(&mut s, Event::WakeTimer(Attempt(2))),
+        vec![Effect::StartDisplayLink]
+    );
+}

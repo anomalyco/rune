@@ -404,4 +404,95 @@ pub(crate) mod unix {
         // SAFETY: both descriptors are newly created and owned exclusively here.
         unsafe { Some((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
     }
+
+    /// Running bounded pipe-reader worker thread paired with its cancellation token and
+    /// completion signal.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) struct ActiveReader {
+        cancel: Arc<CancelToken>,
+        done: DoneFlag,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    impl ActiveReader {
+        /// Spawns a named background reader thread reading `read_fd` up to `max_bytes` within
+        /// `timeout`, invoking `on_complete` when the read finishes without being cancelled.
+        pub(crate) fn spawn(
+            name: &str,
+            read_fd: OwnedFd,
+            cancel: Arc<CancelToken>,
+            max_bytes: usize,
+            timeout: Duration,
+            on_complete: impl FnOnce(ReadOutcome) + Send + 'static,
+        ) -> Option<Self> {
+            let (done, signal_done) = DoneFlag::new();
+            let worker_cancel = Arc::clone(&cancel);
+            let thread = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let outcome = {
+                        let _signal = SignalOnDrop(signal_done);
+                        read_fd_bounded(read_fd, &worker_cancel, max_bytes, timeout)
+                    };
+                    if let Some(outcome) = outcome {
+                        on_complete(outcome);
+                    }
+                })
+                .ok()?;
+            Some(Self {
+                cancel,
+                done,
+                thread: Some(thread),
+            })
+        }
+
+        pub(crate) fn cancel(&self) {
+            self.cancel.cancel();
+        }
+
+        pub(crate) fn is_done(&self) -> bool {
+            self.done.is_done()
+        }
+
+        pub(crate) fn cancel_and_join(self) {
+            self.cancel.cancel();
+            self.join();
+        }
+
+        pub(crate) fn join(mut self) {
+            if let Some(thread) = self.thread.take() {
+                let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
+            }
+        }
+
+        pub(crate) fn cancel_and_join_all(readers: impl IntoIterator<Item = Self>) {
+            let readers: Vec<Self> = readers.into_iter().collect();
+            for reader in &readers {
+                reader.cancel.cancel();
+            }
+            for reader in readers {
+                reader.join();
+            }
+        }
+
+        pub(crate) fn reap_done(readers: &mut Vec<Self>) {
+            let mut i = 0;
+            while i < readers.len() {
+                if readers[i].done.is_done() {
+                    readers.swap_remove(i).join();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    impl Drop for ActiveReader {
+        fn drop(&mut self) {
+            if self.thread.is_some() {
+                self.cancel.cancel();
+            }
+        }
+    }
 }

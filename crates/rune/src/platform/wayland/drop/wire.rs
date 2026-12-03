@@ -33,7 +33,7 @@ use super::machine::{
     SelectedAction, State, SurfaceId, URI_LIST_MIME, WindowMap, WindowToken,
 };
 use crate::platform::wayland::drain_queue;
-use crate::platform::wayland::pipe::unix::{CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded};
+use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
 use super::watch::{WakePool, WaylandWatch, destroy_globals, seat_globals, wayland_ids, wayland_surface_id};
 use crate::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
@@ -180,25 +180,6 @@ struct WorkerReply {
     seat: u32,
     attempt: Attempt,
     outcome: ReadOutcome,
-}
-
-struct ActiveReader {
-    cancel: Arc<CancelToken>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveReader {
-    fn cancel_and_join(self) {
-        self.cancel.cancel();
-        self.join();
-    }
-
-    fn join(mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
 }
 
 struct SeatDevice {
@@ -377,28 +358,24 @@ impl QueueState {
         self.needs_flush = true;
 
         let cancel = Arc::new(cancel);
-        let worker_cancel = cancel.clone();
-        let (done, signal_done) = DoneFlag::new();
         let reply_tx = self.reply_tx.clone();
         let wakers = self.wakers.clone();
-        let timeout = phase.timeout();
-        match std::thread::Builder::new()
-            .name("rune-wayland-drop-read".into())
-            .spawn(move || {
-                let _signal = SignalOnDrop(signal_done);
-                if let Some(outcome) = read_fd_bounded(read_fd, &worker_cancel, MAX_URI_LIST_BYTES, timeout)
-                    && reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok()
-                {
+        if let Some(reader) = ActiveReader::spawn(
+            "rune-wayland-drop-read",
+            read_fd,
+            cancel,
+            MAX_URI_LIST_BYTES,
+            phase.timeout(),
+            move |outcome| {
+                if reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok() {
                     wakers.wake();
                 }
-            }) {
-            Ok(thread) => {
-                self.readers.insert(attempt, ActiveReader { cancel, done, thread: Some(thread) });
-            }
-            Err(_) => {
-                self.reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome: ReadOutcome::Error }).ok();
-                self.wakers.wake();
-            }
+            },
+        ) {
+            self.readers.insert(attempt, reader);
+        } else {
+            self.reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome: ReadOutcome::Error }).ok();
+            self.wakers.wake();
         }
     }
 }
@@ -751,31 +728,18 @@ impl Drop for Controller {
         workers.iter().for_each(ClipboardWorker::cancel);
         workers.into_iter().for_each(ClipboardWorker::cancel_and_join);
         self.state.drag_source.on_shutdown(&self.conn, &self.state.wakers, &mut self.state.needs_flush);
-        let readers: Vec<ActiveReader> = self.state.readers.drain().map(|(_, r)| r).collect();
-        for reader in &readers {
-            reader.cancel.cancel();
-        }
-        for reader in readers {
-            reader.join();
-        }
+        ActiveReader::cancel_and_join_all(self.state.readers.drain().map(|(_, r)| r));
         let _ = drain_queue(&mut self.queue, &mut self.state);
-        let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();
-        for seat_name in seat_names {
+        for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
             self.state.remove_seat(seat_name, &self.conn);
         }
-        for (_, offer) in self.state.offers.drain() {
-            offer.destroy();
-        }
+        for (_, offer) in self.state.offers.drain() { offer.destroy(); }
         self.state.offer_seat.clear();
         self.state.selection.clear();
         self.state.mimes.clear();
         let backend = self.conn.backend();
-        if let Some(manager) = self.state.manager.take() {
-            backend.destroy_object(&manager.id()).ok();
-        }
-        if let Some(globals) = self.globals.take() {
-            destroy_globals(&self.conn, globals);
-        }
+        if let Some(manager) = self.state.manager.take() { backend.destroy_object(&manager.id()).ok(); }
+        if let Some(globals) = self.globals.take() { destroy_globals(&self.conn, globals); }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         self.queue.flush().ok();
     }

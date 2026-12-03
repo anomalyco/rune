@@ -524,15 +524,7 @@ fn run_headless_pool(
                 }
             }
             if let Some((ov, _)) = state.overlay.as_mut() {
-                match &e.kind {
-                    Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
-                    Kind::Shortcut(chord) => ov.chord(e.t, chord),
-                    &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
-                        if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord) }
-                    }
-                    Kind::Down => ov.press(e.t, x, y),
-                    _ => {}
-                }
+                feed_keycap_overlay(ov, e, x, y);
             }
             pool.drain_opened(&args, &desktop, Some(k), false);
         }

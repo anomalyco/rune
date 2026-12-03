@@ -112,19 +112,26 @@ pub(super) unsafe fn register_observers(slot: Arc<WakeSlot>) -> Vec<Retained<Any
     for &(name, kind) in OBSERVED_NOTIFICATIONS {
         let slot_cb = Arc::clone(&slot);
         let block = RcBlock::new(move |_: *mut AnyObject| {
-            if MainThreadMarker::new().is_some() {
-                if let Some(view) = slot_cb.upgrade() {
-                    // SAFETY: main-thread notification delivery with a strongly retained live `RuneView`.
-                    unsafe { deliver_notification(&view, kind) };
-                }
-            } else if slot_cb.is_alive() {
-                let slot_main = Arc::clone(&slot_cb);
-                main_queue::on_main(move || {
-                    if let Some(view) = slot_main.upgrade() {
-                        // SAFETY: main-queue dispatch with a strongly retained live `RuneView`.
+            match lifecycle::classify_observer_dispatch(
+                MainThreadMarker::new().is_some(),
+                slot_cb.is_alive(),
+            ) {
+                lifecycle::ObserverDispatch::DeliverImmediate => {
+                    if let Some(view) = slot_cb.upgrade() {
+                        // SAFETY: main-thread notification delivery with a strongly retained live `RuneView`.
                         unsafe { deliver_notification(&view, kind) };
                     }
-                });
+                }
+                lifecycle::ObserverDispatch::HopToMainQueue => {
+                    let slot_main = Arc::clone(&slot_cb);
+                    main_queue::on_main(move || {
+                        if let Some(view) = slot_main.upgrade() {
+                            // SAFETY: main-queue dispatch with a strongly retained live `RuneView`.
+                            unsafe { deliver_notification(&view, kind) };
+                        }
+                    });
+                }
+                lifecycle::ObserverDispatch::DropDead => {}
             }
         });
         let ns_name = NSString::from_str(name);

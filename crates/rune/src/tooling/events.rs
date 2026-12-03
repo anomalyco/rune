@@ -315,3 +315,23 @@ pub(crate) fn file_input(core: &mut crate::runtime::RuntimeCore, step: &FileStep
         FileStep::Leave => core.drag_files_leave(),
     }
 }
+
+/// Forwards a scripted input event into `--keys` / `--pointer` [`crate::input::keycaps::Overlay`].
+pub(super) fn feed_keycap_overlay(
+    ov: &mut crate::input::keycaps::Overlay,
+    e: &Ev,
+    x: f32,
+    y: f32,
+) {
+    match &e.kind {
+        Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
+        Kind::Shortcut(chord) => ov.chord(e.t, chord),
+        &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
+            if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) {
+                ov.chord(e.t, &chord);
+            }
+        }
+        Kind::Down => ov.press(e.t, x, y),
+        _ => {}
+    }
+}

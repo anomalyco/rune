@@ -27,11 +27,11 @@ impl Member for Window {
     fn visible(&self) -> bool { self.life.shown() }
     fn finished(&self) -> bool { self.life.finished() }
     fn enable_key_warnings(&mut self) { self.app.rt_mut().commit.enable_key_warnings(); }
-    fn run_on_ready(&mut self) {
-        if let Some(mut ready) = self.on_ready.take() {
-            let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));
-            ready(&handle);
-        }
+    fn run_on_ready(&mut self) -> bool {
+        let Some(mut ready) = self.on_ready.take() else { return false };
+        let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));
+        ready(&handle);
+        true
     }
     fn click_through(&self) -> bool { self.click_through }
     fn on_top(&self) -> bool { self.on_top }

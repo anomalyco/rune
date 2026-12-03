@@ -38,8 +38,10 @@ pub(crate) mod haptics;
 mod haptics_tests;
 #[cfg(target_os = "ios")]
 mod files;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", test))]
 mod host;
+#[cfg(test)]
+mod host_tests;
 pub(crate) mod insets;
 #[cfg(test)]
 mod insets_tests;

@@ -135,7 +135,7 @@ impl MenuGuard {
     }
 
     fn attach_core(core: &Arc<HubCore>, dispatch: Dispatch, headless: bool) -> Self {
-        let mut state = core.state.lock().unwrap();
+        let mut state = crate::sync::lock_unpoisoned(&core.state);
         state.presence = Presence::Running { headless };
         if let Err(error) = validate(&state.descriptions) {
             state.clear();
@@ -171,7 +171,7 @@ impl MenuGuard {
             Err(error) => {
                 eprintln!("rune: {error}");
                 if let Some(core) = self.core.upgrade() {
-                    core.state.lock().unwrap().errors.push(error);
+                    crate::sync::lock_unpoisoned(&core.state).errors.push(error);
                 }
             }
         }
@@ -208,7 +208,7 @@ impl MenuGuard {
         #[cfg(target_os = "macos")]
         {
             let Some(core) = self.core.upgrade() else { return };
-            let state = core.state.lock().unwrap();
+            let state = crate::sync::lock_unpoisoned(&core.state);
             if state.presence.headless() || state.descriptions.is_empty() { return; }
             drop(state);
             let taken = BAR.with(|bar| match &bar.borrow().0 {
@@ -229,23 +229,26 @@ impl MenuGuard {
         #[cfg(target_os = "macos")]
         if bar_state(|wait| wait.waits()) { return; }
         let Some(core) = self.core.upgrade() else { return };
-        let state = core.state.lock().unwrap();
+        let state = crate::sync::lock_unpoisoned(&core.state);
         if matches!(self.placed, Placed::Synced(at) if at == state.revision.current()) { return; }
         let (descriptions, revision, headless) = (state.descriptions.clone(), state.revision.current(), state.presence.headless());
         drop(state);
         let result = validate(&descriptions).and_then(|()| {
             if headless { return Ok(()); }
-            #[cfg(target_os = "macos")]
-            {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let make_sink = || -> Arc<dyn Fn(&str) + Send + Sync> {
                 let weak = self.core.clone();
                 let dispatch = self.dispatch.clone();
-                let sink = Arc::new(move |id: &str| {
+                Arc::new(move |id: &str| {
                     if let Some(core) = weak.upgrade()
                         && let Err(error) = enqueue_core(&core, &*dispatch, id, Some(revision))
                     {
                         eprintln!("rune: {error}");
                     }
-                });
+                })
+            };
+            #[cfg(target_os = "macos")]
+            {
                 BAR.with(|bar| {
                     let mut bar = bar.borrow_mut();
                     let (next, result) = match std::mem::replace(&mut bar.0, Bar::Free) {
@@ -254,12 +257,12 @@ impl MenuGuard {
                         // Dropping the `Native` takes its items out.
                         Bar::Owned { .. } | Bar::Free if descriptions.is_empty() => (Bar::Free, Ok(())),
                         Bar::Owned { mut native, .. } => {
-                            let result = native.set(&descriptions, sink);
+                            let result = native.set(&descriptions, make_sink());
                             (Bar::Owned { guard: self.id, native }, result)
                         }
                         Bar::Free => match macos::Native::new() {
                             Ok(mut native) => {
-                                let result = native.set(&descriptions, sink);
+                                let result = native.set(&descriptions, make_sink());
                                 (Bar::Owned { guard: self.id, native }, result)
                             }
                             Err(error) => (Bar::Free, Err(error)),
@@ -272,16 +275,7 @@ impl MenuGuard {
             #[cfg(target_os = "windows")]
             {
                 let Some(native) = &mut self.win32 else { return Ok(()); };
-                let weak = self.core.clone();
-                let dispatch = self.dispatch.clone();
-                let sink = Arc::new(move |id: &str| {
-                    if let Some(core) = weak.upgrade()
-                        && let Err(error) = enqueue_core(&core, &*dispatch, id, Some(revision))
-                    {
-                        eprintln!("rune: {error}");
-                    }
-                });
-                native.set(&descriptions, sink)
+                native.set(&descriptions, make_sink())
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             { if descriptions.is_empty() { Ok(()) } else { Err(MenuError::Unsupported) } }
@@ -294,7 +288,7 @@ impl MenuGuard {
         self.placed = Placed::Synced(revision);
         if let Err(error) = result {
             eprintln!("rune: {error}");
-            core.state.lock().unwrap().errors.push(error);
+            crate::sync::lock_unpoisoned(&core.state).errors.push(error);
         }
     }
 }
@@ -302,7 +296,7 @@ impl MenuGuard {
 impl Drop for MenuGuard {
     fn drop(&mut self) {
         if let Some(core) = self.core.upgrade() {
-            let mut state = core.state.lock().unwrap();
+            let mut state = crate::sync::lock_unpoisoned(&core.state);
             state.presence = Presence::Absent;
             state.clear();
         }

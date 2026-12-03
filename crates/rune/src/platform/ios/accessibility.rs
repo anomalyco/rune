@@ -11,8 +11,9 @@ use accesskit::NodeId;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{msg_send, sel};
+use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_foundation::NSString;
+use rustc_hash::FxHashSet;
 
 use crate::a11y::ios::{IosAdapter, IosNotification, IosTraits};
 use crate::machine::Attempt;
@@ -21,8 +22,9 @@ use crate::runtime::{HashMap, RuntimeCore, Waker};
 use crate::time::Instant;
 
 use super::display_link::WakeSlot;
+use super::lifecycle::{ObserverDispatch, classify_observer_dispatch};
 use super::machine::Event;
-use super::view::{step_view_retained, with_inner_mut};
+use super::view::{retain_live_view, step_view_retained, with_inner_mut};
 
 mod element;
 
@@ -219,6 +221,7 @@ pub(super) fn schedule_a11y_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, de
 pub(super) struct IosAccessibilityHost {
     pub(super) adapter: IosAdapter,
     elements_by_node: HashMap<u64, Retained<AnyObject>>,
+    live_ids: FxHashSet<u64>,
     cached_array: Option<Retained<AnyObject>>,
 }
 
@@ -227,6 +230,7 @@ impl IosAccessibilityHost {
         Self {
             adapter: IosAdapter::new(waker),
             elements_by_node: HashMap::default(),
+            live_ids: FxHashSet::default(),
             cached_array: None,
         }
     }
@@ -237,7 +241,8 @@ impl IosAccessibilityHost {
 
     pub(super) fn deactivate(&mut self) {
         self.adapter.deactivate();
-        self.elements_by_node.clear();
+        self.elements_by_node = HashMap::default();
+        self.live_ids = FxHashSet::default();
         self.cached_array = None;
     }
 
@@ -331,13 +336,13 @@ impl IosAccessibilityHost {
 
     unsafe fn rebuild_cached_elements(&mut self, view: &AnyObject, slot: &Arc<WakeSlot>) {
         let descs = self.adapter.elements();
-        let mut live_ids = rustc_hash::FxHashSet::default();
         // SAFETY: allocates a +1 `NSMutableArray` on the UIKit main thread.
         let Some(arr) = (unsafe { new_mutable_array(descs.len()) }) else {
             return;
         };
+        self.live_ids.clear();
         for desc in descs {
-            live_ids.insert(desc.node_id.0);
+            self.live_ids.insert(desc.node_id.0);
             if !self.elements_by_node.contains_key(&desc.node_id.0)
                 // SAFETY: `view` is a live `RuneView` container on the main thread.
                 && let Some(fresh) = unsafe { element::allocate_element(view, slot, desc.node_id) }
@@ -352,6 +357,7 @@ impl IosAccessibilityHost {
                 }
             }
         }
+        let live_ids = &self.live_ids;
         self.elements_by_node.retain(|id, _| live_ids.contains(id));
         self.cached_array = Some(arr);
     }
@@ -428,11 +434,9 @@ extern "C" fn view_accessibility_scroll(
 }
 
 extern "C" fn view_accessibility_escape(this: *mut AnyObject, _cmd: Sel) -> Bool {
-    if this.is_null() {
-        return Bool::NO;
-    }
-    // SAFETY: UIKit invokes `accessibilityPerformEscape` on a live `RuneView`; retain across wake.
-    let Some(view) = (unsafe { Retained::retain(this) }) else {
+    // SAFETY: UIKit invokes `accessibilityPerformEscape` on a `RuneView`; `retain_live_view`
+    // checks `WakeSlot::can_retain` so calling this mid-`dealloc` never resurrects `this`.
+    let Some(view) = (unsafe { retain_live_view(this) }) else {
         return Bool::NO;
     };
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
@@ -602,6 +606,45 @@ unsafe fn dispatch_a11y_wake(view_ptr: *mut AnyObject, attempt: Attempt) {
     }
 }
 
+unsafe fn add_a11y_observer(
+    center: &AnyObject,
+    name: &str,
+    slot: Arc<WakeSlot>,
+    deliver: unsafe fn(&Retained<AnyObject>),
+) -> Option<Retained<AnyObject>> {
+    let block = RcBlock::new(move |_: *mut AnyObject| {
+        match classify_observer_dispatch(MainThreadMarker::new().is_some(), slot.is_alive()) {
+            ObserverDispatch::DeliverImmediate => {
+                if let Some(view) = slot.upgrade() {
+                    // SAFETY: verified main-thread notification delivery with a live `RuneView`.
+                    unsafe { deliver(&view) };
+                }
+            }
+            ObserverDispatch::HopToMainQueue => {
+                let slot_main = Arc::clone(&slot);
+                main_queue::on_main(move || {
+                    if let Some(view) = slot_main.upgrade() {
+                        // SAFETY: main-queue dispatch with a strongly retained live `RuneView`.
+                        unsafe { deliver(&view) };
+                    }
+                });
+            }
+            ObserverDispatch::DropDead => {}
+        }
+    });
+    let ns_name = NSString::from_str(name);
+    // SAFETY: returned token is retained and removed on `RuneView` teardown.
+    unsafe {
+        msg_send![
+            center,
+            addObserverForName: &*ns_name,
+            object: ptr::null::<AnyObject>(),
+            queue: ptr::null::<AnyObject>(),
+            usingBlock: &*block
+        ]
+    }
+}
+
 /// Registers UIKit accessibility status and display-preference observers on `NSNotificationCenter`.
 pub(super) unsafe fn register_a11y_observers(slot: Arc<WakeSlot>) -> Vec<Retained<AnyObject>> {
     let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else {
@@ -621,48 +664,18 @@ pub(super) unsafe fn register_a11y_observers(slot: Arc<WakeSlot>) -> Vec<Retaine
 
     let mut tokens = Vec::with_capacity(status_names.len() + setting_names.len());
     for name in status_names {
-        let slot_cb = Arc::clone(&slot);
-        let block = RcBlock::new(move |_: *mut AnyObject| {
-            if let Some(view) = slot_cb.upgrade() {
-                // SAFETY: UIKit delivers accessibility notifications on the main thread.
-                unsafe { dispatch_a11y_status_changed(&view) };
-            }
-        });
-        let ns_name = NSString::from_str(name);
-        // SAFETY: returned token is retained and removed on `RuneView` teardown.
-        let token: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
-                &*center,
-                addObserverForName: &*ns_name,
-                object: ptr::null::<AnyObject>(),
-                queue: ptr::null::<AnyObject>(),
-                usingBlock: &*block
-            ]
-        };
-        if let Some(token) = token {
+        // SAFETY: `center` is a valid `NSNotificationCenter` and `slot` outlives observer block.
+        if let Some(token) = unsafe {
+            add_a11y_observer(&center, name, Arc::clone(&slot), dispatch_a11y_status_changed)
+        } {
             tokens.push(token);
         }
     }
     for name in setting_names {
-        let slot_cb = Arc::clone(&slot);
-        let block = RcBlock::new(move |_: *mut AnyObject| {
-            if let Some(view) = slot_cb.upgrade() {
-                // SAFETY: UIKit delivers accessibility notifications on the main thread.
-                unsafe { dispatch_a11y_settings_changed(&view) };
-            }
-        });
-        let ns_name = NSString::from_str(name);
-        // SAFETY: returned token is retained and removed on `RuneView` teardown.
-        let token: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
-                &*center,
-                addObserverForName: &*ns_name,
-                object: ptr::null::<AnyObject>(),
-                queue: ptr::null::<AnyObject>(),
-                usingBlock: &*block
-            ]
-        };
-        if let Some(token) = token {
+        // SAFETY: `center` is a valid `NSNotificationCenter` and `slot` outlives observer block.
+        if let Some(token) = unsafe {
+            add_a11y_observer(&center, name, Arc::clone(&slot), dispatch_a11y_settings_changed)
+        } {
             tokens.push(token);
         }
     }

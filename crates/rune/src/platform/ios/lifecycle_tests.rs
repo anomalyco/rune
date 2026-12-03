@@ -610,3 +610,42 @@ fn app_on_memory_warning_builder_registers_hook() {
     });
     assert!(app.on_memory_warning.is_some());
 }
+
+#[test]
+fn observer_dispatch_and_teardown_guards_prevent_off_main_borrow_and_dealloc_resurrection() {
+    use super::lifecycle::{
+        ObserverDispatch, can_destroy_view_on_current_thread, classify_observer_dispatch,
+    };
+
+    let gate = ViewGate::new();
+    assert!(gate.can_retain());
+    assert!(gate.is_wake_alive());
+    assert_eq!(
+        classify_observer_dispatch(true, gate.is_wake_alive()),
+        ObserverDispatch::DeliverImmediate
+    );
+    assert_eq!(
+        classify_observer_dispatch(false, gate.is_wake_alive()),
+        ObserverDispatch::HopToMainQueue
+    );
+
+    // Once `Destroy` begins, off-main-thread notifications drop instead of queuing main-queue hops.
+    gate.mark_destroying();
+    assert!(gate.can_retain());
+    assert!(!gate.is_wake_alive());
+    assert_eq!(
+        classify_observer_dispatch(false, gate.is_wake_alive()),
+        ObserverDispatch::DropDead
+    );
+
+    // Inside `dealloc`, `can_retain()` becomes false so `retain_live_view` (used by
+    // `view_accessibility_escape`) returns `None` instead of resurrecting the object.
+    gate.mark_deallocating();
+    assert!(!gate.can_retain());
+
+    // `rune_ios_view_destroy` only touches `!Sync` `RefCell` ivars when non-null AND on main thread.
+    assert!(can_destroy_view_on_current_thread(true, true));
+    assert!(!can_destroy_view_on_current_thread(false, true));
+    assert!(!can_destroy_view_on_current_thread(true, false));
+    assert!(!can_destroy_view_on_current_thread(false, false));
+}

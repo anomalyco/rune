@@ -147,6 +147,47 @@ impl ViewGate {
     }
 }
 
+/// How a UIKit `NSNotificationCenter` observer block (`queue: nil`, delivered synchronously on the
+/// posting thread) routes a notification into a `RuneView`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) enum ObserverDispatch {
+    /// Posted on the UIKit main thread: upgrade `WakeSlot` and deliver synchronously.
+    DeliverImmediate,
+    /// Posted off the main thread while the view is still live: hop to `main_queue::on_main`
+    /// before touching `!Sync` `RefCell` ivars.
+    HopToMainQueue,
+    /// Posted off the main thread after teardown started: drop without queuing main-thread work.
+    DropDead,
+}
+
+/// Classifies whether an `NSNotificationCenter` callback should deliver immediately on the main
+/// thread, hop to `main_queue::on_main`, or drop because teardown has begun.
+#[inline]
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) const fn classify_observer_dispatch(
+    on_main_thread: bool,
+    is_wake_alive: bool,
+) -> ObserverDispatch {
+    if on_main_thread {
+        ObserverDispatch::DeliverImmediate
+    } else if is_wake_alive {
+        ObserverDispatch::HopToMainQueue
+    } else {
+        ObserverDispatch::DropDead
+    }
+}
+
+/// Returns `true` when `rune_ios_view_destroy` may touch `RuneView`'s main-thread-only ivars.
+#[inline]
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) const fn can_destroy_view_on_current_thread(
+    is_non_null: bool,
+    on_main_thread: bool,
+) -> bool {
+    is_non_null && on_main_thread
+}
+
 /// Single-threaded reentrant event queue for `RuneView`.
 ///
 /// When an app callback (`on_ready`, focus loss, touch handler, or a synchronous UIKit hook)

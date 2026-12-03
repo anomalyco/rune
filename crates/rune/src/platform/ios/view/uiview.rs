@@ -1,0 +1,417 @@
+//! `RuneView` Objective-C class registration, `CAMetalLayer` / `UIView` geometry & trait readers,
+//! touch routing, and `dealloc` teardown hook.
+
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::OnceLock;
+
+use objc2::encode::{Encode, Encoding};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::{msg_send, sel};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+
+#[cfg(feature = "accessibility")]
+use crate::platform::ios::accessibility;
+use crate::platform::ios::edit_actions;
+use crate::platform::ios::insets;
+use crate::platform::ios::links;
+use crate::platform::ios::machine::Event;
+use crate::platform::ios::presses;
+use crate::platform::ios::text::undo;
+use crate::platform::ios::touch;
+
+use super::{
+    STATE_IVAR, cell_ptr, lifecycle, retain_live_view, selection, set_cell_ptr, step,
+    step_view_retained, tint,
+};
+
+/// ABI-compatible layout for UIKit's `UIEdgeInsets`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct UiEdgeInsets {
+    top: CGFloat,
+    left: CGFloat,
+    bottom: CGFloat,
+    right: CGFloat,
+}
+
+// SAFETY: matches UIKit's `UIEdgeInsets` struct encoding (`{UIEdgeInsets=dddd}` on 64-bit,
+// `{UIEdgeInsets=ffff}` on 32-bit).
+unsafe impl Encode for UiEdgeInsets {
+    const ENCODING: Encoding = Encoding::Struct(
+        "UIEdgeInsets",
+        &[CGFloat::ENCODING, CGFloat::ENCODING, CGFloat::ENCODING, CGFloat::ENCODING],
+    );
+}
+
+pub(super) fn rune_view_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        let Some(superclass) = AnyClass::get(c"UIView") else {
+            panic!("rune: UIKit UIView class unavailable on iOS");
+        };
+        let Some(mut builder) = ClassBuilder::new(c"RuneView", superclass) else {
+            return AnyClass::get(c"RuneView").unwrap_or(superclass);
+        };
+        builder.add_ivar::<*mut c_void>(STATE_IVAR);
+        // SAFETY: all method encodings and signatures match UIKit's `UIView` / `UIResponder`
+        // Objective-C ABI contracts.
+        unsafe {
+            builder.add_class_method(
+                sel!(layerClass),
+                layer_class as extern "C" fn(*const AnyClass, Sel) -> *const AnyClass,
+            );
+            builder.add_method(
+                sel!(layoutSubviews),
+                layout_subviews as extern "C" fn(*mut AnyObject, Sel),
+            );
+            builder.add_method(
+                sel!(didMoveToWindow),
+                did_move_to_window as extern "C" fn(*mut AnyObject, Sel),
+            );
+            builder.add_method(
+                sel!(safeAreaInsetsDidChange),
+                safe_area_insets_did_change as extern "C" fn(*mut AnyObject, Sel),
+            );
+            builder.add_method(
+                sel!(traitCollectionDidChange:),
+                trait_collection_did_change as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(tintColorDidChange),
+                tint::tint_color_did_change as extern "C" fn(*mut AnyObject, Sel),
+            );
+            builder.add_method(
+                sel!(touchesBegan:withEvent:),
+                touches_began as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(touchesMoved:withEvent:),
+                touches_moved as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(touchesEnded:withEvent:),
+                touches_ended as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(touchesCancelled:withEvent:),
+                touches_cancelled
+                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            );
+            presses::register_methods(&mut builder);
+            edit_actions::register_methods(&mut builder);
+            undo::register_motion_methods(&mut builder);
+            #[cfg(feature = "accessibility")]
+            accessibility::register_view_methods(&mut builder);
+            builder.add_method(
+                sel!(handleOpenURL:),
+                handle_open_url as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
+            );
+            builder.add_method(sel!(dealloc), dealloc_view as extern "C" fn(*mut AnyObject, Sel));
+        }
+        builder.register()
+    })
+}
+
+extern "C" fn layer_class(_cls: *const AnyClass, _cmd: Sel) -> *const AnyClass {
+    AnyClass::get(c"CAMetalLayer").map_or(ptr::null(), |c| c as *const AnyClass)
+}
+
+unsafe fn read_view_geometry(view: &AnyObject) -> ((f32, f32), f32) {
+    // SAFETY: `bounds` and `contentScaleFactor` are standard `UIView` properties on main thread.
+    let bounds: CGRect = unsafe { msg_send![view, bounds] };
+    let raw_scale: CGFloat = unsafe { msg_send![view, contentScaleFactor] };
+    let mut scale = raw_scale as f32;
+    if (!scale.is_finite() || scale <= 0.0)
+        && let Some(screen_cls) = AnyClass::get(c"UIScreen")
+    {
+        // SAFETY: `UIScreen.mainScreen.scale` is a standard UIKit fallback.
+        let screen: *mut AnyObject = unsafe { msg_send![screen_cls, mainScreen] };
+        if !screen.is_null() {
+            let screen_scale: CGFloat = unsafe { msg_send![screen, scale] };
+            scale = screen_scale as f32;
+        }
+    }
+    (
+        (bounds.size.width as f32, bounds.size.height as f32),
+        insets::sanitize_scale(scale),
+    )
+}
+
+unsafe fn read_view_safe_area(view: &AnyObject) -> [f32; 4] {
+    // SAFETY: `safeAreaInsets` is a standard `UIView` property on iOS 11+.
+    let raw: UiEdgeInsets = unsafe { msg_send![view, safeAreaInsets] };
+    insets::ui_edge_insets_to_safe_area(
+        raw.top as f32,
+        raw.left as f32,
+        raw.bottom as f32,
+        raw.right as f32,
+    )
+}
+
+unsafe fn read_view_dark(view: &AnyObject) -> Option<bool> {
+    // SAFETY: `traitCollection.userInterfaceStyle` is standard on iOS 13+.
+    let traits: *mut AnyObject = unsafe { msg_send![view, traitCollection] };
+    if traits.is_null() {
+        return None;
+    }
+    let style: isize = unsafe { msg_send![traits, userInterfaceStyle] };
+    insets::user_interface_style_to_dark(style)
+}
+
+pub(super) unsafe fn sync_metal_layer_metrics(view: &AnyObject, viewport: (f32, f32), scale: f32) {
+    // SAFETY: `RuneView.layer` is guaranteed to be a `CAMetalLayer` via `+layerClass`.
+    let layer: *mut AnyObject = unsafe { msg_send![view, layer] };
+    if layer.is_null() {
+        return;
+    }
+    let scale = insets::sanitize_scale(scale);
+    let (px_w, px_h) = insets::drawable_size_px(viewport, scale);
+    let drawable_size = CGSize {
+        width: CGFloat::from(px_w),
+        height: CGFloat::from(px_h),
+    };
+    // SAFETY: `contentsScale` and `drawableSize` are standard `CAMetalLayer` properties.
+    unsafe {
+        let _: () = msg_send![layer, setContentsScale: scale as CGFloat];
+        let _: () = msg_send![layer, setDrawableSize: drawable_size];
+    }
+}
+
+extern "C" fn layout_subviews(this: *mut AnyObject, _cmd: Sel) {
+    if this.is_null() {
+        return;
+    }
+    // Retain `this` across `super`, geometry/safe-area reads, and both dispatches so dropping
+    // the last external owner during `LayoutChanged` cannot free `this` before `SafeAreaChanged`.
+    let keep_alive = unsafe { retain_live_view(this) };
+    // SAFETY: UIKit passes a live `RuneView *` on the main thread.
+    unsafe {
+        if let Some(superclass) = AnyClass::get(c"UIView") {
+            let _: () = msg_send![super(&*this, superclass), layoutSubviews];
+        }
+        let Some(view) = keep_alive else {
+            return;
+        };
+        let (viewport, scale) = read_view_geometry(&*view);
+        let cell = cell_ptr(&*view);
+        if !cell.is_null()
+            && let Ok(guard) = (*cell).inner.try_borrow()
+            && let Some(inner) = guard.as_ref()
+        {
+            inner.scroll_top.sync_width(viewport.0);
+        }
+        step_view_retained(&view, Event::LayoutChanged { viewport, scale });
+        let safe_area = read_view_safe_area(&*view);
+        step_view_retained(&view, Event::SafeAreaChanged(safe_area));
+    }
+}
+
+extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
+    if this.is_null() {
+        return;
+    }
+    let keep_alive = unsafe { retain_live_view(this) };
+    // SAFETY: UIKit passes a live `RuneView *` on the main thread.
+    unsafe {
+        if let Some(superclass) = AnyClass::get(c"UIView") {
+            let _: () = msg_send![super(&*this, superclass), didMoveToWindow];
+        }
+        let Some(view) = keep_alive else {
+            return;
+        };
+        let window: *mut AnyObject = msg_send![&*view, window];
+        if window.is_null() {
+            step_view_retained(&view, Event::WindowDetached);
+        } else {
+            lifecycle::sync_system_preferences(&view);
+            let (viewport, scale) = read_view_geometry(&*view);
+            let safe_area = read_view_safe_area(&*view);
+            let dark = read_view_dark(&*view).unwrap_or(true);
+            step_view_retained(
+                &view,
+                Event::WindowAttached {
+                    viewport,
+                    scale,
+                    dark,
+                    safe_area,
+                },
+            );
+            if !text_responder_is_first(&*view) {
+                presses::ensure_first_responder(Retained::as_ptr(&view) as *mut AnyObject);
+            }
+        }
+    }
+}
+
+extern "C" fn safe_area_insets_did_change(this: *mut AnyObject, _cmd: Sel) {
+    if this.is_null() {
+        return;
+    }
+    let keep_alive = unsafe { retain_live_view(this) };
+    // SAFETY: UIKit passes a live `RuneView *` on the main thread.
+    unsafe {
+        if let Some(superclass) = AnyClass::get(c"UIView") {
+            let _: () = msg_send![super(&*this, superclass), safeAreaInsetsDidChange];
+        }
+        let Some(view) = keep_alive else {
+            return;
+        };
+        let safe_area = read_view_safe_area(&*view);
+        step_view_retained(&view, Event::SafeAreaChanged(safe_area));
+    }
+}
+
+extern "C" fn trait_collection_did_change(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    previous: *mut AnyObject,
+) {
+    if this.is_null() {
+        return;
+    }
+    let keep_alive = unsafe { retain_live_view(this) };
+    // SAFETY: UIKit passes a live `RuneView *` on the main thread.
+    unsafe {
+        if let Some(superclass) = AnyClass::get(c"UIView") {
+            let _: () = msg_send![super(&*this, superclass), traitCollectionDidChange: previous];
+        }
+        let Some(view) = keep_alive else {
+            return;
+        };
+        if let Some(dark) = read_view_dark(&*view) {
+            step_view_retained(&view, Event::TraitDarkChanged(dark));
+        }
+        let text_scale = lifecycle::read_view_text_scale(&*view);
+        step_view_retained(&view, Event::TextScaleChanged(text_scale));
+        let accent = tint::read_view_accent(&*view);
+        step_view_retained(&view, Event::TintChanged(accent));
+    }
+}
+
+unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
+    if this.is_null() || touches.is_null() {
+        return;
+    }
+    // Retain `this` across the entire multi-touch batch so a handler on touch 0 dropping the last
+    // external owner cannot free `this` before touch 1 queries `locationInView:`.
+    let Some(view) = (unsafe { retain_live_view(this) }) else {
+        return;
+    };
+    // SAFETY: `NSSet.allObjects` returns an `NSArray<UITouch *>` on the main thread.
+    let all: Option<Retained<AnyObject>> = unsafe { msg_send![touches, allObjects] };
+    let Some(all) = all else {
+        return;
+    };
+    let count: usize = unsafe { msg_send![&*all, count] };
+    let view_ptr = Retained::as_ptr(&view) as *mut AnyObject;
+    for idx in 0..count {
+        let touch_obj: *mut AnyObject = unsafe { msg_send![&*all, objectAtIndex: idx] };
+        if touch_obj.is_null() {
+            continue;
+        }
+        let point: CGPoint = unsafe { msg_send![touch_obj, locationInView: view_ptr] };
+        let raw_phase: isize = unsafe { msg_send![touch_obj, phase] };
+        let timestamp: f64 = unsafe { msg_send![touch_obj, timestamp] };
+        let id = touch::touch_id_from_ptr(touch_obj as usize);
+        let x = point.x as f32;
+        let y = point.y as f32;
+        let consumed = unsafe { selection::route_touch(&view, id, raw_phase, x, y, timestamp) };
+        if !consumed {
+            unsafe {
+                step_view_retained(
+                    &view,
+                    Event::Touch {
+                        id,
+                        raw_phase,
+                        x,
+                        y,
+                        time_secs: timestamp,
+                    },
+                );
+            }
+        }
+    }
+}
+
+unsafe fn text_responder_is_first(view: &AnyObject) -> bool {
+    let cell = unsafe { cell_ptr(view) };
+    if cell.is_null() {
+        return false;
+    }
+    unsafe { (*cell).text_host.try_borrow().is_ok_and(|h| h.is_first_responder()) }
+}
+
+extern "C" fn touches_began(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    touches: *mut AnyObject,
+    _event: *mut AnyObject,
+) {
+    // SAFETY: UIKit delivers `touchesBegan:withEvent:` on the main thread with a live `NSSet`.
+    unsafe {
+        if !this.is_null() && !text_responder_is_first(&*this) {
+            presses::ensure_first_responder(this);
+        }
+        forward_touches(this, touches);
+    }
+}
+
+extern "C" fn touches_moved(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    touches: *mut AnyObject,
+    _event: *mut AnyObject,
+) {
+    // SAFETY: UIKit delivers `touchesMoved:withEvent:` on the main thread with a live `NSSet`.
+    unsafe { forward_touches(this, touches) };
+}
+
+extern "C" fn touches_ended(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    touches: *mut AnyObject,
+    _event: *mut AnyObject,
+) {
+    // SAFETY: UIKit delivers `touchesEnded:withEvent:` on the main thread with a live `NSSet`.
+    unsafe { forward_touches(this, touches) };
+}
+
+extern "C" fn touches_cancelled(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    touches: *mut AnyObject,
+    _event: *mut AnyObject,
+) {
+    // SAFETY: UIKit delivers `touchesCancelled:withEvent:` on the main thread with a live `NSSet`.
+    unsafe { forward_touches(this, touches) };
+}
+
+extern "C" fn handle_open_url(_this: *mut AnyObject, _cmd: Sel, url: *mut AnyObject) -> Bool {
+    // SAFETY: caller passes an `NSURL *` or `NSString *` on the main thread.
+    Bool::new(unsafe { links::handle_nsurl_or_nsstring(url) })
+}
+
+extern "C" fn dealloc_view(this: *mut AnyObject, _cmd: Sel) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `dealloc` runs once on the main thread before superclass teardown.
+    unsafe {
+        let cell = cell_ptr(&*this);
+        if !cell.is_null() {
+            // Mark deallocating and close the wake gate FIRST so callbacks during teardown
+            // never resurrect `this` via `Retained::retain` or re-enter through `WakeSlot`.
+            (*cell).slot.mark_deallocating();
+            step::step_view_dealloc(&*this, &*cell);
+            set_cell_ptr(&mut *this, ptr::null_mut());
+            let _ = Box::from_raw(cell);
+        }
+        if let Some(superclass) = AnyClass::get(c"UIView") {
+            let _: () = msg_send![super(&*this, superclass), dealloc];
+        }
+    }
+}

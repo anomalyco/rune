@@ -25,6 +25,20 @@ mod win32;
 #[cfg(target_os = "windows")]
 pub(in crate::overlay) use win32::CpuOverlay;
 
+/// Subscribes a newly created CPU layered overlay window to display tracking and live OS
+/// accessibility text-scale updates (`UISettings.TextScaleFactorChanged` on Windows), matching
+/// `OverlayCore::window` on the GPU path.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(in crate::overlay) fn subscribe_cpu_window<W>(
+    window: &W,
+    track_displays: impl FnOnce(&W),
+    follow_text_scale: impl FnOnce(&W),
+) {
+    track_displays(window);
+    follow_text_scale(window);
+}
+
 /// Target OS classification for the pure overlay backend selection policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayTarget {

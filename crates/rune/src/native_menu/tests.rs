@@ -514,6 +514,40 @@ fn macos_native_submenus_build_fire_and_clear_on_main(mtm: objc2::MainThreadMark
     }
 }
 
+#[test]
+fn menu_guard_drop_and_hub_recover_when_mutexes_are_poisoned_during_unwind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let app = App::new(AppSpec::new("PoisonMenu", (320.0, 200.0), || 0u32, |_, _| crate::el()))
+        .menu_item(MenuItem::new("Increment", |s: &mut u32, _| *s += 1).id("inc"));
+    let handle = app.handle();
+    let shared = app.shared.clone();
+
+    // Unwinding while holding `core.state` and `actions` poisons both mutexes AND drops
+    // `MenuGuard` mid-unwind; `MenuGuard::drop` must not double-panic / abort the process.
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = MenuGuard::attach(&shared, true);
+        let _state_lock = shared.menus.core.state.lock().unwrap();
+        let _actions_lock = shared.menus.actions.lock().unwrap();
+        panic!("simulated panic while holding menu locks");
+    }));
+    assert!(unwound.is_err());
+    assert!(shared.menus.core.state.is_poisoned());
+    assert!(shared.menus.actions.is_poisoned());
+
+    // After unwind drop, `MenuGuard::drop` cleared descriptions and marked presence `Absent`,
+    // and subsequent Hub / MenuGuard operations still work without panicking on PoisonError.
+    assert!(crate::sync::lock_unpoisoned(&shared.menus.core.state).descriptions.is_empty());
+    assert!(!crate::sync::lock_unpoisoned(&shared.menus.core.state).presence.running());
+    assert!(handle.take_menu_errors().is_empty());
+
+    let _guard2 = MenuGuard::attach(&shared, true);
+    handle
+        .set_menu([MenuItem::new("Recovered", |s: &mut u32, _| *s += 10).id("rec")])
+        .expect("set_menu works after mutex poison");
+    assert_eq!(fire(&shared, "rec"), Ok(()));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() { crate::testing::on_main(); }

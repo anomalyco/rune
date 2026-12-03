@@ -185,4 +185,83 @@ mod unix_pipe_tests {
         assert_eq!(handle.join().unwrap(), WriteOutcome::Cancelled);
         assert!(t0.elapsed() < Duration::from_secs(2), "cancel must wake poll promptly");
     }
+
+    #[test]
+    fn active_reader_and_active_writer_spawn_reap_and_cancel_join() {
+        use crate::platform::wayland::pipe::ReadOutcome;
+        use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken};
+        use crate::platform::wayland::pipe_write::unix::ActiveWriter;
+        use std::sync::mpsc;
+
+        // 1. End-to-end transfer between `ActiveWriter::spawn` and `ActiveReader::spawn`.
+        let (read_fd, write_fd) = make_unix_pipe();
+        let (read_tx, read_rx) = mpsc::channel();
+        let (write_tx, write_rx) = mpsc::channel();
+        let cancel = Arc::new(CancelToken::new().expect("CancelToken"));
+
+        let reader = ActiveReader::spawn(
+            "test-pipe-read",
+            read_fd,
+            cancel,
+            64 * 1024,
+            Duration::from_secs(2),
+            move |outcome| {
+                read_tx.send(outcome).ok();
+            },
+        )
+        .expect("spawn reader");
+        let writer = ActiveWriter::spawn(
+            "test-pipe-write",
+            write_fd,
+            b"hello-wayland-pipe".to_vec(),
+            64 * 1024,
+            Duration::from_secs(2),
+            move || {
+                write_tx.send(()).ok();
+            },
+        )
+        .expect("spawn writer");
+
+        write_rx.recv_timeout(Duration::from_secs(2)).expect("writer finished");
+        assert_eq!(
+            read_rx.recv_timeout(Duration::from_secs(2)).expect("reader finished"),
+            ReadOutcome::Bytes(b"hello-wayland-pipe".to_vec())
+        );
+        let mut writers = vec![writer];
+        ActiveWriter::reap_done(&mut writers);
+        assert!(writers.is_empty());
+        reader.join();
+
+        // 2. `cancel_and_join_all` wakes blocked reader and stalled writer promptly.
+        let (stalled_read, _keep_write) = make_unix_pipe();
+        let cancel_stalled = Arc::new(CancelToken::new().expect("CancelToken"));
+        let stalled_reader = ActiveReader::spawn(
+            "test-stalled-read",
+            stalled_read,
+            cancel_stalled,
+            1024,
+            Duration::from_secs(5),
+            |_| panic!("cancelled reader must not deliver outcome"),
+        )
+        .expect("spawn stalled reader");
+
+        let (_keep_read, stalled_write) = make_unix_pipe();
+        let mut stalled_writers = vec![
+            ActiveWriter::spawn(
+                "test-stalled-write",
+                stalled_write,
+                vec![0xABu8; 2 * 1024 * 1024],
+                4 * 1024 * 1024,
+                Duration::from_secs(5),
+                || {},
+            )
+            .expect("spawn stalled writer"),
+        ];
+
+        let t0 = crate::time::now();
+        ActiveReader::cancel_and_join_all([stalled_reader]);
+        ActiveWriter::cancel_and_join_all(&mut stalled_writers);
+        assert!(stalled_writers.is_empty());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
 }

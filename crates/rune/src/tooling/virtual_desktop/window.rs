@@ -41,7 +41,7 @@ pub(crate) trait Member {
     /// True after a non-`keep_running` window closed permanently.
     fn finished(&self) -> bool { false }
     fn enable_key_warnings(&mut self) {}
-    fn run_on_ready(&mut self) {}
+    fn run_on_ready(&mut self) -> bool { false }
     fn click_through(&self) -> bool;
     fn on_top(&self) -> bool;
     /// Corner radius in points.

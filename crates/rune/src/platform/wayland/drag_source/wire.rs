@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -20,34 +20,14 @@ use super::icon::PreparedIcon;
 use super::icon::shm::{DragIconSurface, build_icon_surface};
 use super::machine::{self, DragId, Effect, Event, FdId};
 use super::mime::OfferedMime;
-use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
-use crate::platform::wayland::pipe_write::unix::{WriteCancel, write_fd_bounded};
+use super::report_done;
 use crate::drag_out::DragOutcome;
 use crate::platform::wayland::drop::machine::SurfaceId;
-use crate::platform::wayland::pipe::unix::{DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded};
 use crate::platform::wayland::drop::watch::WakePool;
+use crate::platform::wayland::pipe_write::unix::ActiveWriter;
+use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
 
 pub(in crate::platform::wayland) type Done = Box<dyn FnOnce(DragOutcome)>;
-
-fn report(done: Done, outcome: DragOutcome) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done(outcome))).is_err() {
-        eprintln!("rune: drag end callback panicked");
-    }
-}
-
-struct ActiveWriter {
-    cancel: Arc<WriteCancel>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveWriter {
-    fn join(mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
-}
 
 struct LiveSource {
     source: WlDataSource,
@@ -249,15 +229,7 @@ impl DragSourceWire {
                 break;
             };
             if let Some(live) = self.sources.get_mut(&drag_id) {
-                let mut i = 0;
-                while i < live.writers.len() {
-                    if live.writers[i].done.is_done() {
-                        let w = live.writers.swap_remove(i);
-                        w.join();
-                    } else {
-                        i += 1;
-                    }
-                }
+                ActiveWriter::reap_done(&mut live.writers);
             }
             let effects = machine::step(&mut self.state, Event::WriterFinished { drag_id });
             for effect in effects {
@@ -298,17 +270,12 @@ impl DragSourceWire {
         // Drain any remaining sources or pending fds/callbacks defensively.
         self.pending_fds.clear();
         for (_, mut live) in self.sources.drain() {
-            for w in &live.writers {
-                w.cancel.cancel();
-            }
-            for w in live.writers.drain(..) {
-                w.join();
-            }
+            ActiveWriter::cancel_and_join_all(&mut live.writers);
             drop(live.icon);
             live.source.destroy();
         }
         for (_, done) in self.pending_done.drain() {
-            report(done, DragOutcome::Cancelled);
+            report_done(done, DragOutcome::Cancelled);
         }
         let backend = conn.backend();
         if let Some(shm) = self.shm.take() {
@@ -324,44 +291,27 @@ impl DragSourceWire {
             Effect::StartDrag { .. } => {}
             Effect::WritePipe { drag_id, fd_id, payload } => {
                 let Some(fd) = self.pending_fds.remove(&fd_id) else { return };
-                let Some(cancel) = WriteCancel::new() else {
-                    drop(fd);
-                    self.writer_done_tx.send(drag_id).ok();
-                    wakers.wake();
-                    return;
-                };
-                let cancel = Arc::new(cancel);
-                let worker_cancel = cancel.clone();
-                let (done, signal_done) = DoneFlag::new();
                 let done_tx = self.writer_done_tx.clone();
                 let wake_pool = wakers.clone();
-                match std::thread::Builder::new()
-                    .name("rune-wayland-drag-write".into())
-                    .spawn(move || {
-                        let _signal = SignalOnDrop(signal_done);
-                        let _ = write_fd_bounded(
-                            fd,
-                            &payload,
-                            &worker_cancel,
-                            MAX_PIPE_WRITE_BYTES,
-                            PIPE_WRITE_TIMEOUT,
-                        );
+                if let Some(writer) = ActiveWriter::spawn(
+                    "rune-wayland-drag-write",
+                    fd,
+                    payload,
+                    MAX_PIPE_WRITE_BYTES,
+                    PIPE_WRITE_TIMEOUT,
+                    move || {
                         done_tx.send(drag_id).ok();
                         wake_pool.wake();
-                    })
-                {
-                    Ok(thread) => {
-                        if let Some(live) = self.sources.get_mut(&drag_id) {
-                            live.writers.push(ActiveWriter { cancel, done, thread: Some(thread) });
-                        } else {
-                            cancel.cancel();
-                            let _ = join_bounded(thread, &done, THREAD_JOIN_BOUND);
-                        }
+                    },
+                ) {
+                    if let Some(live) = self.sources.get_mut(&drag_id) {
+                        live.writers.push(writer);
+                    } else {
+                        writer.cancel_and_join();
                     }
-                    Err(_) => {
-                        self.writer_done_tx.send(drag_id).ok();
-                        wakers.wake();
-                    }
+                } else {
+                    self.writer_done_tx.send(drag_id).ok();
+                    wakers.wake();
                 }
             }
             Effect::CloseFd { fd_id } => {
@@ -369,29 +319,19 @@ impl DragSourceWire {
             }
             Effect::CancelWriters { drag_id } => {
                 if let Some(live) = self.sources.get_mut(&drag_id) {
-                    for w in &live.writers {
-                        w.cancel.cancel();
-                    }
-                    for w in live.writers.drain(..) {
-                        w.join();
-                    }
+                    ActiveWriter::cancel_and_join_all(&mut live.writers);
                 }
             }
             Effect::DestroySource { drag_id } => {
                 if let Some(mut live) = self.sources.remove(&drag_id) {
-                    for w in &live.writers {
-                        w.cancel.cancel();
-                    }
-                    for w in live.writers.drain(..) {
-                        w.join();
-                    }
+                    ActiveWriter::cancel_and_join_all(&mut live.writers);
                     drop(live.icon);
                     live.source.destroy();
                 }
             }
             Effect::Complete { drag_id, outcome } => {
                 if let Some(done) = self.pending_done.remove(&drag_id) {
-                    report(done, outcome);
+                    report_done(done, outcome);
                 }
             }
             Effect::Flush => {

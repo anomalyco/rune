@@ -33,17 +33,15 @@ use crate::platform::wayland::drag_source::machine::{
     self as src_machine, DragId, Effect as SrcEffect, Event as SrcEvent, FdId,
 };
 use crate::platform::wayland::drag_source::mime::{OfferedMime, dnd_action_mask, offers_from_item};
+use crate::platform::wayland::drag_source::report_done;
 use crate::platform::wayland::drop::machine::{
     self as drop_machine, Effect as DropEffect, Event as DropEvent, MAX_URI_LIST_BYTES, OfferId,
     OfferSet, ReadOutcome, ReadPhase, SelectedAction, State as DropState, SurfaceId, URI_LIST_MIME,
     WindowToken,
 };
-use crate::platform::wayland::pipe::unix::{
-    CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe,
-    read_fd_bounded,
-};
+use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
+use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
-use crate::platform::wayland::pipe_write::unix::{WriteCancel, write_fd_bounded};
 use crate::runtime::Waker;
 use crate::window::FileStep;
 
@@ -68,48 +66,9 @@ impl Dispatch<WlSurface, DragIconSurfaceTag> for State {
     }
 }
 
-fn report_done(done: Done, outcome: DragOutcome) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done(outcome))).is_err() {
-        eprintln!("rune: drag end callback panicked");
-    }
-}
-
 struct ReadReply {
     attempt: Attempt,
     outcome: ReadOutcome,
-}
-
-struct ActiveReader {
-    cancel: Arc<CancelToken>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveReader {
-    fn cancel_and_join(self) {
-        self.cancel.cancel();
-        self.join();
-    }
-
-    fn join(mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
-}
-
-struct ActiveWriter {
-    cancel: Arc<WriteCancel>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveWriter {
-    fn join(mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
 }
 
 struct LiveSource {
@@ -242,34 +201,29 @@ impl DndState {
         self.needs_flush = true;
 
         let cancel = Arc::new(cancel);
-        let worker_cancel = cancel.clone();
-        let (done, signal_done) = DoneFlag::new();
         let reply_tx = self.read_reply_tx.clone();
         let reply_pending = self.reply_pending.clone();
         let wake = self.wake.clone();
-        let timeout = phase.timeout();
-        match std::thread::Builder::new()
-            .name("rune-layer-drop-read".into())
-            .spawn(move || {
-                let _signal = SignalOnDrop(signal_done);
-                if let Some(outcome) = read_fd_bounded(read_fd, &worker_cancel, MAX_URI_LIST_BYTES, timeout)
-                    && reply_tx.send(ReadReply { attempt, outcome }).is_ok()
-                {
+        if let Some(reader) = ActiveReader::spawn(
+            "rune-layer-drop-read",
+            read_fd,
+            cancel,
+            MAX_URI_LIST_BYTES,
+            phase.timeout(),
+            move |outcome| {
+                if reply_tx.send(ReadReply { attempt, outcome }).is_ok() {
                     reply_pending.store(true, Ordering::Release);
                     if let Some(wake) = wake {
                         wake();
                     }
                 }
-            })
-        {
-            Ok(thread) => {
-                self.readers.insert(attempt, ActiveReader { cancel, done, thread: Some(thread) });
-            }
-            Err(_) => {
-                self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error }).ok();
-                self.reply_pending.store(true, Ordering::Release);
-                self.wake();
-            }
+            },
+        ) {
+            self.readers.insert(attempt, reader);
+        } else {
+            self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error }).ok();
+            self.reply_pending.store(true, Ordering::Release);
+            self.wake();
         }
     }
 
@@ -278,50 +232,32 @@ impl DndState {
             SrcEffect::StartDrag { .. } => {}
             SrcEffect::WritePipe { drag_id, fd_id, payload } => {
                 let Some(fd) = self.pending_fds.remove(&fd_id) else { return };
-                let Some(cancel) = WriteCancel::new() else {
-                    drop(fd);
-                    self.writer_done_tx.send(drag_id).ok();
-                    self.reply_pending.store(true, Ordering::Release);
-                    self.wake();
-                    return;
-                };
-                let cancel = Arc::new(cancel);
-                let worker_cancel = cancel.clone();
-                let (done, signal_done) = DoneFlag::new();
                 let done_tx = self.writer_done_tx.clone();
                 let reply_pending = self.reply_pending.clone();
                 let wake = self.wake.clone();
-                match std::thread::Builder::new()
-                    .name("rune-layer-drag-write".into())
-                    .spawn(move || {
-                        let _signal = SignalOnDrop(signal_done);
-                        let _ = write_fd_bounded(
-                            fd,
-                            &payload,
-                            &worker_cancel,
-                            MAX_PIPE_WRITE_BYTES,
-                            PIPE_WRITE_TIMEOUT,
-                        );
+                if let Some(writer) = ActiveWriter::spawn(
+                    "rune-layer-drag-write",
+                    fd,
+                    payload,
+                    MAX_PIPE_WRITE_BYTES,
+                    PIPE_WRITE_TIMEOUT,
+                    move || {
                         done_tx.send(drag_id).ok();
                         reply_pending.store(true, Ordering::Release);
                         if let Some(wake) = wake {
                             wake();
                         }
-                    })
-                {
-                    Ok(thread) => {
-                        if let Some(live) = self.sources.get_mut(&drag_id) {
-                            live.writers.push(ActiveWriter { cancel, done, thread: Some(thread) });
-                        } else {
-                            cancel.cancel();
-                            let _ = join_bounded(thread, &done, THREAD_JOIN_BOUND);
-                        }
+                    },
+                ) {
+                    if let Some(live) = self.sources.get_mut(&drag_id) {
+                        live.writers.push(writer);
+                    } else {
+                        writer.cancel_and_join();
                     }
-                    Err(_) => {
-                        self.writer_done_tx.send(drag_id).ok();
-                        self.reply_pending.store(true, Ordering::Release);
-                        self.wake();
-                    }
+                } else {
+                    self.writer_done_tx.send(drag_id).ok();
+                    self.reply_pending.store(true, Ordering::Release);
+                    self.wake();
                 }
             }
             SrcEffect::CloseFd { fd_id } => {
@@ -329,22 +265,12 @@ impl DndState {
             }
             SrcEffect::CancelWriters { drag_id } => {
                 if let Some(live) = self.sources.get_mut(&drag_id) {
-                    for w in &live.writers {
-                        w.cancel.cancel();
-                    }
-                    for w in live.writers.drain(..) {
-                        w.join();
-                    }
+                    ActiveWriter::cancel_and_join_all(&mut live.writers);
                 }
             }
             SrcEffect::DestroySource { drag_id } => {
                 if let Some(mut live) = self.sources.remove(&drag_id) {
-                    for w in &live.writers {
-                        w.cancel.cancel();
-                    }
-                    for w in live.writers.drain(..) {
-                        w.join();
-                    }
+                    ActiveWriter::cancel_and_join_all(&mut live.writers);
                     drop(live.icon);
                     live.source.destroy();
                 }
@@ -413,12 +339,7 @@ impl DndState {
         }
         self.pending_fds.clear();
         for (_, mut live) in self.sources.drain() {
-            for w in &live.writers {
-                w.cancel.cancel();
-            }
-            for w in live.writers.drain(..) {
-                w.join();
-            }
+            ActiveWriter::cancel_and_join_all(&mut live.writers);
             drop(live.icon);
             live.source.destroy();
         }
@@ -427,13 +348,7 @@ impl DndState {
         }
 
         let _ = drop_machine::step(&mut self.drop_seq, &mut self.drop_state, DropEvent::Gone);
-        let readers: Vec<ActiveReader> = self.readers.drain().map(|(_, r)| r).collect();
-        for reader in &readers {
-            reader.cancel.cancel();
-        }
-        for reader in readers {
-            reader.join();
-        }
+        ActiveReader::cancel_and_join_all(self.readers.drain().map(|(_, r)| r));
         self.foreign_offer = None;
         for _ in self.pending_offers.drain_ids() {}
         for (_, offer) in self.offers.drain() {
@@ -693,15 +608,7 @@ impl LayerSurface {
                 break;
             };
             if let Some(live) = self.state.dnd.sources.get_mut(&drag_id) {
-                let mut i = 0;
-                while i < live.writers.len() {
-                    if live.writers[i].done.is_done() {
-                        let w = live.writers.swap_remove(i);
-                        w.join();
-                    } else {
-                        i += 1;
-                    }
-                }
+                ActiveWriter::reap_done(&mut live.writers);
             }
             let effects = src_machine::step(&mut self.state.dnd.source_state, SrcEvent::WriterFinished { drag_id });
             for effect in effects {

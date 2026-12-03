@@ -360,7 +360,7 @@ impl Default for HubCore {
 
 impl HubCore {
     fn take_errors(&self) -> Vec<MenuError> {
-        std::mem::take(&mut self.state.lock().unwrap().errors)
+        std::mem::take(&mut crate::sync::lock_unpoisoned(&self.state).errors)
     }
 }
 
@@ -379,8 +379,8 @@ impl<S> Hub<S> {
     fn push(&self, item: MenuItem<S>) {
         let mut new_actions = Vec::new();
         let description = item.split(&mut new_actions);
-        let mut state = self.core.state.lock().unwrap();
-        let mut actions = self.actions.lock().unwrap();
+        let mut state = crate::sync::lock_unpoisoned(&self.core.state);
+        let mut actions = crate::sync::lock_unpoisoned(&self.actions);
         if actions.0 != state.clear_gen {
             actions.1.clear();
             actions.0 = state.clear_gen;
@@ -391,9 +391,9 @@ impl<S> Hub<S> {
     }
 
     fn set(&self, descriptions: Vec<Description>, new_actions: Vec<MenuAction<S>>) -> Result<(), MenuError> {
-        let mut state = self.core.state.lock().unwrap();
+        let mut state = crate::sync::lock_unpoisoned(&self.core.state);
         state.check_set(&descriptions)?;
-        let mut actions = self.actions.lock().unwrap();
+        let mut actions = crate::sync::lock_unpoisoned(&self.actions);
         state.descriptions = descriptions;
         *actions = (state.clear_gen, new_actions);
         state.revision.next();
@@ -401,10 +401,10 @@ impl<S> Hub<S> {
     }
 
     fn resolve_action(&self, revision: Attempt, id: &str) -> Option<MenuAction<S>> {
-        let state = self.core.state.lock().unwrap();
+        let state = crate::sync::lock_unpoisoned(&self.core.state);
         if !state.presence.running() || state.revision.current() != revision { return None; }
         let (index, _) = lookup(&state, id).ok()?;
-        let actions = self.actions.lock().unwrap();
+        let actions = crate::sync::lock_unpoisoned(&self.actions);
         (actions.0 == state.clear_gen).then(|| actions.1.get(index).cloned()).flatten()
     }
 }
@@ -569,7 +569,7 @@ pub(crate) fn take_unhandled(key: Option<&crate::KeyEvent>) -> Option<crate::run
 type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
 
 fn enqueue_core(core: &HubCore, dispatch: &dyn Fn(Attempt, String), selector: &str, expected: Option<Attempt>) -> Result<(), MenuError> {
-    let state = core.state.lock().unwrap();
+    let state = crate::sync::lock_unpoisoned(&core.state);
     let revision = state.revision.current();
     if expected.is_some_and(|r| r != revision) { return Ok(()); }
     let (_, id) = lookup(&state, selector)?;

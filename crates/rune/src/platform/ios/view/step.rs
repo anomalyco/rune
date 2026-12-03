@@ -1,0 +1,467 @@
+//! Reentrant event pump, declarative [`Effect`] execution, timer scheduling, and file-dialog
+//! presentation / answer delivery for `RuneView`.
+
+#![allow(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::time::Duration;
+
+use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+
+use crate::file_dialog::DialogOutcome;
+use crate::machine::Attempt;
+use crate::platform::main_queue;
+
+#[cfg(feature = "accessibility")]
+use crate::platform::ios::accessibility::{self, PendingNotification};
+use crate::platform::ios::display_link::WakeSlot;
+use crate::platform::ios::files::{self, SecurityScopedGuard};
+use crate::platform::ios::machine::{self, Effect, Event};
+use crate::platform::ios::pacing;
+use crate::platform::ios::picker::IosPickRequest;
+use crate::platform::ios::text::input as text_input_host;
+use crate::platform::ios::text::session::SessionEffect;
+
+use super::{ViewCell, ViewInner, cell_ptr, lifecycle, retain_live_view, selection, uiview};
+
+fn schedule_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
+    if !slot.is_alive() {
+        return;
+    }
+    let delay = Duration::from_secs_f64(secs.clamp(0.0, 3600.0));
+    main_queue::on_main_after(delay, move || {
+        if let Some(view) = slot.upgrade() {
+            // SAFETY: running on main queue with a strongly retained live `RuneView`.
+            unsafe { step_view_retained(&view, Event::WakeTimer(attempt)) };
+        }
+    });
+}
+
+fn schedule_key_repeat(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
+    if !slot.is_alive() {
+        return;
+    }
+    let delay = Duration::from_secs_f64(secs.clamp(0.0, 60.0));
+    main_queue::on_main_after(delay, move || {
+        if let Some(view) = slot.upgrade() {
+            // SAFETY: running on main queue with a strongly retained live `RuneView`.
+            unsafe { step_view_retained(&view, Event::KeyRepeatTimer(attempt)) };
+        }
+    });
+}
+
+/// Retains `view` across the entire event so dropping the last external owner inside a callback
+/// cannot call `dealloc_view` while `ViewCell` is borrowed.
+pub(super) unsafe fn step_view(view: *mut AnyObject, event: Event) {
+    let Some(keep_alive) = (unsafe { retain_live_view(view) }) else {
+        return;
+    };
+    // SAFETY: `keep_alive` is a strongly retained live `RuneView` on the main thread.
+    unsafe { step_view_retained(&keep_alive, event) };
+    // `keep_alive` drops here after all `ViewCell` borrows inside `step_view_retained` end.
+}
+
+/// Steps a `RuneView` that the caller already holds strongly retained on the main thread.
+pub(in crate::platform::ios) unsafe fn step_view_retained(
+    view: &Retained<AnyObject>,
+    event: Event,
+) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return;
+    }
+    // SAFETY: `cell` stays alive for at least as long as `view` is retained, and `view`
+    // outlives this entire call so `dealloc_view` cannot free `cell` while borrowed.
+    let pending_pick = unsafe { step_view_inner(&**view, &*cell, event) };
+    // Present any pending document picker after releasing both `cell.pump` and `cell.inner`
+    // so UIKit re-entrancy during modal presentation can never double-borrow or block.
+    if let Some((slot, req)) = pending_pick {
+        let id = req.id;
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+        match unsafe { files::present_picker(&**view, slot, req) } {
+            Ok(active) => {
+                if active.is_pending() {
+                    // SAFETY: `cell` remains owned by `view` on the main thread.
+                    if let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() })
+                        && let Some(inner) = guard.as_mut()
+                    {
+                        if inner.state.destroyed {
+                            drop(guard);
+                            active.dismiss_and_cleanup();
+                        } else {
+                            inner.active_picker = Some(active);
+                        }
+                    } else {
+                        active.dismiss_and_cleanup();
+                    }
+                }
+            }
+            Err(outcome) => {
+                // SAFETY: `view` is strongly retained on the main thread and unborrowed.
+                unsafe { deliver_file_dialog_answer(view, id, outcome, Vec::new()) };
+            }
+        }
+    }
+}
+
+/// Delivers a completed or cancelled iOS document picker outcome back to `RuneView`, storing
+/// path-based security-scoped URL guards and waking the runtime so the callback runs next frame.
+pub(in crate::platform::ios) unsafe fn deliver_file_dialog_answer(
+    view: &Retained<AnyObject>,
+    id: u64,
+    outcome: DialogOutcome,
+    path_guards: Vec<SecurityScopedGuard>,
+) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return;
+    }
+    {
+        // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
+            return;
+        };
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        if inner.active_picker.as_ref().is_some_and(|p| p.id == id) {
+            inner.active_picker = None;
+        }
+        for scope in path_guards {
+            let path = scope.path().clone();
+            inner.security_scopes.track(path, scope);
+        }
+        inner.app.answer_file_dialog(id, outcome);
+    }
+    // SAFETY: `view` is strongly retained on the main thread; wake so the callback runs next frame.
+    unsafe { step_view_retained(view, Event::Wake) };
+}
+
+/// Runs final teardown from `dealloc_view` without calling `Retained::retain` on the
+/// deallocating Objective-C object.
+pub(super) unsafe fn step_view_dealloc(view: &AnyObject, cell: &ViewCell) {
+    // SAFETY: `dealloc_view` owns exclusive teardown of `view` before `[super dealloc]`.
+    let _ = unsafe { step_view_inner(view, cell, Event::Destroy) };
+}
+
+unsafe fn step_view_inner(
+    view: &AnyObject,
+    cell: &ViewCell,
+    event: Event,
+) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
+    if matches!(event, Event::Destroy) {
+        // Close the wake gate immediately (even when `Destroy` is deferred behind an active outer
+        // event) so async wakes and notification observers stop firing into teardown.
+        cell.slot.mark_destroying();
+    }
+    #[cfg(feature = "accessibility")]
+    let mut pending_notifications: Vec<PendingNotification> = Vec::new();
+    let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
+    let mut pending_selection_ui = selection::PendingSelectionUi::default();
+    let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
+    cell.pump.dispatch(event, |next_event| {
+        let Ok(mut guard) = cell.inner.try_borrow_mut() else {
+            return;
+        };
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        // SAFETY: `view` is live on the main thread (either strongly retained or inside `dealloc`).
+        #[cfg(feature = "accessibility")]
+        let pick = unsafe {
+            run_event(
+                view,
+                &cell.slot,
+                inner,
+                next_event,
+                &mut pending_text_effects,
+                &mut pending_selection_ui,
+                &mut pending_notifications,
+            )
+        };
+        #[cfg(not(feature = "accessibility"))]
+        let pick = unsafe {
+            run_event(
+                view,
+                &cell.slot,
+                inner,
+                next_event,
+                &mut pending_text_effects,
+                &mut pending_selection_ui,
+            )
+        };
+        if let Some(pick) = pick
+            && pending_pick.is_none()
+        {
+            pending_pick = Some(pick);
+        }
+    });
+    if !pending_selection_ui.is_empty() {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UIEditMenuInteraction` / alert callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            selection::flush_ui(
+                &cell.selection_host,
+                view,
+                &cell.slot,
+                pending_selection_ui,
+                cell.slot.is_alive(),
+            );
+        }
+    }
+    if !pending_text_effects.is_empty() {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so synchronous
+        // UIKit `UITextInput` / `becomeFirstResponder` callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            text_input_host::apply_effects(
+                &cell.text_host,
+                view,
+                &cell.slot,
+                pending_text_effects,
+                cell.slot.is_alive(),
+            );
+        }
+    }
+    #[cfg(feature = "accessibility")]
+    if !pending_notifications.is_empty() && cell.slot.is_alive() {
+        // SAFETY: main thread, and `ViewCell` borrow & event pump have ended so UIKit callbacks cannot re-enter.
+        unsafe { accessibility::post_notifications(pending_notifications) };
+    }
+    if !cell.slot.is_alive() {
+        return None;
+    }
+    pending_pick
+}
+
+unsafe fn run_event(
+    view: &AnyObject,
+    slot: &Arc<WakeSlot>,
+    inner: &mut ViewInner,
+    initial: Event,
+    text_effects: &mut Vec<SessionEffect>,
+    selection_ui: &mut selection::PendingSelectionUi,
+    #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
+) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
+    let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
+    let mut queue = VecDeque::from([initial]);
+    while let Some(ev) = queue.pop_front() {
+        if matches!(ev, Event::Backgrounded) {
+            #[cfg(feature = "accessibility")]
+            inner.a11y.reset_throttle();
+            selection::cancel_all(inner, selection_ui, false);
+        }
+        if matches!(ev, Event::Destroy) {
+            // Clear the wake gate and detach observers and sentinel BEFORE running touch-cancel,
+            // surface-detach, or shutdown callbacks so none can re-enter a tearing-down view.
+            slot.mark_destroying();
+            // SAFETY: main-thread teardown of `NSNotificationCenter` observers and sentinel.
+            unsafe {
+                lifecycle::remove_observers(&mut inner.observers);
+                inner.scroll_top.teardown();
+            }
+        }
+        let effects = machine::step(&mut inner.state, ev);
+        for effect in effects {
+            match effect {
+                Effect::AttachSurface { viewport, scale } => {
+                    // SAFETY: `view` is a live `RuneView` on the main thread.
+                    unsafe { uiview::sync_metal_layer_metrics(view, viewport, scale) };
+                    let layer: *mut AnyObject = unsafe { msg_send![view, layer] };
+                    let wake = inner.waker.clone();
+                    // SAFETY: `layer` is `RuneView`'s live `CAMetalLayer`.
+                    if let Err(err) = unsafe {
+                        inner.app.attach_layer(
+                            layer.cast::<c_void>(),
+                            viewport,
+                            scale,
+                            inner.state.dark,
+                            inner.state.safe_area,
+                            inner.state.keyboard_inset,
+                            wake,
+                        )
+                    } {
+                        eprintln!("rune: iOS CAMetalLayer attach failed: {err}");
+                        queue.push_back(Event::WindowDetached);
+                    } else {
+                        #[cfg(feature = "accessibility")]
+                        if accessibility::is_assistive_running() {
+                            inner.a11y.activate();
+                        }
+                    }
+                }
+                Effect::ResizeSurface { viewport, scale } => {
+                    // SAFETY: `view` is a live `RuneView` on the main thread.
+                    unsafe { uiview::sync_metal_layer_metrics(view, viewport, scale) };
+                    inner.app.resize(viewport, scale);
+                }
+                Effect::DetachSurface => {
+                    selection::cancel_all(inner, selection_ui, false);
+                    let sync = inner.text_sessions.close_all();
+                    if let Some(closed) = sync.closed_target {
+                        inner.app.queue_keyboard_closed(closed);
+                    }
+                    text_effects.extend(sync.effects);
+                    inner.pacer.pause();
+                    let _ = inner.app.take_haptics();
+                    #[cfg(feature = "accessibility")]
+                    inner.a11y.reset_throttle();
+                    inner.app.detach_layer();
+                }
+                Effect::SetDark(dark) => inner.app.set_dark(dark),
+                Effect::SetAccent(accent) => inner.app.set_accent(accent),
+                Effect::SetReduceMotion(reduced) => inner.app.set_reduced_motion(reduced),
+                Effect::SetTextScale(scale) => inner.app.set_text_scale(scale),
+                Effect::SetSafeArea(insets) => inner.app.set_safe_area(insets),
+                Effect::SetKeyboardInset(points) => inner.app.set_keyboard_inset(points),
+                Effect::SetVisible(visible) => inner.app.set_visible(visible),
+                Effect::SetActive(active) => inner.app.set_active(active),
+                Effect::TrimMemory {
+                    all,
+                    memory_warning,
+                } => {
+                    if inner.app.trim_memory(all, memory_warning) && inner.state.can_draw() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
+                Effect::ScrollToTop => {
+                    if inner.app.scroll_to_top() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
+                Effect::WillTerminate => inner.app.will_terminate(),
+                Effect::Touch {
+                    id,
+                    phase,
+                    x,
+                    y,
+                    time_secs,
+                } => {
+                    let now = crate::time::now();
+                    let media_now = pacing::current_media_time();
+                    let arrived = pacing::touch_instant(now, media_now, time_secs);
+                    crate::input::time::record_last(now);
+                    let _input = crate::input::time::scope(Some(arrived));
+                    inner.app.touch(id, phase, x, y, time_secs);
+                }
+                Effect::StartDisplayLink => {
+                    // SAFETY: main-thread display-link control.
+                    unsafe { inner.display_link.set_paused(slot, false) };
+                }
+                Effect::StopDisplayLink => {
+                    inner.pacer.pause();
+                    // SAFETY: main-thread display-link control.
+                    unsafe { inner.display_link.set_paused(slot, true) };
+                }
+                Effect::ScheduleWakeAfter { attempt, secs } => {
+                    schedule_wake_after(Arc::clone(slot), attempt, secs);
+                }
+                Effect::Key {
+                    key,
+                    pressed,
+                    repeat,
+                } => {
+                    if pressed {
+                        selection::hide_edit_menu(inner, selection_ui);
+                    }
+                    inner.app.key(key, pressed, repeat);
+                }
+                Effect::ModifiersChanged {
+                    mods,
+                    modifier_state,
+                } => inner.app.modifiers_changed(mods, modifier_state),
+                Effect::ScheduleKeyRepeat { attempt, secs } => {
+                    schedule_key_repeat(Arc::clone(slot), attempt, secs);
+                }
+                Effect::KeysLost => inner.app.keys_lost(),
+                Effect::DrawFrame { target_timestamp } => {
+                    #[cfg(feature = "accessibility")]
+                    if let Some((rt, name)) = inner.app.runtime_core_mut() {
+                        let _ = inner.a11y.receive(rt, name);
+                    }
+                    let paced = inner.pacer.next_target(
+                        crate::time::now(),
+                        pacing::current_media_time(),
+                        target_timestamp,
+                    );
+                    if let Some(frame) = inner.app.frame_at(paced.target) {
+                        let haptics = inner.app.take_haptics();
+                        // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
+                        unsafe { inner.haptics.flush(view, haptics, frame.drew) };
+                        #[cfg(feature = "accessibility")]
+                        if let Some((rt, _)) = inner.app.runtime_core_mut() {
+                            // SAFETY: `view` is a live `RuneView` on the main thread.
+                            let (notes, wake_after) = unsafe {
+                                inner.a11y.sync_on_frame(view, slot, rt, crate::time::now())
+                            };
+                            notifications.extend(notes);
+                            if let Some((attempt, delay)) = wake_after {
+                                accessibility::schedule_a11y_wake_after(
+                                    Arc::clone(slot),
+                                    attempt,
+                                    delay,
+                                );
+                            }
+                        }
+                        if let Some(snapshot) = inner.app.sample_text_session() {
+                            let sync = inner.text_sessions.sync(snapshot);
+                            if let Some(closed) = sync.closed_target {
+                                inner.app.queue_keyboard_closed(closed);
+                            }
+                            text_effects.extend(sync.effects);
+                        }
+                        selection::sync_after_frame(inner, selection_ui);
+                        if inner.active_picker.is_none()
+                            && pending_pick.is_none()
+                            && let Some(req) = inner.app.take_file_dialog()
+                        {
+                            pending_pick = Some((Arc::clone(slot), req));
+                        }
+                        queue.push_back(Event::FrameDone {
+                            animating: frame.animating,
+                            wake_after_secs: frame.wake_after_secs,
+                        });
+                    } else {
+                        let _ = inner.app.take_haptics();
+                        queue.push_back(Event::FrameDone {
+                            animating: false,
+                            wake_after_secs: None,
+                        });
+                    }
+                }
+                Effect::Shutdown => {
+                    slot.mark_destroying();
+                    selection::cancel_all(inner, selection_ui, true);
+                    let sync = inner.text_sessions.close_all();
+                    if let Some(closed) = sync.closed_target {
+                        inner.app.queue_keyboard_closed(closed);
+                    }
+                    text_effects.extend(sync.effects);
+                    inner.pacer.pause();
+                    let _ = inner.app.take_haptics();
+                    inner.haptics.clear();
+                    #[cfg(feature = "accessibility")]
+                    inner.a11y.deactivate();
+                    pending_pick = None;
+                    if let Some(active) = inner.active_picker.take() {
+                        active.dismiss_and_cleanup();
+                    }
+                    inner.security_scopes.clear();
+                    // SAFETY: main-thread teardown of QuartzCore link, sentinel, and observers.
+                    unsafe {
+                        inner.display_link.invalidate();
+                        inner.scroll_top.teardown();
+                        lifecycle::remove_observers(&mut inner.observers);
+                    }
+                    inner.app.shutdown();
+                }
+            }
+        }
+    }
+    pending_pick
+}

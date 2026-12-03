@@ -426,3 +426,17 @@ fn v3_ask_action_resolves_after_drop_performed_or_cancels_cleanly() {
     assert!(fallback_fx.contains(&Effect::Complete { drag_id: 43, outcome: DragOutcome::Copied }));
     assert_eq!(state, State::Idle);
 }
+
+#[test]
+fn report_done_delivers_outcome_and_catches_callback_panics() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let seen = Rc::new(Cell::new(None));
+    let seen_cb = Rc::clone(&seen);
+    super::report_done(Box::new(move |out| seen_cb.set(Some(out))), DragOutcome::Moved);
+    assert_eq!(seen.get(), Some(DragOutcome::Moved));
+
+    // A panicking user callback must be caught rather than unwinding through Wayland dispatch.
+    super::report_done(Box::new(|_| panic!("user drag callback panic")), DragOutcome::Cancelled);
+}
