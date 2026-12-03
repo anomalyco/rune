@@ -73,7 +73,18 @@ pub(super) fn update_wrap_width(runtime_id: u64, site: u64, width: f32) -> bool 
     })
 }
 
+/// Computes the outer gutter width in points for `line_count` lines in `style` without
+/// formatting or allocating line-number text.
+pub(super) fn gutter_width_for_lines(line_count: usize, style: TextStyle) -> f32 {
+    const EIGHTS: &str = "88888888888888888888";
+    let digits = digit_count(line_count).max(2);
+    let probe = &EIGHTS[..digits.min(EIGHTS.len())];
+    let digits_w = rune::text::measure(probe, &[], style, None).0;
+    (digits_w + 2.0 * GUTTER_PAD_X).ceil()
+}
+
 /// Geometry shared between the line-number gutter and the active-line band behind the editor.
+#[derive(Default)]
 pub(super) struct GutterPlan {
     pub(super) gutter_width: f32,
     pub(super) gutter_text: String,
@@ -83,26 +94,43 @@ pub(super) struct GutterPlan {
 }
 
 impl GutterPlan {
-    /// Computes gutter text, digit width, soft-wrap continuation lines, and active-line bounds.
+    /// Computes gutter text (when `format_numbers` is true), digit width, soft-wrap continuation
+    /// lines, and active-line bounds in a single pass.
     pub(super) fn build(
         display_text: &str,
+        line_count: usize,
         style: TextStyle,
         active_line: usize,
         wrap_width: Option<f32>,
+        format_numbers: bool,
     ) -> GutterPlan {
-        let line_count = display_text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_count = line_count.max(1);
         let active_line = active_line.min(line_count - 1);
         let line_px = style.line_px();
-
-        let digits = digit_count(line_count).max(2);
-        let probe = "8".repeat(digits);
-        let digits_w = rune::text::measure(&probe, &[], style, None).0;
-        let gutter_width = (digits_w + 2.0 * GUTTER_PAD_X).ceil();
 
         let visual_rows = wrap_width
             .filter(|&w| w > 0.0 && w.is_finite())
             .map(|w| visual_rows_per_logical_line(display_text, line_count, style, w));
 
+        if !format_numbers {
+            let (active_y, active_h) = match visual_rows.as_deref() {
+                Some(rows) => {
+                    let before: usize = rows[..active_line].iter().sum();
+                    (before as f32 * line_px, rows[active_line] as f32 * line_px)
+                }
+                None => (active_line as f32 * line_px, line_px),
+            };
+            return GutterPlan {
+                gutter_width: 0.0,
+                gutter_text: String::new(),
+                active_num_range: 0..0,
+                active_y,
+                active_h,
+            };
+        }
+
+        let digits = digit_count(line_count).max(2);
+        let gutter_width = gutter_width_for_lines(line_count, style);
         let mut gutter_text = String::with_capacity(line_count * (digits + 1));
         let mut active_num_range = 0..0;
         let mut visual_row = 0usize;

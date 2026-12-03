@@ -666,3 +666,117 @@ fn user_on_key_runs_before_builtin_code_keys() {
     assert_eq!(rt.state.intercepted, 1);
     assert_eq!(rt.state.code.text, "abc");
 }
+
+#[test]
+fn highlight_key_is_builder_order_independent_for_syntax_and_span_highlighters() {
+    fn make_syntax_hl(mode: bool) -> crate::syntax::Highlighter {
+        crate::syntax::Highlighter::new(move |_lang, code| {
+            let kind = if mode { Syntax::Keyword } else { Syntax::String };
+            vec![(0..code.len(), Paint::Kind(kind))]
+        })
+    }
+    fn make_span_hl(color: Color) -> impl Fn(&str) -> Vec<Span> {
+        move |code| vec![Span::new(0, code.len()).color(color)]
+    }
+
+    let k = Kit::neutral(true);
+    let theme = crate::syntax::SyntaxTheme::from_kit(&k);
+    let edit = TextEdit::new("let x = 1;");
+
+    // `.highlight_key(k).highlighter(h)` must NOT drop `k` across same-closure-type highlighters.
+    let ed_kw = CodeEditor::new(&edit)
+        .language("rust")
+        .highlight_key("kw")
+        .highlighter(make_syntax_hl(true));
+    let ed_str = CodeEditor::new(&edit)
+        .language("rust")
+        .highlight_key("str")
+        .highlighter(make_syntax_hl(false));
+    let spans_kw = highlight::resolve_spans(
+        ed_kw.highlighter.as_ref(),
+        ed_kw.highlight_key,
+        ed_kw.language.as_deref(),
+        &theme,
+        &edit.text,
+    );
+    let spans_str = highlight::resolve_spans(
+        ed_str.highlighter.as_ref(),
+        ed_str.highlight_key,
+        ed_str.language.as_deref(),
+        &theme,
+        &edit.text,
+    );
+    assert_eq!(spans_kw[0].color, Some(theme.color(Syntax::Keyword)));
+    assert_eq!(spans_str[0].color, Some(theme.color(Syntax::String)));
+
+    // Same for `.highlight_key(k).highlight_spans(f)` vs `.highlight_spans(f).highlight_key(k)`.
+    let red = Color::p3(1.0, 0.0, 0.0);
+    let blue = Color::p3(0.0, 0.0, 1.0);
+    let ed_red = CodeEditor::new(&edit).highlight_key(1u32).highlight_spans(make_span_hl(red));
+    let ed_blue = CodeEditor::new(&edit).highlight_key(2u32).highlight_spans(make_span_hl(blue));
+    let s_red = highlight::resolve_spans(ed_red.highlighter.as_ref(), ed_red.highlight_key, None, &theme, &edit.text);
+    let s_blue = highlight::resolve_spans(ed_blue.highlighter.as_ref(), ed_blue.highlight_key, None, &theme, &edit.text);
+    assert_eq!(s_red[0].color, Some(red));
+    assert_eq!(s_blue[0].color, Some(blue));
+}
+
+#[test]
+fn plain_display_borrows_zero_copy_and_active_line_tracks_concealed_and_preedit_lines() {
+    let mut plain = TextEdit::new("fn a() {}\nfn b() {}");
+    plain.set_caret(10);
+    let (disp, caret) = view::display_text_and_caret(&plain);
+    assert!(matches!(disp, std::borrow::Cow::Borrowed(_)), "plain buffer must borrow zero-copy");
+    assert_eq!(disp.as_ptr(), plain.text.as_ptr());
+    assert_eq!(caret, 10);
+
+    // Conceal model lines 1..=2 ("hidden1\nhidden2\n"): caret on model line 3 ("visible")
+    // must highlight display line 1, not model line 3.
+    struct S {
+        code: TextEdit,
+    }
+    fn build_view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        CodeEditor::new(&s.code)
+            .width(Some(300.0))
+            .on_edit(|s: &mut S| &mut s.code)
+            .build(&k)
+    }
+
+    let mut folded = TextEdit::new("top\nhidden1\nhidden2\nvisible");
+    let hide_start = folded.text.find("hidden1").unwrap();
+    let vis_start = folded.text.find("visible").unwrap();
+    folded.set_concealed([hide_start..vis_start]);
+    folded.set_caret(vis_start + 2);
+
+    let k = Kit::neutral(true);
+    let line_px = k.ty.mono.line_px();
+    let mut rt = Runtime::new(S { code: folded }, build_view, (340.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(find_text(&rt, "gutter-numbers"), "1\n2");
+    let pane_y = find(&rt, "code-pane").unwrap().rect[1];
+    let active_y = find(&rt, "active-line").unwrap().rect[1];
+    assert!((active_y - (pane_y + PAD_Y + line_px)).abs() < 0.5, "active_y={active_y}, expected {}", pane_y + PAD_Y + line_px);
+
+    // Multi-line IME preedit advances active display line to the preedit cursor line.
+    focus_input(&mut rt);
+    rt.update(|s, _| {
+        s.code.clear_concealed();
+        s.code.replace_text("first\nlast");
+        s.code.set_caret(5);
+    });
+    rt.frame(0.0);
+    rt.ime(rune::Ime::Preedit("\ninserted".into(), Some((9, 9)), Vec::new()));
+    rt.frame(0.0);
+    assert_eq!(find_text(&rt, "gutter-numbers"), "1\n2\n3");
+    let active_ime_y = find(&rt, "active-line").unwrap().rect[1];
+    assert!((active_ime_y - (pane_y + PAD_Y + line_px)).abs() < 0.5);
+
+    // GutterPlan with format_numbers=false skips string formatting while matching active geometry.
+    let style = k.ty.mono;
+    let p_num = gutter::GutterPlan::build("a\nb\nc", 3, style, 2, None, true);
+    let p_no_num = gutter::GutterPlan::build("a\nb\nc", 3, style, 2, None, false);
+    assert!(p_no_num.gutter_text.is_empty());
+    assert_eq!(p_no_num.active_y, p_num.active_y);
+    assert_eq!(p_no_num.active_h, p_num.active_h);
+    assert_eq!(gutter::gutter_width_for_lines(3, style), p_num.gutter_width);
+}

@@ -1,7 +1,10 @@
 //! Background work off the UI thread and the [`Completer`] handle that resolves a JS Promise on the next poll.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rune::Waker;
 
@@ -21,16 +24,18 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub(crate) fn set_waker(&self, waker: Waker) {
-        if let Ok(mut w) = self.waker.lock() {
-            *w = Some(waker);
-        }
+        let prev = {
+            let mut w = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+            w.replace(waker)
+        };
+        drop(prev);
     }
 
     /// Requests a frame so the next [`Script::poll`](crate::Script::poll) runs.
     pub(crate) fn wake(&self) {
-        let waker = self.waker.lock().ok().and_then(|w| w.clone());
+        let waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(waker) = waker {
-            waker();
+            let _ = catch_unwind(AssertUnwindSafe(|| waker()));
         }
     }
 
@@ -44,10 +49,8 @@ impl Shared {
     }
 
     pub(crate) fn take_completions(&self) -> Vec<Completion> {
-        self.completions
-            .lock()
-            .map(|mut c| std::mem::take(&mut *c))
-            .unwrap_or_default()
+        let mut c = self.completions.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *c)
     }
 
     pub(crate) fn job(self: &Arc<Self>) -> Completer {
@@ -83,9 +86,11 @@ impl Completer {
         if std::mem::replace(&mut self.done, true) {
             return;
         }
-        if let Ok(mut c) = self.shared.completions.lock() {
-            c.push((self.id, outcome));
-        }
+        self.shared
+            .completions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.id, outcome));
         self.shared.mark();
         self.shared.wake();
     }
@@ -97,44 +102,87 @@ impl Drop for Completer {
     }
 }
 
-/// Runs `job` off the UI thread (natively) or via `rune::task::spawn` (on wasm32).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WORKERS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+type Job = Box<dyn FnOnce() + Send>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static WORKERS: Mutex<(VecDeque<Job>, usize)> = Mutex::new((VecDeque::new(), 0));
+
+/// Runs `job` off the UI thread on Rune's shared task pool (at most 4 concurrent workers, retiring
+/// cleanly when idle, with panics isolated per job).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_blocking(job: impl FnOnce() + Send + 'static) {
-    use std::sync::OnceLock;
-    use std::sync::mpsc::{Sender, channel};
+    let mut q = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
+    q.0.push_back(Box::new(job));
+    if q.1 >= MAX_WORKERS {
+        return;
+    }
+    q.1 += 1;
+    drop(q);
+    if rune::task::spawn("rune-psychoscript-worker", drain_jobs).is_err() {
+        let stale = {
+            let mut q = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
+            q.1 -= 1;
+            if q.1 == 0 { q.0.pop_back() } else { None }
+        };
+        drop(stale);
+    }
+}
 
-    type Job = Box<dyn FnOnce() + Send>;
-    static POOL: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        let (tx, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..4 {
-            let rx = rx.clone();
-            let spawned = std::thread::Builder::new()
-                .name(format!("rune-js-worker-{i}"))
-                .spawn(move || {
-                    loop {
-                        let job = rx.lock().ok().and_then(|r| r.recv().ok());
-                        match job {
-                            Some(job) => job(),
-                            None => break,
-                        }
-                    }
-                });
-            if spawned.is_err() {
-                break;
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_jobs() {
+    struct WorkerGuard {
+        active: bool,
+    }
+
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            let respawn = {
+                let mut q = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
+                if q.0.is_empty() {
+                    q.1 -= 1;
+                    false
+                } else {
+                    true
+                }
+            };
+            if respawn && rune::task::spawn("rune-psychoscript-worker", drain_jobs).is_err() {
+                let mut q = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
+                q.1 -= 1;
             }
         }
-        Mutex::new(tx)
-    });
-    let sent = pool.lock().map(|tx| tx.send(Box::new(job)));
-    if let Ok(Err(failed)) = sent {
-        (failed.0)();
+    }
+
+    let mut guard = WorkerGuard { active: true };
+    loop {
+        let job = {
+            let mut q = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(job) = q.0.pop_front() else {
+                q.1 -= 1;
+                guard.active = false;
+                return;
+            };
+            job
+        };
+        let _ = catch_unwind(AssertUnwindSafe(job));
     }
 }
 
 /// Runs `job` on wasm32 via `rune::task::spawn`.
 #[cfg(target_arch = "wasm32")]
 pub fn spawn_blocking(job: impl FnOnce() + Send + 'static) {
-    rune::task::spawn("rune-js-worker", job).ok();
+    rune::task::spawn("rune-psychoscript-worker", move || {
+        let _ = catch_unwind(AssertUnwindSafe(job));
+    })
+    .ok();
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "workers_tests.rs"]
+mod tests;

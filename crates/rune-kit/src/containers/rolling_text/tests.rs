@@ -249,3 +249,16 @@ fn digits_keep_their_order_in_a_right_to_left_window() {
     cells.sort_by(|a, b| a.1.total_cmp(&b.1));
     assert_eq!(cells.into_iter().map(|c| c.0).collect::<String>(), "12");
 }
+
+#[test]
+fn magnitude_trend_compares_padded_fractions_and_grouped_integers_accurately() {
+    let mag = |s: &str| tokens::split(s).numbers.into_iter().next().unwrap();
+    assert_eq!(mag("1.2").trend(&mag("1.5")), 1);
+    assert_eq!(mag("1.5").trend(&mag("1.2")), -1);
+    assert_eq!(mag("1.2").trend(&mag("1.20")), 0);
+    assert_eq!(mag("1.20").trend(&mag("1.2")), 0);
+    assert_eq!(mag("1.2").trend(&mag("1.25")), 1);
+    assert_eq!(mag("1.25").trend(&mag("1.2")), -1);
+    assert_eq!(mag("$1,234.50").trend(&mag("$1,234.501")), 1);
+    assert_eq!(mag("$1,234.501").trend(&mag("$1,234.5")), -1);
+}

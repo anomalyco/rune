@@ -132,14 +132,19 @@ fn nice(raw: f32) -> f32 {
 
 /// The value axis's ends and ticks: `range` as given, or the data's (taking in zero) rounded out.
 pub(crate) fn scale(range: Option<[f32; 2]>, series: &[Series]) -> ([f32; 2], Vec<f32>) {
-    let [lo, hi] = range.unwrap_or_else(|| {
-        let (lo, hi) = series.iter().flat_map(|s| &s.values).fold((0.0f32, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
-        let hi = if hi - lo < 1e-9 { lo + 1.0 } else { hi };
-        let step = nice((hi - lo) / 5.0);
-        [(lo / step).floor() * step, (hi / step).ceil() * step]
-    });
-    let step = nice((hi - lo) / 5.0);
-    let first = (lo / step).ceil();
+    let (lo, hi, step) = match range {
+        Some([lo, hi]) => (lo, hi, nice((hi - lo) / 5.0)),
+        None => {
+            let (lo, hi) = series
+                .iter()
+                .flat_map(|s| &s.values)
+                .fold((0.0f32, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+            let hi = if hi - lo < 1e-9 { lo + 1.0 } else { hi };
+            let step = nice((hi - lo) / 5.0);
+            ((lo / step).floor() * step, (hi / step).ceil() * step, step)
+        }
+    };
+    let first = (lo / step - 1e-3).ceil();
     let ticks = (0..12)
         .map(|k| (first + k as f32) * step)
         .take_while(|t| *t <= hi + step * 1e-3)

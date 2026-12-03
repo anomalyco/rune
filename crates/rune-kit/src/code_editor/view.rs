@@ -1,18 +1,42 @@
 //! Element tree construction and handler wiring for [`super::CodeEditor`].
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{El, MotionIntent, ScrollSpec, Span, Spring, TextHighlight, col, el, row};
+use rune::{El, MotionIntent, ScrollSpec, Span, Spring, TextEdit, TextHighlight, col, el, row};
 
 use super::bind::KeyFn;
 use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
-use super::gutter::{GutterPlan, build_gutter, cached_wrap_width, update_wrap_width};
+use super::gutter::{
+    GutterPlan, build_gutter, cached_wrap_width, gutter_width_for_lines, update_wrap_width,
+};
 use super::highlight::resolve_spans;
 use super::{CodeEditor, EditorScrollBar, PAD_X, PAD_Y};
 use crate::controls::text_input::{editor_input, field_shell, name_field};
 use crate::syntax::{SyntaxTheme, hash_of};
 use crate::{Kit, ScrollBar, ScrollBarStyle, State};
+
+/// Borrows `edit.text` zero-copy when no display transforms, IME preedit, or secure masking are
+/// active, and computes the caret's byte offset in the resulting display text.
+pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
+    if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
+        return (Cow::Borrowed(&edit.text), edit.focus.min(edit.text.len()));
+    }
+    let (owned, pre_range) = edit.display();
+    let caret = match pre_range {
+        Some((pre_start, pre_end)) => {
+            let rel = edit
+                .preedit()
+                .and_then(|(_, cursor)| cursor.map(|(_, b)| b))
+                .unwrap_or(pre_end - pre_start)
+                .min(pre_end - pre_start);
+            (pre_start + rel).min(owned.len())
+        }
+        None => edit.display_index(edit.focus).min(owned.len()),
+    };
+    (Cow::Owned(owned), caret)
+}
 
 impl CodeEditor {
     /// Builds the code editor element tree using tokens from `k`.
@@ -25,13 +49,10 @@ impl CodeEditor {
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { c.text_faint };
 
-        // Active line and display text for gutter alignment.
         let mut edit = self.edit;
         edit.sync_invariants();
-        let (display_text, _) = edit.display();
-        let active_line = edit.line_of_byte(edit.focus);
 
-        // Compute wrap width for soft-wrap gutter alignment when wrapping is enabled.
+        // Compute wrap width and gutter/active-line plan only when needed.
         let site_key = hash_of((
             self.site.file(),
             self.site.line(),
@@ -39,25 +60,44 @@ impl CodeEditor {
             self.label.as_deref(),
             self.language.as_deref(),
         ));
-        let estimated_gutter = if self.line_numbers {
-            GutterPlan::build(&display_text, style, active_line, None).gutter_width
-        } else {
-            0.0
-        };
         let runtime_id = rune::current_runtime_id();
-        let wrap_width = if self.wrap {
-            cached_wrap_width(runtime_id, site_key).or_else(|| {
-                self.width.map(|w| (w - estimated_gutter - 2.0 * PAD_X).max(1.0))
-            })
+        let show_active_line = self.highlight_active_line && !disabled;
+        let plan = if self.line_numbers || show_active_line {
+            let (display_text, display_caret) = display_text_and_caret(&edit);
+            let bytes = display_text.as_bytes();
+            let caret_clamped = display_caret.min(bytes.len());
+            let active_line = bytes[..caret_clamped].iter().filter(|&&b| b == b'\n').count();
+            let tail_newlines = bytes[caret_clamped..].iter().filter(|&&b| b == b'\n').count();
+            let line_count = active_line + tail_newlines + 1;
+            let wrap_width = if self.wrap {
+                cached_wrap_width(runtime_id, site_key).or_else(|| {
+                    let estimated_gutter = if self.line_numbers {
+                        gutter_width_for_lines(line_count, style)
+                    } else {
+                        0.0
+                    };
+                    self.width.map(|w| (w - estimated_gutter - 2.0 * PAD_X).max(1.0))
+                })
+            } else {
+                None
+            };
+            GutterPlan::build(
+                &display_text,
+                line_count,
+                style,
+                active_line,
+                wrap_width,
+                self.line_numbers,
+            )
         } else {
-            None
+            GutterPlan::default()
         };
-        let plan = GutterPlan::build(&display_text, style, active_line, wrap_width);
 
         // Syntax highlighting spans (cached per revision) + user spans.
         let theme = self.syntax_theme.unwrap_or_else(|| SyntaxTheme::from_kit(k));
         let syntax_spans = resolve_spans(
             self.highlighter.as_ref(),
+            self.highlight_key,
             self.language.as_deref(),
             &theme,
             &edit.text,

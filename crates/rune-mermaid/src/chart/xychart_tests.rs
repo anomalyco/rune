@@ -38,6 +38,19 @@ fn the_value_axis_rounds_out_and_takes_in_zero() {
     let ([lo, hi], ticks) = scale(None, &series(&[-12.0, 30.0]));
     assert!(lo <= -12.0 && hi >= 30.0 && ticks.contains(&0.0));
     assert_eq!(scale(Some([4000.0, 11000.0]), &series(&[5000.0])).1.first(), Some(&4000.0));
+
+    // Data spanning -0.1..=4.9 snaps outward by step=1.0 to [-1.0, 5.0] without recomputing step=2.0,
+    // keeping ticks aligned to both endpoints and zero.
+    assert_eq!(
+        scale(None, &series(&[-0.1, 4.9])),
+        ([-1.0, 5.0], vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+    );
+
+    // Decimal lower bound `0.6` with `step = 0.2` (`0.6f32 / 0.2f32 == 3.0000002`) keeps its boundary tick.
+    let ([lo_d, hi_d], ticks_d) = scale(Some([0.6, 1.4]), &series(&[1.0]));
+    assert_eq!([lo_d, hi_d], [0.6, 1.4]);
+    assert!((ticks_d[0] - 0.6).abs() < 1e-5, "ticks_d={ticks_d:?}");
+    assert!((ticks_d.last().copied().unwrap() - 1.4).abs() < 1e-5, "ticks_d={ticks_d:?}");
 }
 
 #[test]

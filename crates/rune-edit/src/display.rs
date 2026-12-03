@@ -4,6 +4,29 @@
 use super::*;
 use rune_text::Span;
 
+struct LineCursor<'a> {
+    bytes: &'a [u8],
+    byte: usize,
+    line: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { bytes: text.as_bytes(), byte: 0, line: 0 }
+    }
+
+    fn line_of_byte(&mut self, byte: usize) -> usize {
+        let target = byte.min(self.bytes.len());
+        if target >= self.byte {
+            self.line += count_newlines(&self.bytes[self.byte..target]);
+        } else {
+            self.line = count_newlines(&self.bytes[..target]);
+        }
+        self.byte = target;
+        self.line
+    }
+}
+
 impl TextEdit {
     /// Map a model byte range `start..end` (in `self.text`) onto `self.display().0` byte ranges,
     /// shifting or splitting around any active IME `preedit` splice.
@@ -68,7 +91,8 @@ impl TextEdit {
         } else {
             &self.text
         };
-        let display_blocks = self.display_blocks(disp_text);
+        let map = self.display_map();
+        let display_blocks = self.display_blocks(disp_text, &map);
         let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
         let push_block_span = |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
             if start >= end {
@@ -179,14 +203,14 @@ impl TextEdit {
         // Emit non-link marks (including `Mark::Color`) before `Mark::Link` so link colour
         // and underline always win over an overlapping `Mark::Color`.
         for m in self.marks.iter().filter(|m| !matches!(m.mark, Mark::Link(_))) {
-            for (ds, de) in self.map_range_to_display(m.start, m.end) {
+            Self::for_each_display_range(&self.text, &map, m.start, m.end, |ds, de| {
                 push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links);
-            }
+            });
         }
         for m in self.marks.iter().filter(|m| matches!(m.mark, Mark::Link(_))) {
-            for (ds, de) in self.map_range_to_display(m.start, m.end) {
+            Self::for_each_display_range(&self.text, &map, m.start, m.end, |ds, de| {
                 push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links);
-            }
+            });
         }
 
         // If IME preedit is active, style the preedit range with `self.active_marks()` (which
@@ -208,6 +232,30 @@ impl TextEdit {
         (spans, strikes, links, display_blocks)
     }
 
+    fn for_each_display_range(
+        text: &str,
+        map: &DisplayMap,
+        start: usize,
+        end: usize,
+        mut emit: impl FnMut(u32, u32),
+    ) {
+        if start >= end {
+            return;
+        }
+        let s = Self::clamp_char_boundary(text, start);
+        let e = Self::clamp_char_boundary(text, end);
+        if s >= e {
+            return;
+        }
+        if map.is_identity() {
+            emit(s as u32, e as u32);
+        } else {
+            for (ds, de) in map.map_range(s, e) {
+                emit(ds, de);
+            }
+        }
+    }
+
     /// Each [`Mark::Pill`]'s byte range in `self.display().0`, with its id.
     #[doc(hidden)]
     pub fn display_pills(&self) -> Vec<(u32, u32, &str)> {
@@ -227,35 +275,42 @@ impl TextEdit {
                 })
                 .collect();
         }
+        let map = self.display_map();
+        let t = &self.text;
         self.marks
             .iter()
             .filter_map(|m| {
                 let id = m.mark.pill_id()?;
-                match self.map_range_to_display(m.start, m.end)[..] {
-                    [(s, e)] if (e - s) as usize == m.end - m.start => Some((s, e, id)),
+                let s = Self::clamp_char_boundary(t, m.start);
+                let e = Self::clamp_char_boundary(t, m.end);
+                if s >= e {
+                    return None;
+                }
+                match map.map_range(s, e)[..] {
+                    [(ds, de)] if (de - ds) as usize == m.end - m.start => Some((ds, de, id)),
                     _ => None,
                 }
             })
             .collect()
     }
 
-    fn display_blocks(&self, disp_text: &str) -> Vec<Block> {
+    fn display_blocks(&self, disp_text: &str, map: &DisplayMap) -> Vec<Block> {
         let line_count = 1 + count_newlines(disp_text.as_bytes());
         if self.blocks.is_empty() {
             return vec![Block::Paragraph; line_count];
         }
         if self.has_display_transforms() {
-            let map = self.display_map();
             let mut out = Vec::with_capacity(line_count);
             let mut line_start = 0usize;
+            let mut cursor = LineCursor::new(&self.text);
             for (i, b) in disp_text.bytes().enumerate() {
                 if b == b'\n' {
-                    let ml = self.line_of_byte(map.display_to_model(line_start));
+                    let ml = cursor.line_of_byte(map.display_to_model(line_start));
                     out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
                     line_start = i + 1;
                 }
             }
-            let ml = self.line_of_byte(map.display_to_model(line_start));
+            let ml = cursor.line_of_byte(map.display_to_model(line_start));
             out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
             return out;
         }
@@ -285,10 +340,11 @@ impl TextEdit {
         let map = self.display_map();
         let mut out = Vec::new();
         let mut line_idx = 0u32;
+        let mut cursor = LineCursor::new(&self.text);
         for (i, b) in disp_text.bytes().enumerate() {
             if b == b'\n' {
                 line_idx += 1;
-                let ml = self.line_of_byte(map.display_to_model(i + 1)) as u32;
+                let ml = cursor.line_of_byte(map.display_to_model(i + 1)) as u32;
                 if self.soft_breaks.binary_search(&ml).is_ok() {
                     out.push(line_idx);
                 }

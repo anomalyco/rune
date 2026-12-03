@@ -10,6 +10,7 @@
 //! - [`AudioInputStream::open_silent`] and [`AudioInputStream::open_synthetic`] for deterministic
 //!   headless and CI testing without microphone hardware.
 
+mod devices;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -33,9 +34,13 @@ use super::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
 use crate::lock::lock;
 use crate::recorder::{Level, Meter};
 use crate::video::WakerSlot;
+pub use devices::{AudioInputDevice, list_audio_input_devices};
+#[cfg(test)]
+use devices::normalize_input_devices;
+use devices::clean_device_string;
 use ring::{DEFAULT_INPUT_BUFFER_SAMPLES, MAX_INPUT_BUFFER_SAMPLES, SampleRing, chunk_rms_peak};
-use std::collections::HashMap;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -48,156 +53,6 @@ pub(crate) const DEFAULT_INPUT_CHANNELS: u16 = 1;
 /// Callback invoked whenever a chunk of live interleaved `f32` PCM samples arrives on an
 /// [`AudioInputStream`].
 pub type AudioInputCallback = Arc<dyn Fn(&[f32]) + Send + Sync>;
-
-/// Description of an available audio input (microphone) device.
-///
-/// ```
-/// use rune_media::AudioInputDevice;
-///
-/// let dev = AudioInputDevice::new("mic-1", "USB Microphone", true, 1, 48_000);
-/// assert_eq!(dev.id(), "mic-1");
-/// assert_eq!(dev.name(), "USB Microphone");
-/// assert!(dev.is_default());
-/// assert_eq!(dev.channels(), 1);
-/// assert_eq!(dev.sample_rate(), 48_000);
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct AudioInputDevice {
-    /// Stable platform device identifier suitable for [`AudioInputConfig::device_id`] and
-    /// [`Recorder::device_id`](crate::Recorder::device_id).
-    pub id: String,
-    /// Human-readable display name shown in device pickers.
-    pub name: String,
-    /// Whether this device is currently the system default input.
-    pub is_default: bool,
-    /// Preferred or native input channel count (`1..=8`).
-    pub channels: u16,
-    /// Preferred or native sample rate in Hz (`8_000..=192_000`).
-    pub sample_rate: u32,
-}
-
-impl AudioInputDevice {
-    /// Constructs a normalized [`AudioInputDevice`] descriptor.
-    pub fn new(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        is_default: bool,
-        channels: u16,
-        sample_rate: u32,
-    ) -> Self {
-        let id = clean_device_string(&id.into());
-        let cleaned_name = clean_device_string(&name.into());
-        let name = if cleaned_name.is_empty() { id.clone() } else { cleaned_name };
-        let channels = normalize_channels(channels);
-        let sample_rate = normalize_sample_rate(sample_rate);
-        Self { id, name, is_default, channels, sample_rate }
-    }
-
-    /// Stable platform device identifier.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Human-readable device display name.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Whether this device is the system default input.
-    pub fn is_default(&self) -> bool {
-        self.is_default
-    }
-
-    /// Native or preferred channel count.
-    pub fn channels(&self) -> u16 {
-        self.channels
-    }
-
-    /// Native or preferred sample rate in Hz.
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-}
-
-/// Lists active audio input (microphone) devices reported by the operating system.
-///
-/// Returns an empty list on web (`wasm32`), unsupported platforms, or headless hosts with no
-/// active audio capture hardware. Devices are normalized and sorted with the default input first.
-pub fn list_audio_input_devices() -> Vec<AudioInputDevice> {
-    normalize_input_devices(platform::list_devices())
-}
-
-/// Normalizes, deduplicates, and deterministically sorts raw platform device descriptors.
-pub(crate) fn normalize_input_devices(raw: Vec<AudioInputDevice>) -> Vec<AudioInputDevice> {
-    let mut by_id: HashMap<String, usize> = HashMap::new();
-    let mut out: Vec<AudioInputDevice> = Vec::with_capacity(raw.len());
-
-    for item in raw {
-        let normalized = AudioInputDevice::new(
-            item.id,
-            item.name,
-            item.is_default,
-            item.channels,
-            item.sample_rate,
-        );
-        if normalized.id.is_empty() {
-            continue;
-        }
-        if let Some(&idx) = by_id.get(&normalized.id) {
-            if normalized.is_default {
-                out[idx].is_default = true;
-            }
-            if out[idx].name == out[idx].id && normalized.name != normalized.id {
-                out[idx].name = normalized.name;
-            }
-        } else {
-            let idx = out.len();
-            by_id.insert(normalized.id.clone(), idx);
-            out.push(normalized);
-        }
-    }
-
-    // Ensure at most one device is marked as default.
-    let mut seen_default = false;
-    for dev in &mut out {
-        if dev.is_default {
-            if seen_default {
-                dev.is_default = false;
-            } else {
-                seen_default = true;
-            }
-        }
-    }
-
-    out.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    out
-}
-
-fn clean_device_string(raw: &str) -> String {
-    raw.chars().filter(|&c| c != '\0').collect::<String>().trim().to_owned()
-}
-
-fn normalize_channels(channels: u16) -> u16 {
-    if channels == 0 {
-        DEFAULT_INPUT_CHANNELS
-    } else {
-        channels.clamp(MIN_CHANNELS, MAX_CHANNELS)
-    }
-}
-
-fn normalize_sample_rate(sample_rate: u32) -> u32 {
-    if sample_rate == 0 {
-        DEFAULT_INPUT_SAMPLE_RATE
-    } else {
-        sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE)
-    }
-}
 
 /// Error returned when opening an [`AudioInputStream`] fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +96,29 @@ pub enum AudioInputState {
     DeviceLost(String),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BufferSizing {
+    Samples(usize),
+    Duration(Duration),
+}
+
+impl BufferSizing {
+    fn resolve(self, sample_rate: u32, channels: u16) -> usize {
+        match self {
+            Self::Samples(samples) => samples.min(MAX_INPUT_BUFFER_SAMPLES),
+            Self::Duration(duration) => {
+                let frames = duration
+                    .as_nanos()
+                    .saturating_mul(u128::from(sample_rate.max(1)))
+                    / 1_000_000_000;
+                frames
+                    .saturating_mul(u128::from(channels.max(1)))
+                    .clamp(1, MAX_INPUT_BUFFER_SAMPLES as u128) as usize
+            }
+        }
+    }
+}
+
 /// Configuration builder for opening an [`AudioInputStream`].
 ///
 /// Defaults to 48 kHz mono with a 24 000-sample (~0.5 s) bounded drop-oldest ring buffer on the
@@ -250,7 +128,7 @@ pub struct AudioInputConfig {
     device_id: Option<String>,
     sample_rate: u32,
     channels: u16,
-    buffer_capacity_samples: usize,
+    buffer_sizing: BufferSizing,
     callback: Option<AudioInputCallback>,
     waker: Option<rune_core::Waker>,
 }
@@ -263,11 +141,12 @@ impl Default for AudioInputConfig {
 
 impl fmt::Debug for AudioInputConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let resolved_samples = self.buffer_sizing.resolve(self.sample_rate, self.channels);
         f.debug_struct("AudioInputConfig")
             .field("device_id", &self.device_id)
             .field("sample_rate", &self.sample_rate)
             .field("channels", &self.channels)
-            .field("buffer_capacity_samples", &self.buffer_capacity_samples)
+            .field("buffer_capacity_samples", &resolved_samples)
             .field("callback", &self.callback.is_some())
             .field("waker", &self.waker.is_some())
             .finish()
@@ -282,7 +161,7 @@ impl AudioInputConfig {
             device_id: None,
             sample_rate,
             channels,
-            buffer_capacity_samples: DEFAULT_INPUT_BUFFER_SAMPLES,
+            buffer_sizing: BufferSizing::Samples(DEFAULT_INPUT_BUFFER_SAMPLES),
             callback: None,
             waker: None,
         }
@@ -311,15 +190,14 @@ impl AudioInputConfig {
     /// Sets the bounded ring-buffer capacity in `f32` samples (clamped to `channels..=1_048_576`,
     /// rounded to whole frames).
     pub fn buffer_capacity_samples(mut self, samples: usize) -> Self {
-        self.buffer_capacity_samples = samples;
+        self.buffer_sizing = BufferSizing::Samples(samples);
         self
     }
 
-    /// Sets the bounded ring-buffer capacity by duration (clamped to `1_048_576` samples).
+    /// Sets the bounded ring-buffer capacity by duration (resolved against the final
+    /// `sample_rate` and `channels`, clamped to `1..=1_048_576` samples).
     pub fn buffer_duration(mut self, duration: Duration) -> Self {
-        let frames = ((duration.as_nanos() * u128::from(self.sample_rate.max(1))) / 1_000_000_000) as usize;
-        let samples = frames.saturating_mul(usize::from(self.channels.max(1)));
-        self.buffer_capacity_samples = samples.clamp(1, MAX_INPUT_BUFFER_SAMPLES);
+        self.buffer_sizing = BufferSizing::Duration(duration);
         self
     }
 
@@ -350,7 +228,8 @@ impl AudioInputConfig {
                 self.channels
             )));
         }
-        if self.buffer_capacity_samples == 0 {
+        let buffer_capacity_samples = self.buffer_sizing.resolve(self.sample_rate, self.channels);
+        if buffer_capacity_samples == 0 {
             return Err(AudioInputError::InvalidConfig(
                 "buffer_capacity_samples must be greater than zero".to_owned(),
             ));
@@ -359,7 +238,7 @@ impl AudioInputConfig {
             device_id: self.device_id,
             sample_rate: self.sample_rate,
             channels: self.channels,
-            buffer_capacity_samples: self.buffer_capacity_samples.min(MAX_INPUT_BUFFER_SAMPLES),
+            buffer_capacity_samples,
             callback: self.callback,
             waker: self.waker,
         })
@@ -473,11 +352,11 @@ impl SharedInput {
 
         let cb = lock(&self.callback).clone();
         if let Some(cb) = cb {
-            cb(aligned);
+            let _ = catch_unwind(AssertUnwindSafe(|| cb(aligned)));
         }
 
         let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-        self.waker.tell(gen_id);
+        let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
         aligned_len
     }
 
@@ -496,7 +375,7 @@ impl SharedInput {
         };
         if changed {
             let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-            self.waker.tell(gen_id);
+            let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
         }
     }
 
@@ -525,7 +404,7 @@ impl SharedInput {
         }
         if changed {
             let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-            self.waker.tell(gen_id);
+            let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
         }
     }
 }
@@ -577,6 +456,11 @@ impl AudioInputStream {
         let shared = SharedInput::new(validated);
         let handle = platform::open_stream(&shared, device_id.as_deref(), sample_rate, channels)?;
         *lock(&shared.backend) = Some(handle);
+        if shared.is_stopped()
+            && let Some(handle) = lock(&shared.backend).take()
+        {
+            handle.stop();
+        }
         Ok(Self { shared })
     }
 

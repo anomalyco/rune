@@ -9,19 +9,26 @@ use std::sync::OnceLock;
 
 /// `SND_PCM_STREAM_PLAYBACK` from `alsa/pcm.h`.
 pub(super) const SND_PCM_STREAM_PLAYBACK: c_int = 0;
+/// `SND_PCM_STREAM_CAPTURE` from `alsa/pcm.h`.
+pub(in crate::audio) const SND_PCM_STREAM_CAPTURE: c_int = 1;
 /// `SND_PCM_FORMAT_S16_LE` from `alsa/pcm.h`.
 pub(super) const SND_PCM_FORMAT_S16_LE: c_int = 2;
 /// `SND_PCM_FORMAT_FLOAT_LE` from `alsa/pcm.h`.
-pub(super) const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
+pub(in crate::audio) const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
 /// `SND_PCM_ACCESS_RW_INTERLEAVED` from `alsa/pcm.h`.
-pub(super) const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+pub(in crate::audio) const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 /// Target ALSA buffer latency in microseconds (60 ms).
 pub(super) const ALSA_LATENCY_US: c_uint = 60_000;
 
-pub(super) type SndPcmOpen =
+pub(in crate::audio) type SndDeviceNameHint =
+    unsafe extern "C" fn(card: c_int, iface: *const c_char, hints: *mut *mut *mut c_void) -> c_int;
+pub(in crate::audio) type SndDeviceNameFreeHint = unsafe extern "C" fn(hints: *mut *mut c_void) -> c_int;
+pub(in crate::audio) type SndDeviceNameGetHint =
+    unsafe extern "C" fn(hint: *const c_void, id: *const c_char) -> *mut c_char;
+pub(in crate::audio) type SndPcmOpen =
     unsafe extern "C" fn(pcmp: *mut *mut c_void, name: *const c_char, stream: c_int, mode: c_int) -> c_int;
-pub(super) type SndPcmClose = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
-pub(super) type SndPcmSetParams = unsafe extern "C" fn(
+pub(in crate::audio) type SndPcmClose = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
+pub(in crate::audio) type SndPcmSetParams = unsafe extern "C" fn(
     pcm: *mut c_void,
     format: c_int,
     access: c_int,
@@ -30,53 +37,67 @@ pub(super) type SndPcmSetParams = unsafe extern "C" fn(
     soft_resample: c_int,
     latency: c_uint,
 ) -> c_int;
-pub(super) type SndPcmWritei =
+pub(in crate::audio) type SndPcmReadi =
+    unsafe extern "C" fn(pcm: *mut c_void, buffer: *mut c_void, size: c_ulong) -> c_long;
+pub(in crate::audio) type SndPcmWritei =
     unsafe extern "C" fn(pcm: *mut c_void, buffer: *const c_void, size: c_ulong) -> c_long;
-pub(super) type SndPcmDelay = unsafe extern "C" fn(pcm: *mut c_void, delayp: *mut c_long) -> c_int;
-pub(super) type SndPcmDrop = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
-pub(super) type SndPcmPrepare = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
-pub(super) type SndPcmRecover =
+pub(in crate::audio) type SndPcmDelay = unsafe extern "C" fn(pcm: *mut c_void, delayp: *mut c_long) -> c_int;
+pub(in crate::audio) type SndPcmDrop = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
+pub(in crate::audio) type SndPcmPrepare = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
+pub(in crate::audio) type SndPcmRecover =
     unsafe extern "C" fn(pcm: *mut c_void, err: c_int, silent: c_int) -> c_int;
-pub(super) type SndPcmWait = unsafe extern "C" fn(pcm: *mut c_void, timeout: c_int) -> c_int;
-pub(super) type SndStrerror = unsafe extern "C" fn(errnum: c_int) -> *const c_char;
+pub(in crate::audio) type SndPcmWait = unsafe extern "C" fn(pcm: *mut c_void, timeout: c_int) -> c_int;
+pub(in crate::audio) type SndStrerror = unsafe extern "C" fn(errnum: c_int) -> *const c_char;
 
-/// Resolved `libasound.so.2` function table cached for process lifetime.
+/// Resolved `libasound.so.2` function table cached for process lifetime, shared by playback
+/// (`AlsaSink`) and capture/device enumeration (`audio::input::linux`).
 #[derive(Clone, Copy)]
-pub(super) struct AlsaApi {
-    pub(super) open: SndPcmOpen,
-    pub(super) close: SndPcmClose,
-    pub(super) set_params: SndPcmSetParams,
-    pub(super) writei: SndPcmWritei,
-    pub(super) delay: SndPcmDelay,
-    pub(super) drop: SndPcmDrop,
-    pub(super) prepare: SndPcmPrepare,
-    pub(super) recover: SndPcmRecover,
+pub(in crate::audio) struct AlsaFns {
+    pub(in crate::audio) open: SndPcmOpen,
+    pub(in crate::audio) close: SndPcmClose,
+    pub(in crate::audio) set_params: SndPcmSetParams,
+    pub(in crate::audio) readi: SndPcmReadi,
+    pub(in crate::audio) writei: SndPcmWritei,
+    pub(in crate::audio) delay: SndPcmDelay,
+    pub(in crate::audio) drop: SndPcmDrop,
+    pub(in crate::audio) prepare: SndPcmPrepare,
+    pub(in crate::audio) recover: SndPcmRecover,
     #[allow(dead_code)] // Resolved to validate ABI completeness; writes block on the worker thread.
-    pub(super) wait: SndPcmWait,
-    pub(super) strerror: Option<SndStrerror>,
+    pub(in crate::audio) wait: SndPcmWait,
+    pub(in crate::audio) device_name_hint: Option<SndDeviceNameHint>,
+    pub(in crate::audio) free_hint: Option<SndDeviceNameFreeHint>,
+    pub(in crate::audio) get_hint: Option<SndDeviceNameGetHint>,
+    pub(in crate::audio) strerror: Option<SndStrerror>,
 }
 
-static ALSA_API: OnceLock<Result<AlsaApi, String>> = OnceLock::new();
+#[cfg(test)]
+pub(super) type AlsaApi = AlsaFns;
 
-fn api() -> Result<AlsaApi, String> {
+static ALSA_API: OnceLock<Result<AlsaFns, String>> = OnceLock::new();
+
+pub(in crate::audio) fn alsa_fns() -> Result<AlsaFns, String> {
     ALSA_API.get_or_init(load_api).clone()
 }
 
-fn load_api() -> Result<AlsaApi, String> {
+fn load_api() -> Result<AlsaFns, String> {
     let handle = dlopen_library(c"libasound.so.2")?;
     // SAFETY: `handle` was loaded from `libasound.so.2` and each symbol matches its documented
-    // ALSA C ABI signature in `alsa/pcm.h` / `alsa/error.h`.
+    // ALSA C ABI signature in `alsa/control.h`, `alsa/pcm.h`, and `alsa/error.h`.
     unsafe {
-        Ok(AlsaApi {
+        Ok(AlsaFns {
             open: dlsym_fn(handle, c"snd_pcm_open")?,
             close: dlsym_fn(handle, c"snd_pcm_close")?,
             set_params: dlsym_fn(handle, c"snd_pcm_set_params")?,
+            readi: dlsym_fn(handle, c"snd_pcm_readi")?,
             writei: dlsym_fn(handle, c"snd_pcm_writei")?,
             delay: dlsym_fn(handle, c"snd_pcm_delay")?,
             drop: dlsym_fn(handle, c"snd_pcm_drop")?,
             prepare: dlsym_fn(handle, c"snd_pcm_prepare")?,
             recover: dlsym_fn(handle, c"snd_pcm_recover")?,
             wait: dlsym_fn(handle, c"snd_pcm_wait")?,
+            device_name_hint: dlsym_opt(handle, c"snd_device_name_hint"),
+            free_hint: dlsym_opt(handle, c"snd_device_name_free_hint"),
+            get_hint: dlsym_opt(handle, c"snd_device_name_get_hint"),
             strerror: dlsym_opt(handle, c"snd_strerror"),
         })
     }
@@ -89,7 +110,7 @@ pub(super) fn alsa_format(format: SampleFormat) -> c_int {
     }
 }
 
-fn format_alsa_error(api: AlsaApi, code: c_int) -> String {
+pub(in crate::audio) fn alsa_error(api: AlsaFns, code: c_int) -> String {
     if let Some(strerror) = api.strerror {
         // SAFETY: `snd_strerror` returns a static NUL-terminated string (or NULL) for any code.
         let ptr = unsafe { strerror(code) };
@@ -103,7 +124,7 @@ fn format_alsa_error(api: AlsaApi, code: c_int) -> String {
 
 /// Active `snd_pcm_t` playback handle implementing [`SinkDevice`].
 pub(super) struct AlsaSink {
-    api: AlsaApi,
+    api: AlsaFns,
     handle: *mut c_void,
     frame_bytes: usize,
 }
@@ -126,17 +147,17 @@ impl Drop for AlsaSink {
 }
 
 pub(super) fn open(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, String> {
-    let api = api()?;
+    let api = alsa_fns()?;
     AlsaSink::open_with_api(api, spec).map(|sink| Box::new(sink) as Box<dyn SinkDevice>)
 }
 
 impl AlsaSink {
-    pub(super) fn open_with_api(api: AlsaApi, spec: &ValidatedSpec) -> Result<Self, String> {
+    pub(super) fn open_with_api(api: AlsaFns, spec: &ValidatedSpec) -> Result<Self, String> {
         let mut handle: *mut c_void = std::ptr::null_mut();
         // SAFETY: `&mut handle` is a valid out-pointer and `"default"` is NUL-terminated.
         let rc = unsafe { (api.open)(&mut handle, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) };
         if rc < 0 || handle.is_null() {
-            return Err(format_alsa_error(api, rc));
+            return Err(alsa_error(api, rc));
         }
         // SAFETY: `handle` was opened above and is closed immediately if `set_params` fails.
         let set_rc = unsafe {
@@ -155,7 +176,7 @@ impl AlsaSink {
             unsafe {
                 let _ = (api.close)(handle);
             }
-            return Err(format_alsa_error(api, set_rc));
+            return Err(alsa_error(api, set_rc));
         }
         Ok(Self {
             api,
@@ -187,7 +208,7 @@ impl SinkDevice for AlsaSink {
             // SAFETY: `self.handle` is live.
             let prep = unsafe { (self.api.prepare)(self.handle) };
             if prep < 0 {
-                return Err(SinkError::Lost(format_alsa_error(self.api, prep)));
+                return Err(SinkError::Lost(alsa_error(self.api, prep)));
             }
             return Err(SinkError::Underrun);
         }
@@ -196,7 +217,7 @@ impl SinkDevice for AlsaSink {
         if rec == 0 {
             return Ok(0);
         }
-        Err(SinkError::Lost(format_alsa_error(self.api, err)))
+        Err(SinkError::Lost(alsa_error(self.api, err)))
     }
 
     fn latency_frames(&mut self) -> Result<u64, SinkError> {
@@ -210,7 +231,7 @@ impl SinkDevice for AlsaSink {
             // SAFETY: `self.handle` is live.
             let prep = unsafe { (self.api.prepare)(self.handle) };
             if prep < 0 {
-                return Err(SinkError::Lost(format_alsa_error(self.api, prep)));
+                return Err(SinkError::Lost(alsa_error(self.api, prep)));
             }
             return Err(SinkError::Underrun);
         }
@@ -219,7 +240,7 @@ impl SinkDevice for AlsaSink {
         if rec == 0 {
             return Ok(0);
         }
-        Err(SinkError::Lost(format_alsa_error(self.api, rc)))
+        Err(SinkError::Lost(alsa_error(self.api, rc)))
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
@@ -227,12 +248,12 @@ impl SinkDevice for AlsaSink {
         // `snd_pcm_prepare` leaves the stream ready for the next write.
         let drop_rc = unsafe { (self.api.drop)(self.handle) };
         if drop_rc < 0 {
-            return Err(SinkError::Lost(format_alsa_error(self.api, drop_rc)));
+            return Err(SinkError::Lost(alsa_error(self.api, drop_rc)));
         }
         // SAFETY: `self.handle` is live.
         let prep_rc = unsafe { (self.api.prepare)(self.handle) };
         if prep_rc < 0 {
-            return Err(SinkError::Lost(format_alsa_error(self.api, prep_rc)));
+            return Err(SinkError::Lost(alsa_error(self.api, prep_rc)));
         }
         Ok(())
     }

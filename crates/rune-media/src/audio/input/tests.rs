@@ -218,3 +218,72 @@ fn list_audio_input_devices_is_safe_and_normalized() {
         assert!((MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&dev.sample_rate()));
     }
 }
+
+#[test]
+fn buffer_duration_is_builder_order_independent_and_saturates_extreme_durations() {
+    let a = AudioInputConfig::default()
+        .buffer_duration(Duration::from_millis(500))
+        .sample_rate(16_000)
+        .channels(2);
+    let b = AudioInputConfig::default()
+        .sample_rate(16_000)
+        .channels(2)
+        .buffer_duration(Duration::from_millis(500));
+    let sa = AudioInputStream::open_silent(a).unwrap();
+    let sb = AudioInputStream::open_silent(b).unwrap();
+    // 0.5 s at 16 kHz stereo = 8_000 frames * 2 channels = 16_000 samples (not 24_000).
+    assert_eq!(sa.capacity_samples(), 16_000);
+    assert_eq!(sb.capacity_samples(), 16_000);
+
+    // Extreme durations saturate at MAX_INPUT_BUFFER_SAMPLES instead of wrapping modulo 2^64.
+    let huge = AudioInputConfig::new(192_000, 8).buffer_duration(Duration::MAX);
+    let shuge = AudioInputStream::open_silent(huge).unwrap();
+    assert_eq!(shuge.capacity_samples(), MAX_INPUT_BUFFER_SAMPLES);
+
+    // Zero duration clamps to one whole frame (`channels` samples).
+    let tiny = AudioInputConfig::new(16_000, 2).buffer_duration(Duration::ZERO);
+    let stiny = AudioInputStream::open_silent(tiny).unwrap();
+    assert_eq!(stiny.capacity_samples(), 2);
+}
+
+#[test]
+fn push_captured_catches_panics_in_callback_and_waker_without_losing_samples() {
+    let cb_calls = Arc::new(AtomicUsize::new(0));
+    let cb_calls_ref = Arc::clone(&cb_calls);
+    let wake_calls = Arc::new(AtomicUsize::new(0));
+    let wake_calls_ref = Arc::clone(&wake_calls);
+
+    let cfg = AudioInputConfig::new(48_000, 2)
+        .on_samples(move |_samples| {
+            let n = cb_calls_ref.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                panic!("boom in user audio callback");
+            }
+        })
+        .waker(Arc::new(move || {
+            let n = wake_calls_ref.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                panic!("boom in user waker");
+            }
+        }));
+
+    let (stream, feeder) = AudioInputStream::open_synthetic(cfg).unwrap();
+    assert_eq!(feeder.push_samples(&[0.25, -0.25, 0.5, -0.5]), 4);
+    assert!(stream.is_running());
+    assert_eq!(cb_calls.load(Ordering::SeqCst), 1);
+    // Even though the callback panicked, the waker still ran and samples remain buffered.
+    assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(stream.available_samples(), 4);
+
+    // Subsequent pushes continue normally without any poisoned/stuck state.
+    assert_eq!(feeder.push_samples(&[0.1, -0.1]), 2);
+    assert_eq!(cb_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wake_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(stream.available_samples(), 6);
+
+    // Panicking waker on disconnect / stop is also caught cleanly.
+    let wake_panic = Arc::new(move || panic!("boom on state transition"));
+    stream.set_waker(wake_panic);
+    feeder.disconnect("unplugged");
+    assert_eq!(stream.state(), AudioInputState::DeviceLost("unplugged".into()));
+}

@@ -3,7 +3,10 @@
 
 use std::ops::Range;
 
-use super::{DisplayMap, canonicalize_concealed, canonicalize_replacements};
+use super::{
+    DisplayMap, canonicalize_concealed, canonicalize_replacements, is_canonical_concealed,
+    is_canonical_replacements,
+};
 use crate::{TextEdit, next_char, prev_backspace, prev_char};
 
 /// One raw model byte-range replacement `at..at + del -> ins` bytes, recorded in forward order
@@ -216,29 +219,40 @@ impl TextEdit {
         if self.secure || (self.concealed.is_empty() && self.replacements.is_empty()) {
             return Vec::new();
         }
-        let mut raw: Vec<(Range<usize>, &str)> =
-            Vec::with_capacity(self.concealed.len() + self.replacements.len());
-        for r in &self.concealed {
-            raw.push((r.clone(), ""));
-        }
-        for (r, rep) in &self.replacements {
-            let overlaps_concealed = self.concealed.iter().any(|c| c.start < r.end && r.start < c.end);
-            if !overlaps_concealed {
-                raw.push((r.clone(), rep.as_str()));
-            }
-        }
-        raw.sort_unstable_by_key(|(r, _)| (r.start, r.end));
-        let mut merged: Vec<(Range<usize>, &str)> = Vec::with_capacity(raw.len());
-        for (r, s) in raw {
+        fn push_merged<'a>(out: &mut Vec<(Range<usize>, &'a str)>, r: Range<usize>, s: &'a str) {
             if s.is_empty()
-                && let Some((prev, prev_s)) = merged.last_mut()
+                && let Some((prev, prev_s)) = out.last_mut()
                 && prev_s.is_empty()
                 && r.start <= prev.end
             {
                 prev.end = prev.end.max(r.end);
             } else {
-                merged.push((r, s));
+                out.push((r, s));
             }
+        }
+        let mut merged: Vec<(Range<usize>, &str)> =
+            Vec::with_capacity(self.concealed.len() + self.replacements.len());
+        let mut ci = 0usize;
+        let mut ri = 0usize;
+        while ci < self.concealed.len() && ri < self.replacements.len() {
+            let c = &self.concealed[ci];
+            let (r, rep) = &self.replacements[ri];
+            if c.end <= r.start {
+                push_merged(&mut merged, c.clone(), "");
+                ci += 1;
+            } else if r.end <= c.start {
+                push_merged(&mut merged, r.clone(), rep.as_str());
+                ri += 1;
+            } else {
+                // `r` overlaps `c`; concealed takes precedence.
+                ri += 1;
+            }
+        }
+        for c in &self.concealed[ci..] {
+            push_merged(&mut merged, c.clone(), "");
+        }
+        for (r, rep) in &self.replacements[ri..] {
+            push_merged(&mut merged, r.clone(), rep.as_str());
         }
         merged
     }
@@ -687,11 +701,13 @@ impl TextEdit {
         self.canonicalize_display_transforms();
     }
 
-    fn canonicalize_display_transforms(&mut self) {
-        if !self.concealed.is_empty() {
+    pub(crate) fn canonicalize_display_transforms(&mut self) {
+        if !self.concealed.is_empty() && !is_canonical_concealed(&self.text, &self.concealed) {
             self.concealed = canonicalize_concealed(&self.text, std::mem::take(&mut self.concealed));
         }
-        if !self.replacements.is_empty() {
+        if !self.replacements.is_empty()
+            && !is_canonical_replacements(&self.text, &self.replacements)
+        {
             self.replacements =
                 canonicalize_replacements(&self.text, std::mem::take(&mut self.replacements));
         }

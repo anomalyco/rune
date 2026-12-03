@@ -379,6 +379,25 @@ fn push_merged(out: &mut Vec<(u32, u32)>, ds: u32, de: u32) {
     }
 }
 
+/// Whether `ranges` already satisfies [`canonicalize_concealed`]'s postconditions for `text`:
+/// non-empty, in bounds on UTF-8 char boundaries, strictly sorted, and separated (`prev.end < cur.start`).
+pub(crate) fn is_canonical_concealed(text: &str, ranges: &[Range<usize>]) -> bool {
+    let len = text.len();
+    let mut prev_end = 0usize;
+    for (i, r) in ranges.iter().enumerate() {
+        if r.start >= r.end
+            || r.end > len
+            || !text.is_char_boundary(r.start)
+            || !text.is_char_boundary(r.end)
+            || (i > 0 && r.start <= prev_end)
+        {
+            return false;
+        }
+        prev_end = r.end;
+    }
+    true
+}
+
 /// Clamp `ranges` to UTF-8 char boundaries of `text`, drop empty/inverted ranges, sort, and
 /// merge overlapping or touching ranges so no adjacent invisible gaps remain.
 pub(crate) fn canonicalize_concealed(
@@ -408,6 +427,28 @@ pub(crate) fn canonicalize_concealed(
         }
     }
     merged
+}
+
+/// Whether `replacements` already satisfies [`canonicalize_replacements`]'s postconditions for `text`:
+/// non-empty, in bounds on UTF-8 char boundaries, sorted, and non-overlapping (`prev.end <= cur.start`).
+pub(crate) fn is_canonical_replacements(
+    text: &str,
+    replacements: &[(Range<usize>, String)],
+) -> bool {
+    let len = text.len();
+    let mut prev_end = 0usize;
+    for (i, (r, _)) in replacements.iter().enumerate() {
+        if r.start >= r.end
+            || r.end > len
+            || !text.is_char_boundary(r.start)
+            || !text.is_char_boundary(r.end)
+            || (i > 0 && r.start < prev_end)
+        {
+            return false;
+        }
+        prev_end = r.end;
+    }
+    true
 }
 
 /// Clamp replacement `ranges` to UTF-8 char boundaries of `text`, drop empty/inverted ranges,

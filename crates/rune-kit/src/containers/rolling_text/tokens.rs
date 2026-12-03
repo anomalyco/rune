@@ -61,8 +61,9 @@ impl Magnitude {
             return if next.int > self.int { 1 } else { -1 };
         }
         let n = self.frac.len().max(next.frac.len());
-        let (a, b) = (format!("{:0<n$}", self.frac), format!("{:0<n$}", next.frac));
-        b.cmp(&a) as i32
+        let a = self.frac.bytes().chain(std::iter::repeat(b'0')).take(n);
+        let b = next.frac.bytes().chain(std::iter::repeat(b'0')).take(n);
+        b.cmp(a) as i32
     }
 }
 
@@ -128,30 +129,36 @@ pub(crate) fn split(text: &str) -> Split {
         }
         let n = numbers.len();
         let mut mag = Magnitude::default();
-        let token = |key: String, identity: String, k: usize, kind: Kind| Token { key, identity, text: g[k].1.to_owned(), kind, at: g[k].0 };
+        let token = |key: String, identity: String, (at, s): (usize, &str), kind: Kind| Token {
+            key,
+            identity,
+            text: s.to_owned(),
+            kind,
+            at,
+        };
         if sign {
-            tokens.push(token(format!("n{n}s{}", g[i].1), format!("n{n}s"), i, Kind::Symbol));
+            tokens.push(token(format!("n{n}s{}", g[i].1), format!("n{n}s"), g[i], Kind::Symbol));
         }
         if currency {
             let k = start - 1;
-            tokens.push(token(format!("n{n}c{}", g[k].1), format!("n{n}c"), k, Kind::Symbol));
+            tokens.push(token(format!("n{n}c{}", g[k].1), format!("n{n}c"), g[k], Kind::Symbol));
         }
-        let mut place = (start..int_end).filter(|&k| digit_at(k)).count() as i32;
-        for k in start..int_end {
+        let mut place = g[start..int_end].iter().filter(|(_, s)| is_digit(s)).count() as i32;
+        for (k, &(at, s)) in g.iter().enumerate().take(int_end).skip(start) {
             if digit_at(k) {
                 place -= 1;
-                mag.int.push_str(g[k].1);
-                tokens.push(token(format!("n{n}d{place}"), format!("n{n}d{place}"), k, Kind::Digit(g[k].1.as_bytes()[0] - b'0')));
+                mag.int.push_str(s);
+                tokens.push(token(format!("n{n}d{place}"), format!("n{n}d{place}"), (at, s), Kind::Digit(s.as_bytes()[0] - b'0')));
             } else {
-                tokens.push(token(format!("n{n}g{place}"), format!("n{n}g{place}"), k, Kind::Group));
+                tokens.push(token(format!("n{n}g{place}"), format!("n{n}g{place}"), (at, s), Kind::Group));
             }
         }
         if decimal {
-            tokens.push(token(format!("n{n}p"), format!("n{n}p"), int_end, Kind::Symbol));
-            for (f, k) in (int_end + 1..end).enumerate() {
+            tokens.push(token(format!("n{n}p"), format!("n{n}p"), g[int_end], Kind::Symbol));
+            for (f, &(at, s)) in g[int_end + 1..end].iter().enumerate() {
                 let place = -(f as i32) - 1;
-                mag.frac.push_str(g[k].1);
-                tokens.push(token(format!("n{n}d{place}"), format!("n{n}d{place}"), k, Kind::Digit(g[k].1.as_bytes()[0] - b'0')));
+                mag.frac.push_str(s);
+                tokens.push(token(format!("n{n}d{place}"), format!("n{n}d{place}"), (at, s), Kind::Digit(s.as_bytes()[0] - b'0')));
             }
         }
         let trimmed = mag.int.trim_start_matches('0');

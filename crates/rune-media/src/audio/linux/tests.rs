@@ -51,6 +51,7 @@ fn with_fake_pulse<R>(init: FakePulse, f: impl FnOnce(PulseApi) -> R) -> (R, Fak
     *FAKE_PULSE.lock().unwrap() = Some(init);
     let api = PulseApi {
         new: fake_pa_new,
+        read: fake_pa_read,
         write: fake_pa_write,
         get_latency: fake_pa_get_latency,
         flush: fake_pa_flush,
@@ -92,6 +93,15 @@ unsafe extern "C" fn fake_pa_new(
         return std::ptr::null_mut();
     }
     0x1000 as *mut c_void
+}
+
+unsafe extern "C" fn fake_pa_read(
+    _s: *mut c_void,
+    _data: *mut c_void,
+    _bytes: usize,
+    _error: *mut c_int,
+) -> c_int {
+    0
 }
 
 unsafe extern "C" fn fake_pa_write(
@@ -187,12 +197,16 @@ fn with_fake_alsa<R>(init: FakeAlsa, f: impl FnOnce(AlsaApi) -> R) -> (R, FakeAl
         open: fake_snd_open,
         close: fake_snd_close,
         set_params: fake_snd_set_params,
+        readi: fake_snd_readi,
         writei: fake_snd_writei,
         delay: fake_snd_delay,
         drop: fake_snd_drop,
         prepare: fake_snd_prepare,
         recover: fake_snd_recover,
         wait: fake_snd_wait,
+        device_name_hint: None,
+        free_hint: None,
+        get_hint: None,
         strerror: Some(fake_snd_strerror),
     };
     let out = f(api);
@@ -236,6 +250,14 @@ unsafe extern "C" fn fake_snd_set_params(
     let st = g.as_mut().unwrap();
     st.last_params = Some((format, access, channels, rate, soft_resample, latency));
     st.fail_set_params.unwrap_or(0)
+}
+
+unsafe extern "C" fn fake_snd_readi(
+    _pcm: *mut c_void,
+    _buffer: *mut c_void,
+    size: c_ulong,
+) -> c_long {
+    size as c_long
 }
 
 unsafe extern "C" fn fake_snd_writei(

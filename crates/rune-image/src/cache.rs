@@ -24,17 +24,9 @@ use crate::from_url;
 /// threads, which every cache shares. The waker should be the one supplied by `AppSpec::setup`.
 pub struct ImageCache {
     pub(crate) entries: Mutex<HashMap<ImageId, Weak<State>>>,
-    #[cfg(not(target_arch = "wasm32"))]
     waker: rune_core::Waker,
-    #[cfg(target_arch = "wasm32")]
-    wake: rune_core::Waker,
 }
 impl ImageCache {
-    #[cfg(target_arch = "wasm32")]
-    pub fn new(wake: rune_core::Waker) -> Self {
-        Self { entries: Mutex::new(HashMap::new()), wake }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(waker: rune_core::Waker) -> Self {
         Self { entries: Mutex::new(HashMap::new()), waker }
     }
@@ -256,7 +248,7 @@ impl ImageCache {
         #[cfg(target_arch = "wasm32")]
         {
             let weak = target.downgrade();
-            let wake = self.wake.clone();
+            let wake = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let Some(Ok(decoded)) = from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await else {
                     return;
@@ -341,7 +333,7 @@ impl ImageCache {
             // guess, replaced in the same frame once layout knows the size) fetches nothing,
             // and one dropped while its bytes download or decode never finishes or wakes.
             let weak = Arc::downgrade(image.state());
-            let wake = self.wake.clone();
+            let wake = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let alive = || wanted(&weak);
                 if !alive() { return; }

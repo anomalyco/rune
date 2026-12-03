@@ -39,7 +39,7 @@ use self::bind::{
     SecondaryFn, TxFn, erase_lens, state, typed,
 };
 use self::highlight::HighlightSource;
-use crate::syntax::{Highlight, Highlighter, SyntaxTheme};
+use crate::syntax::{Highlight, Highlighter, SyntaxTheme, hash_of};
 use crate::{ScrollBarStyle, State};
 
 pub use self::brackets::find_matching_bracket as match_bracket;
@@ -78,6 +78,7 @@ pub struct CodeEditor {
     pub(super) placeholder: String,
     pub(super) language: Option<String>,
     highlighter: Option<HighlightSource>,
+    pub(super) highlight_key: Option<u64>,
     pub(super) syntax_theme: Option<SyntaxTheme>,
     pub(super) style: Option<TextStyle>,
     pub(super) width: Option<f32>,
@@ -133,6 +134,7 @@ impl CodeEditor {
             placeholder: String::new(),
             language: None,
             highlighter: None,
+            highlight_key: None,
             syntax_theme: None,
             style: None,
             width: None,
@@ -213,11 +215,13 @@ impl CodeEditor {
     }
 
     /// Disambiguates cached highlight output when a custom highlighter closure captures external
-    /// state (such as a theme toggle or search query).
+    /// state (such as a theme toggle or search query), regardless of builder call order.
     pub fn highlight_key(mut self, key: impl Hash) -> Self {
-        if let Some(src) = self.highlighter.take() {
-            self.highlighter = Some(src.with_key(key));
-        }
+        let k = hash_of(key);
+        self.highlight_key = Some(match self.highlight_key {
+            Some(prev) => hash_of((prev, k)),
+            None => k,
+        });
         self
     }
 

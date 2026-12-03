@@ -6,7 +6,7 @@
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
@@ -349,6 +349,15 @@ pub(super) fn list_devices() -> Vec<AudioInputDevice> {
 struct CallbackContext {
     shared: Arc<SharedInput>,
     stopping: AtomicBool,
+    scratch: Mutex<Vec<f32>>,
+}
+
+struct CallbackFlagGuard;
+
+impl Drop for CallbackFlagGuard {
+    fn drop(&mut self) {
+        IN_AUDIO_CALLBACK.set(false);
+    }
 }
 
 struct SendQueue(*mut c_void);
@@ -406,25 +415,27 @@ unsafe extern "C" fn input_callback(
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         IN_AUDIO_CALLBACK.set(true);
+        let _flag_guard = CallbackFlagGuard;
         // SAFETY: `in_user_data` points to the live `CallbackContext` owned by `PlatformHandle`.
         let ctx = unsafe { &*(in_user_data.cast::<CallbackContext>()) };
         if !ctx.stopping.load(Ordering::Acquire) && !ctx.shared.is_stopped() {
             // SAFETY: AudioToolbox owns `in_buffer` for the duration of this callback.
             let buf = unsafe { &*in_buffer };
             let byte_len = buf.audio_data_byte_size as usize;
-            if !buf.audio_data.is_null() && byte_len >= 4 {
+            if !buf.audio_data.is_null()
+                && byte_len >= 4
+                && let Ok(mut scratch) = ctx.scratch.try_lock()
+            {
                 // SAFETY: `audio_data` is valid for `audio_data_byte_size` bytes.
                 let bytes = unsafe { std::slice::from_raw_parts(buf.audio_data.cast::<u8>(), byte_len) };
-                let mut samples = Vec::new();
-                decode_f32_le_into(bytes, &mut samples);
-                ctx.shared.push_captured(&samples);
+                decode_f32_le_into(bytes, &mut scratch);
+                ctx.shared.push_captured(&scratch);
             }
             if !ctx.stopping.load(Ordering::Acquire) && !ctx.shared.is_stopped() {
                 // SAFETY: Re-enqueues the buffer into the active input queue.
                 let _ = unsafe { AudioQueueEnqueueBuffer(in_aq, in_buffer, 0, std::ptr::null()) };
             }
         }
-        IN_AUDIO_CALLBACK.set(false);
     }))
     .ok();
 }
@@ -461,9 +472,12 @@ pub(super) fn open_stream(
         reserved: 0,
     };
 
+    let frames_per_buf = (sample_rate / 50).clamp(256, 4_096);
+    let scratch_cap = (frames_per_buf as usize).saturating_mul(usize::from(channels));
     let ctx_ptr = Box::into_raw(Box::new(CallbackContext {
         shared: Arc::clone(shared),
         stopping: AtomicBool::new(false),
+        scratch: Mutex::new(Vec::with_capacity(scratch_cap)),
     }));
     let mut queue: *mut c_void = std::ptr::null_mut();
     // SAFETY: Passes valid ASBD, C callback, and heap-allocated `CallbackContext`.
@@ -518,7 +532,6 @@ pub(super) fn open_stream(
         }
     }
 
-    let frames_per_buf = (sample_rate / 50).clamp(256, 4_096);
     let buffer_bytes = frames_per_buf.saturating_mul(bytes_per_frame);
     for _ in 0..NUM_AUDIO_QUEUE_BUFFERS {
         let mut buf: *mut AudioQueueBuffer = std::ptr::null_mut();
@@ -549,4 +562,33 @@ pub(super) fn open_stream(
 
     shared.set_resolved_device_id(resolved_uid);
     Ok(PlatformHandle { queue: SendQueue(queue), ctx: SendCtx(ctx_ptr) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_flag_guard_resets_thread_local_on_panic_and_scratch_reuses_capacity() {
+        assert!(!IN_AUDIO_CALLBACK.get());
+        let res = std::panic::catch_unwind(|| {
+            IN_AUDIO_CALLBACK.set(true);
+            let _guard = CallbackFlagGuard;
+            assert!(IN_AUDIO_CALLBACK.get());
+            panic!("simulated unwind inside audio callback");
+        });
+        assert!(res.is_err());
+        assert!(!IN_AUDIO_CALLBACK.get(), "RAII guard must reset IN_AUDIO_CALLBACK on unwind");
+
+        let mut scratch = Vec::with_capacity(512);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+        let pcm_bytes: Vec<u8> = (0..256).flat_map(|i| ((i as f32) * 0.001).to_le_bytes()).collect();
+        for _ in 0..8 {
+            decode_f32_le_into(&pcm_bytes, &mut scratch);
+            assert_eq!(scratch.len(), 256);
+            assert_eq!(scratch.as_ptr(), initial_ptr);
+            assert_eq!(scratch.capacity(), initial_cap);
+        }
+    }
 }

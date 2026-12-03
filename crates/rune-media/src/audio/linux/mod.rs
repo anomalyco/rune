@@ -10,6 +10,15 @@ mod pulse;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::audio) use alsa::{
+    AlsaFns, SND_PCM_ACCESS_RW_INTERLEAVED, SND_PCM_FORMAT_FLOAT_LE, SND_PCM_STREAM_CAPTURE,
+    alsa_error, alsa_fns,
+};
+pub(in crate::audio) use pulse::{
+    PA_SAMPLE_FLOAT32LE, PA_STREAM_RECORD, PaBufferAttr, PaSampleSpec, PulseFns, pa_error,
+    pulse_fns,
+};
+
 use super::{AudioOutputError, SinkDevice, ValidatedSpec};
 use std::ffi::{CStr, CString, c_void};
 

@@ -700,3 +700,149 @@ fn undo_and_redo_rebase_across_undo_group_newline_and_multi_caret() {
     assert_eq!(m.text, "12a_cd_b12");
     assert_eq!(m.replacements(), &[(4..6, "XX".to_owned())]);
 }
+
+#[test]
+fn active_transforms_two_pointer_merge_matches_reference_exhaustively() {
+    fn reference<'a>(
+        concealed: &[Range<usize>],
+        replacements: &'a [(Range<usize>, String)],
+    ) -> Vec<(Range<usize>, &'a str)> {
+        let mut raw: Vec<(Range<usize>, &str)> =
+            Vec::with_capacity(concealed.len() + replacements.len());
+        for r in concealed {
+            raw.push((r.clone(), ""));
+        }
+        for (r, rep) in replacements {
+            let overlaps = concealed.iter().any(|c| c.start < r.end && r.start < c.end);
+            if !overlaps {
+                raw.push((r.clone(), rep.as_str()));
+            }
+        }
+        raw.sort_unstable_by_key(|(r, _)| (r.start, r.end));
+        let mut merged: Vec<(Range<usize>, &str)> = Vec::with_capacity(raw.len());
+        for (r, s) in raw {
+            if s.is_empty()
+                && let Some((prev, prev_s)) = merged.last_mut()
+                && prev_s.is_empty()
+                && r.start <= prev.end
+            {
+                prev.end = prev.end.max(r.end);
+            } else {
+                merged.push((r, s));
+            }
+        }
+        merged
+    }
+
+    let text = "0123456789abcdef";
+    let concealed_cases: &[&[Range<usize>]] = &[
+        &[],
+        &[2..5],
+        &[0..2, 6..9, 12..15],
+        &[1..3, 5..7, 9..11, 13..15],
+    ];
+    let replacement_cases: &[&[(Range<usize>, &str)]] = &[
+        &[],
+        &[(0..2, "A"), (2..4, "B"), (4..6, "")],
+        &[(1..8, "SPAN"), (8..10, "OK"), (10..12, "NEXT")],
+        &[(2..4, ""), (5..7, "X"), (7..9, ""), (11..13, "Y"), (15..16, "Z")],
+        &[(0..1, "L"), (3..6, "MID"), (6..12, "WIDE"), (12..16, "TAIL")],
+    ];
+
+    for c_case in concealed_cases {
+        for r_case in replacement_cases {
+            for extra_r in [None, Some((4..11, "CROSS")), Some((2..5, ""))] {
+                let mut reps: Vec<(Range<usize>, &str)> = r_case.to_vec();
+                if let Some(er) = extra_r {
+                    reps.push(er);
+                }
+                let e = TextEdit::new(text)
+                    .with_concealed(c_case.iter().cloned())
+                    .with_replacements(reps);
+                let expected = reference(e.concealed(), e.replacements());
+                assert_eq!(e.active_transforms(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn sync_invariants_skips_realloc_when_transforms_are_already_canonical() {
+    let mut e = TextEdit::new("héllo world!").rich();
+    e.set_concealed([0..3, 7..12]);
+    e.set_replacements([(3..6, "LL")]);
+    let c_ptr = e.concealed().as_ptr();
+    let r_ptr = e.replacements().as_ptr();
+
+    // Repeated sync_invariants and canonical edits preserve existing allocations.
+    e.sync_invariants();
+    assert_eq!(e.concealed().as_ptr(), c_ptr);
+    assert_eq!(e.replacements().as_ptr(), r_ptr);
+
+    // Deleting the gap `3..7` makes concealed `0..3` and `7..12` touch (`0..3` and `3..8`),
+    // so canonicalization must merge them into `0..8` and drop the overlapped replacement.
+    e.set_selection(3, 7);
+    e.insert("");
+    assert_eq!(e.concealed(), &[0..8]);
+    assert!(e.replacements().is_empty());
+
+    // Direct text replacement that leaves a transform out-of-bounds or mid-codepoint is clamped.
+    let mut dirty = TextEdit::new("abcdef").with_concealed([1..5]).with_replacements([(5..6, "X")]);
+    dirty.text = "é!".into(); // 'é' is 0..2, '!' is 2..3
+    dirty.sync_invariants();
+    assert_eq!(dirty.concealed(), &[0..3]);
+    assert!(dirty.replacements().is_empty());
+}
+
+#[test]
+fn rich_specs_pills_and_soft_breaks_map_multiline_transforms_linearly() {
+    let mut e = TextEdit::new("h1\nhidden1\nhidden2\ncode line\npill @maya end\ntail").rich();
+    // Set heading on line 0, code on line 3, and soft break before line 5 ("tail").
+    e.set_caret(0);
+    e.set_block(crate::Block::Heading(1));
+    let code_byte = e.text.find("code line").unwrap();
+    e.set_caret(code_byte);
+    e.set_block(crate::Block::Code);
+    let maya_byte = e.text.find("@maya").unwrap();
+    e.set_selection(maya_byte, maya_byte + 5);
+    e.replace_with_pill(maya_byte..maya_byte + 5, "u:maya", "@maya");
+    let tail_byte = e.text.find("tail").unwrap();
+    e.set_caret(tail_byte - 1);
+    // Conceal lines 1..=2 ("hidden1\nhidden2\n") and replace "end" with a two-line badge "E1\nE2".
+    let hide_start = e.text.find("hidden1").unwrap();
+    let hide_end = e.text.find("code line").unwrap();
+    let end_start = e.text.find("end").unwrap();
+    e.set_concealed([hide_start..hide_end]);
+    e.set_replacements([(end_start..end_start + 3, "E1\nE2")]);
+    e.soft_breaks = vec![2, 5];
+    e.sync_invariants();
+
+    let base = rune_core::tok::TextStyle::new(14.0, 400.0);
+    let (spans, _, _, blocks) = e.rich_display_specs(base, crate::RichStyle::default());
+    // Display lines:
+    // 0: "h1" (model line 0 -> Heading(1))
+    // 1: "code line" (model line 3 -> Code)
+    // 2: "pill @maya E1" (model line 4 -> Paragraph)
+    // 3: "E2" (inside replacement at end of model line 4 -> Paragraph)
+    // 4: "tail" (model line 5 -> Paragraph)
+    assert_eq!(
+        blocks,
+        vec![
+            crate::Block::Heading(1),
+            crate::Block::Code,
+            crate::Block::Paragraph,
+            crate::Block::Paragraph,
+            crate::Block::Paragraph,
+        ]
+    );
+    assert!(spans.iter().any(|s| s.mono && s.start == 3 && s.end == 12));
+
+    let pills = e.display_pills();
+    let (disp, _) = e.display();
+    assert_eq!(pills.len(), 1);
+    assert_eq!(&disp[pills[0].0 as usize..pills[0].1 as usize], "@maya");
+    assert_eq!(pills[0].2, "u:maya");
+
+    // Model line 2 was concealed; model line 5 ("tail") lands on display line 4.
+    assert_eq!(e.display_soft_breaks(), vec![4]);
+}

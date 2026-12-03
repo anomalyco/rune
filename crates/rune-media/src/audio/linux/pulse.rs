@@ -10,10 +10,12 @@ use std::sync::OnceLock;
 
 /// `PA_STREAM_PLAYBACK` from `pulse/def.h`.
 pub(super) const PA_STREAM_PLAYBACK: c_int = 1;
+/// `PA_STREAM_RECORD` from `pulse/def.h`.
+pub(in crate::audio) const PA_STREAM_RECORD: c_int = 2;
 /// `PA_SAMPLE_S16LE` from `pulse/sample.h`.
 pub(super) const PA_SAMPLE_S16LE: c_int = 3;
 /// `PA_SAMPLE_FLOAT32LE` from `pulse/sample.h`.
-pub(super) const PA_SAMPLE_FLOAT32LE: c_int = 5;
+pub(in crate::audio) const PA_SAMPLE_FLOAT32LE: c_int = 5;
 /// `PA_USEC_INVALID` returned by `pa_simple_get_latency` on error.
 pub(super) const PA_USEC_INVALID: u64 = u64::MAX;
 
@@ -25,24 +27,24 @@ const MINREQ_MS: u64 = 10;
 /// C ABI layout of `pa_sample_spec` (`pulse/sample.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PaSampleSpec {
-    pub(super) format: c_int,
-    pub(super) rate: u32,
-    pub(super) channels: u8,
+pub(in crate::audio) struct PaSampleSpec {
+    pub(in crate::audio) format: c_int,
+    pub(in crate::audio) rate: u32,
+    pub(in crate::audio) channels: u8,
 }
 
 /// C ABI layout of `pa_buffer_attr` (`pulse/def.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PaBufferAttr {
-    pub(super) maxlength: u32,
-    pub(super) tlength: u32,
-    pub(super) prebuf: u32,
-    pub(super) minreq: u32,
-    pub(super) fragsize: u32,
+pub(in crate::audio) struct PaBufferAttr {
+    pub(in crate::audio) maxlength: u32,
+    pub(in crate::audio) tlength: u32,
+    pub(in crate::audio) prebuf: u32,
+    pub(in crate::audio) minreq: u32,
+    pub(in crate::audio) fragsize: u32,
 }
 
-pub(super) type PaSimpleNew = unsafe extern "C" fn(
+pub(in crate::audio) type PaSimpleNew = unsafe extern "C" fn(
     server: *const c_char,
     name: *const c_char,
     dir: c_int,
@@ -53,40 +55,48 @@ pub(super) type PaSimpleNew = unsafe extern "C" fn(
     attr: *const PaBufferAttr,
     error: *mut c_int,
 ) -> *mut c_void;
-pub(super) type PaSimpleWrite =
+pub(in crate::audio) type PaSimpleRead =
+    unsafe extern "C" fn(s: *mut c_void, data: *mut c_void, bytes: usize, error: *mut c_int) -> c_int;
+pub(in crate::audio) type PaSimpleWrite =
     unsafe extern "C" fn(s: *mut c_void, data: *const c_void, bytes: usize, error: *mut c_int) -> c_int;
-pub(super) type PaSimpleGetLatency = unsafe extern "C" fn(s: *mut c_void, error: *mut c_int) -> u64;
-pub(super) type PaSimpleFlush = unsafe extern "C" fn(s: *mut c_void, error: *mut c_int) -> c_int;
-pub(super) type PaSimpleDrain = unsafe extern "C" fn(s: *mut c_void, error: *mut c_int) -> c_int;
-pub(super) type PaSimpleFree = unsafe extern "C" fn(s: *mut c_void);
-pub(super) type PaStrerror = unsafe extern "C" fn(error: c_int) -> *const c_char;
+pub(in crate::audio) type PaSimpleGetLatency = unsafe extern "C" fn(s: *mut c_void, error: *mut c_int) -> u64;
+pub(in crate::audio) type PaSimpleFlush = unsafe extern "C" fn(s: *mut c_void, error: *mut c_int) -> c_int;
+pub(in crate::audio) type PaSimpleDrain = unsafe extern "C" fn(s: *mut c_void, error: *mut c_int) -> c_int;
+pub(in crate::audio) type PaSimpleFree = unsafe extern "C" fn(s: *mut c_void);
+pub(in crate::audio) type PaStrerror = unsafe extern "C" fn(error: c_int) -> *const c_char;
 
-/// Resolved `libpulse-simple.so.0` function table cached for process lifetime.
+/// Resolved `libpulse-simple.so.0` function table cached for process lifetime, shared by
+/// playback (`PulseSink`) and capture (`audio::input::linux`).
 #[derive(Clone, Copy)]
-pub(super) struct PulseApi {
-    pub(super) new: PaSimpleNew,
-    pub(super) write: PaSimpleWrite,
-    pub(super) get_latency: PaSimpleGetLatency,
-    pub(super) flush: PaSimpleFlush,
+pub(in crate::audio) struct PulseFns {
+    pub(in crate::audio) new: PaSimpleNew,
+    pub(in crate::audio) read: PaSimpleRead,
+    pub(in crate::audio) write: PaSimpleWrite,
+    pub(in crate::audio) get_latency: PaSimpleGetLatency,
+    pub(in crate::audio) flush: PaSimpleFlush,
     #[allow(dead_code)] // Resolved to validate ABI completeness; never called (non-blocking drain polls latency).
-    pub(super) drain: PaSimpleDrain,
-    pub(super) free: PaSimpleFree,
-    pub(super) strerror: Option<PaStrerror>,
+    pub(in crate::audio) drain: PaSimpleDrain,
+    pub(in crate::audio) free: PaSimpleFree,
+    pub(in crate::audio) strerror: Option<PaStrerror>,
 }
 
-static PULSE_API: OnceLock<Result<PulseApi, String>> = OnceLock::new();
+#[cfg(test)]
+pub(super) type PulseApi = PulseFns;
 
-fn api() -> Result<PulseApi, String> {
+static PULSE_API: OnceLock<Result<PulseFns, String>> = OnceLock::new();
+
+pub(in crate::audio) fn pulse_fns() -> Result<PulseFns, String> {
     PULSE_API.get_or_init(load_api).clone()
 }
 
-fn load_api() -> Result<PulseApi, String> {
+fn load_api() -> Result<PulseFns, String> {
     let handle = dlopen_library(c"libpulse-simple.so.0")?;
     // SAFETY: `handle` was loaded from `libpulse-simple.so.0` and each symbol matches its
     // documented PulseAudio C ABI signature in `pulse/simple.h` / `pulse/error.h`.
     unsafe {
-        Ok(PulseApi {
+        Ok(PulseFns {
             new: dlsym_fn(handle, c"pa_simple_new")?,
+            read: dlsym_fn(handle, c"pa_simple_read")?,
             write: dlsym_fn(handle, c"pa_simple_write")?,
             get_latency: dlsym_fn(handle, c"pa_simple_get_latency")?,
             flush: dlsym_fn(handle, c"pa_simple_flush")?,
@@ -130,7 +140,7 @@ pub(super) fn usec_to_frames(usec: u64, sample_rate: u32) -> u64 {
     ((u128::from(usec) * u128::from(sample_rate)) / 1_000_000).min(u128::from(u64::MAX)) as u64
 }
 
-fn format_pa_error(api: PulseApi, code: c_int) -> String {
+pub(in crate::audio) fn pa_error(api: PulseFns, code: c_int) -> String {
     if let Some(strerror) = api.strerror {
         // SAFETY: `pa_strerror` returns a static NUL-terminated string (or NULL) for any error code.
         let ptr = unsafe { strerror(code) };
@@ -144,7 +154,7 @@ fn format_pa_error(api: PulseApi, code: c_int) -> String {
 
 /// Active `pa_simple` playback stream implementing [`SinkDevice`].
 pub(super) struct PulseSink {
-    api: PulseApi,
+    api: PulseFns,
     handle: *mut c_void,
     sample_rate: u32,
     frame_bytes: usize,
@@ -165,12 +175,12 @@ impl Drop for PulseSink {
 }
 
 pub(super) fn open(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, String> {
-    let api = api()?;
+    let api = pulse_fns()?;
     PulseSink::open_with_api(api, spec).map(|sink| Box::new(sink) as Box<dyn SinkDevice>)
 }
 
 impl PulseSink {
-    pub(super) fn open_with_api(api: PulseApi, spec: &ValidatedSpec) -> Result<Self, String> {
+    pub(super) fn open_with_api(api: PulseFns, spec: &ValidatedSpec) -> Result<Self, String> {
         let app = sanitize_c_string(&spec.app_name, "Rune");
         let stream = sanitize_c_string(&spec.stream_name, "Audio");
         let ss = PaSampleSpec {
@@ -195,7 +205,7 @@ impl PulseSink {
             )
         };
         if handle.is_null() {
-            return Err(format_pa_error(api, err));
+            return Err(pa_error(api, err));
         }
         Ok(Self {
             api,
@@ -219,7 +229,7 @@ impl SinkDevice for PulseSink {
         // SAFETY: `self.handle` is live and `pcm` is valid for `pcm.len()` bytes.
         let rc = unsafe { (self.api.write)(self.handle, pcm.as_ptr().cast(), pcm.len(), &mut err) };
         if rc < 0 {
-            return Err(SinkError::Lost(format_pa_error(self.api, err)));
+            return Err(SinkError::Lost(pa_error(self.api, err)));
         }
         Ok(pcm.len() / self.frame_bytes)
     }
@@ -229,7 +239,7 @@ impl SinkDevice for PulseSink {
         // SAFETY: `self.handle` is live and `&mut err` is a valid out-pointer.
         let usec = unsafe { (self.api.get_latency)(self.handle, &mut err) };
         if usec == PA_USEC_INVALID {
-            return Err(SinkError::Lost(format_pa_error(self.api, err)));
+            return Err(SinkError::Lost(pa_error(self.api, err)));
         }
         Ok(usec_to_frames(usec, self.sample_rate))
     }
@@ -239,7 +249,7 @@ impl SinkDevice for PulseSink {
         // SAFETY: `self.handle` is live and `&mut err` is a valid out-pointer.
         let rc = unsafe { (self.api.flush)(self.handle, &mut err) };
         if rc < 0 {
-            return Err(SinkError::Lost(format_pa_error(self.api, err)));
+            return Err(SinkError::Lost(pa_error(self.api, err)));
         }
         Ok(())
     }

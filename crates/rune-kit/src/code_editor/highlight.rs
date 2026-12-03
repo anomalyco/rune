@@ -4,7 +4,6 @@
 
 use std::any::TypeId;
 use std::cell::RefCell;
-use std::hash::Hash;
 use std::rc::Rc;
 
 use rune::Span;
@@ -30,13 +29,6 @@ pub(super) enum HighlightSource {
 impl HighlightSource {
     pub(super) fn custom_spans<F: Fn(&str) -> Vec<Span> + 'static>(f: F) -> Self {
         Self::Spans { f: Rc::new(f), id: hash_of(TypeId::of::<F>()) | 1 }
-    }
-
-    pub(super) fn with_key(self, key: impl Hash) -> Self {
-        match self {
-            Self::Syntax(h) => Self::Syntax(h.key(key)),
-            Self::Spans { f, id } => Self::Spans { f, id: hash_of((id, key)) | 1 },
-        }
     }
 }
 
@@ -67,6 +59,7 @@ fn rest_span_cache() {
 /// contents so caret moves, scrolling, and unrelated view rebuilds skip re-highlighting.
 pub(super) fn resolve_spans(
     source: Option<&HighlightSource>,
+    extra_key: Option<u64>,
     lang: Option<&str>,
     theme: &SyntaxTheme,
     code: &str,
@@ -79,26 +72,33 @@ pub(super) fn resolve_spans(
             let Some(lang) = lang.filter(|l| !l.trim().is_empty()) else {
                 return Rc::from([]);
             };
-            cached_syntax_spans(&Highlighter::builtin(), Some(lang), theme, code)
+            cached_syntax_spans(&Highlighter::builtin(), extra_key, Some(lang), theme, code)
         }
         Some(HighlightSource::Syntax(h)) => {
             if h.is_builtin() && lang.is_none_or(|l| l.trim().is_empty()) {
                 return Rc::from([]);
             }
-            cached_syntax_spans(h, lang, theme, code)
+            cached_syntax_spans(h, extra_key, lang, theme, code)
         }
-        Some(HighlightSource::Spans { f, id }) => cached_custom_spans(*id, f.as_ref(), code),
+        Some(HighlightSource::Spans { f, id }) => {
+            let effective_id = match extra_key {
+                Some(ek) => hash_of((*id, ek)) | 1,
+                None => *id,
+            };
+            cached_custom_spans(effective_id, f.as_ref(), code)
+        }
     }
 }
 
 fn cached_syntax_spans(
     highlighter: &Highlighter,
+    extra_key: Option<u64>,
     lang: Option<&str>,
     theme: &SyntaxTheme,
     code: &str,
 ) -> Rc<[Span]> {
     let theme_hash = hash_of(*theme);
-    let hl_id = hash_of((highlighter.is_builtin(), format!("{highlighter:?}")));
+    let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
     let key = hash_of((0u8, hl_id, lang, theme_hash, code));
     if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
         c.get(&key)
@@ -107,7 +107,10 @@ fn cached_syntax_spans(
     }) {
         return hit;
     }
-    let highlights = highlighter.highlight(lang, code);
+    let highlights = match extra_key {
+        Some(ek) => highlighter.clone().key(ek).highlight(lang, code),
+        None => highlighter.highlight(lang, code),
+    };
     let spans: Rc<[Span]> = theme.spans(&highlights, 0).into();
     let bytes = code.len() + spans.len() * size_of::<Span>() + 96;
     SPAN_CACHE.with_borrow_mut(|c| {
