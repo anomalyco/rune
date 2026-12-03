@@ -114,13 +114,9 @@ pub(super) fn key_modifier_state(
     let eff = state.serialize_mods(effective);
     let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective);
     let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, effective);
-    let scroll_lock = state.mod_name_is_active("ScrollLock", effective)
+    let scroll_lock = masks.scroll_lock_active(eff)
         || state.led_name_is_active(xkb::LED_NAME_SCROLL);
-    let alt_graph = if state.get_keymap().mod_get_index("LevelThree") != xkb::MOD_INVALID {
-        state.mod_name_is_active("LevelThree", effective)
-    } else {
-        state.mod_name_is_active(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, effective)
-    };
+    let alt_graph = masks.alt_graph_active(eff);
     crate::KeyModifierState::default()
         .with_caps_lock(caps_lock)
         .with_num_lock(num_lock)

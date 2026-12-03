@@ -21,12 +21,14 @@ struct ResolvedModMasks {
     super_mod: xkb::xkb_mod_mask_t,
     hyper: xkb::xkb_mod_mask_t,
     meta: xkb::xkb_mod_mask_t,
+    alt_graph: xkb::xkb_mod_mask_t,
+    scroll_lock: xkb::xkb_mod_mask_t,
 }
 
 impl ResolvedModMasks {
     fn from_keymap(keymap: &XkbKeymap) -> Self {
         let probe = unsafe { (XKBH.xkb_state_new)(keymap.as_ptr()) };
-        let mut mask_for = |name: &[u8]| -> Option<xkb::xkb_mod_mask_t> {
+        let mask_for = |name: &[u8]| -> Option<xkb::xkb_mod_mask_t> {
             let idx =
                 unsafe { (XKBH.xkb_keymap_mod_get_index)(keymap.as_ptr(), name.as_ptr() as *const c_char) };
             if idx == xkb::XKB_MOD_INVALID {
@@ -38,37 +40,30 @@ impl ResolvedModMasks {
             if probe.is_null() {
                 return None;
             }
-            let active_with = |depressed: u32| -> bool {
-                unsafe {
-                    (XKBH.xkb_state_update_mask)(probe, depressed, 0, 0, 0, 0, 0);
-                    (XKBH.xkb_state_mod_index_is_active)(
-                        probe,
-                        idx,
-                        xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
-                    ) > 0
-                }
+            let Some(vmod_bit) = 1u32.checked_shl(idx) else {
+                return Some(0);
             };
-            let mut mask = 0u32;
-            for bit in 0..8u32 {
-                if active_with(1u32 << bit) {
-                    mask |= 1u32 << bit;
-                }
-            }
-            if mask == 0 && active_with(0xff) {
-                for bit in 0..8u32 {
-                    if !active_with(0xff & !(1u32 << bit)) {
-                        mask |= 1u32 << bit;
-                    }
-                }
-            }
-            Some(mask)
+            // Probe forward: depress the virtual modifier's own bit and read back its
+            // effective real-modifier mask. Works on every libxkbcommon release (1.5–1.7
+            // return 0 from xkb_state_mod_index_is_active for every virtual modifier).
+            let effective = unsafe {
+                (XKBH.xkb_state_update_mask)(probe, vmod_bit, 0, 0, 0, 0, 0);
+                (XKBH.xkb_state_serialize_mods)(
+                    probe,
+                    xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
+                )
+            };
+            Some(effective & 0xff)
         };
         let raw_alt = mask_for(b"Alt\0");
         let raw_super = mask_for(b"Super\0");
         let raw_hyper = mask_for(b"Hyper\0");
         let raw_meta = mask_for(b"Meta\0");
+        let raw_level3 = mask_for(b"LevelThree\0");
+        let raw_scroll_lock = mask_for(b"ScrollLock\0");
         let mod1 = mask_for(xkb::XKB_MOD_NAME_ALT).unwrap_or(0);
         let mod4 = mask_for(xkb::XKB_MOD_NAME_LOGO).unwrap_or(0);
+        let mod5 = mask_for(b"Mod5\0").unwrap_or(0);
         if !probe.is_null() {
             unsafe { (XKBH.xkb_state_unref)(probe) };
         }
@@ -90,7 +85,18 @@ impl ResolvedModMasks {
         };
         let hyper = raw_hyper.unwrap_or(0) & !super_mod & !alt;
         let meta = raw_meta.unwrap_or(0) & !alt & !super_mod & !hyper;
-        Self { alt, super_mod, hyper, meta }
+        let alt_graph = match raw_level3 {
+            Some(m) => m,
+            None => {
+                if mod5 != 0 && (raw_hyper == Some(mod5) || raw_meta == Some(mod5)) {
+                    0
+                } else {
+                    mod5
+                }
+            }
+        };
+        let scroll_lock = raw_scroll_lock.unwrap_or(0);
+        Self { alt, super_mod, hyper, meta, alt_graph, scroll_lock }
     }
 
     #[inline]
@@ -225,28 +231,19 @@ impl XkbState {
         self.modifiers.hyper = ResolvedModMasks::active(self.mod_masks.hyper, effective);
         self.modifiers.meta = ResolvedModMasks::active(self.mod_masks.meta, effective);
         self.modifiers.num_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_NUM);
-        self.modifiers.scroll_lock = self.mod_name_is_active(b"ScrollLock\0");
-        self.modifiers.alt_graph = self
-            .mod_name_active_state(b"LevelThree\0")
-            .unwrap_or_else(|| self.mod_name_is_active(b"Mod5\0"));
+        self.modifiers.scroll_lock = ResolvedModMasks::active(self.mod_masks.scroll_lock, effective);
+        self.modifiers.alt_graph = ResolvedModMasks::active(self.mod_masks.alt_graph, effective);
     }
 
     /// Check if the modifier is active within xkb.
     fn mod_name_is_active(&mut self, name: &[u8]) -> bool {
-        self.mod_name_active_state(name).unwrap_or(false)
-    }
-
-    /// Check if the modifier is active within xkb, returning `None` if the keymap does not
-    /// define `name`.
-    fn mod_name_active_state(&mut self, name: &[u8]) -> Option<bool> {
-        let active = unsafe {
+        unsafe {
             (XKBH.xkb_state_mod_name_is_active)(
                 self.state.as_ptr(),
                 name.as_ptr() as *const c_char,
                 xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
-            )
-        };
-        if active < 0 { None } else { Some(active > 0) }
+            ) > 0
+        }
     }
 }
 

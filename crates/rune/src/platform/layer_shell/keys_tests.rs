@@ -468,6 +468,10 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
         assert!(mods.logo, "Super on Mod4 must set Mods::logo");
         assert!(!ext.hyper() && !ext.xkb_meta());
 
+        st.update_mask(MOD1, 0, 0, 0, 0, 0);
+        let mods = super::key_mods(&st, masks);
+        assert!(mods.alt && !mods.logo, "Alt on Mod1 must set Mods::alt on every libxkbcommon");
+
         st.update_mask(MOD3 | MOD4, 0, 0, 0, 0, 0);
         assert!(super::key_mods(&st, masks).logo);
         assert!(super::key_modifier_state(&st, masks).hyper());
@@ -508,6 +512,110 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
         st.update_mask(MOD1, 0, 0, 0, 0, 0);
         assert!(super::key_mods(&st, masks).alt);
         assert!(!super::key_modifier_state(&st, masks).xkb_meta());
+    }
+
+    // 4. LevelThree (AltGraph) on Mod5 and ScrollLock on Mod3 work via forward probing, even on
+    //    libxkbcommon < 1.8 where mod_name_is_active("LevelThree"/"ScrollLock") always returns 0.
+    {
+        const MOD5: u32 = 1 << 7;
+        let map_str = r#"xkb_keymap {
+            xkb_keycodes "test" {
+                minimum = 8;
+                maximum = 255;
+                <LALT> = 64;
+                <RALT> = 108;
+                <SCLK> = 78;
+                <LWIN> = 133;
+                <AD01> = 24;
+            };
+            xkb_types "test" {
+                virtual_modifiers Alt, Super, LevelThree, ScrollLock;
+                type "ONE_LEVEL" {
+                    modifiers = none;
+                    level_name[Level1] = "Any";
+                };
+            };
+            xkb_compat "test" {
+                virtual_modifiers Alt, Super, LevelThree, ScrollLock;
+                interpret Alt_L+AnyOf(all) { virtualModifier = Alt; action = SetMods(modifiers=modMapMods); };
+                interpret Super_L+AnyOf(all) { virtualModifier = Super; action = SetMods(modifiers=modMapMods); };
+                interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier = LevelThree; action = SetMods(modifiers=modMapMods); };
+                interpret Scroll_Lock+AnyOf(all) { virtualModifier = ScrollLock; action = LockMods(modifiers=modMapMods); };
+            };
+            xkb_symbols "test" {
+                key <AD01> { [ q ] };
+                key <LALT> { [ Alt_L ] };
+                key <LWIN> { [ Super_L ] };
+                key <RALT> { [ ISO_Level3_Shift ] };
+                key <SCLK> { [ Scroll_Lock ] };
+                modifier_map Mod1 { <LALT> };
+                modifier_map Mod3 { <SCLK> };
+                modifier_map Mod4 { <LWIN> };
+                modifier_map Mod5 { <RALT> };
+            };
+        };"#;
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &ctx,
+            map_str.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("valid xkb keymap with LevelThree and ScrollLock");
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        assert_eq!(masks.alt, MOD1);
+        assert_eq!(masks.super_mod, MOD4);
+        assert_eq!(masks.alt_graph, MOD5);
+        assert_eq!(masks.scroll_lock, MOD3);
+
+        let mut st = xkb::State::new(&keymap);
+        st.update_mask(MOD5, 0, 0, 0, 0, 0);
+        assert!(super::key_modifier_state(&st, masks).alt_graph());
+        assert!(!super::key_modifier_state(&st, masks).scroll_lock());
+
+        st.update_mask(0, 0, MOD3, 0, 0, 0);
+        assert!(super::key_modifier_state(&st, masks).scroll_lock());
+        assert!(!super::key_modifier_state(&st, masks).alt_graph());
+    }
+
+    // 5. Minimal keymap without any virtual modifier declarations falls back to Mod1/Mod4/Mod5.
+    {
+        const MOD5: u32 = 1 << 7;
+        let map_str = r#"xkb_keymap {
+            xkb_keycodes "test" {
+                minimum = 8;
+                maximum = 255;
+                <LALT> = 64;
+                <LWIN> = 133;
+                <AD01> = 24;
+            };
+            xkb_types "test" {
+                type "ONE_LEVEL" {
+                    modifiers = none;
+                    level_name[Level1] = "Any";
+                };
+            };
+            xkb_compat "test" {};
+            xkb_symbols "test" {
+                key <AD01> { [ q ] };
+                key <LALT> { [ Alt_L ] };
+                key <LWIN> { [ Super_L ] };
+                modifier_map Mod1 { <LALT> };
+                modifier_map Mod4 { <LWIN> };
+            };
+        };"#;
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &ctx,
+            map_str.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("valid minimal xkb keymap without vmods");
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        assert_eq!(masks.alt, MOD1);
+        assert_eq!(masks.super_mod, MOD4);
+        assert_eq!(masks.alt_graph, MOD5);
     }
 }
 
