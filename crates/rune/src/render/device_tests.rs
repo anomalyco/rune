@@ -23,6 +23,15 @@ fn fallback_instance_descriptor_allows_noncompliant_adapters() {
     assert!(!desc.flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
 }
 
+#[test]
+fn default_backends_restricts_windows_to_dx12() {
+    let expected = if cfg!(target_os = "windows") { wgpu::Backends::DX12 } else { wgpu::Backends::all() };
+    assert_eq!(Gpu::default_backends(), expected);
+    assert_eq!(Gpu::instance_descriptor(Gpu::default_backends(), false).backends, expected);
+    #[cfg(target_os = "windows")]
+    assert!(Gpu::enumerate_adapters_serialized(&Gpu::wgpu_instance()).iter().all(|a| a.get_info().backend == wgpu::Backend::Dx12));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapters() {
@@ -226,7 +235,7 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
@@ -494,7 +503,7 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
