@@ -731,11 +731,18 @@ impl RuntimeCore {
         self.focused_input().is_some_and(|i| i.edit.is_secure())
     }
 
+    /// Whether the focused secure field currently contains non-empty text (without revealing it).
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn focused_secure_nonempty(&self) -> bool {
+        self.focused_input()
+            .is_some_and(|i| i.edit.is_secure() && !i.edit.text.is_empty())
+    }
+
     /// Editing metadata of the currently focused editable text field (plain or secure), for
     /// mobile hosts that configure a soft keyboard (`InputMode`, `single_line`, `secure`).
     /// Returns `None` when no editable field is focused, or when the focused field is read-only,
     /// disabled, authored-hidden, or exiting.
-    #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
     pub(crate) fn focused_editable_input(&self) -> Option<(crate::InputMode, bool, bool)> {
         let input = self.focused_input()?;
         if input.access.is_none() || self.focused_input_read_only() || self.focused_input_disabled() {
@@ -771,7 +778,7 @@ impl RuntimeCore {
     /// the last check, so mobile hosts can re-show a soft keyboard hidden by Back while the field
     /// kept focus.
     #[inline]
-    #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
     pub(crate) fn take_field_tap(&mut self) -> bool {
         std::mem::take(&mut self.edit.field_tap)
     }

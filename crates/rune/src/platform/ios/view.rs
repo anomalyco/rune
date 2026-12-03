@@ -19,7 +19,7 @@ use crate::app::App;
 use crate::file_dialog::DialogOutcome;
 use crate::machine::Attempt;
 use crate::platform::main_queue;
-use crate::runtime::Waker;
+use crate::runtime::{KeyboardEdit, Waker};
 use crate::tooling::AppSpec;
 
 #[cfg(feature = "accessibility")]
@@ -30,12 +30,16 @@ use super::edit_actions::{self, EditAction};
 use super::files::{self, ActivePicker, SecurityScopedGuard};
 use super::haptics::HapticEngine;
 use super::insets;
+use super::keyboard;
 use super::lifecycle::EventPump;
 use super::links;
 use super::machine::{self, Effect, Event, State};
 use super::pacing::{self, TargetPacer};
 use super::picker::{IosPickRequest, SecurityScopeTracker};
 use super::presses;
+use super::text::doc::TextDoc;
+use super::text::input::{self as text_input_host, TextInputHost};
+use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManager};
 use super::touch;
 
 mod lifecycle;
@@ -77,12 +81,14 @@ pub(super) struct ViewInner {
     scroll_top: top::ScrollToTopSentinel,
     active_picker: Option<ActivePicker>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
+    text_sessions: SessionManager,
 }
 
 struct ViewCell {
     slot: Arc<WakeSlot>,
     pump: EventPump,
     inner: RefCell<Option<ViewInner>>,
+    text_host: RefCell<TextInputHost>,
 }
 
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
@@ -383,6 +389,7 @@ unsafe fn step_view_inner(
     }
     #[cfg(feature = "accessibility")]
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
+    let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
     let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
     cell.pump.dispatch(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
@@ -394,14 +401,36 @@ unsafe fn step_view_inner(
         // SAFETY: `view` is live on the main thread (either strongly retained or inside `dealloc`).
         #[cfg(feature = "accessibility")]
         let pick = unsafe {
-            run_event(view, &cell.slot, inner, next_event, &mut pending_notifications)
+            run_event(
+                view,
+                &cell.slot,
+                inner,
+                next_event,
+                &mut pending_text_effects,
+                &mut pending_notifications,
+            )
         };
         #[cfg(not(feature = "accessibility"))]
-        let pick = unsafe { run_event(view, &cell.slot, inner, next_event) };
+        let pick = unsafe {
+            run_event(view, &cell.slot, inner, next_event, &mut pending_text_effects)
+        };
         if let Some(pick) = pick && pending_pick.is_none() {
             pending_pick = Some(pick);
         }
     });
+    if !pending_text_effects.is_empty() {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so synchronous
+        // UIKit `UITextInput` / `becomeFirstResponder` callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            text_input_host::apply_effects(
+                &cell.text_host,
+                view,
+                &cell.slot,
+                pending_text_effects,
+                cell.slot.is_alive(),
+            );
+        }
+    }
     #[cfg(feature = "accessibility")]
     if !pending_notifications.is_empty() && cell.slot.is_alive() {
         // SAFETY: main thread, and `ViewCell` borrow & event pump have ended so UIKit callbacks cannot re-enter.
@@ -418,6 +447,7 @@ unsafe fn run_event(
     slot: &Arc<WakeSlot>,
     inner: &mut ViewInner,
     initial: Event,
+    text_effects: &mut Vec<SessionEffect>,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
     let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
@@ -472,6 +502,11 @@ unsafe fn run_event(
                     inner.app.resize(viewport, scale);
                 }
                 Effect::DetachSurface => {
+                    let sync = inner.text_sessions.close_all();
+                    if let Some(closed) = sync.closed_target {
+                        inner.app.queue_keyboard_closed(closed);
+                    }
+                    text_effects.extend(sync.effects);
                     inner.pacer.pause();
                     let _ = inner.app.take_haptics();
                     #[cfg(feature = "accessibility")]
@@ -568,6 +603,13 @@ unsafe fn run_event(
                                 );
                             }
                         }
+                        if let Some(snapshot) = inner.app.sample_text_session() {
+                            let sync = inner.text_sessions.sync(snapshot);
+                            if let Some(closed) = sync.closed_target {
+                                inner.app.queue_keyboard_closed(closed);
+                            }
+                            text_effects.extend(sync.effects);
+                        }
                         if inner.active_picker.is_none()
                             && pending_pick.is_none()
                             && let Some(req) = inner.app.take_file_dialog()
@@ -588,6 +630,11 @@ unsafe fn run_event(
                 }
                 Effect::Shutdown => {
                     slot.mark_destroying();
+                    let sync = inner.text_sessions.close_all();
+                    if let Some(closed) = sync.closed_target {
+                        inner.app.queue_keyboard_closed(closed);
+                    }
+                    text_effects.extend(sync.effects);
                     inner.pacer.pause();
                     let _ = inner.app.take_haptics();
                     inner.haptics.clear();
@@ -671,7 +718,9 @@ extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
                     safe_area,
                 },
             );
-            presses::ensure_first_responder(Retained::as_ptr(&view) as *mut AnyObject);
+            if !text_responder_is_first(&*view) {
+                presses::ensure_first_responder(Retained::as_ptr(&view) as *mut AnyObject);
+            }
         }
     }
 }
@@ -761,6 +810,14 @@ unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
     }
 }
 
+unsafe fn text_responder_is_first(view: &AnyObject) -> bool {
+    let cell = unsafe { cell_ptr(view) };
+    if cell.is_null() {
+        return false;
+    }
+    unsafe { (*cell).text_host.try_borrow().is_ok_and(|h| h.is_first_responder()) }
+}
+
 extern "C" fn touches_began(
     this: *mut AnyObject,
     _cmd: Sel,
@@ -769,7 +826,9 @@ extern "C" fn touches_began(
 ) {
     // SAFETY: UIKit delivers `touchesBegan:withEvent:` on the main thread with a live `NSSet`.
     unsafe {
-        presses::ensure_first_responder(this);
+        if !this.is_null() && !text_responder_is_first(&*this) {
+            presses::ensure_first_responder(this);
+        }
         forward_touches(this, touches);
     }
 }
@@ -846,6 +905,87 @@ pub(super) unsafe fn dispatch_edit_action(this: *mut AnyObject, action: EditActi
     }
 }
 
+pub(super) unsafe fn query_text_session<R>(
+    view: &Retained<AnyObject>,
+    id: SessionId,
+    f: impl FnOnce(&ActiveSession) -> R,
+) -> Option<R> {
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return None;
+    }
+    let guard = unsafe { (*cell).inner.try_borrow().ok()? };
+    let inner = guard.as_ref()?;
+    inner.text_sessions.active_for(id).map(f)
+}
+
+pub(super) unsafe fn mutate_text_session(
+    view: &Retained<AnyObject>,
+    id: SessionId,
+    f: impl FnOnce(&mut TextDoc) -> Vec<KeyboardEdit>,
+) {
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return;
+    }
+    let (needs_wake, reload_traits) = {
+        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
+            return;
+        };
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        let Some(outcome) = inner.text_sessions.mutate(id, f) else {
+            return;
+        };
+        let has_edits = !outcome.edits.is_empty();
+        for edit in outcome.edits {
+            inner.app.queue_keyboard_edit(outcome.target.clone(), edit);
+        }
+        (has_edits, outcome.reload_traits)
+    };
+    if let Some((reload_id, traits)) = reload_traits {
+        unsafe {
+            text_input_host::apply_effects(
+                &(*cell).text_host,
+                &**view,
+                &(*cell).slot,
+                vec![SessionEffect::ReloadTraits {
+                    id: reload_id,
+                    traits,
+                }],
+                (*cell).slot.is_alive(),
+            );
+        }
+    }
+    if needs_wake {
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+}
+
+pub(super) unsafe fn handle_text_resigned(view: &Retained<AnyObject>, id: SessionId) {
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return;
+    }
+    let closed = {
+        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
+            return;
+        };
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        let Some(target) = inner.text_sessions.on_resigned(id) else {
+            return;
+        };
+        inner.app.queue_keyboard_closed(target);
+        true
+    };
+    if closed {
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+}
+
 extern "C" fn handle_open_url(
     _this: *mut AnyObject,
     _cmd: Sel,
@@ -904,10 +1044,8 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     });
     app.connect_waker(waker.clone());
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
-    #[cfg(feature = "accessibility")]
     let mut observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
-    #[cfg(not(feature = "accessibility"))]
-    let observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
+    observers.extend(unsafe { keyboard::register_observers(Arc::clone(&slot)) });
     #[cfg(feature = "accessibility")]
     let a11y = {
         // SAFETY: main-thread notification observer setup for VoiceOver / Switch Control.
@@ -937,7 +1075,9 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             scroll_top,
             active_picker: None,
             security_scopes: SecurityScopeTracker::default(),
+            text_sessions: SessionManager::default(),
         })),
+        text_host: RefCell::new(TextInputHost::default()),
     }));
     // SAFETY: `view_ptr` is the exclusively-owned, freshly initialized `RuneView`.
     unsafe {

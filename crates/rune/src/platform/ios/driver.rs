@@ -13,7 +13,7 @@ use crate::open_url::incoming::Listeners;
 use crate::platform::embed::{EmbedFrame, LayerHost};
 #[cfg(feature = "accessibility")]
 use crate::runtime::RuntimeCore;
-use crate::runtime::Waker;
+use crate::runtime::{KeyboardEdit, KeyboardTarget, Waker};
 use crate::time::Instant;
 use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
@@ -27,6 +27,7 @@ use super::lifecycle;
 
 
 use super::picker::{self, IosPickRequest};
+use super::text::session::{self as text_session, SessionSnapshot};
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
@@ -74,6 +75,9 @@ pub(super) trait IosApp {
     fn keys_lost(&mut self);
     fn can_perform_edit_action(&mut self, action: EditAction) -> bool;
     fn perform_edit_action(&mut self, action: EditAction) -> bool;
+    fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
+    fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
+    fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(feature = "accessibility")]
@@ -456,6 +460,25 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             host.flush_clipboard();
         }
         handled
+    }
+
+    fn sample_text_session(&mut self) -> Option<SessionSnapshot> {
+        let host = self.host.as_mut()?;
+        Some(text_session::sample_runtime(host.runtime_mut().core_mut()))
+    }
+
+    fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) {
+        if let Some(host) = self.host.as_mut() {
+            host.runtime_mut()
+                .core_mut()
+                .queue_keyboard_edit(target, edit);
+        }
+    }
+
+    fn queue_keyboard_closed(&mut self, target: KeyboardTarget) {
+        if let Some(host) = self.host.as_mut() {
+            host.runtime_mut().core_mut().queue_keyboard_closed(target);
+        }
     }
 
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {

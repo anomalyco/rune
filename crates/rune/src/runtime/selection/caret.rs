@@ -62,6 +62,12 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) caret_follow_check: Option<CaretFollowCheck>,
     /// The composition `App::on_ime` currently has open.
     app_ime_comp: app_ime::AppComposition,
+    /// Node path of the `El::ime_cursor` that opened `app_ime_comp` through a targeted keyboard
+    /// session, if any, so a closed session drops only its own abandoned composition.
+    pub(in crate::runtime) app_ime_owner: Option<String>,
+    /// Monotonic counter bumped whenever Rune itself finishes an open composition
+    /// (`reset_ime == true`), invalidating any in-flight platform input session for that target.
+    pub(in crate::runtime) composition_gen: u64,
     /// The `El::ime_cursor` that has the input method asks for Option as Alt (`El::ime_option_as_alt` / `El::ime_option_as_alt_mode`).
     pub(crate) ime_option_as_alt: crate::OptionAsAlt,
     /// Content purpose hint advertised by the active `El::ime_cursor` (`El::ime_purpose`).
@@ -128,6 +134,8 @@ impl TextInputState {
             caret_follow: false,
             caret_follow_check: None,
             app_ime_comp: Default::default(),
+            app_ime_owner: None,
+            composition_gen: 0,
             ime_option_as_alt: crate::OptionAsAlt::None,
             ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
@@ -156,6 +164,18 @@ impl TextInputState {
     #[inline]
     pub(in crate::runtime) fn app_ime_composing(&self) -> bool {
         self.app_ime_comp.composing()
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn app_preedit(&self) -> Option<&str> {
+        self.app_ime_comp.preedit()
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn caret_rect(&self) -> Option<[f32; 4]> {
+        self.caret.as_ref().map(|(_, r)| *r)
     }
 
     #[inline]

@@ -181,6 +181,7 @@ impl RuntimeCore {
         for effect in self.kbd.focus.step(focus_machine::FocusEvent::Set { path, keyboard, keep_entry }) {
             match effect {
                 focus_machine::FocusEffect::Moved => {
+                    self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
                     self.ime_area = None;
                     self.edit.ime_reset = true;
                     self.edit.caret_blink.activity();

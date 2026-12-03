@@ -312,6 +312,9 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) modal_scope: Option<crate::runtime::focus::ModalScope>,
     /// What has focus, how it shows and where Tab starts (`runtime/input/focus_machine.rs`).
     pub(crate) focus: FocusState,
+    /// Monotonic counter bumped on every focus transition (`FocusEffect::Moved`), scoping
+    /// platform soft-keyboard sessions to one focus instance even when the same path re-focuses.
+    pub(in crate::runtime) focus_gen: u64,
     /// Type-select's typed prefix and when its last key arrived (`now_clock`).
     pub(super) type_select: TypeSelect,
     /// The activation key (Enter, Escape, Space) held down and the focus it was first pressed
@@ -374,6 +377,7 @@ impl KeyboardState {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             focus: Default::default(),
+            focus_gen: 0,
             type_select: Default::default(),
             held: Default::default(),
             modifier_keys: Default::default(),
