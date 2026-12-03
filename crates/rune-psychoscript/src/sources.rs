@@ -16,12 +16,13 @@ pub const ENTRY_TS: &str = "init.ts";
 /// The fallback TSX entry file used when `init.js` and `init.ts` are absent.
 pub const ENTRY_TSX: &str = "init.tsx";
 
-const ENTRY_JSX: &str = "init.jsx";
+/// The fallback JSX entry file used when `init.js`, `init.ts`, and `init.tsx` are absent.
+pub const ENTRY_JSX: &str = "init.jsx";
 
 /// Maximum module source size accepted when compiling plugin modules (2 MiB).
 const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
 
-/// A script's files by `/`-separated path relative to its folder (`init.js`, `init.ts`, `views/row.ts`, `data.json`).
+/// A script's files by `/`-separated path relative to its folder (`init.js`, `init.ts`, `init.tsx`, `init.jsx`, `views/Card.tsx`, `data.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sources {
     files: BTreeMap<String, Arc<str>>,
@@ -50,7 +51,7 @@ impl Sources {
         self.files.insert(normalize(path.as_ref()), source.into());
     }
 
-    /// The module the script starts from, [`ENTRY`] (`init.js`) or [`ENTRY_TS`] (`init.ts`) unless set.
+    /// The module the script starts from ([`ENTRY`], [`ENTRY_TS`], [`ENTRY_TSX`], or [`ENTRY_JSX`] unless set).
     pub fn entry(mut self, path: impl AsRef<str>) -> Self {
         self.entry = Some(normalize(path.as_ref()));
         self
@@ -81,7 +82,7 @@ impl Sources {
         self
     }
 
-    /// Reads every `.js`, `.ts` (excluding `.d.ts`), and `.json` file under `dir`, recursively.
+    /// Reads every `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` file under `dir`, recursively.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_dir(dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
         fn walk(
@@ -126,7 +127,7 @@ impl Sources {
         self.files.keys().map(String::as_str)
     }
 
-    /// Precompiles every `.js` and `.ts` file off-thread into [`psychoscript::CompiledModule`]s.
+    /// Precompiles every `.js`, `.jsx`, `.ts`, and `.tsx` file off-thread into [`psychoscript::CompiledModule`]s.
     /// Runs safely on any thread.
     pub fn compile(&self) -> Result<Compiled, ScriptError> {
         self.compile_reusing(None)

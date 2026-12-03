@@ -613,6 +613,14 @@ return (function(host) {
     arrPush(out, item);
   }
 
+  const CONTAINER_TAGS = createObj(null);
+  CONTAINER_TAGS.box = true;
+  CONTAINER_TAGS.row = true;
+  CONTAINER_TAGS.col = true;
+  CONTAINER_TAGS.scroll = true;
+  CONTAINER_TAGS.spacer = true;
+  CONTAINER_TAGS.divider = true;
+
   function makeJsx(ui) {
     // Snapshot all own UI node constructors on `@rune/ui` into a null-prototype map so JSX
     // dispatch is immune to prototype pollution or later tampering of the module object.
@@ -627,6 +635,9 @@ return (function(host) {
 
     function h(tag, props) {
       const argc = arguments.length;
+      if (props !== null && props !== undefined && (typeof props !== "object" || isArray(props))) {
+        throw new TypeErrorCtor("JSX props must be an object, null, or undefined");
+      }
       if (tag === FRAGMENT) {
         const flat = [];
         for (let i = 2; i < argc; i++) {
@@ -637,9 +648,9 @@ return (function(host) {
       if (typeof tag === "function") {
         let nextProps;
         if (argc <= 2) {
-          nextProps = props != null ? props : {};
+          nextProps = props != null ? props : createObj(null);
         } else {
-          nextProps = {};
+          nextProps = createObj(null);
           if (props != null) {
             const pKeys = objKeys(props);
             for (let i = 0; i < pKeys.length; i++) {
@@ -678,7 +689,9 @@ return (function(host) {
               out += StringCtor(c);
             } else {
               throw new TypeErrorCtor(
-                "JSX <text> children must be strings or numbers, got " + typeof c
+                "JSX <text> children must be strings or numbers, got " +
+                  typeof c +
+                  " (use <rich> for inline styled elements)"
               );
             }
           }
@@ -690,7 +703,7 @@ return (function(host) {
         if (tag === "virtualList") {
           return props != null ? fnCall(ctor, ui, props) : fnCall(ctor, ui);
         }
-        if (tag === "button" && flat.length > 0) {
+        if (!CONTAINER_TAGS[tag] && flat.length > 0) {
           let allText = true;
           for (let i = 0; i < flat.length; i++) {
             const t = typeof flat[i];
@@ -704,19 +717,7 @@ return (function(host) {
             for (let i = 0; i < flat.length; i++) {
               label += typeof flat[i] === "string" ? flat[i] : StringCtor(flat[i]);
             }
-            if (props != null && props.text !== undefined) {
-              return fnCall(ctor, ui, label, props);
-            }
-            const merged = {};
-            if (props != null) {
-              const pKeys = objKeys(props);
-              for (let i = 0; i < pKeys.length; i++) {
-                const k = pKeys[i];
-                merged[k] = props[k];
-              }
-            }
-            merged.text = label;
-            return fnCall(ctor, ui, label, merged);
+            return props != null ? fnCall(ctor, ui, label, props) : fnCall(ctor, ui, label);
           }
         }
         if (flat.length > 0) {

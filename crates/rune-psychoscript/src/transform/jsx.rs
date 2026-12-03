@@ -43,21 +43,31 @@ impl Collector<'_> {
     }
 }
 
+fn replace_jsx(collector: &mut Collector<'_>, span: Span, mut lowered: String) {
+    let start = span.start as usize;
+    if start > 0 && is_ident_continue(collector.source.as_bytes()[start - 1]) {
+        lowered.insert(0, ' ');
+    }
+    collector.replace(start, span.end as usize, lowered);
+}
+
 /// Lowers a JSX element into `__rune_jsx(...)` while preserving 1:1 line numbers across its span.
-pub(super) fn lower_element<'a>(collector: &mut Collector<'_>, el: &JSXElement<'a>) -> String {
+pub(super) fn visit_element<'a>(collector: &mut Collector<'_>, el: &JSXElement<'a>) {
     let mut e = Emitter::new(collector, el.span.start as usize);
     e.emit_element(el);
     e.sync_line(el.span.end as usize);
-    e.out
+    let out = e.out;
+    replace_jsx(collector, el.span, out);
 }
 
 /// Lowers a JSX fragment (`<>...</>`) into `__rune_jsx(__rune_frag, null, ...)` while preserving
 /// 1:1 line numbers across its span.
-pub(super) fn lower_fragment<'a>(collector: &mut Collector<'_>, frag: &JSXFragment<'a>) -> String {
+pub(super) fn visit_fragment<'a>(collector: &mut Collector<'_>, frag: &JSXFragment<'a>) {
     let mut e = Emitter::new(collector, frag.span.start as usize);
     e.emit_fragment(frag);
     e.sync_line(frag.span.end as usize);
-    e.out
+    let out = e.out;
+    replace_jsx(collector, frag.span, out);
 }
 
 struct Emitter<'c, 's> {
@@ -98,6 +108,7 @@ impl<'c, 's> Emitter<'c, 's> {
     }
 
     fn push_lowered_expr(&mut self, expr: &Expression<'_>) {
+        let wrap_parens = matches!(expr, Expression::SequenceExpression(_));
         let span = expr.span();
         self.sync_line(span.start as usize);
         let lowered = self.collector.lower_expression(expr);
@@ -114,7 +125,13 @@ impl<'c, 's> Emitter<'c, 's> {
         self.scanned_pos = end;
         self.scanned_newlines += orig_nl;
         self.emitted_newlines += lowered_nl;
-        self.out.push_str(&lowered);
+        if wrap_parens {
+            self.out.push('(');
+            self.out.push_str(&lowered);
+            self.out.push(')');
+        } else {
+            self.out.push_str(&lowered);
+        }
     }
 
     fn emit_element(&mut self, el: &JSXElement<'_>) {
@@ -387,6 +404,14 @@ fn decode_entity(name: &str) -> Option<char> {
         "middot" => Some('\u{00B7}'),
         "bull" => Some('\u{2022}'),
         "hellip" => Some('\u{2026}'),
+        "copy" => Some('\u{00A9}'),
+        "times" => Some('\u{00D7}'),
+        "deg" => Some('\u{00B0}'),
+        "trade" => Some('\u{2122}'),
+        "lsquo" => Some('\u{2018}'),
+        "rsquo" => Some('\u{2019}'),
+        "ldquo" => Some('\u{201C}'),
+        "rdquo" => Some('\u{201D}'),
         "mdash" => Some('\u{2014}'),
         "ndash" => Some('\u{2013}'),
         "rarr" => Some('\u{2192}'),

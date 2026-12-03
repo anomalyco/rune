@@ -280,18 +280,20 @@ impl Base {
                         host_setup(&mut host)?;
                     }
 
-                    let ui_live = ctx.get_val(ui_handle);
-                    let jsx_pair = ctx
-                        .call_fn_val(make_jsx_val, Val::UNDEFINED, &[ui_live])
-                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
-                    let jsx_fn = ctx.obj_get_str(jsx_pair, "h").unwrap_or(Val::UNDEFINED);
-                    let frag_val = ctx
-                        .obj_get_str(jsx_pair, "Fragment")
-                        .unwrap_or(Val::UNDEFINED);
-                    ctx.obj_set_str(ui_live, "h", jsx_fn);
-                    ctx.obj_set_str(ui_live, "Fragment", frag_val);
-                    ctx.set_global("__rune_jsx", jsx_fn);
-                    ctx.set_global("__rune_frag", frag_val);
+                    if let Some(active_ui) = modules.borrow().get("@rune/ui").copied() {
+                        let ui_live = ctx.get_val(active_ui);
+                        let jsx_pair = ctx
+                            .call_fn_val(make_jsx_val, Val::UNDEFINED, &[ui_live])
+                            .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                        let jsx_fn = ctx.obj_get_str(jsx_pair, "h").unwrap_or(Val::UNDEFINED);
+                        let frag_val = ctx
+                            .obj_get_str(jsx_pair, "Fragment")
+                            .unwrap_or(Val::UNDEFINED);
+                        ctx.obj_set_str(ui_live, "h", jsx_fn);
+                        ctx.obj_set_str(ui_live, "Fragment", frag_val);
+                        ctx.set_global("__rune_jsx", jsx_fn);
+                        ctx.set_global("__rune_frag", frag_val);
+                    }
 
                     Ok((view, run_task_fn, dispose_abort_fn))
                 },

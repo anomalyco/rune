@@ -161,12 +161,10 @@ fn expand_tabs(line: &str) -> String {
     line.replace('\t', "  ")
 }
 
-/// Approximate monospace cell width of `ch` (0 for combining/zero-width marks, 2 for wide CJK,
-/// fullwidth forms, and wide emoji/symbol blocks, 1 otherwise).
+/// Approximate monospace cell width of an expanded-line `ch` (0 for combining/zero-width marks
+/// and emoji skin-tone modifiers, 2 for wide CJK, fullwidth forms, and emoji-presentation symbols,
+/// 1 otherwise).
 fn char_display_width(ch: char) -> usize {
-    if ch == '\t' {
-        return TAB_WIDTH;
-    }
     let cp = ch as u32;
     if matches!(
         cp,
@@ -175,8 +173,10 @@ fn char_display_width(ch: char) -> usize {
             | 0x1DC0..=0x1DFF
             | 0x200B..=0x200F
             | 0x20D0..=0x20FF
+            | 0x3099..=0x309A
             | 0xFE00..=0xFE0F
             | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
             | 0xE0100..=0xE01EF
     ) {
         return 0;
@@ -189,7 +189,31 @@ fn char_display_width(ch: char) -> usize {
             | 0x23E9..=0x23F3
             | 0x23F8..=0x23FA
             | 0x25FD..=0x25FE
-            | 0x2600..=0x27BF
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
             | 0x2E80..=0x303E
             | 0x3040..=0xA4CF
             | 0xAC00..=0xD7A3

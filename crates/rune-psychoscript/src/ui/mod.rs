@@ -216,14 +216,14 @@ pub(crate) fn attach<S: 'static>() -> &'static Attach {
 }
 
 fn press<S: 'static>(el: &mut El, cb: Rc<Callback>, key: Option<Rc<str>>, fields: Fields) {
-    el.set_on_press_tx(move |s: &mut S, tx| run_press(s, tx, &cb, key.as_deref(), &fields));
+    el.set_on_press_tx(move |s: &mut S, tx| run_press(s, tx, &cb, key.clone(), &fields));
 }
 
 pub(crate) fn run_press<S: 'static>(
     s: &mut S,
     tx: &mut rune::Tx,
     cb: &Rc<Callback>,
-    key: Option<&str>,
+    key: Option<Rc<str>>,
     fields: &Fields,
 ) {
     if let Some(script) = cb.script.upgrade() {
@@ -232,7 +232,9 @@ pub(crate) fn run_press<S: 'static>(
             fields: fields.clone(),
             ..Event::press(key, mods.shift, mods.alt, mods.cmd)
         };
-        script.around_write(s, Some(tx), |tx| script.handle(cb, event, tx));
+        script.around_write(s, Some(tx), |tx| {
+            let _ = script.handle(cb, event, tx);
+        });
     }
 }
 
@@ -242,9 +244,11 @@ fn middle<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
             let mods = tx.mods();
             let event = Event {
                 kind: "middle-press",
-                ..Event::press(key.as_deref(), mods.shift, mods.alt, mods.cmd)
+                ..Event::press(key.clone(), mods.shift, mods.alt, mods.cmd)
             };
-            script.around_write(s, Some(tx), |tx| script.handle(&cb, event, tx));
+            script.around_write(s, Some(tx), |tx| {
+                let _ = script.handle(&cb, event, tx);
+            });
         }
     })
 }
@@ -277,7 +281,7 @@ fn drag<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
             };
             let event = Event {
                 kind: "drag",
-                key: key.as_deref(),
+                key: key.clone(),
                 mods: Some((mods.shift, mods.alt, mods.cmd)),
                 rows: None,
                 entered: None,
@@ -286,7 +290,9 @@ fn drag<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
                 href: None,
                 fields: Rc::new([]),
             };
-            script.around_write(s, Some(tx), |tx| script.handle(&cb, event, tx));
+            script.around_write(s, Some(tx), |tx| {
+                let _ = script.handle(&cb, event, tx);
+            });
         }
     })
 }
@@ -297,16 +303,18 @@ fn link<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
             let mods = tx.mods();
             let event = Event {
                 kind: "link",
-                key: key.as_deref(),
+                key: key.clone(),
                 mods: Some((mods.shift, mods.alt, mods.cmd)),
                 rows: None,
                 entered: None,
                 scroll: None,
                 drag: None,
-                href: Some(href),
+                href: Some(href.into()),
                 fields: Rc::new([]),
             };
-            script.around_write(s, Some(tx), |tx| script.handle(&cb, event, tx));
+            script.around_write(s, Some(tx), |tx| {
+                let _ = script.handle(&cb, event, tx);
+            });
         }
     })
 }
@@ -316,7 +324,7 @@ fn hover<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
         if let Some(script) = cb.script.upgrade() {
             let event = Event {
                 kind: "hover",
-                key: key.as_deref(),
+                key: key.clone(),
                 mods: None,
                 rows: None,
                 entered: Some(on),
@@ -325,7 +333,9 @@ fn hover<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
                 href: None,
                 fields: Rc::new([]),
             };
-            script.around_write(s, Some(tx), |tx| script.handle(&cb, event, tx));
+            script.around_write(s, Some(tx), |tx| {
+                let _ = script.handle(&cb, event, tx);
+            });
         }
     })
 }
@@ -374,21 +384,21 @@ pub(crate) struct DragReport {
     pub(crate) cancelled: bool,
 }
 
-/// A `UiEvent` passed to JS event handlers.
-pub(crate) struct Event<'a> {
+/// An owned `UiEvent` passed to JS event handlers (or deferred inside a [`crate::RoutedEvent`]).
+pub(crate) struct Event {
     pub(crate) kind: &'static str,
-    pub(crate) key: Option<&'a str>,
+    pub(crate) key: Option<Rc<str>>,
     pub(crate) mods: Option<(bool, bool, bool)>,
     pub(crate) rows: Option<(usize, usize)>,
     pub(crate) entered: Option<bool>,
     pub(crate) scroll: Option<rune::ScrollPos>,
     pub(crate) drag: Option<DragReport>,
-    pub(crate) href: Option<&'a str>,
+    pub(crate) href: Option<Box<str>>,
     pub(crate) fields: Fields,
 }
 
-impl<'a> Event<'a> {
-    pub(crate) fn press(key: Option<&'a str>, shift: bool, alt: bool, cmd: bool) -> Self {
+impl Event {
+    pub(crate) fn press(key: Option<Rc<str>>, shift: bool, alt: bool, cmd: bool) -> Self {
         Event {
             kind: "press",
             key,
@@ -413,7 +423,7 @@ impl<'a> Event<'a> {
         let cap = base + self.fields.len();
         Record::build(ctx, cap, |r| {
             r.str("kind", self.kind);
-            if let Some(key) = self.key {
+            if let Some(key) = self.key.as_deref() {
                 r.str("key", key);
             }
             if let Some((shift, alt, cmd)) = self.mods {
@@ -450,7 +460,7 @@ impl<'a> Event<'a> {
                 r.num("dy", f64::from(d.dy));
                 r.bool("cancelled", d.cancelled);
             }
-            if let Some(href) = self.href {
+            if let Some(href) = self.href.as_deref() {
                 r.str("href", href);
             }
             for (name, value) in self.fields.iter() {

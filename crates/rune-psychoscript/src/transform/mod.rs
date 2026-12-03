@@ -601,13 +601,11 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
-        let lowered = jsx::lower_element(self, it);
-        self.replace(it.span.start as usize, it.span.end as usize, lowered);
+        jsx::visit_element(self, it);
     }
 
     fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
-        let lowered = jsx::lower_fragment(self, it);
-        self.replace(it.span.start as usize, it.span.end as usize, lowered);
+        jsx::visit_fragment(self, it);
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {

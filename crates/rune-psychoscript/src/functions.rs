@@ -10,13 +10,14 @@ use rune::{El, Tx};
 use crate::bridge::{HostCtx, Val};
 use crate::card::{error_card, row_error};
 use crate::handle::{JsFn, JsObj};
-use crate::options::EventRouter;
+use crate::options::{EventRouter, RoutedEvent};
 use crate::script::{Inner, LogLevel, Reload};
 use crate::sources::{Compiled, Sources};
+use crate::ui::nodes::take_node_or_fragment;
 use crate::ui::props;
 use crate::ui::rows::Spec;
-use crate::ui::view::{mix, mix_salt};
-use crate::ui::{Callback, Env, Event, attach, top, unwrap_handle, with_frame};
+use crate::ui::view::{mix, mix_salt, tag_id};
+use crate::ui::{Callback, Env, Event, attach, with_frame};
 use crate::vm::{Vm, export_fn_in_ctx};
 use crate::{Data, ErrorKind, Script, ScriptError};
 
@@ -69,13 +70,9 @@ impl Script {
         let i = &self.inner;
         i.dark.set(dark);
         let surface: Rc<str> = Rc::from(id);
-        let id = format!("{}{id}", i.prefix);
-        let salt = mix_salt(
-            i.salt.get(),
-            dark,
-            i.effective_reduced_motion(),
-            i.current_event_tag(),
-        );
+        let tag = i.current_event_tag();
+        let id = tag_id(format!("{}{id}", i.prefix), tag);
+        let salt = mix_salt(i.salt.get(), dark, i.effective_reduced_motion(), tag);
         rune::memo::memo_with_hash(id.clone(), mix(version, salt), || {
             i.render_with::<S>(surface, dark, f, build_args).key(id)
         })
@@ -242,9 +239,9 @@ impl Inner {
         self.event_tags.borrow().last().copied()
     }
 
-    pub(crate) fn handle(&self, cb: &Callback, event: Event<'_>, tx: Option<&mut Tx>) {
+    pub(crate) fn handle(&self, cb: &Rc<Callback>, event: Event, tx: Option<&mut Tx>) -> bool {
         if self.vm().is_none_or(|vm| vm.id != cb.vm) {
-            return;
+            return false;
         }
         let routed = cb.tag.and_then(|tag| {
             self.event_router
@@ -253,21 +250,26 @@ impl Inner {
                 .map(|router| (tag, router))
         });
         if let Some((tag, router)) = routed {
-            let mut tx = tx;
-            let mut event = Some(event);
-            router(tag, &mut || {
-                if let Some(event) = event.take() {
-                    self.dispatch_callback(cb, event, tx.take());
-                }
-            });
+            let ev = RoutedEvent {
+                script: self.weak.clone(),
+                cb: cb.clone(),
+                event,
+                tag,
+            };
+            router(tag, ev, tx)
         } else {
-            self.dispatch_callback(cb, event, tx);
+            self.dispatch_callback(cb, &event, tx)
         }
     }
 
-    fn dispatch_callback(&self, cb: &Callback, event: Event<'_>, tx: Option<&mut Tx>) {
+    pub(crate) fn dispatch_callback(
+        &self,
+        cb: &Callback,
+        event: &Event,
+        tx: Option<&mut Tx>,
+    ) -> bool {
         if self.vm().is_none_or(|vm| vm.id != cb.vm) {
-            return;
+            return false;
         }
         let func_handle = cb.func;
         self.enter(tx, |vm, session| {
@@ -279,7 +281,8 @@ impl Inner {
                     Vm::spawn_task_in_ctx(ctx, run_task, f, &[ev_val])
                 })
                 .map_err(ScriptError::from)?
-        });
+        })
+        .is_some()
     }
 
     pub(crate) fn not_running(&self) -> ScriptError {
@@ -451,7 +454,7 @@ impl Inner {
             spec.id.clone(),
             spec.dark,
             spec.reduced_motion,
-            spec.render.tag.or_else(|| self.current_event_tag()),
+            spec.render.tag,
             true,
             |ctx, _| {
                 let func = ctx.get_fn(f_handle);
@@ -565,21 +568,8 @@ impl Inner {
 }
 
 pub(crate) fn take_root(ctx: &HostCtx<'_>, out: Val) -> Result<El, ScriptError> {
-    if out.is_nullish() {
-        return Ok(rune::el());
-    }
-    if let Some(handle) = unwrap_handle(ctx, out) {
-        return top(|f| f.take(handle))
-            .unwrap_or_else(|| Err("no render in progress".into()))
-            .map_err(|msg| ScriptError::new(ErrorKind::Runtime, msg));
-    }
-    Err(ScriptError::new(
-        ErrorKind::Runtime,
-        format!(
-            "a render function must return a ui node, not a {}",
-            ctx.type_name(out)
-        ),
-    ))
+    take_node_or_fragment(ctx, out, "a render function")
+        .map_err(|msg| ScriptError::new(ErrorKind::Runtime, msg))
 }
 
 #[cfg(test)]

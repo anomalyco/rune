@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use rune::{Cx, Env, Runtime, col};
 
-use crate::{Data, EventRouter, HostNode, JsFn, Script, ScriptOptions, Sources};
+use crate::{Data, EventRouter, HostNode, JsFn, RoutedEvent, Script, ScriptOptions, Sources};
 
 fn export(script: &Script, name: &str) -> JsFn {
     let module = script.module().expect("module");
@@ -97,10 +97,12 @@ module.exports = {
 
     let options = ScriptOptions::new()
         .node(host_btn)
-        .event_router(move |tag, run| {
+        .event_router(move |tag, ev, tx| {
+            assert_eq!(ev.tag(), tag);
             routed_router.borrow_mut().push((tag, "before"));
-            run();
+            let ok = ev.run(tx);
             routed_router.borrow_mut().push((tag, "after"));
+            ok
         });
 
     let script = Script::with_options("router_all", Sources::single(src), options);
@@ -246,9 +248,9 @@ module.exports = {
     assert!(script.error().is_none(), "start: {:?}", script.error());
 
     // Set router dynamically via Script::set_event_router.
-    let router: EventRouter = Rc::new(move |tag, run| {
+    let router: EventRouter = Rc::new(move |tag, ev, tx| {
         tags_in.borrow_mut().push(tag);
-        run();
+        ev.run(tx)
     });
     script.set_event_router(Some(router));
 
@@ -365,11 +367,9 @@ module.exports = {
     let script = Script::with_options(
         "router_drop_memo",
         Sources::single(src),
-        ScriptOptions::new().event_router(move |tag, run| {
+        ScriptOptions::new().event_router(move |tag, ev, tx| {
             seen_in.borrow_mut().push(tag);
-            if allow_in.get() {
-                run();
-            }
+            if allow_in.get() { ev.run(tx) } else { false }
         }),
     );
     let panel = export(&script, "panel");
@@ -431,5 +431,119 @@ module.exports = {
     assert_eq!(
         rt.state.script.query("count", []).expect("c"),
         Data::from(2)
+    );
+}
+
+#[test]
+fn same_frame_dual_event_tags_do_not_collide_in_memo_and_routed_event_can_be_deferred() {
+    let pending: Rc<RefCell<Option<RoutedEvent>>> = Rc::default();
+    let pending_router = pending.clone();
+    let seen_tags: Rc<RefCell<Vec<u64>>> = Rc::default();
+    let seen_in = seen_tags.clone();
+
+    let src = r#"
+const ui = require("@rune/ui");
+let builds = 0;
+const pressed = [];
+module.exports = {
+  panel(view, label) {
+    builds += 1;
+    return ui.box({ w: 100, h: 30 }, [
+      view.Memo("shared-card", 1, () =>
+        ui.box({ w: 100, h: 30 }, [
+          ui.row({
+            key: "btn-" + label,
+            w: 100,
+            h: 30,
+            onPress() { pressed.push(label); },
+          }, [ui.text(label)]),
+        ])
+      ),
+    ]);
+  },
+  stats() { return { builds, pressed: pressed.slice() }; },
+};
+"#;
+    let script = Script::with_options(
+        "dual_tag_defer",
+        Sources::single(src),
+        ScriptOptions::new().event_router(move |tag, ev, _tx| {
+            assert_eq!(ev.tag(), tag);
+            seen_in.borrow_mut().push(tag);
+            // Defer execution: store the owned RoutedEvent instead of running synchronously.
+            *pending_router.borrow_mut() = Some(ev);
+            true
+        }),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let panel = export(&script, "panel");
+
+    struct Host {
+        script: Script,
+        panel: JsFn,
+    }
+
+    let mut rt = Runtime::new(
+        Host { script, panel },
+        |s: &Host, _: &mut Cx<Host>| {
+            // Render the EXACT same surface ID ("shared") under two different tags in one frame.
+            let win1 = s.script.with_event_tag(101, || {
+                s.script
+                    .render_fn::<Host>("shared", 1, true, &s.panel, &[Data::from("w1")])
+            });
+            let win2 = s.script.with_event_tag(202, || {
+                s.script
+                    .render_fn::<Host>("shared", 1, true, &s.panel, &[Data::from("w2")])
+            });
+            col().size(120.0, 80.0).children([win1, win2])
+        },
+        (120.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.state.script.log().is_empty(),
+        "logs: {:?}",
+        rt.state.script.log()
+    );
+
+    // Steady frame must hit BOTH distinct per-tag memos with zero VM calls!
+    let calls_before = rt.state.script.metrics().vm_calls;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.script.metrics().vm_calls,
+        calls_before,
+        "both tagged surfaces must remain cached without memo collision"
+    );
+
+    // Click win1: router defers RoutedEvent (does NOT run JS yet).
+    let (x1, y1) = rt.find("btn-w1").expect("btn-w1");
+    rt.pointer_down(x1, y1);
+    rt.pointer_up(x1, y1);
+    rt.frame(0.016);
+    assert_eq!(seen_tags.borrow().as_slice(), &[101]);
+    let s_before = rt.state.script.query("stats", []).expect("stats");
+    assert_eq!(s_before.get("pressed"), &Data::List(vec![]));
+
+    // Now drain the deferred RoutedEvent AFTER handle() has returned!
+    let ev1 = pending.borrow_mut().take().expect("deferred ev1");
+    assert_eq!(ev1.tag(), 101);
+    assert!(ev1.run(None));
+
+    // Click win2 and drain its deferred RoutedEvent too.
+    let (x2, y2) = rt.find("btn-w2").expect("btn-w2");
+    rt.pointer_down(x2, y2);
+    rt.pointer_up(x2, y2);
+    rt.frame(0.016);
+    assert_eq!(seen_tags.borrow().as_slice(), &[101, 202]);
+    let ev2 = pending.borrow_mut().take().expect("deferred ev2");
+    assert_eq!(ev2.tag(), 202);
+    assert!(ev2.run(None));
+
+    let s_after = rt.state.script.query("stats", []).expect("stats");
+    assert_eq!(
+        s_after.get("pressed"),
+        &Data::List(vec![Data::from("w1"), Data::from("w2")])
     );
 }

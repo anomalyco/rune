@@ -15,7 +15,7 @@ use crate::scroll::{PendingScroll, ScrollState};
 use crate::sources::{Compiled, Sources};
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
-use crate::ui::view::{mix, mix_salt};
+use crate::ui::view::{mix, mix_salt, tag_id};
 use crate::ui::{Callback, Event, Palette};
 use crate::vm::{Base, Setup, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
@@ -158,8 +158,9 @@ impl Script {
         i.dark.set(dark);
         i.reduced_motion.set(cx.is_reduced_motion());
         let reduced = i.effective_reduced_motion();
-        let id = format!("{}{name}", i.prefix);
-        let salt = mix_salt(i.salt.get(), dark, reduced, i.current_event_tag());
+        let tag = i.current_event_tag();
+        let id = tag_id(format!("{}{name}", i.prefix), tag);
+        let salt = mix_salt(i.salt.get(), dark, reduced, tag);
         rune::memo::memo_with_hash(id.clone(), mix(i.version.get(), salt), || {
             i.render::<S>(name, dark, reduced).key(id)
         })
@@ -531,10 +532,9 @@ impl Inner {
             if item.cb.vm != vm.id {
                 continue;
             }
-            self.scroll.borrow_mut().record_last(path, item.snap);
             let event = Event {
                 kind: "scroll",
-                key: item.key.as_deref(),
+                key: item.key.clone(),
                 mods: None,
                 rows: None,
                 entered: None,
@@ -543,8 +543,10 @@ impl Inner {
                 href: None,
                 fields: Rc::new([]),
             };
-            self.handle(&item.cb, event, Some(tx));
-            delivered = true;
+            if self.handle(&item.cb, event, Some(tx)) {
+                self.scroll.borrow_mut().record_last(path, item.snap);
+                delivered = true;
+            }
         }
         delivered
     }

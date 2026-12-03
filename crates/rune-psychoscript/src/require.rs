@@ -114,17 +114,17 @@ impl ModuleLoader {
         }
         let candidates = [
             format!("{base}.js"),
-            format!("{base}.jsx"),
             format!("{base}.ts"),
             format!("{base}.tsx"),
+            format!("{base}.jsx"),
             format!("{base}/index.js"),
-            format!("{base}/index.jsx"),
             format!("{base}/index.ts"),
             format!("{base}/index.tsx"),
+            format!("{base}/index.jsx"),
             format!("{base}/init.js"),
-            format!("{base}/init.jsx"),
             format!("{base}/init.ts"),
             format!("{base}/init.tsx"),
+            format!("{base}/init.jsx"),
             format!("{base}.json"),
         ];
         candidates

@@ -278,7 +278,7 @@ export default {
     assert_eq!(
         calls,
         vec![
-            (Some("Save 3".into()), Some("Save 3".into())),
+            (Some("Save 3".into()), None),
             (None, Some("Explicit".into())),
             (None, None),
         ]
@@ -496,4 +496,217 @@ export default {
         script.query("probe", []).expect("probe"),
         Data::from("A|B|C|D")
     );
+}
+
+#[test]
+fn jsx_prevents_keyword_fusion_and_parenthesizes_sequence_spreads() {
+    let sources = Sources::new().with(
+        "init.tsx",
+        r#"
+let sideEffect = 0;
+function makeEl() {
+  return<box key="fused-el" w={100} h={20}><text key="t1">ok</text></box>;
+}
+function makeFrag() {
+  return<><text key="t2">hi</text></>;
+}
+export default {
+  render() {
+    const props = { key: "seq-box", w: 100, h: 20 };
+    return (
+      <col w={200} h={100}>
+        {makeEl()}
+        {makeFrag()}
+        <box {...(sideEffect += 1, props)}>
+          <text key="t3">spread-seq</text>
+        </box>
+      </col>
+    );
+  },
+  sideEffect() { return sideEffect; },
+};
+"#,
+    );
+    let script = Script::new("jsx_kw_fusion", sources);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert_eq!(rt.state.query("sideEffect", []).expect("se"), Data::from(1));
+    let text_of = |key: &str| -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+    };
+    assert_eq!(text_of("t1").as_deref(), Some("ok"));
+    assert_eq!(text_of("t2").as_deref(), Some("hi"));
+    assert_eq!(text_of("t3").as_deref(), Some("spread-seq"));
+}
+
+#[test]
+fn jsx_uses_replaced_ui_module_after_host_setup_without_use_after_unpin() {
+    let options = ScriptOptions::new().setup(|host| {
+        let orig_ui = host.get_module("@rune/ui").expect("@rune/ui");
+        let orig_text = host.ctx().obj_get_str(orig_ui, "text").expect("ui.text");
+        let orig_col = host.ctx().obj_get_str(orig_ui, "col").expect("ui.col");
+        let custom_ui = host.ctx().new_object(4);
+        host.ctx().obj_set_str(custom_ui, "text", orig_text);
+        host.ctx().obj_set_str(custom_ui, "col", orig_col);
+        // Replaces and unpins the original @rune/ui handle before makeJsx runs.
+        host.register_module("@rune/ui", custom_ui);
+        Ok(())
+    });
+
+    let script = Script::with_options(
+        "replaced_ui",
+        Sources::new().with(
+            "init.tsx",
+            r#"
+export default {
+  render() {
+    return <col w={200} h={40}><text key="custom-ui-ok">Replaced OK</text></col>;
+  },
+};
+"#,
+        ),
+        options,
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    let got = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("custom-ui-ok"))
+        .and_then(|e| e.text);
+    assert_eq!(got.as_deref(), Some("Replaced OK"));
+}
+
+#[test]
+fn jsx_host_node_content_works_under_strict_props_and_text_element_child_suggests_rich() {
+    let seen = Rc::new(RefCell::new(Vec::<(Option<String>, Option<f64>)>::new()));
+    let seen_in = seen.clone();
+    let icon_node = HostNode::new("icon", move |a| {
+        seen_in
+            .borrow_mut()
+            .push((a.content().map(str::to_owned), a.number("size")));
+        Ok(rune::text(a.content().unwrap_or_default().to_owned()))
+    })
+    .props(|k| k == "size");
+
+    let script = Script::with_options(
+        "strict_icon",
+        Sources::new().with(
+            "init.tsx",
+            r#"
+export default {
+  render() {
+    return (
+      <col w={200} h={60}>
+        <icon size={16}>check</icon>
+      </col>
+    );
+  },
+};
+"#,
+        ),
+        ScriptOptions::new().strict_props(true).node(icon_node),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[(Some("check".into()), Some(16.0))]
+    );
+
+    // Putting an element inside <text> yields a helpful error mentioning <rich>.
+    let bad = Script::new(
+        "text_el_child",
+        Sources::new().with(
+            "init.tsx",
+            "export default { render() { return <text><box /></text>; } };",
+        ),
+    );
+    let _ = bad.render_uncached::<()>("render", true);
+    let msg = bad
+        .log()
+        .last()
+        .map(|l| l.message.clone())
+        .unwrap_or_default();
+    assert!(
+        msg.contains("use <rich> for inline styled elements"),
+        "expected <rich> hint, got: {msg}"
+    );
+}
+
+#[test]
+fn top_level_fragments_and_imperative_nested_fragment_children_render_cleanly() {
+    let sources = Sources::new().with(
+        "init.tsx",
+        r#"
+const ui = require("@rune/ui");
+export default {
+  single() {
+    return <><text key="single-frag">Hi</text></>;
+  },
+  multi() {
+    return (
+      <>
+        <text key="multi-a">A</text>
+        <text key="multi-b">B</text>
+      </>
+    );
+  },
+  imperative() {
+    const frag = <><text key="imp-1">X</text><text key="imp-2">Y</text></>;
+    return ui.col({ w: 200, h: 80 }, [frag]);
+  },
+};
+"#,
+    );
+    let script = Script::new("top_fragments", sources);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| {
+            rune::col().size(200.0, 200.0).children([
+                s.surface(cx, "single"),
+                s.surface(cx, "multi"),
+                s.surface(cx, "imperative"),
+            ])
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    for expected in ["Hi", "A", "B", "X", "Y"] {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "expected `{expected}` in {texts:?}"
+        );
+    }
 }
