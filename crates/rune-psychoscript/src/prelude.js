@@ -13,6 +13,7 @@ return (function(host) {
   const MAX_TIMER_MS = 2147483647;
   const call = Function.prototype.call;
   const bind = Function.prototype.bind;
+  const fnCall = bind.call(call, Function.prototype.call);
   const fnApply = bind.call(call, Function.prototype.apply);
   const arrIndexOf = bind.call(call, Array.prototype.indexOf);
   const arrSplice = bind.call(call, Array.prototype.splice);
@@ -22,24 +23,24 @@ return (function(host) {
   const resolvedPromise = PromiseCtor.resolve();
 
   function reportTaskError(err) {
+    let msg = err;
     try {
       if (err && typeof err === "object") {
         const stack = err.stack;
         if (typeof stack === "string" && stack.length > 0) {
-          host.reportError(stack);
-          return;
-        }
-        const message = err.message;
-        if (typeof message === "string") {
-          const name = err.name;
-          host.reportError(name ? (name + ": " + message) : message);
-          return;
+          msg = stack;
+        } else {
+          const message = err.message;
+          if (typeof message === "string") {
+            const name = err.name;
+            msg = name ? (name + ": " + message) : message;
+          }
         }
       }
     } catch (_) {
       // Hostile getter on thrown error object: fall back to host-side formatting.
     }
-    host.reportError(err);
+    host.reportError(msg);
   }
 
   function runCatching(fn, args) {
@@ -98,6 +99,31 @@ return (function(host) {
     };
   }
 
+  function scheduleChild(fn, args, register) {
+    const state = { cancelled: false, pending: [], waiters: [] };
+    const parent = activeSpawn;
+    let id = 0;
+    id = register(function() {
+      if (parent) removeItem(parent.pending, id);
+      if (state.cancelled || (parent && parent.cancelled)) return;
+      const prev = activeSpawn;
+      activeSpawn = state;
+      try {
+        runCatching(fn, args);
+      } finally {
+        activeSpawn = prev;
+      }
+    });
+    if (parent) {
+      if (parent.cancelled) {
+        host.cancel(id);
+      } else {
+        arrPush(parent.pending, id);
+      }
+    }
+    return makeTaskHandle(id, state);
+  }
+
   const task = {
     spawn(fn, ...args) {
       if (typeof fn !== "function") {
@@ -125,56 +151,14 @@ return (function(host) {
       if (typeof fn !== "function") {
         throw new TypeErrorCtor("task.defer needs a function");
       }
-      const state = { cancelled: false, pending: [], waiters: [] };
-      const parent = activeSpawn;
-      let id = 0;
-      id = host.defer(function() {
-        if (parent) removeItem(parent.pending, id);
-        if (state.cancelled || (parent && parent.cancelled)) return;
-        const prev = activeSpawn;
-        activeSpawn = state;
-        try {
-          runCatching(fn, args);
-        } finally {
-          activeSpawn = prev;
-        }
-      });
-      if (parent) {
-        if (parent.cancelled) {
-          host.cancel(id);
-        } else {
-          arrPush(parent.pending, id);
-        }
-      }
-      return makeTaskHandle(id, state);
+      return scheduleChild(fn, args, function(cb) { return host.defer(cb); });
     },
     delay(seconds, fn, ...args) {
       if (typeof fn !== "function") {
         throw new TypeErrorCtor("task.delay needs a function");
       }
       const s = typeof seconds === "number" && seconds > 0 ? seconds : 0;
-      const state = { cancelled: false, pending: [], waiters: [] };
-      const parent = activeSpawn;
-      let id = 0;
-      id = host.delay(s, function() {
-        if (parent) removeItem(parent.pending, id);
-        if (state.cancelled || (parent && parent.cancelled)) return;
-        const prev = activeSpawn;
-        activeSpawn = state;
-        try {
-          runCatching(fn, args);
-        } finally {
-          activeSpawn = prev;
-        }
-      });
-      if (parent) {
-        if (parent.cancelled) {
-          host.cancel(id);
-        } else {
-          arrPush(parent.pending, id);
-        }
-      }
-      return makeTaskHandle(id, state);
+      return scheduleChild(fn, args, function(cb) { return host.delay(s, cb); });
     },
     wait(seconds) {
       const s = typeof seconds === "number" && seconds > 0 ? seconds : 0;
@@ -291,15 +275,31 @@ return (function(host) {
   }
 
   function makeAsync(submit) {
-    return function(...args) {
+    return function() {
+      const self = this;
       const owner = activeSpawn;
+      const args = arguments;
+      const argc = args.length;
       return new PromiseCtor(function(resolve, reject) {
+        const settle = function(ok, val) {
+          settleForOwner(owner, ok ? resolve : reject, val);
+        };
         try {
-          submit(
-            function(val) { settleForOwner(owner, resolve, val); },
-            function(err) { settleForOwner(owner, reject, err); },
-            args,
-          );
+          if (argc === 0) {
+            fnCall(submit, self, settle);
+          } else if (argc === 1) {
+            fnCall(submit, self, settle, args[0]);
+          } else if (argc === 2) {
+            fnCall(submit, self, settle, args[0], args[1]);
+          } else {
+            const callArgs = createObj(null);
+            callArgs[0] = settle;
+            for (let i = 0; i < argc; i++) {
+              callArgs[i + 1] = args[i];
+            }
+            callArgs.length = argc + 1;
+            fnApply(submit, self, callArgs);
+          }
         } catch (err) {
           reject(err);
         }
@@ -408,6 +408,6 @@ return (function(host) {
     signal() { return makeSignal(false); },
     scriptSignal() { return makeSignal(true).signal; },
     asyncFn: makeAsync,
-    runTask(fn, args) { return runCatching(fn, args || []); },
+    runTask(fn, ...args) { return runCatching(fn, args); },
   };
 });

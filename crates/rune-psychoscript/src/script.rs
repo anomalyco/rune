@@ -187,7 +187,7 @@ impl Script {
         let args: Vec<Data> = args.into_iter().collect();
         let fired = self
             .inner
-            .enter(None, |vm, session| vm.fire(session, name, args));
+            .enter(None, |vm, session| vm.fire(session, name, &args));
         fired.is_some_and(|f| f.unwrap_or(false))
     }
 
@@ -198,14 +198,13 @@ impl Script {
         args: impl IntoIterator<Item = Data>,
     ) -> Result<(), ScriptError> {
         let args: Vec<Data> = args.into_iter().collect();
-        let name_owned = name.to_owned();
         let ran = self.inner.enter(None, |vm, session| {
             let module = vm.module_handle();
             let run_task = vm.run_task;
             session
-                .with_ctx(move |ctx| -> Result<(), ScriptError> {
-                    let f = export_fn_in_ctx(ctx, module, &name_owned).ok_or_else(|| {
-                        ScriptError::new(ErrorKind::Missing, format!("no function {name_owned}"))
+                .with_ctx(|ctx| -> Result<(), ScriptError> {
+                    let f = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Missing, format!("no function {name}"))
                     })?;
                     let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
                     Vm::spawn_task_in_ctx(ctx, run_task, f, &js_args)
@@ -222,13 +221,12 @@ impl Script {
         args: impl IntoIterator<Item = Data>,
     ) -> Result<Data, ScriptError> {
         let args: Vec<Data> = args.into_iter().collect();
-        let name_owned = name.to_owned();
         let ran = self.inner.enter(None, |vm, session| {
             let module = vm.module_handle();
             session
-                .with_ctx(move |ctx| -> Result<Data, ScriptError> {
-                    let f = export_fn_in_ctx(ctx, module, &name_owned).ok_or_else(|| {
-                        ScriptError::new(ErrorKind::Missing, format!("no function {name_owned}"))
+                .with_ctx(|ctx| -> Result<Data, ScriptError> {
+                    let f = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Missing, format!("no function {name}"))
                     })?;
                     let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
                     let out = ctx
@@ -258,7 +256,6 @@ impl Script {
         if let Some(vm) = self.inner.vm()
             && let Ok(mut session) = vm.session.try_borrow_mut()
         {
-            vm.collect_pins(&mut session);
             session.collect_garbage();
         }
     }
@@ -332,14 +329,10 @@ impl Inner {
         });
     }
 
-    /// Runs one entry into the VM under the per-entry CPU-time slice watchdog and records metrics.
+    /// Runs one entry into the VM and records call-count / timing metrics.
     pub(crate) fn timed<R>(&self, vm: &Vm, f: impl FnOnce(&Vm, &mut Session) -> R) -> R {
         let mut session = vm.session.borrow_mut();
         self.run_timed(vm, &mut session, f)
-    }
-
-    pub(crate) fn limit_ms(&self) -> u64 {
-        self.options.time_limit.as_millis().max(1) as u64
     }
 
     pub(crate) fn gc_step(&self, vm: &Vm) {
@@ -364,12 +357,9 @@ impl Inner {
         session: &mut Session,
         f: impl FnOnce(&Vm, &mut Session) -> R,
     ) -> R {
-        vm.collect_pins(session);
-        let limit_ms = self.limit_ms();
-        session.arm_slice(limit_ms);
+        session.collect_pins();
         let start = rune::time::now();
         let out = f(vm, session);
-        session.disarm_slice();
         let mut m = self.metrics.get();
         m.vm_calls += 1;
         m.vm_time += start.elapsed();
@@ -383,10 +373,9 @@ impl Inner {
         f: impl FnOnce(&Vm, &mut Session) -> Result<R, ScriptError>,
     ) -> Option<Result<R, ScriptError>> {
         let vm = self.vm()?;
-        let limit_ms = self.limit_ms();
         let out = self.timed(&vm, |vm, session| {
             let out = f(vm, session);
-            task::drain_defers(session, limit_ms);
+            task::drain_defers(session);
             out
         });
         if let Err(e) = &out {
@@ -401,7 +390,7 @@ impl Inner {
             self.bump();
         }
         let mut session = vm.session.borrow_mut();
-        let rejections = session.take_unhandled_rejections();
+        task::collect_unhandled_rejections(&mut session);
         session.gc_step();
         let sched = session.with_user_data_mut::<Sched, _>(|s| {
             let errors = std::mem::take(&mut s.errors);
@@ -415,12 +404,6 @@ impl Inner {
             )
         });
         drop(session);
-        for msg in rejections {
-            self.log(
-                LogLevel::Error,
-                &format!("Unhandled promise rejection: {msg}"),
-            );
-        }
         let Some((errors, deadline, wait, has_defers, changed)) = sched else {
             return;
         };
@@ -453,14 +436,13 @@ impl Inner {
 
     pub(crate) fn note_schedule(&self, vm: &Vm) {
         let session = vm.session.borrow();
-        let pending_jobs = session.has_pending_jobs();
         let Some((changed, deadline, defers)) = session.with_user_data_mut::<Sched, _>(|s| {
             (s.take_changed(), s.next_deadline(), s.has_defers())
         }) else {
             return;
         };
-        if changed || defers || pending_jobs {
-            self.deadline.set(if defers || pending_jobs {
+        if changed || defers {
+            self.deadline.set(if defers {
                 self.clock.get()
             } else {
                 deadline.unwrap_or(f64::INFINITY)
@@ -574,8 +556,7 @@ impl Inner {
             self.deliver_scroll(&vm, pending_scroll, tx)
         };
         let resumed = if task_due {
-            let limit_ms = self.limit_ms();
-            let resumed = self.timed(&vm, |_, session| task::poll(session, now, limit_ms));
+            let resumed = self.timed(&vm, |_, session| task::poll(session, now));
             self.settle(&vm, Some(tx), resumed > 0);
             resumed
         } else {
@@ -589,32 +570,11 @@ impl Inner {
             return;
         }
         let func_handle = cb.func;
-        let kind = event.kind;
-        let key_owned = event.key.map(str::to_owned);
-        let mods = event.mods;
-        let rows = event.rows;
-        let entered = event.entered;
-        let scroll = event.scroll;
-        let drag = event.drag;
-        let href_owned = event.href.map(str::to_owned);
-        let fields = event.fields.clone();
         self.enter(tx, |vm, session| {
-            let keys = vm.keys.clone();
             let run_task = vm.run_task;
             session
-                .with_ctx(move |ctx| {
-                    let ev = Event {
-                        kind,
-                        key: key_owned.as_deref(),
-                        mods,
-                        rows,
-                        entered,
-                        scroll,
-                        drag,
-                        href: href_owned.as_deref(),
-                        fields,
-                    };
-                    let ev_val = ev.to_val(ctx, &keys);
+                .with_ctx(|ctx| {
+                    let ev_val = event.to_val(ctx);
                     let f = ctx.get_fn(func_handle);
                     Vm::spawn_task_in_ctx(ctx, run_task, f, &[ev_val])
                 })
@@ -662,7 +622,7 @@ impl Inner {
         let saved = old.as_ref().and_then(|vm| {
             let module = vm.module_handle();
             let res = self.timed(vm, |_, session| {
-                session.with_ctx(move |ctx| -> Result<Option<Data>, String> {
+                session.with_ctx(|ctx| -> Result<Option<Data>, String> {
                     let Some(save) = export_fn_in_ctx(ctx, module, "saveHotState") else {
                         return Ok(None);
                     };
@@ -695,14 +655,13 @@ impl Inner {
         let (vm, loader) = Vm::new(base, &Rc::new(compiled), self.clock.get())?;
         let vm = Rc::new(vm);
 
-        let vm_in = vm.clone();
-        self.timed(&vm, |_, session| -> Result<(), ScriptError> {
+        self.timed(&vm, |vm, session| -> Result<(), ScriptError> {
             session
-                .with_ctx(move |ctx| -> Result<(), ScriptError> {
+                .with_ctx(|ctx| -> Result<(), ScriptError> {
                     let entry_val = loader.load_entry(ctx).map_err(|err_val| {
                         ScriptError::new(ErrorKind::Runtime, ctx.format_val(err_val))
                     })?;
-                    vm_in.set_module_in_ctx(ctx, entry_val)?;
+                    vm.set_module_in_ctx(ctx, entry_val)?;
                     Ok(())
                 })
                 .map_err(ScriptError::from)?
@@ -713,7 +672,7 @@ impl Inner {
             let vm_id = vm.id;
             self.timed(&vm, |_, session| -> Result<(), ScriptError> {
                 session
-                    .with_ctx(move |ctx| -> Result<(), ScriptError> {
+                    .with_ctx(|ctx| -> Result<(), ScriptError> {
                         let mod_val = module.map_or(Val::UNDEFINED, |h| ctx.get_val(h));
                         start_fn(ctx, mod_val, vm_id).map_err(ScriptError::from)
                     })
@@ -725,7 +684,7 @@ impl Inner {
             let module = vm.module_handle();
             self.timed(&vm, |_, session| -> Result<(), ScriptError> {
                 session
-                    .with_ctx(move |ctx| -> Result<(), ScriptError> {
+                    .with_ctx(|ctx| -> Result<(), ScriptError> {
                         if let Some(load) = export_fn_in_ctx(ctx, module, "loadHotState") {
                             let arg = saved.to_val(ctx);
                             ctx.call_fn_val(load, Val::UNDEFINED, &[arg]).map_err(|e| {
@@ -738,8 +697,7 @@ impl Inner {
             })?;
         }
 
-        let limit_ms = self.limit_ms();
-        self.timed(&vm, |_, session| task::drain_defers(session, limit_ms));
+        self.timed(&vm, |_, session| task::drain_defers(session));
         *self.vm.borrow_mut() = Some(vm);
         *self.failed.borrow_mut() = None;
         self.warned.borrow_mut().clear();
@@ -765,7 +723,7 @@ impl Inner {
         Base::new(Setup {
             shared: self.shared.clone(),
             memory_limit: self.options.memory_limit,
-            slice_ms: self.limit_ms(),
+            slice_ms: self.options.time_limit.as_millis().max(1) as u64,
             nodes: self.nodes.clone(),
             host: self.options.setup.clone(),
             log,

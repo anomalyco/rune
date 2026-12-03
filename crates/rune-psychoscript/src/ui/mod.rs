@@ -93,14 +93,12 @@ pub(crate) struct Env {
     pub(crate) shadows: Option<crate::options::Shadows>,
     pub(crate) text: rune::TextStyle,
     pub(crate) weights: [f32; 4],
-    pub(crate) garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
     pub(crate) prefix: Rc<str>,
     pub(crate) surface: Rc<str>,
     pub(crate) list_seq: Cell<u32>,
     pub(crate) each_seq: Cell<u32>,
     pub(crate) nodes: Rc<[host::HostNode]>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
-    pub(crate) keys: Rc<props::PropKeys>,
     pub(crate) colors: RefCell<Resolved>,
     pub(crate) templates: Rc<RefCell<Templates>>,
     pub(crate) recording: RefCell<Option<Resolved>>,
@@ -166,7 +164,7 @@ impl Templates {
             self.0.clear();
         }
         let h = ctx.pin_val(style_val);
-        let pinned = PinGuard::new(h.root(), env.vm, env.garbage.clone());
+        let pinned = PinGuard::new(h.root(), env.vm, ctx.garbage());
         self.0.insert(
             key,
             Template {
@@ -393,7 +391,7 @@ impl<'a> Event<'a> {
         }
     }
 
-    pub(crate) fn to_val(&self, ctx: &mut HostCtx<'_>, keys: &props::PropKeys) -> Val {
+    pub(crate) fn to_val(&self, ctx: &mut HostCtx<'_>) -> Val {
         let base = if self.drag.is_some() {
             13
         } else if self.scroll.is_some() {
@@ -403,50 +401,46 @@ impl<'a> Event<'a> {
         };
         let cap = base + self.fields.len();
         Record::build(ctx, cap, |r| {
-            let kind_val = r.ctx().new_str(self.kind);
-            r.key_val(keys.kind, kind_val);
+            r.str("kind", self.kind);
             if let Some(key) = self.key {
-                let kv = r.ctx().new_str(key);
-                r.key_val(keys.key, kv);
+                r.str("key", key);
             }
             if let Some((shift, alt, cmd)) = self.mods {
-                r.key_val(keys.shift, Val::bool(shift));
-                r.key_val(keys.alt, Val::bool(alt));
-                r.key_val(keys.mod_key, Val::bool(cmd));
+                r.bool("shift", shift);
+                r.bool("alt", alt);
+                r.bool("mod", cmd);
             }
             if let Some((first, last)) = self.rows {
-                r.key_val(keys.first, Val::from(first));
-                r.key_val(keys.last, Val::from(last));
+                r.val("first", Val::from(first));
+                r.val("last", Val::from(last));
             }
             if let Some(entered) = self.entered {
-                r.key_val(keys.entered, Val::bool(entered));
+                r.bool("entered", entered);
             }
             if let Some(at) = self.scroll {
-                r.key_val(keys.xy[0], Val::num(f64::from(at.offset[0])));
-                r.key_val(keys.xy[1], Val::num(f64::from(at.offset[1])));
-                r.key_val(keys.max_x, Val::num(f64::from(at.max[0])));
-                r.key_val(keys.max_y, Val::num(f64::from(at.max[1])));
+                r.num("x", f64::from(at.offset[0]));
+                r.num("y", f64::from(at.offset[1]));
+                r.num("maxX", f64::from(at.max[0]));
+                r.num("maxY", f64::from(at.max[1]));
                 let fy = if at.max[1] > 0.0 && at.offset[1].is_finite() {
                     (at.offset[1] / at.max[1]).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                r.key_val(keys.fy, Val::num(f64::from(fy)));
+                r.num("fy", f64::from(fy));
             }
             if let Some(d) = self.drag {
-                let pv = r.ctx().new_str(d.phase);
-                r.key_val(keys.phase, pv);
-                r.key_val(keys.xy[0], Val::num(f64::from(d.x)));
-                r.key_val(keys.xy[1], Val::num(f64::from(d.y)));
-                r.key_val(keys.fx, Val::num(f64::from(d.fx)));
-                r.key_val(keys.fy, Val::num(f64::from(d.fy)));
-                r.key_val(keys.dx, Val::num(f64::from(d.dx)));
-                r.key_val(keys.dy, Val::num(f64::from(d.dy)));
-                r.key_val(keys.cancelled, Val::bool(d.cancelled));
+                r.str("phase", d.phase);
+                r.num("x", f64::from(d.x));
+                r.num("y", f64::from(d.y));
+                r.num("fx", f64::from(d.fx));
+                r.num("fy", f64::from(d.fy));
+                r.num("dx", f64::from(d.dx));
+                r.num("dy", f64::from(d.dy));
+                r.bool("cancelled", d.cancelled);
             }
             if let Some(href) = self.href {
-                let hv = r.ctx().new_str(href);
-                r.key_val(keys.href, hv);
+                r.str("href", href);
             }
             for (name, value) in self.fields.iter() {
                 r.data(name, value);
@@ -593,16 +587,18 @@ impl Slots<'_> {
     }
 }
 
+const EL_HANDLE_KEY: Key = Key::new("__rune_el");
+
 /// Wraps a numeric arena handle into a minimal 1-field JS handle object.
 #[inline]
-pub(crate) fn wrap_handle(ctx: &mut HostCtx<'_>, handle_key: Key, handle: u64) -> Val {
-    ctx.new_object_with(&[(handle_key, Val::num(handle as f64))])
+pub(crate) fn wrap_handle(ctx: &mut HostCtx<'_>, handle: u64) -> Val {
+    ctx.new_object_with(&[(EL_HANDLE_KEY, Val::num(handle as f64))])
 }
 
 /// Extracts the numeric arena handle from a JS element handle object.
 #[inline]
-pub(crate) fn unwrap_handle(ctx: &HostCtx<'_>, handle_key: Key, v: Val) -> Option<u64> {
-    ctx.obj_get_f64(v, handle_key).map(|n| n as u64)
+pub(crate) fn unwrap_handle(ctx: &HostCtx<'_>, v: Val) -> Option<u64> {
+    ctx.obj_get_f64(v, EL_HANDLE_KEY).map(|n| n as u64)
 }
 
 impl Env {
@@ -671,7 +667,7 @@ impl Env {
         let func = ctx.pin_fn(val)?;
         Some(Rc::new(Callback {
             func,
-            _guard: PinGuard::new(Some(func.root()), self.vm, self.garbage.clone()),
+            _guard: PinGuard::new(Some(func.root()), self.vm, ctx.garbage()),
             vm: self.vm,
             script: self.script.clone(),
         }))

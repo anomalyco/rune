@@ -1,6 +1,6 @@
 //! Value readers, size/role parsers, and range validators for `ui.*` props.
 
-use crate::bridge::{HostCtx, Key, Val};
+use crate::bridge::{HostCtx, Val};
 
 /// Borrowed view of a prop value for pattern matching.
 #[derive(Clone, Copy)]
@@ -144,16 +144,16 @@ pub(crate) fn pos_int(prop: &str, v: Value<'_>) -> Result<usize, String> {
     }
 }
 
-/// Reads `N` finite numbers from a JS array (`keys` empty) or object by pre-interned keys.
+/// Reads `N` finite numbers from a JS array (`keys` empty) or object by property name.
 pub(crate) fn numbers<const N: usize>(
     ctx: &HostCtx<'_>,
     val: Val,
-    keys: &[Key],
+    keys: &[&str],
 ) -> Result<[Option<f32>; N], String> {
     let mut out = [None; N];
     for (i, slot) in out.iter_mut().enumerate() {
         let item = match keys.get(i) {
-            Some(&k) => ctx.obj_get(val, k),
+            Some(&k) => ctx.obj_get_str(val, k),
             None => ctx.array_get(val, i),
         };
         if let Some(v) = item.filter(|v| !v.is_nullish()) {
@@ -177,12 +177,11 @@ pub(crate) fn xy_pair(
     ctx: &HostCtx<'_>,
     val: Val,
     prop: &str,
-    keys: [Key; 2],
     default: [f32; 2],
 ) -> Result<[f32; 2], String> {
     let mut out = default;
-    for (i, (axis, key)) in [("x", keys[0]), ("y", keys[1])].into_iter().enumerate() {
-        match ctx.obj_get(val, key) {
+    for (i, axis) in ["x", "y"].into_iter().enumerate() {
+        match ctx.obj_get_str(val, axis) {
             None => out[i] = default[i],
             Some(v) if v.is_nullish() => out[i] = default[i],
             Some(v) => match v.as_f64() {

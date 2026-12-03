@@ -1,7 +1,4 @@
-//! Pre-interned JS property keys and `Atom` enum for zero-string-comparison `ui.*` prop decoding.
-
-use crate::bridge::{HostCtx, Key};
-use rustc_hash::FxHashMap;
+//! `Atom` enum and compiled string-match dispatch for zero-lock `ui.*` prop decoding.
 
 macro_rules! atoms {
     ($($atom:ident = $name:literal,)*) => {
@@ -11,6 +8,16 @@ macro_rules! atoms {
         pub(crate) enum Atom { $($atom,)* }
 
         pub(crate) const NAMES: &[(&str, Atom)] = &[$(($name, Atom::$atom),)*];
+
+        /// Maps a JS prop name directly to its [`Atom`] via compiled string matching
+        /// (zero global lock, zero hashing).
+        #[inline]
+        pub(crate) fn atom(name: &str) -> Option<Atom> {
+            match name {
+                $($name => Some(Atom::$atom),)*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -128,76 +135,4 @@ atoms! {
 /// Every prop name the built-in nodes read.
 pub fn prop_names() -> impl Iterator<Item = &'static str> {
     NAMES.iter().map(|(n, _)| *n)
-}
-
-/// Pre-interned [`Key`] table for one VM: maps every standard prop key to its [`Atom`] and caches
-/// hot field keys (events, geometry, view properties, element handles).
-pub(crate) struct PropKeys {
-    atoms: FxHashMap<Key, Atom>,
-    pub(crate) el_handle: Key,
-    pub(crate) pin_sides: [Key; 4],
-    pub(crate) xy: [Key; 2],
-    pub(crate) dark: Key,
-    pub(crate) reduced_motion: Key,
-    pub(crate) kind: Key,
-    pub(crate) key: Key,
-    pub(crate) shift: Key,
-    pub(crate) alt: Key,
-    pub(crate) mod_key: Key,
-    pub(crate) first: Key,
-    pub(crate) last: Key,
-    pub(crate) entered: Key,
-    pub(crate) max_x: Key,
-    pub(crate) max_y: Key,
-    pub(crate) fx: Key,
-    pub(crate) fy: Key,
-    pub(crate) dx: Key,
-    pub(crate) dy: Key,
-    pub(crate) phase: Key,
-    pub(crate) cancelled: Key,
-    pub(crate) href: Key,
-}
-
-impl PropKeys {
-    pub(crate) fn new(ctx: &mut HostCtx<'_>) -> Self {
-        let mut atoms = FxHashMap::with_capacity_and_hasher(NAMES.len(), Default::default());
-        for &(name, atom) in NAMES {
-            atoms.insert(ctx.key(name), atom);
-        }
-        PropKeys {
-            atoms,
-            el_handle: ctx.key("__rune_el"),
-            pin_sides: [
-                ctx.key("left"),
-                ctx.key("top"),
-                ctx.key("right"),
-                ctx.key("bottom"),
-            ],
-            xy: [ctx.key("x"), ctx.key("y")],
-            dark: ctx.key("dark"),
-            reduced_motion: ctx.key("reducedMotion"),
-            kind: ctx.key("kind"),
-            key: ctx.key("key"),
-            shift: ctx.key("shift"),
-            alt: ctx.key("alt"),
-            mod_key: ctx.key("mod"),
-            first: ctx.key("first"),
-            last: ctx.key("last"),
-            entered: ctx.key("entered"),
-            max_x: ctx.key("maxX"),
-            max_y: ctx.key("maxY"),
-            fx: ctx.key("fx"),
-            fy: ctx.key("fy"),
-            dx: ctx.key("dx"),
-            dy: ctx.key("dy"),
-            phase: ctx.key("phase"),
-            cancelled: ctx.key("cancelled"),
-            href: ctx.key("href"),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn atom(&self, key: Key) -> Option<Atom> {
-        self.atoms.get(&key).copied()
-    }
 }

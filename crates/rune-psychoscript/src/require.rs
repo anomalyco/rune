@@ -5,10 +5,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::bridge::{HostCtx, Val, ValHandle};
+use crate::bridge::{HostCtx, Key, Val, ValHandle};
 use rustc_hash::FxHashMap;
 
 use crate::sources::Compiled;
+
+const KEY_EXPORTS: Key = Key::new("exports");
 
 #[derive(Clone)]
 enum CachedModule {
@@ -41,7 +43,7 @@ impl ModuleLoader {
     pub(crate) fn make_require(self: &Rc<Self>, ctx: &mut HostCtx<'_>, from_file: String) -> Val {
         let loader = self.clone();
         ctx.new_local_fn("require", move |ctx, args| {
-            let Some(spec) = ctx.to_string_lossy(args.get(0)) else {
+            let Some(spec) = ctx.as_str(args.get(0)) else {
                 return Err(ctx.type_error("require needs a string module specifier"));
             };
             loader.resolve_and_load(ctx, &from_file, &spec)
@@ -148,14 +150,13 @@ impl ModuleLoader {
             let factory = ctx.eval_compiled(&compiled_mod)?;
             let req = self.make_require(ctx, path.to_owned());
             let exports_obj = ctx.new_object(4);
-            let exports_key = ctx.key("exports");
-            let module_obj = ctx.new_object_with(&[(exports_key, exports_obj)]);
+            let module_obj = ctx.new_object_with(&[(KEY_EXPORTS, exports_obj)]);
             let returned =
                 ctx.call_fn_val(factory, Val::UNDEFINED, &[req, module_obj, exports_obj])?;
             let result = if !returned.is_undefined() {
                 returned
             } else {
-                ctx.obj_get(module_obj, exports_key).unwrap_or(exports_obj)
+                ctx.obj_get(module_obj, KEY_EXPORTS).unwrap_or(exports_obj)
             };
             Ok(result)
         })();

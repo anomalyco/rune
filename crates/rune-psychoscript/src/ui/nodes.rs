@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crate::bridge::{DirectArgs, HostCtx, Key, Val};
+use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, col, el, row, spacer, text};
 
 use super::props::{self, Atom, Props, Value};
@@ -24,9 +24,8 @@ pub(crate) fn install_builtins(ctx: &mut HostCtx<'_>, ui: Val) {
         ("hex", ui_hex),
     ];
     for (name, f) in fns {
-        let k = ctx.key(name);
         let fn_val = ctx.new_local_fn(name, f);
-        ctx.obj_set(ui, k, fn_val);
+        ctx.obj_set_str(ui, name, fn_val);
     }
 }
 
@@ -219,7 +218,7 @@ fn build(
     layers: Layers,
     children: Option<Val>,
 ) -> Result<Val, String> {
-    let Some(handle_info) = top(|frame| -> Result<(u64, Key), String> {
+    let Some(handle) = top(|frame| -> Result<u64, String> {
         let is_text = matches!(base, Base::Text(_) | Base::Rich(_));
         let is_rich = matches!(base, Base::Rich(_));
         let kind = match base {
@@ -338,12 +337,11 @@ fn build(
                 rich_default_color.unwrap_or_else(|| env.text_color()),
             );
         }
-        Ok((arena.handle(slot), env.keys.el_handle))
+        Ok(arena.handle(slot))
     }) else {
         return Err("ui nodes can only be built while rendering".into());
     };
-    let (handle, handle_key) = handle_info?;
-    Ok(wrap_handle(ctx, handle_key, handle))
+    Ok(wrap_handle(ctx, handle?))
 }
 
 /// Decodes an optional props object onto `el` and returns its pinned `onPress` callback if set.
@@ -366,11 +364,11 @@ fn decode_props(
     let mut scroll_val: Option<Val> = None;
     let mut err: Option<String> = None;
 
-    ctx.obj_for_each_key(obj, |key, name, val| {
+    ctx.obj_for_each(obj, |name, val| {
         if err.is_some() {
             return;
         }
-        match key.and_then(|k| env.keys.atom(k)) {
+        match props::atom(name) {
             Some(Atom::OnPress) => match props::read(ctx, val).as_ref() {
                 Value::Func => press_val = Some(val),
                 Value::Nil => {}
@@ -526,7 +524,7 @@ impl Iterator for Children<'_, '_> {
             if item.is_nullish() || item.as_bool() == Some(false) {
                 continue;
             }
-            if let Some(handle) = unwrap_handle(self.ctx, self.env.keys.el_handle, item) {
+            if let Some(handle) = unwrap_handle(self.ctx, item) {
                 match self.slots.slot(handle) {
                     Ok(slot) if slot.is_some() => return slot.take(),
                     Ok(_) => {

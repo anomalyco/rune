@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::bridge::{DirectArgs, HostCtx, Key, Val};
+use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{Color, El};
 
 use super::nodes::{is_props_obj, take_children};
@@ -207,22 +207,21 @@ impl NodeArgs {
 /// Registers every host node on the `@rune/ui` object.
 pub(crate) fn install_host_nodes(ctx: &mut HostCtx<'_>, ui: Val, nodes: &[HostNode]) {
     for (index, node) in nodes.iter().enumerate() {
-        let k = ctx.key(&node.name);
         let fn_val = ctx.new_local_fn(&node.name, move |ctx, args| ui_host(ctx, args, index));
-        ctx.obj_set(ui, k, fn_val);
+        ctx.obj_set_str(ui, &node.name, fn_val);
     }
 }
 
 fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<Val, Val> {
     let lead = args.get(0).is_str();
-    let content = lead.then(|| ctx.to_string_lossy(args.get(0)).unwrap_or_default());
+    let content = lead.then(|| ctx.as_str(args.get(0)).unwrap_or_default());
     let first = usize::from(lead);
 
-    let Some(el_handle_key) = top(|f| f.env.keys.el_handle) else {
+    if top(|_| ()).is_none() {
         return Err(ctx.error("ui nodes can only be built while rendering"));
-    };
+    }
 
-    let is_el = |ctx: &HostCtx<'_>, v: Val| unwrap_handle(ctx, el_handle_key, v).is_some();
+    let is_el = |ctx: &HostCtx<'_>, v: Val| unwrap_handle(ctx, v).is_some();
     let is_plain_props = |ctx: &HostCtx<'_>, v: Val| is_props_obj(ctx, v) && !is_el(ctx, v);
 
     let a0 = args.get(first);
@@ -251,7 +250,7 @@ fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<
         _ => (None, None, None),
     };
 
-    let built = (|| -> Result<(u64, Key), String> {
+    let built = (|| -> Result<u64, String> {
         let (env, attach, node) = top(|frame| {
             let node = frame.env.nodes.get(index).cloned();
             (frame.env.clone(), frame.attach, node)
@@ -272,7 +271,7 @@ fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<
             match children_val {
                 None => Ok(Vec::new()),
                 Some(v) if is_el(ctx, v) => {
-                    let h = unwrap_handle(ctx, el_handle_key, v).ok_or("not a ui node")?;
+                    let h = unwrap_handle(ctx, v).ok_or("not a ui node")?;
                     Ok(vec![frame.take(h)?])
                 }
                 Some(arr) => take_children(ctx, arr, frame),
@@ -292,8 +291,8 @@ fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<
         build_from(ctx, el, [props_val, over_val], &node_args, &node)
     })();
 
-    let (handle, handle_key) = built.map_err(|msg| ctx.error(&msg))?;
-    Ok(wrap_handle(ctx, handle_key, handle))
+    let handle = built.map_err(|msg| ctx.error(&msg))?;
+    Ok(wrap_handle(ctx, handle))
 }
 
 fn collect_host_props(
@@ -333,7 +332,7 @@ fn build_from(
     tables: [Option<Val>; 2],
     args: &NodeArgs,
     node: &HostNode,
-) -> Result<(u64, Key), String> {
+) -> Result<u64, String> {
     top(|frame| {
         let Frame { arena, attach, env } = frame;
         let slot = arena.alloc(el)?;
@@ -341,14 +340,14 @@ fn build_from(
         let mut err: Option<String> = None;
         for table in tables.into_iter().flatten() {
             let el = arena.get_mut(slot);
-            ctx.obj_for_each_key(table, |key, name, val| {
+            ctx.obj_for_each(table, |name, val| {
                 if err.is_some() {
                     return;
                 }
                 let own = args.read().any(|u| u == name);
                 let is_unknown =
                     |n: &str| !own && node.known.as_ref().is_some_and(|known| !known(n));
-                match key.and_then(|k| env.keys.atom(k)) {
+                match props::atom(name) {
                     Some(
                         Atom::OnPress
                         | Atom::OnHover
@@ -381,7 +380,7 @@ fn build_from(
             }
         }
         p.finish(arena.get_mut(slot), env, false, None, attach);
-        Ok((arena.handle(slot), env.keys.el_handle))
+        Ok(arena.handle(slot))
     })
     .unwrap_or_else(|| Err("ui nodes can only be built while rendering".into()))
 }

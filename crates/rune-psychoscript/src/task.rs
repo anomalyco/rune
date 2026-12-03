@@ -2,7 +2,7 @@
 //!
 //! `task.defer` queues callbacks for the end of the current entry / poll; `task.delay` and
 //! `task.wait` park callbacks on Rune's frame clock (`rune::time::Instant`, wasm32-safe);
-//! host async functions settle their JS `Promise`s via pinned `(resolve, reject)` handles
+//! host async functions settle their JS `Promise`s via a single pinned `settle(ok, val)` handle
 //! and `Session::with_ctx` automatically drains microtask jobs after each callback.
 
 use std::cmp::Reverse;
@@ -47,7 +47,8 @@ pub(crate) struct Sched {
     parked: FxHashMap<u64, Parked>,
     defers: VecDeque<(u64, FnHandle)>,
     pending_defers: FxHashSet<u64>,
-    jobs: FxHashMap<u64, (FnHandle, FnHandle)>,
+    jobs: FxHashMap<u64, FnHandle>,
+    prelude_async: Option<FnHandle>,
     next: u64,
     changed: bool,
     pub(crate) errors: Vec<ScriptError>,
@@ -64,11 +65,20 @@ impl Sched {
             defers: VecDeque::new(),
             pending_defers: FxHashSet::default(),
             jobs: FxHashMap::default(),
+            prelude_async: None,
             next: 0,
             changed: false,
             errors: Vec::new(),
             shared,
         }
+    }
+
+    pub(crate) fn set_prelude_async(&mut self, func: FnHandle) {
+        self.prelude_async = Some(func);
+    }
+
+    pub(crate) fn prelude_async(&self) -> Option<FnHandle> {
+        self.prelude_async
     }
 
     pub(crate) fn set_clock(&mut self, clock: f64) {
@@ -120,11 +130,11 @@ impl Sched {
         None
     }
 
-    pub(crate) fn register_job(&mut self, job_id: u64, resolve: FnHandle, reject: FnHandle) {
-        self.jobs.insert(job_id, (resolve, reject));
+    pub(crate) fn register_job(&mut self, job_id: u64, settle: FnHandle) {
+        self.jobs.insert(job_id, settle);
     }
 
-    pub(crate) fn cancel_job(&mut self, job_id: u64) -> Option<(FnHandle, FnHandle)> {
+    pub(crate) fn cancel_job(&mut self, job_id: u64) -> Option<FnHandle> {
         self.jobs.remove(&job_id)
     }
 
@@ -172,6 +182,11 @@ impl Sched {
     #[cfg(test)]
     pub(crate) fn parked_len(&self) -> usize {
         self.parked.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_len(&self) -> usize {
+        self.jobs.len()
     }
 }
 
@@ -242,24 +257,18 @@ pub(crate) fn build_host_bridge(
         Ok(Val::UNDEFINED)
     });
 
-    let k = ctx.key("defer");
-    ctx.obj_push_new(bridge, k, defer_fn);
-    let k = ctx.key("delay");
-    ctx.obj_push_new(bridge, k, delay_fn);
-    let k = ctx.key("wait");
-    ctx.obj_push_new(bridge, k, wait_fn);
-    let k = ctx.key("cancel");
-    ctx.obj_push_new(bridge, k, cancel_fn);
-    let k = ctx.key("reportError");
-    ctx.obj_push_new(bridge, k, report_err);
-    let k = ctx.key("log");
-    ctx.obj_push_new(bridge, k, log);
+    ctx.obj_set_str(bridge, "defer", defer_fn);
+    ctx.obj_set_str(bridge, "delay", delay_fn);
+    ctx.obj_set_str(bridge, "wait", wait_fn);
+    ctx.obj_set_str(bridge, "cancel", cancel_fn);
+    ctx.obj_set_str(bridge, "reportError", report_err);
+    ctx.obj_set_str(bridge, "log", log);
     bridge
 }
 
 /// Delivers completed host async Promises, due timers, deferred tasks, and JS microtask jobs,
 /// running each callback in its own session entry so slice limits reset per callback.
-pub(crate) fn poll(session: &mut Session, now: f64, limit_ms: u64) -> usize {
+pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
     let Some((done, due)) = session.with_user_data_mut::<Sched, _>(|s| {
         s.clock = now;
         s.read_at = rune::time::now();
@@ -286,37 +295,21 @@ pub(crate) fn poll(session: &mut Session, now: f64, limit_ms: u64) -> usize {
     };
 
     let mut resumed = done.len() + due.len();
-    for ((resolve, reject), outcome) in done {
+    for (settle, outcome) in done {
         if session.is_fatal() {
-            session.unpin_fn(resolve);
-            session.unpin_fn(reject);
+            session.unpin_fn(settle);
             continue;
         }
-        session.arm_slice(limit_ms);
-        let entry = session.with_ctx(move |ctx| -> Result<(), ScriptError> {
-            let res = match outcome {
-                Ok(data) => {
-                    let val = data.to_val(ctx);
-                    let f = ctx.get_fn(resolve);
-                    ctx.call_fn_val(f, Val::UNDEFINED, &[val])
-                }
-                Err(msg) => {
-                    let err_val = ctx.error(&msg);
-                    let f = ctx.get_fn(reject);
-                    ctx.call_fn_val(f, Val::UNDEFINED, &[err_val])
-                }
+        run_entry(session, |ctx| {
+            let (ok, val) = match outcome {
+                Ok(data) => (true, data.to_val(ctx)),
+                Err(msg) => (false, ctx.error(&msg)),
             };
-            ctx.unpin_fn(resolve);
-            ctx.unpin_fn(reject);
-            res.map(|_| ())
-                .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+            let f = ctx.get_fn(settle);
+            let res = ctx.call_fn_val(f, Val::UNDEFINED, &[Val::bool(ok), val]);
+            ctx.unpin_fn(settle);
+            res
         });
-        match entry {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => record_err(session, err),
-            Err(diag) => record_err(session, ScriptError::from(diag)),
-        }
-        collect_unhandled_rejections(session);
     }
 
     for p in due {
@@ -324,9 +317,8 @@ pub(crate) fn poll(session: &mut Session, now: f64, limit_ms: u64) -> usize {
             session.unpin_fn(p.func);
             continue;
         }
-        session.arm_slice(limit_ms);
         let elapsed = (now - p.since).max(0.0);
-        let entry = session.with_ctx(move |ctx| -> Result<(), ScriptError> {
+        run_entry(session, |ctx| {
             let f = ctx.get_fn(p.func);
             let res = if p.is_wait {
                 ctx.call_fn_val(f, Val::UNDEFINED, &[Val::num(elapsed)])
@@ -334,23 +326,16 @@ pub(crate) fn poll(session: &mut Session, now: f64, limit_ms: u64) -> usize {
                 ctx.call_fn_val(f, Val::UNDEFINED, &[])
             };
             ctx.unpin_fn(p.func);
-            res.map(|_| ())
-                .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+            res
         });
-        match entry {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => record_err(session, err),
-            Err(diag) => record_err(session, ScriptError::from(diag)),
-        }
-        collect_unhandled_rejections(session);
     }
 
-    resumed += drain_defers(session, limit_ms);
+    resumed += drain_defers(session);
     resumed
 }
 
 /// Runs all queued deferred tasks (with a fresh slice per callback) and drains pending Promise microtasks.
-pub(crate) fn drain_defers(session: &mut Session, limit_ms: u64) -> usize {
+pub(crate) fn drain_defers(session: &mut Session) -> usize {
     collect_unhandled_rejections(session);
     let mut n = 0;
     loop {
@@ -366,20 +351,12 @@ pub(crate) fn drain_defers(session: &mut Session, limit_ms: u64) -> usize {
             session.unpin_fn(func);
             continue;
         }
-        session.arm_slice(limit_ms);
-        let entry = session.with_ctx(move |ctx| -> Result<(), ScriptError> {
+        run_entry(session, |ctx| {
             let f = ctx.get_fn(func);
             let res = ctx.call_fn_val(f, Val::UNDEFINED, &[]);
             ctx.unpin_fn(func);
-            res.map(|_| ())
-                .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+            res
         });
-        match entry {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => record_err(session, err),
-            Err(diag) => record_err(session, ScriptError::from(diag)),
-        }
-        collect_unhandled_rejections(session);
         n += 1;
         if n >= 100_000 {
             let err = ScriptError::new(
@@ -397,7 +374,22 @@ pub(crate) fn drain_defers(session: &mut Session, limit_ms: u64) -> usize {
     n
 }
 
-fn collect_unhandled_rejections(session: &mut Session) {
+fn run_entry(session: &mut Session, f: impl FnOnce(&mut HostCtx<'_>) -> Result<Val, Val>) {
+    let entry = session.with_ctx(|ctx| {
+        f(ctx)
+            .map(|_| ())
+            .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+    });
+    match entry {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => record_err(session, err),
+        Err(diag) => record_err(session, ScriptError::from(diag)),
+    }
+    collect_unhandled_rejections(session);
+}
+
+/// Drains unhandled promise rejections from `session` into `Sched.errors`.
+pub(crate) fn collect_unhandled_rejections(session: &mut Session) {
     let rejections = session.take_unhandled_rejections();
     if !rejections.is_empty() {
         session.with_user_data_mut::<Sched, _>(|s| {
