@@ -40,6 +40,9 @@ impl Window {
             .on_ready
             .filter(|_| args.realtime)
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
+        let on_frame_encoded = spec
+            .on_frame_encoded
+            .map(|mut f| Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded);
         let typed = Box::new(TypedDesktopApp {
             rt: HostRuntime::Shared(shared_rt),
             shared,
@@ -72,7 +75,7 @@ impl Window {
                 min_size,
                 initial_gpu: None,
                 on_ready,
-                on_frame_encoded: None,
+                on_frame_encoded,
                 fps: args.fps.max(1.0),
                 scroll_bars: args.scroll_bars,
                 key_warnings: selected && args.tree.is_some(),

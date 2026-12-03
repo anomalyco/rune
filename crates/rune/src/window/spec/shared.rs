@@ -50,6 +50,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) window_backdrop: WindowBackdrop,
     pub(crate) srgb_blend: Option<bool>,
     pub(crate) font_smoothing: Option<FontSmoothing>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) vsync: Option<bool>,
     pub(crate) resize_anchor: ResizeAnchor,
     pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) fit_content_height: bool,
@@ -59,6 +61,18 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_created: Option<Box<dyn FnOnce(WindowHandle) + Send>>,
     #[allow(clippy::type_complexity)]
     pub(crate) on_ready: Option<Box<dyn FnMut(&WindowHandle) + Send>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_encoded: Option<Box<dyn FnMut(&crate::FrameEncoded) + Send>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_presented: Option<Box<dyn FnMut(&crate::FramePresented) + Send>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_drawn: Option<Box<dyn FnMut(&crate::Runtime<S>) + Send>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_stage: Option<Box<dyn FnMut(&crate::FrameStageEvent) + Send>>,
 }
 
 impl<S: 'static> SharedWindowSpec<S> {
@@ -98,6 +112,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             window_backdrop: WindowBackdrop::None,
             srgb_blend: None,
             font_smoothing: None,
+            vsync: None,
             resize_anchor: ResizeAnchor::TopLeft,
             aspect_ratio: None,
             fit_content_height: false,
@@ -105,6 +120,10 @@ impl<S: 'static> SharedWindowSpec<S> {
             keep_running: false,
             on_created: None,
             on_ready: None,
+            on_frame_encoded: None,
+            on_frame_presented: None,
+            on_frame_drawn: None,
+            on_frame_stage: None,
         }
     }
 
@@ -253,6 +272,14 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD), like
+    /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Ignored on
+    /// iOS, Android, and the web.
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = Some(enabled);
+        self
+    }
+
     /// Sets the anchor kept fixed during programmatic resizes.
     pub fn resize_anchor(mut self, anchor: ResizeAnchor) -> Self {
         self.resize_anchor = anchor;
@@ -349,6 +376,41 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Runs on the UI thread after this window's first frame.
     pub fn on_ready(mut self, f: impl FnMut(&WindowHandle) + Send + 'static) -> Self {
         self.on_ready = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after each frame of this window, like
+    /// [`App::on_frame_encoded`](crate::App::on_frame_encoded).
+    pub fn on_frame_encoded(mut self, f: impl FnMut(&crate::FrameEncoded) + Send + 'static) -> Self {
+        self.on_frame_encoded = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread once each drawn frame of this window reaches the screen, like
+    /// [`App::on_frame_presented`](crate::App::on_frame_presented).
+    pub fn on_frame_presented(
+        mut self,
+        f: impl FnMut(&crate::FramePresented) + Send + 'static,
+    ) -> Self {
+        self.on_frame_presented = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after each drawn frame of this window with its runtime
+    /// (`Runtime::window_key` identifies this window), like
+    /// [`App::on_frame_drawn`](crate::App::on_frame_drawn).
+    pub fn on_frame_drawn(mut self, f: impl FnMut(&crate::Runtime<S>) + Send + 'static) -> Self {
+        self.on_frame_drawn = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread at each CPU wall-time frame, runtime, glyph/atlas, and text stage
+    /// boundary of this window, like [`App::on_frame_stage`](crate::App::on_frame_stage).
+    pub fn on_frame_stage(
+        mut self,
+        f: impl FnMut(&crate::FrameStageEvent) + Send + 'static,
+    ) -> Self {
+        self.on_frame_stage = Some(Box::new(f));
         self
     }
 }
