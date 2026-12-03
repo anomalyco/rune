@@ -140,7 +140,7 @@ fn five_thousand_links_in_one_paragraph_merge_spans_linearly_and_keep_precedence
         on_image: None,
         missing_image: MissingImage::Glyph,
         trailing_last_line: RefCell::new(None),
-        flow: Cell::default(),
+        flow: Cell::default(), justify: false, reveal_lines: None,
     };
 
     let spans = r.spans(inl, style.body);

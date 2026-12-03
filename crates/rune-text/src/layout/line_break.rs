@@ -53,6 +53,8 @@ struct CapsMap {
     active: FxHashMap<(usize, usize), ActiveCap>,
     by_anchor: FxHashMap<(usize, Anchor), LineCap>,
     tried: FxHashSet<((usize, Anchor), u8, u32)>,
+    /// Total-fit lines' content widths to justify to (see [`super::justify`]).
+    set: FxHashMap<(usize, usize), f32>,
 }
 
 impl CapsMap {
@@ -70,6 +72,12 @@ impl CapsMap {
             map.base.insert(k, cap);
             map.active.insert(k, ActiveCap { cap, anchor: None });
         }
+        map
+    }
+
+    fn from_fit(plan: FxHashMap<(usize, usize), super::justify::FitLine>) -> Self {
+        let mut map = Self::from_pretty(plan.iter().map(|(&k, l)| (k, l.cap)).collect());
+        map.set = plan.into_iter().map(|(k, l)| (k, l.width)).collect();
         map
     }
 
@@ -210,12 +218,26 @@ fn advance_line_gap(
 
 /// Breaks a layout [`TextSystem::layout_keyed`] shaped from `text`: by blocks and pills when
 /// `indented` (it has either), else at `max_width`; then, when `pretty`, a plain one's paragraphs
-/// that end on a lone short word again, as [`super::pretty`] scores them.
+/// that end on a lone short word again, as [`super::pretty`] scores them. A total-fit layout
+/// (`fit`: its spaces' narrowing in device px, see [`super::justify`]) breaks where the
+/// solver puts each line instead.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn break_new(layout: &mut Layout<Ink>, text: &str, blocks: &[crate::Block], code_block: crate::CodeBlockLayout, text_indent: f32, hanging_indent: HangingIndent, indented: bool, font_size: f32, scale: f32, max_width: Option<f32>, wrap_anywhere: bool, pretty: bool, no_wrap_ranges: &[(usize, usize)]) {
+pub(crate) fn break_new(layout: &mut Layout<Ink>, text: &str, blocks: &[crate::Block], code_block: crate::CodeBlockLayout, text_indent: f32, hanging_indent: HangingIndent, indented: bool, font_size: f32, scale: f32, max_width: Option<f32>, wrap_anywhere: bool, pretty: bool, no_wrap_ranges: &[(usize, usize)], fit: Option<f32>) {
     let indent = indent_px(text_indent, scale);
     let hanging = resolve_hanging(layout, text, blocks, code_block, indent, hanging_indent, font_size, scale, max_width);
     let parley_hanging = apply_parley_indent(layout, indent, &hanging);
+    if let Some(base) = fit {
+        let mut rooms = Vec::new();
+        break_lines_capped(layout, blocks, code_block, indent, &hanging, parley_hanging, font_size, scale, max_width, &CapsMap::default(), &mut rooms, 0.0, &[]);
+        let rooms: FxHashMap<(usize, usize), f32> = rooms.into_iter().collect();
+        let room = |para: usize, first: bool| {
+            let r = rooms.get(&(para, usize::from(!first))).or_else(|| rooms.get(&(para, 0)))?;
+            (max_width.is_some() && *r < f32::MAX).then_some(*r)
+        };
+        let caps = CapsMap::from_fit(super::justify::plan(layout, text, no_wrap_ranges, base, room));
+        break_lines_with_blocks(layout, blocks, code_block, indent, &hanging, parley_hanging, font_size, scale, max_width, wrap_anywhere, caps);
+        return;
+    }
     if indented || (!hanging.is_none() && !parley_hanging) {
         break_lines_with_blocks(layout, blocks, code_block, indent, &hanging, parley_hanging, font_size, scale, max_width, wrap_anywhere, CapsMap::default());
         // Pills (a link's icon, a mention's chip) wrap prettily too, as their inline boxes do in
@@ -379,8 +401,11 @@ fn break_lines_capped(
                 breaker.state_mut().set_line_max_advance(capped);
                 match breaker.break_next() {
                     Some(parley::YieldData::LineBreak(data)) => {
-                        // Keep the line's alignment box at `line_max` when a cap tightened/widened breaking.
-                        if cap.is_some() && max_width.is_some() {
+                        // Keep the line's alignment box at `line_max` when a cap tightened/widened breaking,
+                        // or at the width a total-fit line is set to.
+                        if let Some(&set) = caps.set.get(&key) {
+                            breaker.set_prior_line_width(parley_indent + set);
+                        } else if cap.is_some() && max_width.is_some() {
                             breaker.set_prior_line_width(line_max);
                         }
                         advance_line_gap(&mut breaker, line_gaps, &mut gap_cursor, vis_line);

@@ -1,0 +1,298 @@
+//! The fitting pass: each candidate line's spacing and cost, and the dynamic program over break
+//! points that picks a paragraph's breaks together.
+
+use crate::{Ending, Invalid, Layout, Line, LineCount, Mode, Options, Paragraph};
+
+const CUBE_ROOT_2: f64 = 1.259_921_049_894_873_2;
+
+#[inline]
+fn cube(v: f64) -> f64 {
+    v * v * v
+}
+
+/// `Math.sign`: zero stays zero.
+#[inline]
+fn sign(v: f64) -> f64 {
+    if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+}
+
+fn overflow_cost(residual: f64, mode: Mode) -> f64 {
+    match mode {
+        Mode::Balanced => 1e6 + residual * residual * 1e4,
+        Mode::Strict => 1e4 + residual * residual * 100.0,
+    }
+}
+
+fn validate<'a>(p: &Paragraph, measure: &'a [f64], o: &Options) -> Result<&'a [f64], Invalid> {
+    if measure.is_empty() || measure.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return Err(Invalid::Measure);
+    }
+    if o.lines == Some(LineCount::Exactly(0)) {
+        return Err(Invalid::LineCount);
+    }
+    let numeric = [o.stretch, o.shrink, o.tracking, o.compression_penalty, o.emergency_stretch, o.hanging, o.opening, o.protrusion, o.adjacent_penalty, o.last_line, o.widow_penalty];
+    if numeric.iter().any(|v| !v.is_finite() || *v < 0.0) || [o.shrink, o.last_line, o.hanging, o.opening, o.protrusion].iter().any(|v| *v > 1.0) {
+        return Err(Invalid::Policy);
+    }
+    if !p.is_empty() && !(p.space > 0.0 && p.space.is_finite()) {
+        return Err(Invalid::Space);
+    }
+    Ok(measure)
+}
+
+/// Scores the line of words `start..end` set to `width` into `out`.
+fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergency: bool, out: &mut Line) {
+    let gaps = p.opportunities(start, end);
+    let chars = p.characters(start, end);
+    let natural = p.natural(start, end);
+    let last = end == p.len();
+    let hanging = (p.end_hangs[end - 1] * o.hanging).max(p.end_protrusions.as_ref().map_or(0.0, |e| e[end - 1]) * o.protrusion);
+    let opening = match &p.start_protrusions {
+        Some(s) => s[start] * o.protrusion,
+        None => p.start_hangs[start] * o.opening,
+    };
+    let target = width + hanging + opening;
+    let delta = if last && natural <= target { 0.0 } else { target - natural };
+    let space_budget = gaps * p.space * if delta >= 0.0 { o.stretch } else { o.shrink };
+    let track_budget = chars * o.tracking;
+    let capacity = space_budget + track_budget;
+    let ratio = if capacity != 0.0 { (delta.abs() / capacity).min(1.0) } else { 0.0 };
+    let s = sign(delta);
+    let word_spacing = if gaps > 0.0 { s * ratio * space_budget / gaps } else { 0.0 };
+    let tracking = s * ratio * o.tracking;
+    let residual = delta - s * ratio * capacity;
+    // Price preferred-limit strain, but tell a fillable loose line from a real overflow, and
+    // give emergency credit only as far as the line's own spaces can carry it.
+    let strain = if emergency && delta > 0.0 {
+        100.0 * cube(delta / p.space.max(capacity + (width * o.emergency_stretch).min(gaps * p.space)))
+    } else if o.mode == Mode::Balanced {
+        100.0 * cube(ratio + residual.abs() / capacity.max(gaps * p.space).max(p.space))
+    } else {
+        cube(ratio) * 100.0
+    };
+    let missing = (o.last_line * width - natural).max(0.0);
+    let ending = if last && start > 0 {
+        match o.ending {
+            Ending::Fit => o.widow_penalty / 300.0 * (100.0 * cube(missing / p.space.max(gaps * p.space * o.stretch + track_budget))).min(10000.0),
+            Ending::Soft => o.widow_penalty * (missing / width).powi(2),
+        }
+    } else {
+        0.0
+    };
+    let unbounded = if capacity != 0.0 { delta / capacity } else if delta == 0.0 { 0.0 } else { s * f64::INFINITY };
+    *out = Line {
+        start,
+        end,
+        width,
+        natural,
+        word_spacing,
+        tracking,
+        hanging,
+        opening,
+        residual,
+        relaxed: false,
+        cost: 0.0,
+        last,
+        fitness: if unbounded < -0.5 { 0 } else if unbounded <= 0.5 { 1 } else if unbounded <= 1.0 { 2 } else { 3 },
+    };
+    finish(out, p, o);
+    let remaining = out.residual;
+    let failure = if remaining.abs() > 0.01 { overflow_cost(remaining, if remaining < 0.0 { o.mode } else { Mode::Strict }) } else { 0.0 };
+    out.cost = 1.0 + strain * if delta < 0.0 { o.compression_penalty } else { 1.0 } + failure + ending;
+    if o.mode == Mode::Balanced && o.emergency_stretch > 0.0 && !emergency && (delta > capacity * CUBE_ROOT_2 + 0.01 || remaining.abs() > 0.01) {
+        out.cost = f64::INFINITY;
+    }
+}
+
+/// Finishes a candidate before it's scored: spaces open to complete a line, or close only
+/// within the shrink limit. Single words and unfit material keep their residual.
+fn finish(line: &mut Line, p: &Paragraph, o: &Options) {
+    let gaps = p.opportunities(line.start, line.end);
+    if o.mode == Mode::Strict || gaps == 0.0 || line.residual == 0.0 {
+        return;
+    }
+    let spacing = (-p.space * o.shrink).max(line.word_spacing + line.residual / gaps);
+    let adjustment = spacing - line.word_spacing;
+    line.relaxed = adjustment.abs() > 1e-9;
+    line.residual -= adjustment * gaps;
+    if line.residual.abs() < 1e-9 {
+        line.residual = 0.0;
+    }
+    line.word_spacing = spacing;
+}
+
+/// The search state per break: which measure the next line takes (its index, clamped once the
+/// widths repeat) times the finished line's fitness class.
+struct Shape<'a> {
+    widths: &'a [f64],
+    fitnesses: usize,
+    lines: usize,
+    states: usize,
+    origin: usize,
+    open: usize,
+    finals_from: usize,
+    finals: usize,
+    widest: f64,
+}
+
+impl<'a> Shape<'a> {
+    fn new(widths: &'a [f64], o: &Options, target: usize) -> Self {
+        let fitnesses = if o.adjacent_penalty != 0.0 { 4 } else { 1 };
+        let lines = if target > 0 { target + 1 } else { widths.len() };
+        Self {
+            widths,
+            fitnesses,
+            lines,
+            states: fitnesses * lines,
+            origin: if fitnesses == 4 { 1 } else { 0 },
+            open: if target > 0 { target } else { lines },
+            finals_from: target * fitnesses,
+            finals: if target > 0 { fitnesses } else { fitnesses * lines },
+            widest: widths.iter().copied().fold(0.0, f64::max),
+        }
+    }
+
+    #[inline]
+    fn width(&self, l: usize) -> f64 {
+        self.widths[l.min(self.widths.len() - 1)]
+    }
+
+    #[inline]
+    fn next(&self, l: usize) -> usize {
+        (l + 1).min(self.lines - 1)
+    }
+}
+
+/// The requested line count, or 0 for none or one the paragraph's breaks can't fill.
+fn target(p: &Paragraph, widths: &[f64], o: &Options) -> usize {
+    let n = p.len();
+    let lines = match o.lines {
+        None => 0,
+        Some(LineCount::Exactly(k)) => k,
+        Some(LineCount::Ragged) => {
+            let mut lines = 0;
+            let mut start = 0;
+            while start < n {
+                let mut end = start + 1;
+                while end < n && p.natural(start, end + 1) <= widths[lines.min(widths.len() - 1)] {
+                    end += 1;
+                }
+                lines += 1;
+                start = end;
+            }
+            lines
+        }
+    };
+    if lines <= n { lines } else { 0 }
+}
+
+#[inline]
+fn any_finite(costs: &[f64], from: usize, count: usize) -> bool {
+    costs[from..from + count].iter().any(|c| *c != f64::INFINITY)
+}
+
+fn cheapest(costs: &[f64], from: usize, count: usize) -> usize {
+    let mut best = from;
+    for i in from + 1..from + count {
+        if costs[i] < costs[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The paragraph's best breaks at `measure`: one width, or one per line with the last
+/// repeating. Exact within the first viable pass (ordinary fitting, then emergency stretch
+/// scoring); both passes prune only candidates that provably overflow.
+pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Invalid> {
+    let widths = validate(p, measure, o)?;
+    let n = p.len();
+    let s = Shape::new(widths, o, target(p, widths, o));
+    let mut costs = vec![f64::INFINITY; (n + 1) * s.states];
+    let mut previous = vec![0usize; costs.len()];
+    let mut reachable = vec![0usize; n + 1];
+    let mut candidates = 0;
+    let mut scratch = Line::default();
+    let mut emergency = false;
+    let max_opening = match &p.start_protrusions {
+        Some(v) => v.iter().fold(0.0f64, |m, x| m.max(x * o.protrusion)),
+        None => p.start_hangs.iter().fold(0.0f64, |m, x| m.max(x * o.opening)),
+    };
+    // A longer candidate must never be narrower at maximum compression; exotic policies
+    // (tracking wider than glyphs) search everything.
+    let compressed = |width: f64, spaces: f64, chars: f64| width - spaces * p.space * o.shrink >= chars * o.tracking;
+    let monotone = (0..n).all(|i| compressed(p.widths[i + 1] - p.widths[i], p.inner[i + 1] - p.inner[i], p.characters[i + 1] - p.characters[i]))
+        && (1..n).all(|i| compressed(p.gaps[i] - p.gaps[i - 1], p.opportunities[i] - p.opportunities[i - 1], 1.0));
+    let balanced_first = o.mode == Mode::Balanced && o.emergency_stretch > 0.0;
+    for pass in 0..2 {
+        emergency = pass == 1;
+        costs.fill(f64::INFINITY);
+        costs[s.origin] = 0.0;
+        let mut count = 1;
+        reachable[0] = 0;
+        for end in 1..=n {
+            for index in (0..count).rev() {
+                let start = reachable[index];
+                let mut fitted = false;
+                for l in 0..s.open {
+                    let base = start * s.states + l * s.fitnesses;
+                    if !any_finite(&costs, base, s.fitnesses) {
+                        continue;
+                    }
+                    fit(p, start, end, s.width(l), o, emergency, &mut scratch);
+                    fitted = true;
+                    candidates += 1;
+                    let target = end * s.states + s.next(l) * s.fitnesses + if s.fitnesses == 4 { scratch.fitness as usize } else { 0 };
+                    for fitness in 0..s.fitnesses {
+                        let source = base + fitness;
+                        let jump = start > 0 && (fitness as i32 - scratch.fitness as i32).abs() > 1;
+                        let cost = costs[source] + scratch.cost + if jump { o.adjacent_penalty } else { 0.0 };
+                        if cost < costs[target] {
+                            costs[target] = cost;
+                            previous[target] = source;
+                        }
+                    }
+                }
+                if !fitted {
+                    continue;
+                }
+                // Prefix costs are nonnegative: allow the widest measure and the largest
+                // opening before ruling out every earlier start. Compare only the tight state
+                // at each line index, which future lines may still need.
+                let bound = scratch.residual + (s.widest - scratch.width) + max_opening - scratch.opening;
+                let mut tight = 0.0f64;
+                let mut l = 1.min(s.lines - 1);
+                while l < s.lines && l <= end {
+                    tight = tight.max(costs[end * s.states + l * s.fitnesses]);
+                    l += 1;
+                }
+                if monotone && bound < -0.01 && ((!emergency && balanced_first) || 1.0 + overflow_cost(bound, o.mode) >= tight) {
+                    break;
+                }
+            }
+            if any_finite(&costs, end * s.states, s.states) {
+                reachable[count] = end;
+                count += 1;
+            }
+        }
+        if any_finite(&costs, n * s.states + s.finals_from, s.finals) {
+            break;
+        }
+    }
+    let terminal = cheapest(&costs, n * s.states + s.finals_from, s.finals);
+    let mut lines = Vec::new();
+    let mut slot = terminal;
+    while slot >= s.states {
+        let source = previous[slot];
+        let (start, end) = (source / s.states, slot / s.states);
+        let mut line = Line::default();
+        fit(p, start, end, s.width(source % s.states / s.fitnesses), o, emergency, &mut line);
+        if start > 0 && ((source % s.fitnesses) as i32 - line.fitness as i32).abs() > 1 {
+            line.cost += o.adjacent_penalty;
+        }
+        lines.push(line);
+        slot = source;
+    }
+    lines.reverse();
+    Ok(Layout { lines, cost: costs[terminal], candidates })
+}

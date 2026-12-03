@@ -79,6 +79,8 @@ impl TextFlags {
     pub(crate) const NO_LINK_MENU: u8 = 1 << 2;
     /// [`El::caret_blink`](crate::El::caret_blink)`(false)`: keep the caret steady instead of blinking.
     pub(crate) const NO_CARET_BLINK: u8 = 1 << 3;
+    /// See [`El::justify_total_fit`](crate::El::justify_total_fit).
+    pub(crate) const TOTAL_FIT: u8 = 1 << 4;
 
     #[inline(always)]
     pub(crate) const fn has(self, bit: u8) -> bool { self.0 & bit != 0 }
@@ -345,6 +347,7 @@ impl TextSpec {
             shape_key: self.shape_key(scale),
             wrap_anywhere: self.wrap_anywhere,
             pretty: self.pretty(),
+            total_fit: self.total_fit(),
             redacted: self.redacted,
             by_line: self.by_line,
             by_paragraph: self.by_paragraph(input),
@@ -375,6 +378,11 @@ impl TextSpec {
         crate::text::pretty_wrap() && !self.flags.has(TextFlags::GREEDY) && !self.redacted && !self.justify
     }
 
+    /// Whether its justified lines break total-fit ([`El::justify_total_fit`](crate::El::justify_total_fit)).
+    pub(crate) fn total_fit(&self) -> bool {
+        self.justify && self.wrap && self.flags.has(TextFlags::TOTAL_FIT)
+    }
+
     /// [`crate::text::shape_key`] of this text in its direction.
     pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
         let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere, &self.cold.pills);
@@ -384,6 +392,7 @@ impl TextSpec {
         let key = crate::text::mix_no_wrap_ranges(key, &self.cold.no_wrap_ranges);
         let key = crate::text::mix_span_styles(key, &self.cold.span_styles);
         let key = crate::text::mix_element_features(key, &self.cold.font_features);
+        let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
         crate::text::byte_ordered(crate::text::directed(key, self.base()), self.dir == TextDir::ByteOrder)
     }
 

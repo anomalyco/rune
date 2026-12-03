@@ -277,7 +277,7 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
         on_image: None,
         missing_image: MissingImage::Glyph,
         trailing_last_line: RefCell::new(None),
-        flow: Cell::default(),
+        flow: Cell::default(), justify: false, reveal_lines: None,
     };
 
     // 1. Plain inline code: default keeps color = None; inline_code_text sets color = Some(ink) and keeps chip bg.
@@ -828,7 +828,7 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
         on_image: None,
         missing_image: MissingImage::Glyph,
         trailing_last_line: RefCell::new(None),
-        flow: Cell::default(),
+        flow: Cell::default(), justify: false, reveal_lines: None,
     };
 
     // Default strong span keeps color = None; custom strong_color sets Some(strong_ink) and preserves weight.

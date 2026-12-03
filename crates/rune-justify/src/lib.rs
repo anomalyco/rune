@@ -1,0 +1,292 @@
+//! Total-fit paragraph justification, a port of the Justice engine's whole-word solver.
+//!
+//! A paragraph is a row of measured words with the gaps between them. [`solve`] picks every line
+//! break of the paragraph together (dynamic programming over break points, as Knuth and Plass
+//! set TeX's paragraphs), scoring each line by the cube of how far its spaces must stretch or
+//! shrink, with fitness classes so a tight line rarely sits next to a loose one, and an
+//! emergency pass when nothing fits within the preferred limits. Each [`Line`] says which words
+//! it holds and how much each of its spaces grows (positive) or shrinks (negative).
+//!
+//! The solver measures nothing itself. Build a [`Paragraph`] from widths the renderer will draw
+//! (Rune's text layout passes the advances it shaped), or with [`Paragraph::from_text`] and a
+//! width function.
+//!
+//! Not yet ported: dictionary hyphenation, breaks after a source hyphen, and font-measured
+//! optical margins. Punctuation hanging and quote openings are here, off unless asked for.
+
+mod solve;
+
+pub use solve::solve;
+
+/// How strictly a line's spacing limits hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Fit within the limits first, then relax stretch scoring; spaces may open past
+    /// `stretch` to finish a line flush, but never shrink past `shrink`.
+    Balanced,
+    /// Stretch and shrink limits are hard; what's left over is reported as a residual.
+    Strict,
+}
+
+/// How a paragraph's short last line is priced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// By the width it misses, relative to the measure.
+    Soft,
+    /// By the width it misses against its own flexibility.
+    Fit,
+}
+
+/// A target line count (TeX's `\looseness`, as a count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineCount {
+    /// Exactly this many lines (a count the paragraph can't fill returns the unconstrained optimum).
+    Exactly(usize),
+    /// As many lines as the paragraph takes set ragged (first fit at natural spacing), so
+    /// justifying it never moves what follows.
+    Ragged,
+}
+
+/// The fitting policy. [`Options::default`] is Justice's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    /// How far a space may grow, as a fraction of the paragraph's space.
+    pub stretch: f64,
+    /// How far a space may shrink, as a fraction of the paragraph's space (at most 1).
+    pub shrink: f64,
+    pub mode: Mode,
+    /// Most extra pixels per character (letter spacing a line may take). 0 for none.
+    pub tracking: f64,
+    /// Cost multiplier for tightening a line rather than opening its spacing.
+    pub compression_penalty: f64,
+    /// Most extra scoring flexibility, as a fraction of the width, capped at one natural space
+    /// per gap, when ordinary fitting fails.
+    pub emergency_stretch: f64,
+    /// Fraction of a trailing punctuation run's advance allowed past the right margin.
+    pub hanging: f64,
+    /// Fraction of a leading quote's advance allowed past the left margin.
+    pub opening: f64,
+    /// Strength of supplied optical margins (0 disables them).
+    pub protrusion: f64,
+    /// Cost when neighbouring lines' fitness classes differ by more than one.
+    pub adjacent_penalty: f64,
+    /// Preferred fraction of the measure the last line fills.
+    pub last_line: f64,
+    pub ending: Ending,
+    pub widow_penalty: f64,
+    pub lines: Option<LineCount>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            stretch: 0.6,
+            shrink: 0.25,
+            mode: Mode::Balanced,
+            tracking: 0.3,
+            compression_penalty: 2.0,
+            emergency_stretch: 0.15,
+            hanging: 1.0,
+            opening: 0.3,
+            protrusion: 1.0,
+            adjacent_penalty: 100.0,
+            last_line: 0.33,
+            ending: Ending::Fit,
+            widow_penalty: 300.0,
+            lines: None,
+        }
+    }
+}
+
+/// Why [`solve`] refused its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalid {
+    /// No widths, or one that isn't finite and positive.
+    Measure,
+    /// A policy value that's negative or not finite, or a fraction over 1.
+    Policy,
+    /// `LineCount::Exactly(0)`.
+    LineCount,
+    /// The paragraph's space isn't positive.
+    Space,
+}
+
+/// A measured paragraph: words, the gaps between them, and prefix sums over both.
+///
+/// A gap is where a line may break; it holds one or more stretchable spaces (`opportunities`).
+/// A word may hold stretchable spaces of its own that never break (a no-break space, a space
+/// inside inline code): they count toward its natural width and take the line's spacing too.
+/// With one opportunity per gap and none inside words, this is exactly Justice's model.
+#[derive(Clone, Debug, Default)]
+pub struct Paragraph {
+    /// Prefix sums of word widths (`n + 1`).
+    widths: Vec<f64>,
+    /// Prefix sums of word characters (`n + 1`).
+    characters: Vec<f64>,
+    /// Prefix sums of stretchable spaces inside words (`n + 1`).
+    inner: Vec<f64>,
+    /// Prefix sums of gap widths (`n`, the first 0): gap `i` follows word `i`.
+    gaps: Vec<f64>,
+    /// Prefix sums of gap opportunities (`n`).
+    opportunities: Vec<f64>,
+    end_hangs: Vec<f64>,
+    start_hangs: Vec<f64>,
+    start_protrusions: Option<Vec<f64>>,
+    end_protrusions: Option<Vec<f64>>,
+    /// The paragraph's natural space: the unit of `stretch` and `shrink`.
+    space: f64,
+}
+
+impl Paragraph {
+    /// An empty paragraph whose spaces are `space` wide.
+    pub fn new(space: f64) -> Self {
+        Self { widths: vec![0.0], characters: vec![0.0], inner: vec![0.0], space, ..Self::default() }
+    }
+
+    /// Words split at ASCII whitespace, measured by `measure` (as Justice's `prepare` does for
+    /// plain text, with characters counted as code points). A trailing run of `.,;:!?…’”'"`
+    /// may hang, and a leading `“‘"'«‹` may open.
+    pub fn from_text(text: &str, measure: impl Fn(&str) -> f64) -> Self {
+        let mut p = Self::new(measure(" "));
+        for (i, word) in text.split_ascii_whitespace().enumerate() {
+            if i > 0 {
+                p.push_gap(p.space, 1);
+            }
+            let width = measure(word);
+            let end = word.trim_end_matches(|c| ".,;:!?…’”'\"".contains(c));
+            let start_quote = word.chars().next().filter(|c| "“‘\"'«‹".contains(*c));
+            p.push_word(width, word.chars().count() as f64, 0);
+            let n = p.len() - 1;
+            if end.len() < word.len() {
+                p.end_hangs[n] = measure(&word[end.len()..]).min(width);
+            }
+            if let Some(q) = start_quote {
+                p.start_hangs[n] = measure(q.encode_utf8(&mut [0; 4])).min(width);
+            }
+        }
+        p
+    }
+
+    /// Adds a word `width` wide with `characters` characters (for tracking) and `inner`
+    /// stretchable spaces that never break. Between two words, call [`Self::push_gap`].
+    pub fn push_word(&mut self, width: f64, characters: f64, inner: usize) {
+        let n = self.len();
+        debug_assert!(n == 0 || self.gaps.len() == n + 1, "push_gap between words");
+        if n == 0 {
+            self.gaps.push(0.0);
+            self.opportunities.push(0.0);
+        }
+        self.widths.push(self.widths[n] + width);
+        self.characters.push(self.characters[n] + characters);
+        self.inner.push(self.inner[n] + inner as f64);
+        self.end_hangs.push(0.0);
+        self.start_hangs.push(0.0);
+    }
+
+    /// Adds the gap after the last word: `width` wide, holding `opportunities` spaces.
+    pub fn push_gap(&mut self, width: f64, opportunities: usize) {
+        let n = self.len();
+        debug_assert!(n > 0 && self.gaps.len() == n, "a gap goes between words");
+        self.gaps.push(self.gaps[n - 1] + width);
+        self.opportunities.push(self.opportunities[n - 1] + opportunities as f64);
+    }
+
+    /// Lets word `i`'s trailing punctuation (`hang` pixels) sit past the right margin.
+    pub fn set_end_hang(&mut self, i: usize, hang: f64) {
+        self.end_hangs[i] = hang;
+    }
+
+    /// Lets word `i`'s leading quote (`open` pixels) sit past the left margin.
+    pub fn set_start_hang(&mut self, i: usize, open: f64) {
+        self.start_hangs[i] = open;
+    }
+
+    /// Font-measured optical margins per word, in pixels: `start` replaces the quote-only
+    /// opening, `end` combines with punctuation hanging by taking the larger.
+    pub fn set_protrusions(&mut self, start: Vec<f64>, end: Vec<f64>) {
+        debug_assert!(start.len() == self.len() && end.len() == self.len());
+        self.start_protrusions = Some(start);
+        self.end_protrusions = Some(end);
+    }
+
+    /// How many words it holds.
+    pub fn len(&self) -> usize {
+        self.widths.len() - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Sets its natural space, the unit of `stretch` and `shrink` (a paragraph read from
+    /// shaped text knows it only after its first gap).
+    pub fn set_space(&mut self, space: f64) {
+        self.space = space;
+    }
+
+    /// Its natural space.
+    pub fn space(&self) -> f64 {
+        self.space
+    }
+
+    /// The natural width of words `start..end` and the gaps between them.
+    pub fn natural(&self, start: usize, end: usize) -> f64 {
+        self.widths[end] - self.widths[start] + self.gaps[end - 1] - self.gaps[start]
+    }
+
+    /// The stretchable spaces on a line of words `start..end`, those inside its words included.
+    pub fn opportunities(&self, start: usize, end: usize) -> f64 {
+        self.opportunities[end - 1] - self.opportunities[start] + self.inner[end] - self.inner[start]
+    }
+
+    /// The characters on a line of words `start..end`, counting each gap as one.
+    fn characters(&self, start: usize, end: usize) -> f64 {
+        self.characters[end] - self.characters[start] + (end - start - 1) as f64
+    }
+}
+
+/// One line of a solved paragraph.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Line {
+    /// Its words: `start..end`.
+    pub start: usize,
+    pub end: usize,
+    /// The measure it was fitted to.
+    pub width: f64,
+    /// Its words and gaps at natural spacing.
+    pub natural: f64,
+    /// What each of its spaces grows by (negative: shrinks by).
+    pub word_spacing: f64,
+    /// Letter spacing per character.
+    pub tracking: f64,
+    /// Optical margin credit it may use past the right and left edges.
+    pub hanging: f64,
+    pub opening: f64,
+    /// What's left after spacing: positive underfilled, negative overfull.
+    pub residual: f64,
+    /// Whether finishing used spacing past the preferred limits.
+    pub relaxed: bool,
+    pub cost: f64,
+    pub last: bool,
+    /// 0 tight, 1 decent, 2 loose, 3 very loose.
+    pub fitness: u8,
+}
+
+impl Line {
+    /// Its width as drawn: natural, plus its spaces' spacing and its tracking.
+    pub fn set_width(&self, p: &Paragraph) -> f64 {
+        self.natural + self.word_spacing * p.opportunities(self.start, self.end) + self.tracking * p.characters(self.start, self.end)
+    }
+}
+
+/// A solved paragraph.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    pub lines: Vec<Line>,
+    pub cost: f64,
+    /// Lines scored on the way: the work the solve did.
+    pub candidates: usize,
+}
+
+#[cfg(test)]
+mod tests;

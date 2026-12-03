@@ -24,6 +24,9 @@ pub struct TextInput<'a> {
     pub shape_key: Option<u64>,
     pub wrap_anywhere: bool,
     pub pretty: bool,
+    /// Break and space justified lines total-fit (see `justify`), when the text is aligned
+    /// [`Alignment::Justify`] and can be.
+    pub total_fit: bool,
     pub redacted: bool,
     pub by_line: bool,
     pub by_paragraph: bool,
@@ -38,7 +41,7 @@ fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secr
 
 impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], text_indent: 0.0, hanging_indent: HangingIndent::None, style, shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], text_indent: 0.0, hanging_indent: HangingIndent::None, style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cut(

@@ -205,6 +205,21 @@ impl El {
         }
         self
     }
+    /// [`El::justify`] with every line break of a paragraph chosen together, as TeX sets
+    /// paragraphs (Knuth and Plass's total fit), and spaces that shrink as well as stretch, so
+    /// lines read evenly instead of one loose line after a tight one. Each paragraph's last
+    /// line keeps natural spacing. Inline boxes stay with the word they touch, and spaces in
+    /// [`El::no_wrap_range`]s never break but stretch with their line.
+    ///
+    /// Proportional, left-to-right text only: monospace, right-to-left, tabbed or block-indented
+    /// text keeps greedy justified lines.
+    pub fn justify_total_fit(mut self) -> Self {
+        if let Some(t) = &mut self.text {
+            t.justify = true;
+            t.flags.set(crate::el::text_spec::TextFlags::TOTAL_FIT, true);
+        }
+        self
+    }
     /// Indents the first formatted line of a [`text`](crate::text()), [`rich`], or
     /// [`text_input`] element by `points` from its inline-start edge,
     /// matching CSS Text Module Level 3 `text-indent: <length>`.

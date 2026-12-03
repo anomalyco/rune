@@ -9,6 +9,8 @@ mod inline;
 mod source_copy;
 
 pub(super) use code::code_overflows_at;
+#[cfg(test)]
+pub(super) use inline::atoms as atoms_of;
 pub(super) use source_copy::source_copy;
 
 pub(super) struct Renderer {
@@ -69,6 +71,10 @@ pub(super) struct Renderer {
     pub(super) trailing_last_line: RefCell<Option<(f32, El)>>,
     /// Where the blocks being drawn sit: list depth and a quote's text colour.
     pub(super) flow: Cell<Flow>,
+    /// `Markdown::justify`.
+    pub(super) justify: bool,
+    /// `Markdown::reveal_lines`.
+    pub(super) reveal_lines: Option<f32>,
 }
 
 /// What the blocks being drawn sit in.
@@ -78,6 +84,8 @@ pub(super) struct Flow {
     pub(super) lists: u32,
     /// A block quote's text colour, when they're in one.
     pub(super) ink: Option<Color>,
+    /// Whether they're in a block quote.
+    pub(super) quoted: bool,
     /// How much narrower than the text column they are: list indents and quote rules.
     pub(super) inset: f32,
     /// The columns a nested list's copied markers are indented by (`"  - "` under `"- "`).
