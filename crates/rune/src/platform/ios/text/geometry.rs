@@ -445,9 +445,9 @@ mod uikit {
                 return AnyClass::get(c"RuneTextSelectionRect").unwrap_or(superclass);
             };
             builder.add_ivar::<CGRect>(RECT_IVAR);
-            builder.add_ivar::<bool>(RTL_IVAR);
-            builder.add_ivar::<bool>(START_IVAR);
-            builder.add_ivar::<bool>(END_IVAR);
+            builder.add_ivar::<u8>(RTL_IVAR);
+            builder.add_ivar::<u8>(START_IVAR);
+            builder.add_ivar::<u8>(END_IVAR);
             // SAFETY: method signatures match `UITextSelectionRect` Objective-C ABI contracts.
             unsafe {
                 builder.add_method(
@@ -500,7 +500,7 @@ mod uikit {
         let cls = selection_rect_class();
         let rtl = cls
             .instance_variable(RTL_IVAR)
-            .is_some_and(|ivar| unsafe { *ivar.load::<bool>(&*this) });
+            .is_some_and(|ivar| unsafe { *ivar.load::<u8>(&*this) != 0 });
         if rtl {
             NS_WRITING_DIRECTION_RIGHT_TO_LEFT
         } else {
@@ -515,7 +515,7 @@ mod uikit {
         let cls = selection_rect_class();
         let flag = cls
             .instance_variable(START_IVAR)
-            .is_some_and(|ivar| unsafe { *ivar.load::<bool>(&*this) });
+            .is_some_and(|ivar| unsafe { *ivar.load::<u8>(&*this) != 0 });
         Bool::new(flag)
     }
 
@@ -526,7 +526,7 @@ mod uikit {
         let cls = selection_rect_class();
         let flag = cls
             .instance_variable(END_IVAR)
-            .is_some_and(|ivar| unsafe { *ivar.load::<bool>(&*this) });
+            .is_some_and(|ivar| unsafe { *ivar.load::<u8>(&*this) != 0 });
         Bool::new(flag)
     }
 
@@ -576,13 +576,13 @@ mod uikit {
                 unsafe { *ivar.load_mut::<CGRect>(&mut *ptr) = cg };
             }
             if let Some(ivar) = cls.instance_variable(RTL_IVAR) {
-                unsafe { *ivar.load_mut::<bool>(&mut *ptr) = sr.rtl };
+                unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.rtl) };
             }
             if let Some(ivar) = cls.instance_variable(START_IVAR) {
-                unsafe { *ivar.load_mut::<bool>(&mut *ptr) = sr.contains_start };
+                unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.contains_start) };
             }
             if let Some(ivar) = cls.instance_variable(END_IVAR) {
-                unsafe { *ivar.load_mut::<bool>(&mut *ptr) = sr.contains_end };
+                unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.contains_end) };
             }
             let _: () = unsafe { msg_send![&*arr, addObject: &*obj] };
         }
