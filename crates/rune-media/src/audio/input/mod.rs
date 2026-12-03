@@ -352,11 +352,11 @@ impl SharedInput {
 
         let cb = lock(&self.callback).clone();
         if let Some(cb) = cb {
-            let _ = catch_unwind(AssertUnwindSafe(|| cb(aligned)));
+            catch_unwind(AssertUnwindSafe(|| cb(aligned))).ok();
         }
 
         let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-        let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
+        catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id))).ok();
         aligned_len
     }
 
@@ -375,7 +375,7 @@ impl SharedInput {
         };
         if changed {
             let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-            let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
+            catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id))).ok();
         }
     }
 
@@ -404,7 +404,7 @@ impl SharedInput {
         }
         if changed {
             let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-            let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
+            catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id))).ok();
         }
     }
 }

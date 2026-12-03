@@ -35,7 +35,7 @@ impl Shared {
     pub(crate) fn wake(&self) {
         let waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(waker) = waker {
-            let _ = catch_unwind(AssertUnwindSafe(|| waker()));
+            catch_unwind(AssertUnwindSafe(|| waker())).ok();
         }
     }
 
@@ -170,7 +170,7 @@ fn drain_jobs() {
             };
             job
         };
-        let _ = catch_unwind(AssertUnwindSafe(job));
+        catch_unwind(AssertUnwindSafe(job)).ok();
     }
 }
 
@@ -178,7 +178,7 @@ fn drain_jobs() {
 #[cfg(target_arch = "wasm32")]
 pub fn spawn_blocking(job: impl FnOnce() + Send + 'static) {
     rune::task::spawn("rune-psychoscript-worker", move || {
-        let _ = catch_unwind(AssertUnwindSafe(job));
+        catch_unwind(AssertUnwindSafe(job)).ok();
     })
     .ok();
 }

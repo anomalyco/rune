@@ -20,7 +20,7 @@ fn panicking_jobs_never_kill_worker_concurrency_or_run_on_caller_thread() {
             struct NotifyOnUnwind(mpsc::Sender<usize>, usize);
             impl Drop for NotifyOnUnwind {
                 fn drop(&mut self) {
-                    let _ = self.0.send(self.1);
+                    self.0.send(self.1).ok();
                 }
             }
             let _notify = NotifyOnUnwind(tx, i);
@@ -43,7 +43,7 @@ fn panicking_jobs_never_kill_worker_concurrency_or_run_on_caller_thread() {
         let tid_out = tid_tx.clone();
         spawn_blocking(move || {
             ready.send(()).unwrap();
-            let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            release.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok();
             tid_out.send(std::thread::current().id()).unwrap();
         });
     }
@@ -85,12 +85,12 @@ fn worker_pool_bounds_concurrency_to_max_workers_and_preserves_fifo_order() {
             let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(cur, Ordering::SeqCst);
             if idx < MAX_WORKERS {
-                let _ = started.send(idx);
-                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                started.send(idx).ok();
+                gate.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok();
                 active.fetch_sub(1, Ordering::SeqCst);
-                let _ = gated_done.send(idx);
+                gated_done.send(idx).ok();
             } else {
-                let _ = order.send(idx);
+                order.send(idx).ok();
                 active.fetch_sub(1, Ordering::SeqCst);
             }
         });
@@ -155,15 +155,17 @@ fn set_waker_drops_previous_waker_unlocked_and_recovers_from_poison() {
 
     // Poison both mutexes and verify `Completer` + `take_completions` + `wake` still succeed.
     let s1 = Arc::clone(&shared);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _g = s1.waker.lock().unwrap();
         panic!("poison waker");
-    }));
+    }))
+    .ok();
     let s2 = Arc::clone(&shared);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _g = s2.completions.lock().unwrap();
         panic!("poison completions");
-    }));
+    }))
+    .ok();
 
     let completer = shared.job();
     completer.complete(42);
