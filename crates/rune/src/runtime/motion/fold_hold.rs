@@ -98,19 +98,45 @@ impl RuntimeCore {
         self.scroll.requests.step(requests::EndTakesOver { giving: &giving, pinned });
     }
 
+    /// Empty room below the presented content inside growth stack `c`'s scroll viewport before
+    /// its folds grow (points), matching `scroll_overflow`: present direct in-flow children of `s`
+    /// use `stack_h` for `c`, `stack_extent` for already-applied outer/sibling stacks, and
+    /// `target[3]` otherwise, compared against `nodes[s].target[3]`.
+    pub(in crate::runtime) fn viewport_spare(&self, nodes: &[Node], c: usize, stack_h: f32) -> f32 {
+        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+            .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
+        let content_bottom = (s + 1..nodes.len())
+            .take_while(|&k| nodes[k].parent >= Some(s))
+            .filter(|&k| nodes[k].parent == Some(s) && nodes[k].in_flow && !self.is_exiting(nodes[k].id))
+            .map(|k| {
+                if k == c {
+                    nodes[c].target[1] + stack_h
+                } else if let Some(ext) = self.motion.stack_extent(nodes, k) {
+                    nodes[k].target[1] + ext as f32
+                } else {
+                    nodes[k].target[3]
+                }
+            })
+            .reduce(f32::max)
+            .unwrap_or(nodes[c].target[1] + stack_h);
+        (nodes[s].target[3] - content_bottom).max(0.0)
+    }
+
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents
     /// draw lifted (`lifted`), in growth stack `c`: with its viewport pinned to its end, or its
     /// header giving way to it (`giving`), the holds on it, in it or above it let go, so it grows
     /// from its bottom with the end (or, short of it, the row below) held and its contents still,
     /// rather than pushing the end down and then snapping its header up as it lands. When opening
     /// from rest (`!giving && !lifted`), an explicit `Tx::keep_on_screen` holding the fold's header
-    /// or any row at or above it unpins the viewport instead of letting go.
-    pub(in crate::runtime) fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool, lifted: bool) {
+    /// or any row at or above it unpins the viewport instead of letting go. `spare` is the empty
+    /// room remaining below the viewport's presented content; returns how much of `spare` this
+    /// fold consumes.
+    pub(in crate::runtime) fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool, lifted: bool, spare: f32) -> f32 {
         let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
-            .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return };
+            .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let viewport = &nodes[s].path;
         let pinned = self.scroll.scrolls.get(&nodes[s].id).is_some_and(|st| st.pinned());
-        if !pinned && !giving { return; }
+        if !pinned && !giving { return 0.0; }
         let mut end = j + 1;
         while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
         let held_above = !giving && !lifted && self.scroll.requests.keeps().any(|k| {
@@ -130,7 +156,7 @@ impl RuntimeCore {
             if let Some(st) = self.scroll.scrolls.get_mut(&nodes[s].id) {
                 st.unpin();
             }
-            return;
+            return 0.0;
         }
         self.scroll.requests.step(requests::FoldOpens { viewport, end, index: |path: &str| nodes.iter().position(|n| n.path == path) });
         if !pinned && self.paint.drawn.len() == self.tree.nodes.len()
@@ -156,14 +182,17 @@ impl RuntimeCore {
             let scale = self.paint.drawn_scale.get(view).copied().filter(|&k| k > 1e-4)?;
             Some(((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale).max(0.0))
         }).flatten().unwrap_or(0.0);
-        let Some(g) = self.motion.grows.get_mut(&nodes[j].id) else { return };
+        let Some(g) = self.motion.grows.get_mut(&nodes[j].id) else { return 0.0 };
         // And what its contents hid below its bottom edge shows: for a fold opening from rest,
         // all it opens, so its spring carries it whole with its contents still in its layout.
         let below = (g.target - g.h - g.lift()).max(0.0);
         // Only an opening from rest is capped: one reopened mid-shut has contents still riding
         // its edge in view, and landing the rest at once would jump them.
-        let sweep = if g.lift() > 0.0 { f32::INFINITY } else { shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
-        g.ride_up_within(shown + below, sweep);
+        let already_lifted = g.lift() > 1.0 / 64.0;
+        let sweep = if already_lifted { f32::INFINITY } else { shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
+        let consumed = if already_lifted { 0.0 } else { (g.target - g.h).max(0.0).min(spare) };
+        g.ride_up_within(shown + below, sweep, spare);
+        consumed
     }
 
     /// Fold `row` in growth stack `ci` landed whole with `r` points of its contents still drawn

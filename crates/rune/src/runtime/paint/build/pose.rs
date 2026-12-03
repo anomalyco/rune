@@ -319,6 +319,14 @@ impl crate::runtime::tracks::MotionState {
     ) -> Option<FlightDest> {
         let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
         if lifted && self.launches().launched(node_id) {
+            let orig_clip_top = if pinh.turn != 0 {
+                screen_clip_of(node_parent, &paint.inh_scratch, &paint.turn_scratch)[1]
+            } else {
+                pinh.clip[1]
+            };
+            // An ancestor paint layer folds `paint_clip` into `clip` and resets `paint_clip` to
+            // `NO_CLIP`, so take the stricter of the two for the real sticky-header/viewport top.
+            let dest_paint_top = pinh.paint_clip[1].max(orig_clip_top);
             let (scale, anchor, anchor_to) = pcold.still;
             self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, anchor, anchor_to);
             let raw_dy = pinh.dy;
@@ -326,10 +334,19 @@ impl crate::runtime::tracks::MotionState {
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
             let cur_top_pt = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
             let dest_top_pt = anchor_to[1] + (target_y + raw_dy - anchor[1]) * scale;
-            if let Some(sc) = self.launches().slot_clip(scene, node_id, cur_top_pt, dest_top_pt, env_scale) {
-                pinh.clip = sc;
-                pinh.paint_clip = sc;
+            let mut clip = self.launches().slot_clip(scene, node_id, cur_top_pt, dest_top_pt, env_scale)
+                .unwrap_or(crate::render::NO_CLIP);
+            let mut paint_clip = clip;
+            // When launching upward from below the destination's top clip (e.g. a prompt rising
+            // from the composer into a timeline under a sticky session header), preserve the
+            // destination's top clip and sticky-header paint clip so tall bubbles never paint
+            // over header chrome while airborne.
+            if self.launches().source_top(node_id).is_some_and(|st| st * env_scale >= dest_paint_top - 1.0) {
+                clip[1] = clip[1].max(orig_clip_top);
+                paint_clip[1] = paint_clip[1].max(dest_paint_top);
             }
+            pinh.clip = clip;
+            pinh.paint_clip = paint_clip;
             return None;
         }
         let held = pcold.held;

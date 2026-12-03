@@ -702,7 +702,9 @@ impl RuntimeCore {
             if mask >= 0.0 {
                 clip[3] = clip[3].min(r[3]);
                 if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
-                    clip[1] = clip[1].max(r[1]);
+                    let inset = self.fold_lift_clip_top(i);
+                    let top = if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] };
+                    clip[1] = clip[1].max(top);
                 }
                 inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
             }

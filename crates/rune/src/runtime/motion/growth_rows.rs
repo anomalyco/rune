@@ -3,6 +3,17 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Top inset (in row `i`'s layout points) where a lifted fold row's top clip starts:
+    /// at its held header's top when `fold_headers` names one inside row `i`, else `0.0`.
+    /// Keeps lifted steps from peeking into the row's own top padding above the header.
+    pub(in crate::runtime) fn fold_lift_clip_top(&self, i: usize) -> f32 {
+        let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else { return 0.0 };
+        let Some(&h) = self.tree.path_ids.get(path).and_then(|id| self.tree.node_index.get(id)) else { return 0.0 };
+        let inside = std::iter::successors(self.tree.nodes[h].parent, |&p| self.tree.nodes[p].parent).any(|p| p == i);
+        if !inside { return 0.0; }
+        (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0)
+    }
+
     pub(in crate::runtime) fn growth_feather(&self, i: usize) -> f32 {
         let width = (self.paint.row_mask[i] * self.env.scale).clamp(0.0, 65504.0);
         if self.motion.grows.get(&self.tree.nodes[i].id).is_some_and(|g| g.linear_edge) { -width } else { width }
