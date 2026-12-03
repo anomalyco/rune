@@ -19,7 +19,7 @@ use crate::audio::linux::{
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ALSA_CAPTURE_LATENCY_US: c_uint = 40_000;
 
@@ -396,7 +396,7 @@ pub(super) fn query_pulse_with_api(
         let mut context = PaContextGuard::new(api, ml_api)?;
         context.connect()?;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = rune_core::time::now() + timeout;
         loop {
             // SAFETY: `context.ptr` is live on this thread.
             let st = unsafe { (api.context_get_state)(context.ptr) };
@@ -406,7 +406,7 @@ pub(super) fn query_pulse_with_api(
             if st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED {
                 return Err(format!("PulseAudio context failed to connect (state {st})"));
             }
-            if Instant::now() >= deadline {
+            if rune_core::time::now() >= deadline {
                 return Err("PulseAudio context connection timed out".to_owned());
             }
             pump_mainloop_once(api, mainloop.ptr, PA_POLL_STEP_US)?;
@@ -449,7 +449,7 @@ pub(super) fn query_pulse_with_api(
                     "PulseAudio context disconnected during query (state {st})"
                 ));
             }
-            if Instant::now() >= deadline {
+            if rune_core::time::now() >= deadline {
                 return Err("PulseAudio introspection timed out".to_owned());
             }
             pump_mainloop_once(api, mainloop.ptr, PA_POLL_STEP_US)?;
