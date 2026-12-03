@@ -187,11 +187,10 @@ impl<T> Slot<T> {
         (attempt, std::mem::replace(&mut self.request, Request::Running(attempt)))
     }
 
-    /// Drops the newest request, running or not; any answer not yet taken is returned for the
-    /// caller to drop once the slot is unlocked.
-    fn cancel(&mut self) -> Request<T> {
-        self.key = None;
-        std::mem::replace(&mut self.request, Request::Settled(None))
+    /// Drops the newest request, running or not; any stored key and answer not yet taken are
+    /// returned for the caller to drop once the slot is unlocked.
+    fn cancel(&mut self) -> (Option<Box<dyn Any + Send>>, Request<T>) {
+        (self.key.take(), std::mem::replace(&mut self.request, Request::Settled(None)))
     }
 
     /// Starts the waiting request: its job, which now runs as `Running`.
@@ -426,16 +425,24 @@ impl<T: Send + 'static> Latest<T> {
     /// Drops every request and any answer not yet taken. A request already running finishes
     /// on its worker, but its answer never lands.
     pub fn cancel(&self) {
-        let old = guard(&self.inner.slot).cancel();
+        let (old_key, old_request) = guard(&self.inner.slot).cancel();
         self.inner.changed.notify_all();
-        drop(old);
+        drop(old_key);
+        drop(old_request);
     }
 }
 
 impl<T: Send + 'static> Drop for Latest<T> {
     fn drop(&mut self) {
-        self.cancel();
-        let waker = guard(&self.inner.slot).waker.take();
+        let (old_key, old_request, waker) = {
+            let mut slot = guard(&self.inner.slot);
+            let (old_key, old_request) = slot.cancel();
+            let waker = slot.waker.take();
+            (old_key, old_request, waker)
+        };
+        self.inner.changed.notify_all();
+        drop(old_key);
+        drop(old_request);
         drop(waker);
     }
 }
