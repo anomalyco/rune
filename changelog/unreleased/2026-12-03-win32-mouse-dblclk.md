@@ -1,0 +1,1 @@
+- Windows: handle `WM_LBUTTONDBLCLK`, `WM_RBUTTONDBLCLK`, `WM_MBUTTONDBLCLK`, and `WM_XBUTTONDBLCLK` alongside `WM_*BUTTONDOWN` in vendored `winit` so fast double-clicks still emit `Pressed` events and capture the mouse when `CS_DBLCLKS` is enabled on the window class.
