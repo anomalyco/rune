@@ -8,7 +8,7 @@ use winit::window::WindowId;
 
 use super::{
     AppDragScreenPoint, DragRouteEvent, DragRouteOutcome, DragTarget, DragTargetCandidate,
-    FocusOrder, OsTopWindow, resolve_drag_target, route_cross_window_app_drag,
+    FocusOrder, OsTopWindow, drag_target_visible, resolve_drag_target, route_cross_window_app_drag,
 };
 use crate::window::{AnyHost, WakeEvent};
 
@@ -467,4 +467,93 @@ fn moving_back_onto_uncovered_source_clears_remote_hover_and_resumes_source_even
     );
     assert_eq!(out, DragRouteOutcome { skip_source_event: false, wake_pending: false });
     assert_eq!(*log.borrow(), vec![ActionLog::ClearHover { slot: 1 }]);
+}
+
+#[test]
+fn concealed_window_drops_out_of_cross_window_drag_targets() {
+    // Full truth table: only shown, non-minimized, non-click-through, non-concealed windows qualify.
+    for bits in 0u8..16 {
+        let shown = (bits & 1) != 0;
+        let minimized = (bits & 2) != 0;
+        let click_through = (bits & 4) != 0;
+        let concealed = (bits & 8) != 0;
+        let expected = shown && !minimized && !click_through && !concealed;
+        assert_eq!(
+            drag_target_visible(shown, minimized, click_through, concealed),
+            expected,
+            "shown={shown} minimized={minimized} click_through={click_through} concealed={concealed}",
+        );
+    }
+
+    // Source window (slot 0) is concealed during a tab drag while target window (slot 1) lies underneath.
+    // Even if OS z-order falls back to focus order (with slot 0 still first in `focus_order`),
+    // slot 0 is excluded as a target and moves/releases route to slot 1.
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut hosts = vec![
+        boxed_host(MockDragHost {
+            slot: 0, native_id: Some(10), rect: [0, 0, 400, 300],
+            visible: drag_target_visible(true, false, false, true),
+            always_on_top: false, owns_drag: true,
+            os_top: OsTopWindow::Unsupported, last_pos: Some((150, 120)), log: log.clone(),
+        }),
+        boxed_host(MockDragHost {
+            slot: 1, native_id: Some(20), rect: [100, 50, 300, 250],
+            visible: drag_target_visible(true, false, false, false),
+            always_on_top: false, owns_drag: false,
+            os_top: OsTopWindow::Unsupported, last_pos: None, log: log.clone(),
+        }),
+    ];
+    let mut order = FocusOrder::default();
+    order.promote(1);
+    order.promote(0);
+
+    let mv = route_cross_window_app_drag(
+        &mut hosts,
+        &order,
+        0,
+        DragRouteEvent::Move(PhysicalPosition::new(150.0, 120.0)),
+    );
+    assert_eq!(mv, DragRouteOutcome { skip_source_event: true, wake_pending: true });
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            ActionLog::Deliver { slot: 1, sx: 150, sy: 120, release: false },
+            ActionLog::TrackCoveredMove { slot: 0, x: 150.0, y: 120.0 },
+        ],
+    );
+
+    // Dragging over slot 0's own old bounds where no other window sits treats the pointer as Outside
+    // and reports `ReleasedOutside` on release rather than dropping back into the concealed source.
+    log.borrow_mut().clear();
+    hosts[0] = boxed_host(MockDragHost {
+        slot: 0, native_id: Some(10), rect: [0, 0, 400, 300],
+        visible: drag_target_visible(true, false, false, true),
+        always_on_top: false, owns_drag: true,
+        os_top: OsTopWindow::Window(10), last_pos: Some((40, 40)), log: log.clone(),
+    });
+    let outside_mv = route_cross_window_app_drag(
+        &mut hosts,
+        &order,
+        0,
+        DragRouteEvent::Move(PhysicalPosition::new(40.0, 40.0)),
+    );
+    assert_eq!(outside_mv, DragRouteOutcome { skip_source_event: true, wake_pending: false });
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            ActionLog::ClearHover { slot: 1 },
+            ActionLog::TrackCoveredMove { slot: 0, x: 40.0, y: 40.0 },
+        ],
+    );
+
+    log.borrow_mut().clear();
+    let outside_up = route_cross_window_app_drag(&mut hosts, &order, 0, DragRouteEvent::Release);
+    assert_eq!(outside_up, DragRouteOutcome { skip_source_event: true, wake_pending: true });
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            ActionLog::ClearHover { slot: 1 },
+            ActionLog::FinishCoveredRelease { slot: 0, outside: true, screen: Some((40, 40)) },
+        ],
+    );
 }

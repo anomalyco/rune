@@ -187,6 +187,7 @@ impl Host {
         self.app.set_live_visible(true);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
+        self.native_handle.native.concealed.store(false, Ordering::Release);
         let native = {
             let mode = SurfaceMode::Cpu { cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), last_frame: CpuLastFrame::None }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
             let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
@@ -549,7 +550,7 @@ impl FrameHost for CpuWindowFrame<'_> {
                 crate::marks::mark("window.visible");
             }
             copy_first(cpu, &l.window, (width, height));
-            l.native.cloak.lift(&l.window);
+            l.native.cloak.lift(&l.window, self.host.native_handle.is_concealed());
             crate::marks::mark("window.shown");
         } else if l.window.is_visible() == Some(true) {
             // A frame after the show that came before the first copy.
@@ -557,7 +558,7 @@ impl FrameHost for CpuWindowFrame<'_> {
             if l.native.cloak.held() {
                 let inner = l.window.inner_size();
                 if crate::platform::win32::Cloak::size_matches((width, height), (inner.width, inner.height), crate::window::surface::max_surface_dim(None)) {
-                    l.native.cloak.lift(&l.window);
+                    l.native.cloak.lift(&l.window, self.host.native_handle.is_concealed());
                 }
             }
         }

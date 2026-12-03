@@ -20,6 +20,9 @@ pub(super) struct NativeWindow {
     /// Whether pointer hit-testing is currently disabled (`WindowOptions::click_through` /
     /// `WindowHandle::set_click_through`).
     pub(super) click_through: AtomicBool,
+    /// Whether the window is currently concealed (`WindowHandle::set_concealed`): invisible and
+    /// transparent to pointer hit-testing while staying open, shown, and key.
+    pub(super) concealed: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
@@ -335,17 +338,67 @@ impl WindowHandle {
     }
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
         let window = self.window()?;
-        window.set_cursor_hittest(!click_through).map_err(|e| e.to_string())?;
+        let hittest = accepts_pointer_hittest(click_through, self.native.concealed.load(Ordering::Acquire));
+        window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
         self.native.click_through.store(click_through, Ordering::Release);
-        #[cfg(target_os = "windows")]
-        if let Some(hwnd) = crate::platform::win32::hwnd(&window) {
+        self.reapply_win32_styles(&window);
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    fn reapply_win32_styles(&self, window: &Window) {
+        if let Some(hwnd) = crate::platform::win32::hwnd(window) {
             crate::platform::win32::apply_hwnd_styles(
                 hwnd,
                 self.native.no_activate.load(Ordering::Acquire),
                 self.native.tool_window.load(Ordering::Acquire),
             );
         }
-        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    fn reapply_win32_styles(&self, _: &Window) {}
+    /// Conceals (`true`) or reveals (`false`) this window visually and makes it transparent to
+    /// pointer hit-testing while keeping it open, shown, and key, so any press or drag it holds
+    /// continues uninterrupted. Revealing restores full opacity and [`Self::set_click_through`].
+    ///
+    /// Supported on macOS (`NSWindow.alphaValue` + `ignoresMouseEvents`) and Windows
+    /// (`DWMWA_CLOAK` + `WS_EX_TRANSPARENT`). Returns `false` elsewhere or when closed/hidden.
+    pub fn set_concealed(&self, concealed: bool) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let Ok(window) = self.window() else { return false };
+            apply_conceal_with(&self.native, concealed, true, &mut NativeConcealSeam { handle: self, window: &window })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        { let _ = concealed; false }
+    }
+    /// Whether this window is currently concealed ([`Self::set_concealed`]).
+    /// Returns `false` before creation, after it hides or closes, and on unsupported platforms.
+    pub fn is_concealed(&self) -> bool { self.native.concealed.load(Ordering::Acquire) && self.window().is_ok() }
+    /// Clears conceal state after `Host::wind_down` hides the window so a later show never
+    /// reappears invisible or click-through.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_concealed_on_hide(&self, restore_native: bool) {
+        if !self.native.concealed.load(Ordering::Acquire) { return; }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if restore_native && let Ok(window) = self.window() {
+            let _ = apply_conceal_with(&self.native, false, false, &mut NativeConcealSeam { handle: self, window: &window });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = restore_native;
+        self.native.concealed.store(false, Ordering::Release);
+    }
+    /// Brings an open, visible window in front of this app's other windows without activating it
+    /// or stealing keyboard focus, so a held press or drag on another window is not cancelled.
+    ///
+    /// Supported on macOS (`orderFront:`) and Windows (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
+    /// Returns `false` elsewhere, or when closed or hidden. Call on the UI thread.
+    pub fn raise(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { self.window().ok().is_some_and(|w| crate::platform::macos::raise_without_focus(&w)) }
+        #[cfg(target_os = "windows")]
+        { self.window().ok().is_some_and(|w| crate::platform::win32::raise_without_focus(&w)) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        { false }
     }
     pub fn set_always_on_top(&self, on: bool) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -666,6 +719,48 @@ pub(super) fn native_window_number(window: &Window) -> Option<u32> {
 }
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(super) fn native_window_number(_: &Window) -> Option<u32> { None }
+
+/// Whether the native window should accept pointer hit-testing given `click_through` and `concealed`.
+pub(super) const fn accepts_pointer_hittest(click_through: bool, concealed: bool) -> bool { !click_through && !concealed }
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) trait ConcealSeam {
+    fn is_visible(&self) -> bool;
+    fn set_visually_concealed(&mut self, concealed: bool) -> bool;
+    fn set_cursor_hittest(&mut self, hittest: bool) -> bool;
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) fn apply_conceal_with(native: &NativeWindow, concealed: bool, require_visible: bool, seam: &mut impl ConcealSeam) -> bool {
+    let was = native.concealed.load(Ordering::Acquire);
+    if require_visible && !seam.is_visible() && !(was && !concealed) { return false; }
+    if was == concealed { return true; }
+    let hittest = accepts_pointer_hittest(native.click_through.load(Ordering::Acquire), concealed);
+    if !seam.set_visually_concealed(concealed) { return false; }
+    if !seam.set_cursor_hittest(hittest) { let _ = seam.set_visually_concealed(was); return false; }
+    native.concealed.store(concealed, Ordering::Release);
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct NativeConcealSeam<'a> { handle: &'a WindowHandle, window: &'a Window }
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ConcealSeam for NativeConcealSeam<'_> {
+    fn is_visible(&self) -> bool {
+        #[cfg(target_os = "macos")] { crate::platform::macos::is_visible(self.window) }
+        #[cfg(target_os = "windows")] { crate::platform::win32::is_visible(self.window) }
+    }
+    fn set_visually_concealed(&mut self, concealed: bool) -> bool {
+        #[cfg(target_os = "macos")] { crate::platform::macos::set_alpha(self.window, if concealed { 0.0 } else { 1.0 }) }
+        #[cfg(target_os = "windows")] { crate::platform::win32::set_cloaked(self.window, concealed) }
+    }
+    fn set_cursor_hittest(&mut self, hittest: bool) -> bool {
+        if self.window.set_cursor_hittest(hittest).is_err() { return false; }
+        self.handle.reapply_win32_styles(self.window);
+        true
+    }
+}
 
 #[cfg(test)]
 #[path = "handle_tests.rs"]

@@ -193,7 +193,7 @@ impl Host {
                     free_later(dib);
                 }
                 if w.native.cloak.held() {
-                    w.native.cloak.lift(&w.window);
+                    w.native.cloak.lift(&w.window, self.native_handle.is_concealed());
                     crate::marks::mark("window.shown");
                 }
                 w.presented = None;
@@ -359,7 +359,7 @@ impl Host {
                 crate::platform::win32::unidle_d3d_threads_soon();
                 // A first frame only the GPU could draw showed cloaked: it comes on screen now.
                 if w.native.cloak.held() {
-                    w.native.cloak.lift(&w.window);
+                    w.native.cloak.lift(&w.window, self.native_handle.is_concealed());
                     crate::marks::mark("window.shown");
                 }
                 // What DWM shows is in the window's own surface now, not in the buffer: it goes on a

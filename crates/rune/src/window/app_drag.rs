@@ -38,7 +38,7 @@ pub(crate) struct DragTargetCandidate {
     /// `NSWindow.windowNumber` on macOS).
     pub native_id: Option<u64>,
     /// `true` when the window is currently shown, not minimized, and accepts pointer hit-tests
-    /// (not click-through).
+    /// (neither click-through nor concealed).
     pub visible: bool,
     /// `true` when the window uses `WindowLevel::AlwaysOnTop`.
     pub always_on_top: bool,
@@ -91,6 +91,17 @@ impl FocusOrder {
     pub(in crate::window) fn slots(&self) -> &[usize] {
         &self.slots
     }
+}
+
+/// Whether a host window is eligible to receive cross-window in-app payload drags: shown, not
+/// minimized, not click-through, and not concealed.
+pub(in crate::window) const fn drag_target_visible(
+    shown: bool,
+    minimized: bool,
+    click_through: bool,
+    concealed: bool,
+) -> bool {
+    shown && !minimized && !click_through && !concealed
 }
 
 /// Picks the topmost Rune window under a drag point from `candidates`, preferring the OS z-order
