@@ -55,6 +55,8 @@ impl Host {
             on_close_request,
             on_close,
             options,
+            placement,
+            open_as,
             macos_window,
             windows_window,
             transient,
@@ -71,6 +73,13 @@ impl Host {
             on_ready,
             ..
         } = spec;
+
+        let crate::window::placement::AppPlacement {
+            on_placement,
+            logical_position,
+            initial_placement,
+            centered,
+        } = placement;
 
         let on_created_erased: Option<Box<dyn FnOnce(WindowHandle)>> =
             on_created.map(|f| Box::new(f) as Box<dyn FnOnce(WindowHandle)>);
@@ -115,7 +124,7 @@ impl Host {
             on_open_args: None,
             on_spotlight_open: None,
             on_geometry: None,
-            on_placement: None,
+            on_placement,
             turn_scope: None,
             keep_layout: None,
             kept_layout: None,
@@ -131,9 +140,9 @@ impl Host {
                 chrome,
                 titlebar,
                 options,
-                logical_position: None,
-                initial_placement: None,
-                centered: false,
+                logical_position,
+                initial_placement,
+                centered,
                 macos_window,
                 windows_window,
                 exclude_from_capture: None,
@@ -173,7 +182,7 @@ impl Host {
                 app_id: None,
                 transient,
                 open_inactive,
-                open_as: crate::windows::OpenAs::Normal,
+                open_as,
                 shortcuts,
                 menus,
                 slot,

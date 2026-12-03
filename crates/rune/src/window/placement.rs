@@ -66,7 +66,7 @@ impl<S> AppPlacement<S> {
     }
 }
 
-fn placement_has_size(placement: &WindowPlacement) -> bool {
+pub(crate) fn placement_has_size(placement: &WindowPlacement) -> bool {
     let (w, h) = placement.restore.map(|(_, s)| s).unwrap_or(placement.content_size);
     w > 0 && h > 0
 }

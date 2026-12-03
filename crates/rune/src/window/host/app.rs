@@ -231,6 +231,49 @@ impl<S: 'static> TypedWindowApp<S> {
     }
 
     #[cfg(test)]
+    pub(crate) fn from_shared_spec(
+        spec: crate::SharedWindowSpec<S>,
+        shared_state: std::rc::Rc<crate::runtime::SharedState<S>>,
+        waker: crate::runtime::Waker,
+    ) -> Self {
+        let shared = Arc::new(Shared::default());
+        shared.core.connect(waker.clone());
+        let shared_rt = crate::runtime::shared_runtime_for_spec(
+            &spec,
+            shared_state,
+            spec.size,
+            crate::runtime::Env::default(),
+            waker.clone(),
+            None,
+            false,
+        );
+        Self {
+            rt: HostRuntime::Shared(shared_rt),
+            shared,
+            shared_waker: waker,
+            shared_defaults: None,
+            comp: None,
+            on_frame_drawn: None,
+            on_close_request: spec.on_close_request,
+            on_quit_request: None,
+            on_close: spec.on_close,
+            on_rest: None,
+            on_quit: None,
+            on_reopen: None,
+            on_power: None,
+            on_open_args: None,
+            on_spotlight_open: None,
+            on_geometry: None,
+            on_placement: spec.placement.on_placement,
+            turn_scope: None,
+            keep_layout: None,
+            kept_layout: None,
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            dev_state: None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
         let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_power, on_quit, turn_scope) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.turn_scope,

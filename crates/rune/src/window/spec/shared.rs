@@ -1,6 +1,6 @@
 //! Secondary native windows that share an existing app's state `S`.
 
-use super::{ConfiguredWindowOptions, MacWindowOptions, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowsWindowOptions};
+use super::{ConfiguredWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
 use crate::{Chrome, CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
@@ -34,6 +34,10 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) options: WindowOptions,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) placement: crate::window::placement::AppPlacement<S>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) open_as: OpenAs,
     pub(crate) macos_window: MacWindowOptions,
     pub(crate) windows_window: WindowsWindowOptions,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -82,6 +86,8 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_close_request: None,
             on_close: None,
             options: WindowOptions::default(),
+            placement: Default::default(),
+            open_as: OpenAs::Normal,
             macos_window: MacWindowOptions::default(),
             windows_window: WindowsWindowOptions::default(),
             resize_edges: ResizeEdges::Auto,
@@ -128,6 +134,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Sets portable window creation options.
     pub fn options(mut self, options: WindowOptions) -> Self {
         self.options = options;
+        self.placement.override_from_options(&self.options);
         self.macos_window = MacWindowOptions::default();
         self.windows_window = WindowsWindowOptions::default();
         self
@@ -137,12 +144,76 @@ impl<S: 'static> SharedWindowSpec<S> {
     pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
         let ConfiguredWindowOptions { options, native, windows, resize_edges, transient } = options;
         self.options = options;
+        self.placement.override_from_options(&self.options);
         self.macos_window = native;
         self.windows_window = windows;
         if let Some(edges) = resize_edges {
             self.resize_edges = edges;
         }
         self.transient.merge_from(transient);
+        self
+    }
+
+    /// Reopens this window at a previously saved [`WindowPlacement`] (from
+    /// [`Self::on_placement`] or [`WindowHandle::placement`](crate::WindowHandle::placement)),
+    /// like [`WindowSpec::window_placement`](crate::WindowSpec::window_placement).
+    ///
+    /// Uses each platform's unambiguous desktop coordinate space: logical points
+    /// (`position / scale`, `content_size / scale`) on macOS, physical desktop pixels
+    /// (preferring `restore` when saved while maximized or minimized) on Windows and X11, and
+    /// logical size on Wayland (where position is compositor-owned). Restores `maximized` and
+    /// `full_screen` state; `minimized` is ignored so the window opens visible.
+    pub fn window_placement(mut self, placement: WindowPlacement) -> Self {
+        self.options.position = None;
+        if crate::window::placement::placement_has_size(&placement) {
+            self.options.physical_size = None;
+        }
+        self.placement.logical_position = None;
+        self.placement.initial_placement = Some(placement);
+        self.placement.centered = false;
+        self.open_as = OpenAs::Normal
+            .maximized(placement.maximized)
+            .full_screen(placement.full_screen);
+        self
+    }
+
+    /// Hears this window's placement whenever it moves, resizes, changes scale, or enters or
+    /// leaves maximized, minimized, or full-screen state, like
+    /// [`WindowSpec::on_placement`](crate::WindowSpec::on_placement).
+    ///
+    /// Events are coalesced once per event-loop idle turn and deduplicated against the last
+    /// placement delivered. The handler can identify which shared window moved from
+    /// [`Tx::window_key`](crate::Tx::window_key). Return whether state the view reads changed
+    /// (normally `false` when saving placement, so dragging causes zero redraws while still
+    /// scheduling any `Tx::wake_after` debounce timer).
+    ///
+    /// Native windows only: Wayland, headless tooling, and the web never call it.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn on_placement(mut self, f: fn(&mut S, WindowPlacement, &mut Tx) -> bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.placement.on_placement = Some(f);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = f;
+        self
+    }
+
+    /// Sets this window's initial outer position in logical desktop points, like
+    /// [`WindowSpec::logical_position`](crate::WindowSpec::logical_position).
+    pub fn logical_position(mut self, position: (f64, f64)) -> Self {
+        self.options.position = None;
+        self.placement.logical_position = Some(position);
+        self.placement.centered = false;
+        self
+    }
+
+    /// Opens this window centred on its screen without an initial jump, like
+    /// [`WindowSpec::centered`](crate::WindowSpec::centered).
+    pub fn centered(mut self) -> Self {
+        self.options.position = None;
+        self.placement.logical_position = None;
+        self.placement.centered = true;
         self
     }
 

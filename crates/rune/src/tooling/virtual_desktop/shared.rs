@@ -65,7 +65,7 @@ impl Window {
                 chrome: spec.chrome,
                 titlebar: spec.titlebar,
                 fit_height: spec.fit_content_height,
-                centered: false,
+                centered: spec.placement.centered,
                 resize_anchor: spec.resize_anchor,
                 aspect_ratio: spec.aspect_ratio,
                 keep_awake: false,
