@@ -95,7 +95,7 @@ impl PageEntry {
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
         let pending = match shared_state {
             Some(ss) => {
-                ss.install(state);
+                ss.install(*state);
                 ss.set_defaults(shared_defaults.clone());
                 PendingPage::PrimaryShared {
                     spec: app_spec,
@@ -207,7 +207,7 @@ impl PageEntry {
 enum PendingPage<S: 'static> {
     Owned {
         spec: AppSpec<S>,
-        state: S,
+        state: Box<S>,
         runtime_config: RuntimeConfig<S>,
     },
     PrimaryShared {
@@ -316,7 +316,7 @@ impl<S: 'static> TypedPage<S> {
                 shared_state,
                 runtime_config,
             } => {
-                let state = shared_state.take_state_for_init();
+                let state = Box::new(shared_state.take_state_for_init());
                 let owned = runtime_for_configured(
                     &spec,
                     state,

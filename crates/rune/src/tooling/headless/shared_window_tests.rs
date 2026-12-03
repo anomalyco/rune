@@ -89,7 +89,7 @@ fn shared_window_state_syncs_wakes_peers_and_drops_secondary_cleanly() {
     };
     let rt_a = Runtime::new(state, view_a, (200.0, 120.0), Env::new(true, 1.0));
     let mut host_a = HostRuntime::from_owned_with_shared(
-        rt_a,
+        Box::new(rt_a),
         Rc::clone(&shared),
         waker_a,
         SharedWindowDefaults::default(),
@@ -633,7 +633,7 @@ fn shared_window_key_in_single_shared_view_and_all_hooks() {
     rt_main.poll = Some(shared_poll);
     rt_main.on_key = Some(shared_on_key);
     let mut host_main = HostRuntime::from_owned_with_shared(
-        rt_main,
+        Box::new(rt_main),
         Rc::clone(&shared),
         Arc::new(|| {}),
         SharedWindowDefaults::default(),

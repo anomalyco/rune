@@ -139,7 +139,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
     on_quit: Option<fn(&mut S, &mut Tx)>,
 ) -> Box<dyn WindowApp> {
     Box::new(TypedWindowApp {
-        rt: HostRuntime::Owned(rt),
+        rt: HostRuntime::Owned(Box::new(rt)),
         shared: Arc::new(Shared::default()),
         shared_waker: Arc::new(|| {}),
         shared_defaults: None,
@@ -195,7 +195,7 @@ impl<S: 'static> TypedWindowApp<S> {
     #[cfg(all(test, target_os = "windows"))]
     pub(in crate::window) fn for_test(rt: Runtime<S>, on_frame_drawn: Option<OnFrameDrawn<S>>) -> Self {
         Self {
-            rt: HostRuntime::Owned(rt),
+            rt: HostRuntime::Owned(Box::new(rt)),
             shared: Arc::new(Shared::default()),
             shared_waker: Arc::new(|| {}),
             shared_defaults: None,

@@ -470,7 +470,8 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
 /// Host-side runtime storage: either an owned [`Runtime<S>`] (zero overhead) or a
 /// [`SharedRuntime<S>`] borrowing a shared [`SharedState<S>`].
 pub(crate) enum HostRuntime<S: 'static> {
-    Owned(Runtime<S>),
+    /// Boxed, so hosts move it as a pointer (`tooling::runtime_for_configured`).
+    Owned(Box<Runtime<S>>),
     Shared(SharedRuntime<S>),
     #[doc(hidden)]
     Transitioning,
@@ -478,7 +479,7 @@ pub(crate) enum HostRuntime<S: 'static> {
 
 impl<S: 'static> From<Runtime<S>> for HostRuntime<S> {
     fn from(rt: Runtime<S>) -> Self {
-        Self::Owned(rt)
+        Self::Owned(Box::new(rt))
     }
 }
 
@@ -486,7 +487,7 @@ impl<S: 'static> HostRuntime<S> {
     /// Installs `rt.state` into a late-bound `shared` slot (created by [`App::shared_window`])
     /// and returns a [`HostRuntime::Shared`] subscribed with `waker`.
     pub(crate) fn from_owned_with_shared(
-        rt: Runtime<S>,
+        rt: Box<Runtime<S>>,
         shared: Rc<SharedState<S>>,
         waker: Waker,
         defaults: SharedWindowDefaults,

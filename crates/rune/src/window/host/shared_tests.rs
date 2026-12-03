@@ -96,7 +96,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
     let shared_state = SharedState::empty();
     let defaults = SharedWindowDefaults::default();
     let mut primary_host = HostRuntime::from_owned_with_shared(
-        primary_rt,
+        Box::new(primary_rt),
         Rc::clone(&shared_state),
         Arc::new(|| {}),
         defaults.clone(),

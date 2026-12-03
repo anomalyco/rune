@@ -80,9 +80,9 @@ fn init_closures_replace_the_spec_init_and_scenes_apply_on_top() {
     spec.scenes = &[("big", |n| *n += 100)];
     let captured = 7;
     let (_, state, _, _) = App::new(spec).init(move || captured).into_parts(Some("big"));
-    assert_eq!(state, 107);
+    assert_eq!(*state, 107);
     let (_, state, _, _) = App::new(self::spec()).into_parts(None);
-    assert_eq!(state, 0);
+    assert_eq!(*state, 0);
 }
 
 #[test]

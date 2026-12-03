@@ -566,6 +566,12 @@ impl<S: 'static> Runtime<S> {
         Self::from_core(RuntimeCore::new(viewport, env, text), state, view)
     }
 
+    /// [`Self::with_text`] from a boxed state into a boxed runtime, which callers then move as a
+    /// pointer (`tooling::runtime_for_configured`).
+    pub(crate) fn boxed(state: Box<S>, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Box<Self> {
+        Box::new(Self::from_parts(RuntimeCore::new(viewport, env, text), *state, None, None, RuntimeHooks::new(view)))
+    }
+
     #[inline(always)]
     #[allow(unsafe_code)]
     pub(crate) fn core(&self) -> &RuntimeCore {
