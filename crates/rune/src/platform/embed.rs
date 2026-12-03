@@ -437,6 +437,7 @@ impl<S: 'static> LayerHost<S> {
         {
             rt.set_touch_controls(true);
             rt.core_mut().host.open_urls_natively = true;
+            rt.core_mut().host.text_menus = true;
             let text_scale = crate::platform::text_scale::current();
             core.last_system_text_scale = text_scale;
             rt.set_system_text_scale(text_scale);
@@ -467,6 +468,7 @@ impl<S: 'static> LayerHost<S> {
         let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
         rt.set_touch_controls(true);
         rt.core_mut().host.open_urls_natively = true;
+        rt.core_mut().host.text_menus = true;
         let text_scale = crate::platform::text_scale::current();
         core.last_system_text_scale = text_scale;
         rt.set_system_text_scale(text_scale);

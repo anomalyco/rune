@@ -7,13 +7,13 @@ fn style() -> TextStyle {
 }
 
 #[test]
-fn selector_names_map_only_standard_clipboard_and_select_all_actions() {
+fn selector_names_map_standard_clipboard_select_all_and_undo_redo_actions() {
     assert_eq!(from_selector_name("copy:"), Some(EditAction::Copy));
     assert_eq!(from_selector_name("cut:"), Some(EditAction::Cut));
     assert_eq!(from_selector_name("paste:"), Some(EditAction::Paste));
     assert_eq!(from_selector_name("selectAll:"), Some(EditAction::SelectAll));
-    assert_eq!(from_selector_name("undo:"), None);
-    assert_eq!(from_selector_name("redo:"), None);
+    assert_eq!(from_selector_name("undo:"), Some(EditAction::Undo));
+    assert_eq!(from_selector_name("redo:"), Some(EditAction::Redo));
     assert_eq!(from_selector_name("delete:"), None);
     assert_eq!(from_selector_name(""), None);
 }

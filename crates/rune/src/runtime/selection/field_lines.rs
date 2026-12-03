@@ -109,6 +109,183 @@ impl RuntimeCore {
     }
 }
 
+
+/// One laid-out visual run of the currently focused non-secure `text_input`, with per-character
+/// boxes in window points (after scroll and zoom). Used by iOS `UITextInput` geometry queries
+/// (`firstRectForRange:`, `caretRectForPosition:`, `selectionRectsForRange:`,
+/// `closestPositionToPoint:`, `characterRangeAtPoint:`).
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FieldLine {
+    /// Byte range in the focused field's drawn text covered by this visual run.
+    pub(crate) range: std::ops::Range<usize>,
+    /// Visual run box `[x, y, w, h]` in window points.
+    pub(crate) rect: [f32; 4],
+    /// UTF-8 byte lengths of each cluster covering `range` in logical order.
+    pub(crate) lengths: Vec<u8>,
+    /// Visual left x-offset of each cluster relative to `rect[0]` in window points.
+    pub(crate) positions: Vec<f32>,
+    /// Visual width of each cluster in window points.
+    pub(crate) widths: Vec<f32>,
+    /// Whether this run flows right-to-left.
+    pub(crate) rtl: bool,
+    /// True when this run continues the same visual line as the previous `FieldLine`.
+    pub(crate) continues_line: bool,
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+fn field_line_from_run(run: crate::a11y::text::runs::Line, zoom: f32) -> FieldLine {
+    let rect = [
+        run.rect[0] * zoom,
+        run.rect[1] * zoom,
+        run.rect[2] * zoom,
+        run.rect[3] * zoom,
+    ];
+    let to_vis_left = |pos: f32, w: f32| -> f32 {
+        let local = if run.rtl {
+            (run.rect[2] - pos - w).max(0.0)
+        } else {
+            pos
+        };
+        local * zoom
+    };
+
+    if let Some(raw_offsets) = run.raw_offsets {
+        // Normalize replaced-label runs back to raw drawn-text byte spans so every entry's
+        // length sums to `run.range.len()`.
+        let mut lengths = Vec::new();
+        let mut positions = Vec::new();
+        let mut widths = Vec::new();
+        let mut i = 0usize;
+        while i < run.lengths.len() {
+            let start_byte = raw_offsets.get(i).copied().unwrap_or(run.range.start);
+            let mut j = i + 1;
+            while j < run.lengths.len() && raw_offsets.get(j).copied() == Some(start_byte) {
+                j += 1;
+            }
+            let end_byte = raw_offsets.get(j).copied().unwrap_or(run.range.end);
+            let mut left = f32::INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            for k in i..j {
+                let vl = to_vis_left(run.positions[k], run.widths[k]);
+                let vw = (run.widths[k] * zoom).max(0.0);
+                left = left.min(vl);
+                right = right.max(vl + vw);
+            }
+            if !left.is_finite() {
+                left = 0.0;
+                right = 0.0;
+            }
+            let mut cur = start_byte;
+            let mut first = true;
+            while cur < end_byte {
+                let step = (end_byte - cur).min(255);
+                lengths.push(step as u8);
+                if first {
+                    positions.push(left);
+                    widths.push((right - left).max(0.0));
+                    first = false;
+                } else {
+                    positions.push(right);
+                    widths.push(0.0);
+                }
+                cur += step;
+            }
+            i = j;
+        }
+        return FieldLine {
+            range: run.range,
+            rect,
+            lengths,
+            positions,
+            widths,
+            rtl: run.rtl,
+            continues_line: run.continues_line,
+        };
+    }
+
+    let n = run.lengths.len().min(run.positions.len()).min(run.widths.len());
+    let mut positions = Vec::with_capacity(n);
+    let mut widths = Vec::with_capacity(n);
+    for k in 0..n {
+        positions.push(to_vis_left(run.positions[k], run.widths[k]));
+        widths.push((run.widths[k] * zoom).max(0.0));
+    }
+    FieldLine {
+        range: run.range,
+        rect,
+        lengths: run.lengths[..n].to_vec(),
+        positions,
+        widths,
+        rtl: run.rtl,
+        continues_line: run.continues_line,
+    }
+}
+
+impl RuntimeCore {
+    /// Per-character visual lines of the currently focused non-secure `text_input`, in window
+    /// points (after scrolling and zoom). Returns `None` when no field is focused or when the
+    /// focused field is exiting, disabled, secure, or not yet laid out.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn focused_field_lines(&self) -> Option<Vec<FieldLine>> {
+        let i = self.focused_index()?;
+        if self.subtree_exiting(i) || self.node_disabled(i) {
+            return None;
+        }
+        let n = &self.tree.nodes[i];
+        if n.is_secure() {
+            return None;
+        }
+        let (inp, spec) = (n.input.as_deref()?, n.text.as_deref()?);
+        if !inp.edit.focused || inp.edit.is_secure() {
+            return None;
+        }
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let z = if valid {
+            self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
+        } else {
+            1.0
+        };
+        let zoom = self.host.zoom.k;
+        if let Some(g) = inp.geometry.as_deref() {
+            let runs = crate::a11y::text::runs::geometry_lines(g, &spec.content, [rect[0], rect[1]], z);
+            return Some(runs.into_iter().map(|r| field_line_from_run(r, zoom)).collect());
+        }
+        let laid = n.text_layout.as_ref()?;
+        let flow = laid.view();
+        let s = self.env.scale;
+        let [mut ox, oy] = links::origin(n, spec, flow, rect, s, z);
+        if inp.single_line {
+            ox -= self.edit.single_line_scroll(&n.path) * z;
+        }
+        let runs = crate::a11y::text::runs::lines(flow, &spec.content, &spec.cold.pills, s / z, [ox, oy]);
+        let mut out: Vec<FieldLine> = runs.into_iter().map(|r| field_line_from_run(r, zoom)).collect();
+        // When text ends with a newline, append a trailing empty line at `content.len()` so
+        // caret/hit queries on the blank line below the break land on the right row.
+        if spec.content.ends_with('\n') && out.last().is_none_or(|l| !l.range.is_empty()) {
+            let end = spec.content.len();
+            let bb = flow.caret(end, parley::Affinity::Downstream, 0.0);
+            let x = (ox + (bb.x0 as f32 / s) * z) * zoom;
+            let y = (oy + (bb.y0 as f32 / s) * z) * zoom;
+            let h = if bb.y1 > bb.y0 {
+                ((bb.y1 - bb.y0) as f32 / s) * z * zoom
+            } else {
+                spec.style.line_px() * z * zoom
+            };
+            out.push(FieldLine {
+                range: end..end,
+                rect: [x, y, 0.0, h],
+                lengths: Vec::new(),
+                positions: Vec::new(),
+                widths: Vec::new(),
+                rtl: false,
+                continues_line: false,
+            });
+        }
+        Some(out)
+    }
+}
 #[cfg(test)]
 #[path = "field_lines_tests.rs"]
 mod tests;

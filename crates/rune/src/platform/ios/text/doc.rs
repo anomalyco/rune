@@ -142,6 +142,75 @@ impl TextDoc {
         doc
     }
 
+    /// Backing mode of this shadow document.
+    #[inline]
+    pub(crate) fn kind(&self) -> DocKind {
+        self.kind
+    }
+
+    /// Byte offset where this shadow document's window starts in the full `TextEdit`.
+    #[inline]
+    pub(crate) fn base_start(&self) -> usize {
+        self.base_start
+    }
+
+    /// Current shadow UTF-8 text (always empty for `SecureField`).
+    #[inline]
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Converts a UTF-16 code-unit offset inside this document into a full-field UTF-8 byte
+    /// offset, rounding DOWN if `utf16_offset` splits a supplementary-plane surrogate pair.
+    /// Returns `None` for `SecureField` and `AppEditor` (no exposed field buffer).
+    #[inline]
+    pub(crate) fn field_byte(&self, utf16_offset: usize) -> Option<usize> {
+        if self.kind != DocKind::PlainField {
+            return None;
+        }
+        Some(self.base_start + utf16_to_byte_floor(&self.text, utf16_offset))
+    }
+
+    /// Converts a UTF-16 code-unit offset inside this document into a full-field UTF-8 byte
+    /// offset, rounding UP if `utf16_offset` splits a supplementary-plane surrogate pair.
+    /// Returns `None` for `SecureField` and `AppEditor`.
+    #[inline]
+    pub(crate) fn field_byte_ceil(&self, utf16_offset: usize) -> Option<usize> {
+        if self.kind != DocKind::PlainField {
+            return None;
+        }
+        Some(self.base_start + utf16_to_byte_ceil(&self.text, utf16_offset))
+    }
+
+    /// Inverse of [`Self::field_byte`]: maps a full-field UTF-8 byte offset within this document's
+    /// active window (`base_start..=base_start + text.len()`) into its UTF-16 code-unit offset.
+    /// Returns `None` outside the active window or for `SecureField` / `AppEditor`.
+    #[inline]
+    pub(crate) fn offset_of(&self, field_byte: usize) -> Option<usize> {
+        if self.kind != DocKind::PlainField {
+            return None;
+        }
+        let local = field_byte.checked_sub(self.base_start)?;
+        if local > self.text.len() {
+            return None;
+        }
+        Some(byte_to_utf16(&self.text, local))
+    }
+
+    /// Like [`Self::offset_of`], clamping out-of-window field bytes to `0` or `utf16_len()` so
+    /// geometric hit tests outside the current paragraph window still land on a valid position.
+    #[inline]
+    pub(crate) fn offset_of_clamped(&self, field_byte: usize) -> Option<usize> {
+        if self.kind != DocKind::PlainField {
+            return None;
+        }
+        if field_byte <= self.base_start {
+            return Some(0);
+        }
+        let local = (field_byte - self.base_start).min(self.text.len());
+        Some(byte_to_utf16(&self.text, local))
+    }
+
     /// Whether marked text (composition) is currently open in this shadow document.
     #[inline]
     pub(crate) fn is_composing(&self) -> bool {

@@ -388,7 +388,8 @@ impl RuntimeCore {
     }
 }
 
-/// Standard host responder editing action (for example UIKit `copy:`, `cut:`, `paste:`, `selectAll:`).
+/// Standard host responder editing action (for example UIKit `copy:`, `cut:`, `paste:`,
+/// `selectAll:`, `undo:`, `redo:`).
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditAction {
@@ -396,6 +397,8 @@ pub(crate) enum EditAction {
     Cut,
     Paste,
     SelectAll,
+    Undo,
+    Redo,
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
@@ -409,7 +412,7 @@ impl RuntimeCore {
     }
 
     /// Inspects the live focused `TextEdit` through its accessor so availability queries stay
-    /// accurate immediately after out-of-frame edits such as `selectAll:` or `cut:`.
+    /// accurate immediately after out-of-frame edits such as `selectAll:`, `cut:`, or `undo:`.
     fn focused_edit_flags(&self, app: &mut dyn AppDriver) -> Option<(bool, bool, bool)> {
         if self.focused_input_disabled() {
             return None;
@@ -419,6 +422,23 @@ impl RuntimeCore {
         let edit = access(app.states());
         edit.sync_invariants();
         Some((secure_ancestor || edit.is_secure(), edit.has_any_selection(), !edit.text.is_empty()))
+    }
+
+    /// Inspects `(can_undo, can_redo)` on the live focused editable `TextEdit`.
+    /// Returns `None` when no editable non-secure field is focused.
+    fn focused_edit_history(&self, app: &mut dyn AppDriver) -> Option<(bool, bool)> {
+        if self.focused_input_disabled() || self.focused_input_read_only() {
+            return None;
+        }
+        let access = self.focused_input()?.access.clone()?;
+        let secure_ancestor = self.focused_is_secure();
+        let edit = access(app.states());
+        edit.sync_invariants();
+        if secure_ancestor || edit.is_secure() {
+            return Some((false, false));
+        }
+        let (undo_len, redo_len) = edit.history_len();
+        Some((undo_len > 0 || edit.preedit().is_some(), redo_len > 0))
     }
 
     /// Whether a host responder editing action can run right now without reading the OS clipboard.
@@ -446,6 +466,8 @@ impl RuntimeCore {
                     self.can_select_all_text()
                 }
             }
+            EditAction::Undo => self.focused_edit_history(app).is_some_and(|(u, _)| u),
+            EditAction::Redo => self.focused_edit_history(app).is_some_and(|(_, r)| r),
         }
     }
 
@@ -536,6 +558,35 @@ impl RuntimeCore {
                     }
                     ok
                 }
+            }
+            EditAction::Undo | EditAction::Redo => {
+                if !self.can_perform_edit_action(app, action) {
+                    return false;
+                }
+                let mut tx = self.transaction(app);
+                let mut changed = false;
+                let _ = self.with_focused(
+                    app,
+                    |e| {
+                        let before_hist = e.history_len();
+                        let before_preedit = e.preedit().is_some();
+                        if action == EditAction::Undo {
+                            e.undo();
+                        } else {
+                            e.redo();
+                        }
+                        changed = e.history_len() != before_hist
+                            || (before_preedit && e.preedit().is_none());
+                        crate::edit::EditOutcome::default()
+                    },
+                    &mut tx,
+                );
+                self.latch_focus(&mut tx);
+                self.latch_requests(app, &mut tx);
+                if changed {
+                    self.commit.dirty = true;
+                }
+                changed
             }
         }
     }

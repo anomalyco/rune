@@ -13,6 +13,8 @@ use crate::open_url::incoming::Listeners;
 use crate::platform::embed::{EmbedFrame, LayerHost};
 #[cfg(feature = "accessibility")]
 use crate::runtime::RuntimeCore;
+use crate::popup_menu::Show as PopupShow;
+use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, Waker};
 use crate::time::Instant;
 use crate::tooling::AppSpec;
@@ -75,6 +77,13 @@ pub(super) trait IosApp {
     fn keys_lost(&mut self);
     fn can_perform_edit_action(&mut self, action: EditAction) -> bool;
     fn perform_edit_action(&mut self, action: EditAction) -> bool;
+    fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot>;
+    fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool;
+    fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;
+    fn touch_handle_release(&mut self);
+    fn take_text_menu(&mut self) -> Option<PopupShow>;
+    fn open_selection_text_menu(&mut self) -> bool;
+    fn resolve_text_menu(&mut self, picked: Option<&str>);
     fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
@@ -460,6 +469,54 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             host.flush_clipboard();
         }
         handled
+    }
+
+    fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
+        self.host
+            .as_ref()?
+            .runtime()
+            .core()
+            .touch_selection_snapshot()
+    }
+
+    fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|h| h.runtime_mut().core_mut().touch_handle_grab(handle, x, y))
+    }
+
+    fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let (core, mut app) = host.runtime_mut().split_mut();
+        core.touch_handle_drag(&mut app, x, y)
+    }
+
+    fn touch_handle_release(&mut self) {
+        if let Some(host) = self.host.as_mut() {
+            host.runtime_mut().core_mut().touch_handle_release();
+        }
+    }
+
+    fn take_text_menu(&mut self) -> Option<PopupShow> {
+        self.host.as_mut()?.runtime_mut().core_mut().take_text_menu()
+    }
+
+    fn open_selection_text_menu(&mut self) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let (core, mut app) = host.runtime_mut().split_mut();
+        core.open_selection_text_menu(&mut app)
+    }
+
+    fn resolve_text_menu(&mut self, picked: Option<&str>) {
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        let _ = host.runtime_mut().resolve_popup(picked).ok();
+        host.flush_clipboard();
     }
 
     fn sample_text_session(&mut self) -> Option<SessionSnapshot> {

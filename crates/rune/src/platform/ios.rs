@@ -25,8 +25,14 @@ mod driver;
 pub(crate) mod edit_actions;
 #[cfg(test)]
 mod edit_actions_tests;
+pub(crate) mod edit_menu;
+#[cfg(test)]
+mod edit_menu_tests;
 #[cfg(target_os = "ios")]
 pub mod ffi;
+pub(crate) mod field_touch;
+#[cfg(test)]
+mod field_touch_tests;
 pub(crate) mod haptics;
 #[cfg(test)]
 mod haptics_tests;

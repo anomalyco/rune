@@ -17,8 +17,12 @@ use objc2_foundation::{NSRange, NSString};
 
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::presses;
-use crate::platform::ios::view::{handle_text_resigned, mutate_text_session, query_text_session};
+use crate::platform::ios::view::{
+    handle_floating_cursor_begin, handle_floating_cursor_end, handle_floating_cursor_update,
+    handle_text_resigned, mutate_text_session, query_text_session,
+};
 
+use super::geometry;
 use super::session::{SessionEffect, SessionId};
 use super::traits::TextTraits;
 
@@ -543,6 +547,18 @@ fn rune_text_input_class() -> &'static AnyClass {
                 ti_character_range_at_point
                     as extern "C" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject,
             );
+            builder.add_method(
+                sel!(beginFloatingCursorAtPoint:),
+                ti_begin_floating_cursor as extern "C" fn(*mut AnyObject, Sel, CGPoint),
+            );
+            builder.add_method(
+                sel!(updateFloatingCursorAtPoint:),
+                ti_update_floating_cursor as extern "C" fn(*mut AnyObject, Sel, CGPoint),
+            );
+            builder.add_method(
+                sel!(endFloatingCursor),
+                ti_end_floating_cursor as extern "C" fn(*mut AnyObject, Sel),
+            );
         }
         builder.register()
     })
@@ -1042,27 +1058,16 @@ extern "C" fn ti_set_base_writing_direction(
 ) {
 }
 
-fn caret_cg_rect(rect: [f32; 4]) -> CGRect {
-    let x = if rect[0].is_finite() { rect[0] } else { 0.0 };
-    let y = if rect[1].is_finite() { rect[1] } else { 0.0 };
-    let w = if rect[2].is_finite() && rect[2] > 0.0 {
-        rect[2]
-    } else {
-        2.0
-    };
-    let h = if rect[3].is_finite() && rect[3] > 0.0 {
-        rect[3]
-    } else {
-        18.0
-    };
+fn to_cg_rect(rect: [f32; 4]) -> CGRect {
+    let r = geometry::sanitize_caret_rect(rect);
     CGRect {
         origin: CGPoint {
-            x: x as CGFloat,
-            y: y as CGFloat,
+            x: r[0] as CGFloat,
+            y: r[1] as CGFloat,
         },
         size: CGSize {
-            width: w as CGFloat,
-            height: h as CGFloat,
+            width: r[2] as CGFloat,
+            height: r[3] as CGFloat,
         },
     }
 }
@@ -1073,13 +1078,18 @@ extern "C" fn ti_first_rect_for_range(
     range: *mut AnyObject,
 ) -> CGRect {
     let Some((view, sid)) = (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }) else {
-        return caret_cg_rect([0.0; 4]);
+        return to_cg_rect([0.0; 4]);
     };
-    if unsafe { read_range_for(range, sid) }.is_none() {
-        return caret_cg_rect([0.0; 4]);
+    let Some((start, end)) = (unsafe { read_range_for(range, sid) }) else {
+        return to_cg_rect([0.0; 4]);
+    };
+    let rect = unsafe {
+        query_text_session(&view, sid, |s| {
+            geometry::first_rect_for_range(&s.doc, &s.lines, s.caret_rect, start, end)
+        })
     }
-    let rect = unsafe { query_text_session(&view, sid, |s| s.caret_rect) }.unwrap_or([0.0; 4]);
-    caret_cg_rect(rect)
+    .unwrap_or([0.0; 4]);
+    to_cg_rect(rect)
 }
 
 extern "C" fn ti_caret_rect_for_position(
@@ -1088,44 +1098,66 @@ extern "C" fn ti_caret_rect_for_position(
     position: *mut AnyObject,
 ) -> CGRect {
     let Some((view, sid)) = (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }) else {
-        return caret_cg_rect([0.0; 4]);
+        return to_cg_rect([0.0; 4]);
     };
-    if unsafe { read_position_for(position, sid) }.is_none() {
-        return caret_cg_rect([0.0; 4]);
+    let Some(pos) = (unsafe { read_position_for(position, sid) }) else {
+        return to_cg_rect([0.0; 4]);
+    };
+    let rect = unsafe {
+        query_text_session(&view, sid, |s| {
+            geometry::caret_rect_for_position(&s.doc, &s.lines, s.caret_rect, pos)
+        })
     }
-    let rect = unsafe { query_text_session(&view, sid, |s| s.caret_rect) }.unwrap_or([0.0; 4]);
-    caret_cg_rect(rect)
+    .unwrap_or([0.0; 4]);
+    to_cg_rect(rect)
 }
 
 extern "C" fn ti_selection_rects_for_range(
-    _this: *mut AnyObject,
+    this: *mut AnyObject,
     _cmd: Sel,
-    _range: *mut AnyObject,
+    range: *mut AnyObject,
 ) -> *mut AnyObject {
-    let Some(cls) = AnyClass::get(c"NSArray") else {
-        return ptr::null_mut();
-    };
-    // SAFETY: `[NSArray array]` returns an autoreleased empty `NSArray *`.
-    unsafe { msg_send![cls, array] }
+    let rects = (|| {
+        let (view, sid) =
+            unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }?;
+        let (start, end) = unsafe { read_range_for(range, sid) }?;
+        unsafe {
+            query_text_session(&view, sid, |s| {
+                geometry::selection_rects_for_range(&s.doc, &s.lines, start, end)
+            })
+        }
+    })()
+    .unwrap_or_default();
+    // SAFETY: main-thread autoreleased `NSArray<RuneTextSelectionRect *>`.
+    unsafe { geometry::make_selection_rects_array(&rects) }
 }
 
 extern "C" fn ti_closest_position_to_point(
     this: *mut AnyObject,
     _cmd: Sel,
-    _point: CGPoint,
+    point: CGPoint,
 ) -> *mut AnyObject {
     let Some((view, sid)) = (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }) else {
         return ptr::null_mut();
     };
-    let (_, end) = unsafe { query_text_session(&view, sid, |s| s.doc.selected_range_utf16()) }
-        .unwrap_or((0, 0));
-    unsafe { return_position(sid, end) }
+    let pos = unsafe {
+        query_text_session(&view, sid, |s| {
+            geometry::closest_position_to_point(
+                &s.doc,
+                &s.lines,
+                (point.x as f32, point.y as f32),
+                None,
+            )
+        })
+    }
+    .unwrap_or(0);
+    unsafe { return_position(sid, pos) }
 }
 
 extern "C" fn ti_closest_position_to_point_in_range(
     this: *mut AnyObject,
     _cmd: Sel,
-    _point: CGPoint,
+    point: CGPoint,
     range: *mut AnyObject,
 ) -> *mut AnyObject {
     let Some((view, sid)) = (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }) else {
@@ -1134,22 +1166,58 @@ extern "C" fn ti_closest_position_to_point_in_range(
     let Some((start, end)) = (unsafe { read_range_for(range, sid) }) else {
         return ptr::null_mut();
     };
-    let (_, cur) = unsafe { query_text_session(&view, sid, |s| s.doc.selected_range_utf16()) }
-        .unwrap_or((start, end));
-    unsafe { return_position(sid, cur.clamp(start, end)) }
+    let pos = unsafe {
+        query_text_session(&view, sid, |s| {
+            geometry::closest_position_to_point(
+                &s.doc,
+                &s.lines,
+                (point.x as f32, point.y as f32),
+                Some((start, end)),
+            )
+        })
+    }
+    .unwrap_or(start);
+    unsafe { return_position(sid, pos) }
 }
 
 extern "C" fn ti_character_range_at_point(
     this: *mut AnyObject,
     _cmd: Sel,
-    _point: CGPoint,
+    point: CGPoint,
 ) -> *mut AnyObject {
     let Some((view, sid)) = (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }) else {
         return ptr::null_mut();
     };
-    let (_, end) = unsafe { query_text_session(&view, sid, |s| s.doc.selected_range_utf16()) }
-        .unwrap_or((0, 0));
-    unsafe { return_range(sid, end, end) }
+    let Some((start, end)) = (unsafe {
+        query_text_session(&view, sid, |s| {
+            geometry::character_range_at_point(&s.doc, &s.lines, (point.x as f32, point.y as f32))
+        })
+        .flatten()
+    }) else {
+        return ptr::null_mut();
+    };
+    unsafe { return_range(sid, start, end) }
+}
+
+extern "C" fn ti_begin_floating_cursor(this: *mut AnyObject, _cmd: Sel, point: CGPoint) {
+    let Some((view, sid)) = (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }) else {
+        return;
+    };
+    unsafe { handle_floating_cursor_begin(&view, sid, (point.x as f32, point.y as f32)) };
+}
+
+extern "C" fn ti_update_floating_cursor(this: *mut AnyObject, _cmd: Sel, point: CGPoint) {
+    let Some((view, sid)) = (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }) else {
+        return;
+    };
+    unsafe { handle_floating_cursor_update(&view, sid, (point.x as f32, point.y as f32)) };
+}
+
+extern "C" fn ti_end_floating_cursor(this: *mut AnyObject, _cmd: Sel) {
+    let Some((view, sid)) = (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }) else {
+        return;
+    };
+    unsafe { handle_floating_cursor_end(&view, sid) };
 }
 
 // ── TextInputHost (lives on ViewCell outside `cell.inner`) ─────────────────────────────────
