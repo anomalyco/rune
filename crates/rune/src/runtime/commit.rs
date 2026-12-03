@@ -56,6 +56,8 @@ pub(crate) struct CommitState {
     /// Commits whose cause was not purely `CommitWhy::VIRTUAL` (the initial commit counts).
     pub(crate) non_virtual_commits: u64,
     commit_gen: u64,
+    /// The [`crate::text::TextSystem::text_epoch`] that laid out the committed tree.
+    pub(in crate::runtime) text_epoch: u64,
     /// The memo pass the current commit's first view build was. Memos none of its builds used
     /// go once it applies.
     memo_since: u64,
@@ -119,6 +121,7 @@ impl CommitState {
             commits: 0,
             non_virtual_commits: 0,
             commit_gen: 0,
+            text_epoch: 0,
             dirty: true,
             relayout: false,
             viewport_stepped: false,

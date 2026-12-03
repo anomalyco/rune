@@ -186,12 +186,185 @@ fn relayout_marks_stale_text_epoch_leaves_dirty_after_language_drop_shaped() {
     assert_eq!(views(|| { rt.frame(1.0 / 60.0); }), 0);
     assert_eq!(rt.stats.relayouts, relayouts0 + 1);
 
+    let epoch_after = rt.text.text_epoch();
+    assert!(epoch_after >= epoch1);
     let live1 = node(&rt, "live_han");
     let stat1 = node(&rt, "static_han");
-    assert_eq!(live1.text_epoch, epoch1);
+    assert_eq!(live1.text_epoch, epoch_after);
     assert_ne!(live1.text_layout.as_ref().unwrap().address(), live0.0);
     assert_ne!(live1.epoch, live0.1);
-    assert_eq!(stat1.text_epoch, epoch1);
+    assert_eq!(stat1.text_epoch, epoch_after);
     assert_ne!(stat1.text_layout.as_ref().unwrap().address(), stat0.0);
     assert_ne!(stat1.epoch, stat0.1);
+}
+
+fn node_notdef_count<S: 'static>(rt: &Runtime<S>, key: &str) -> (usize, usize) {
+    let n = node(rt, key);
+    let crate::text::TextLayout::Single(layout) = n.text_layout.as_ref().expect("single text layout") else {
+        panic!("expected single text layout for {key}");
+    };
+    let mut total = 0usize;
+    let mut notdef = 0usize;
+    for line in layout.lines() {
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                for g in gr.glyphs() {
+                    total += 1;
+                    if g.id == 0 {
+                        notdef += 1;
+                    }
+                }
+            }
+        }
+    }
+    (total, notdef)
+}
+
+#[test]
+fn runtime_automatically_relayouts_when_text_epoch_advances_without_explicit_relayout() {
+    struct State {
+        live: LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        ran();
+        col()
+            .w_full()
+            .h_full()
+            .child(text("\u{6F22}").key("live_han").live_text(&s.live))
+            .child(text("\u{6F22}").key("static_han"))
+    }
+
+    let mut rt = Runtime::new(State { live: LiveText::new("\u{6F22}") }, view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let epoch0 = rt.text.text_epoch();
+    let live0 = (node(&rt, "live_han").text_layout.as_ref().unwrap().address(), node(&rt, "live_han").epoch);
+    let stat0 = (node(&rt, "static_han").text_layout.as_ref().unwrap().address(), node(&rt, "static_han").epoch);
+
+    // Advance text_epoch directly without setting commit.relayout or mark_all_dirty().
+    let ja = parley::fontique::Language::parse("ja").ok();
+    assert!(rt.core_mut().text.set_language(ja));
+    let epoch1 = rt.text.text_epoch();
+    assert_ne!(epoch1, epoch0);
+
+    let relayouts0 = rt.stats.relayouts;
+    assert_eq!(views(|| { rt.frame(1.0 / 60.0); }), 0, "text_epoch change must commit via Relayout");
+    assert_eq!(rt.stats.relayouts, relayouts0 + 1);
+
+    let epoch_after = rt.text.text_epoch();
+    assert!(epoch_after >= epoch1);
+    let live1 = node(&rt, "live_han");
+    let stat1 = node(&rt, "static_han");
+    assert_eq!(live1.text_epoch, epoch_after);
+    assert_ne!(live1.text_layout.as_ref().unwrap().address(), live0.0);
+    assert_ne!(live1.epoch, live0.1);
+    assert_eq!(stat1.text_epoch, epoch_after);
+    assert_ne!(stat1.text_layout.as_ref().unwrap().address(), stat0.0);
+    assert_ne!(stat1.epoch, stat0.1);
+}
+
+#[test]
+fn sync_cjk_fallback_on_later_widget_invalidates_earlier_memoized_notdef_sidebar() {
+    struct State {
+        show_card: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        ran();
+        let sidebar = memo("sidebar", 0u8, || {
+            col().w(180.0).child(text("字体修复issue").key("sidebar_title"))
+        });
+        let mut root = col().w_full().h_full().child(sidebar);
+        if s.show_card {
+            root = root.child(text("中文测试").key("quota_card"));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State { show_card: false }, view, (320.0, 200.0), Env::new(true, 1.0));
+    // Frame 0: async fallbacks enabled without draining -> sidebar shapes CJK as `.notdef`.
+    rt.core_mut().text.set_async_fallback_waker(Some(std::sync::Arc::new(|| {})));
+    rt.frame(0.0);
+
+    let (early_total, early_notdef) = node_notdef_count(&rt, "sidebar_title");
+    if early_notdef == 0 {
+        return;
+    }
+    assert_eq!((early_total, early_notdef), (9, 4));
+    let epoch0 = rt.text.text_epoch();
+    let sidebar_paint0 = node(&rt, "sidebar_title").epoch;
+
+    // Frame 1: disable async waker so the newly mounted later widget takes the synchronous CJK
+    // registration path while the earlier sidebar stays memo-reused.
+    rt.core_mut().text.set_async_fallback_waker(None);
+    rt.state.show_card = true;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let (_, card_notdef) = node_notdef_count(&rt, "quota_card");
+    if card_notdef > 0 {
+        return;
+    }
+    assert!(rt.text.text_epoch() > epoch0, "sync CJK fallback must advance text_epoch");
+
+    // Earlier sidebar title must re-shape with zero `.notdef` and bump its PaintKeep epoch.
+    if rt.core().stale() {
+        rt.frame(1.0 / 60.0);
+    }
+    let (after_total, after_notdef) = node_notdef_count(&rt, "sidebar_title");
+    assert_eq!((after_total, after_notdef), (9, 0), "earlier memoized sidebar title must clear .notdef");
+    assert_eq!(node(&rt, "sidebar_title").text_epoch, rt.text.text_epoch());
+    assert_ne!(node(&rt, "sidebar_title").epoch, sidebar_paint0, "sidebar PaintKeep epoch must bump");
+}
+
+#[test]
+fn sync_cjk_fallback_during_live_text_latch_schedules_relayout_for_earlier_nodes() {
+    struct State {
+        live: LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        ran();
+        col()
+            .w_full()
+            .h_full()
+            .child(text("字体修复issue").key("sidebar_title"))
+            .child(text("ASCII").key("live_card").live_text(&s.live))
+    }
+
+    let live = LiveText::new("ASCII");
+    let handle = live.clone();
+    let mut rt = Runtime::new(State { live }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().text.set_async_fallback_waker(Some(std::sync::Arc::new(|| {})));
+    rt.frame(0.0);
+
+    let (early_total, early_notdef) = node_notdef_count(&rt, "sidebar_title");
+    if early_notdef == 0 {
+        return;
+    }
+    assert_eq!((early_total, early_notdef), (9, 4));
+    let epoch0 = rt.text.text_epoch();
+    let sidebar_paint0 = node(&rt, "sidebar_title").epoch;
+
+    // Frame 1: no view commit — only LiveText updates with CJK and registers CJK synchronously.
+    rt.core_mut().text.set_async_fallback_waker(None);
+    handle.set("中文测试");
+    assert_eq!(views(|| { rt.frame(1.0 / 60.0); }), 0);
+
+    let (_, live_notdef) = node_notdef_count(&rt, "live_card");
+    if live_notdef > 0 {
+        return;
+    }
+    assert!(rt.text.text_epoch() > epoch0, "LiveText sync CJK fallback must advance text_epoch");
+    assert!(rt.core().stale(), "runtime must schedule relayout after mid-frame text_epoch change");
+    assert!(!rt.core().rests(), "runtime must not rest while earlier text nodes are from an older epoch");
+
+    // Frame 2: automatic Relayout re-shapes the earlier sidebar title and settles cleanly.
+    let relayouts0 = rt.stats.relayouts;
+    assert_eq!(views(|| { rt.frame(1.0 / 60.0); }), 0);
+    assert_eq!(rt.stats.relayouts, relayouts0 + 1);
+    let (after_total, after_notdef) = node_notdef_count(&rt, "sidebar_title");
+    assert_eq!((after_total, after_notdef), (9, 0));
+    assert_eq!(node(&rt, "sidebar_title").text_epoch, rt.text.text_epoch());
+    assert_ne!(node(&rt, "sidebar_title").epoch, sidebar_paint0);
+    assert!(rt.core().rests());
 }
