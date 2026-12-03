@@ -174,19 +174,21 @@ impl Renderer {
     }
 
     /// Drops surface-specific textures and scratch buffers before parking this renderer for a
-    /// future surface (`warm::park`), keeping compiled pipelines and the glyph atlas.
+    /// future surface (`warm::park` or a released window whose shared `Gpu` stays alive on a
+    /// sibling), keeping compiled pipelines and the glyph atlas.
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-    pub(super) fn clear_for_park(&mut self) {
+    pub(crate) fn clear_for_park(&mut self) {
         self.clear_images();
         self.layers.clear_all();
         self.backdrops.clear();
         if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
         self.uploads.forget_instances();
+        self.uploads.give_back_rect();
         self.uploads.trim();
         self.image_batches.clear();
         self.count = 0;
         self.effects.clear();
-        *self.damage.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        self.release_damage_retained();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }

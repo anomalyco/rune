@@ -31,6 +31,9 @@ mod appearance;
 mod close;
 mod show;
 
+#[cfg(test)]
+pub(in crate::window) use close::should_park_released_gpu;
+
 /// What `Host::shell` does with the pending shell, user-close, and minimize requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::window) enum ShellCloseAction {
@@ -722,10 +725,14 @@ impl Host {
     /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
     /// rested window, the staging chunks it held are trimmed too.
     pub(in crate::window) fn retire_due(&mut self, now: crate::time::Instant) {
-        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested
-            && let Some((_, renderer)) = &mut self.gpu
-        {
-            renderer.trim_uploads();
+        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested {
+            if let Some((_, renderer)) = &mut self.gpu {
+                renderer.trim_uploads();
+            }
+            #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+            if let Some((_, renderer)) = &mut self.parked_gpu {
+                renderer.trim_uploads();
+            }
         }
     }
 

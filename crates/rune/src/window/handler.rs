@@ -277,6 +277,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
             if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays()) {
                 this.cleanup(event_loop);
             }
+            #[cfg(not(target_os = "macos"))]
+            if !event_loop.exiting() {
+                this.reconcile_parked_gpus();
+            }
             // The frames windows want next (`redraw`), and on Windows the paints the system keeps
             // putting off behind another window's.
             let now = crate::time::now();

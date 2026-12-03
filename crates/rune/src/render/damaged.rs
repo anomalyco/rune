@@ -244,10 +244,11 @@ enum Slots { #[default] Off, Armed, Unchanged }
 
 impl DamageState {
     fn clear_retained(&mut self) {
-        self.retained = None;
+        (self.retained, self.runs, self.drawn, self.cycle) = (None, None, None, None);
         self.armed.clear();
-        self.runs = None;
-        self.drawn = None;
+        (self.layers_reached, self.slots) = (false, Slots::Off);
+        #[cfg(not(target_arch = "wasm32"))]
+        { (self.loop_units, self.pixel, self.looped) = (None, None, false); }
     }
 }
 
@@ -282,9 +283,8 @@ impl Renderer {
         d.clear_transparent = None;
     }
 
-    /// Drops the retained full-window damage texture while the window is out of sight
-    /// (`Renderer::give_back(true, ...)`). Keeps any blit pipeline so the next armed frame
-    /// recreates only the texture and catches up whole (`KeptDraw::Whole`).
+    /// Drops the retained full-window damage texture while unseen (`give_back(true)`, `clear_for_park`).
+    /// Keeps blit/clear pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn release_damage_retained(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());

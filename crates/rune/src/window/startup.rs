@@ -27,6 +27,47 @@ pub(super) fn collect_startup_errors(
     keeps_running
 }
 
+/// Drops parked `(Arc<Gpu>, Renderer)` holds across `hosts` whenever a parked device is lost or
+/// terminal-latched, `gpu_pool` is empty or rotated to another `Gpu`, or no non-parked live owner
+/// remains (`strong_count <= parked_count_for(gpu_id)`).
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(in crate::window) fn reconcile_parked_hosts<H: ?Sized>(
+    hosts: &mut [Option<Box<H>>],
+    pool_gpu_id: Option<usize>,
+    info: impl Fn(&H) -> Option<ParkedGpuInfo>,
+    mut drop_parked: impl FnMut(&mut H),
+) -> usize {
+    let mut parked_counts: Vec<(usize, usize)> = Vec::new();
+    for host in hosts.iter().flatten() {
+        if let Some(p) = info(host) {
+            if let Some((_, count)) = parked_counts.iter_mut().find(|(id, _)| *id == p.gpu_id) {
+                *count += 1;
+            } else {
+                parked_counts.push((p.gpu_id, 1));
+            }
+        }
+    }
+    if parked_counts.is_empty() {
+        return 0;
+    }
+    let mut dropped = 0;
+    for host in hosts.iter_mut().flatten() {
+        if let Some(p) = info(host) {
+            let Some((_, count)) = parked_counts.iter_mut().find(|(id, _)| *id == p.gpu_id) else {
+                continue;
+            };
+            let pool_rotated = pool_gpu_id != Some(p.gpu_id);
+            let no_live_owners = p.strong_count <= *count;
+            if p.invalid || pool_rotated || no_live_owners {
+                drop_parked(host);
+                *count -= 1;
+                dropped += 1;
+            }
+        }
+    }
+    dropped
+}
+
 /// Builds every host, attaching its shortcut and menu guards, before any resumes: a window's
 /// first updates drain on resume and may register on a later window.
 #[cfg(not(target_arch = "wasm32"))]
@@ -221,6 +262,10 @@ impl Windows {
         };
         let should_exit = app_events::cleanup_hosts(&mut self.hosts, &mut self.on_display_close, !exiting && ok, exiting, fast_exit, crate::quit::send);
         self.free_overlay_slots.extend(closed_overlays);
+        #[cfg(not(target_os = "macos"))]
+        if !should_exit {
+            self.reconcile_parked_gpus();
+        }
         // Another window's quit: a menu still tracking would hold the loop open.
         if exiting || should_exit {
             for host in self.hosts.iter_mut().flatten() { host.cancel_menus(); }
@@ -244,6 +289,24 @@ impl Windows {
             }
         }
         out
+    }
+
+    /// Drops any parked `(Arc<Gpu>, Renderer)` across hosts when the device is lost, `gpu_pool`
+    /// rotated or cleared, or no live non-parked owner still holds that `Gpu`.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn reconcile_parked_gpus(&mut self) {
+        let pool_gpu_id = self
+            .gpu
+            .borrow()
+            .upgrade()
+            .filter(|gpu| !gpu.is_lost())
+            .map(|gpu| Arc::as_ptr(&gpu) as usize);
+        reconcile_parked_hosts(
+            &mut self.hosts,
+            pool_gpu_id,
+            |h| h.parked_gpu_info(),
+            |h| h.drop_parked_gpu(),
+        );
     }
 
     pub(super) fn apply_wayland_wake(

@@ -266,10 +266,21 @@ impl Host {
         if let Some(w) = &self.win { w.hide(); }
     }
 
-    /// Gives up the window and the device and surface it drew with, as `hide` does for an app
-    /// that releases its GPU when closed. The next `open` makes a window, a device and a surface
-    /// (an app that sees `AppHandle::window_error` and the window gone can ask for one).
+    /// Gives up the window and surface, and releases or parks the GPU and renderer when closed
+    /// (`release_gpu_when_closed`). Outside macOS/wasm, if a healthy shared `Gpu` is kept alive
+    /// by sibling windows/overlays, clears surface-specific textures/buffers and parks
+    /// `(gpu, renderer)` for instant reopen without recompiling pipelines.
     pub(in crate::window) fn release(&mut self) {
+        self.release_inner(true);
+    }
+
+    /// Unconditionally drops the window, GPU, and any parked renderer (used when giving up a
+    /// repeatedly lost surface).
+    pub(in crate::window) fn release_dropping_gpu(&mut self) {
+        self.release_inner(false);
+    }
+
+    fn release_inner(&mut self, allow_park: bool) {
         self.idle_inhibit.release();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
@@ -295,19 +306,50 @@ impl Host {
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
         self.native_handle.set_transient_outcome(None);
+        // Release compositor holds before inspecting `self.gpu` so `Arc::strong_count(&gpu)`
+        // reflects sibling live windows/overlays rather than this window's own compositor.
+        self.app.release_compositor_gpu();
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        {
+            self.parked_gpu = None;
+        }
         match self.gpu.take() {
-            Some((gpu, renderer)) => {
-                drop(renderer);
-                self.app.release_compositor_gpu();
+            Some((gpu, mut renderer)) => {
+                #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+                let can_park = should_park_released_gpu(
+                    allow_park,
+                    true,
+                    gpu.is_lost(),
+                    self.gpu_loss_failed(),
+                    std::sync::Arc::strong_count(&gpu),
+                    self.gpu_pool_matches(&gpu),
+                );
                 self.terminal_loss.prepare_clean_gpu_drop(Some(&gpu));
-                if std::sync::Arc::strong_count(&gpu) > 1 {
+                #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+                if can_park {
+                    renderer.clear_for_park();
                     self.retire.retire_now(&gpu, crate::time::now());
+                    self.parked_gpu = Some((gpu, renderer));
                 } else {
-                    self.retire.clear();
+                    drop(renderer);
+                    if std::sync::Arc::strong_count(&gpu) > 1 {
+                        self.retire.retire_now(&gpu, crate::time::now());
+                    } else {
+                        self.retire.clear();
+                    }
+                }
+                #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+                {
+                    let _ = (allow_park, &mut renderer);
+                    drop(renderer);
+                    if std::sync::Arc::strong_count(&gpu) > 1 {
+                        self.retire.retire_now(&gpu, crate::time::now());
+                    } else {
+                        self.retire.clear();
+                    }
                 }
             }
             None => {
-                self.app.release_compositor_gpu();
                 self.terminal_loss.prepare_clean_gpu_drop(None);
                 self.retire.clear();
             }
@@ -327,4 +369,23 @@ impl Host {
         rt.text.atlas.invalidate();
         rt.drop_images();
     }
+}
+
+/// Pure policy deciding whether `Host::release` parks `(gpu, renderer)` for instant reopen
+/// instead of dropping the compiled `Renderer`.
+#[cfg_attr(any(target_os = "macos", target_arch = "wasm32"), allow(dead_code))]
+pub(in crate::window) const fn should_park_released_gpu(
+    allow_park: bool,
+    platform_supports_park: bool,
+    gpu_lost: bool,
+    gpu_loss_failed: bool,
+    strong_count: usize,
+    pool_matches: bool,
+) -> bool {
+    allow_park
+        && platform_supports_park
+        && !gpu_lost
+        && !gpu_loss_failed
+        && strong_count > 1
+        && pool_matches
 }
