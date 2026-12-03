@@ -29,9 +29,12 @@ return (function(host) {
         const stack = err.stack;
         if (typeof stack === "string" && stack.length > 0) {
           msg = stack;
-        } else if (typeof err.message === "string") {
-          const name = err.name;
-          msg = name ? (name + ": " + err.message) : err.message;
+        } else {
+          const message = err.message;
+          if (typeof message === "string") {
+            const name = err.name;
+            msg = name ? (name + ": " + message) : message;
+          }
         }
       }
     } catch (_) {
@@ -272,19 +275,31 @@ return (function(host) {
   }
 
   function makeAsync(submit) {
-    return function(...args) {
+    return function() {
       const self = this;
       const owner = activeSpawn;
+      const args = arguments;
+      const argc = args.length;
       return new PromiseCtor(function(resolve, reject) {
+        const settle = function(ok, val) {
+          settleForOwner(owner, ok ? resolve : reject, val);
+        };
         try {
-          fnCall(
-            submit,
-            self,
-            function(ok, val) {
-              settleForOwner(owner, ok ? resolve : reject, val);
-            },
-            ...args,
-          );
+          if (argc === 0) {
+            fnCall(submit, self, settle);
+          } else if (argc === 1) {
+            fnCall(submit, self, settle, args[0]);
+          } else if (argc === 2) {
+            fnCall(submit, self, settle, args[0], args[1]);
+          } else {
+            const callArgs = createObj(null);
+            callArgs[0] = settle;
+            for (let i = 0; i < argc; i++) {
+              callArgs[i + 1] = args[i];
+            }
+            callArgs.length = argc + 1;
+            fnApply(submit, self, callArgs);
+          }
         } catch (err) {
           reject(err);
         }

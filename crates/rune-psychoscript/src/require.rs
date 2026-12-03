@@ -6,11 +6,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::bridge::{HostCtx, Key, Val, ValHandle};
-
-const KEY_EXPORTS: Key = Key::new("exports");
 use rustc_hash::FxHashMap;
 
 use crate::sources::Compiled;
+
+const KEY_EXPORTS: Key = Key::new("exports");
 
 #[derive(Clone)]
 enum CachedModule {

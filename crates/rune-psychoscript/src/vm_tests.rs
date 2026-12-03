@@ -808,3 +808,137 @@ fn host_ctx_new_array_from_and_with_user_data_or_default() {
     assert_eq!(labels.0, 4);
     assert_eq!(labels.1, vec!["first".to_owned(), "second".to_owned()]);
 }
+
+/// `HostCtx::async_fn` survives `delete Array.prototype[Symbol.iterator]` across 0, 1, 2, and 3+
+/// arguments, settles dropped `Completer`s to `null` while unpinning the job, and propagates
+/// `activeSpawn` cancellation across `await`.
+#[test]
+fn host_ctx_async_fn_tampered_iterator_dropped_completer_and_cancel_propagation() {
+    let pending: std::rc::Rc<std::cell::RefCell<Option<crate::Completer>>> = std::rc::Rc::default();
+    let pending_in = pending.clone();
+
+    let options = ScriptOptions::new().setup(move |host| {
+        let ctx = host.ctx();
+        let sum = ctx.async_fn("sum", |_ctx, args, done| {
+            let mut total = 0i64;
+            for i in 0..args.len() {
+                total += args.get(i).as_i64().unwrap_or(0);
+            }
+            done.complete(total);
+            Ok(())
+        });
+        let drop_me = ctx.async_fn("dropMe", |_ctx, _args, done| {
+            drop(done);
+            Ok(())
+        });
+        let gate_ref = pending_in.clone();
+        let gate = ctx.async_fn("gate", move |_ctx, _args, done| {
+            *gate_ref.borrow_mut() = Some(done);
+            Ok(())
+        });
+        host.global("SUM_ASYNC", sum);
+        host.global("DROP_ASYNC", drop_me);
+        host.global("GATE_ASYNC", gate);
+        Ok(())
+    });
+
+    let src = r#"
+delete Array.prototype[Symbol.iterator];
+let results = null;
+let dropped = "unset";
+let afterWait = false;
+let handle = null;
+
+module.exports = {
+    run() {
+        task.spawn(async () => {
+            const r0 = await SUM_ASYNC();
+            const r1 = await SUM_ASYNC(5);
+            const r2 = await SUM_ASYNC(5, 7);
+            const r4 = await SUM_ASYNC(1, 2, 3, 4);
+            results = [r0, r1, r2, r4];
+            dropped = await DROP_ASYNC();
+        });
+        handle = task.spawn(async () => {
+            await GATE_ASYNC();
+            await task.wait(0.1);
+            afterWait = true;
+        });
+    },
+    cancelGateTask() {
+        if (handle) task.cancel(handle);
+    },
+    state() {
+        return { results, dropped, afterWait };
+    },
+};
+"#;
+    let script = Script::with_options("async_fn_regressions", Sources::single(src), options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("run", []).expect("run");
+    // Deliver SUM_ASYNC + DROP_ASYNC completions across frames.
+    for step in 1..=6 {
+        rt.frame(step as f64 * 0.016);
+    }
+
+    // Complete GATE_ASYNC so the spawned task resumes and enters `await task.wait(0.1)`.
+    let gate_done = pending
+        .borrow_mut()
+        .take()
+        .expect("GATE_ASYNC completer captured");
+    gate_done.complete(true);
+    rt.frame(0.11);
+
+    // Cancel the spawned task while it is parked on the post-await `task.wait(0.1)`.
+    rt.state.call("cancelGateTask", []).expect("cancelGateTask");
+    rt.frame(0.5);
+    rt.frame(0.6);
+
+    let st = rt.state.query("state", []).expect("state");
+    assert_eq!(
+        st.get("results"),
+        &Data::List(vec![0i64.into(), 5i64.into(), 12i64.into(), 10i64.into()]),
+        "0/1/2/4-arg async_fn calls must all succeed without Array.prototype[Symbol.iterator]"
+    );
+    assert_eq!(
+        st.get("dropped"),
+        &Data::Nil,
+        "dropped Completer must resolve Promise with null"
+    );
+    assert_eq!(
+        st.get("afterWait"),
+        &Data::Bool(false),
+        "task.cancel must propagate through await of HostCtx::async_fn and cancel child task.wait"
+    );
+
+    // Verify no leaked jobs or parked timers remain in Sched.
+    let (parked, jobs) = rt
+        .state
+        .with_ctx(|ctx| {
+            ctx.with_user_data::<crate::task::Sched, _>(|s| (s.parked_len(), s.jobs_len()))
+        })
+        .flatten()
+        .expect("sched");
+    assert_eq!(
+        parked, 0,
+        "cancelled child wait should be removed from Sched"
+    );
+    assert_eq!(
+        jobs, 0,
+        "all settled/dropped async jobs should be unpinned from Sched"
+    );
+    assert!(
+        rt.state.log().is_empty(),
+        "unexpected logs: {:?}",
+        rt.state.log()
+    );
+}

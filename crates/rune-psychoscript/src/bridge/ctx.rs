@@ -433,7 +433,7 @@ impl<'a> HostCtx<'a> {
 
     /// Borrows typed per-VM host state mutably, inserting `T::default()` if absent.
     pub fn with_user_data_or_default<T: Default + 'static, R>(
-        &self,
+        &mut self,
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
         let table = self.raw.borrow().user_data_table()?;

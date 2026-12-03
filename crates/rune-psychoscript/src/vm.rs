@@ -122,6 +122,9 @@ impl<'a> Host<'a> {
             }
             start(ctx, user_args, done).map_err(|err| err.to_val(ctx))
         });
+        if !self.ctx.is_fn(wrapped) {
+            return Err(JsError::runtime("failed to wrap async host function"));
+        }
         Ok(wrapped)
     }
 }

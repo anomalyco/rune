@@ -183,6 +183,11 @@ impl Sched {
     pub(crate) fn parked_len(&self) -> usize {
         self.parked.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn jobs_len(&self) -> usize {
+        self.jobs.len()
+    }
 }
 
 /// Builds the host bridge object passed to `prelude.js`.

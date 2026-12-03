@@ -93,7 +93,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     if len > MAX_ITEMS {
         return Err(ctx.error(&format!("ui.each: too many items ({len}; max {MAX_ITEMS})")));
     }
-    let mut out = Vec::with_capacity(len.min(1024));
+    let mut handles: Vec<u64> = Vec::with_capacity(len.min(1024));
 
     for i in 0..len {
         let item = ctx.array_get(items, i).unwrap_or(Val::UNDEFINED);
@@ -134,8 +134,9 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         let handle = top(|f| f.put(el))
             .ok_or_else(|| ctx.error("ui.each can only be called while rendering"))?
             .map_err(|m| ctx.error(&m))?;
-        out.push(wrap_handle(ctx, handle));
+        handles.push(handle);
     }
+    let out: Vec<Val> = handles.into_iter().map(|h| wrap_handle(ctx, h)).collect();
     Ok(ctx.new_array_from(&out))
 }
 
