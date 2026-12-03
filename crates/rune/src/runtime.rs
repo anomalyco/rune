@@ -76,6 +76,8 @@ mod hot_state;
 mod init;
 mod input;
 #[cfg(any(target_os = "ios", test))]
+pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
+#[cfg(any(target_os = "ios", test))]
 pub(crate) use input::field_menu::EditAction;
 mod interaction;
 mod key_index;

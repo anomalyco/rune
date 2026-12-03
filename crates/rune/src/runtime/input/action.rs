@@ -73,6 +73,10 @@ pub(in crate::runtime) enum Action {
     /// An open composition becomes text. `reset_ime` tells the platform IME to drop its copy
     /// (true when the host ended composition; false when the IME itself called `finishComposingText`).
     FinishIme { reset_ime: bool },
+    /// One edit from an active platform soft-keyboard session, dropped unless `target` is current.
+    KeyboardEdit { target: app_ime::KeyboardTarget, edit: app_ime::KeyboardEdit },
+    /// A platform soft-keyboard session closed; ends only `target`'s open composition.
+    KeyboardClosed(app_ime::KeyboardTarget),
     Paste(crate::ClipboardContent, Option<Option<String>>),
     /// A `Tx::read_clipboard` callback's id and what the clipboard held.
     ClipboardRead(u64, crate::ClipboardContent),
@@ -139,7 +143,7 @@ impl ActionQueue {
         let at = crate::input::time::current();
         let input = !matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
             | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..)
-            | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true }
+            | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true } | Action::KeyboardClosed(_)
             | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::FrameCaptured(..) | Action::SelectionChange(..)) || at.is_some();
         self.0.push(Queued { action, at, input });
     }
@@ -263,7 +267,7 @@ fn handler_name(action: &Action) -> &'static str {
         Action::ScreenLayout(..) => "on_screen_layout",
         Action::Files(_) => "on_drop_files",
         Action::AppDrag(_) => "on_payload_drop",
-        Action::Ime(_) | Action::FinishIme { .. } => "a text input's edit",
+        Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) => "a text input's edit",
         Action::Paste(..) => "on_paste",
         Action::ClipboardRead(..) => "a `read_clipboard` callback",
         Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",
@@ -643,6 +647,8 @@ impl RuntimeCore {
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),
             Action::Ime(ev) => self.run_ime(app, ev, one),
             Action::FinishIme { reset_ime } => self.finish_ime(app, one, reset_ime),
+            Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
+            Action::KeyboardClosed(target) => self.run_keyboard_closed(app, target, one),
             Action::Paste(mut content, target) => {
                 if target.is_some_and(|target| target != self.paste_target()) { return false; }
                 let hook = self.focused_input().and_then(|i| i.paste.clone());
@@ -803,7 +809,7 @@ impl RuntimeCore {
 fn reads_text_layout(action: &Action) -> bool {
     use crate::Key;
     match action {
-        Action::Key { ev, .. } => match &ev.key {
+        Action::Key { ev, .. } | Action::KeyboardEdit { edit: app_ime::KeyboardEdit::Key(ev), .. } => match &ev.key {
             Key::Text(_) | Key::Backspace | Key::Delete => ev.mods.cmd || ev.mods.ctrl || ev.mods.alt,
             Key::Modifier { .. } => false,
             _ => true,

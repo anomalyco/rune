@@ -37,6 +37,9 @@ mod host;
 pub(crate) mod insets;
 #[cfg(test)]
 mod insets_tests;
+pub(crate) mod keyboard;
+#[cfg(test)]
+mod keyboard_tests;
 pub(crate) mod keys;
 #[cfg(test)]
 mod keys_tests;
@@ -60,6 +63,7 @@ mod picker_tests;
 mod presses;
 #[cfg(test)]
 mod scroll_top_tests;
+pub(crate) mod text;
 pub(crate) mod tint;
 #[cfg(test)]
 mod tint_tests;

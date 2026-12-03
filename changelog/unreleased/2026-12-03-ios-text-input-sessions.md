@@ -1,0 +1,1 @@
+- iOS: connect `text_input` and `El::ime_cursor` editors to the system software keyboard and IME through per-target `UITextInput` sessions (`RuneTextInput`) with keyboard traits (`InputMode`, `single_line`, `secure`), live `UIKeyboardWillChangeFrameNotification` updates for `Cx::keyboard_inset()`, and a focusable note field in `examples/ios-hello` (`RUNE_IOS_HELLO_FOCUS`).
