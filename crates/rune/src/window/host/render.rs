@@ -646,7 +646,7 @@ pub(super) fn submit_and_present_window(
         || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
         || gpu.is_lost(),
     ) {
-        l.native.cloak.lift(&l.window);
+        l.native.cloak.lift(&l.window, host.native_handle.is_concealed());
         crate::marks::mark("window.shown");
     }
     // The frame reached the screen only if the device stayed alive through submit, present, and

@@ -132,3 +132,31 @@ fn cloak_size_matches_blocks_stale_pre_resize_frames_and_accepts_resized_or_clam
     assert!(Cloak::size_matches((620, 640), (0, 0), 16384));
     assert!(Cloak::size_matches((620, 640), (20000, 1080), 16384));
 }
+
+#[test]
+fn lifting_cloak_while_concealed_transitions_to_lifted_without_uncloaking_or_activating() {
+    let cloak = Cloak::default();
+    let mut seam = FakeSeam::ok();
+    let t0 = crate::time::now();
+    let deadline = t0 + Duration::from_millis(250);
+
+    cloak.apply_with(CloakEvent::Hold { until: deadline, activate: true, suppress_transitions: true }, &mut seam);
+    assert!(cloak.held());
+    seam.calls.clear();
+
+    // Lifting while user-concealed clears Cloak's held state and restores DWM transitions,
+    // but must NOT uncloak DWM or activate the concealed window.
+    cloak.apply_with_concealed(CloakEvent::Lift, true, &mut seam);
+    assert!(!cloak.held());
+    assert_eq!(cloak.deadline(), None);
+    assert_eq!(seam.calls, vec![Call::DwmFlush, Call::TransitionsDisabled(false)]);
+
+    // Deadline expiry while concealed behaves the same way.
+    seam.calls.clear();
+    cloak.apply_with(CloakEvent::Hold { until: deadline, activate: true, suppress_transitions: false }, &mut seam);
+    seam.calls.clear();
+    cloak.apply_with_concealed(CloakEvent::Tick { now: deadline }, true, &mut seam);
+    assert!(!cloak.held());
+    assert_eq!(cloak.deadline(), None);
+    assert!(seam.calls.is_empty());
+}

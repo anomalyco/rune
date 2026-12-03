@@ -119,8 +119,28 @@ struct RealCloakSeam<'a> {
     window: &'a winit::window::Window,
 }
 
+struct KeepCloakedSeam<'a, S> {
+    inner: &'a mut S,
+}
+
+impl<S: CloakSeam> CloakSeam for KeepCloakedSeam<'_, S> {
+    fn set_cloaked(&mut self, cloaked: bool) -> bool {
+        if !cloaked {
+            return true;
+        }
+        self.inner.set_cloaked(true)
+    }
+    fn set_transitions_disabled(&mut self, disabled: bool) {
+        self.inner.set_transitions_disabled(disabled);
+    }
+    fn dwm_flush(&mut self) {
+        self.inner.dwm_flush();
+    }
+    fn activate(&mut self) {}
+}
+
 impl CloakSeam for RealCloakSeam<'_> {
-    fn set_cloaked(&mut self, cloaked: bool) -> bool { set(self.window, cloaked) }
+    fn set_cloaked(&mut self, cloaked: bool) -> bool { set_cloaked(self.window, cloaked) }
     fn set_transitions_disabled(&mut self, disabled: bool) { set_transitions_disabled(self.window, disabled); }
     fn dwm_flush(&mut self) {
         // SAFETY: `DwmFlush` takes no arguments and waits for DWM to compose the current frame.
@@ -180,17 +200,31 @@ impl Cloak {
         }
     }
 
-    /// Uncloaks: its frame landed.
-    pub(crate) fn lift(&self, window: &winit::window::Window) { self.apply(window, CloakEvent::Lift); }
+    /// Uncloaks: its frame landed. When `concealed` is true, transitions to `Lifted` (and
+    /// restores any suppressed DWM transitions) without clearing `DWMWA_CLOAK` or activating.
+    pub(crate) fn lift(&self, window: &winit::window::Window, concealed: bool) {
+        self.apply_with_concealed(CloakEvent::Lift, concealed, &mut RealCloakSeam { window });
+    }
 
     /// Uncloaks a window that hid, without activating it.
     pub(crate) fn hidden(&self, window: &winit::window::Window) { self.apply(window, CloakEvent::Hidden); }
 
-    /// Uncloaks once `now` is past the deadline.
-    pub(crate) fn lift_if_due(&self, window: &winit::window::Window, now: Instant) { self.apply(window, CloakEvent::Tick { now }); }
+    /// Uncloaks once `now` is past the deadline. When `concealed` is true, transitions to
+    /// `Lifted` without clearing `DWMWA_CLOAK` or activating.
+    pub(crate) fn lift_if_due(&self, window: &winit::window::Window, now: Instant, concealed: bool) {
+        self.apply_with_concealed(CloakEvent::Tick { now }, concealed, &mut RealCloakSeam { window });
+    }
 
     fn apply(&self, window: &winit::window::Window, event: CloakEvent) {
         self.apply_with(event, &mut RealCloakSeam { window });
+    }
+
+    pub(crate) fn apply_with_concealed(&self, event: CloakEvent, concealed: bool, seam: &mut impl CloakSeam) {
+        if concealed {
+            self.apply_with(event, &mut KeepCloakedSeam { inner: seam });
+        } else {
+            self.apply_with(event, seam);
+        }
     }
 
     pub(crate) fn apply_with(&self, event: CloakEvent, seam: &mut impl CloakSeam) {
@@ -227,7 +261,7 @@ impl Cloak {
     }
 }
 
-fn set(window: &winit::window::Window, cloaked: bool) -> bool {
+pub(crate) fn set_cloaked(window: &winit::window::Window, cloaked: bool) -> bool {
     let Some(hwnd) = super::hwnd(window) else { return false };
     let value = i32::from(cloaked);
     // SAFETY: DWMWA_CLOAK reads one BOOL from `value` for a window this thread owns.

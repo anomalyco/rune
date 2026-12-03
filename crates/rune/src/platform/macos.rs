@@ -274,6 +274,30 @@ pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
     }
 }
 
+/// Whether `window`'s native `NSWindow` (or adopting `NSPanel`) is currently ordered on screen.
+pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
+    ns_window(window).is_some_and(|w| w.isVisible())
+}
+
+/// Sets `NSWindow.alphaValue` on `window` (or its adopting `NSPanel`). Returns `false` when
+/// `window` has no native `NSWindow`.
+pub(crate) fn set_alpha(window: &winit::window::Window, alpha: f64) -> bool {
+    let Some(w) = ns_window(window) else { return false };
+    w.setAlphaValue(alpha);
+    true
+}
+
+/// Brings a visible `window` in front of this app's other windows without activating it or
+/// stealing keyboard focus (`-[NSWindow orderFront:]`).
+pub(crate) fn raise_without_focus(window: &winit::window::Window) -> bool {
+    let Some(w) = ns_window(window) else { return false };
+    if !w.isVisible() {
+        return false;
+    }
+    w.orderFront(None);
+    true
+}
+
 /// An overlay's non-activating panel. winit's content view (with the Metal layer wgpu draws
 /// into) moves into it, so clicks reach Rune through winit while the app never activates and
 /// the panel only becomes key on request. winit's own window stays hidden and gets its view back on drop.

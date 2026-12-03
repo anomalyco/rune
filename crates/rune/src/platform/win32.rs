@@ -8,9 +8,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc};
 use crate::{OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 mod aspect_ratio;
@@ -38,7 +38,7 @@ pub(crate) mod touch_input;
 mod window_options;
 
 pub(crate) use aspect_ratio::AspectRatio;
-pub(crate) use cloak::Cloak;
+pub(crate) use cloak::{Cloak, set_cloaked};
 #[cfg(test)]
 pub(crate) use dpi_drag::{
     MODAL_TICK_INTERVAL_MS, ModalTickEffect, ModalTickEvent, ModalTickState, step_modal_tick,
@@ -92,6 +92,29 @@ pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMO
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
     let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else { return None };
     Some(h.hwnd.get() as HWND)
+}
+
+/// Whether `window`'s native Win32 handle currently has `WS_VISIBLE` set.
+#[allow(unsafe_code)]
+pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
+    // SAFETY: `IsWindowVisible` is a read-only Win32 query on a live top-level window.
+    hwnd(window).is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) != 0 })
+}
+
+/// Brings a visible `window` to the top of its z-order band without activating it or stealing
+/// keyboard focus (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
+#[allow(unsafe_code)]
+pub(crate) fn raise_without_focus(window: &winit::window::Window) -> bool {
+    let Some(hwnd) = hwnd(window) else { return false };
+    // SAFETY: `hwnd` is a live top-level window owned by this thread; `IsWindowVisible` is a
+    // read-only query and `SetWindowPos` with `HWND_TOP` + `SWP_NOACTIVATE` raises without
+    // moving, resizing, showing, or activating the window.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != 0
+    }
 }
 
 /// Top-level `HWND` visually frontmost at desktop physical pixel `(sx, sy)` via
