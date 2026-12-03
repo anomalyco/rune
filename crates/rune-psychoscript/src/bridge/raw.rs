@@ -1,8 +1,9 @@
-//! Lifetime-erased `RawHost` trait and `RawCtx<'a, 'b>` wrapping `psychoscript::HostCtx<'a>`.
+//! Lifetime-erased `RawHost` trait and `RawCtx<'a, 'b>` wrapping native `psychoscript::HostCtx<'a>`.
 
 use std::cell::Cell;
 
-use super::{SlotKind, Val, ValHandle};
+use super::ctx::HostCtx;
+use super::{DirectArgs, JsonParseRoot, Key, SlotKind, UserDataMap, UserDataTable, Val};
 
 thread_local! {
     static NEXT_FRAME_GEN: Cell<u32> = const { Cell::new(1) };
@@ -18,19 +19,23 @@ fn next_frame_gen() -> u32 {
         .unwrap_or(1)
 }
 
-#[derive(Default)]
-struct HelperCache<'a> {
-    pin: Option<psychoscript::Val<'a>>,
-    get: Option<psychoscript::Val<'a>>,
-    unpin: Option<psychoscript::Val<'a>>,
-    wrap: Option<psychoscript::Val<'a>>,
-    bytes: Option<psychoscript::Val<'a>>,
-    format: Option<psychoscript::Val<'a>>,
-    parse_json: Option<psychoscript::Val<'a>>,
-    frozen_id: Option<psychoscript::Val<'a>>,
-    is_frozen: Option<psychoscript::Val<'a>>,
-    set_global: Option<psychoscript::Val<'a>>,
-    get_global: Option<psychoscript::Val<'a>>,
+pub(crate) type LocalDirectFn =
+    Box<dyn Fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static>;
+
+/// Property key yielded by [`RawHost::obj_entries`], avoiding `String` allocation for known [`Key`]s.
+pub(crate) enum EntryKey {
+    Known(Key),
+    Dynamic(String),
+}
+
+impl EntryKey {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            EntryKey::Known(k) => k.as_str(),
+            EntryKey::Dynamic(s) => s.as_str(),
+        }
+    }
 }
 
 pub(crate) struct RawCtx<'a, 'b> {
@@ -38,25 +43,15 @@ pub(crate) struct RawCtx<'a, 'b> {
     frame_gen: u32,
     vals: Vec<psychoscript::Val<'a>>,
     vm_id: u64,
-    helpers_obj: psychoscript::Val<'a>,
-    helpers: HelperCache<'a>,
-    fatal_hit: bool,
 }
 
 impl<'a, 'b> RawCtx<'a, 'b> {
-    pub(crate) fn new(
-        inner: &'b mut psychoscript::HostCtx<'a>,
-        vm_id: u64,
-        helpers_obj: psychoscript::Val<'a>,
-    ) -> Self {
+    pub(crate) fn new(inner: &'b mut psychoscript::HostCtx<'a>, vm_id: u64) -> Self {
         RawCtx {
             inner,
             frame_gen: next_frame_gen(),
             vals: Vec::new(),
             vm_id,
-            helpers_obj,
-            helpers: HelperCache::default(),
-            fatal_hit: false,
         }
     }
 
@@ -122,46 +117,6 @@ impl<'a, 'b> RawCtx<'a, 'b> {
             }
         }
     }
-
-    fn helper(&mut self, name: &str) -> Option<psychoscript::Val<'a>> {
-        let cached = match name {
-            "pin" => &mut self.helpers.pin,
-            "get" => &mut self.helpers.get,
-            "unpin" => &mut self.helpers.unpin,
-            "wrap" => &mut self.helpers.wrap,
-            "bytes" => &mut self.helpers.bytes,
-            "format" => &mut self.helpers.format,
-            "parseJson" => &mut self.helpers.parse_json,
-            "frozenId" => &mut self.helpers.frozen_id,
-            "isFrozen" => &mut self.helpers.is_frozen,
-            "setGlobal" => &mut self.helpers.set_global,
-            "getGlobal" => &mut self.helpers.get_global,
-            _ => return None,
-        };
-        if let Some(v) = *cached {
-            return Some(v);
-        }
-        let fetched = self.inner.get(self.helpers_obj, name).ok()?;
-        *cached = Some(fetched);
-        Some(fetched)
-    }
-
-    fn call_helper(
-        &mut self,
-        name: &str,
-        args: &[psychoscript::Val<'a>],
-    ) -> Option<psychoscript::Val<'a>> {
-        let f = self.helper(name)?;
-        match self.inner.call(f, self.helpers_obj, args) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                if e.is_undefined() {
-                    self.fatal_hit = true;
-                }
-                None
-            }
-        }
-    }
 }
 
 pub(crate) trait RawHost {
@@ -169,7 +124,7 @@ pub(crate) trait RawHost {
     fn type_of_other(&self, v: Val) -> &'static str;
     fn text(&self, v: Val) -> Option<String>;
     fn bytes_copy(&self, v: Val) -> Option<Vec<u8>>;
-    fn format_obj(&mut self, v: Val) -> String;
+    fn format_val(&self, v: Val) -> String;
     fn parse_json(&mut self, text: &str) -> Result<Val, Val>;
     fn new_str(&mut self, s: &str) -> Val;
     fn new_object(&mut self) -> Val;
@@ -179,26 +134,27 @@ pub(crate) trait RawHost {
     fn type_error(&mut self, msg: &str) -> Val;
     fn obj_get(&mut self, o: Val, name: &str) -> Option<Val>;
     fn obj_set(&mut self, o: Val, name: &str, v: Val);
-    fn obj_entries(&mut self, o: Val) -> Vec<(String, Val)>;
-    fn obj_is_frozen(&mut self, o: Val) -> bool;
-    fn obj_id(&mut self, o: Val) -> Option<u32>;
+    fn obj_entries(&mut self, o: Val) -> Vec<(EntryKey, Val)>;
+    fn obj_is_frozen(&self, o: Val) -> bool;
+    fn obj_id(&self, o: Val) -> Option<u64>;
     fn array_len(&mut self, a: Val) -> Option<usize>;
     fn array_get(&mut self, a: Val, index: usize) -> Option<Val>;
     fn array_push(&mut self, a: Val, item: Val);
     fn set_global(&mut self, name: &str, v: Val);
     fn get_global(&mut self, name: &str) -> Option<Val>;
-    fn wrap_local_fn(&mut self, fn_id: u32) -> Val;
+    fn new_local_fn(&mut self, name: &str, f: LocalDirectFn) -> Val;
     fn call_fn_val(&mut self, f: Val, this: Val, args: &[Val]) -> Result<Val, Val>;
-    fn pin_val(&mut self, v: Val) -> ValHandle;
-    fn get_val(&mut self, pin_id: u64) -> Val;
-    fn unpin_slot(&mut self, pin_id: u64);
+    fn root(&mut self, v: Val) -> Option<psychoscript::Root>;
+    fn get_root(&mut self, root: psychoscript::Root) -> Val;
+    fn unroot(&mut self, root: psychoscript::Root);
     fn eval_compiled(&mut self, module: &psychoscript::CompiledModule) -> Result<Val, Val>;
     fn eval_module(&mut self, source: &str, name: &str) -> Result<Val, Val>;
+    fn with_user_data_map(&self, f: &mut dyn FnMut(&UserDataTable));
 }
 
 impl RawHost for RawCtx<'_, '_> {
     fn is_fatal(&self) -> bool {
-        self.fatal_hit
+        self.inner.is_fatal()
     }
 
     fn type_of_other(&self, v: Val) -> &'static str {
@@ -213,29 +169,25 @@ impl RawHost for RawCtx<'_, '_> {
         self.inner.bytes(self.to_inner(v)).map(|b| b.to_vec())
     }
 
-    fn format_obj(&mut self, v: Val) -> String {
-        let iv = self.to_inner(v);
-        if let Some(res) = self.call_helper("format", &[iv])
-            && let Some(s) = self.inner.text(res)
-        {
-            return s.into_owned();
-        }
-        self.inner.type_of(iv).to_owned()
+    fn format_val(&self, v: Val) -> String {
+        self.inner.format_val(self.to_inner(v))
     }
 
     fn parse_json(&mut self, text: &str) -> Result<Val, Val> {
-        let Some(f) = self.helper("parseJson") else {
+        let parse_fn = self
+            .inner
+            .with_data::<JsonParseRoot, _>(|r| r.0)
+            .and_then(|root| self.inner.get_root(root));
+        let Some(f) = parse_fn else {
             return Err(self.error("JSON.parse unavailable"));
         };
         let text_val = self.inner.string(text);
-        match self.inner.call(f, self.helpers_obj, &[text_val]) {
+        match self
+            .inner
+            .call(f, psychoscript::Val::undefined(), &[text_val])
+        {
             Ok(v) => Ok(self.intern(v)),
-            Err(e) => {
-                if e.is_undefined() {
-                    self.fatal_hit = true;
-                }
-                Err(self.intern(e))
-            }
+            Err(e) => Err(self.intern(e)),
         }
     }
 
@@ -255,17 +207,8 @@ impl RawHost for RawCtx<'_, '_> {
     }
 
     fn new_bytes(&mut self, bytes: &[u8]) -> Val {
-        let len = psychoscript::Val::num(bytes.len() as f64);
-        let Some(arr) = self.call_helper("bytes", &[len]) else {
-            return Val::Undefined;
-        };
-        if !bytes.is_empty()
-            && let Some(dst) = self.inner.bytes_mut(arr)
-            && dst.len() == bytes.len()
-        {
-            dst.copy_from_slice(bytes);
-        }
-        self.intern_with_kind(arr, SlotKind::Bytes)
+        let v = self.inner.new_bytes(bytes);
+        self.intern_with_kind(v, SlotKind::Bytes)
     }
 
     fn error(&mut self, msg: &str) -> Val {
@@ -293,37 +236,31 @@ impl RawHost for RawCtx<'_, '_> {
         self.inner.set(io, name, iv).ok();
     }
 
-    fn obj_entries(&mut self, o: Val) -> Vec<(String, Val)> {
+    fn obj_entries(&mut self, o: Val) -> Vec<(EntryKey, Val)> {
         let io = self.to_inner(o);
-        let raw_keys = self.inner.keys(io);
-        let mut out = Vec::with_capacity(raw_keys.len());
-        for kv in raw_keys {
-            let Some(name) = self.inner.text(kv).map(|c| c.into_owned()) else {
-                continue;
-            };
-            let val = match self.inner.get(io, &name) {
-                Ok(v) => self.intern(v),
-                Err(_) => Val::Undefined,
-            };
-            out.push((name, val));
-        }
-        out
+        let mut raw_entries: Vec<(EntryKey, psychoscript::Val<'_>)> = Vec::new();
+        self.inner
+            .for_each_own(io, |name, val| {
+                let key = match Key::lookup(name) {
+                    Some(k) => EntryKey::Known(k),
+                    None => EntryKey::Dynamic(name.to_owned()),
+                };
+                raw_entries.push((key, val));
+                Ok(())
+            })
+            .ok();
+        raw_entries
+            .into_iter()
+            .map(|(k, iv)| (k, self.intern(iv)))
+            .collect()
     }
 
-    fn obj_is_frozen(&mut self, o: Val) -> bool {
-        let io = self.to_inner(o);
-        self.call_helper("isFrozen", &[io])
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+    fn obj_is_frozen(&self, o: Val) -> bool {
+        self.inner.is_frozen(self.to_inner(o))
     }
 
-    fn obj_id(&mut self, o: Val) -> Option<u32> {
-        let io = self.to_inner(o);
-        let id = self
-            .call_helper("frozenId", &[io])
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as u32;
-        (id > 0).then_some(id)
+    fn obj_id(&self, o: Val) -> Option<u64> {
+        self.inner.object_id(self.to_inner(o))
     }
 
     fn array_len(&mut self, a: Val) -> Option<usize> {
@@ -352,89 +289,101 @@ impl RawHost for RawCtx<'_, '_> {
     }
 
     fn set_global(&mut self, name: &str, v: Val) {
-        let name_val = self.inner.string(name);
         let iv = self.to_inner(v);
-        let _ = self.call_helper("setGlobal", &[name_val, iv]);
+        self.inner.set_global(name, iv).ok();
     }
 
     fn get_global(&mut self, name: &str) -> Option<Val> {
-        let name_val = self.inner.string(name);
-        let got = self.call_helper("getGlobal", &[name_val])?;
+        let got = self.inner.get_global(name).ok()?;
         if got.is_undefined() {
             return None;
         }
         Some(self.intern(got))
     }
 
-    fn wrap_local_fn(&mut self, fn_id: u32) -> Val {
-        let id_arg = psychoscript::Val::num(fn_id as f64);
-        match self.call_helper("wrap", &[id_arg]) {
-            Some(f) => self.intern_with_kind(f, SlotKind::Function),
-            None => Val::Undefined,
+    fn new_local_fn(&mut self, name: &str, f: LocalDirectFn) -> Val {
+        let vm_id = self.vm_id;
+        let made = self.inner.local_fn(name, move |inner, args| {
+            let mut raw = RawCtx::new(inner, vm_id);
+            let this_val = raw.intern(args.this());
+            let len = args.len();
+            let mut stack_args = [Val::Undefined; 8];
+            let result = if len <= stack_args.len() {
+                for (i, slot) in stack_args[..len].iter_mut().enumerate() {
+                    *slot = raw.intern(args.get(i));
+                }
+                let mut ctx = HostCtx::new(&mut raw, vm_id);
+                f(&mut ctx, DirectArgs::new(this_val, &stack_args[..len]))
+            } else {
+                let mut arg_vals = Vec::with_capacity(len);
+                for i in 0..len {
+                    arg_vals.push(raw.intern(args.get(i)));
+                }
+                let mut ctx = HostCtx::new(&mut raw, vm_id);
+                f(&mut ctx, DirectArgs::new(this_val, &arg_vals))
+            };
+            match result {
+                Ok(v) => Ok(raw.to_inner(v)),
+                Err(e) => Err(raw.to_inner(e)),
+            }
+        });
+        match made {
+            Ok(v) => self.intern_with_kind(v, SlotKind::Function),
+            Err(_) => Val::Undefined,
         }
     }
 
     fn call_fn_val(&mut self, f: Val, this: Val, args: &[Val]) -> Result<Val, Val> {
         let inf = self.to_inner(f);
         let inthis = self.to_inner(this);
-        let inargs: Vec<psychoscript::Val<'_>> = args.iter().map(|&a| self.to_inner(a)).collect();
-        match self.inner.call(inf, inthis, &inargs) {
-            Ok(v) => Ok(self.intern(v)),
-            Err(e) => {
-                if e.is_undefined() {
-                    self.fatal_hit = true;
-                }
-                Err(self.intern(e))
+        let mut stack = [psychoscript::Val::undefined(); 8];
+        let res = if args.len() <= stack.len() {
+            for (dst, &src) in stack[..args.len()].iter_mut().zip(args) {
+                *dst = self.to_inner(src);
             }
+            self.inner.call(inf, inthis, &stack[..args.len()])
+        } else {
+            let inargs: Vec<psychoscript::Val<'_>> =
+                args.iter().map(|&a| self.to_inner(a)).collect();
+            self.inner.call(inf, inthis, &inargs)
+        };
+        match res {
+            Ok(v) => Ok(self.intern(v)),
+            Err(e) => Err(self.intern(e)),
         }
     }
 
-    fn pin_val(&mut self, v: Val) -> ValHandle {
+    fn root(&mut self, v: Val) -> Option<psychoscript::Root> {
         let iv = self.to_inner(v);
-        let pin_id = self
-            .call_helper("pin", &[iv])
-            .and_then(|r| r.as_f64())
-            .unwrap_or(0.0) as u64;
-        ValHandle {
-            vm_id: self.vm_id,
-            pin_id,
-        }
+        self.inner.root(iv)
     }
 
-    fn get_val(&mut self, pin_id: u64) -> Val {
-        let id_arg = psychoscript::Val::num(pin_id as f64);
-        match self.call_helper("get", &[id_arg]) {
+    fn get_root(&mut self, root: psychoscript::Root) -> Val {
+        match self.inner.get_root(root) {
             Some(v) => self.intern(v),
             None => Val::Undefined,
         }
     }
 
-    fn unpin_slot(&mut self, pin_id: u64) {
-        let id_arg = psychoscript::Val::num(pin_id as f64);
-        let _ = self.call_helper("unpin", &[id_arg]);
+    fn unroot(&mut self, root: psychoscript::Root) {
+        self.inner.unroot(root);
     }
 
     fn eval_compiled(&mut self, module: &psychoscript::CompiledModule) -> Result<Val, Val> {
         match self.inner.eval_compiled(module) {
             Ok(v) => Ok(self.intern(v)),
-            Err(e) => {
-                if e.is_undefined() {
-                    self.fatal_hit = true;
-                }
-                Err(self.intern(e))
-            }
+            Err(e) => Err(self.intern(e)),
         }
     }
 
     fn eval_module(&mut self, source: &str, name: &str) -> Result<Val, Val> {
         match self.inner.eval_module(source, name) {
             Ok(v) => Ok(self.intern(v)),
-            Err(e) => {
-                if e.is_undefined() {
-                    self.fatal_hit = true;
-                }
-                Err(self.intern(e))
-            }
+            Err(e) => Err(self.intern(e)),
         }
+    }
+
+    fn with_user_data_map(&self, f: &mut dyn FnMut(&UserDataTable)) {
+        self.inner.with_data::<UserDataMap, _>(|m| f(&m.0));
     }
 }

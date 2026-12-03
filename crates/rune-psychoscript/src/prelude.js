@@ -4,6 +4,7 @@
 return (function(host) {
   const PromiseCtor = Promise;
   const TypeErrorCtor = TypeError;
+  const createObj = Object.create;
   const call = Function.prototype.call;
   const bind = Function.prototype.bind;
   const fnApply = bind.call(call, Function.prototype.apply);
@@ -293,6 +294,68 @@ return (function(host) {
     };
   }
 
+  let nextTimerId = 1;
+  const activeTimers = createObj(null);
+
+  function toDelaySeconds(ms) {
+    const n = ms === undefined ? 0 : +ms;
+    return n > 0 && n < Infinity ? n / 1000 : 0;
+  }
+
+  function setTimeoutFn(fn, ms, ...args) {
+    if (typeof fn !== "function") {
+      throw new TypeErrorCtor("setTimeout needs a function");
+    }
+    const delaySec = toDelaySeconds(ms);
+    const timerId = nextTimerId++;
+    const entry = { hostId: 0, cancelled: false };
+    activeTimers[timerId] = entry;
+    entry.hostId = host.delay(delaySec, function() {
+      delete activeTimers[timerId];
+      if (entry.cancelled) return;
+      runCatching(fn, args);
+    });
+    return timerId;
+  }
+
+  function setIntervalFn(fn, ms, ...args) {
+    if (typeof fn !== "function") {
+      throw new TypeErrorCtor("setInterval needs a function");
+    }
+    const delaySec = toDelaySeconds(ms);
+    const timerId = nextTimerId++;
+    const entry = { hostId: 0, cancelled: false };
+    activeTimers[timerId] = entry;
+    function tick() {
+      entry.hostId = 0;
+      if (entry.cancelled) {
+        delete activeTimers[timerId];
+        return;
+      }
+      runCatching(fn, args);
+      if (!entry.cancelled) {
+        entry.hostId = host.delay(delaySec, tick);
+      } else {
+        delete activeTimers[timerId];
+      }
+    }
+    entry.hostId = host.delay(delaySec, tick);
+    return timerId;
+  }
+
+  function clearTimerFn(id) {
+    if (typeof id !== "number" || !(id > 0)) return;
+    const entry = activeTimers[id];
+    if (!entry) return;
+    entry.cancelled = true;
+    delete activeTimers[id];
+    if (entry.hostId > 0) {
+      const hid = entry.hostId;
+      entry.hostId = 0;
+      host.cancel(hid);
+    }
+  }
+
   const consoleObj = {
     debug(...args) { host.log(0, args); },
     log(...args) { host.log(0, args); },
@@ -304,6 +367,10 @@ return (function(host) {
   return {
     task,
     console: consoleObj,
+    setTimeout: setTimeoutFn,
+    clearTimeout: clearTimerFn,
+    setInterval: setIntervalFn,
+    clearInterval: clearTimerFn,
     signal() { return makeSignal(false); },
     scriptSignal() { return makeSignal(true).signal; },
     asyncFn: makeAsync,

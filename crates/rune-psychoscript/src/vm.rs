@@ -52,7 +52,6 @@ pub struct Host<'a> {
     ctx: HostCtx<'a>,
     shared: &'a Arc<Shared>,
     modules: &'a Rc<RefCell<FxHashMap<String, ValHandle>>>,
-    globals: &'a Rc<RefCell<Vec<(String, ValHandle)>>>,
     signals: &'a Rc<RefCell<FxHashMap<String, FnHandle>>>,
     prelude_signal: FnHandle,
     prelude_script_signal: FnHandle,
@@ -82,17 +81,6 @@ impl<'a> Host<'a> {
     /// Sets a global variable visible to every module loaded in this VM.
     pub fn global(&mut self, name: &str, value: Val) {
         self.ctx.set_global(name, value);
-        if is_valid_global_param(name) {
-            let handle = self.ctx.pin_val(value);
-            let mut list = self.globals.borrow_mut();
-            if let Some((_, existing)) = list.iter_mut().find(|(n, _)| n == name) {
-                let old = std::mem::replace(existing, handle);
-                drop(list);
-                self.ctx.unpin_val(old);
-            } else {
-                list.push((name.to_owned(), handle));
-            }
-        }
     }
 
     /// Creates a host `Signal` (`Connect`, `Once`, `Wait`) fired via [`Script::fire`](crate::Script::fire).
@@ -188,7 +176,6 @@ pub(crate) struct Base {
     keys: Rc<PropKeys>,
     garbage: GarbageQueue,
     modules: Rc<RefCell<FxHashMap<String, ValHandle>>>,
-    globals: Rc<RefCell<Vec<(String, ValHandle)>>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     run_task: FnHandle,
 }
@@ -213,11 +200,9 @@ impl Base {
 
         let prelude_mod = prelude_module()?;
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
-        let globals: Rc<RefCell<Vec<(String, ValHandle)>>> = Rc::default();
         let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
 
         let modules_in = modules.clone();
-        let globals_in = globals.clone();
         let signals_in = signals.clone();
         let shared = setup.shared;
         let nodes = setup.nodes;
@@ -242,6 +227,10 @@ impl Base {
                     };
                     let task_val = get(ctx, "task");
                     let console_val = get(ctx, "console");
+                    let set_timeout_val = get(ctx, "setTimeout");
+                    let clear_timeout_val = get(ctx, "clearTimeout");
+                    let set_interval_val = get(ctx, "setInterval");
+                    let clear_interval_val = get(ctx, "clearInterval");
                     let sig_val = get(ctx, "signal");
                     let script_sig_val = get(ctx, "scriptSignal");
                     let async_val = get(ctx, "asyncFn");
@@ -262,6 +251,10 @@ impl Base {
 
                     ctx.set_global("task", task_val);
                     ctx.set_global("console", console_val);
+                    ctx.set_global("setTimeout", set_timeout_val);
+                    ctx.set_global("clearTimeout", clear_timeout_val);
+                    ctx.set_global("setInterval", set_interval_val);
+                    ctx.set_global("clearInterval", clear_interval_val);
 
                     let signal_mod = ctx.new_object(1);
                     let k_new = ctx.key("new");
@@ -295,7 +288,6 @@ impl Base {
                             ctx: ctx.reborrow(),
                             shared: &shared,
                             modules: &modules_in,
-                            globals: &globals_in,
                             signals: &signals_in,
                             prelude_signal: sig_fn,
                             prelude_script_signal: script_sig_fn,
@@ -316,7 +308,6 @@ impl Base {
             keys,
             garbage,
             modules,
-            globals,
             signals,
             run_task,
         })
@@ -336,12 +327,11 @@ impl Vm {
             keys,
             garbage,
             modules,
-            globals,
             signals,
             run_task,
         } = base;
         session.with_user_data_mut::<Sched, _>(|s| s.set_clock(clock));
-        let loader = ModuleLoader::new(compiled.clone(), modules, globals);
+        let loader = ModuleLoader::new(compiled.clone(), modules);
         let loader_in = loader.clone();
         let entry = compiled.entry.clone();
         session
@@ -411,16 +401,11 @@ impl Vm {
         ))
     }
 
-    /// Releases any pinned JS slots queued by dropped `JsVal` / `JsObj` / `JsFn` / `Callback` handles.
+    /// Releases any pinned JS roots queued by dropped `JsVal` / `JsObj` / `JsFn` / `Callback` handles.
     pub(crate) fn collect_pins(&self, session: &mut Session) {
-        let slots = std::mem::take(&mut *self.garbage.borrow_mut());
-        if !slots.is_empty() {
-            let released = session.unpin_slots(&slots);
-            if released < slots.len() && !session.is_fatal() {
-                self.garbage
-                    .borrow_mut()
-                    .extend_from_slice(&slots[released..]);
-            }
+        let roots = std::mem::take(&mut *self.garbage.borrow_mut());
+        if !roots.is_empty() {
+            session.unpin_roots(&roots);
         }
     }
 
@@ -462,69 +447,6 @@ impl Vm {
             .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
         Ok(())
     }
-}
-
-fn is_valid_global_param(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
-        return false;
-    }
-    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$') {
-        return false;
-    }
-    !matches!(
-        name,
-        "require"
-            | "module"
-            | "exports"
-            | "task"
-            | "console"
-            | "arguments"
-            | "eval"
-            | "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "debugger"
-            | "default"
-            | "delete"
-            | "do"
-            | "else"
-            | "enum"
-            | "export"
-            | "extends"
-            | "false"
-            | "finally"
-            | "for"
-            | "function"
-            | "if"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "new"
-            | "null"
-            | "return"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "true"
-            | "try"
-            | "typeof"
-            | "var"
-            | "void"
-            | "while"
-            | "with"
-            | "yield"
-            | "let"
-            | "static"
-            | "await"
-    )
 }
 
 pub(crate) fn export_fn_in_ctx(

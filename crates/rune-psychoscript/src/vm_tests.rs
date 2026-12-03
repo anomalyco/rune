@@ -247,3 +247,205 @@ fn reentrant_with_ctx_and_with_session_return_none() {
         "re-entrant with_ctx and with_session must both return None"
     );
 }
+
+/// `Script::memory()` reports live reachable heap bytes (> 0) and shrinks after dropping data
+/// and calling `Script::collect_garbage()`.
+#[test]
+fn memory_reports_live_heap_and_shrinks_after_gc() {
+    let src = r#"
+let stash = [];
+module.exports = {
+    allocate() {
+        for (let i = 0; i < 4000; i += 1) {
+            stash.push({ idx: i, text: "payload-" + i + "-" + "x".repeat(64) });
+        }
+        return stash.length;
+    },
+    release() {
+        stash = null;
+    },
+};
+"#;
+    let script = Script::new("heap_memory_test", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let base = script.memory();
+    assert!(base > 0, "live VM must report non-zero heap bytes");
+
+    let count = script.query("allocate", []).expect("allocate");
+    assert_eq!(count.as_i64(), Some(4000));
+    let peak = script.memory();
+    assert!(
+        peak > base + 100_000,
+        "heap should grow substantially after allocating 4000 objects (base={base}, peak={peak})"
+    );
+
+    script.query("release", []).expect("release");
+    script.collect_garbage();
+    let after = script.memory();
+    assert!(
+        after < peak / 2,
+        "heap should shrink after releasing references and collecting garbage (peak={peak}, after={after})"
+    );
+}
+
+/// Closures created via `HostCtx::new_local_fn` are automatically dropped once JS drops all
+/// references to the function and `Script::collect_garbage()` runs.
+#[test]
+fn local_fn_closure_is_reclaimed_by_gc() {
+    struct DropFlag(Rc<Cell<bool>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let dropped = Rc::new(Cell::new(false));
+    let dropped_in = dropped.clone();
+    let options = ScriptOptions::new().setup(move |host| {
+        let flag = dropped_in.clone();
+        let ctx = host.ctx();
+        let make = ctx.new_local_fn("make", move |ctx, _| {
+            let guard = DropFlag(flag.clone());
+            let f = ctx.new_local_fn("ephemeral", move |_, _| {
+                let _keep = &guard;
+                Ok(Val::num(7.0))
+            });
+            Ok(f)
+        });
+        host.global("makeLocal", make);
+        Ok(())
+    });
+
+    let src = r#"
+let held = makeLocal();
+module.exports = {
+    callHeld() {
+        return held();
+    },
+    dropHeld() {
+        held = null;
+    },
+};
+"#;
+    let script = Script::with_options("local_fn_gc", Sources::single(src), options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        script.query("callHeld", []).expect("callHeld").as_i64(),
+        Some(7)
+    );
+    script.collect_garbage();
+    assert!(
+        !dropped.get(),
+        "closure must stay alive while JS holds a reference"
+    );
+
+    script.query("dropHeld", []).expect("dropHeld");
+    script.collect_garbage();
+    assert!(
+        dropped.get(),
+        "closure must be dropped after JS drops references and GC runs"
+    );
+}
+
+/// `throw undefined` is a normal JavaScript exception, NOT a fatal VM termination, and failed
+/// module loads that throw `undefined` are still cached so the module does not re-execute.
+#[test]
+fn throw_undefined_is_not_fatal_and_caches_failed_module() {
+    let sources = Sources::new()
+        .with(
+            "bad.js",
+            r#"
+COUNTER.loads += 1;
+throw undefined;
+"#,
+        )
+        .with(
+            "init.js",
+            r#"
+let firstCaught = false;
+let secondCaught = false;
+try {
+    require("./bad");
+} catch (e) {
+    firstCaught = (e === undefined);
+}
+try {
+    require("./bad");
+} catch (e) {
+    secondCaught = true;
+}
+module.exports = {
+    state() {
+        return { firstCaught, secondCaught, loads: COUNTER.loads };
+    },
+};
+"#,
+        );
+    let options = ScriptOptions::new().setup(|host| {
+        let ctx = host.ctx();
+        let obj = ctx.new_object(1);
+        ctx.obj_set_str(obj, "loads", Val::num(0.0));
+        host.global("COUNTER", obj);
+        Ok(())
+    });
+    let script = Script::with_options("throw_undef", sources, options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let fatal = script
+        .with_ctx(|ctx| ctx.is_fatal())
+        .expect("vm must stay alive after throw undefined");
+    assert!(!fatal, "throw undefined must not mark the VM fatal");
+
+    let st = script.query("state", []).expect("state");
+    assert_eq!(st.get("firstCaught"), &Data::Bool(true));
+    assert_eq!(st.get("secondCaught"), &Data::Bool(true));
+    assert_eq!(
+        st.get("loads").as_i64(),
+        Some(1),
+        "failed module throwing undefined must be cached and not re-executed"
+    );
+}
+
+/// `Host::global("FOO", ...)` writes directly to native VM globals via `set_global` and is
+/// readable and updatable via `HostCtx::get_global` / `set_global` without recompiling modules.
+#[test]
+fn host_global_foo_uses_native_set_global_directly() {
+    let options = ScriptOptions::new().setup(|host| {
+        let v = host.ctx().new_str("bar");
+        host.global("FOO", v);
+        Ok(())
+    });
+    let sources = Sources::new()
+        .with("sub.js", "module.exports = { read() { return FOO; } };")
+        .with(
+            "init.js",
+            r#"
+const sub = require("./sub");
+module.exports = {
+    read() {
+        return [FOO, sub.read()];
+    },
+};
+"#,
+        );
+    let script = Script::with_options("native_global_foo", sources, options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        script.query("read", []).expect("read"),
+        Data::List(vec!["bar".into(), "bar".into()])
+    );
+
+    // Updating the native global via HostCtx::set_global is immediately visible to already-loaded modules.
+    let prev = script
+        .with_ctx(|ctx| {
+            let old = ctx.get_global("FOO").and_then(|v| ctx.as_str(v));
+            let next = ctx.new_str("baz");
+            ctx.set_global("FOO", next);
+            old
+        })
+        .flatten();
+    assert_eq!(prev.as_deref(), Some("bar"));
+    assert_eq!(
+        script.query("read", []).expect("read after update"),
+        Data::List(vec!["baz".into(), "baz".into()])
+    );
+}

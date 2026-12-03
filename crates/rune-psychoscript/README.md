@@ -55,7 +55,7 @@ module.exports = {
 | `script.reload(sources)`, `script.watch(dir)` | Hot reload: the new VM gets `loadHotState(saveHotState())`. A compile or start error keeps the running VM. |
 | `script.fire(name, data)`, `script.call(name, data)`, `script.query(name, data)` | Fires a host signal; runs an export as a task; calls an export and returns its result. |
 | `Host::signal`, `Host::script_signal`, `Host::async_function`, `Host::register_module`, `Host::global` | What `ScriptOptions::setup` binds. An async function returns a JS `Promise` settled by a `Completer` from any thread; `spawn_blocking` runs work off the UI thread. |
-| `script.error()`, `script.log()`, `script.metrics()`, `script.memory()` | Why it stopped, recent `console` / error lines, VM entries and time, and heap bytes (`0` until PsychoScript exposes live heap stats). |
+| `script.error()`, `script.log()`, `script.metrics()`, `script.memory()` | Why it stopped, recent `console` / error lines, VM entries and time, and live reachable heap bytes. |
 | `Data`, `Data::decode` (`serde` feature) | Plain values across the VM boundary. Whole numbers are `Data::Integer` and decode into `i64` fields on every target. |
 
 ## In JavaScript
@@ -73,7 +73,7 @@ module.exports = {
 - **`view.Memo(key, version, build)`** reuses the subtree while `version` is unchanged (and neither `view.dark` nor `view.reducedMotion` flipped), without calling `build`. **`view.dark`** and **`view.reducedMotion`** expose the host's appearance and reduced-motion state. **`view.Handler(fn)`** returns `fn`; handlers run as tasks and receive a `UiEvent`.
 - **`ui.each(items, key, version, build)`** returns `build(item, index)` (0-based) for each item, memoized per item.
 - **`ui.virtualList({ count, estimatedRowHeight, version, renderRow, rowKey?, rowVersions?, onVisibleRows?, onScroll?, scrollToIndex?, gap?, scrollY? })`** wraps `El::virtual_rows` with 0-based JS indices (`0..count`).
-- **`task`**: `spawn`, `defer`, `delay`, `wait` (returns a `Promise<number>`), and `cancel`, on the frame clock `poll` receives.
+- **`task` & JS timers**: `task` (`spawn`, `defer`, `delay`, `wait` returning `Promise<number>`, `cancel`) plus standard `setTimeout`, `clearTimeout`, `setInterval`, and `clearInterval` (milliseconds), all driven by the frame clock `poll` receives.
 - **Signals**: a host's `Signal` has `Connect`, `Once` and `Wait` (returns a `Promise`); a `ScriptSignal` (`require("@rune/signal").new()`) adds `Fire` and `Version`.
 - **`require`**: CommonJS module loading strictly confined to the script's folder (`@self/...`, `./...`, `../...`, plus built-in `@rune/ui`, `@rune/signal`, and host-registered modules), with module caching and cycle detection.
 

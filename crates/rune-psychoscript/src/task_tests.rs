@@ -314,3 +314,108 @@ module.exports = {
         "loadHotState task.defer must drain"
     );
 }
+
+/// Standard JS `setTimeout`, `clearTimeout`, `setInterval`, and `clearInterval` operate in
+/// milliseconds on Rune's frame clock, forward extra arguments, and leave zero parked timers
+/// after cancellation or completion.
+#[test]
+fn standard_js_timers_set_timeout_and_set_interval() {
+    let src = r#"
+const events = [];
+let cancelledRuns = 0;
+let intervalTicks = 0;
+let intervalId = 0;
+let selfCancelTicks = 0;
+let selfCancelId = 0;
+
+module.exports = {
+    start() {
+        setTimeout((a, b) => { events.push(`t1:${a}:${b}`); }, 200, "x", 2);
+        const cancelMe = setTimeout(() => { cancelledRuns += 1; }, 150);
+        clearTimeout(cancelMe);
+        // Clearing twice or with non-numeric/invalid IDs must be a safe no-op.
+        clearTimeout(cancelMe);
+        clearTimeout(null);
+        clearInterval(undefined);
+
+        intervalId = setInterval((tag) => {
+            intervalTicks += 1;
+            events.push(`iv:${tag}:${intervalTicks}`);
+        }, 250, "p");
+
+        selfCancelId = setInterval(() => {
+            selfCancelTicks += 1;
+            if (selfCancelTicks >= 2) {
+                clearInterval(selfCancelId);
+            }
+        }, 100);
+    },
+    stopInterval() {
+        clearInterval(intervalId);
+    },
+    state() {
+        return { events, cancelledRuns, intervalTicks, selfCancelTicks };
+    },
+};
+"#;
+    let script = Script::new("js_timers", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("start", []).expect("start");
+
+    // 160 ms: selfCancelId fires once (at 100 ms); cancelled 150 ms timeout must NOT fire;
+    // 200 ms timeout and 250 ms interval have not fired yet.
+    rt.frame(0.16);
+    let st = rt.state.query("state", []).expect("state 160ms");
+    assert_eq!(st.get("cancelledRuns").as_i64(), Some(0));
+    assert_eq!(st.get("selfCancelTicks").as_i64(), Some(1));
+    assert_eq!(st.get("intervalTicks").as_i64(), Some(0));
+    assert_eq!(st.get("events"), &Data::List(vec![]));
+
+    // 320 ms: 200 ms timeout fires, 250 ms interval fires tick 1, selfCancelId fires tick 2 and self-clears.
+    rt.frame(0.16);
+    let st = rt.state.query("state", []).expect("state 320ms");
+    assert_eq!(st.get("selfCancelTicks").as_i64(), Some(2));
+    assert_eq!(st.get("intervalTicks").as_i64(), Some(1));
+    assert_eq!(
+        st.get("events"),
+        &Data::List(vec!["t1:x:2".into(), "iv:p:1".into()])
+    );
+
+    // 620 ms: intervalId fires tick 2; selfCancelId must NOT fire a 3rd time.
+    rt.frame(0.30);
+    let st = rt.state.query("state", []).expect("state 620ms");
+    assert_eq!(st.get("selfCancelTicks").as_i64(), Some(2));
+    assert_eq!(st.get("intervalTicks").as_i64(), Some(2));
+
+    // Stop intervalId and advance further: neither interval must ever fire again, and zero timers remain parked.
+    rt.state.call("stopInterval", []).expect("stopInterval");
+    assert_eq!(
+        heap_stats(&rt.state).1,
+        0,
+        "all timers must be unpinned after clearInterval and completion"
+    );
+    for _ in 0..5 {
+        rt.frame(0.50);
+    }
+    let final_st = rt.state.query("state", []).expect("final state");
+    assert_eq!(final_st.get("cancelledRuns").as_i64(), Some(0));
+    assert_eq!(final_st.get("selfCancelTicks").as_i64(), Some(2));
+    assert_eq!(final_st.get("intervalTicks").as_i64(), Some(2));
+    assert_eq!(
+        final_st.get("events"),
+        &Data::List(vec!["t1:x:2".into(), "iv:p:1".into(), "iv:p:2".into()])
+    );
+    assert!(
+        rt.state.log().is_empty(),
+        "unexpected logs: {:?}",
+        rt.state.log()
+    );
+}

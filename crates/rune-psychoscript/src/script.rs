@@ -263,7 +263,7 @@ impl Script {
         }
     }
 
-    /// Reachable heap bytes held by the VM (currently `0` until PsychoScript exposes live heap stats).
+    /// Live reachable heap bytes held by the VM.
     pub fn memory(&self) -> usize {
         self.inner.vm().map_or(0, |vm| {
             vm.session.try_borrow().map_or(0, |s| s.memory_bytes())
@@ -287,10 +287,7 @@ impl Script {
     }
 
     /// Runs `f` with a borrowed [`HostCtx`] of the live VM, or returns `None` if not running or re-entered.
-    pub fn with_ctx<R: 'static>(
-        &self,
-        f: impl FnOnce(&mut HostCtx<'_>) -> R + 'static,
-    ) -> Option<R> {
+    pub fn with_ctx<R>(&self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Option<R> {
         let vm = self.inner.vm()?;
         let mut session = vm.session.try_borrow_mut().ok()?;
         session.with_ctx(f).ok()

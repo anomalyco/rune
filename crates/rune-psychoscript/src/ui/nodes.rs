@@ -238,6 +238,7 @@ fn build(
         };
         let template = layers
             .style
+            .filter(|&s| ctx.obj_is_frozen(s))
             .and_then(|s| ctx.obj_id(s).map(|id| (id, kind)));
         let reused = template.and_then(|key| {
             env.templates

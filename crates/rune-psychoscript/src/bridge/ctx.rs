@@ -3,13 +3,11 @@
 //! Uses a private lifetime-erased `dyn RawHost` inside a `RefCell` so all read methods work on
 //! `&HostCtx<'_>` and callers never see the invariant VM lifetime `'a`.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::rc::Rc;
 
-use super::raw::RawHost;
-use super::store::{self, Key, LocalDirectFn};
-use super::{DirectArgs, FnHandle, SlotKind, Val, ValHandle};
+use super::raw::{EntryKey, RawHost};
+use super::{DirectArgs, FnHandle, Key, SlotKind, Val, ValHandle};
 
 /// Active host execution context inside a PsychoScript session entry or host callback.
 pub struct HostCtx<'a> {
@@ -32,7 +30,7 @@ impl<'a> HostCtx<'a> {
         }
     }
 
-    /// Whether a fatal VM condition (e.g. slice/memory limit) was observed during this call frame.
+    /// Whether a fatal VM condition (e.g. slice/memory limit) has ended this session.
     #[inline]
     pub fn is_fatal(&self) -> bool {
         self.raw.borrow().is_fatal()
@@ -118,46 +116,28 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow().bytes_copy(v)
     }
 
+    /// Formats `v` into a human-readable string safely in Rust without invoking JS.
+    #[inline]
     pub fn format_val(&self, v: Val) -> String {
-        match v {
-            Val::Undefined => "undefined".to_owned(),
-            Val::Null => "null".to_owned(),
-            Val::Bool(true) => "true".to_owned(),
-            Val::Bool(false) => "false".to_owned(),
-            Val::Num(n) => {
-                if n.is_nan() {
-                    "NaN".to_owned()
-                } else if n.is_infinite() {
-                    if n.is_sign_positive() {
-                        "Infinity".to_owned()
-                    } else {
-                        "-Infinity".to_owned()
-                    }
-                } else if n == 0.0 {
-                    "0".to_owned()
-                } else if n.fract() == 0.0 && n.abs() < 1e15 {
-                    format!("{}", n as i64)
-                } else {
-                    n.to_string()
-                }
-            }
-            Val::Slot(_, _, SlotKind::Str) => self.raw.borrow().text(v).unwrap_or_default(),
-            Val::Slot(_, _, _) => self.raw.borrow_mut().format_obj(v),
-        }
+        self.raw.borrow().format_val(v)
     }
 
+    /// Whether `v` is an object frozen via `Object.freeze` (O(1) Rust flag check).
+    #[inline]
     pub fn obj_is_frozen(&self, v: Val) -> bool {
         if !v.is_obj_ref() {
             return false;
         }
-        self.raw.borrow_mut().obj_is_frozen(v)
+        self.raw.borrow().obj_is_frozen(v)
     }
 
-    pub fn obj_id(&self, v: Val) -> Option<u32> {
+    /// ABA-safe monotonic identity for a live heap object within this VM (O(1) Rust lookup).
+    #[inline]
+    pub fn obj_id(&self, v: Val) -> Option<u64> {
         if !v.is_obj_ref() {
             return None;
         }
-        self.raw.borrow_mut().obj_id(v)
+        self.raw.borrow().obj_id(v)
     }
 
     // ---- Constructors -------------------------------------------------------------------------
@@ -173,9 +153,10 @@ impl<'a> HostCtx<'a> {
     }
 
     pub fn new_object_with(&mut self, fields: &[(Key, Val)]) -> Val {
-        let obj = self.raw.borrow_mut().new_object();
+        let mut raw = self.raw.borrow_mut();
+        let obj = raw.new_object();
         for &(k, v) in fields {
-            self.raw.borrow_mut().obj_set(obj, k.as_str(), v);
+            raw.obj_set(obj, k.as_str(), v);
         }
         obj
     }
@@ -258,8 +239,8 @@ impl<'a> HostCtx<'a> {
             return;
         }
         let entries = self.raw.borrow_mut().obj_entries(o);
-        for (name, val) in entries {
-            f(&name, val);
+        for (key, val) in entries {
+            f(key.as_str(), val);
         }
     }
 
@@ -270,9 +251,11 @@ impl<'a> HostCtx<'a> {
             return;
         }
         let entries = self.raw.borrow_mut().obj_entries(o);
-        for (name, val) in entries {
-            let key = Key::lookup(&name);
-            f(key, &name, val);
+        for (entry_key, val) in entries {
+            match entry_key {
+                EntryKey::Known(k) => f(Some(k), k.as_str(), val),
+                EntryKey::Dynamic(name) => f(None, &name, val),
+            }
         }
     }
 
@@ -338,48 +321,27 @@ impl<'a> HostCtx<'a> {
 
     // ---- Functions & Pinning ------------------------------------------------------------------
 
-    /// Creates a thread-local direct JS function (no `Send` requirement).
+    /// Creates a GC-reclaimed single-thread direct JS function (no `Send` requirement).
     pub fn new_local_fn(
         &mut self,
-        _name: &str,
+        name: &str,
         f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static,
     ) -> Val {
-        let fn_id = store::add_local_fn(self.vm_id, Rc::new(f) as Rc<LocalDirectFn>);
-        self.raw.borrow_mut().wrap_local_fn(fn_id)
+        self.raw.borrow_mut().new_local_fn(name, Box::new(f))
     }
 
-    /// Creates a one-shot thread-local direct JS function whose closure slot is automatically
-    /// returned to the VM's free-list after its first invocation.
+    /// Creates a one-shot GC-reclaimed single-thread direct JS function whose closure is dropped
+    /// immediately after its first invocation (or when GC sweeps the function if never called).
     pub fn new_once_local_fn(
         &mut self,
-        _name: &str,
+        name: &str,
         f: impl FnOnce(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static,
     ) -> Val {
-        let vm_id = self.vm_id;
         let cell = RefCell::new(Some(f));
-        let slot_cell = Rc::new(std::cell::Cell::new(u32::MAX));
-        let slot_ref = slot_cell.clone();
-        let fn_id = store::add_local_fn(
-            vm_id,
-            Rc::new(move |ctx: &mut HostCtx<'_>, args: DirectArgs<'_>| {
-                let id = slot_ref.get();
-                if id != u32::MAX {
-                    store::release_local_fn(vm_id, id);
-                }
-                match cell.borrow_mut().take() {
-                    Some(cb) => cb(ctx, args),
-                    None => Ok(Val::Undefined),
-                }
-            }) as Rc<LocalDirectFn>,
-        );
-        slot_cell.set(fn_id);
-        self.raw.borrow_mut().wrap_local_fn(fn_id)
-    }
-
-    /// Releases a previously allocated local function slot back to the VM's free-list.
-    #[inline]
-    pub fn release_local_fn(&self, fn_id: u32) {
-        store::release_local_fn(self.vm_id, fn_id);
+        self.new_local_fn(name, move |ctx, args| match cell.borrow_mut().take() {
+            Some(cb) => cb(ctx, args),
+            None => Ok(Val::Undefined),
+        })
     }
 
     #[inline]
@@ -389,7 +351,10 @@ impl<'a> HostCtx<'a> {
 
     #[inline]
     pub fn pin_val(&mut self, v: Val) -> ValHandle {
-        self.raw.borrow_mut().pin_val(v)
+        ValHandle {
+            vm_id: self.vm_id,
+            root: self.raw.borrow_mut().root(v),
+        }
     }
 
     #[inline]
@@ -397,10 +362,10 @@ impl<'a> HostCtx<'a> {
         if !self.is_fn(v) {
             return None;
         }
-        let h = self.raw.borrow_mut().pin_val(v);
+        let root = self.raw.borrow_mut().root(v)?;
         Some(FnHandle {
-            vm_id: h.vm_id,
-            pin_id: h.pin_id,
+            vm_id: self.vm_id,
+            root,
         })
     }
 
@@ -409,7 +374,10 @@ impl<'a> HostCtx<'a> {
         if h.vm_id != self.vm_id {
             return Val::Undefined;
         }
-        self.raw.borrow_mut().get_val(h.pin_id)
+        match h.root {
+            Some(root) => self.raw.borrow_mut().get_root(root),
+            None => Val::Undefined,
+        }
     }
 
     #[inline]
@@ -417,26 +385,23 @@ impl<'a> HostCtx<'a> {
         if h.vm_id != self.vm_id {
             return Val::Undefined;
         }
-        self.raw.borrow_mut().get_val(h.pin_id)
+        self.raw.borrow_mut().get_root(h.root)
     }
 
     #[inline]
     pub fn unpin_val(&mut self, h: ValHandle) {
-        if h.vm_id == self.vm_id {
-            self.raw.borrow_mut().unpin_slot(h.pin_id);
+        if h.vm_id == self.vm_id
+            && let Some(root) = h.root
+        {
+            self.raw.borrow_mut().unroot(root);
         }
     }
 
     #[inline]
     pub fn unpin_fn(&mut self, h: FnHandle) {
         if h.vm_id == self.vm_id {
-            self.raw.borrow_mut().unpin_slot(h.pin_id);
+            self.raw.borrow_mut().unroot(h.root);
         }
-    }
-
-    #[inline]
-    pub fn unpin_slot(&mut self, pin_id: u64) {
-        self.raw.borrow_mut().unpin_slot(pin_id);
     }
 
     // ---- Modules ------------------------------------------------------------------------------
@@ -453,26 +418,61 @@ impl<'a> HostCtx<'a> {
 
     // ---- User data ----------------------------------------------------------------------------
 
-    #[inline]
     pub fn set_user_data<T: Any + 'static>(&mut self, data: T) {
-        store::set_user_data(self.vm_id, data);
+        let mut old: Option<Box<dyn Any>> = None;
+        let mut data = Some(Box::new(data) as Box<dyn Any>);
+        self.raw.borrow().with_user_data_map(&mut |cell| {
+            if let Some(val) = data.take() {
+                old = cell.borrow_mut().insert(TypeId::of::<T>(), val);
+            }
+        });
+        drop(old);
     }
 
-    #[inline]
     pub fn get_user_data<T: Any + Clone + 'static>(&self) -> Option<T> {
-        store::get_user_data(self.vm_id)
+        let mut out = None;
+        self.raw.borrow().with_user_data_map(&mut |cell| {
+            out = cell
+                .borrow()
+                .get(&TypeId::of::<T>())
+                .and_then(|b| b.downcast_ref::<T>())
+                .cloned();
+        });
+        out
     }
 
-    #[inline]
     pub fn with_user_data<T: Any + 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        store::with_user_data(self.vm_id, f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.raw.borrow().with_user_data_map(&mut |cell| {
+            let map = cell.borrow();
+            if let Some(val) = map
+                .get(&TypeId::of::<T>())
+                .and_then(|b| b.downcast_ref::<T>())
+                && let Some(cb) = f.take()
+            {
+                out = Some(cb(val));
+            }
+        });
+        out
     }
 
-    #[inline]
     pub fn with_user_data_mut<T: Any + 'static, R>(
         &mut self,
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
-        store::with_user_data_mut(self.vm_id, f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.raw.borrow().with_user_data_map(&mut |cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(val) = map
+                .get_mut(&TypeId::of::<T>())
+                .and_then(|b| b.downcast_mut::<T>())
+                && let Some(cb) = f.take()
+            {
+                out = Some(cb(val));
+            }
+        });
+        out
     }
 }

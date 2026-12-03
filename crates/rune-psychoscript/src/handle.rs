@@ -14,20 +14,24 @@ pub type JsRuntime = Session;
 /// Direct alias for a borrowed VM context inside host functions.
 pub type JsCtx<'a> = HostCtx<'a>;
 
-/// Shared per-VM queue of generation-tagged pinned handles released when Rust handles drop.
-pub(crate) type GarbageQueue = Rc<RefCell<Vec<u64>>>;
+/// Shared per-VM queue of native pinned [`psychoscript::Root`]s released when Rust handles drop.
+pub(crate) type GarbageQueue = Rc<RefCell<Vec<psychoscript::Root>>>;
 
-/// Tracks a pinned VM slot; dropping the last clone queues the slot for release on the next VM entry.
+/// Tracks a pinned VM root; dropping the last clone queues the root for O(1) release on the next VM entry.
 pub(crate) struct PinGuard {
-    slot: u64,
+    root: Option<psychoscript::Root>,
     vm_id: u64,
-    garbage: Weak<RefCell<Vec<u64>>>,
+    garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
 }
 
 impl PinGuard {
-    pub(crate) fn new(slot: u64, vm_id: u64, garbage: Weak<RefCell<Vec<u64>>>) -> Rc<Self> {
+    pub(crate) fn new(
+        root: Option<psychoscript::Root>,
+        vm_id: u64,
+        garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
+    ) -> Rc<Self> {
         Rc::new(PinGuard {
-            slot,
+            root,
             vm_id,
             garbage,
         })
@@ -40,8 +44,10 @@ impl PinGuard {
 
 impl Drop for PinGuard {
     fn drop(&mut self) {
-        if let Some(q) = self.garbage.upgrade() {
-            q.borrow_mut().push(self.slot);
+        if let Some(root) = self.root
+            && let Some(q) = self.garbage.upgrade()
+        {
+            q.borrow_mut().push(root);
         }
     }
 }
@@ -50,7 +56,7 @@ impl Drop for PinGuard {
 #[derive(Clone)]
 pub(crate) struct PinOwner {
     pub(crate) vm_id: u64,
-    pub(crate) garbage: Weak<RefCell<Vec<u64>>>,
+    pub(crate) garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
 }
 
 /// A GC-rooted, reference-counted handle to an arbitrary JS value.
@@ -67,7 +73,7 @@ impl JsVal {
         let handle = ctx.pin_val(val);
         Some(JsVal {
             handle,
-            guard: PinGuard::new(handle.raw(), owner.vm_id, owner.garbage),
+            guard: PinGuard::new(handle.root(), owner.vm_id, owner.garbage),
         })
     }
 
@@ -104,18 +110,18 @@ impl JsObj {
         let handle = ctx.pin_val(val);
         Some(JsObj {
             handle,
-            guard: PinGuard::new(handle.raw(), owner.vm_id, owner.garbage),
+            guard: PinGuard::new(handle.root(), owner.vm_id, owner.garbage),
         })
     }
 
     pub(crate) fn from_pinned(
         handle: ValHandle,
         vm_id: u64,
-        garbage: Weak<RefCell<Vec<u64>>>,
+        garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
     ) -> Self {
         JsObj {
             handle,
-            guard: PinGuard::new(handle.raw(), vm_id, garbage),
+            guard: PinGuard::new(handle.root(), vm_id, garbage),
         }
     }
 
@@ -183,7 +189,7 @@ impl JsFn {
         let handle = ctx.pin_fn(val)?;
         Some(JsFn {
             handle,
-            guard: PinGuard::new(handle.raw(), owner.vm_id, owner.garbage),
+            guard: PinGuard::new(Some(handle.root()), owner.vm_id, owner.garbage),
         })
     }
 

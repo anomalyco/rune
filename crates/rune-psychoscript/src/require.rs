@@ -20,7 +20,6 @@ enum CachedModule {
 pub(crate) struct ModuleLoader {
     compiled: Rc<Compiled>,
     builtins: Rc<RefCell<FxHashMap<String, ValHandle>>>,
-    host_globals: Rc<RefCell<Vec<(String, ValHandle)>>>,
     cache: RefCell<FxHashMap<String, CachedModule>>,
     loading: RefCell<Vec<String>>,
 }
@@ -29,12 +28,10 @@ impl ModuleLoader {
     pub(crate) fn new(
         compiled: Rc<Compiled>,
         builtins: Rc<RefCell<FxHashMap<String, ValHandle>>>,
-        host_globals: Rc<RefCell<Vec<(String, ValHandle)>>>,
     ) -> Rc<Self> {
         Rc::new(ModuleLoader {
             compiled,
             builtins,
-            host_globals,
             cache: RefCell::new(FxHashMap::default()),
             loading: RefCell::new(Vec::new()),
         })
@@ -147,28 +144,14 @@ impl ModuleLoader {
 
         self.loading.borrow_mut().push(path.to_owned());
         let compiled_mod = module.compiled.clone();
-        let source_text = module.source.clone();
-        let globals_snapshot = self.host_globals.borrow().clone();
         let outcome = (|| -> Result<Val, Val> {
-            let factory = if globals_snapshot.is_empty() {
-                ctx.eval_compiled(&compiled_mod)?
-            } else {
-                let names: Vec<&str> = globals_snapshot.iter().map(|(n, _)| n.as_str()).collect();
-                let wrapped = wrap_with_globals(&source_text, &names);
-                ctx.eval_module(&wrapped, path)?
-            };
+            let factory = ctx.eval_compiled(&compiled_mod)?;
             let req = self.make_require(ctx, path.to_owned());
             let exports_obj = ctx.new_object(4);
             let exports_key = ctx.key("exports");
             let module_obj = ctx.new_object_with(&[(exports_key, exports_obj)]);
-            let mut call_args = Vec::with_capacity(3 + globals_snapshot.len());
-            call_args.push(req);
-            call_args.push(module_obj);
-            call_args.push(exports_obj);
-            for (_, handle) in &globals_snapshot {
-                call_args.push(ctx.get_val(*handle));
-            }
-            let returned = ctx.call_fn_val(factory, Val::UNDEFINED, &call_args)?;
+            let returned =
+                ctx.call_fn_val(factory, Val::UNDEFINED, &[req, module_obj, exports_obj])?;
             let result = if !returned.is_undefined() {
                 returned
             } else {
@@ -204,23 +187,6 @@ fn eval_json(ctx: &mut HostCtx<'_>, json_text: &str, path: &str) -> Result<Val, 
         let msg = ctx.format_val(e);
         ctx.error(&format!("{path}: {msg}"))
     })
-}
-
-/// Wraps a module body with extra host global parameter names on line 1 so line numbers match.
-fn wrap_with_globals(source: &str, globals: &[&str]) -> String {
-    let mut out = String::with_capacity(source.len() + 64 + globals.len() * 12);
-    out.push_str("return (function(require, module, exports");
-    for name in globals {
-        out.push_str(", ");
-        out.push_str(name);
-    }
-    out.push_str(") {");
-    out.push_str(source);
-    out.push_str(
-        "
-});",
-    );
-    out
 }
 
 fn parent_dir(path: &str) -> &str {

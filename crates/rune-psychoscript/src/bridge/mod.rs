@@ -1,20 +1,72 @@
-//! Safe (`#![forbid(unsafe_code)]`) adapter over upstream `psychoscript::Session<'a>` and
+//! Safe (`#![forbid(unsafe_code)]`) adapter over native `psychoscript::LiveSession` and
 //! `psychoscript::HostCtx<'a>`, providing copyable lifetime-free [`Val`] / [`Key`] / [`ValHandle`]
-//! / [`FnHandle`] handles, thread-local non-`Send` host closures, and single-entry [`Session::with_ctx`].
+//! / [`FnHandle`] handles, GC-reclaimed single-thread host closures, and zero-trampoline
+//! [`Session::with_ctx`].
 
 mod ctx;
 mod raw;
-mod store;
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub use ctx::HostCtx;
-pub use store::Key;
+use raw::RawCtx;
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Hard upper bound on host-interned static property keys so unbounded dynamic keys can never leak.
+const MAX_INTERNED_KEYS: usize = 4096;
+
+/// Interned JS property key (`Copy`, lock-free `&'static str` access).
+///
+/// Only host-known static property names should be interned via [`Key::intern`]. Dynamic or
+/// untrusted JS object keys should use `obj_get_str` / `obj_set_str` or [`Key::lookup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Key(&'static str);
+
+fn keys() -> &'static RwLock<FxHashSet<&'static str>> {
+    static KEYS: OnceLock<RwLock<FxHashSet<&'static str>>> = OnceLock::new();
+    KEYS.get_or_init(|| RwLock::new(FxHashSet::default()))
+}
+
+impl Key {
+    /// Interns a host-known property `name` and returns its compact [`Key`].
+    pub fn intern(name: &str) -> Self {
+        if let Ok(read) = keys().read()
+            && let Some(&existing) = read.get(name)
+        {
+            return Key(existing);
+        }
+        let mut write = keys().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = write.get(name) {
+            return Key(existing);
+        }
+        debug_assert!(
+            write.len() < MAX_INTERNED_KEYS,
+            "Key::intern exceeded {MAX_INTERNED_KEYS} keys (avoid interning dynamic keys; last: {name:?})"
+        );
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        write.insert(leaked);
+        Key(leaked)
+    }
+
+    /// Read-only lookup for an already-interned [`Key`] without ever allocating or leaking.
+    #[inline]
+    pub fn lookup(name: &str) -> Option<Self> {
+        let read = keys().read().ok()?;
+        read.get(name).copied().map(Key)
+    }
+
+    /// Returns the static string name for this key without locking.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
 
 /// Classification of a heap-backed [`Val::Slot`] captured at intern time (O(1) tag check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,31 +237,33 @@ impl From<usize> for Val {
     }
 }
 
-/// A GC-rooted handle to any JS value pinned in a [`Session`]'s private pin map.
+/// A GC-rooted handle to any JS value pinned in a [`Session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValHandle {
     pub(crate) vm_id: u64,
-    pub(crate) pin_id: u64,
+    pub(crate) root: Option<psychoscript::Root>,
 }
 
 impl ValHandle {
+    /// Underlying native [`psychoscript::Root`], if this handle pinned a live value.
     #[inline]
-    pub const fn raw(self) -> u64 {
-        self.pin_id
+    pub const fn root(self) -> Option<psychoscript::Root> {
+        self.root
     }
 }
 
-/// A GC-rooted handle to a callable JS function pinned in a [`Session`]'s private pin map.
+/// A GC-rooted handle to a callable JS function pinned in a [`Session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FnHandle {
     pub(crate) vm_id: u64,
-    pub(crate) pin_id: u64,
+    pub(crate) root: psychoscript::Root,
 }
 
 impl FnHandle {
+    /// Underlying native [`psychoscript::Root`].
     #[inline]
-    pub const fn raw(self) -> u64 {
-        self.pin_id
+    pub const fn root(self) -> psychoscript::Root {
+        self.root
     }
 }
 
@@ -247,94 +301,128 @@ impl<'a> DirectArgs<'a> {
     }
 }
 
-/// A long-lived PsychoScript VM session with per-VM thread-local closure & user-data storage.
+pub(crate) type UserDataTable = RefCell<FxHashMap<TypeId, Box<dyn Any>>>;
+
+/// Per-session typed user-data map stored inside `LiveSession`'s native thread-local store.
+#[derive(Default)]
+pub(crate) struct UserDataMap(pub(crate) UserDataTable);
+
+/// Bootstrap-captured `JSON.parse` function root, immune to script tampering with global `JSON`.
+pub(crate) struct JsonParseRoot(pub(crate) psychoscript::Root);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LimitsKey {
+    timeout_ms: Option<u64>,
+    max_output_bytes: Option<usize>,
+    max_heap_bytes: Option<u64>,
+    max_value_depth: Option<usize>,
+    max_source_bytes: Option<usize>,
+    slice_ms: Option<u64>,
+    clock_thread_cpu: bool,
+}
+
+impl From<psychoscript::Limits> for LimitsKey {
+    fn from(l: psychoscript::Limits) -> Self {
+        LimitsKey {
+            timeout_ms: l.timeout_ms,
+            max_output_bytes: l.max_output_bytes,
+            max_heap_bytes: l.max_heap_bytes,
+            max_value_depth: l.max_value_depth,
+            max_source_bytes: l.max_source_bytes,
+            slice_ms: l.slice_ms,
+            clock_thread_cpu: l.clock == psychoscript::Clock::ThreadCpu,
+        }
+    }
+}
+
+fn cached_runtime(limits: psychoscript::Limits) -> psychoscript::Runtime {
+    static CACHE: OnceLock<Mutex<FxHashMap<LimitsKey, psychoscript::Runtime>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    let key = LimitsKey::from(limits);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rt) = map.get(&key) {
+        return rt.clone();
+    }
+    let rt = psychoscript::Runtime::make().limits(limits);
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(key, rt.clone());
+    rt
+}
+
+fn empty_program_code() -> psychoscript::Code<'static> {
+    const BOOT: &str = "return undefined;";
+    static COMPILED: OnceLock<Option<psychoscript::Compiled>> = OnceLock::new();
+    match COMPILED
+        .get_or_init(|| psychoscript::Runtime::make().compile(BOOT).ok())
+        .as_ref()
+    {
+        Some(c) => psychoscript::Code::Compiled(c),
+        None => psychoscript::Code::Source(BOOT),
+    }
+}
+
+/// A long-lived single-thread PsychoScript VM session over native [`psychoscript::LiveSession`].
 pub struct Session {
-    inner: psychoscript::Session,
+    inner: psychoscript::LiveSession,
     vm_id: u64,
     unhandled: Vec<String>,
-    fatal: bool,
 }
 
 impl Session {
-    /// Starts a fresh session with `limits`, reusing a cached `&'static psychoscript::Runtime`
-    /// and precompiled bridge prelude.
+    /// Starts a fresh live session with `limits`, reusing a cached [`psychoscript::Runtime`].
     pub fn start(limits: psychoscript::Limits) -> Result<Self, psychoscript::Diagnostic> {
         let vm_id = NEXT_VM_ID.fetch_add(1, Ordering::Relaxed);
-        let secret = store::register_vm(vm_id);
-        let rt = store::cached_runtime(limits);
+        let rt = cached_runtime(limits);
         let opts = psychoscript::ProgramOptions::new().run_id(vm_id.to_string());
-        let (mut inner, outcome) = {
-            let _active = store::enter_active_vm(vm_id);
-            rt.session(store::bridge_prelude_code(), &opts)
-        };
-        if let Err(diag) = outcome.result {
-            store::unregister_vm(vm_id);
-            return Err(diag);
+        let mut inner = rt.live_session(empty_program_code(), &opts)?;
+        inner.set_data(UserDataMap::default());
+        // Capture the original `JSON.parse` before any user code can mutate `JSON`.
+        let json_parse_root = inner.enter(|raw| {
+            let json = raw.get_global("JSON").ok()?;
+            let parse = raw.get(json, "parse").ok()?;
+            raw.root(parse)
+        })?;
+        if let Some(root) = json_parse_root {
+            inner.set_data(JsonParseRoot(root));
         }
-        let init_outcome = {
-            let _active = store::enter_active_vm(vm_id);
-            inner.call("__init", &[psychoscript::Data::from(secret)])
-        };
-        if let Err(diag) = init_outcome.result {
-            store::unregister_vm(vm_id);
-            return Err(diag);
-        }
+        let _ = inner.take_logs();
         Ok(Session {
             inner,
             vm_id,
             unhandled: Vec::new(),
-            fatal: false,
         })
     }
 
     /// Unique identifier for this VM session.
+    #[inline]
     pub fn vm_id(&self) -> u64 {
         self.vm_id
     }
 
-    /// Whether a fatal runtime limit (timeout/memory/internal error) has ended this session.
+    /// Whether a fatal runtime limit (timeout/slice/memory/internal error) has ended this session.
+    #[inline]
     pub fn is_fatal(&self) -> bool {
-        self.fatal
+        self.inner.is_fatal()
     }
 
-    /// Enters the session synchronously on the calling thread and runs `f` with a live [`HostCtx`].
+    /// Enters the session directly on the calling thread with zero JS trampoline overhead.
     ///
-    /// Microtasks spawned during `f` are drained before returning, unhandled rejections are
-    /// recorded for [`Session::take_unhandled_rejections`], and idle GC runs automatically.
-    pub fn with_ctx<R: 'static>(
+    /// Microtasks spawned during `f` are drained before returning, idle GC runs automatically,
+    /// and buffered VM logs are drained so they never accumulate across frames.
+    pub fn with_ctx<R>(
         &mut self,
-        f: impl FnOnce(&mut HostCtx<'_>) -> R + 'static,
+        f: impl FnOnce(&mut HostCtx<'_>) -> R,
     ) -> Result<R, psychoscript::Diagnostic> {
-        let slot: Rc<RefCell<Option<R>>> = Rc::new(RefCell::new(None));
-        let out = slot.clone();
-        let _guard = store::push_enter(
-            self.vm_id,
-            Box::new(move |ctx| {
-                *out.borrow_mut() = Some(f(ctx));
-            }),
-        );
-        let outcome = {
-            let _active = store::enter_active_vm(self.vm_id);
-            self.inner.call("__enter", &[])
-        };
-        drop(_guard);
-        for w in &outcome.warnings {
-            self.unhandled.push(w.message_lossy());
-        }
-        if let Err(diag) = outcome.result {
-            if is_fatal_diag(&diag) {
-                self.fatal = true;
-            }
-            return Err(diag);
-        }
-        slot.borrow_mut()
-            .take()
-            .ok_or_else(|| psychoscript::Diagnostic {
-                kind: psychoscript::DiagnosticKind::ExecutionFailure,
-                message: "session entry did not invoke host callback".into(),
-                location: None,
-                suggestions: Vec::new(),
-            })
+        let vm_id = self.vm_id;
+        let res = self.inner.enter(|inner| {
+            let mut raw = RawCtx::new(inner, vm_id);
+            let mut ctx = HostCtx::new(&mut raw, vm_id);
+            f(&mut ctx)
+        });
+        let _ = self.inner.take_logs();
+        res
     }
 
     /// Evaluates a precompiled [`psychoscript::CompiledModule`] directly in this session.
@@ -342,87 +430,78 @@ impl Session {
         &mut self,
         module: &psychoscript::CompiledModule,
     ) -> psychoscript::Outcome {
-        let outcome = {
-            let _active = store::enter_active_vm(self.vm_id);
-            self.inner.eval_compiled(module)
-        };
+        let outcome = self.inner.eval_compiled(module);
         for w in &outcome.warnings {
             self.unhandled.push(w.message_lossy());
         }
+        let _ = self.inner.take_logs();
         outcome
     }
 
     /// Compiles and evaluates a named module directly in this session.
     pub fn eval_module(&mut self, source: &str, name: &str) -> psychoscript::Outcome {
-        let outcome = {
-            let _active = store::enter_active_vm(self.vm_id);
-            self.inner.eval_module(source, name)
-        };
+        let outcome = self.inner.eval_module(source, name);
         for w in &outcome.warnings {
             self.unhandled.push(w.message_lossy());
         }
+        let _ = self.inner.take_logs();
         outcome
     }
 
-    /// Releases a batch of pinned slot ids in chunked single-array session calls.
-    /// Returns the number of leading ids successfully released.
-    pub fn unpin_slots(&mut self, ids: &[u64]) -> usize {
-        if ids.is_empty() || self.fatal {
-            return 0;
+    /// Releases a slice of native [`psychoscript::Root`] handles in O(1) per root without entering JS.
+    #[inline]
+    pub fn unpin_roots(&mut self, roots: &[psychoscript::Root]) {
+        if !roots.is_empty() {
+            self.inner.unroot(roots);
         }
-        let _active = store::enter_active_vm(self.vm_id);
-        let mut released = 0;
-        for chunk in ids.chunks(256) {
-            let arr = psychoscript::Data::from(psychoscript::Json::Array(
-                chunk
-                    .iter()
-                    .map(|&id| psychoscript::Json::from(id))
-                    .collect(),
-            ));
-            let outcome = self.inner.call("__unpin", &[arr]);
-            if let Err(diag) = outcome.result {
-                if is_fatal_diag(&diag) {
-                    self.fatal = true;
-                }
-                break;
-            }
-            released += chunk.len();
-        }
-        released
-    }
-
-    /// Releases a single pinned slot id.
-    pub fn unpin_slot(&mut self, pin_id: u64) {
-        self.unpin_slots(&[pin_id]);
     }
 
     /// Releases a pinned [`ValHandle`].
+    #[inline]
     pub fn unpin_val(&mut self, h: ValHandle) {
-        if h.vm_id == self.vm_id {
-            self.unpin_slot(h.pin_id);
+        if h.vm_id == self.vm_id
+            && let Some(root) = h.root
+        {
+            self.inner.unroot(&[root]);
         }
     }
 
     /// Releases a pinned [`FnHandle`].
+    #[inline]
     pub fn unpin_fn(&mut self, h: FnHandle) {
         if h.vm_id == self.vm_id {
-            self.unpin_slot(h.pin_id);
+            self.inner.unroot(&[h.root]);
         }
     }
 
     /// Stores typed per-VM host state without entering JS.
     pub fn set_user_data<T: Any + 'static>(&self, data: T) {
-        store::set_user_data(self.vm_id, data);
+        let old = self
+            .inner
+            .with_data::<UserDataMap, _>(|m| {
+                m.0.borrow_mut().insert(TypeId::of::<T>(), Box::new(data))
+            })
+            .flatten();
+        drop(old);
     }
 
     /// Clones typed per-VM host state without entering JS.
     pub fn get_user_data<T: Any + Clone + 'static>(&self) -> Option<T> {
-        store::get_user_data(self.vm_id)
+        self.inner.with_data::<UserDataMap, _>(|m| {
+            m.0.borrow()
+                .get(&TypeId::of::<T>())
+                .and_then(|b| b.downcast_ref::<T>())
+                .cloned()
+        })?
     }
 
     /// Borrows typed per-VM host state immutably without entering JS.
     pub fn with_user_data<T: Any + 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        store::with_user_data(self.vm_id, f)
+        self.inner.with_data::<UserDataMap, _>(|m| {
+            let map = m.0.borrow();
+            let item = map.get(&TypeId::of::<T>())?.downcast_ref::<T>()?;
+            Some(f(item))
+        })?
     }
 
     /// Borrows typed per-VM host state mutably without entering JS.
@@ -430,74 +509,60 @@ impl Session {
         &self,
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
-        store::with_user_data_mut(self.vm_id, f)
+        self.inner.with_data::<UserDataMap, _>(|m| {
+            let mut map = m.0.borrow_mut();
+            let item = map.get_mut(&TypeId::of::<T>())?.downcast_mut::<T>()?;
+            Some(f(item))
+        })?
     }
 
-    /// Returns unhandled promise rejections collected since the last call.
+    /// Drains unhandled promise rejections collected since the last call (and any buffered VM logs).
     pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.unhandled)
+        let _ = self.inner.take_logs();
+        let mut out = std::mem::take(&mut self.unhandled);
+        out.extend(self.inner.take_unhandled_rejections());
+        out
     }
 
-    /// Microtasks are drained automatically by `psychoscript::Session::call`.
+    /// Microtasks are drained automatically by [`Session::with_ctx`].
     #[inline]
     pub fn has_pending_jobs(&self) -> bool {
         false
     }
 
-    /// Microtasks are drained automatically by `psychoscript::Session::call`.
+    /// Drains any pending microtask jobs directly without entering JS.
     #[inline]
     pub fn drain_jobs(&mut self) -> Result<(), psychoscript::Diagnostic> {
-        if self.fatal {
+        if self.inner.is_fatal() {
             return Ok(());
         }
-        let outcome = {
-            let _active = store::enter_active_vm(self.vm_id);
-            self.inner.call("__drain", &[])
-        };
-        for w in &outcome.warnings {
-            self.unhandled.push(w.message_lossy());
-        }
-        if let Err(diag) = outcome.result {
-            if is_fatal_diag(&diag) {
-                self.fatal = true;
-            }
-            return Err(diag);
-        }
-        Ok(())
+        let res = self.inner.enter(|_| ());
+        let _ = self.inner.take_logs();
+        res
     }
 
-    /// Slice limits are configured on the runtime and reset per call by `drive_session`.
+    /// Slice limits are configured on the runtime and reset per entry by [`psychoscript::LiveSession::enter`].
     #[inline]
     pub fn arm_slice(&mut self, _limit_ms: u64) {}
 
     #[inline]
     pub fn disarm_slice(&mut self) {}
 
-    /// Idle GC runs automatically after every session call.
+    /// Runs one bounded incremental GC step when due.
     #[inline]
-    pub fn gc_step(&mut self) {}
+    pub fn gc_step(&mut self) {
+        self.inner.gc_step();
+    }
 
+    /// Runs a full garbage collection cycle, reclaiming unreachable JS values and local closures.
     #[inline]
-    pub fn collect_garbage(&mut self) {}
+    pub fn collect_garbage(&mut self) {
+        self.inner.collect_garbage();
+    }
 
+    /// Returns the live reachable heap bytes of this session.
     #[inline]
     pub fn memory_bytes(&self) -> usize {
-        0
+        self.inner.heap_bytes()
     }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        store::unregister_vm(self.vm_id);
-    }
-}
-
-fn is_fatal_diag(diag: &psychoscript::Diagnostic) -> bool {
-    matches!(
-        diag.kind,
-        psychoscript::DiagnosticKind::TimeoutExceeded
-            | psychoscript::DiagnosticKind::SliceExceeded
-            | psychoscript::DiagnosticKind::MemoryLimitExceeded
-            | psychoscript::DiagnosticKind::ExecutionFailure
-    )
 }
