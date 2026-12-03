@@ -436,17 +436,31 @@ fn a_refused_worker_leaves_the_request_for_the_next_submit() {
 #[derive(Debug)]
 struct PanicKey {
     pass: u32,
+    arm_clones: bool,
     deadly: bool,
     /// Shared by a key and its clones, so this test's panics never meet another run's.
     panicked: Arc<AtomicBool>,
 }
 
 impl PanicKey {
-    fn new(pass: u32) -> Self { PanicKey { pass, deadly: false, panicked: Arc::new(AtomicBool::new(false)) } }
+    fn new(pass: u32) -> Self {
+        PanicKey { pass, arm_clones: true, deadly: false, panicked: Arc::new(AtomicBool::new(false)) }
+    }
+
+    fn benign(pass: u32) -> Self {
+        PanicKey { pass, arm_clones: false, deadly: false, panicked: Arc::new(AtomicBool::new(false)) }
+    }
 }
 
 impl Clone for PanicKey {
-    fn clone(&self) -> Self { PanicKey { pass: self.pass, deadly: true, panicked: self.panicked.clone() } }
+    fn clone(&self) -> Self {
+        PanicKey {
+            pass: self.pass,
+            arm_clones: self.arm_clones,
+            deadly: self.arm_clones,
+            panicked: self.panicked.clone(),
+        }
+    }
 }
 
 impl PartialEq for PanicKey {
@@ -466,20 +480,97 @@ fn a_panicking_key_drop_leaves_the_slot_usable() {
     // Hold the first worker's key until after the replacement below has panicked: otherwise the
     // worker may drop it first and the main thread's drop sees the panic flag already set.
     let (open, held) = mpsc::channel::<()>();
-    search.request_if_changed(&PanicKey::new(1), move |_key| { held.recv().ok(); 1 });
+    search.request_if_changed(&PanicKey::new(1), move |key| { held.recv().ok(); drop(key); 1 });
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // Replacing the stored key drops its clone, which panics.
-        search.request_if_changed(&PanicKey::new(0), |_| 2);
+        // Replacing the stored key drops its clone, which panics. The replacement key itself is
+        // benign so `search.cancel()` below cannot race with the worker to drop a second deadly
+        // clone outside `catch_unwind`.
+        search.request_if_changed(&PanicKey::benign(0), |_| 2);
     }));
     drop(open);
     assert!(panicked.is_err(), "the key's own panic propagates");
-    // Every later call recovers the poisoned slot instead of panicking with PoisonError.
+    // Every later call leaves the slot usable without poisoning or stranding new requests.
     search.is_pending();
     search.take();
     search.cancel();
     assert!(!search.is_pending());
     search.request((), |_| 3);
+    eventually("later request settles", || !search.is_pending());
+    assert_eq!(search.take(), Some(3));
     search.cancel();
+}
+
+#[test]
+fn cancel_and_drop_release_slot_lock_before_dropping_panicking_key() {
+    struct ProbeKey {
+        inner: std::sync::Weak<Inner<u32>>,
+        unlocked: Arc<AtomicBool>,
+        deadly: bool,
+        panicked: Arc<AtomicBool>,
+    }
+    impl Clone for ProbeKey {
+        fn clone(&self) -> Self {
+            ProbeKey {
+                inner: self.inner.clone(),
+                unlocked: self.unlocked.clone(),
+                deadly: true,
+                panicked: self.panicked.clone(),
+            }
+        }
+    }
+    impl PartialEq for ProbeKey {
+        fn eq(&self, _: &Self) -> bool { false }
+    }
+    impl Drop for ProbeKey {
+        fn drop(&mut self) {
+            if self.deadly && !self.panicked.swap(true, Ordering::SeqCst) {
+                let is_unlocked = self
+                    .inner
+                    .upgrade()
+                    .is_none_or(|inner| inner.slot.try_lock().is_ok());
+                self.unlocked.store(is_unlocked, Ordering::SeqCst);
+                panic!("probe key drop");
+            }
+        }
+    }
+
+    let (search, _) = latest::<u32>();
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let key = ProbeKey {
+        inner: Arc::downgrade(&search.inner),
+        unlocked: unlocked.clone(),
+        deadly: false,
+        panicked: Arc::new(AtomicBool::new(false)),
+    };
+    let (open, wait) = gate();
+    search.request_if_changed(&key, move |k| { wait(); drop(k); 1 });
+    open.wait_started();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search.cancel()));
+    open.open();
+    assert!(panicked.is_err(), "key drop panic propagates from cancel");
+    assert!(unlocked.load(Ordering::SeqCst), "key must drop outside the slot lock");
+    assert!(!search.inner.slot.is_poisoned(), "slot lock must not be poisoned");
+    assert!(!search.is_pending(), "cancel must still settle the pending request");
+
+    // Same guarantee on Drop: waker and request are cleared before the key drops.
+    let inner = search.inner.clone();
+    let drop_unlocked = Arc::new(AtomicBool::new(false));
+    let drop_key = ProbeKey {
+        inner: Arc::downgrade(&inner),
+        unlocked: drop_unlocked.clone(),
+        deadly: false,
+        panicked: Arc::new(AtomicBool::new(false)),
+    };
+    let (open_drop, wait_drop) = gate();
+    search.request_if_changed(&drop_key, move |k| { wait_drop(); drop(k); 2 });
+    open_drop.wait_started();
+    let drop_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(search)));
+    open_drop.open();
+    assert!(drop_panicked.is_err(), "key drop panic propagates from Latest::drop");
+    assert!(drop_unlocked.load(Ordering::SeqCst), "key must drop outside the slot lock on Drop");
+    let slot = inner.slot.lock().expect("slot lock must not be poisoned on Drop");
+    assert!(slot.waker.is_none(), "waker must be cleared before dropping a panicking key");
+    assert!(matches!(slot.request, Request::Settled(None)), "request must be settled on Drop");
 }
 
 #[test]
