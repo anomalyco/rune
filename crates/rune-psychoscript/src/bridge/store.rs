@@ -340,6 +340,9 @@ pub(crate) fn cached_runtime(limits: psychoscript::Limits) -> psychoscript::Runt
                 ("console", psychoscript::HostValue::Object(Vec::new())),
             ]
         });
+    if map.len() >= 64 {
+        map.clear();
+    }
     map.insert(key, rt.clone());
     rt
 }
@@ -405,12 +408,25 @@ fn host_trampoline<'a>(
     let Some(func) = get_local_fn(vm_id, fn_id) else {
         return Err(inner.error("host function belongs to a closed VM"));
     };
+    let args_arr = args.get(4);
+    let raw_len = inner
+        .get(args_arr, "length")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map_or(0, |n| (n as usize).min(65_536));
+    let mut inner_args = Vec::with_capacity(raw_len.min(64));
+    for i in 0..raw_len {
+        let item = inner
+            .get_index(args_arr, i as u32)
+            .unwrap_or_else(|_| psychoscript::Val::undefined());
+        inner_args.push(item);
+    }
     let mut raw = RawCtx::new(inner, vm_id, helpers);
     let this_val = raw.intern(this_inner);
-    let arg_count = args.len().saturating_sub(4);
-    let mut arg_vals = Vec::with_capacity(arg_count);
-    for i in 0..arg_count {
-        arg_vals.push(raw.intern(args.get(4 + i)));
+    let mut arg_vals = Vec::with_capacity(inner_args.len());
+    for item in inner_args {
+        arg_vals.push(raw.intern(item));
     }
     let result = {
         let mut ctx = HostCtx::new(&mut raw, vm_id);

@@ -132,3 +132,185 @@ module.exports = {
         rt.state.log()
     );
 }
+
+/// Cancelling a multi-`await` async loop (`while (true) { await task.wait(0.01); ticks += 1; }`)
+/// stops it after the active `await` and leaves zero parked timers behind.
+#[test]
+fn task_cancel_stops_multi_await_async_loop() {
+    let src = r#"
+let ticks = 0;
+let handle = null;
+module.exports = {
+    start() {
+        handle = task.spawn(async () => {
+            while (true) {
+                await task.wait(0.1);
+                ticks += 1;
+            }
+        });
+    },
+    stop() {
+        task.cancel(handle);
+    },
+    ticks() {
+        return ticks;
+    },
+};
+"#;
+    let script = Script::new("cancel_multi_await", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("start", []).expect("start");
+    rt.frame(0.15);
+    rt.frame(0.15);
+    let before = rt
+        .state
+        .query("ticks", [])
+        .expect("ticks")
+        .as_i64()
+        .expect("i64");
+    assert_eq!(before, 2, "expected 2 ticks before cancel");
+
+    rt.state.call("stop", []).expect("stop");
+    assert_eq!(
+        heap_stats(&rt.state).1,
+        0,
+        "cancel must remove the active timer"
+    );
+    for _ in 0..10 {
+        rt.frame(0.02);
+    }
+    let after = rt
+        .state
+        .query("ticks", [])
+        .expect("ticks")
+        .as_i64()
+        .expect("i64");
+    assert_eq!(
+        after, before,
+        "cancelled multi-await task must never tick again"
+    );
+}
+
+/// Cancelling a task awaiting `Signal.Wait()` unsubscribes it so firing the signal never resumes it.
+#[test]
+fn task_cancel_unsubscribes_signal_waiter() {
+    let src = r#"
+const sig = require("@rune/signal").new();
+let resumed = 0;
+let handle = null;
+module.exports = {
+    start() {
+        handle = task.spawn(async () => {
+            await sig.Wait();
+            resumed += 1;
+        });
+    },
+    stop() {
+        task.cancel(handle);
+    },
+    fire() {
+        sig.Fire("ping");
+    },
+    resumed() {
+        return resumed;
+    },
+};
+"#;
+    let script = Script::new("cancel_signal_wait", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    script.call("start", []).expect("start");
+    script.call("stop", []).expect("stop");
+    script.call("fire", []).expect("fire");
+    assert_eq!(
+        script.query("resumed", []).expect("resumed").as_i64(),
+        Some(0),
+        "cancelled Signal.Wait() task must not resume when signal fires"
+    );
+}
+
+/// Async task errors preserve their `file:line:col` stack trace in the script log.
+#[test]
+fn async_task_error_preserves_stack_trace() {
+    let src = r#"
+function boom() {
+    throw new Error("kaboom");
+}
+module.exports = {
+    go() {
+        task.spawn(async () => {
+            await task.wait(0.1);
+            boom();
+        });
+    },
+};
+"#;
+    let script = Script::new("task_stack", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("go", []).expect("go");
+    rt.frame(0.2);
+    let logs = rt.state.log();
+    assert!(
+        logs.iter()
+            .any(|l| l.message.contains("kaboom") && l.message.contains("init.js:")),
+        "expected stack trace naming init.js:<line> in logs, got {logs:?}"
+    );
+}
+
+/// Top-level and `loadHotState` `task.defer` callbacks drain during startup and hot reload.
+#[test]
+fn top_level_and_hot_reload_task_defer_drains() {
+    let src = r#"
+let topRan = 0;
+let hotRan = 0;
+task.defer(() => { topRan += 1; });
+module.exports = {
+    state() {
+        return { topRan, hotRan };
+    },
+    saveHotState() {
+        return { ok: true };
+    },
+    loadHotState() {
+        task.defer(() => { hotRan += 1; });
+    },
+};
+"#;
+    let script = Script::new("top_defer", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let s0 = script.query("state", []).expect("s0");
+    assert_eq!(
+        s0.get("topRan").as_i64(),
+        Some(1),
+        "top-level task.defer must drain"
+    );
+    assert_eq!(s0.get("hotRan").as_i64(), Some(0));
+
+    script.reload(Sources::single(src)).expect("reload");
+    let s1 = script.query("state", []).expect("s1");
+    assert_eq!(
+        s1.get("topRan").as_i64(),
+        Some(1),
+        "reloaded top-level task.defer must drain"
+    );
+    assert_eq!(
+        s1.get("hotRan").as_i64(),
+        Some(1),
+        "loadHotState task.defer must drain"
+    );
+}

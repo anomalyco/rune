@@ -161,3 +161,49 @@ fn nested_object_props_read_up_to_the_depth_limit_without_overflowing_the_stack(
     assert_eq!(tree.get("a").get("b").get("c").as_str(), Some("leaf"));
     assert_eq!(tree.get("n").as_i64(), Some(2));
 }
+
+#[test]
+fn cyclic_object_and_array_assignments_fail_cleanly_without_panicking() {
+    for setup in ["const t = {}; t.a = t;", "const t = []; t[0] = t;"] {
+        let src = format!(
+            "const ui = require(\"@rune/ui\");\n{setup}\nmodule.exports = {{ render() {{ return ui.box({{}}); }} }};"
+        );
+        let script = Script::new("cyclic_reject", Sources::single(src.as_str()));
+        let err = script.error().expect("cyclic assignment must error");
+        assert!(
+            err.message.contains("circular"),
+            "expected circular TypeError for `{setup}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn host_node_skips_null_or_undefined_optional_props_before_children() {
+    let seen = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let seen_in = seen.clone();
+    let node = HostNode::new("wrap", move |args| {
+        seen_in.borrow_mut().push(args.children.len());
+        Ok(rune::col().children(std::mem::take(&mut args.children)))
+    });
+    let src = r#"
+const ui = require("@rune/ui");
+module.exports = {
+    render() {
+        return ui.col({}, [
+            ui.wrap(null, [ui.text("a")]),
+            ui.wrap(undefined, undefined, [ui.text("b"), ui.text("c")]),
+            ui.wrap({ key: "k" }, null, [ui.text("d")]),
+        ]);
+    },
+};
+"#;
+    let script = Script::with_options(
+        "host_null_props",
+        Sources::single(src),
+        ScriptOptions::new().node(node),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let _ = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "logs: {:?}", script.log());
+    assert_eq!(*seen.borrow(), vec![1, 2, 1]);
+}

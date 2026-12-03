@@ -1,19 +1,36 @@
 // Runs once in every VM before user code executes.
-// Installs global `task`, `console`, and returns helpers for signals and async Promises.
+// Captures JS intrinsics at bootstrap, installs global `task` and `console`, and returns helpers
+// for signals and async Promises.
 return (function(host) {
+  const PromiseCtor = Promise;
+  const TypeErrorCtor = TypeError;
+  const call = Function.prototype.call;
+  const bind = Function.prototype.bind;
+  const fnApply = bind.call(call, Function.prototype.apply);
+  const arrIndexOf = bind.call(call, Array.prototype.indexOf);
+  const arrSplice = bind.call(call, Array.prototype.splice);
+  const arrPush = bind.call(call, Array.prototype.push);
+  const arrSlice = bind.call(call, Array.prototype.slice);
+  const promiseThen = bind.call(call, PromiseCtor.prototype.then);
+  const resolvedPromise = PromiseCtor.resolve();
+
   function reportTaskError(err) {
-    let msg;
-    if (err && typeof err === "object" && typeof err.message === "string") {
-      msg = err.name ? (err.name + ": " + err.message) : err.message;
-    } else {
-      msg = String(err);
+    if (err && typeof err === "object") {
+      if (typeof err.stack === "string" && err.stack.length > 0) {
+        host.reportError(err.stack);
+        return;
+      }
+      if (typeof err.message === "string") {
+        host.reportError(err.name ? (err.name + ": " + err.message) : err.message);
+        return;
+      }
     }
-    host.reportError(msg);
+    host.reportError(err);
   }
 
   function runCatching(fn, args) {
     try {
-      const res = fn(...args);
+      const res = fnApply(fn, undefined, args);
       if (res && typeof res === "object" && typeof res.then === "function") {
         res.then(undefined, reportTaskError);
       }
@@ -26,9 +43,23 @@ return (function(host) {
 
   let activeSpawn = null;
 
-  function removeId(list, id) {
-    const idx = list.indexOf(id);
-    if (idx >= 0) list.splice(idx, 1);
+  function removeItem(list, item) {
+    const idx = arrIndexOf(list, item);
+    if (idx >= 0) arrSplice(list, idx, 1);
+  }
+
+  // Propagates `owner` across `await` boundaries via ECMA-262 FIFO microtask ordering:
+  // the microtask queued before `settle(val)` restores `activeSpawn = owner` for the resumed
+  // `async` body, and the one queued after resets it to `null`.
+  function settleForOwner(owner, settle, val) {
+    if (owner) {
+      if (owner.cancelled) return;
+      promiseThen(resolvedPromise, function() { activeSpawn = owner; });
+      settle(val);
+      promiseThen(resolvedPromise, function() { activeSpawn = null; });
+    } else {
+      settle(val);
+    }
   }
 
   function makeTaskHandle(id, state) {
@@ -42,6 +73,10 @@ return (function(host) {
           host.cancel(state.pending[i]);
         }
         state.pending.length = 0;
+        for (let i = 0; i < state.waiters.length; i++) {
+          state.waiters[i].remove();
+        }
+        state.waiters.length = 0;
       },
       get cancelled() {
         return state.cancelled;
@@ -52,9 +87,9 @@ return (function(host) {
   const task = {
     spawn(fn, ...args) {
       if (typeof fn !== "function") {
-        throw new TypeError("task.spawn needs a function");
+        throw new TypeErrorCtor("task.spawn needs a function");
       }
-      const state = { cancelled: false, pending: [] };
+      const state = { cancelled: false, pending: [], waiters: [] };
       const prev = activeSpawn;
       activeSpawn = state;
       let res;
@@ -64,20 +99,23 @@ return (function(host) {
         activeSpawn = prev;
       }
       if (res && typeof res === "object" && typeof res.then === "function") {
-        const finish = function() { state.pending.length = 0; };
+        const finish = function() {
+          state.pending.length = 0;
+          state.waiters.length = 0;
+        };
         res.then(finish, finish);
       }
       return makeTaskHandle(0, state);
     },
     defer(fn, ...args) {
       if (typeof fn !== "function") {
-        throw new TypeError("task.defer needs a function");
+        throw new TypeErrorCtor("task.defer needs a function");
       }
-      const state = { cancelled: false, pending: [] };
+      const state = { cancelled: false, pending: [], waiters: [] };
       const parent = activeSpawn;
       let id = 0;
       id = host.defer(function() {
-        if (parent) removeId(parent.pending, id);
+        if (parent) removeItem(parent.pending, id);
         if (state.cancelled || (parent && parent.cancelled)) return;
         const prev = activeSpawn;
         activeSpawn = state;
@@ -91,21 +129,21 @@ return (function(host) {
         if (parent.cancelled) {
           host.cancel(id);
         } else {
-          parent.pending.push(id);
+          arrPush(parent.pending, id);
         }
       }
       return makeTaskHandle(id, state);
     },
     delay(seconds, fn, ...args) {
       if (typeof fn !== "function") {
-        throw new TypeError("task.delay needs a function");
+        throw new TypeErrorCtor("task.delay needs a function");
       }
       const s = typeof seconds === "number" && seconds > 0 ? seconds : 0;
-      const state = { cancelled: false, pending: [] };
+      const state = { cancelled: false, pending: [], waiters: [] };
       const parent = activeSpawn;
       let id = 0;
       id = host.delay(s, function() {
-        if (parent) removeId(parent.pending, id);
+        if (parent) removeItem(parent.pending, id);
         if (state.cancelled || (parent && parent.cancelled)) return;
         const prev = activeSpawn;
         activeSpawn = state;
@@ -119,7 +157,7 @@ return (function(host) {
         if (parent.cancelled) {
           host.cancel(id);
         } else {
-          parent.pending.push(id);
+          arrPush(parent.pending, id);
         }
       }
       return makeTaskHandle(id, state);
@@ -127,20 +165,21 @@ return (function(host) {
     wait(seconds) {
       const s = typeof seconds === "number" && seconds > 0 ? seconds : 0;
       const owner = activeSpawn;
-      return new Promise(function(resolve) {
+      return new PromiseCtor(function(resolve) {
+        if (owner && owner.cancelled) return;
         let id = 0;
         id = host.wait(s, function(elapsed) {
           if (owner) {
-            removeId(owner.pending, id);
+            removeItem(owner.pending, id);
             if (owner.cancelled) return;
           }
-          resolve(elapsed);
+          settleForOwner(owner, resolve, elapsed);
         });
         if (owner) {
           if (owner.cancelled) {
             host.cancel(id);
           } else {
-            owner.pending.push(id);
+            arrPush(owner.pending, id);
           }
         }
       });
@@ -165,7 +204,7 @@ return (function(host) {
 
     function addConn(fn, once) {
       if (typeof fn !== "function") {
-        throw new TypeError("Connect and Once need a function");
+        throw new TypeErrorCtor("Connect and Once need a function");
       }
       let connected = true;
       const entry = { fn, once, isConnected: () => connected, disconnect: null };
@@ -174,19 +213,18 @@ return (function(host) {
         Disconnect() {
           if (!connected) return;
           connected = false;
-          const i = list.indexOf(entry);
-          if (i >= 0) list.splice(i, 1);
+          removeItem(list, entry);
         },
       };
       entry.disconnect = conn.Disconnect;
-      list.push(entry);
+      arrPush(list, entry);
       return conn;
     }
 
     function fire(...args) {
       version += 1;
       if (list.length > 0) {
-        const snap = list.slice();
+        const snap = arrSlice(list);
         for (let i = 0; i < snap.length; i++) {
           const e = snap[i];
           if (e.isConnected()) {
@@ -198,8 +236,14 @@ return (function(host) {
       if (waiting.length > 0) {
         const w = waiting;
         waiting = [];
+        const payload = args.length <= 1 ? args[0] : args;
         for (let i = 0; i < w.length; i++) {
-          w[i](args.length <= 1 ? args[0] : args);
+          const waiter = w[i];
+          if (waiter.owner) {
+            removeItem(waiter.owner.waiters, waiter);
+            if (waiter.owner.cancelled) continue;
+          }
+          settleForOwner(waiter.owner, waiter.resolve, payload);
         }
       }
     }
@@ -208,8 +252,20 @@ return (function(host) {
       Connect(fn) { return addConn(fn, false); },
       Once(fn) { return addConn(fn, true); },
       Wait() {
-        return new Promise(function(resolve) {
-          waiting.push(resolve);
+        const owner = activeSpawn;
+        return new PromiseCtor(function(resolve) {
+          if (owner && owner.cancelled) return;
+          const waiter = {
+            resolve,
+            owner,
+            remove() {
+              removeItem(waiting, waiter);
+            },
+          };
+          arrPush(waiting, waiter);
+          if (owner) {
+            arrPush(owner.waiters, waiter);
+          }
         });
       },
     };
@@ -220,11 +276,16 @@ return (function(host) {
     return { signal: sig, fire };
   }
 
-  function makeAsync(submit, name) {
+  function makeAsync(submit) {
     return function(...args) {
-      return new Promise(function(resolve, reject) {
+      const owner = activeSpawn;
+      return new PromiseCtor(function(resolve, reject) {
         try {
-          submit(resolve, reject, args);
+          submit(
+            function(val) { settleForOwner(owner, resolve, val); },
+            function(err) { settleForOwner(owner, reject, err); },
+            args,
+          );
         } catch (err) {
           reject(err);
         }

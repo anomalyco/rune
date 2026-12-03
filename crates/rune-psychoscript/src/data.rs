@@ -180,7 +180,7 @@ fn from_val_inner(ctx: &HostCtx<'_>, v: Val, depth: usize, budget: &mut usize) -
         return Data::Nil;
     }
     if let Some(len) = ctx.array_len(v) {
-        let mut items = Vec::with_capacity(len.min(*budget));
+        let mut items = Vec::with_capacity(len.min(*budget).min(1024));
         for i in 0..len {
             if *budget == 0 {
                 break;

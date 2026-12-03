@@ -55,7 +55,7 @@ module.exports = {
 | `script.reload(sources)`, `script.watch(dir)` | Hot reload: the new VM gets `loadHotState(saveHotState())`. A compile or start error keeps the running VM. |
 | `script.fire(name, data)`, `script.call(name, data)`, `script.query(name, data)` | Fires a host signal; runs an export as a task; calls an export and returns its result. |
 | `Host::signal`, `Host::script_signal`, `Host::async_function`, `Host::register_module`, `Host::global` | What `ScriptOptions::setup` binds. An async function returns a JS `Promise` settled by a `Completer` from any thread; `spawn_blocking` runs work off the UI thread. |
-| `script.error()`, `script.log()`, `script.metrics()`, `script.memory()` | Why it stopped, recent `console` / error lines, VM entries and time, heap bytes. |
+| `script.error()`, `script.log()`, `script.metrics()`, `script.memory()` | Why it stopped, recent `console` / error lines, VM entries and time, and heap bytes (`0` until PsychoScript exposes live heap stats). |
 | `Data`, `Data::decode` (`serde` feature) | Plain values across the VM boundary. Whole numbers are `Data::Integer` and decode into `i64` fields on every target. |
 
 ## In JavaScript

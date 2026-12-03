@@ -232,8 +232,8 @@ pub(crate) fn build_host_bridge(
             _ => crate::LogLevel::Info,
         };
         let arr = args.get(1);
-        let len = ctx.array_len(arr).unwrap_or(0);
-        let mut parts = Vec::with_capacity(len);
+        let len = ctx.array_len(arr).unwrap_or(0).min(10_000);
+        let mut parts = Vec::with_capacity(len.min(1024));
         for i in 0..len {
             let v = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
             parts.push(ctx.format_val(v));
@@ -389,9 +389,7 @@ pub(crate) fn drain_defers(session: &mut Session, limit_ms: u64) -> usize {
 }
 
 pub(crate) fn drain_microtasks(session: &mut Session) {
-    if session.has_pending_jobs()
-        && let Err(diag) = session.drain_jobs()
-    {
+    if let Err(diag) = session.drain_jobs() {
         record_err(session, ScriptError::from(diag));
     }
     let rejections = session.take_unhandled_rejections();

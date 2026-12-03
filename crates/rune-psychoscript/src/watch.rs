@@ -1,5 +1,5 @@
-//! [`Script::watch`]: watches `.js`, `.toml`, `.json`, and `.svg` files under a plugin folder
-//! on a background thread and swaps the VM cleanly on the next [`Script::poll`].
+//! [`Script::watch`]: watches `.js` and `.json` files under a script folder on a background
+//! thread and swaps the VM cleanly on the next [`Script::poll`].
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

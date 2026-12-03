@@ -225,25 +225,30 @@ fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<
     let is_el = |ctx: &HostCtx<'_>, v: Val| unwrap_handle(ctx, el_handle_key, v).is_some();
     let is_plain_props = |ctx: &HostCtx<'_>, v: Val| is_props_obj(ctx, v) && !is_el(ctx, v);
 
-    let a_first = args.get(first);
-    let props_val = is_plain_props(ctx, a_first).then_some(a_first);
-    let over_val = if props_val.is_some() && is_plain_props(ctx, args.get(first + 1)) {
-        Some(args.get(first + 1))
-    } else {
-        None
-    };
-    let next = if over_val.is_some() {
-        first + 2
-    } else if props_val.is_some() {
-        first + 1
-    } else {
-        first
-    };
-    let a_next = args.get(next);
-    let children_val = if ctx.is_array(a_next) || is_el(ctx, a_next) {
-        Some(a_next)
-    } else {
-        None
+    let a0 = args.get(first);
+    let a1 = args.get(first + 1);
+    let a2 = args.get(first + 2);
+    let is_ch = |ctx: &HostCtx<'_>, v: Val| ctx.is_array(v) || is_el(ctx, v);
+    let (props_val, over_val, children_val) = match (
+        is_plain_props(ctx, a0),
+        is_plain_props(ctx, a1),
+        is_ch(ctx, a0),
+        is_ch(ctx, a1),
+        is_ch(ctx, a2),
+    ) {
+        (true, true, _, _, true) => (Some(a0), Some(a1), Some(a2)),
+        (true, false, _, false, true) if a1.is_nullish() => (Some(a0), None, Some(a2)),
+        (true, true, _, _, false) => (Some(a0), Some(a1), None),
+        (true, false, _, true, _) => (Some(a0), None, Some(a1)),
+        (true, false, _, false, _) => (Some(a0), None, None),
+        (false, true, _, _, true) if a0.is_nullish() => (Some(a1), None, Some(a2)),
+        (false, true, _, _, false) if a0.is_nullish() => (Some(a1), None, None),
+        (false, _, true, _, _) => (None, None, Some(a0)),
+        (false, _, false, true, _) if a0.is_nullish() => (None, None, Some(a1)),
+        (false, false, false, false, true) if a0.is_nullish() && a1.is_nullish() => {
+            (None, None, Some(a2))
+        }
+        _ => (None, None, None),
     };
 
     let built = (|| -> Result<(u64, Key), String> {

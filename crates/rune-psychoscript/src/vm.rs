@@ -3,7 +3,6 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use psychoscript::{Clock, Limits};
@@ -11,7 +10,7 @@ use rustc_hash::FxHashMap;
 
 use crate::bridge::{FnHandle, HostCtx, Session, Val, ValHandle};
 use crate::error::{JsError, JsResult};
-use crate::handle::{GarbageQueue, JsFn, JsObj, PinOwner};
+use crate::handle::{GarbageQueue, JsObj, PinOwner};
 use crate::require::ModuleLoader;
 use crate::sources::Compiled;
 use crate::task::{self, Sched};
@@ -23,8 +22,6 @@ use crate::workers::Shared;
 use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
 
 const PRELUDE: &str = include_str!("prelude.js");
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn prelude_module() -> Result<&'static psychoscript::CompiledModule, ScriptError> {
     static COMPILED: OnceLock<Result<psychoscript::CompiledModule, String>> = OnceLock::new();
@@ -55,6 +52,7 @@ pub struct Host<'a> {
     ctx: HostCtx<'a>,
     shared: &'a Arc<Shared>,
     modules: &'a Rc<RefCell<FxHashMap<String, ValHandle>>>,
+    globals: &'a Rc<RefCell<Vec<(String, ValHandle)>>>,
     signals: &'a Rc<RefCell<FxHashMap<String, FnHandle>>>,
     prelude_signal: FnHandle,
     prelude_script_signal: FnHandle,
@@ -67,7 +65,7 @@ impl<'a> Host<'a> {
         &mut self.ctx
     }
 
-    /// Registers a module so `require(name)` returns `value` (e.g. `"@app/plugin"`, `"@app/sessions"`).
+    /// Registers a module so `require(name)` returns `value` (e.g. `"@app/host"`, `"@app/state"`).
     pub fn register_module(&mut self, name: &str, value: Val) {
         let handle = self.ctx.pin_val(value);
         if let Some(old) = self.modules.borrow_mut().insert(name.to_owned(), handle) {
@@ -81,9 +79,20 @@ impl<'a> Host<'a> {
         Some(self.ctx.get_val(h))
     }
 
-    /// Sets a global variable in this VM.
+    /// Sets a global variable visible to every module loaded in this VM.
     pub fn global(&mut self, name: &str, value: Val) {
         self.ctx.set_global(name, value);
+        if is_valid_global_param(name) {
+            let handle = self.ctx.pin_val(value);
+            let mut list = self.globals.borrow_mut();
+            if let Some((_, existing)) = list.iter_mut().find(|(n, _)| n == name) {
+                let old = std::mem::replace(existing, handle);
+                drop(list);
+                self.ctx.unpin_val(old);
+            } else {
+                list.push((name.to_owned(), handle));
+            }
+        }
     }
 
     /// Creates a host `Signal` (`Connect`, `Once`, `Wait`) fired via [`Script::fire`](crate::Script::fire).
@@ -134,8 +143,8 @@ impl<'a> Host<'a> {
                 return Err(ctx.type_error("async submit missing reject"));
             };
             let arr = args.get(2);
-            let len = ctx.array_len(arr).unwrap_or(0);
-            let mut user_args = Vec::with_capacity(len);
+            let len = ctx.array_len(arr).unwrap_or(0).min(10_000);
+            let mut user_args = Vec::with_capacity(len.min(1024));
             for i in 0..len {
                 user_args.push(ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED));
             }
@@ -153,11 +162,10 @@ impl<'a> Host<'a> {
             }
             Ok(Val::UNDEFINED)
         });
-        let name_val = self.ctx.new_str(name);
         let async_fn = self.ctx.get_fn(self.prelude_async);
         let wrapped = self
             .ctx
-            .call_fn_val(async_fn, Val::UNDEFINED, &[submit, name_val])
+            .call_fn_val(async_fn, Val::UNDEFINED, &[submit])
             .map_err(|e| JsError::runtime(self.ctx.format_val(e)))?;
         Ok(wrapped)
     }
@@ -180,6 +188,7 @@ pub(crate) struct Base {
     keys: Rc<PropKeys>,
     garbage: GarbageQueue,
     modules: Rc<RefCell<FxHashMap<String, ValHandle>>>,
+    globals: Rc<RefCell<Vec<(String, ValHandle)>>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     run_task: FnHandle,
 }
@@ -194,7 +203,7 @@ impl Base {
         })
         .map_err(ScriptError::from)?;
 
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let id = session.vm_id();
         let garbage: GarbageQueue = Rc::default();
         session.set_user_data(PinOwner {
             vm_id: id,
@@ -204,9 +213,11 @@ impl Base {
 
         let prelude_mod = prelude_module()?;
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
+        let globals: Rc<RefCell<Vec<(String, ValHandle)>>> = Rc::default();
         let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
 
         let modules_in = modules.clone();
+        let globals_in = globals.clone();
         let signals_in = signals.clone();
         let shared = setup.shared;
         let nodes = setup.nodes;
@@ -284,6 +295,7 @@ impl Base {
                             ctx: ctx.reborrow(),
                             shared: &shared,
                             modules: &modules_in,
+                            globals: &globals_in,
                             signals: &signals_in,
                             prelude_signal: sig_fn,
                             prelude_script_signal: script_sig_fn,
@@ -304,6 +316,7 @@ impl Base {
             keys,
             garbage,
             modules,
+            globals,
             signals,
             run_task,
         })
@@ -323,11 +336,12 @@ impl Vm {
             keys,
             garbage,
             modules,
+            globals,
             signals,
             run_task,
         } = base;
         session.with_user_data_mut::<Sched, _>(|s| s.set_clock(clock));
-        let loader = ModuleLoader::new(compiled.clone(), modules);
+        let loader = ModuleLoader::new(compiled.clone(), modules, globals);
         let loader_in = loader.clone();
         let entry = compiled.entry.clone();
         session
@@ -401,7 +415,12 @@ impl Vm {
     pub(crate) fn collect_pins(&self, session: &mut Session) {
         let slots = std::mem::take(&mut *self.garbage.borrow_mut());
         if !slots.is_empty() {
-            session.unpin_slots(&slots);
+            let released = session.unpin_slots(&slots);
+            if released < slots.len() && !session.is_fatal() {
+                self.garbage
+                    .borrow_mut()
+                    .extend_from_slice(&slots[released..]);
+            }
         }
     }
 
@@ -443,12 +462,69 @@ impl Vm {
             .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
         Ok(())
     }
+}
 
-    #[allow(dead_code)]
-    pub(crate) fn pin_fn_in_ctx(&self, ctx: &mut HostCtx<'_>, v: Val) -> Option<JsFn> {
-        let h = ctx.pin_fn(v)?;
-        Some(JsFn::from_pinned(h, self.id, Rc::downgrade(&self.garbage)))
+fn is_valid_global_param(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
     }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$') {
+        return false;
+    }
+    !matches!(
+        name,
+        "require"
+            | "module"
+            | "exports"
+            | "task"
+            | "console"
+            | "arguments"
+            | "eval"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "let"
+            | "static"
+            | "await"
+    )
 }
 
 pub(crate) fn export_fn_in_ctx(
@@ -461,3 +537,7 @@ pub(crate) fn export_fn_in_ctx(
     let v = ctx.obj_get(mod_val, k)?;
     ctx.is_fn(v).then_some(v)
 }
+
+#[cfg(test)]
+#[path = "vm_tests.rs"]
+mod tests;

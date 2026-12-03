@@ -288,6 +288,16 @@ fn gradient_loop_bounce_and_hover_seconds_reject_bad_values() {
         ("bounce", "\"yes\""),
         ("hoverTransition", "-1"),
         ("hoverTransition", "61"),
+        ("weight", "0"),
+        ("weight", "-100"),
+        ("weight", "NaN"),
+        ("origin", "[0.5, 0.5]"),
+        ("offset", "[1, 2]"),
+        ("pin", "[0, 0, 0, 0]"),
+        ("pressOffset", "[0, 2]"),
+        ("w", "NaN"),
+        ("h", "Infinity"),
+        ("pad", "NaN"),
     ] {
         let src = format!(
             "const ui = require(\"@rune/ui\");\nmodule.exports = {{ render() {{ return ui.box({{ {prop}: {expr} }}); }} }};"

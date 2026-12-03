@@ -50,7 +50,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         let (mut render_val, mut row_key_val, mut visible_val, mut scroll_val) =
             (None, None, None, None);
         let (mut gap, mut own) = (0.0f32, true);
-        let mut row_versions: Option<Vec<u64>> = None;
+        let mut row_versions_val: Option<Val> = None;
         let mut scroll_to_index: Option<Option<i64>> = None;
         let mut err: Option<String> = None;
 
@@ -75,12 +75,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
                         estimate = n as f32;
                     }
                 }
-                (Some(Atom::RowVersions), _) if ctx.is_array(val) => {
-                    match read_versions(ctx, val) {
-                        Ok(vs) => row_versions = Some(vs),
-                        Err(e) => err = Some(e),
-                    }
-                }
+                (Some(Atom::RowVersions), _) if ctx.is_array(val) => row_versions_val = Some(val),
                 (Some(Atom::RowVersions), Value::Nil) => {}
                 (Some(Atom::Version), _) => match version_hash(ctx, val) {
                     Ok(h) => version = Some(h),
@@ -155,6 +150,10 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
             return Err(e);
         }
 
+        let row_versions = match row_versions_val {
+            Some(arr) => Some(read_versions(ctx, arr, count)?),
+            None => None,
+        };
         let render = render_val
             .and_then(|v| env.reference(ctx, v))
             .ok_or("ui.virtualList needs renderRow")?;
@@ -172,7 +171,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         if let Some(script) = env.script.upgrade() {
             match scroll_to_index {
                 Some(Some(raw)) if raw >= 0 && count > 0 => {
-                    let idx = (raw as usize).min(count - 1);
+                    let idx = usize::try_from(raw).unwrap_or(usize::MAX).min(count - 1);
                     if script.should_scroll_to(&key, idx) {
                         let resolved_row_key = match row_key_val {
                             Some(f) => {
@@ -237,9 +236,16 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
     Ok(wrap_handle(ctx, handle_key, handle))
 }
 
-fn read_versions(ctx: &HostCtx<'_>, arr: Val) -> Result<Vec<u64>, String> {
-    let len = ctx.array_len(arr).unwrap_or(0);
-    let mut out = Vec::with_capacity(len);
+fn read_versions(ctx: &HostCtx<'_>, arr: Val, count: usize) -> Result<Vec<u64>, String> {
+    const MAX_VERSIONS: usize = 1_000_000;
+    let raw_len = ctx.array_len(arr).unwrap_or(0);
+    if raw_len > MAX_VERSIONS {
+        return Err(format!(
+            "ui.virtualList rowVersions length must be 0..={MAX_VERSIONS}, got {raw_len}"
+        ));
+    }
+    let len = raw_len.min(count);
+    let mut out = Vec::with_capacity(len.min(1024));
     for i in 0..len {
         let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
         let h =

@@ -283,42 +283,33 @@ impl Props {
         }
         let owned = read(ctx, raw);
         let v = owned.as_ref();
-        match (atom, v) {
-            (
-                Atom::Corners
-                | Atom::Pin
-                | Atom::Origin
-                | Atom::Offset
-                | Atom::PressOffset
-                | Atom::Gradient,
-                Value::Nil,
-            ) => return Ok(()),
-            (Atom::Corners, _) if ctx.is_array(raw) => {
-                let r = numbers::<4>(ctx, raw, &[]);
+        match atom {
+            Atom::Corners if ctx.is_array(raw) => {
+                let r = numbers::<4>(ctx, raw, &[])?;
                 self.corners = Some(r.map(|n| n.unwrap_or(0.0)));
                 return Ok(());
             }
-            (Atom::Pin, _) if ctx.is_object(raw) => {
-                let [l, t, r, b] = numbers::<4>(ctx, raw, &env.keys.pin_sides);
+            Atom::Pin if ctx.is_plain_object(raw) => {
+                let [l, t, r, b] = numbers::<4>(ctx, raw, &env.keys.pin_sides)?;
                 e.set_pin(l, t, r, b);
                 return Ok(());
             }
-            (Atom::Origin, _) if ctx.is_object(raw) => {
+            Atom::Origin if ctx.is_plain_object(raw) => {
                 let [x, y] = xy_pair(ctx, raw, "origin", env.keys.xy, [0.5, 0.5])?;
                 with(e, |e| e.origin(x, y));
                 return Ok(());
             }
-            (Atom::Offset, _) if ctx.is_object(raw) => {
+            Atom::Offset if ctx.is_plain_object(raw) => {
                 let [x, y] = xy_pair(ctx, raw, "offset", env.keys.xy, [0.0, 0.0])?;
                 with(e, |e| e.offset(x, y));
                 return Ok(());
             }
-            (Atom::PressOffset, _) if ctx.is_object(raw) => {
+            Atom::PressOffset if ctx.is_plain_object(raw) => {
                 let [x, y] = xy_pair(ctx, raw, "pressOffset", env.keys.xy, [0.0, 0.0])?;
                 with(e, |e| e.press_offset(x, y));
                 return Ok(());
             }
-            (Atom::Gradient, _) if ctx.is_array(raw) => {
+            Atom::Gradient if ctx.is_array(raw) => {
                 return self
                     .gradient
                     .get_or_insert_default()
@@ -338,10 +329,7 @@ impl Props {
         is_text: bool,
     ) -> Result<(), String> {
         let pname = NAMES[atom as usize].0;
-        let num = |v: Value<'_>| match v {
-            Value::Num(n) => Ok(n as f32),
-            other => Err(format!("{pname} must be a number, got {}", name(other))),
-        };
+        let num = |v: Value<'_>| finite(pname, v);
         let flag = |v: Value<'_>| match v {
             Value::Bool(b) => Ok(b),
             Value::Nil => Ok(false),

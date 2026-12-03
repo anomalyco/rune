@@ -21,36 +21,7 @@ use crate::vm::{Base, Setup, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
 use crate::{Data, ErrorKind, ScriptError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogLevel {
-    Info,
-    Warn,
-    Error,
-}
-
-#[derive(Clone, Debug)]
-pub struct LogLine {
-    pub level: LogLevel,
-    pub message: String,
-}
-
-/// Execution and profiling counters for a [`Script`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Metrics {
-    pub vm_calls: u64,
-    pub vm_time: Duration,
-    pub renders: u64,
-    pub rows: u64,
-    pub reloads: u64,
-    pub last_reload: Option<Reload>,
-}
-
-/// Timing breakdown of a hot reload.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Reload {
-    pub compile: Duration,
-    pub swap: Duration,
-}
+pub use crate::options::{LogLevel, LogLine, Metrics, Reload};
 
 /// A hosted PsychoScript VM. Keep it in window/app state and call [`Script::poll`] and [`Script::view`].
 pub struct Script {
@@ -292,7 +263,7 @@ impl Script {
         }
     }
 
-    /// Reachable heap bytes held by the VM.
+    /// Reachable heap bytes held by the VM (currently `0` until PsychoScript exposes live heap stats).
     pub fn memory(&self) -> usize {
         self.inner.vm().map_or(0, |vm| {
             vm.session.try_borrow().map_or(0, |s| s.memory_bytes())
@@ -308,20 +279,20 @@ impl Script {
         self.inner.sources.borrow().clone()
     }
 
-    /// Runs `f` with the live PsychoScript [`Session`].
+    /// Runs `f` with the live PsychoScript [`Session`], or returns `None` if not running or re-entered.
     pub fn with_session<R>(&self, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
         let vm = self.inner.vm()?;
-        let mut session = vm.session.borrow_mut();
+        let mut session = vm.session.try_borrow_mut().ok()?;
         Some(f(&mut session))
     }
 
-    /// Runs `f` with a borrowed [`HostCtx`] of the live VM.
+    /// Runs `f` with a borrowed [`HostCtx`] of the live VM, or returns `None` if not running or re-entered.
     pub fn with_ctx<R: 'static>(
         &self,
         f: impl FnOnce(&mut HostCtx<'_>) -> R + 'static,
     ) -> Option<R> {
         let vm = self.inner.vm()?;
-        let mut session = vm.session.borrow_mut();
+        let mut session = vm.session.try_borrow_mut().ok()?;
         session.with_ctx(f).ok()
     }
 
@@ -438,7 +409,13 @@ impl Inner {
         let sched = session.with_user_data_mut::<Sched, _>(|s| {
             let errors = std::mem::take(&mut s.errors);
             let deadline = s.next_deadline();
-            (errors, deadline, s.wait_for(deadline), s.take_changed())
+            (
+                errors,
+                deadline,
+                s.wait_for(deadline),
+                s.has_defers(),
+                s.take_changed(),
+            )
         });
         drop(session);
         for msg in rejections {
@@ -447,21 +424,33 @@ impl Inner {
                 &format!("Unhandled promise rejection: {msg}"),
             );
         }
-        let Some((errors, deadline, wait, changed)) = sched else {
+        let Some((errors, deadline, wait, has_defers, changed)) = sched else {
             return;
         };
         for e in errors {
             self.log(LogLevel::Error, &e.message);
         }
-        self.deadline.set(deadline.unwrap_or(f64::INFINITY));
-        match (tx, wait) {
-            (Some(tx), Some(wait)) => {
-                if let Ok(wait) = Duration::try_from_secs_f64(wait) {
-                    tx.wake_after(wait);
-                }
+        self.deadline.set(if has_defers {
+            self.clock.get()
+        } else {
+            deadline.unwrap_or(f64::INFINITY)
+        });
+        if has_defers {
+            self.shared.mark();
+            match tx {
+                Some(tx) => tx.wake_after(Duration::ZERO),
+                None => self.shared.wake(),
             }
-            (None, Some(_)) if changed => self.shared.wake(),
-            _ => {}
+        } else {
+            match (tx, wait) {
+                (Some(tx), Some(wait)) => {
+                    if let Ok(wait) = Duration::try_from_secs_f64(wait) {
+                        tx.wake_after(wait);
+                    }
+                }
+                (None, Some(_)) if changed => self.shared.wake(),
+                _ => {}
+            }
         }
     }
 
@@ -752,6 +741,8 @@ impl Inner {
             })?;
         }
 
+        let limit_ms = self.limit_ms();
+        self.timed(&vm, |_, session| task::drain_defers(session, limit_ms));
         *self.vm.borrow_mut() = Some(vm);
         *self.failed.borrow_mut() = None;
         self.warned.borrow_mut().clear();

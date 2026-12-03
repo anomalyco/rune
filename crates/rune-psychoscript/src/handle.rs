@@ -187,17 +187,6 @@ impl JsFn {
         })
     }
 
-    pub(crate) fn from_pinned(
-        handle: FnHandle,
-        vm_id: u64,
-        garbage: Weak<RefCell<Vec<u64>>>,
-    ) -> Self {
-        JsFn {
-            handle,
-            guard: PinGuard::new(handle.raw(), vm_id, garbage),
-        }
-    }
-
     /// The VM id this function belongs to.
     pub fn vm_id(&self) -> u64 {
         self.guard.vm_id()

@@ -299,12 +299,19 @@ impl<'a> HostCtx<'a> {
         }
     }
 
+    /// Parses `text` with the bootstrap-captured `JSON.parse`, immune to global tampering.
+    pub fn parse_json(&mut self, text: &str) -> Result<Val, Val> {
+        self.raw.borrow_mut().parse_json(text)
+    }
+
     pub fn array_for_each(&self, a: Val, mut f: impl FnMut(usize, Val)) {
+        const MAX_ITER: usize = 100_000;
         let Some(len) = self.array_len(a) else {
             return;
         };
-        let mut items = Vec::with_capacity(len);
-        for i in 0..len {
+        let count = len.min(MAX_ITER);
+        let mut items = Vec::with_capacity(count.min(1024));
+        for i in 0..count {
             items.push(self.array_get(a, i).unwrap_or(Val::Undefined));
         }
         for (i, item) in items.into_iter().enumerate() {

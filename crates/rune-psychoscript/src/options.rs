@@ -8,7 +8,38 @@ use crate::bridge::{HostCtx, Val};
 use rune::{Shadow, TextStyle, Tx};
 
 use crate::error::JsResult;
-use crate::script::LogLevel;
+/// Severity of a log entry recorded by a [`Script`](crate::Script).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// One log entry recorded by a [`Script`](crate::Script).
+#[derive(Clone, Debug)]
+pub struct LogLine {
+    pub level: LogLevel,
+    pub message: String,
+}
+
+/// Execution and profiling counters for a [`Script`](crate::Script).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Metrics {
+    pub vm_calls: u64,
+    pub vm_time: Duration,
+    pub renders: u64,
+    pub rows: u64,
+    pub reloads: u64,
+    pub last_reload: Option<Reload>,
+}
+
+/// Timing breakdown of a hot reload.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reload {
+    pub compile: Duration,
+    pub swap: Duration,
+}
 use crate::ui::host::HostNode;
 use crate::ui::{Palette, default_palette};
 use crate::vm::Host;

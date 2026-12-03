@@ -56,7 +56,13 @@ pub(crate) fn read_segments(
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
     let mut links = Vec::new();
+    const MAX_SEGMENTS: usize = 100_000;
     let len = ctx.array_len(arr).unwrap_or(0);
+    if len > MAX_SEGMENTS {
+        return Err(format!(
+            "ui.rich: too many segments ({len}; max {MAX_SEGMENTS})"
+        ));
+    }
     for i in 0..len {
         let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
         if item.is_nullish() || item.as_bool() == Some(false) {

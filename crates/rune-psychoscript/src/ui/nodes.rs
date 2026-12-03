@@ -238,7 +238,6 @@ fn build(
         };
         let template = layers
             .style
-            .filter(|&s| ctx.obj_is_frozen(s))
             .and_then(|s| ctx.obj_id(s).map(|id| (id, kind)));
         let reused = template.and_then(|key| {
             env.templates
@@ -495,7 +494,14 @@ impl<'a, 'ctx> Children<'a, 'ctx> {
         env: &'a Env,
         failed: &'a mut Option<String>,
     ) -> Self {
-        let len = ctx.array_len(arr).unwrap_or(0);
+        const MAX_CHILDREN: usize = 1_000_000;
+        let raw_len = ctx.array_len(arr).unwrap_or(0);
+        let len = if raw_len > MAX_CHILDREN {
+            *failed = Some(format!("too many children ({raw_len}; max {MAX_CHILDREN})"));
+            0
+        } else {
+            raw_len
+        };
         Children {
             ctx,
             arr,

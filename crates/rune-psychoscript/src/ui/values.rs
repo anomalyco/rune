@@ -70,7 +70,8 @@ pub(crate) enum Size {
 /// Parses `w` / `h`: points, `"full"`, or a non-negative percentage string like `"40%"`.
 pub(crate) fn parse_size(prop: &str, v: Value<'_>) -> Result<Size, String> {
     match v {
-        Value::Num(n) => Ok(Size::Points(n as f32)),
+        Value::Num(n) if n.is_finite() => Ok(Size::Points(n as f32)),
+        Value::Num(n) => Err(format!("{prop} must be a finite number, got {n}")),
         Value::Str("full") => Ok(Size::Full),
         Value::Str(s) => {
             if let Some(pct) = s.strip_suffix('%')
@@ -143,23 +144,32 @@ pub(crate) fn pos_int(prop: &str, v: Value<'_>) -> Result<usize, String> {
     }
 }
 
-/// Reads `N` numbers from a JS array (`keys` empty) or object by pre-interned keys.
+/// Reads `N` finite numbers from a JS array (`keys` empty) or object by pre-interned keys.
 pub(crate) fn numbers<const N: usize>(
     ctx: &HostCtx<'_>,
     val: Val,
     keys: &[Key],
-) -> [Option<f32>; N] {
+) -> Result<[Option<f32>; N], String> {
     let mut out = [None; N];
     for (i, slot) in out.iter_mut().enumerate() {
         let item = match keys.get(i) {
             Some(&k) => ctx.obj_get(val, k),
             None => ctx.array_get(val, i),
         };
-        if let Some(n) = item.and_then(Val::as_f64) {
-            *slot = Some(n as f32);
+        if let Some(v) = item.filter(|v| !v.is_nullish()) {
+            match v.as_f64() {
+                Some(n) if n.is_finite() => *slot = Some(n as f32),
+                Some(n) => return Err(format!("expected a finite number, got {n}")),
+                None => {
+                    return Err(format!(
+                        "expected a finite number, got {}",
+                        ctx.type_name(v)
+                    ));
+                }
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Reads an `{ x, y }` object, falling back to `default` for nullish axes.
@@ -232,17 +242,16 @@ pub(crate) fn name(v: Value<'_>) -> &'static str {
     }
 }
 
-/// Formats a JS number cleanly (`3`, not `3.0`).
-/// Parses a font weight name (`"regular"`..`"bold"`) or finite numeric weight.
+/// Parses a font weight name (`"regular"`..`"bold"`) or positive finite numeric weight.
 pub(crate) fn weight(weights: [f32; 4], v: Value<'_>) -> Result<f32, String> {
     match v {
         Value::Str("regular") => Ok(weights[0]),
         Value::Str("medium") => Ok(weights[1]),
         Value::Str("semibold") => Ok(weights[2]),
         Value::Str("bold") => Ok(weights[3]),
-        Value::Num(n) if n.is_finite() => Ok(n as f32),
+        Value::Num(n) if n.is_finite() && n > 0.0 => Ok(n as f32),
         other => Err(format!(
-            "weight must be regular, medium, semibold or bold, got {}",
+            "weight must be regular, medium, semibold, bold, or a positive number, got {}",
             name(other)
         )),
     }

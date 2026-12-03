@@ -26,6 +26,7 @@ struct HelperCache<'a> {
     wrap: Option<psychoscript::Val<'a>>,
     bytes: Option<psychoscript::Val<'a>>,
     format: Option<psychoscript::Val<'a>>,
+    parse_json: Option<psychoscript::Val<'a>>,
     frozen_id: Option<psychoscript::Val<'a>>,
     is_frozen: Option<psychoscript::Val<'a>>,
     set_global: Option<psychoscript::Val<'a>>,
@@ -130,6 +131,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
             "wrap" => &mut self.helpers.wrap,
             "bytes" => &mut self.helpers.bytes,
             "format" => &mut self.helpers.format,
+            "parseJson" => &mut self.helpers.parse_json,
             "frozenId" => &mut self.helpers.frozen_id,
             "isFrozen" => &mut self.helpers.is_frozen,
             "setGlobal" => &mut self.helpers.set_global,
@@ -168,6 +170,7 @@ pub(crate) trait RawHost {
     fn text(&self, v: Val) -> Option<String>;
     fn bytes_copy(&self, v: Val) -> Option<Vec<u8>>;
     fn format_obj(&mut self, v: Val) -> String;
+    fn parse_json(&mut self, text: &str) -> Result<Val, Val>;
     fn new_str(&mut self, s: &str) -> Val;
     fn new_object(&mut self) -> Val;
     fn new_array(&mut self) -> Val;
@@ -218,6 +221,22 @@ impl RawHost for RawCtx<'_, '_> {
             return s.into_owned();
         }
         self.inner.type_of(iv).to_owned()
+    }
+
+    fn parse_json(&mut self, text: &str) -> Result<Val, Val> {
+        let Some(f) = self.helper("parseJson") else {
+            return Err(self.error("JSON.parse unavailable"));
+        };
+        let text_val = self.inner.string(text);
+        match self.inner.call(f, self.helpers_obj, &[text_val]) {
+            Ok(v) => Ok(self.intern(v)),
+            Err(e) => {
+                if e.is_undefined() {
+                    self.fatal_hit = true;
+                }
+                Err(self.intern(e))
+            }
+        }
     }
 
     fn new_str(&mut self, s: &str) -> Val {
@@ -310,7 +329,7 @@ impl RawHost for RawCtx<'_, '_> {
     fn array_len(&mut self, a: Val) -> Option<usize> {
         let ia = self.to_inner(a);
         let len = self.inner.get(ia, "length").ok()?.as_f64()?;
-        (len.is_finite() && len >= 0.0).then_some(len as usize)
+        (len.is_finite() && len >= 0.0 && len <= u32::MAX as f64).then_some(len as usize)
     }
 
     fn array_get(&mut self, a: Val, index: usize) -> Option<Val> {

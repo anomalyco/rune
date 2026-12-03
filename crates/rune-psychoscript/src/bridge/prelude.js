@@ -1,43 +1,65 @@
 // Internal bridge prelude running once per PsychoScript Session.
-// Keeps the per-VM secret token, pin storage, and helpers private inside this closure
-// (unreachable from plugin code) while wiring host-global `task` and `console` objects.
+// Captures all JS intrinsics at bootstrap and keeps the per-VM secret token, pin table,
+// and helpers private inside this closure (unreachable from and tamper-proof against plugin code).
 void task;
 void console;
 
+const runeHost = __rune_host;
+const runeEnter = __rune_enter;
+const hostTask = task;
+const hostConsole = console;
+
+const createObj = Object.create;
+const isFrozenObj = Object.isFrozen;
+const assignObj = Object.assign;
+const freezeObj = Object.freeze;
+const jsonStringify = JSON.stringify;
+const jsonParse = JSON.parse;
+const Uint8ArrayCtor = Uint8Array;
+const ErrorCtor = Error;
+const StringCtor = String;
+const PromiseCtor = Promise;
+const call = Function.prototype.call;
+const bind = Function.prototype.bind;
+const wmGet = bind.call(call, WeakMap.prototype.get);
+const wmSet = bind.call(call, WeakMap.prototype.set);
+const promiseThen = bind.call(call, PromiseCtor.prototype.then);
+const resolvedPromise = PromiseCtor.resolve();
+
 let secret = null;
 let initialized = false;
-const pins = new Map();
+const pins = createObj(null);
 let nextPin = 1;
 const frozenIds = new WeakMap();
 let nextFrozenId = 1;
-const globals = new Map();
+const globals = createObj(null);
 
 function pin(v) {
   const id = nextPin++;
-  pins.set(id, v);
+  pins[id] = v;
   return id;
 }
 
 function get(id) {
-  return pins.get(id);
+  return pins[id];
 }
 
 function unpin(id) {
-  pins.delete(id);
+  delete pins[id];
 }
 
 function wrap(fnId) {
   return function (...args) {
-    return __rune_host(secret, fnId, this, helpers, ...args);
+    return runeHost(secret, fnId, this, helpers, args);
   };
 }
 
 function bytes(len) {
-  return new Uint8Array(len);
+  return new Uint8ArrayCtor(len);
 }
 
 function format(v) {
-  if (v instanceof Error) {
+  if (v instanceof ErrorCtor) {
     return v.stack || (v.name ? v.name + ": " + v.message : v.message) || "Error";
   }
   if (typeof v === "string") return v;
@@ -45,36 +67,40 @@ function format(v) {
   if (v === null) return "null";
   if (typeof v === "object") {
     try {
-      const s = JSON.stringify(v);
+      const s = jsonStringify(v);
       if (s !== undefined) return s;
     } catch (_) {}
   }
-  return String(v);
+  return StringCtor(v);
+}
+
+function parseJson(text) {
+  return jsonParse(text);
 }
 
 function frozenId(v) {
-  if (v === null || typeof v !== "object" || !Object.isFrozen(v)) return 0;
-  let id = frozenIds.get(v);
+  if (v === null || typeof v !== "object" || !isFrozenObj(v)) return 0;
+  let id = wmGet(frozenIds, v);
   if (id === undefined) {
     id = nextFrozenId++;
-    frozenIds.set(v, id);
+    wmSet(frozenIds, v, id);
   }
   return id;
 }
 
 function isFrozen(v) {
-  return v !== null && typeof v === "object" && Object.isFrozen(v);
+  return v !== null && typeof v === "object" && isFrozenObj(v);
 }
 
 function setGlobal(name, value) {
   if (name === "task" && value !== null && typeof value === "object") {
-    Object.assign(task, value);
-    globals.set("task", task);
+    assignObj(hostTask, value);
+    globals.task = hostTask;
     return;
   }
   if (name === "console" && value !== null && typeof value === "object") {
-    Object.assign(console, value);
-    globals.set("console", console);
+    assignObj(hostConsole, value);
+    globals.console = hostConsole;
     return;
   }
   if (typeof globalThis !== "undefined") {
@@ -82,11 +108,11 @@ function setGlobal(name, value) {
       globalThis[name] = value;
     } catch (_) {}
   }
-  globals.set(name, value);
+  globals[name] = value;
 }
 
 function getGlobal(name) {
-  if (globals.has(name)) return globals.get(name);
+  if (name in globals) return globals[name];
   if (typeof globalThis !== "undefined" && name in globalThis) {
     return globalThis[name];
   }
@@ -121,37 +147,44 @@ function getGlobal(name) {
     case "Headers": return Headers;
     case "TextEncoder": return TextEncoder;
     case "TextDecoder": return TextDecoder;
-    case "console": return console;
-    case "task": return task;
+    case "console": return hostConsole;
+    case "task": return hostTask;
     default: return undefined;
   }
 }
 
-const helpers = {
+const helpers = freezeObj(assignObj(createObj(null), {
   pin,
   get,
   unpin,
   wrap,
   bytes,
   format,
+  parseJson,
   frozenId,
   isFrozen,
   setGlobal,
   getGlobal,
-};
+}));
 
-return {
+return freezeObj(assignObj(createObj(null), {
   __init(tok) {
     if (initialized) return;
     initialized = true;
     secret = tok;
   },
   __enter() {
-    return __rune_enter(secret, helpers);
+    return runeEnter(secret, helpers);
   },
-  __unpin(...ids) {
+  __drain() {
+    return promiseThen(resolvedPromise, () =>
+      promiseThen(resolvedPromise, () => undefined)
+    );
+  },
+  __unpin(ids) {
+    if (!ids) return;
     for (let i = 0; i < ids.length; i++) {
-      pins.delete(ids[i]);
+      delete pins[ids[i]];
     }
   },
-};
+}));

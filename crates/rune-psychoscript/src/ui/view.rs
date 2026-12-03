@@ -98,8 +98,12 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
 
     let key_field = ctx.as_str(key_by);
     let ver_field = ctx.as_str(ver_by);
+    const MAX_ITEMS: usize = 100_000;
     let len = ctx.array_len(items).unwrap_or(0);
-    let out = ctx.new_array(len);
+    if len > MAX_ITEMS {
+        return Err(ctx.error(&format!("ui.each: too many items ({len}; max {MAX_ITEMS})")));
+    }
+    let out = ctx.new_array(len.min(1024));
 
     for i in 0..len {
         let item = ctx.array_get(items, i).unwrap_or(Val::UNDEFINED);

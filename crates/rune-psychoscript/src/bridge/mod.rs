@@ -252,6 +252,7 @@ pub struct Session {
     inner: psychoscript::Session,
     vm_id: u64,
     unhandled: Vec<String>,
+    fatal: bool,
 }
 
 impl Session {
@@ -282,7 +283,18 @@ impl Session {
             inner,
             vm_id,
             unhandled: Vec::new(),
+            fatal: false,
         })
+    }
+
+    /// Unique identifier for this VM session.
+    pub fn vm_id(&self) -> u64 {
+        self.vm_id
+    }
+
+    /// Whether a fatal runtime limit (timeout/memory/internal error) has ended this session.
+    pub fn is_fatal(&self) -> bool {
+        self.fatal
     }
 
     /// Enters the session synchronously on the calling thread and runs `f` with a live [`HostCtx`].
@@ -309,7 +321,12 @@ impl Session {
         for w in &outcome.warnings {
             self.unhandled.push(w.message_lossy());
         }
-        outcome.result?;
+        if let Err(diag) = outcome.result {
+            if is_fatal_diag(&diag) {
+                self.fatal = true;
+            }
+            return Err(diag);
+        }
         slot.borrow_mut()
             .take()
             .ok_or_else(|| psychoscript::Diagnostic {
@@ -347,17 +364,31 @@ impl Session {
         outcome
     }
 
-    /// Releases a batch of pinned slot ids in a single session call.
-    pub fn unpin_slots(&mut self, ids: &[u64]) {
-        if ids.is_empty() {
-            return;
+    /// Releases a batch of pinned slot ids in chunked single-array session calls.
+    /// Returns the number of leading ids successfully released.
+    pub fn unpin_slots(&mut self, ids: &[u64]) -> usize {
+        if ids.is_empty() || self.fatal {
+            return 0;
         }
-        let args: Vec<psychoscript::Data> = ids
-            .iter()
-            .map(|&id| psychoscript::Data::from(psychoscript::Json::from(id)))
-            .collect();
         let _active = store::enter_active_vm(self.vm_id);
-        let _ = self.inner.call("__unpin", &args);
+        let mut released = 0;
+        for chunk in ids.chunks(256) {
+            let arr = psychoscript::Data::from(psychoscript::Json::Array(
+                chunk
+                    .iter()
+                    .map(|&id| psychoscript::Json::from(id))
+                    .collect(),
+            ));
+            let outcome = self.inner.call("__unpin", &[arr]);
+            if let Err(diag) = outcome.result {
+                if is_fatal_diag(&diag) {
+                    self.fatal = true;
+                }
+                break;
+            }
+            released += chunk.len();
+        }
+        released
     }
 
     /// Releases a single pinned slot id.
@@ -416,6 +447,22 @@ impl Session {
     /// Microtasks are drained automatically by `psychoscript::Session::call`.
     #[inline]
     pub fn drain_jobs(&mut self) -> Result<(), psychoscript::Diagnostic> {
+        if self.fatal {
+            return Ok(());
+        }
+        let outcome = {
+            let _active = store::enter_active_vm(self.vm_id);
+            self.inner.call("__drain", &[])
+        };
+        for w in &outcome.warnings {
+            self.unhandled.push(w.message_lossy());
+        }
+        if let Err(diag) = outcome.result {
+            if is_fatal_diag(&diag) {
+                self.fatal = true;
+            }
+            return Err(diag);
+        }
         Ok(())
     }
 
@@ -443,4 +490,14 @@ impl Drop for Session {
     fn drop(&mut self) {
         store::unregister_vm(self.vm_id);
     }
+}
+
+fn is_fatal_diag(diag: &psychoscript::Diagnostic) -> bool {
+    matches!(
+        diag.kind,
+        psychoscript::DiagnosticKind::TimeoutExceeded
+            | psychoscript::DiagnosticKind::SliceExceeded
+            | psychoscript::DiagnosticKind::MemoryLimitExceeded
+            | psychoscript::DiagnosticKind::ExecutionFailure
+    )
 }

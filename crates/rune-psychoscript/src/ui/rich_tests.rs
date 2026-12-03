@@ -440,6 +440,8 @@ fn ui_rich_rejects_bad_arguments_and_unknown_segment_props() {
         (r#"[{ color: "indicator" }]"#, "needs a text string"),
         (r#"[{ text: "a", bold: "yes" }]"#, "bold"),
         (r#"[{ text: "a", weight: "heavy" }]"#, "weight"),
+        (r#"[{ text: "a", weight: 0 }]"#, "weight"),
+        (r#"[{ text: "a", weight: -200 }]"#, "weight"),
         (r#"[{ text: "a", size: 0 }]"#, "size"),
         (r#"[{ text: "a", italic: 1 }]"#, "italic"),
         (r#"[{ text: "a", underline: 3 }]"#, "underline"),
