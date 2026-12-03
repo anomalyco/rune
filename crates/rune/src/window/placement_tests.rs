@@ -458,3 +458,274 @@ fn centered_physical_position_uses_work_area_scale_limits_and_appkit_vertical_ru
         (40, 24),
     );
 }
+
+#[test]
+fn shared_window_placement_builders_preserve_hooks_positions_and_override_precedence() {
+    fn assert_send<T: Send + 'static>() {}
+    fn dummy_view(_: &std::rc::Rc<std::cell::Cell<u32>>, _: &mut crate::Cx<std::rc::Rc<std::cell::Cell<u32>>>) -> crate::El {
+        crate::el()
+    }
+    let make = || crate::SharedWindowSpec::new("inspector", "Inspector", (640.0, 480.0), dummy_view);
+
+    // Default opt-in: no hook, no logical position, no initial placement, not centred, normal mode.
+    let spec = make();
+    assert!(spec.placement.on_placement.is_none());
+    assert!(spec.placement.logical_position.is_none());
+    assert!(spec.placement.initial_placement.is_none());
+    assert!(!spec.placement.centered);
+    assert_eq!(spec.open_as, OpenAs::Normal);
+
+    // window_placement restores position/size/maximized/full_screen, ignores minimized, clears
+    // prior position/physical_size/logical_position/centered, and keeps SharedWindowSpec Send
+    // even for !Send state.
+    let saved = sample_placement((-500, -1300), (1500, 900), 1.0, true, true, false);
+    let spec = make()
+        .options(WindowOptions {
+            position: Some((10, 20)),
+            physical_size: Some((800, 600)),
+            ..Default::default()
+        })
+        .logical_position((100.0, 200.0))
+        .centered()
+        .window_placement(saved)
+        .on_placement(|_, _, _| false);
+    assert_send::<crate::SharedWindowSpec<std::rc::Rc<std::cell::Cell<u32>>>>();
+    assert_eq!(spec.options.position, None);
+    assert_eq!(spec.options.physical_size, None);
+    assert_eq!(spec.placement.logical_position, None);
+    assert!(!spec.placement.centered);
+    assert_eq!(spec.placement.initial_placement, Some(saved));
+    assert_eq!(spec.open_as, OpenAs::Maximized);
+    assert!(spec.placement.on_placement.is_some());
+
+    // Zero-size saved placement keeps explicit physical_size and full_screen state.
+    let zero_full = WindowPlacement {
+        position: (40, 60),
+        full_screen: true,
+        ..Default::default()
+    };
+    let spec_zero = make()
+        .options(WindowOptions {
+            position: Some((1, 2)),
+            physical_size: Some((900, 700)),
+            ..Default::default()
+        })
+        .window_placement(zero_full);
+    assert_eq!(spec_zero.options.position, None);
+    assert_eq!(spec_zero.options.physical_size, Some((900, 700)));
+    assert_eq!(spec_zero.placement.initial_placement, Some(zero_full));
+    assert_eq!(spec_zero.open_as, OpenAs::FullScreen { maximized: false });
+
+    // Precedence: logical_position overrides WindowOptions::position and survives later options
+    // with position: None; a later explicit WindowOptions::position overrides logical_position.
+    let spec = make()
+        .options(WindowOptions { position: Some((10, 20)), ..Default::default() })
+        .logical_position((-500.0, -1300.0))
+        .options(WindowOptions { transparent: true, ..Default::default() })
+        .configured_options(
+            WindowOptions { borderless: true, ..Default::default() }
+                .windows(crate::WindowsWindowOptions::default()),
+        );
+    assert_eq!(spec.options.position, None);
+    assert_eq!(spec.placement.logical_position, Some((-500.0, -1300.0)));
+    assert!(!spec.placement.centered);
+
+    let spec = spec.options(WindowOptions { position: Some((30, 40)), ..Default::default() });
+    assert_eq!(spec.options.position, Some((30, 40)));
+    assert_eq!(spec.placement.logical_position, None);
+
+    // centered clears prior position/logical_position, keeps saved maximized open_as, survives
+    // position-less options, and is superseded by later explicit position or window_placement.
+    let spec = make()
+        .window_placement(saved)
+        .centered()
+        .options(WindowOptions { resizable: false, ..Default::default() });
+    assert!(spec.placement.centered);
+    assert_eq!(spec.options.position, None);
+    assert_eq!(spec.placement.logical_position, None);
+    assert_eq!(spec.open_as, OpenAs::Maximized);
+
+    let spec = spec.configured_options(
+        WindowOptions { position: Some((7, 8)), ..Default::default() }
+            .windows(crate::WindowsWindowOptions::default()),
+    );
+    assert!(!spec.placement.centered);
+    assert_eq!(spec.options.position, Some((7, 8)));
+}
+
+#[test]
+fn shared_window_placement_seeds_reopen_state_across_platforms() {
+    fn dummy_view(_: &(), _: &mut crate::Cx<()>) -> crate::El {
+        crate::el()
+    }
+
+    // macOS mixed-scale monitor: restores logical position and logical size from saved placement.
+    let mac_saved = sample_placement((2000, 500), (2200, 1400), 2.0, false, false, false);
+    let spec = crate::SharedWindowSpec::new("inspector", "Inspector", (640.0, 480.0), dummy_view)
+        .window_placement(mac_saved);
+    let mut reopen = ReopenState::new(spec.open_as);
+    let (pos, size) = placement_to_reopen_state(spec.placement.initial_placement.unwrap(), true, false);
+    reopen.seed_initial(
+        pos.filter(|_| spec.options.position.is_none() && spec.placement.logical_position.is_none() && !spec.placement.centered),
+        size.filter(|_| spec.options.physical_size.is_none() && !spec.fit_content_height),
+    );
+    let plan = reopen.create_plan(spec.options.resizable, false);
+    assert_eq!(plan.open_as, OpenAs::Normal);
+    assert_eq!(plan.position, Some(Position::Logical(LogicalPosition::new(1000.0, 250.0))));
+    assert_eq!(plan.size, Some(RestoredSize::Logical(1100.0, 700.0)));
+    assert!(!should_center_on_create(
+        spec.placement.centered,
+        spec.options.position,
+        spec.placement.logical_position,
+        false,
+        plan.position,
+    ));
+
+    // Windows maximized with restore frame: restores unmaximized physical frame plus OpenAs::Maximized.
+    let mut win_saved = sample_placement((0, 0), (3840, 2100), 2.0, true, false, false);
+    win_saved.restore = Some(((1980, 120), (1200, 800)));
+    let spec = crate::SharedWindowSpec::new("inspector", "Inspector", (640.0, 480.0), dummy_view)
+        .window_placement(win_saved);
+    let mut reopen = ReopenState::new(spec.open_as);
+    let (pos, size) = placement_to_reopen_state(spec.placement.initial_placement.unwrap(), false, false);
+    reopen.seed_initial(pos, size);
+    let plan = reopen.create_plan(spec.options.resizable, false);
+    assert_eq!(plan.open_as, OpenAs::Maximized);
+    assert_eq!(plan.position, Some(Position::Physical(PhysicalPosition::new(1980, 120))));
+    assert_eq!(plan.size, Some(RestoredSize::Physical(1200, 800)));
+
+    // Wayland: ignores position, keeps logical size.
+    let (pos, size) = placement_to_reopen_state(mac_saved, false, true);
+    assert_eq!(pos, None);
+    assert_eq!(size, Some(RestoredSize::Logical(1100.0, 700.0)));
+
+    // Calling centered() after window_placement() drops saved position so create centres it.
+    let spec_centered = crate::SharedWindowSpec::new("inspector", "Inspector", (640.0, 480.0), dummy_view)
+        .window_placement(win_saved)
+        .centered();
+    let mut reopen = ReopenState::new(spec_centered.open_as);
+    let (pos, size) = placement_to_reopen_state(spec_centered.placement.initial_placement.unwrap(), false, false);
+    reopen.seed_initial(
+        pos.filter(|_| spec_centered.options.position.is_none() && spec_centered.placement.logical_position.is_none() && !spec_centered.placement.centered),
+        size,
+    );
+    let plan = reopen.create_plan(spec_centered.options.resizable, false);
+    assert_eq!(plan.position, None);
+    assert_eq!(plan.open_as, OpenAs::Maximized);
+    assert!(should_center_on_create(
+        spec_centered.placement.centered,
+        spec_centered.options.position,
+        spec_centered.placement.logical_position,
+        false,
+        plan.position,
+    ));
+}
+
+#[test]
+fn shared_window_on_placement_delivers_window_key_and_shared_state_sync() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::runtime::SharedState;
+    use crate::window::{TypedWindowApp, WindowApp};
+
+    #[derive(Default)]
+    struct SharedModel {
+        recorded: Vec<(Option<String>, WindowPlacement)>,
+        mark_dirty_next: bool,
+        close_next: bool,
+        visible_counter: usize,
+    }
+
+    fn sec_view(_: &SharedModel, _: &mut crate::Cx<SharedModel>) -> crate::El {
+        crate::el().size(320.0, 200.0)
+    }
+
+    fn handle_placement(s: &mut SharedModel, placement: WindowPlacement, tx: &mut Tx) -> bool {
+        s.recorded.push((tx.window_key().map(str::to_owned), placement));
+        if s.close_next {
+            s.close_next = false;
+            tx.close_window();
+            return false;
+        }
+        if s.mark_dirty_next {
+            s.mark_dirty_next = false;
+            s.visible_counter += 1;
+            true
+        } else {
+            tx.wake_after(Duration::from_millis(250));
+            false
+        }
+    }
+
+    let primary_wakes = Arc::new(AtomicUsize::new(0));
+    let shared_state = SharedState::new(SharedModel::default());
+    let w = primary_wakes.clone();
+    let _primary_peer = shared_state.subscribe(Arc::new(move || {
+        w.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    // Without on_placement registered, watches_placement() is false.
+    let unwatched_spec = crate::SharedWindowSpec::new("plain", "Plain", (320.0, 200.0), sec_view);
+    let unwatched_app = TypedWindowApp::from_shared_spec(
+        unwatched_spec,
+        shared_state.clone(),
+        Arc::new(|| {}),
+    );
+    assert!(!unwatched_app.watches_placement());
+
+    // With on_placement registered on a shared secondary window, PlacementWatch delivers moves
+    // with Tx::window_key() == Some("inspector"), skips redraws/peer wakes when returning false
+    // (while still scheduling wake_after), and wakes peers when returning true.
+    let spec = crate::SharedWindowSpec::new("inspector", "Inspector", (320.0, 200.0), sec_view)
+        .on_placement(handle_placement);
+    let mut app = TypedWindowApp::from_shared_spec(
+        spec,
+        shared_state.clone(),
+        Arc::new(|| {}),
+    );
+    let shortcuts = crate::shortcuts::Guard::attach(&app.shared, Arc::new(|| {}), true, false);
+    let mut menus = crate::native_menu::MenuGuard::attach(&app.shared, true);
+    assert!(app.watches_placement());
+
+    let mut watch = PlacementWatch::default();
+    let moved = sample_placement((-500, -1300), (1200, 800), 1.0, false, false, false);
+    watch.mark_dirty();
+    let delivered = watch.poll_if_watched(app.watches_placement(), false, || Some(moved)).unwrap();
+    app.queue_on_placement(delivered);
+    let (_req, had_updates, updated) = app.drain_window(&shortcuts, &mut menus);
+    assert!(had_updates);
+    assert!(!updated, "returning false from on_placement must not force a redraw");
+    assert_eq!(primary_wakes.load(Ordering::Relaxed), 0, "returning false must not wake peer windows");
+    app.rt_mut().schedule_pending_wakes();
+    assert!(
+        app.rt().wake_deadline().is_some(),
+        "returning false must still keep Tx::wake_after debounce timers"
+    );
+    {
+        let st = shared_state.borrow();
+        assert_eq!(st.recorded, vec![(Some("inspector".to_owned()), moved)]);
+    }
+
+    // Returning true mutates shared state, marks dirty, and wakes peer windows.
+    shared_state.borrow_mut().mark_dirty_next = true;
+    let maximized = sample_placement((-500, -1300), (1920, 1080), 1.0, true, false, false);
+    watch.mark_dirty();
+    let delivered = watch.poll_if_watched(app.watches_placement(), false, || Some(maximized)).unwrap();
+    app.queue_on_placement(delivered);
+    let (_req, had_updates, updated) = app.drain_window(&shortcuts, &mut menus);
+    assert!(had_updates);
+    assert!(updated);
+    assert_eq!(primary_wakes.load(Ordering::Relaxed), 1, "returning true must wake peer windows sharing S");
+    assert_eq!(shared_state.borrow().visible_counter, 1);
+
+    // Calling Tx::close_window inside on_placement latches Shell::Close on the secondary window.
+    shared_state.borrow_mut().close_next = true;
+    let moved_again = sample_placement((100, 120), (800, 600), 1.0, false, false, false);
+    watch.mark_dirty();
+    let delivered = watch.poll_if_watched(app.watches_placement(), false, || Some(moved_again)).unwrap();
+    app.queue_on_placement(delivered);
+    let _ = app.drain_window(&shortcuts, &mut menus);
+    assert_eq!(app.rt().shell_request, Some(crate::el::Shell::Close));
+}
