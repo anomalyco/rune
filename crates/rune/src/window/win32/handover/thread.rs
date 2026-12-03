@@ -59,49 +59,65 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, vsync: bool, fe
             Err(error) => return PrepareOutcome::Failed(error),
         },
     };
-    let setup = Gpu::for_surface_setup(
-        features,
-        false,
-        |instance| match &handover {
-            Some(handover) => {
-                // SAFETY: the visual stays alive while the surface does: the surface takes its own
-                // reference to it, and the window keeps the `Handover` as long as it keeps the surface.
-                unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(handover.visual())) }
-                    .map_err(|e| e.to_string())
+    let make_surface = |instance: &wgpu::Instance| match &handover {
+        Some(handover) => {
+            // SAFETY: the visual stays alive while the surface does: the surface takes its own
+            // reference to it, and the window keeps the `Handover` as long as it keeps the surface.
+            unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(handover.visual())) }
+                .map_err(|e| e.to_string())
+        }
+        None => create_hwnd_surface(instance, hwnd),
+    };
+    let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<SetupOutcome, SurfaceSetupError> {
+        // Belt-and-suspenders: if an automatic idle handover on a non-D3D12 virtual adapter
+        // fell through to a software GPU (WARP), stop before configuring any swap chain or
+        // compiling shaders.
+        if should_defer_prepared_adapter(defer_software, gpu.adapter.get_info().device_type) {
+            return Ok(SetupOutcome::SoftwareDeferred);
+        }
+        let size = drawable_size(None, size, max_surface_dim(Some(gpu)));
+        let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb, false, false, vsync)
+            .ok_or_else(|| SurfaceSetupError::unsupported("the GPU can't present to this window"))?;
+        if handover.is_some()
+            && let Some(mode) = vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
+        {
+            config.alpha_mode = mode;
+        }
+        configure_checked(surface, gpu, &config).map_err(|error| SurfaceSetupError::from_configure("", error))?;
+        let target_format = crate::window::blend_target(config.format, srgb);
+        let mut renderer = match prewarmed {
+            Some(mut renderer) => {
+                renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
+                renderer
             }
-            None => create_hwnd_surface(instance, hwnd),
+            None => Renderer::try_new_classified(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?,
+        };
+        renderer.attach_gpu(gpu);
+        Ok(SetupOutcome::Ready(Box::new((config, renderer))))
+    };
+    // Reuse the active shared surface GPU when compatible instead of creating a duplicate D3D12
+    // device on secondary windows or windows handing over while an overlay/peer window is live.
+    let reused = crate::render::live_surface_gpu().and_then(|gpu| {
+        if should_defer_prepared_adapter(defer_software, gpu.adapter.get_info().device_type) {
+            return None;
+        }
+        let surface = make_surface(&gpu.instance).ok()?;
+        if !crate::render::translucency::serves(&gpu, &surface, features, false) {
+            return None;
+        }
+        match setup_surface(&gpu, &surface, None) {
+            Ok(outcome) => Some((gpu, surface, outcome)),
+            Err(_) => None,
+        }
+    });
+    let (gpu, surface, outcome) = match reused {
+        Some(res) => res,
+        None => match Gpu::for_surface_setup(features, false, make_surface, setup_surface)
+            .map_err(format_window_setup_error)
+        {
+            Ok((gpu, surface, outcome)) => (Arc::new(gpu), surface, outcome),
+            Err(error) => return PrepareOutcome::Failed(error),
         },
-        |gpu, surface, prewarmed| {
-            // Belt-and-suspenders: if an automatic idle handover on a non-D3D12 virtual adapter
-            // fell through to a software GPU (WARP), stop before configuring any swap chain or
-            // compiling shaders.
-            if should_defer_prepared_adapter(defer_software, gpu.adapter.get_info().device_type) {
-                return Ok(SetupOutcome::SoftwareDeferred);
-            }
-            let size = drawable_size(None, size, max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb, false, false, vsync)
-                .ok_or_else(|| SurfaceSetupError::unsupported("the GPU can't present to this window"))?;
-            if handover.is_some()
-                && let Some(mode) = vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
-            {
-                config.alpha_mode = mode;
-            }
-            configure_checked(surface, gpu, &config).map_err(|error| SurfaceSetupError::from_configure("", error))?;
-            let target_format = crate::window::blend_target(config.format, srgb);
-            let mut renderer = match prewarmed {
-                Some(mut renderer) => {
-                    renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
-                    renderer
-                }
-                None => Renderer::try_new_classified(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?,
-            };
-            renderer.attach_gpu(gpu);
-            Ok(SetupOutcome::Ready(Box::new((config, renderer))))
-        },
-    ).map_err(format_window_setup_error);
-    let (gpu, surface, outcome) = match setup {
-        Ok(res) => res,
-        Err(error) => return PrepareOutcome::Failed(error),
     };
     let (config, mut renderer) = match outcome {
         SetupOutcome::Ready(ready) => *ready,

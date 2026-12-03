@@ -154,7 +154,6 @@ impl Host {
         };
         crate::marks::mark("gpu.window.ready");
         let Prepared { gpu, mut renderer, surface, mut config, handover } = prepared;
-        let gpu = Arc::new(gpu);
         if self.terminal_loss.is_terminal() {
             if gpu.is_lost() || gpu.sample_removal() {
                 drop((surface, renderer, gpu));

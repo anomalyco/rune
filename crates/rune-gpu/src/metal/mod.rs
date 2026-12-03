@@ -99,6 +99,12 @@ pub fn raw_device(device: &wgpu::Device) -> Option<&ProtocolObject<dyn MTLDevice
     device.as_custom::<MetalDevice>().map(|d| &*d.shared.device)
 }
 
+/// Stable per-device identity for this backend's `MetalDevice` (address of its shared state
+/// `Arc<Shared>`), distinct per live device even when two devices wrap the same system `MTLDevice`.
+pub fn device_identity(device: &wgpu::Device) -> Option<usize> {
+    device.as_custom::<MetalDevice>().map(|d| std::sync::Arc::as_ptr(&d.shared) as usize)
+}
+
 /// Before the passes `encoder` records next, the GPU waits until `event` reaches `value`
 /// (`encodeWaitForEvent`): for work another queue, device or API signals. A wait Metal gives up on
 /// fails the command buffer, which loses the device, so wait only for a signal that will come.

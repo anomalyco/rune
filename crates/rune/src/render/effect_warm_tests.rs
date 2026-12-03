@@ -504,16 +504,19 @@ fn frame_that_meets_the_worker_mid_build_waits_for_it_and_compiles_nothing_twice
     #[cfg(feature = "test-gpu-counters")]
     {
         let with_wait = live_render_pipelines(&gpu.device) - before;
-        // The same two effects warmed with no frame in the way compile the same pipelines.
-        let mut plain = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        plain.set_prewarm_effects(PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR);
-        let _ = render_offscreen(&gpu, &mut plain, &target, &mut atlas, &[rect([0.0, 0.0, 32.0, 16.0], [0.0; 4])]);
-        plain.wait_pinned();
-        let before_plain = live_render_pipelines(&gpu.device);
-        plain.warm_effects(&gpu.device);
-        plain.wait_effect_warm();
-        let _ = render_offscreen(&gpu, &mut plain, &target, &mut atlas, &iso);
-        assert_eq!(with_wait, live_render_pipelines(&gpu.device) - before_plain, "a frame that waits for the worker compiles nothing a second time");
+        // The same two effects warmed cold on a fresh device compile the same pipelines.
+        if let Some(plain_gpu) = Gpu::test_headless() {
+            let plain_target = Offscreen::new(&plain_gpu.device, 32, 16);
+            let mut plain = Renderer::new(&plain_gpu.device, OFFSCREEN_FORMAT);
+            plain.set_prewarm_effects(PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR);
+            let _ = render_offscreen(&plain_gpu, &mut plain, &plain_target, &mut atlas, &[rect([0.0, 0.0, 32.0, 16.0], [0.0; 4])]);
+            plain.wait_pinned();
+            let before_plain = live_render_pipelines(&plain_gpu.device);
+            plain.warm_effects(&plain_gpu.device);
+            plain.wait_effect_warm();
+            let _ = render_offscreen(&plain_gpu, &mut plain, &plain_target, &mut atlas, &iso);
+            assert_eq!(with_wait, live_render_pipelines(&plain_gpu.device) - before_plain, "a frame that waits for the worker compiles nothing a second time");
+        }
     }
     assert!(renderer.effect_warm.is_ready(), "backdrop blur stays held aside until first use");
 }

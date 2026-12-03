@@ -7,6 +7,10 @@ use super::prewarm;
 pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
+    /// Per-device cache guard for immutable built-in shaders and pipelines. Declared before
+    /// `device` so dropping the last `Gpu` for a device evicts cached GPU handles before
+    /// `device` drops, while keeping `Gpu` destructurable without `impl Drop for Gpu`.
+    pub(super) pipelines: super::pipelines::cache::DevicePipelineGuard,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     /// Cached adapter backend so per-frame checks avoid `adapter.get_info()` heap allocations.

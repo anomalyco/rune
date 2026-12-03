@@ -234,13 +234,20 @@ impl Host {
             }
             None => {
                 // A shared device that can't composite this window's translucent pixels gets its own.
-                let cached = self.gpu_pool.borrow().upgrade().filter(|gpu| !gpu.is_lost()).and_then(|gpu| {
-                    let surface = make_surface(&gpu.instance).ok()?;
-                    crate::render::translucency::serves(&gpu, &surface, features, transparent).then_some((gpu, surface))
-                });
+                let cached = self.gpu_pool.borrow().upgrade()
+                    .filter(|gpu| !gpu.is_lost())
+                    .or_else(crate::render::live_surface_gpu)
+                    .and_then(|gpu| {
+                        let surface = make_surface(&gpu.instance).ok()?;
+                        crate::render::translucency::serves(&gpu, &surface, features, transparent).then_some((gpu, surface))
+                    });
                 if let Some((gpu, surface)) = cached {
                     match setup_surface(&gpu, &surface, None) {
-                        Ok(configured) => (gpu, surface, configured),
+                        Ok(configured) => {
+                            *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
+                            crate::render::surface_gpu(&gpu);
+                            (gpu, surface, configured)
+                        }
                         Err(err) => {
                             use crate::gpu::fallback::Decision;
                             match crate::gpu::fallback::decide(Gpu::env_fallback_policy(), err.kind) {

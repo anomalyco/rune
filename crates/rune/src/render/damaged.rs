@@ -78,54 +78,34 @@ struct Blit {
 
 impl Blit {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("damage blit source"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
+        let cache = super::pipelines::cache::for_device(device);
+        let base = cache.as_ref().and_then(|c| c.get_damage_blit_base()).unwrap_or_else(|| {
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("damage blit source"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, count: None,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+                    },
+                }],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("damage blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("damage blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+            });
+            let base = super::pipelines::cache::DamageBlitBase { layout, pipeline_layout, module };
+            if let Some(c) = &cache { c.put_damage_blit_base(base.clone()); }
+            base
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("damage blit"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
+        let pipeline = cache.as_ref().and_then(|c| c.get_damage_blit(format)).unwrap_or_else(|| {
+            let p = fullscreen_pipeline(device, "damage blit", &base.pipeline_layout, &base.module, format);
+            if let Some(c) = &cache { c.put_damage_blit(format, p.clone()); }
+            p
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("damage blit"),
-            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("damage blit"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { layout, pipeline, format }
+        Self { layout: base.layout, pipeline, format }
     }
 
     fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -147,41 +127,43 @@ struct Clear {
     format: wgpu::TextureFormat,
 }
 
+fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label), layout: Some(layout),
+        vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module, entry_point: Some("fs"), compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None, cache: None,
+    })
+}
+
 impl Clear {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("damage clear transparent"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("damage clear transparent"),
-            source: wgpu::ShaderSource::Wgsl(CLEAR_WGSL.into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("damage clear transparent"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+        let cache = super::pipelines::cache::for_device(device);
+        let pipeline = cache.as_ref().and_then(|c| c.get_damage_clear(format)).unwrap_or_else(|| {
+            let base = cache.as_ref().and_then(|c| c.get_damage_clear_base()).unwrap_or_else(|| {
+                let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("damage clear transparent"), bind_group_layouts: &[], immediate_size: 0,
+                });
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("damage clear transparent"), source: wgpu::ShaderSource::Wgsl(CLEAR_WGSL.into()),
+                });
+                let base = super::pipelines::cache::DamageClearBase { pipeline_layout, module };
+                if let Some(c) = &cache { c.put_damage_clear_base(base.clone()); }
+                base
+            });
+            let p = fullscreen_pipeline(device, "damage clear transparent", &base.pipeline_layout, &base.module, format);
+            if let Some(c) = &cache { c.put_damage_clear(format, p.clone()); }
+            p
         });
         Self { pipeline, format }
     }

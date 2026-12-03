@@ -25,8 +25,8 @@ pub(super) struct FillBindings<'a> {
 }
 
 impl FillPass {
-    pub(super) fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders, bindings: FillBindings<'_>) -> FillPass {
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    pub(super) fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("atlas fill"),
             layout: Some(layout),
             vertex: wgpu::VertexState {
@@ -46,7 +46,15 @@ impl FillPass {
             }),
             multiview_mask: None,
             cache: None,
-        });
+        })
+    }
+
+    pub(super) fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders, bindings: FillBindings<'_>) -> FillPass {
+        let pipeline = Self::build_pipeline(device, layout, shader);
+        Self::from_pipeline(device, pipeline, bindings)
+    }
+
+    pub(super) fn from_pipeline(device: &wgpu::Device, pipeline: wgpu::RenderPipeline, bindings: FillBindings<'_>) -> FillPass {
         let projection = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("atlas fill projection"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
@@ -71,6 +79,10 @@ impl FillPass {
             0,
         );
         FillPass { pipeline, projection, projections, bind, instances }
+    }
+
+    pub(super) fn pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.pipeline
     }
 
     fn bind(device: &wgpu::Device, b: &FillBindings<'_>, projection: &wgpu::Buffer) -> wgpu::BindGroup {

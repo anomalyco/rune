@@ -203,9 +203,13 @@ impl Renderer {
                     let verdict = self.harvest_warmed_feature(device, feature)
                         .unwrap_or_else(|| {
                             #[cfg(target_arch = "wasm32")]
-                            { checked(device, &wake, || self.build_feature(device, feature)) }
+                            let v = checked(device, &wake, || self.build_feature(device, feature));
                             #[cfg(not(target_arch = "wasm32"))]
-                            { checked(device, || self.build_feature(device, feature)) }
+                            let v = checked(device, || self.build_feature(device, feature));
+                            if matches!(v, Verdict::Now(None)) {
+                                self.cache_feature_pipelines(device, feature);
+                            }
+                            v
                         });
                     queue.extend(self.breakers.step(feature, Event::Built(verdict)));
                 }
@@ -216,31 +220,123 @@ impl Renderer {
     }
 
     fn build_feature(&mut self, device: &wgpu::Device, feature: Feature) {
+        use super::pipelines::cache;
         // `Rgba8Snorm` never allows `RENDER_ATTACHMENT`, so every pipeline fails validation
         // regardless of blend state or passthrough bytecode.
         #[cfg(test)]
-        let format = if self.breakers.refuse == Some(feature) { wgpu::TextureFormat::Rgba8Snorm } else { FORMAT };
+        let refused = self.breakers.refuse == Some(feature);
         #[cfg(not(test))]
-        let format = FORMAT;
+        let refused = false;
+        let format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { FORMAT };
+        let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
         match feature {
             Feature::Isolation => {
                 if !self.extra.iter().any(|(f, _)| *f == FORMAT) {
-                    let pipeline = Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
+                    let key = cache::UberPipelineKey {
+                        uber: self.uber_key,
+                        format,
+                        vertex_entry: self.vertex_entry,
+                        blend: Blend::SourceOver,
+                    };
+                    let pipeline = device_cache
+                        .as_ref()
+                        .and_then(|c| c.get_uber_pipeline(key))
+                        .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver));
                     self.extra.push((FORMAT, pipeline));
                 }
                 let formats: Vec<_> = [self.format].into_iter().chain(self.extra.iter().map(|(f, _)| *f)).collect();
-                for format in formats { self.add_layer_format(device, format); }
+                for fmt in formats { self.add_layer_format(device, fmt); }
             }
             Feature::PlusLighter => {
-                let primary = Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::PlusLighter);
+                let primary_key = cache::UberPipelineKey {
+                    uber: self.uber_key,
+                    format,
+                    vertex_entry: self.vertex_entry,
+                    blend: Blend::PlusLighter,
+                };
+                let primary = device_cache
+                    .as_ref()
+                    .and_then(|c| c.get_uber_pipeline(primary_key))
+                    .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::PlusLighter));
                 let composite = if self.vertex_entry == "vs" {
                     primary.clone()
                 } else {
-                    Self::pipeline(device, &self.layout, &self.shader, format, "vs", Blend::PlusLighter)
+                    let comp_key = cache::UberPipelineKey {
+                        uber: self.uber_key,
+                        format,
+                        vertex_entry: "vs",
+                        blend: Blend::PlusLighter,
+                    };
+                    device_cache
+                        .as_ref()
+                        .and_then(|c| c.get_uber_pipeline(comp_key))
+                        .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, "vs", Blend::PlusLighter))
                 };
                 self.layers.additive = Some((primary, composite));
             }
-            Feature::LayerBlur => self.layers.blur = Some(layer_blur::Pipeline::new(device, format)),
+            Feature::LayerBlur => {
+                let precompiled = cache::pass_precompiled();
+                let blur = device_cache
+                    .as_ref()
+                    .and_then(|c| c.get_layer_blur(format, precompiled))
+                    .unwrap_or_else(|| layer_blur::Pipeline::new_uncached(device, format));
+                self.layers.blur = Some(blur);
+            }
+        }
+    }
+
+    /// Commits validated pipelines built by `build_feature` into the per-device cache once error
+    /// scopes confirm zero GPU errors. Refused builds never reach this path.
+    fn cache_feature_pipelines(&self, device: &wgpu::Device, feature: Feature) {
+        use super::pipelines::cache;
+        #[cfg(test)]
+        if self.breakers.refuse == Some(feature) {
+            return;
+        }
+        let Some(c) = cache::for_device(device) else { return };
+        match feature {
+            Feature::Isolation => {
+                if let Some((_, pipeline)) = self.extra.iter().find(|(f, _)| *f == FORMAT) {
+                    c.put_uber_pipeline(
+                        cache::UberPipelineKey {
+                            uber: self.uber_key,
+                            format: FORMAT,
+                            vertex_entry: self.vertex_entry,
+                            blend: Blend::SourceOver,
+                        },
+                        pipeline.clone(),
+                    );
+                }
+            }
+            Feature::PlusLighter => {
+                if let Some((primary, composite)) = &self.layers.additive {
+                    c.put_uber_pipeline(
+                        cache::UberPipelineKey {
+                            uber: self.uber_key,
+                            format: FORMAT,
+                            vertex_entry: self.vertex_entry,
+                            blend: Blend::PlusLighter,
+                        },
+                        primary.clone(),
+                    );
+                    if self.vertex_entry != "vs" {
+                        c.put_uber_pipeline(
+                            cache::UberPipelineKey {
+                                uber: self.uber_key,
+                                format: FORMAT,
+                                vertex_entry: "vs",
+                                blend: Blend::PlusLighter,
+                            },
+                            composite.clone(),
+                        );
+                    }
+                }
+            }
+            Feature::LayerBlur => {
+                if let Some(blur) = &self.layers.blur {
+                    c.put_layer_blur(FORMAT, cache::pass_precompiled(), blur.clone());
+                }
+            }
         }
     }
 

@@ -73,7 +73,7 @@ pub(in crate::window) struct Prepared {
     pub(super) surface: wgpu::Surface<'static>,
     pub(super) config: wgpu::SurfaceConfiguration,
     pub(super) handover: Option<Handover>,
-    pub(super) gpu: Gpu,
+    pub(super) gpu: Arc<Gpu>,
 }
 
 // SAFETY: wgpu's objects are `Send`; a new `Renderer` has no native surface renderer (the one
