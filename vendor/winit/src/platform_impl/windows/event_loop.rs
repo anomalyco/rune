@@ -55,12 +55,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 
@@ -1818,7 +1819,7 @@ unsafe fn public_window_callback_inner(
             }
         },
 
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             use crate::event::ElementState::Pressed;
             use crate::event::MouseButton::Left;
             use crate::event::WindowEvent::MouseInput;
@@ -1850,7 +1851,7 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
-        WM_RBUTTONDOWN => {
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
             use crate::event::ElementState::Pressed;
             use crate::event::MouseButton::Right;
             use crate::event::WindowEvent::MouseInput;
@@ -1882,7 +1883,7 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
-        WM_MBUTTONDOWN => {
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             use crate::event::ElementState::Pressed;
             use crate::event::MouseButton::Middle;
             use crate::event::WindowEvent::MouseInput;
@@ -1914,7 +1915,7 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
-        WM_XBUTTONDOWN => {
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
             use crate::event::ElementState::Pressed;
             use crate::event::MouseButton::{Back, Forward, Other};
             use crate::event::WindowEvent::MouseInput;
@@ -2712,5 +2713,134 @@ fn get_pointer_move_kind(
         PointerMoveKind::Leave
     } else {
         PointerMoveKind::None
+    }
+}
+
+#[cfg(test)]
+mod mouse_dblclk_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::event::{ElementState, MouseButton};
+    use crate::window::WindowAttributes;
+
+    struct ClearHandlerGuard<'a>(&'a EventLoopRunner<UserEventPlaceholder>);
+
+    impl Drop for ClearHandlerGuard<'_> {
+        fn drop(&mut self) {
+            self.0.clear_event_handler();
+        }
+    }
+
+    fn test_window_data() -> (WindowData, Rc<RefCell<Vec<(ElementState, MouseButton)>>>) {
+        let runner = Rc::new(EventLoopRunner::new(0));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let userdata = WindowData {
+            window_state: Arc::new(Mutex::new(WindowState::new(
+                &WindowAttributes::default(),
+                1.0,
+                Theme::Light,
+                None,
+            ))),
+            event_loop_runner: runner,
+            key_event_builder: KeyEventBuilder::default(),
+            _file_drop_handler: None,
+            userdata_removed: Cell::new(false),
+            recurse_depth: Cell::new(0),
+        };
+        (userdata, events)
+    }
+
+    #[test]
+    fn double_click_messages_emit_pressed_and_capture_mouse() {
+        let (userdata, events) = test_window_data();
+        let captured = Rc::clone(&events);
+        unsafe {
+            userdata.event_loop_runner.set_event_handler(move |event| {
+                if let Event::WindowEvent {
+                    event: WindowEvent::MouseInput { state, button, .. },
+                    ..
+                } = event
+                {
+                    captured.borrow_mut().push((state, button));
+                }
+            });
+        }
+        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
+
+        let cases = [
+            (WM_LBUTTONDBLCLK, WM_LBUTTONUP, 0usize, MouseButton::Left),
+            (WM_RBUTTONDBLCLK, WM_RBUTTONUP, 0usize, MouseButton::Right),
+            (WM_MBUTTONDBLCLK, WM_MBUTTONUP, 0usize, MouseButton::Middle),
+            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 1usize << 16, MouseButton::Back),
+            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 2usize << 16, MouseButton::Forward),
+            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 3usize << 16, MouseButton::Other(3)),
+        ];
+
+        for (dblclk_msg, up_msg, wparam, expected_button) in cases {
+            events.borrow_mut().clear();
+
+            let down_res =
+                unsafe { public_window_callback_inner(0, dblclk_msg, wparam, 0, &userdata) };
+            assert_eq!(down_res, 0);
+            assert_eq!(userdata.window_state_lock().mouse.capture_count, 1);
+            assert_eq!(*events.borrow(), vec![(ElementState::Pressed, expected_button)]);
+
+            let up_res = unsafe { public_window_callback_inner(0, up_msg, wparam, 0, &userdata) };
+            assert_eq!(up_res, 0);
+            assert_eq!(userdata.window_state_lock().mouse.capture_count, 0);
+            assert_eq!(
+                *events.borrow(),
+                vec![
+                    (ElementState::Pressed, expected_button),
+                    (ElementState::Released, expected_button),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn cs_dblclks_triple_click_sequence_produces_three_balanced_pairs() {
+        let (userdata, events) = test_window_data();
+        let captured = Rc::clone(&events);
+        unsafe {
+            userdata.event_loop_runner.set_event_handler(move |event| {
+                if let Event::WindowEvent {
+                    event: WindowEvent::MouseInput { state, button, .. },
+                    ..
+                } = event
+                {
+                    captured.borrow_mut().push((state, button));
+                }
+            });
+        }
+        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
+
+        let sequence = [
+            (WM_LBUTTONDOWN, 1u32),
+            (WM_LBUTTONUP, 0u32),
+            (WM_LBUTTONDBLCLK, 1u32),
+            (WM_LBUTTONUP, 0u32),
+            (WM_LBUTTONDOWN, 1u32),
+            (WM_LBUTTONUP, 0u32),
+        ];
+
+        for (msg, expected_capture) in sequence {
+            let res = unsafe { public_window_callback_inner(0, msg, 0, 0, &userdata) };
+            assert_eq!(res, 0);
+            assert_eq!(userdata.window_state_lock().mouse.capture_count, expected_capture);
+        }
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (ElementState::Pressed, MouseButton::Left),
+                (ElementState::Released, MouseButton::Left),
+                (ElementState::Pressed, MouseButton::Left),
+                (ElementState::Released, MouseButton::Left),
+                (ElementState::Pressed, MouseButton::Left),
+                (ElementState::Released, MouseButton::Left),
+            ]
+        );
     }
 }

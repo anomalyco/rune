@@ -53,3 +53,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     // SAFETY: forwards to the next window procedure.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
+
+#[cfg(test)]
+#[path = "press_point_tests.rs"]
+mod tests;
