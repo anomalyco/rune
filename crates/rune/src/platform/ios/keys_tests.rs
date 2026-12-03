@@ -454,9 +454,22 @@ fn machine_integrates_hardware_keys_repeat_and_background_keys_lost() {
     );
     assert!(collect(&mut s, Event::KeyRepeatTimer(attempt2)).is_empty());
 
-    // Backgrounding while keys/modifiers are held cancels repeat and emits KeysLost before StopDisplayLink.
+    // Backgrounding while keys/modifiers are held cancels repeat and emits KeysLost before
+    // StopDisplayLink and the lifecycle transitions (focus, visibility, background cache trim).
     let bg = collect(&mut s, Event::Backgrounded);
-    assert_eq!(bg, vec![Effect::KeysLost, Effect::StopDisplayLink]);
+    assert_eq!(
+        bg,
+        vec![
+            Effect::KeysLost,
+            Effect::StopDisplayLink,
+            Effect::SetActive(false),
+            Effect::SetVisible(false),
+            Effect::TrimMemory {
+                all: true,
+                memory_warning: false,
+            },
+        ]
+    );
     assert_eq!(s.key_repeat, RepeatState::Idle);
     assert_eq!(s.last_mods, Mods::default());
 
@@ -472,7 +485,17 @@ fn machine_integrates_hardware_keys_repeat_and_background_keys_lost() {
 
     // Backgrounding after all keys were cleanly released emits NO spurious KeysLost.
     let bg_clean = collect(&mut s, Event::Backgrounded);
-    assert_eq!(bg_clean, vec![Effect::StopDisplayLink]);
+    assert_eq!(
+        bg_clean,
+        vec![
+            Effect::StopDisplayLink,
+            Effect::SetVisible(false),
+            Effect::TrimMemory {
+                all: true,
+                memory_warning: false,
+            },
+        ]
+    );
 }
 
 #[test]
