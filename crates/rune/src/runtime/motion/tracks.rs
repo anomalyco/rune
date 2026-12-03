@@ -106,6 +106,60 @@ impl MotionState {
         }
     }
 
+    pub(in crate::runtime) fn rest(&mut self, node_index: &NodeIndex) {
+        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
+        shrink_vec(&mut self.flying, 16);
+        shrink_vec(&mut self.flights, 16);
+        shrink_map(&mut self.loops, 16);
+        self.launches.rest();
+        shrink_map(&mut self.grows, 32);
+        for stack in self.stacks.values_mut() {
+            shrink_vec(&mut stack.order, 16);
+            shrink_map(&mut stack.closing, 8);
+            shrink_map(&mut stack.tops, 16);
+            shrink_map(&mut stack.pending_heights, 8);
+            shrink_vec(&mut stack.seams, 8);
+            shrink_vec(&mut stack.runs, 8);
+        }
+        shrink_map(&mut self.stacks, 16);
+        self.fold_headers.retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.fold_headers, 16);
+        self.landing_holds.rest();
+        shrink_map(&mut self.reveals, 32);
+        shrink_vec(&mut self.reveals_kept, 16);
+        shrink_vec(&mut self.matched, 16);
+        shrink_vec(&mut self.handovers, 16);
+        if let Ok(mut scratch) = self.motion_scratch.try_borrow_mut() {
+            shrink_clear(&mut scratch, 32);
+        }
+        #[cfg(debug_assertions)]
+        crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn bloat_for_rest_test(&mut self, live: NodeId, live_path: String, dead: NodeId) {
+        self.flying.reserve(512);
+        self.grows.reserve(512);
+        self.reveals.reserve(512);
+        self.matched.reserve(512);
+        self.fold_headers.reserve(512);
+        self.fold_headers.insert(live, live_path);
+        self.fold_headers.insert(dead, "dead/header".to_owned());
+        self.motion_scratch.borrow_mut().reserve(512);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn rest_test_state(&self, id: NodeId) -> (usize, usize, usize, usize, usize, bool) {
+        (
+            self.flying.capacity(),
+            self.grows.capacity(),
+            self.reveals.capacity(),
+            self.matched.capacity(),
+            self.motion_scratch.borrow().capacity(),
+            self.fold_headers.contains_key(&id),
+        )
+    }
+
     #[inline]
     pub(in crate::runtime) fn flights(&self) -> &[TextFlight] {
         &self.flights
@@ -751,12 +805,12 @@ impl RuntimeCore {
                 if let Some(share) = g.give { gave.push((*id, (h0 - g.h) * share)); }
                 let now_moving = g.moving();
                 if !now_moving { g.give = None; }
-                if g.was_moving && !now_moving {
-                    if let Some(&ri) = self.tree.node_index.get(id)
-                        && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
-                    {
-                        self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
-                    }
+                if g.was_moving
+                    && !now_moving
+                    && let Some(&ri) = self.tree.node_index.get(id)
+                    && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
+                {
+                    self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
                 }
                 g.was_moving = now_moving;
                 stack.grown += (g.h - h0).max(0.0);

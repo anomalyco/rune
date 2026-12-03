@@ -310,6 +310,8 @@ impl crate::runtime::tracks::MotionState {
         node_id: NodeId,
         node_parent: Option<usize>,
         lifted: bool,
+        presented_y: f32,
+        target_y: f32,
         root_dy: f32,
         env_scale: f32,
         pinh: &mut Inh,
@@ -322,8 +324,7 @@ impl crate::runtime::tracks::MotionState {
             let raw_dy = pinh.dy;
             let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen);
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
-            let cur_top_pt = anchor_to[1] + (scene.presented(node_id).map_or(0.0, |p| p.rect.y) + pinh.dy - anchor[1]) * scale;
-            let target_y = nodes.iter().find(|n| n.id == node_id).map_or(0.0, |n| n.target[1]);
+            let cur_top_pt = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
             let dest_top_pt = anchor_to[1] + (target_y + raw_dy - anchor[1]) * scale;
             if let Some(sc) = self.launches().slot_clip(scene, node_id, cur_top_pt, dest_top_pt, env_scale) {
                 pinh.clip = sc;

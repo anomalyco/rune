@@ -485,4 +485,22 @@ fn run_embed_frame_at_advances_clock_to_target_and_preserves_wall_cpu_timing() {
     assert_eq!(surface.rt.core().frame.frame_target(), Some(target2));
 }
 
+#[test]
+fn run_embed_frame_at_none_matches_untimed_embed_frame_entry_point() {
+    let start = crate::time::now();
+    let mut s_none = MockEmbedSurface::new(start);
+    s_none.acquires.push_back(Acquire::Ready(1));
+    let out_none = run_embed_frame_at(&mut s_none, None);
+
+    let mut s_plain = MockEmbedSurface::new(start);
+    s_plain.acquires.push_back(Acquire::Ready(1));
+    let out_plain = run_embed_frame(&mut s_plain);
+
+    assert!(out_none.drew);
+    assert!(out_plain.drew);
+    assert_eq!(s_none.rt.core().frame.frame_target(), Some(s_none.clock.last()));
+    assert_eq!(s_plain.rt.core().frame.frame_target(), Some(s_plain.clock.last()));
+}
+
+
 

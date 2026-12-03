@@ -783,3 +783,60 @@ fn delegated_a11y_action_mirrors_and_dispatches_on_web() {
     rt.frame(0.016);
     assert_eq!(rt.state.log, vec![("o1".to_owned(), Ak::Click), ("t1".to_owned(), Ak::Click)]);
 }
+
+#[test]
+fn indexed_a11y_actions_resolve_click_caret_browse_and_scroll_without_touching_exiting_nodes() {
+    struct A11yIdx {
+        clicks: usize,
+        epoch: u32,
+    }
+    fn view(s: &A11yIdx, _: &mut Cx<A11yIdx>) -> El {
+        col()
+            .size(240.0, 160.0)
+            .child(
+                el().key("btn")
+                    .size(80.0, 28.0)
+                    .label("Go")
+                    .on_press(|s: &mut A11yIdx| s.clicks += 1),
+            )
+            .child(
+                col()
+                    .key(format!("sc-{}", s.epoch))
+                    .size(200.0, 60.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .transition(crate::Transition::opacity())
+                    .child(el().key("tall").size(200.0, 300.0).min_h(300.0)),
+            )
+    }
+
+    let mut rt = Runtime::new(A11yIdx { clicks: 0, epoch: 0 }, view, (240.0, 160.0), Env::default());
+    rt.frame(0.0);
+
+    assert!(rt.accessibility_action("btn", Ak::Click, None));
+    assert!(rt.accessibility_action(
+        "sc-0",
+        Ak::ScrollDown,
+        Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Item)),
+    ));
+    rt.frame(0.016);
+    assert_eq!(rt.state.clicks, 1);
+    let tall_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tall")).unwrap();
+    assert!(tall_el.scrolled[1] > 0.0, "tall scrolled={:?}", tall_el.scrolled);
+
+    // Unmount `sc-0` into an exiting fade and verify `a11y_action` rejects the exiting node id.
+    let sc0_node = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("sc-0"))
+        .map(|(id, _)| *id)
+        .unwrap();
+    rt.update(|s, _| s.epoch = 1);
+    rt.frame(0.016);
+    assert!(!rt.core_mut().a11y_action(&accesskit::ActionRequest {
+        action: Ak::ScrollDown,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: sc0_node,
+        data: None,
+    }));
+}

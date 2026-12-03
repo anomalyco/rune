@@ -181,3 +181,85 @@ fn skip_test_without_gpu_skips_only_missing_adapter_when_opted_in() {
         assert!(panicked.is_err(), "real GPU error must not be skipped even with opt-in: {error}");
     }
 }
+
+#[test]
+fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() {
+    use super::{Reason, pick_with};
+    use wgpu::DeviceType::*;
+
+    let make_list = || {
+        let mut dgpu = gpu("NVIDIA RTX", DiscreteGpu, 0x10de, 0x2c05);
+        dgpu.backend = wgpu::Backend::Vulkan;
+        dgpu.device_pci_bus_id = "0000:01:00.0".into();
+        let mut igpu = gpu("AMD iGPU", IntegratedGpu, 0x1002, 0x13c0);
+        igpu.backend = wgpu::Backend::Vulkan;
+        igpu.device_pci_bus_id = "0000:0f:00.0".into();
+        let cpu = gpu("llvmpipe", Cpu, 0, 0);
+        (vec!["dgpu", "igpu", "cpu"], vec![(dgpu, true), (igpu, true), (cpu, true)])
+    };
+
+    // 1. Compositor PCI misses (`0000:99:00.0`) and `displays` hits `0x1002:0x13c0`:
+    //    adapter enumeration must run ONCE (reusing cached infos), never twice.
+    let mut enum_calls = 0usize;
+    let (picked, reason, count) = pick_with(
+        None,
+        None,
+        Some("0000:99:00.0"),
+        || vec![(0x1002, 0x13c0)],
+        true,
+        false,
+        || {
+            enum_calls += 1;
+            make_list()
+        },
+        |_| unreachable!("display matched"),
+    )
+    .unwrap();
+    assert_eq!(enum_calls, 1, "compositor miss + display probe must enumerate once");
+    assert_eq!((picked, reason, count), ("igpu", Reason::Display, Some(2)));
+
+    // 2. Compositor PCI matches (`0000:01:00.0`): `displays` closure is never invoked.
+    let mut enum_calls = 0usize;
+    let mut display_calls = 0usize;
+    let (picked, reason, count) = pick_with(
+        None,
+        None,
+        Some("0000:01:00.0"),
+        || {
+            display_calls += 1;
+            vec![(0x1002, 0x13c0)]
+        },
+        true,
+        false,
+        || {
+            enum_calls += 1;
+            make_list()
+        },
+        |_| unreachable!("compositor matched"),
+    )
+    .unwrap();
+    assert_eq!((enum_calls, display_calls), (1, 0));
+    assert_eq!((picked, reason, count), ("dgpu", Reason::Compositor, Some(2)));
+
+    // 3. Explicit `WGPU_POWER_PREF` skips enumeration completely.
+    let mut enum_calls = 0usize;
+    let (picked, reason, count) = pick_with(
+        None,
+        Some(wgpu::PowerPreference::HighPerformance),
+        Some("0000:01:00.0"),
+        || unreachable!("env_power returns early"),
+        false,
+        false,
+        || {
+            enum_calls += 1;
+            make_list()
+        },
+        |p| {
+            assert_eq!(p, wgpu::PowerPreference::HighPerformance);
+            Ok("perf")
+        },
+    )
+    .unwrap();
+    assert_eq!((enum_calls, picked, reason, count), (0, "perf", Reason::EnvPower, None));
+}
+

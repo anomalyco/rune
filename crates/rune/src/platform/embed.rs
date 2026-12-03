@@ -24,7 +24,7 @@ use crate::time::Instant;
 use crate::tooling::AppSpec;
 #[cfg(target_vendor = "apple")]
 use crate::tooling::runtime_for;
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 use crate::tooling::runtime_for_configured;
 use crate::window::Missed;
 
@@ -244,6 +244,32 @@ impl LayerHostCore {
         self.suspended = true;
     }
 
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    fn attach_surface(
+        &mut self,
+        rt: &mut RuntimeCore,
+        surface: wgpu::Surface<'static>,
+        viewport: (f32, f32),
+        scale: f32,
+        unsupported_msg: &'static str,
+    ) -> Result<(), String> {
+        let scale = scale.max(1.0);
+        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
+        let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        let srgb_blend = rt.srgb_blend();
+        let (config, _) = crate::window::surface_config(&surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false)
+            .ok_or_else(|| unsupported_msg.to_owned())?;
+        crate::window::configure(&surface, &self.gpu, &config)?;
+        let target_format = crate::window::blend_target(config.format, srgb_blend);
+        crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
+        self.surface = Some(AttachedSurface { surface, config });
+        self.surface_health.step(EmbedSurfaceEvent::Resized);
+        self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
+        rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
+        Ok(())
+    }
+
     #[cfg(target_vendor = "apple")]
     unsafe fn attach_core_animation_layer(
         &mut self,
@@ -264,21 +290,7 @@ impl LayerHostCore {
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
                 .map_err(|e| format!("create_surface_unsafe: {e}"))?
         };
-        let scale = scale.max(1.0);
-        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
-        let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let srgb_blend = rt.srgb_blend();
-        let (config, _) = crate::window::surface_config(&surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false)
-            .ok_or_else(|| "CAMetalLayer has no supported wgpu surface configuration".to_owned())?;
-        crate::window::configure(&surface, &self.gpu, &config)?;
-        let target_format = crate::window::blend_target(config.format, srgb_blend);
-        crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
-        self.surface = Some(AttachedSurface { surface, config });
-        self.surface_health.step(EmbedSurfaceEvent::Resized);
-        self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
-        rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
-        Ok(())
+        self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
     }
 
     #[cfg(target_os = "android")]
@@ -293,21 +305,7 @@ impl LayerHostCore {
         self.surface = None;
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let surface = unsafe { create_android_surface(&self.gpu.instance, native_window) }?;
-        let scale = scale.max(1.0);
-        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
-        let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let srgb_blend = rt.srgb_blend();
-        let (config, _) = crate::window::surface_config(&surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false)
-            .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
-        crate::window::configure(&surface, &self.gpu, &config)?;
-        let target_format = crate::window::blend_target(config.format, srgb_blend);
-        crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
-        self.surface = Some(AttachedSurface { surface, config });
-        self.surface_health.step(EmbedSurfaceEvent::Resized);
-        self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
-        rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
-        Ok(())
+        self.attach_surface(rt, surface, viewport, scale, "Android ANativeWindow has no supported wgpu surface configuration")
     }
 
     fn resize(&mut self, rt: &mut RuntimeCore, viewport: (f32, f32), scale: f32) {
@@ -428,28 +426,10 @@ impl<S: 'static> LayerHost<S> {
         wake: Waker,
     ) -> Result<Self, String> {
         // SAFETY: caller upholds `from_core_animation_layer`'s safety contract.
-        let (mut core, size, scale, now) = unsafe { LayerHostCore::from_core_animation_layer(layer, viewport, scale) }?;
-        let host_wake = wake.clone();
-        #[cfg(target_os = "ios")]
-        let text_scale_wake = wake.clone();
-        let mut rt = runtime_for(spec, state, size, Env::new(dark, scale), wake);
-        #[cfg(target_os = "ios")]
-        {
-            rt.set_touch_controls(true);
-            rt.core_mut().host.open_urls_natively = true;
-            rt.core_mut().host.text_menus = true;
-            let text_scale = crate::platform::text_scale::current();
-            core.last_system_text_scale = text_scale;
-            rt.set_system_text_scale(text_scale);
-            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
-            rt.set_system_accent(crate::system_accent());
-            crate::platform::text_scale::follow_waker(text_scale_wake);
-        }
-        core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
+        unsafe { Self::from_core_animation_layer_configured(layer, spec, state, viewport, scale, dark, wake, None) }
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(target_vendor = "apple")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn from_core_animation_layer_configured(
         layer: *mut c_void,
@@ -464,17 +444,24 @@ impl<S: 'static> LayerHost<S> {
         // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
         let (mut core, size, scale, now) = unsafe { LayerHostCore::from_core_animation_layer(layer, viewport, scale) }?;
         let host_wake = wake.clone();
+        #[cfg(target_os = "ios")]
         let text_scale_wake = wake.clone();
-        let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
-        rt.set_touch_controls(true);
-        rt.core_mut().host.open_urls_natively = true;
-        rt.core_mut().host.text_menus = true;
-        let text_scale = crate::platform::text_scale::current();
-        core.last_system_text_scale = text_scale;
-        rt.set_system_text_scale(text_scale);
-        rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
-        rt.set_system_accent(crate::system_accent());
-        crate::platform::text_scale::follow_waker(text_scale_wake);
+        let mut rt = match config {
+            None => runtime_for(spec, state, size, Env::new(dark, scale), wake),
+            Some(cfg) => runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, Some(cfg)),
+        };
+        #[cfg(target_os = "ios")]
+        {
+            rt.set_touch_controls(true);
+            rt.core_mut().host.open_urls_natively = true;
+            rt.core_mut().host.text_menus = true;
+            let text_scale = crate::platform::text_scale::current();
+            core.last_system_text_scale = text_scale;
+            rt.set_system_text_scale(text_scale);
+            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+            rt.set_system_accent(crate::system_accent());
+            crate::platform::text_scale::follow_waker(text_scale_wake);
+        }
         core.configure_runtime(rt.core_mut(), now);
         Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
     }

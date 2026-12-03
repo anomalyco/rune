@@ -402,8 +402,8 @@ impl RuntimeCore {
                 };
                 let box_rect = anchor.unwrap_or(e);
                 if box_rect[2] <= box_rect[0] && box_rect[3] <= box_rect[1] {
-                    let path = self.tree.nodes[i].path.clone();
-                    if self.paint.unresolved_anchor_warnings.insert((path.clone(), "<tooltip>".to_owned())) {
+                    let path = &self.tree.nodes[i].path;
+                    if self.paint.note_unresolved_anchor(path, "<tooltip>") {
                         eprintln!("rune: tooltip on {path:?} skipped because its anchor rect is empty (never drawn at origin)");
                     }
                 } else {

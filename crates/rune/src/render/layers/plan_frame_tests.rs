@@ -307,3 +307,87 @@ fn tiny_and_wider_sibling_layers_settle_without_allocating() {
     }
     assert_eq!(&per_cycle[2..], &[0; 4], "allocations per open/redraw/close cycle: {per_cycle:?}");
 }
+
+#[test]
+fn spec_isolates_cached_hit_shader_search_and_dependent_formats_stay_in_lockstep() {
+    use crate::el::ShaderSpec;
+    use crate::render::element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
+
+    let bounds = [0.0, 0.0, 32.0, 32.0];
+    assert!(!spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(true, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, true, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 0.8, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::PlusLighter, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, true, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 2.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0, 0, 0, 1], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], [0.0, 0.0, 8.0, 8.0], false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, true, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [8.0, 8.0, 2.0, 4.0]));
+
+    let mut shader_layer = Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default());
+    shader_layer.params[3] = LAYER_SHADER_PARAM;
+    assert_eq!(
+        needed_layer_features(&[shader_layer, rect(bounds, [1.0; 4]), Instance::end_layer()]),
+        (true, false, false),
+    );
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    assert!(!renderer.layers.has_targets());
+
+    // Inline-only layer populates `layers.targets` with `[None]`: `has_targets()` stays false so
+    // `add_format` does not compile an unused layer composite pipeline.
+    let inline_only = [
+        Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default()),
+        rect(bounds, [1.0; 4]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &inline_only, (64, 64));
+    assert_eq!(renderer.layer_stats().targets, 0);
+    assert!(!renderer.layers.has_targets());
+    renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    assert!(!renderer.layers.pipelines.iter().any(|(f, _)| *f == wgpu::TextureFormat::Bgra8Unorm));
+
+    // Cached parent hit marks nested child layers `Covered` in O(1), and `has_targets()` turns
+    // true so `try_set_format` registers the dependent layer format.
+    let mut cached_open = Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default());
+    cached_open.params[3] = 1.0;
+    cached_open.radii = pack_u64_f32(101);
+    cached_open.uv = pack_u64_f32(202);
+    let child_open = Instance::begin_layer([4.0, 4.0, 16.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    let cached_scene = [
+        cached_open,
+        child_open,
+        rect([4.0, 4.0, 16.0, 16.0], [1.0; 4]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &cached_scene, (64, 64));
+    assert!(renderer.layers.has_targets());
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &cached_scene, (64, 64));
+    assert!(renderer.layers.plan[0].cached_hit);
+    assert_eq!(renderer.layers.plan[1].planned, Planned::Covered);
+
+    renderer.try_set_format(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb).expect("set format");
+    assert!(renderer.layers.pipelines.iter().any(|(f, _)| *f == wgpu::TextureFormat::Rgba8UnormSrgb));
+
+    // Unsorted `set_element_shaders` sorts once and resolves `layer_instance` via binary search.
+    let wgsl = "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }";
+    let d_late = ElementShaderDraw::new(3, ShaderSpec::new(wgsl), [16.0, 16.0], [0.0, 0.0, 16.0, 16.0], 1.0, 0.0, [[0.0; 4]; 16], 0);
+    let d_early = ElementShaderDraw::new(0, ShaderSpec::new(wgsl), [16.0, 16.0], [16.0, 0.0, 16.0, 16.0], 1.0, 0.0, [[0.0; 4]; 16], 0);
+    renderer.set_element_shaders(&[d_late, d_early]);
+    let shader_scene = [
+        shader_layer,
+        rect([16.0, 0.0, 16.0, 16.0], [1.0; 4]),
+        Instance::end_layer(),
+        shader_layer,
+        rect([0.0, 0.0, 16.0, 16.0], [1.0; 4]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &shader_scene, (64, 64));
+    assert_eq!(renderer.layers.plan[0].shader, Some(0));
+    assert_eq!(renderer.layers.plan[1].shader, Some(1));
+}
+

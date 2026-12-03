@@ -19,6 +19,7 @@ pub(crate) struct InputWindow {
     root: u32,
     window: u32,
     last: Option<Vec<Rectangle>>,
+    scratch: Vec<Rectangle>,
 }
 
 impl InputWindow {
@@ -45,7 +46,7 @@ impl InputWindow {
         let version = connection.shape_query_version().ok()?.reply().ok()?;
         if (version.major_version, version.minor_version) < (1, 1) { return None; }
         let root = connection.setup().roots.get(screen)?.root;
-        Some(Self { connection, root, window: id, last: None, watch: std::cell::RefCell::default(), wake, visible: std::cell::Cell::new(false), follow: std::cell::Cell::new(follow), input: std::cell::Cell::new(input), keys })
+        Some(Self { connection, root, window: id, last: None, scratch: Vec::new(), watch: std::cell::RefCell::default(), wake, visible: std::cell::Cell::new(false), follow: std::cell::Cell::new(follow), input: std::cell::Cell::new(input), keys })
     }
     /// Gives the shown window the keyboard focus, for `request_keys` or a click, as the macOS
     /// panel takes it. Focus reverts to the root window when it hides, for the window manager to
@@ -89,23 +90,31 @@ impl InputWindow {
         Some((((desktop.0 - i32::from(p.dst_x)) as f32 / scale, (desktop.1 - i32::from(p.dst_y)) as f32 / scale), desktop))
     }
     pub fn regions(&mut self, rects: &[[f32; 4]], scale: f32) {
-        let rects: Vec<_> = rects.iter().filter_map(|r| {
-            let x = (r[0] * scale).floor().max(0.0).min(i16::MAX as f32) as i16;
-            let y = (r[1] * scale).floor().max(0.0).min(i16::MAX as f32) as i16;
-            let width = ((r[2] * scale).ceil() - f32::from(x)).clamp(0.0, u16::MAX as f32) as u16;
-            let height = ((r[3] * scale).ceil() - f32::from(y)).clamp(0.0, u16::MAX as f32) as u16;
-            (width > 0 && height > 0).then_some(Rectangle { x, y, width, height })
-        }).collect();
-        if self.last.as_ref().is_some_and(|last| last.len() == rects.len() && last.iter().zip(&rects).all(|(a, b)|
-            (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height))) { return; }
+        let mapped = || rects.iter().filter_map(|r| x11_input_rect(r, scale));
+        if self.last.as_ref().is_some_and(|last| {
+            mapped().map(|r| (r.x, r.y, r.width, r.height)).eq(last.iter().map(|r| (r.x, r.y, r.width, r.height)))
+        }) {
+            return;
+        }
+        self.scratch.clear();
+        self.scratch.extend(mapped());
         // X11 retains its implicit button grab through release even if input shape changes.
-        if self.connection.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &rects)
+        if self.connection.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &self.scratch)
             .ok().and_then(|request| request.check().ok()).is_some() {
             // This connection is separate from wgpu's. Wait for the shape to be applied
             // before presenting pixels, rather than racing two independent X11 streams.
-            self.last = Some(rects);
+            std::mem::swap(self.last.get_or_insert_with(Vec::new), &mut self.scratch);
         }
     }
+}
+
+pub(crate) fn x11_input_rect(r: &[f32; 4], scale: f32) -> Option<Rectangle> {
+    if r.iter().any(|v| v.is_nan()) || !scale.is_finite() || scale <= 0.0 { return None; }
+    let x = (r[0] * scale).floor().max(0.0).min(f32::from(i16::MAX)) as i16;
+    let y = (r[1] * scale).floor().max(0.0).min(f32::from(i16::MAX)) as i16;
+    let width = ((r[2] * scale).ceil() - f32::from(x)).clamp(0.0, f32::from(u16::MAX)) as u16;
+    let height = ((r[3] * scale).ceil() - f32::from(y)).clamp(0.0, f32::from(u16::MAX)) as u16;
+    (width > 0 && height > 0).then_some(Rectangle { x, y, width, height })
 }
 
 impl Drop for InputWindow { fn drop(&mut self) { self.hide(); } }
@@ -128,3 +137,8 @@ pub(crate) fn output_crtc(output: u32) -> Option<u32> {
         })())
     })
 }
+
+#[cfg(test)]
+#[path = "overlay_tests.rs"]
+mod tests;
+

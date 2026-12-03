@@ -385,7 +385,7 @@ impl AndroidSurface {
         rt: &mut Runtime<S>,
     ) -> EmbedFrame {
         let mut draw = PageDraw { surface: self, renderer, clock, compositor, rt };
-        embed_frame::run_embed_frame(&mut draw).into()
+        embed_frame::run_embed_frame_at(&mut draw, None).into()
     }
 
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {

@@ -49,6 +49,15 @@ pub(in crate::runtime) struct Launches {
     trace_events: Vec<LaunchTraceEvent>,
 }
 
+impl Launches {
+    pub(super) fn rest(&mut self) {
+        use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.launches, 16);
+        shrink_vec(&mut self.recent_sources, 16);
+        shrink_vec(&mut self.trace_events, 16);
+    }
+}
+
 impl Drop for Launches {
     fn drop(&mut self) {
         let mut gates = Vec::new();

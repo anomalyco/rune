@@ -112,7 +112,7 @@ fn has_path_bind(el: &El) -> bool {
 fn own_has_pixels(el: &El) -> bool {
     el.vis.cold.get().is_some_and(|v| v.pixels.is_some() || v.image_menu.is_some())
         || el.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
-        || el.cold.get().is_some_and(|c| c.input.as_ref().is_some_and(|i| i.pill_image.is_some()))
+        || el.cold.get().is_some_and(|c| c.input.as_deref().is_some_and(crate::el::InputSpec::has_pixel_closures))
 }
 
 /// Whether `el` or anything under it holds a `Pixels` / `Image` handle.

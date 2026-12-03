@@ -217,9 +217,11 @@ impl RuntimeCore {
     /// rows it's stuck over.
     #[inline]
     pub(in crate::runtime) fn update_layer_paint_order(&mut self) {
-        let Self { paint, tree, motion, scroll, scene, .. } = self;
+        let Self { paint, tree, commit, motion, scroll, scene, .. } = self;
+        let key_index = tree.key_index_for(&tree.nodes, commit.commit_gen());
         paint.update_layer_paint_order(
             tree,
+            key_index,
             &motion.flying,
             |id| motion.launches().launched(id),
             |i| {

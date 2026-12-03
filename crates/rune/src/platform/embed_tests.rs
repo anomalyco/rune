@@ -143,3 +143,51 @@ fn layer_host_compositor_receives_instance_and_adapter() {
         "LayerHost Frame::adapter info must match Frame::device.adapter_info()",
     );
 }
+
+#[test]
+fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode() {
+    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+    let layer1: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let layer2: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let view = |s: &u32, _: &mut Cx<u32>| -> El { col().size(100.0, 60.0).child(crate::text(format!("{s}"))) };
+    let (_, state, _, mut cfg) = crate::App::new(AppSpec::new("embed-reattach", (100.0, 60.0), || 7u32, view))
+        .srgb_blend(false)
+        .into_parts(None);
+    let spec = AppSpec::new("embed-reattach", (100.0, 60.0), || 7u32, view);
+    // SAFETY: `layer1` is a valid retained `CAMetalLayer` outliving initial attachment.
+    let host = unsafe {
+        LayerHost::from_core_animation_layer_configured(
+            Retained::as_ptr(&layer1) as *mut std::ffi::c_void,
+            &spec,
+            state,
+            (100.0, 60.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+            Some(std::mem::take(&mut cfg)),
+        )
+    };
+    let Ok(mut host) = host else { return };
+    assert!(host.has_surface());
+    assert!(!host.runtime().srgb_blend());
+    assert!(host.frame().drew);
+
+    host.runtime_mut().update(|s, _| *s = 42);
+    host.detach_surface();
+    assert!(!host.has_surface());
+    assert!(!host.frame().drew, "detached surface skips drawing while keeping state");
+
+    // SAFETY: `layer2` is a valid retained `CAMetalLayer` outliving `host`.
+    unsafe {
+        host.attach_core_animation_layer(Retained::as_ptr(&layer2) as *mut std::ffi::c_void, (140.0, 90.0), 2.0)
+            .expect("reattach second CAMetalLayer");
+    }
+    assert!(host.has_surface());
+    assert!(!host.runtime().srgb_blend(), "reattach preserves linear blend mode");
+    assert_eq!(host.runtime().state, 42, "reattach preserves runtime state");
+    assert!(host.frame().drew);
+    drop(host);
+    drop(layer2);
+    drop(layer1);
+}
+

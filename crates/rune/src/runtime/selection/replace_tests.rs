@@ -335,4 +335,79 @@ fn replace_text_byte_order_draws_rlo_and_mixed_bidi_strictly_ltr_with_caret_and_
     rt.pointer_up(caret_xs[d_idx] + 1.0, mid_y);
     rt.frame(0.016);
     assert_eq!(rt.state.edit.focus, sample.find('d').unwrap());
+    assert!(!rt.state.edit.is_byte_order(), "view-only text_byte_order override must be restored after click");
+
+    // Drag selection across 'c'..'d' also installs and restores byte_order_override cleanly.
+    rt.pointer_down(caret_xs[c_idx] + 0.5, mid_y);
+    rt.pointer_move(caret_xs[d_idx] + 4.0, mid_y);
+    rt.pointer_up(caret_xs[d_idx] + 4.0, mid_y);
+    rt.frame(0.016);
+    assert!(!rt.state.edit.is_byte_order(), "view-only text_byte_order override must be restored after drag");
+    assert!(rt.state.edit.anchor < rt.state.edit.focus);
+}
+
+#[test]
+fn edit_override_guard_and_panicking_paste_hook_restore_all_overrides() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use crate::runtime::selection::click::{EditOverrideGuard, ViewEditOverrides};
+    use crate::{App, AppSpec};
+
+    // 1. Direct `EditOverrideGuard` unwind safety.
+    let mut edit = TextEdit::new("abcdef").with_concealed([0..1]).with_replacements([(1..2, "X")]);
+    assert!(!edit.is_byte_order());
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let g = EditOverrideGuard::new(
+            &mut edit,
+            ViewEditOverrides {
+                concealed: Some(vec![2..4]),
+                replacements: Some(vec![(4..6, "YY".into())]),
+                byte_order: Some(true),
+            },
+        );
+        assert_eq!(g.concealed(), &[2..4]);
+        assert_eq!(g.replacements().len(), 1);
+        assert!(g.is_byte_order());
+        panic!("simulated edit panic");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(edit.concealed(), &[0..1]);
+    assert_eq!(edit.replacements(), &[(1..2, "X".to_owned())]);
+    assert!(!edit.is_byte_order());
+
+    // 2. End-to-end runtime `on_input_paste` panic caught by `recover_panics(true)` restores `s.edit`.
+    struct PastePanicState {
+        edit: TextEdit,
+    }
+    let spec = AppSpec::new(
+        "paste-panic",
+        (320.0, 160.0),
+        || {
+            let mut edit = TextEdit::new("hello world");
+            edit.focused = true;
+            PastePanicState { edit }
+        },
+        |s: &PastePanicState, _| {
+            col().size(320.0, 160.0).child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("in")
+                    .on_edit(|s: &mut PastePanicState| &mut s.edit)
+                    .conceal(vec![0..2])
+                    .replace_ranges(vec![(3..5, "ZZ".to_owned())])
+                    .text_byte_order(true)
+                    .on_input_paste(|_: &mut PastePanicState, _, _| panic!("paste hook exploded")),
+            )
+        },
+    );
+    let mut rt = App::new(spec).recover_panics(true).headless_runtime((320.0, 160.0), Env::default());
+    rt.frame(0.0);
+    assert!(rt.state.edit.concealed().is_empty());
+    assert!(rt.state.edit.replacements().is_empty());
+    assert!(!rt.state.edit.is_byte_order());
+
+    rt.paste("boom");
+    rt.frame(0.016);
+    assert!(rt.panic_report().is_some(), "panic recovery caught paste panic");
+    assert!(rt.state.edit.concealed().is_empty(), "concealed override must be restored on unwind");
+    assert!(rt.state.edit.replacements().is_empty(), "replacements override must be restored on unwind");
+    assert!(!rt.state.edit.is_byte_order(), "byte_order override must be restored on unwind");
 }

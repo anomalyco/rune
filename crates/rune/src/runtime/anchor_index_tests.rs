@@ -73,3 +73,51 @@ fn painting_anchored_overlays_resolves_through_the_key_index() {
     let early = at(&core.tree.nodes, "early", None);
     assert_eq!(core.anchor_of(early), Some(at(&core.tree.nodes, "first", None)));
 }
+
+#[test]
+fn update_layer_paint_order_lifts_chained_anchors_through_key_index() {
+    fn chain_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut root = col().w_full().h_full();
+        // 12 anchored overlays (> SCAN_READS = 8) mounted BEFORE the raised trigger they chain onto.
+        root = root.child(
+            el().key("pop-0")
+                .size(16.0, 16.0)
+                .anchored("raised-trig", Side::Bottom, Align::Start, 2.0),
+        );
+        for k in 1..12 {
+            let prev = format!("pop-{}", k - 1);
+            root = root.child(
+                el().key(format!("pop-{k}"))
+                    .size(16.0, 16.0)
+                    .anchored(prev, Side::Bottom, Align::Start, 2.0),
+            );
+        }
+        root.child(
+            col().key("raised-box")
+                .raise()
+                .child(el().key("raised-trig").size(24.0, 24.0))
+                .child(el().key("spin").size(8.0, 8.0).looping(crate::LoopSpec::rotation(1.0))),
+        )
+    }
+
+    let mut rt = Runtime::new((), chain_view, (400.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().key_index_for(&rt.core().tree.nodes).is_some());
+
+    // Re-run `update_layer_paint_order` while `key_index` is live and verify the entire 12-deep
+    // anchor chain paints strictly after `raised-trig` in chain order.
+    rt.core_mut().update_layer_paint_order();
+    let core = rt.core();
+    let order = core.paint.layer_paint_order();
+    let rank_of = |key: &str| {
+        let idx = at(&core.tree.nodes, key, None);
+        order.iter().position(|&n| n == idx).expect("in paint order")
+    };
+    let mut prev_rank = rank_of("raised-trig");
+    for k in 0..12 {
+        let r = rank_of(&format!("pop-{k}"));
+        assert!(r > prev_rank, "pop-{k} (rank {r}) must paint after its anchor (rank {prev_rank})");
+        prev_rank = r;
+    }
+}

@@ -28,6 +28,8 @@ pub(super) struct Layer {
     pub(super) support: f32,
     /// The node and signature `El::cache` asked to keep it under.
     pub(super) cache: Option<(u64, u64)>,
+    /// Whether `cache` matched a retained texture at the start of `prepare_layers`.
+    pub(super) cached_hit: bool,
     pub(super) planned: Planned,
     /// `Instance::turned`: the composite turns `angle` radians about `pivot`.
     pub(super) turn: Option<(f32, [f32; 2])>,

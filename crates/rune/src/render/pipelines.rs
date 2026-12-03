@@ -371,13 +371,8 @@ impl Renderer {
         }
     }
 
-    /// Builds the pipeline for another target format (e.g. an `Rgba16Float` layer), once.
-    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
-            let p = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
-            self.extra.push((format, p));
-        }
-        if self.layer_stats().targets > 0 { self.add_layer_format(device, format); }
+    fn register_dependent_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.layers.has_targets() { self.add_layer_format(device, format); }
         let [vw, vh] = self.target_frame(None).1;
         // A format that joins while backdrops are pooled gets its copy before the next draw, at
         // the place and size of the ones the last frame made.
@@ -385,6 +380,15 @@ impl Renderer {
             self.ensure_backdrop(device, format, origin, size);
         }
         if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
+    }
+
+    /// Builds the pipeline for another target format (e.g. an `Rgba16Float` layer), once.
+    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
+            let p = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
+            self.extra.push((format, p));
+        }
+        self.register_dependent_format(device, format);
     }
 
     /// Switches the frame pass's target format (setting `srgb_blend` from `format`: `true` for
@@ -441,17 +445,10 @@ impl Renderer {
             None => self.start_pinned(device),
         }
         self.srgb_blend = default_srgb_blend(format);
-        if self.layer_stats().targets > 0 { self.add_layer_format(device, format); }
-        let [vw, vh] = self.target_frame(None).1;
-        // A format that joins while backdrops are pooled gets its copy before the next draw, at
-        // the place and size of the ones the last frame made.
-        if let Some((origin, size)) = self.backdrops.first().map(|b| (b.origin, [b.texture.width(), b.texture.height()])) && vw > 0 && vh > 0 {
-            self.ensure_backdrop(device, format, origin, size);
-        }
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
-            s.add_format(device, format);
         }
+        self.register_dependent_format(device, format);
         Ok(())
     }
 

@@ -195,7 +195,7 @@ impl TreeState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn index_of_id(&self, id: NodeId) -> Option<usize> { self.node_index.get(&id).copied() }
+    pub(crate) fn index_of_id(&self, id: NodeId) -> Option<usize> { self.node_index.get(&id).copied() }
     #[inline]
     pub(in crate::runtime) fn node_by_id(&self, id: NodeId) -> Option<&Node> { self.nodes.get(*self.node_index.get(&id)?) }
     #[inline]

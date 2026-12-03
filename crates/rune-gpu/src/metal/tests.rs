@@ -864,3 +864,32 @@ fn an_empty_metallib_is_refused() {
     let (device, _queue) = gpu();
     assert_eq!(super::shader::library(&shared(&device), &[]).err().as_deref(), Some("an empty metallib"));
 }
+
+#[test]
+fn record_lost_is_idempotent_and_enqueues_lost_callback_ahead_of_pending_work() {
+    let (device, _queue) = gpu();
+    let order = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let o_lost = order.clone();
+    device.set_device_lost_callback(move |reason, msg| {
+        o_lost.lock().push(format!("lost:{reason:?}:{msg}"));
+    });
+    let sh = shared(&device);
+    {
+        let mut st = sh.state.lock();
+        let o_work = order.clone();
+        st.callbacks.push_back((0, super::submit::Callback::Done(Box::new(move || {
+            o_work.lock().push("work".into());
+        }))));
+        assert!(sh.record_lost(&mut st, wgpu::DeviceLostReason::Destroyed, "first-loss".into()));
+        assert!(!sh.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "second-loss".into()));
+    }
+    sh.dispatch();
+    assert_eq!(
+        *order.lock(),
+        vec!["lost:Destroyed:first-loss".to_owned(), "work".to_owned()],
+    );
+    let lost = sh.lost.lock();
+    assert_eq!(lost.reason, wgpu::DeviceLostReason::Destroyed);
+    assert_eq!(lost.message.as_deref(), Some("first-loss"));
+}
+

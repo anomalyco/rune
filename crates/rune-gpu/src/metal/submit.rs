@@ -328,14 +328,7 @@ impl Shared {
         if !st.retire.front().is_some_and(|p| p.value <= signaled && completed(&p.cb)) { return None }
         let p = st.retire.pop_front()?;
         if let Some(message) = failed(&p.cb) {
-            let mut lost = self.lost.lock();
-            if lost.message.is_none() {
-                lost.reason = wgpu::DeviceLostReason::Unknown;
-                lost.message = Some(message.clone());
-                if let Some(f) = lost.callback.take() {
-                    st.callbacks.push_front((0, Callback::Lost(f, wgpu::DeviceLostReason::Unknown, message)));
-                }
-            }
+            self.record_lost(st, wgpu::DeviceLostReason::Unknown, message);
         }
         st.retired = st.retired.max(p.value);
         Some(p)

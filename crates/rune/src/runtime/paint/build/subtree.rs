@@ -247,6 +247,7 @@ impl RuntimeCore {
                 }
                 continue;
             };
+            let presented_y = p.rect.y;
             let (mut pinh, mut pcold_buf) = if is_root {
                 (root_pinh, Some(root_pcold))
             } else {
@@ -339,19 +340,10 @@ impl RuntimeCore {
 
             let flight_dest = if is_flight {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                let root_dy = self.root_y_offset();
+                let (root_dy, target_y) = (self.root_y_offset(), self.tree.nodes[i].target[1]);
                 let dest = self.motion.flight_inh(
-                    &self.tree.nodes,
-                    &self.paint,
-                    &self.scene,
-                    self.commit.commit_gen(),
-                    node_id,
-                    node_parent,
-                    !is_root && !flight_in_place,
-                    root_dy,
-                    s,
-                    &mut pinh,
-                    &mut pc,
+                    &self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id,
+                    node_parent, !is_root && !flight_in_place, presented_y, target_y, root_dy, s, &mut pinh, &mut pc,
                 );
                 pcold_buf = Some(pc);
                 dest

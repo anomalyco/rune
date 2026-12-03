@@ -105,7 +105,7 @@ impl requests::ScrollTables {
 fn node_has_pixels(n: &Node) -> bool {
     n.vis.cold.get().is_some_and(|v| v.pixels.is_some() || v.image_menu.is_some())
         || n.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
-        || n.input.as_ref().is_some_and(|i| i.pill_image.is_some())
+        || n.input.as_ref().is_some_and(|i| i.has_pixel_closures())
 }
 
 impl RuntimeCore {
@@ -126,7 +126,7 @@ impl RuntimeCore {
         }
         let has_tree_pixels = self.tree.nodes.iter().any(node_has_pixels);
         let has_memo_pixels = self.commit.memo_has_pixels();
-        let has_virtual_pixels = self.commit.virtual_inputs.values().any(|i| i.pill_image.is_some())
+        let has_virtual_pixels = self.commit.virtual_inputs.values().any(|i| i.has_pixel_closures())
             || self.commit.virtuals.values().any(|v| {
                 v.selection.stored.values().any(crate::memo::el_has_pixels)
                     || v.selection.pins.has_pill_images()
@@ -155,14 +155,14 @@ impl RuntimeCore {
                     }
                 }
                 if let Some(input) = node.input.as_mut() {
-                    input.pill_image = None;
+                    input.clear_pixel_closures();
                 }
             }
             dropped = true;
         }
         if has_virtual_pixels {
             for input in self.commit.virtual_inputs.values_mut() {
-                input.pill_image = None;
+                input.clear_pixel_closures();
             }
             for v in self.commit.virtuals.values_mut() {
                 if v.selection.stored.values().any(crate::memo::el_has_pixels) {
@@ -202,6 +202,7 @@ impl RuntimeCore {
         self.prune_path_ids();
         self.tree.rest();
         self.commit.rest();
+        self.motion.rest(&self.tree.node_index);
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
         shrink_vec(&mut self.instances, live_inst.max(128));
@@ -209,7 +210,7 @@ impl RuntimeCore {
         shrink_vec(&mut self.surfaces, 16);
         self.hit.rest(live_nodes);
         self.scroll.rest();
-        self.paint.rest(live_nodes, live_inst, &self.tree.node_index);
+        self.paint.rest(live_nodes, live_inst, &self.tree);
         self.scene.shrink_to_live();
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();

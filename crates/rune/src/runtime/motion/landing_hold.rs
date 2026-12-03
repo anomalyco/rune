@@ -17,6 +17,10 @@ impl LandingHolds {
     pub(in crate::runtime) fn holds(&self, id: NodeId) -> bool {
         !self.0.is_empty() && self.0.contains(&id)
     }
+
+    pub(super) fn rest(&mut self) {
+        crate::runtime::rest::shrink_set(&mut self.0, 16);
+    }
 }
 
 impl tracks::MotionState {

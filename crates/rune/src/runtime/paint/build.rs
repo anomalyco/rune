@@ -57,6 +57,7 @@ impl RuntimeCore {
                 self.paint.has_materials = true;
             }
             let Some(mut p) = self.scene.presented(n.id) else { continue };
+            let presented_y = p.rect.y;
             let mut pinh = n.parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
@@ -111,8 +112,7 @@ impl RuntimeCore {
                 } else {
                     // Never draw an anchored overlay at (0, 0) when its anchor cannot be resolved.
                     let path = &self.tree.nodes[i].path;
-                    if !self.paint.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == &a.key) {
-                        self.paint.unresolved_anchor_warnings.insert((path.clone(), a.key.clone()));
+                    if self.paint.note_unresolved_anchor(path, &a.key) {
                         eprintln!("rune: anchored overlay {path:?} could not resolve anchor {:?}; suppressed (never drawn at origin)", a.key);
                     }
                     pinh.set_anchor_hidden(true);
@@ -146,7 +146,7 @@ impl RuntimeCore {
             let flight_dest = if is_flight {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
                 let root_dy = self.root_y_offset();
-                let dest = self.motion.flight_inh(&self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id, node_parent, !flight_in_place, root_dy, s, &mut pinh, &mut pc);
+                let dest = self.motion.flight_inh(&self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id, node_parent, !flight_in_place, presented_y, self.tree.nodes[i].target[1], root_dy, s, &mut pinh, &mut pc);
                 pcold_buf = Some(pc);
                 dest
             } else {

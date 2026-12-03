@@ -108,6 +108,60 @@ fn shows(compositor: Option<&str>, pci: &str) -> bool {
     compositor.is_none_or(|compositor| same_pci(compositor, pci))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_with<A, E, D, R>(
+    env_name: Option<&str>,
+    env_power: Option<wgpu::PowerPreference>,
+    compositor: Option<&str>,
+    displays: D,
+    has_surface: bool,
+    presented: bool,
+    mut enumerate: E,
+    mut request: R,
+) -> Result<(A, Reason, Option<usize>), String>
+where
+    E: FnMut() -> (Vec<A>, Vec<(wgpu::AdapterInfo, bool)>),
+    D: FnOnce() -> Vec<(u32, u32)>,
+    R: FnMut(wgpu::PowerPreference) -> Result<A, String>,
+{
+    let mut cached: Option<(Vec<A>, Vec<(wgpu::AdapterInfo, bool)>)> = None;
+    let mut enumerated = None;
+    if let Some(name) = env_name {
+        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
+        let found = by_name(name, infos);
+        enumerated = Some(infos.len());
+        let Some(index) = found else {
+            let error = format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}");
+            log_failure(&error);
+            return Err(error);
+        };
+        return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated));
+    }
+    if let Some(power) = env_power {
+        let adapter = request(power)?;
+        return Ok((adapter, Reason::EnvPower, enumerated));
+    }
+    if let Some(pci) = compositor {
+        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
+        enumerated = Some(infos.iter().filter(|(info, _)| info.device_type != wgpu::DeviceType::Cpu).count());
+        if let Some(index) = by_pci(pci, infos) {
+            return Ok((adapters.swap_remove(index), Reason::Compositor, enumerated));
+        }
+    }
+    // Every device takes the GPU a window would get; `presented` only names the reason.
+    let displays = displays();
+    if !displays.is_empty() {
+        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
+        enumerated = Some(infos.iter().filter(|(info, _)| info.device_type != wgpu::DeviceType::Cpu).count());
+        if let Some(index) = by_display(&displays, infos) {
+            let reason = if has_surface || presented { Reason::Display } else { Reason::WindowGpu };
+            return Ok((adapters.swap_remove(index), reason, enumerated));
+        }
+    }
+    let adapter = request(wgpu::PowerPreference::LowPower)?;
+    Ok((adapter, Reason::LowPower, enumerated))
+}
+
 /// The adapter for `surface` (or for offscreen work without one, unless it's for a surface not
 /// made yet: `presented`), by the order in the module docs.
 pub fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Result<Pick, String> {
@@ -119,44 +173,22 @@ pub fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, pres
     }
     let usable = |adapter: &wgpu::Adapter| surface.is_none_or(|s| adapter.is_surface_supported(s));
     let compositor = compositor_pci();
-    let mut enumerated = None;
-    if let Some(name) = rune_core::env::var("WGPU_ADAPTER_NAME") {
-        let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
-        let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
-        let found = by_name(&name, &infos);
-        enumerated = Some(infos.len());
-        let Some(adapter) = found.and_then(|index| adapters.into_iter().nth(index)) else {
-            let error = format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}");
-            log_failure(&error);
-            return Err(error);
-        };
-        return Ok(log(Pick { adapter, reason: Reason::EnvName, compositor }, enumerated));
-    }
-    if let Some(power) = wgpu::PowerPreference::from_env() {
-        let adapter = request(instance, surface, power)?;
-        return Ok(log(Pick { adapter, reason: Reason::EnvPower, compositor }, enumerated));
-    }
-    if let Some(pci) = compositor.as_deref() {
-        let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
-        let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
-        enumerated = Some(infos.iter().filter(|(info, _)| info.device_type != wgpu::DeviceType::Cpu).count());
-        if let Some(adapter) = by_pci(pci, &infos).and_then(|index| adapters.into_iter().nth(index)) {
-            return Ok(log(Pick { adapter, reason: Reason::Compositor, compositor }, enumerated));
-        }
-    }
-    // Every device takes the GPU a window would get; `presented` only names the reason.
-    let displays = display_devices();
-    if !displays.is_empty() {
-        let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
-        let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
-        enumerated = Some(infos.iter().filter(|(info, _)| info.device_type != wgpu::DeviceType::Cpu).count());
-        if let Some(adapter) = by_display(&displays, &infos).and_then(|index| adapters.into_iter().nth(index)) {
-            let reason = if surface.is_some() || presented { Reason::Display } else { Reason::WindowGpu };
-            return Ok(log(Pick { adapter, reason, compositor }, enumerated));
-        }
-    }
-    let adapter = request(instance, surface, wgpu::PowerPreference::LowPower)?;
-    Ok(log(Pick { adapter, reason: Reason::LowPower, compositor }, enumerated))
+    let env_name = rune_core::env::var("WGPU_ADAPTER_NAME");
+    let (adapter, reason, enumerated) = pick_with(
+        env_name.as_deref(),
+        wgpu::PowerPreference::from_env(),
+        compositor.as_deref(),
+        display_devices,
+        surface.is_some(),
+        presented,
+        || {
+            let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
+            let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
+            (adapters, infos)
+        },
+        |power| request(instance, surface, power),
+    )?;
+    Ok(log(Pick { adapter, reason, compositor }, enumerated))
 }
 
 /// Picks a software GPU adapter (`DeviceType::Cpu`: DX12 WARP on Windows, `force_fallback_adapter`

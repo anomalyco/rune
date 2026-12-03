@@ -283,3 +283,59 @@ fn a_releasing_moving_sequence_returns_offset_and_rotate_to_element_rest_and_sle
     assert!((rot - 0.25).abs() < 1e-5);
     assert_eq!(reduced.wake_deadline(), None);
 }
+
+#[test]
+fn airborne_launch_flight_inh_and_growth_settled_callback_hold_invariants() {
+    use crate::{Cx, El, GrowthSpec, ScrollSpec, col, el, text};
+
+    struct LaunchGrow {
+        sent: bool,
+        settled_calls: usize,
+    }
+
+    fn view(s: &LaunchGrow, _: &mut Cx<LaunchGrow>) -> El {
+        let mut list = col().key("list").growth(GrowthSpec::default()).w_full();
+        list = list.child(el().key("row-0").h(24.0).w_full().child(text("zero")));
+        if s.sent {
+            list = list.child(
+                el().key("Bubble")
+                    .pixel_snap(false)
+                    .h(36.0)
+                    .w_full()
+                    .on_growth_settled(|s: &mut LaunchGrow| s.settled_calls += 1)
+                    .child(text("launched message")),
+            );
+        }
+        col()
+            .size(240.0, 180.0)
+            .child(
+                col().key("viewport")
+                    .size(240.0, 120.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(list),
+            )
+            .child(el().key("Composer").size(240.0, 32.0).child(text("draft")))
+    }
+
+    let mut rt = crate::Runtime::new(
+        LaunchGrow { sent: false, settled_calls: 0 },
+        view,
+        (240.0, 180.0),
+        crate::Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.sent = true;
+        tx.launch("Composer", "Bubble");
+    });
+    assert!(rt.frame(1.0 / 120.0), "launch + growth starts animating");
+    assert!(!rt.motion.flying.is_empty(), "launched Bubble is airborne");
+    assert!(rt.core_mut().prepare_subtree_capture("viewport").is_ok());
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!(rt.motion.flying.is_empty(), "launched Bubble settled");
+    assert_eq!(rt.state.settled_calls, 1, "on_growth_settled fires exactly once when growth settles");
+}

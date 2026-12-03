@@ -29,6 +29,7 @@ struct WalkCtx {
 #[derive(Default)]
 struct WalkAcc {
     reachable: rustc_hash::FxHashSet<u64>,
+    interactive_desc: rustc_hash::FxHashMap<u64, Option<bool>>,
     elements: Vec<IosElement>,
     live_now: HashMap<u64, String>,
     first_scroll: Option<(NodeId, (bool, bool))>,
@@ -258,15 +259,17 @@ impl IosTreeState {
             return;
         }
 
-        let has_interactive_desc = self.has_interactive_descendant(node);
-
         if is_atomic_control(role) || role == Role::Heading {
+            let has_interactive_desc =
+                self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc);
             self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
             self.finish_leaf_or_interactive_children(node, child_ctx, has_interactive_desc, acc);
             return;
         }
 
         if role == Role::Label {
+            let has_interactive_desc =
+                self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc);
             if self.resolve_label(node).is_some() || is_node_actionable(node, is_focused) {
                 self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
             }
@@ -287,7 +290,9 @@ impl IosTreeState {
 
         if is_item_or_text_container(role) {
             let actionable = is_node_actionable(node, is_focused);
-            if actionable && !has_interactive_desc {
+            if actionable
+                && !self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc)
+            {
                 self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
                 self.mark_subtree_reachable(node, &mut acc.reachable);
                 return;
@@ -308,7 +313,7 @@ impl IosTreeState {
 
         if is_status_or_meter(role) {
             let before = acc.elements.len();
-            if has_interactive_desc {
+            if self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc) {
                 for &child in node.children() {
                     self.walk(child, child_ctx, acc);
                 }
@@ -391,35 +396,55 @@ impl IosTreeState {
         }
     }
 
-    fn has_interactive_descendant(&self, node: &Node) -> bool {
-        let mut seen = rustc_hash::FxHashSet::default();
-        self.has_interactive_descendant_inner(node, &mut seen)
+    fn has_interactive_descendant_cached(
+        &self,
+        id: u64,
+        node: &Node,
+        cache: &mut rustc_hash::FxHashMap<u64, Option<bool>>,
+    ) -> bool {
+        self.has_interactive_descendant_inner(id, node, cache).0
     }
 
     fn has_interactive_descendant_inner(
         &self,
+        id: u64,
         node: &Node,
-        seen: &mut rustc_hash::FxHashSet<u64>,
-    ) -> bool {
+        cache: &mut rustc_hash::FxHashMap<u64, Option<bool>>,
+    ) -> (bool, bool) {
+        match cache.get(&id).copied() {
+            Some(Some(val)) => return (val, false),
+            Some(None) => return (false, true),
+            None => {}
+        }
+        cache.insert(id, None);
+        let (mut found, mut hit_cycle) = (false, false);
         for &cid in node.children() {
-            if !seen.insert(cid.0) {
-                continue;
-            }
-            let Some(child) = self.nodes.get(&cid.0) else {
-                continue;
-            };
+            let Some(child) = self.nodes.get(&cid.0) else { continue };
             let is_focused = self.focus == Some(cid);
             if (!is_focused && child.is_hidden()) || is_internal_text_node(child) {
                 continue;
             }
-            if is_node_actionable(child, is_focused)
-                || is_atomic_control(child.role())
-                || self.has_interactive_descendant_inner(child, seen)
-            {
-                return true;
+            if is_node_actionable(child, is_focused) || is_atomic_control(child.role()) {
+                found = true;
+                break;
             }
+            if matches!(cache.get(&cid.0), Some(None)) {
+                hit_cycle = true;
+                continue;
+            }
+            let (sub_found, sub_cycle) = self.has_interactive_descendant_inner(cid.0, child, cache);
+            if sub_found {
+                found = true;
+                break;
+            }
+            hit_cycle |= sub_cycle;
         }
-        false
+        if found || !hit_cycle {
+            cache.insert(id, Some(found));
+        } else {
+            cache.remove(&id);
+        }
+        (found, hit_cycle)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -749,3 +774,7 @@ impl IosTreeState {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tree_tests.rs"]
+mod tree_tests;

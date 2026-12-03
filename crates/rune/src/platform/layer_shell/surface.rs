@@ -2,6 +2,16 @@
 
 use super::*;
 
+pub(super) fn wayland_input_rect(r: &[f32; 4]) -> Option<[i32; 4]> {
+    if r.iter().any(|v| v.is_nan()) { return None; }
+    let x0 = (r[0].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let y0 = (r[1].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let x1 = (r[2].ceil() as i64).clamp(x0, i64::from(i32::MAX));
+    let y1 = (r[3].ceil() as i64).clamp(y0, i64::from(i32::MAX));
+    let (w, h) = ((x1 - x0).min(i64::from(i32::MAX)) as i32, (y1 - y0).min(i64::from(i32::MAX)) as i32);
+    (w > 0 && h > 0).then_some([x0 as i32, y0 as i32, w, h])
+}
+
 impl LayerSurface {
     /// Creates and commits a Wayland layer-shell surface without waiting for the compositor's
     /// initial `configure`. The caller holds it without a GPU surface until `dispatch()`
@@ -285,25 +295,29 @@ impl LayerSurface {
 
     /// Sets the surface's pending input region; true when it changed, so it waits for a commit.
     pub fn input_regions(&self, regions: &[[f32; 4]], interactive: bool) -> bool {
-        let next = match self.options.input.resolved(interactive) {
-            OverlayInput::All => None,
-            OverlayInput::Regions => Some(regions.iter().filter_map(|r| {
-                let (x, y) = (r[0].floor() as i32, r[1].floor() as i32);
-                let (w, h) = (r[2].ceil() as i32 - x, r[3].ceil() as i32 - y);
-                (w > 0 && h > 0).then_some([x, y, w, h])
-            }).collect()),
-            _ => Some(Vec::new()),
-        };
-        if *self.regions.borrow() == next { return false; }
-        if let Some(rects) = &next {
-            let region = self.globals.compositor().create_region(&self.queue.handle(), ());
-            for &[x, y, w, h] in rects { region.add(x, y, w, h); }
-            self.surface.set_input_region(Some(&region));
-            region.destroy();
-        } else {
-            self.surface.set_input_region(None);
+        match self.options.input.resolved(interactive) {
+            OverlayInput::All => {
+                let mut cur = self.regions.borrow_mut();
+                if cur.is_none() { return false; }
+                *cur = None;
+                drop(cur);
+                self.surface.set_input_region(None);
+            }
+            mode => {
+                let src = if mode == OverlayInput::Regions { regions } else { &[] };
+                let mapped = || src.iter().filter_map(wayland_input_rect);
+                let mut cur = self.regions.borrow_mut();
+                if cur.as_ref().is_some_and(|prev| mapped().eq(prev.iter().copied())) { return false; }
+                let buf = cur.get_or_insert_with(Vec::new);
+                buf.clear();
+                buf.extend(mapped());
+                let region = self.globals.compositor().create_region(&self.queue.handle(), ());
+                for &[x, y, w, h] in buf.iter() { region.add(x, y, w, h); }
+                drop(cur);
+                self.surface.set_input_region(Some(&region));
+                region.destroy();
+            }
         }
-        *self.regions.borrow_mut() = next;
         // No commit here: a drawn frame's presentation commits input and pixels together, and a
         // frame that draws nothing commits it alone (`Overlay::unchanged_frame`).
         true
@@ -787,3 +801,8 @@ impl Drop for LayerSurface {
         self.queue.flush().ok();
     }
 }
+
+#[cfg(test)]
+#[path = "surface_tests.rs"]
+mod tests;
+

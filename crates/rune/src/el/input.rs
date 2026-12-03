@@ -261,6 +261,19 @@ pub struct InputSpec {
     pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
 }
 
+impl InputSpec {
+    #[inline]
+    pub(crate) fn has_pixel_closures(&self) -> bool {
+        self.pill_image.is_some() || self.pill_inline_image.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn clear_pixel_closures(&mut self) {
+        self.pill_image = None;
+        self.pill_inline_image = None;
+    }
+}
+
 impl std::fmt::Debug for InputSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InputSpec")

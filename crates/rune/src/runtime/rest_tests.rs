@@ -301,3 +301,172 @@ fn hidden_rest_without_images_leaves_memos_and_dirty_untouched() {
     assert!(!rt_m.stale(), "image-free memoized hidden rest must not mark view dirty");
     assert_eq!(rt_m.commit.memo_len(), memos_before, "image-free memos stay cached across hidden rest");
 }
+
+#[test]
+fn hidden_rest_drops_pill_inline_image_closures_across_tree_spare_memo_and_virtual_inputs() {
+    use std::sync::Arc;
+    use crate::{GrowthSpec, InlineImage, Pixels, ScrollSpec, TextEdit, TextStyle, text_input};
+
+    struct PillInlineState {
+        live_px: Option<Pixels>,
+        memo_px: Option<Pixels>,
+        spare_px: Option<Pixels>,
+        virt_px: Option<Pixels>,
+        tick: u64,
+        edit: TextEdit,
+    }
+
+    fn pill_inline_view(s: &PillInlineState, _: &mut Cx<PillInlineState>) -> El {
+        let mut root = col().key("root").size(200.0, 200.0).child(text(format!("{}", s.tick)));
+        if let Some(px) = &s.live_px {
+            let px = px.clone();
+            root = root.child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("live-in")
+                    .size(120.0, 24.0)
+                    .pill_inline_image(move |_| Some(InlineImage::new(px.clone(), 8.0, 8.0, 0.0))),
+            );
+        }
+        if let Some(px) = &s.memo_px {
+            let px = px.clone();
+            let edit = s.edit.clone();
+            root = root.child(memo("memo-pill-inline", 1u64, move || {
+                let px = px.clone();
+                text_input(&edit, TextStyle::new(14.0, 400.0))
+                    .key("memo-in")
+                    .size(120.0, 24.0)
+                    .pill_inline_image(move |_| Some(InlineImage::new(px.clone(), 8.0, 8.0, 0.0)))
+            }));
+        }
+        if let Some(px) = &s.spare_px {
+            let px = px.clone();
+            root = root.child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("spare-in")
+                    .size(120.0, 24.0)
+                    .pill_inline_image(move |_| Some(InlineImage::new(px.clone(), 8.0, 8.0, 0.0))),
+            );
+        }
+        if let Some(px) = &s.virt_px {
+            let rows: Vec<El> = (0..30)
+                .map(|i| {
+                    if i == 29 {
+                        let px = px.clone();
+                        text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                            .key(format!("vr-{i}"))
+                            .size(100.0, 24.0)
+                            .pill_inline_image(move |_| Some(InlineImage::new(px.clone(), 8.0, 8.0, 0.0)))
+                    } else {
+                        el().key(format!("vr-{i}")).h(24.0).child(text(format!("r{i}")))
+                    }
+                })
+                .collect();
+            root = root.child(
+                col().key("vs")
+                    .size(120.0, 48.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(col().key("vl").growth(GrowthSpec::default()).virtualize(24.0).children(rows)),
+            );
+        }
+        root
+    }
+
+    let live_px = solid_pixels([250, 10, 20, 255]);
+    let memo_px = solid_pixels([10, 250, 20, 255]);
+    let spare_px = solid_pixels([10, 20, 250, 255]);
+    let virt_px = solid_pixels([250, 250, 10, 255]);
+    let weaks = [
+        ("live_pill_inline", Arc::downgrade(&live_px.source)),
+        ("memo_pill_inline", Arc::downgrade(&memo_px.source)),
+        ("spare_pill_inline", Arc::downgrade(&spare_px.source)),
+        ("virt_pill_inline", Arc::downgrade(&virt_px.source)),
+    ];
+
+    let mut edit = TextEdit::new("");
+    edit.insert_pill("a", "@a");
+    let mut rt = Runtime::new(
+        PillInlineState {
+            live_px: Some(live_px),
+            memo_px: Some(memo_px),
+            spare_px: Some(spare_px),
+            virt_px: Some(virt_px),
+            tick: 0,
+            edit,
+        },
+        pill_inline_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    // Unmount `spare_px` in a second commit so its old `Node` lands in `spare_nodes`, then drop all on hide+rest.
+    rt.update(|s, tx| {
+        s.spare_px = None;
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    rt.set_live_visible(false);
+    rt.rest();
+    rt.state.live_px = None;
+    rt.state.memo_px = None;
+    rt.state.virt_px = None;
+
+    for (label, weak) in &weaks {
+        assert!(weak.upgrade().is_none(), "hidden rest must release {label} Pixels closure");
+    }
+}
+
+#[test]
+fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
+    use crate::runtime::paint_state::MAX_UNRESOLVED_ANCHOR_WARNINGS;
+    use rune_motion::NodeId;
+
+    let mut rt = Runtime::new(State { large: true, tick: 0 }, view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.paint.enable_paint_rank();
+    rt.frame(0.0);
+
+    let dead_id = NodeId(999_999_999);
+
+    rt.update(|s, tx| {
+        s.large = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let live_id = rt.tree.nodes[0].id;
+    let live_path = rt.tree.nodes[0].path.clone();
+    rt.motion.bloat_for_rest_test(live_id, live_path.clone(), dead_id);
+    rt.paint.reserve_element_shaders_for_test(512);
+    rt.paint.edge_top.reserve(512);
+    rt.paint.edge_top.insert(live_id, 12.0);
+    rt.paint.edge_top.insert(dead_id, 24.0);
+    for k in 0..300 {
+        rt.paint.unresolved_anchor_warnings.insert((format!("dead/overlay/{k}"), "missing".to_owned()));
+        rt.paint.unresolved_anchor_warnings.insert((live_path.clone(), format!("k-{k}")));
+    }
+    rt.rest();
+
+    let (fly_cap, grow_cap, rev_cap, match_cap, scratch_cap, has_live_fold) =
+        rt.motion.rest_test_state(live_id);
+    let (_, _, _, _, _, has_dead_fold) = rt.motion.rest_test_state(dead_id);
+    assert!(fly_cap <= 32);
+    assert!(grow_cap < 128);
+    assert!(rev_cap < 128);
+    assert!(match_cap <= 32);
+    assert!(scratch_cap <= 64);
+    assert!(has_live_fold);
+    assert!(!has_dead_fold);
+
+    let (shader_cap, rank_cap) = rt.paint.shader_and_rank_capacities();
+    assert!(shader_cap <= 32);
+    assert!(rank_cap.unwrap() <= 128);
+    assert_eq!(rt.paint.edge_top.get(&live_id), Some(&12.0));
+    assert!(!rt.paint.edge_top.contains_key(&dead_id));
+    assert!(rt.paint.edge_top.capacity() < 128);
+    assert!(rt.paint.unresolved_anchor_warnings.len() <= MAX_UNRESOLVED_ANCHOR_WARNINGS);
+    assert!(
+        rt.paint.unresolved_anchor_warnings.iter().all(|(p, _)| p == &live_path),
+        "dead overlay paths must be pruned from unresolved_anchor_warnings on rest"
+    );
+}

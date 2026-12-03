@@ -139,18 +139,25 @@ impl Shared {
         }
     }
 
+    /// Records the first device loss `(reason, message)` under `st` and queues its callback at
+    /// the front of `st.callbacks`. Returns `false` if the device was already lost.
+    pub(super) fn record_lost(&self, st: &mut State, reason: wgpu::DeviceLostReason, message: String) -> bool {
+        let mut lost = self.lost.lock();
+        if lost.message.is_some() { return false }
+        lost.reason = reason;
+        lost.message = Some(message.clone());
+        if let Some(f) = lost.callback.take() {
+            st.callbacks.push_front((0, Callback::Lost(f, reason, message)));
+        }
+        true
+    }
+
     /// Marks the device lost once with `(reason, message)`, enqueues its device-lost callback
     /// ahead of pending work-done and map callbacks, and dispatches them in order.
     pub(super) fn mark_lost(&self, reason: wgpu::DeviceLostReason, message: String) {
         {
             let mut st = self.state.lock();
-            let mut lost = self.lost.lock();
-            if lost.message.is_some() { return }
-            lost.reason = reason;
-            lost.message = Some(message.clone());
-            if let Some(f) = lost.callback.take() {
-                st.callbacks.push_front((0, Callback::Lost(f, reason, message)));
-            }
+            if !self.record_lost(&mut st, reason, message) { return }
         }
         self.dispatch();
     }

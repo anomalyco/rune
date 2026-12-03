@@ -234,6 +234,7 @@ pub(crate) fn run_embed_frame_at<E: EmbedSurface>(
 }
 
 /// Runs one embedded layer frame through the shared [`crate::frame::host_step::run`] sequencer.
+#[cfg(test)]
 #[inline]
 pub(crate) fn run_embed_frame<E: EmbedSurface>(surface: &mut E) -> FrameSummary {
     run_embed_frame_at(surface, None)
