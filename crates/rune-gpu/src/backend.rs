@@ -29,6 +29,18 @@ static CHOSEN: AtomicU8 = AtomicU8::new(UNSET);
 /// The backend an app that chooses none draws with: the native one on macOS with the feature.
 const DEFAULT: GpuBackend = if cfg!(all(target_os = "macos", feature = "metal-backend")) { GpuBackend::Metal } else { GpuBackend::Wgpu };
 
+/// The wgpu backends Rune creates instances for and enumerates adapters on: DX12 alone on
+/// Windows (the backend that composites transparent surfaces, avoiding Vulkan ICD probing and
+/// broken vendor drivers), and all wgpu backends elsewhere.
+pub const fn default_wgpu_backends() -> wgpu::Backends {
+    default_wgpu_backends_for(cfg!(target_os = "windows"))
+}
+
+/// Target-parameterized form of [`default_wgpu_backends`] for cross-platform tests.
+pub(crate) const fn default_wgpu_backends_for(windows: bool) -> wgpu::Backends {
+    if windows { wgpu::Backends::DX12 } else { wgpu::Backends::all() }
+}
+
 /// Makes GPUs from now on with `backend`, process-wide. Returns `true` when the active backend
 /// changed, so a caller with a prewarm running on the old backend can start it over.
 #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
@@ -290,7 +302,19 @@ fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT, GpuBackend, defaulted, gate, reason_for, resolve};
+    use super::{DEFAULT, GpuBackend, default_wgpu_backends, default_wgpu_backends_for, defaulted, gate, reason_for, resolve};
+
+    #[test]
+    fn default_wgpu_backends_restricts_windows_to_dx12() {
+        assert_eq!(default_wgpu_backends_for(true), wgpu::Backends::DX12);
+        assert!(!default_wgpu_backends_for(true).contains(wgpu::Backends::VULKAN));
+        assert!(!default_wgpu_backends_for(true).contains(wgpu::Backends::GL));
+        assert_eq!(default_wgpu_backends_for(false), wgpu::Backends::all());
+        #[cfg(target_os = "windows")]
+        assert_eq!(default_wgpu_backends(), wgpu::Backends::DX12);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(default_wgpu_backends(), wgpu::Backends::all());
+    }
 
     #[test]
     fn the_native_backend_falls_back_to_wgpu_below_its_os_floor() {

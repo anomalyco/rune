@@ -1,0 +1,1 @@
+- Windows GPU adapter enumeration (`Gpu::enumerate_adapters_serialized`, fallback enumeration, `translucency::prefer`, and `rune_gpu::pick::pick`) now passes `Gpu::default_backends()` (`wgpu::Backends::DX12` on Windows, `wgpu::Backends::all()` elsewhere) instead of `wgpu::Backends::all()`, keeping every instance and enumeration path consistently on DX12.

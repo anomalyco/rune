@@ -140,7 +140,7 @@ impl Gpu {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut widened = false;
         let enumerate = |inst: &wgpu::Instance, tried: &[Candidate]| {
-            let list = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::all()));
+            let list = pollster::block_on(inst.enumerate_adapters(Self::default_backends()));
             let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
             let ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
             (list, cands, ordered)
@@ -177,7 +177,7 @@ impl Gpu {
                             Self::mark_direct_vulkan_bypassed();
                             eprintln!("rune: direct Vulkan driver made no device ({error}); retrying with all installed Vulkan drivers");
                             // Already holding `GPU_INIT`; build/fetch the unlimited instance directly.
-                            instance = Self::wgpu_instance_on(wgpu::Backends::all(), true);
+                            instance = Self::wgpu_instance_on(Self::default_backends(), true);
                             let ordered;
                             (adapters, candidates, ordered) = enumerate(&instance, &tried);
                             state = State::need_fallbacks(error);
@@ -459,25 +459,28 @@ impl Gpu {
         if crate::gpu::health::instance_is_current(&instance) { instance } else { Self::instance_for(wanted) }
     }
 
+    /// The wgpu backends Rune creates instances for and enumerates adapters on: DX12 alone on
+    /// Windows, and all wgpu backends elsewhere.
+    pub(crate) const fn default_backends() -> wgpu::Backends {
+        crate::gpu::backend::default_wgpu_backends()
+    }
+
     /// wgpu's own backends, whatever `RUNE_GPU_BACKEND` says: DX12 alone on Windows. It's the
     /// backend that composites transparent surfaces, and a Vulkan instance loads every GPU's Vulkan
     /// driver, where a broken one (Intel's, on a hybrid laptop) crashed the process before its first
     /// window (Hex #662). A machine without a hardware D3D12 adapter gets WARP, D3D12's software
     /// adapter, from the same instance.
-    #[cfg(target_os = "windows")]
     pub(crate) fn wgpu_instance() -> wgpu::Instance {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = Self::wgpu_instance_on(wgpu::Backends::DX12, false);
-        crate::marks::mark("gpu.instance");
+        #[cfg(target_os = "windows")]
+        let instance = {
+            let instance = Self::wgpu_instance_on(Self::default_backends(), false);
+            crate::marks::mark("gpu.instance");
+            instance
+        };
+        #[cfg(not(target_os = "windows"))]
+        let instance = Self::wgpu_instance_on(Self::default_backends(), Self::direct_vulkan_bypassed());
         instance
-    }
-
-    /// wgpu's own backends, whatever `RUNE_GPU_BACKEND` says.
-    #[cfg(not(target_os = "windows"))]
-    pub(crate) fn wgpu_instance() -> wgpu::Instance {
-        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        let unlimited = Self::direct_vulkan_bypassed();
-        Self::wgpu_instance_on(wgpu::Backends::all(), unlimited)
     }
 
     /// An unlimited wgpu instance with every installed Vulkan driver loaded (used when a Linux
@@ -488,7 +491,7 @@ impl Gpu {
         #[cfg(target_os = "linux")]
         {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            Self::wgpu_instance_on(wgpu::Backends::all(), true)
+            Self::wgpu_instance_on(Self::default_backends(), true)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -640,7 +643,7 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn enumerate_adapters_serialized(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+        pollster::block_on(instance.enumerate_adapters(Self::default_backends()))
     }
 }
 /// Starts the GPU device and Rune's render pipeline on a thread, so they're ready when the first
