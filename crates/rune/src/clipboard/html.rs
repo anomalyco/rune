@@ -415,6 +415,17 @@ pub(crate) fn unpack_cf_html(raw: &[u8]) -> Option<String> {
     (!body.is_empty()).then(|| body.to_owned())
 }
 
+/// Browsers and WebKit read pasteboard HTML without a charset declaration as Latin-1; prepend
+/// `<meta charset="utf-8">` when absent in the first 1 KiB.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios")), allow(dead_code))]
+pub(crate) fn declare_utf8(html: &str) -> Cow<'_, str> {
+    let head = &html.as_bytes()[..html.len().min(1024)];
+    if head.windows(7).any(|w| w.eq_ignore_ascii_case(b"charset")) {
+        return Cow::Borrowed(html);
+    }
+    Cow::Owned(format!("<meta charset=\"utf-8\">{html}"))
+}
+
 #[cfg(test)]
 #[path = "html_tests.rs"]
 mod tests;

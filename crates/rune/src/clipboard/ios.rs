@@ -50,14 +50,11 @@ pub(super) struct IosWritePlan {
     pub(super) expiration_secs: Option<f64>,
 }
 
-/// Browsers and WebKit read pasteboard HTML without a charset declaration as Latin-1; declare
-/// UTF-8 at the front when absent (matching `clipboard::macos`).
-pub(super) fn declare_utf8(html: &str) -> String {
-    let head = &html.as_bytes()[..html.len().min(1024)];
-    if head.windows(7).any(|w| w.eq_ignore_ascii_case(b"charset")) {
-        return html.to_owned();
+fn utf8_html_bytes(html: &str) -> Vec<u8> {
+    match super::html::declare_utf8(html) {
+        std::borrow::Cow::Borrowed(s) => s.as_bytes().to_vec(),
+        std::borrow::Cow::Owned(s) => s.into_bytes(),
     }
-    format!("<meta charset=\"utf-8\">{html}")
 }
 
 /// Builds an atomic `UIPasteboard` write plan from a [`ClipboardWrite`].
@@ -97,7 +94,7 @@ pub(super) fn prepare_write(copy: &ClipboardWrite) -> Result<IosWritePlan, Strin
     if let Some(html) = content.html() {
         entries.push((
             UTI_HTML.to_owned(),
-            IosItemValue::Data(declare_utf8(html).into_bytes()),
+            IosItemValue::Data(utf8_html_bytes(html)),
         ));
     }
     if let Some(rtf) = content.rtf() {
@@ -151,7 +148,7 @@ pub(super) fn prepare_offer(offer: &ClipboardOffer, secret: bool) -> Result<IosW
             if let Ok(html) = std::str::from_utf8(&bytes) {
                 entries.push((
                     UTI_HTML.to_owned(),
-                    IosItemValue::Data(declare_utf8(html).into_bytes()),
+                    IosItemValue::Data(utf8_html_bytes(html)),
                 ));
             }
         } else if mime.eq_ignore_ascii_case(MIME_RTF) || mime.eq_ignore_ascii_case("application/rtf") {

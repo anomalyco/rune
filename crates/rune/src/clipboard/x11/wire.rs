@@ -13,10 +13,10 @@ use zeroize::Zeroizing;
 use super::protocol::{READ_TIMEOUT, X11State};
 use crate::clipboard::html;
 use crate::clipboard::offer::{
-    ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8,
-    MIME_URI_LIST, SelectionKind, decode_primary_text, parse_uri_list_paths,
+    ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT_UTF8, SelectionKind,
+    assemble_offered_content, decode_primary_text,
 };
-use crate::clipboard::{Backend, ClipboardContent, ClipboardImage, ClipboardWrite, MAX_IMAGE_BYTES};
+use crate::clipboard::{Backend, ClipboardContent, ClipboardWrite, MAX_IMAGE_BYTES};
 use crate::platform::wayland::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
 };
@@ -25,6 +25,7 @@ enum Cmd {
     WriteOffer { offer: ClipboardOffer, secret: bool, reply: mpsc::Sender<Result<(), String>> },
     AvailableFormats { reply: mpsc::Sender<Vec<String>> },
     ReadFormat { kind: SelectionKind, mime: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
+    ReadTarget { target: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
     Clear { reply: mpsc::Sender<Result<(), String>> },
     Shutdown,
 }
@@ -47,6 +48,9 @@ fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>)
                 }
                 Cmd::ReadFormat { kind, mime, max_bytes, reply } => {
                     reply.send(state.read_format_for(kind, &mime, max_bytes)).ok();
+                }
+                Cmd::ReadTarget { target, max_bytes, reply } => {
+                    reply.send(state.read_target_for(&target, max_bytes)).ok();
                 }
                 Cmd::Clear { reply } => {
                     reply.send(state.clear()).ok();
@@ -136,6 +140,14 @@ impl X11Board {
         }
         rx.recv_timeout(READ_TIMEOUT).ok().flatten()
     }
+
+    fn read_target(&self, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::ReadTarget { target: target.to_owned(), max_bytes, reply }) {
+            return None;
+        }
+        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
+    }
 }
 
 impl Drop for X11Board {
@@ -171,42 +183,20 @@ impl Backend for X11Board {
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
         self.read_format(MIME_TEXT_UTF8)
-            .or_else(|| self.read_format(MIME_TEXT_PLAIN))
             .and_then(|b| String::from_utf8(b).ok())
             .map(Zeroizing::new)
     }
 
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
         let offered = self.available_formats();
-        let text = self.text();
-        let html = self
-            .read_format(MIME_HTML)
-            .filter(|b| !b.is_empty() && b.len() <= html::MAX_RICH_BYTES)
-            .and_then(|b| String::from_utf8(b).ok());
-        let image = all
-            .then(|| self.read_format(MIME_PNG))
-            .flatten()
-            .filter(|b| b.len() <= MAX_IMAGE_BYTES)
-            .and_then(ClipboardImage::from_png);
-        let files = all
-            .then(|| self.read_format(MIME_URI_LIST))
-            .flatten()
-            .map(|b| parse_uri_list_paths(&b))
-            .unwrap_or_default();
-        if text.is_none() && html.is_none() && image.is_none() && files.is_empty() {
-            return None;
-        }
-        let mut content = ClipboardContent::from(text.unwrap_or_default()).with_files(files);
-        if let Some(html) = html {
-            content = content.with_html(html);
-        }
-        if let Some(image) = image {
-            content = content.with_image(image);
-        }
-        if all {
-            content = content.with_offered_types(offered);
-        }
-        Some(content)
+        assemble_offered_content(offered, all, |requested, matched| {
+            let max_bytes = match requested {
+                MIME_HTML => html::MAX_RICH_BYTES,
+                MIME_PNG => MAX_IMAGE_BYTES,
+                _ => MAX_FORMAT_BYTES,
+            };
+            self.read_target(matched, max_bytes)
+        })
     }
 
     fn available_formats(&mut self) -> Vec<String> {
@@ -223,8 +213,6 @@ impl Backend for X11Board {
 
     fn primary_text(&mut self) -> Option<String> {
         self.read_primary_format(MIME_TEXT_UTF8)
-            .or_else(|| self.read_primary_format("UTF8_STRING"))
-            .or_else(|| self.read_primary_format(MIME_TEXT_PLAIN))
             .and_then(decode_primary_text)
     }
 

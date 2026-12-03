@@ -90,47 +90,11 @@ impl TextSpec {
             at = b as usize;
         }
         content.push_str(&self.content[at..]);
-        for s in &mut self.spans {
-            (s.start, s.end) = marked.range(s.start, s.end);
-        }
+        self.remap_byte_ranges(
+            |start, end| marked.range(start, end),
+            |at| marked.range(at, at).0,
+        );
         let cold = &mut self.cold;
-        for l in &mut cold.links {
-            (l.start, l.end) = marked.range(l.start, l.end);
-        }
-        for r in &mut cold.uncopied {
-            *r = marked.range(r.0, r.1);
-        }
-        for r in &mut cold.rings {
-            (r.0, r.1) = marked.range(r.0, r.1);
-        }
-        for r in &mut cold.strikes {
-            (r.0, r.1) = marked.range(r.0, r.1);
-        }
-        for r in &mut cold.overlines {
-            (r.0, r.1) = marked.range(r.0, r.1);
-        }
-        for b in &mut cold.span_boxes {
-            (b.start, b.end) = marked.range(b.start, b.end);
-        }
-        for r in &mut cold.no_wrap_ranges {
-            *r = marked.range(r.0, r.1);
-        }
-        for s in &mut cold.span_styles {
-            let (a, b) = marked.range(s.start(), s.end());
-            *s = s.with_range(a, b);
-        }
-        for b in &mut cold.inline_boxes {
-            b.at = marked.range(b.at, b.at).0;
-        }
-        for h in &mut cold.highlights {
-            (h.start, h.end) = marked.range(h.start, h.end);
-        }
-        for f in &mut cold.line_fills {
-            (f.start, f.end) = marked.range(f.start, f.end);
-        }
-        for p in &mut cold.pills {
-            (p.start, p.end) = marked.range(p.start, p.end);
-        }
         for (k, &(a, b, _)) in isolates.iter().enumerate() {
             // Each mark sits after the marks of the isolates before this one.
             let before = 2 * MARK * k as u32;

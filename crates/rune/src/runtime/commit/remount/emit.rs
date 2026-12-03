@@ -125,7 +125,8 @@ pub(super) struct EmitCtx<'a> {
     pub(super) scale: f32,
     pub(super) virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(super) on_spine: &'a [bool],
-    pub(super) plans: Vec<Option<Plan>>,
+    pub(super) plans: Vec<(usize, Option<Plan>)>,
+    pub(super) plan_cursor: usize,
     pub(super) taffy: LayoutEngine,
     pub(super) nodes: Vec<Node>,
     pub(super) pending: Vec<memo_reuse::PendingFlat>,
@@ -135,12 +136,35 @@ pub(super) struct EmitCtx<'a> {
 }
 
 impl EmitCtx<'_> {
-    fn take_plan(&mut self, old_idx: usize) -> Option<Plan> {
-        self.plans.iter_mut().find(|p| p.as_ref().is_some_and(|p| p.old_idx() == old_idx))?.take()
+    pub(super) fn take_plan(&mut self, old_idx: usize) -> Option<Plan> {
+        while self.plan_cursor < self.plans.len() && self.plans[self.plan_cursor].1.is_none() {
+            self.plan_cursor += 1;
+        }
+        let &(cur_idx, _) = self.plans.get(self.plan_cursor)?;
+        if old_idx < cur_idx {
+            return None;
+        }
+        if old_idx == cur_idx {
+            let plan = self.plans[self.plan_cursor].1.take();
+            self.plan_cursor += 1;
+            return plan;
+        }
+        let rel = self.plans[self.plan_cursor + 1..].partition_point(|&(idx, _)| idx < old_idx);
+        let slot = self.plans.get_mut(self.plan_cursor + 1 + rel)?;
+        (slot.0 == old_idx).then(|| slot.1.take()).flatten()
     }
 
-    fn has_plan_in(&self, range: Range<usize>) -> bool {
-        self.plans.iter().any(|p| p.as_ref().is_some_and(|p| range.start <= p.old_idx() && p.old_idx() < range.end))
+    pub(super) fn has_plan_in(&self, range: Range<usize>) -> bool {
+        let slice = &self.plans[self.plan_cursor..];
+        let Some(&(first_idx, _)) = slice.first() else { return false };
+        if range.end <= first_idx {
+            return false;
+        }
+        let start = slice.partition_point(|&(idx, _)| idx < range.start);
+        slice[start..]
+            .iter()
+            .take_while(|&&(idx, _)| idx < range.end)
+            .any(|(_, p)| p.is_some())
     }
 
     fn move_container(&mut self, old_idx: usize, virtual_mount: bool) -> (usize, NodeId, SlotId, Spring, RowLayout) {

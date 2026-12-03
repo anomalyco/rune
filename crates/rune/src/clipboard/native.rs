@@ -324,26 +324,22 @@ impl Backend for LinuxBoard {
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn spawn_platform_worker() -> Worker {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    { Worker::spawn(LinuxBoard::open) }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    { Worker::spawn(|| arboard::Clipboard::new().ok()) }
+    #[cfg(target_os = "ios")]
+    { Worker::spawn(ios::open) }
+    #[cfg(target_os = "android")]
+    { Worker::spawn(android::open) }
+}
+
 fn worker_handle() -> &'static Worker {
     if cfg!(test) {
         panic!("unit test reached the OS clipboard; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)");
     }
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    let open = LinuxBoard::open;
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let open = || arboard::Clipboard::new().ok();
-    WORKER.get_or_init(|| Worker::spawn(open))
-}
-
-#[cfg(target_os = "ios")]
-fn worker_handle() -> &'static Worker {
-    WORKER.get_or_init(|| Worker::spawn(ios::open))
-}
-
-#[cfg(target_os = "android")]
-fn worker_handle() -> &'static Worker {
-    WORKER.get_or_init(|| Worker::spawn(android::open))
+    WORKER.get_or_init(spawn_platform_worker)
 }
 
 fn worker() -> &'static mpsc::Sender<Request> {
@@ -394,7 +390,7 @@ impl Backend for arboard::Clipboard {
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
         let text = self.text();
         #[cfg(target_os = "windows")]
-        let html = windows_read_html().or_else(|| self.get().html().ok()).filter(|h| !h.is_empty() && h.len() <= html::MAX_RICH_BYTES);
+        let html = super::windows::win32::read_html().or_else(|| self.get().html().ok()).filter(|h| !h.is_empty() && h.len() <= html::MAX_RICH_BYTES);
         #[cfg(not(target_os = "windows"))]
         let html = self.get().html().ok().filter(|h| !h.is_empty() && h.len() <= html::MAX_RICH_BYTES);
         #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")))))]
@@ -565,7 +561,7 @@ fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<
             #[cfg(target_os = "windows")]
             {
                 let _ = cb;
-                windows_write_image(png, width, height, &rgba)
+                super::windows::win32::write_image(png, width, height, &rgba)
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -596,129 +592,6 @@ fn extract_image_rgba<'a>(
     }
     let rgba = image.to_rgba().ok_or_else(|| "failed to decode clipboard image".to_string())?;
     Ok((rgba.width(), rgba.height(), std::borrow::Cow::Owned(rgba.into_raw())))
-}
-
-/// Packs straight-alpha sRGB RGBA8 into a bottom-up 32-bit `CF_DIBV5` (`BITMAPV5HEADER` + BGRA
-/// pixels, `BI_BITFIELDS`, `LCS_sRGB`) so legacy Windows apps (Paint, Word) paste it cleanly
-/// alongside the registered `"PNG"` format.
-#[cfg(target_os = "windows")]
-pub(super) fn pack_dibv5(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    const HEADER: usize = 124;
-    const BI_BITFIELDS: u32 = 3;
-    const LCS_SRGB: u32 = 0x7352_4742;
-    const LCS_GM_IMAGES: u32 = 4;
-    if width == 0 || height == 0 { return None; }
-    let w_i32 = i32::try_from(width).ok()?;
-    let h_i32 = i32::try_from(height).ok()?;
-    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
-    let pixel_bytes = row_bytes.checked_mul(usize::try_from(height).ok()?)?;
-    if rgba.len() != pixel_bytes { return None; }
-    let size_image = u32::try_from(pixel_bytes).ok()?;
-    let total = HEADER.checked_add(pixel_bytes)?;
-    let mut out = vec![0u8; total];
-    out[0..4].copy_from_slice(&(HEADER as u32).to_le_bytes());
-    out[4..8].copy_from_slice(&w_i32.to_le_bytes());
-    out[8..12].copy_from_slice(&h_i32.to_le_bytes());
-    out[12..14].copy_from_slice(&1u16.to_le_bytes());
-    out[14..16].copy_from_slice(&32u16.to_le_bytes());
-    out[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
-    out[20..24].copy_from_slice(&size_image.to_le_bytes());
-    out[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
-    out[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
-    out[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
-    out[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
-    out[56..60].copy_from_slice(&LCS_SRGB.to_le_bytes());
-    out[108..112].copy_from_slice(&LCS_GM_IMAGES.to_le_bytes());
-    for y in 0..height as usize {
-        let src_row = &rgba[(height as usize - 1 - y) * row_bytes..][..row_bytes];
-        let dst_row = &mut out[HEADER + y * row_bytes..][..row_bytes];
-        for (src, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
-        }
-    }
-    Some(out)
-}
-
-/// Writes registered `"PNG"` first and `CF_DIBV5` second in one clipboard transaction, matching
-/// Chromium's `ClipboardWin::WriteBitmap`. Allocates both buffers before emptying the clipboard
-/// so a failure never wipes what the user already had.
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn windows_write_image(png: &[u8], width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-    const CF_DIBV5: u32 = 17;
-    const PNG_NAME: &[u16] = &[b'P' as u16, b'N' as u16, b'G' as u16, 0];
-
-    fn alloc_global(bytes: &[u8]) -> Result<HGLOBAL, String> {
-        if bytes.is_empty() { return Err("empty clipboard image buffer".into()); }
-        // SAFETY: allocates a movable global memory block of `bytes.len()`, copies `bytes` into
-        // the locked pointer, and unlocks before returning ownership of the handle to the caller.
-        unsafe {
-            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-            if h.is_null() { return Err("GlobalAlloc failed for clipboard image".into()); }
-            let ptr = GlobalLock(h) as *mut u8;
-            if ptr.is_null() {
-                let _ = GlobalFree(h);
-                return Err("GlobalLock failed for clipboard image".into());
-            }
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            let _ = GlobalUnlock(h);
-            Ok(h)
-        }
-    }
-
-    let dib = pack_dibv5(width, height, rgba).ok_or_else(|| "clipboard image exceeds DIB size limits".to_string())?;
-    let png_h = alloc_global(png)?;
-    let dib_h = match alloc_global(&dib) {
-        Ok(h) => h,
-        Err(e) => {
-            // SAFETY: `png_h` was allocated by `alloc_global` and has not been handed to Windows.
-            unsafe { let _ = GlobalFree(png_h); }
-            return Err(e);
-        }
-    };
-    // SAFETY: `PNG_NAME` is NUL-terminated; clipboard is opened, emptied, populated, and closed;
-    // handles transferred to `SetClipboardData` are owned by Windows on success and freed here on failure.
-    unsafe {
-        let png_fmt = RegisterClipboardFormatW(PNG_NAME.as_ptr());
-        let mut opened = false;
-        for _ in 0..5 {
-            if OpenClipboard(core::ptr::null_mut()) != 0 { opened = true; break; }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if !opened {
-            let _ = GlobalFree(png_h);
-            let _ = GlobalFree(dib_h);
-            return Err("OpenClipboard failed".into());
-        }
-        if EmptyClipboard() == 0 {
-            let _ = CloseClipboard();
-            let _ = GlobalFree(png_h);
-            let _ = GlobalFree(dib_h);
-            return Err("EmptyClipboard failed".into());
-        }
-        let png_ok = if png_fmt != 0 && !SetClipboardData(png_fmt, png_h).is_null() {
-            true
-        } else {
-            let _ = GlobalFree(png_h);
-            false
-        };
-        let dib_ok = if !SetClipboardData(CF_DIBV5, dib_h).is_null() {
-            true
-        } else {
-            let _ = GlobalFree(dib_h);
-            false
-        };
-        let _ = CloseClipboard();
-        if png_ok || dib_ok { Ok(()) } else { Err("SetClipboardData failed for clipboard image".into()) }
-    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android", wayland_only)))]
@@ -759,43 +632,5 @@ pub(super) fn revision() -> Option<u64> {
     // Linux has no portable generation counter; compare the current text.
     #[allow(unreachable_code)]
     None
-}
-
-/// Reads Windows `CF_HTML` (`HTML Format`) directly so `-1` offsets and `<!--StartFragment-->`
-/// markers from other apps work instead of failing `clipboard-win`'s unsigned offset parser.
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn windows_read_html() -> Option<String> {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    const NAME: &[u16] = &[b'H' as u16, b'T' as u16, b'M' as u16, b'L' as u16, b' ' as u16, b'F' as u16, b'o' as u16, b'r' as u16, b'm' as u16, b'a' as u16, b't' as u16, 0];
-    // SAFETY: `NAME` is NUL-terminated; the clipboard is held open around `GetClipboardData` and
-    // closed before returning, and `ptr` is non-null and locked via `GlobalLock` for `size` bytes.
-    unsafe {
-        let format = RegisterClipboardFormatW(NAME.as_ptr());
-        if format == 0 || IsClipboardFormatAvailable(format) == 0 { return None; }
-        let mut opened = false;
-        for _ in 0..5 {
-            if OpenClipboard(core::ptr::null_mut()) != 0 { opened = true; break; }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if !opened { return None; }
-        let handle = GetClipboardData(format);
-        let out = if !handle.is_null() {
-            let size = GlobalSize(handle);
-            let ptr = GlobalLock(handle) as *const u8;
-            let res = (!ptr.is_null() && size > 0 && size <= html::MAX_RICH_BYTES * 2)
-                .then(|| html::unpack_cf_html(core::slice::from_raw_parts(ptr, size)))
-                .flatten();
-            if !ptr.is_null() { let _ = GlobalUnlock(handle); }
-            res
-        } else {
-            None
-        };
-        let _ = CloseClipboard();
-        out
-    }
 }
 

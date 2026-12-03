@@ -244,14 +244,13 @@ fn write_one_form_never_clobbers_clipboard_with_empty_text_on_bad_png_and_borrow
     }
 }
 
-#[cfg(target_os = "windows")]
 #[test]
 fn windows_pack_dibv5_writes_bottom_up_bgra_with_v5_header() {
     let rgba = vec![
         255, 0, 0, 255, 0, 255, 0, 128,
         0, 0, 255, 64, 255, 255, 255, 255,
     ];
-    let dib = native::pack_dibv5(2, 2, &rgba).expect("valid 2x2 DIBV5");
+    let dib = windows::pack_dibv5(2, 2, &rgba).expect("valid 2x2 DIBV5");
     assert_eq!(dib.len(), 124 + 16);
     assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 124);
     assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
@@ -259,8 +258,8 @@ fn windows_pack_dibv5_writes_bottom_up_bgra_with_v5_header() {
     assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 3);
     assert_eq!(&dib[124..132], &[255, 0, 0, 64, 255, 255, 255, 255]);
     assert_eq!(&dib[132..140], &[0, 0, 255, 255, 0, 255, 0, 128]);
-    assert!(native::pack_dibv5(0, 2, &[]).is_none());
-    assert!(native::pack_dibv5(2, 2, &[0; 4]).is_none());
+    assert!(windows::pack_dibv5(0, 2, &[]).is_none());
+    assert!(windows::pack_dibv5(2, 2, &[0; 4]).is_none());
 }
 
 /// A slow image encode must never overwrite newer clipboard content written either by another app

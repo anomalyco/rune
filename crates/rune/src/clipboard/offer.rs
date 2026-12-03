@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use super::{ClipboardContent, ClipboardImage};
+use super::{ClipboardContent, ClipboardImage, MAX_IMAGE_BYTES, html};
 
 /// Maximum payload size accepted when reading or writing a single custom clipboard MIME format
 /// (32 MiB).
@@ -501,6 +501,63 @@ pub(crate) fn match_mime<'a>(offered: &'a [String], requested: &str) -> Option<&
         }
     }
     None
+}
+
+/// Assembles a [`ClipboardContent`] from `offered` MIME types (`available_formats()`) by reading
+/// only advertised forms (or probing UTF-8/plain text directly when `offered` is empty, e.g. a
+/// legacy X11 client that rejects `TARGETS`).
+///
+/// `read_matched` receives `(requested_mime, matched_target)` so backends like X11 can convert the
+/// already-matched target atom directly without repeating `TARGETS` round-trips.
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
+pub(super) fn assemble_offered_content(
+    offered: Vec<String>,
+    all: bool,
+    mut read_matched: impl FnMut(&str, &str) -> Option<Vec<u8>>,
+) -> Option<ClipboardContent> {
+    let text = if offered.is_empty() {
+        ["UTF8_STRING", MIME_TEXT_UTF8, MIME_TEXT_PLAIN]
+            .into_iter()
+            .find_map(|probe| read_matched(probe, probe).and_then(|b| String::from_utf8(b).ok()))
+            .map(zeroize::Zeroizing::new)
+    } else {
+        match_mime(&offered, MIME_TEXT_UTF8)
+            .and_then(|matched| read_matched(MIME_TEXT_UTF8, matched))
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(zeroize::Zeroizing::new)
+    };
+    let html = (!offered.is_empty())
+        .then(|| match_mime(&offered, MIME_HTML))
+        .flatten()
+        .and_then(|matched| read_matched(MIME_HTML, matched))
+        .filter(|b| !b.is_empty() && b.len() <= html::MAX_RICH_BYTES)
+        .and_then(|b| String::from_utf8(b).ok());
+    let image = (all && !offered.is_empty())
+        .then(|| match_mime(&offered, MIME_PNG))
+        .flatten()
+        .and_then(|matched| read_matched(MIME_PNG, matched))
+        .filter(|b| b.len() <= MAX_IMAGE_BYTES)
+        .and_then(ClipboardImage::from_png);
+    let files = (all && !offered.is_empty())
+        .then(|| match_mime(&offered, MIME_URI_LIST))
+        .flatten()
+        .and_then(|matched| read_matched(MIME_URI_LIST, matched))
+        .map(|b| parse_uri_list_paths(&b))
+        .unwrap_or_default();
+    if text.is_none() && html.is_none() && image.is_none() && files.is_empty() {
+        return None;
+    }
+    let mut content = ClipboardContent::from(text.unwrap_or_default()).with_files(files);
+    if let Some(html) = html {
+        content = content.with_html(html);
+    }
+    if let Some(image) = image {
+        content = content.with_image(image);
+    }
+    if all {
+        content = content.with_offered_types(offered);
+    }
+    Some(content)
 }
 
 /// Deduplicates and filters a list of advertised MIME type names while preserving first-seen order.

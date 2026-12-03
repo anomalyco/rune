@@ -2,7 +2,7 @@
 
 use crate::text::{Link, Span};
 
-use super::TextSpec;
+use super::{TextCold, TextSpec};
 
 /// What [`TextSpec::extract_slice`] reads from a text's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +185,95 @@ impl TextSpec {
             (None, LinkIds::Absolute) => crate::open_url::check(&link.id).ok(),
         }
     }
+}
+
+impl TextCold {
+    /// Clears every byte-, line-, or paragraph-indexed vector tied to [`TextSpec::content`]
+    /// (`wipe_links` when `wipe_sensitive`, else `links.clear()`).
+    pub(crate) fn clear_content_ranges(&mut self, wipe_sensitive: bool) {
+        if wipe_sensitive {
+            crate::el::wipe_links(&mut self.links);
+        } else {
+            self.links.clear();
+        }
+        self.uncopied.clear();
+        self.rings.clear();
+        self.strikes.clear();
+        self.overlines.clear();
+        self.span_boxes.clear();
+        self.no_wrap_ranges.clear();
+        self.span_styles.clear();
+        self.highlights.clear();
+        self.line_fills.clear();
+        self.isolates.clear();
+        self.inline_boxes.clear();
+        self.inline_anchors.clear();
+        self.line_widgets.clear();
+        self.pills.clear();
+        self.blocks.clear();
+        self.soft_breaks.clear();
+    }
+}
+
+impl TextSpec {
+    /// Remaps `spans` and every byte-indexed [`TextCold`] run in place across a content transform
+    /// (`apply_case`, `apply_isolates`). `inline_anchors` stay in authored coordinates for live
+    /// text updates.
+    pub(crate) fn remap_byte_ranges(
+        &mut self,
+        mut map_range: impl FnMut(u32, u32) -> (u32, u32),
+        mut map_point: impl FnMut(u32) -> u32,
+    ) {
+        for span in &mut self.spans {
+            (span.start, span.end) = map_range(span.start, span.end);
+        }
+        if let Some(cold) = self.cold.get_mut_if_some() {
+            for link in &mut cold.links {
+                (link.start, link.end) = map_range(link.start, link.end);
+            }
+            for r in &mut cold.uncopied {
+                *r = map_range(r.0, r.1);
+            }
+            for r in &mut cold.rings {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut cold.strikes {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut cold.overlines {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for b in &mut cold.span_boxes {
+                (b.start, b.end) = map_range(b.start, b.end);
+            }
+            for r in &mut cold.no_wrap_ranges {
+                *r = map_range(r.0, r.1);
+            }
+            for s in &mut cold.span_styles {
+                let (a, b) = map_range(s.start(), s.end());
+                *s = s.with_range(a, b);
+            }
+            for b in &mut cold.inline_boxes {
+                b.at = map_point(b.at);
+            }
+            for w in &mut cold.line_widgets {
+                w.at = map_point(w.at);
+            }
+            for h in &mut cold.highlights {
+                (h.start, h.end) = map_range(h.start, h.end);
+            }
+            for f in &mut cold.line_fills {
+                (f.start, f.end) = map_range(f.start, f.end);
+            }
+            for r in &mut cold.isolates {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            // Flatten moves pills onto their marked content before case changes byte lengths.
+            for p in &mut cold.pills {
+                (p.start, p.end) = map_range(p.start, p.end);
+            }
+        }
+    }
 
     /// Masks `self.content` in place and zeroizes the plain string (for layout of a hidden
     /// secure label or an exiting revealed one).
@@ -208,23 +297,9 @@ impl TextSpec {
         self.spans.clear();
         if let Some(cold) = self.cold.get_mut_if_some() {
             cold.secure_revealed = false;
-            wipe_links(&mut cold.links);
-            cold.rings.clear();
-            cold.strikes.clear();
-            cold.overlines.clear();
-            cold.span_boxes.clear();
-            cold.no_wrap_ranges.clear();
-            cold.span_styles.clear();
-            cold.inline_boxes.clear();
-            cold.inline_anchors.clear();
-            cold.line_widgets.clear();
-            cold.line_fills.clear();
+            cold.clear_content_ranges(true);
             cold.text_indent = 0.0;
             cold.hanging_indent = crate::text::HangingIndent::None;
-            cold.blocks.clear();
-            cold.soft_breaks.clear();
-            cold.pills.clear();
-            cold.uncopied.clear();
         }
         self.wrap = false;
         self.wrap_anywhere = false;
@@ -256,48 +331,10 @@ impl TextSpec {
         }
         let Some(case) = self.case else { return };
         let (shown, source) = crate::text::CaseSource::new(case, std::mem::take(&mut self.content));
-        for span in &mut self.spans {
-            (span.start, span.end) = (source.shown(span.start, false), source.shown(span.end, true));
-        }
-        if let Some(cold) = self.cold.get_mut_if_some() {
-            for link in &mut cold.links {
-                (link.start, link.end) = (source.shown(link.start, false), source.shown(link.end, true));
-            }
-            for r in &mut cold.uncopied {
-                *r = (source.shown(r.0, false), source.shown(r.1, true));
-            }
-            for r in &mut cold.rings {
-                (r.0, r.1) = (source.shown(r.0, false), source.shown(r.1, true));
-            }
-            for r in &mut cold.strikes {
-                (r.0, r.1) = (source.shown(r.0, false), source.shown(r.1, true));
-            }
-            for r in &mut cold.overlines {
-                (r.0, r.1) = (source.shown(r.0, false), source.shown(r.1, true));
-            }
-            for b in &mut cold.span_boxes {
-                (b.start, b.end) = (source.shown(b.start, false), source.shown(b.end, true));
-            }
-            for r in &mut cold.no_wrap_ranges {
-                *r = (source.shown(r.0, false), source.shown(r.1, true));
-            }
-            for s in &mut cold.span_styles {
-                *s = s.with_range(source.shown(s.start(), false), source.shown(s.end(), true));
-            }
-            for b in &mut cold.inline_boxes {
-                b.at = source.shown(b.at, false);
-            }
-            for h in &mut cold.highlights {
-                (h.start, h.end) = (source.shown(h.start, false), source.shown(h.end, true));
-            }
-            for f in &mut cold.line_fills {
-                (f.start, f.end) = (source.shown(f.start, false), source.shown(f.end, true));
-            }
-            // Flatten moves pills onto their marked content before case changes byte lengths.
-            for p in &mut cold.pills {
-                (p.start, p.end) = (source.shown(p.start, false), source.shown(p.end, true));
-            }
-        }
+        self.remap_byte_ranges(
+            |start, end| (source.shown(start, false), source.shown(end, true)),
+            |at| source.shown(at, false),
+        );
         self.content = shown;
         self.source = Some(Box::new(source));
     }

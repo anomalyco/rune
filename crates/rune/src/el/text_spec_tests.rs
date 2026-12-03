@@ -92,3 +92,80 @@ fn a_cased_pill_stays_on_the_characters_it_marks() {
     let pill = &spec.cold.pills[0];
     assert_eq!((pill.start, pill.end), (3, 4), "the pill must follow the cased bytes, not stay at 2..3");
 }
+
+#[test]
+fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolates_and_widgets() {
+    let mut el = crate::rich("secret token", vec![Span::new(0, 6).bold()])
+        .link(Link::new(0..6, "https://example.com"))
+        .uncopied(0..2)
+        .span_ring(0, 6, Color::WHITE, 1.0)
+        .strike(0, 6, Some(Color::WHITE))
+        .overline(0, 6, Some(Color::WHITE))
+        .span_box(0..6, crate::SpanBox::new().bg(Color::WHITE))
+        .no_wrap_range(0..6)
+        .span_family(0..6, "monospace")
+        .text_highlight(crate::TextHighlight::new(0..6, Color::WHITE))
+        .line_fill(LineFill::new(0, 6).bg(Color::WHITE))
+        .isolate(0..6, crate::Direction::Ltr)
+        .inline(6, crate::InlineBox::new(10.0, 10.0), crate::el())
+        .pill(7..12, PillStyle::default())
+        .secure()
+        .revealed(true);
+    {
+        let cold = &mut el.text.as_mut().unwrap().cold;
+        cold.line_widgets.push(crate::text::LineWidgetRun { at: 0, height: 24.0, child: 0 });
+        cold.blocks.push(crate::edit::Block::Quote);
+        cold.soft_breaks.push(1);
+    }
+
+    let mut concealed = spec_of(el.clone());
+    concealed.conceal();
+    assert_eq!(concealed.content, crate::edit::MULTILINE_SECURE_MASK);
+    assert!(concealed.spans.is_empty());
+    let c = concealed.cold.get().unwrap();
+    assert!(!c.secure_revealed);
+    assert!(c.links.is_empty());
+    assert!(c.uncopied.is_empty());
+    assert!(c.rings.is_empty());
+    assert!(c.strikes.is_empty());
+    assert!(c.overlines.is_empty());
+    assert!(c.span_boxes.is_empty());
+    assert!(c.no_wrap_ranges.is_empty());
+    assert!(c.span_styles.is_empty());
+    assert!(c.highlights.is_empty(), "conceal must clear plaintext highlights");
+    assert!(c.line_fills.is_empty());
+    assert!(c.isolates.is_empty(), "conceal must clear plaintext isolates");
+    assert!(c.inline_boxes.is_empty());
+    assert!(c.inline_anchors.is_empty());
+    assert!(c.line_widgets.is_empty());
+    assert!(c.pills.is_empty());
+    assert!(c.blocks.is_empty());
+    assert!(c.soft_breaks.is_empty());
+
+    el.set_content("replacement");
+    let c2 = el.text.as_ref().unwrap().cold.get().unwrap();
+    assert!(c2.highlights.is_empty());
+    assert!(c2.isolates.is_empty());
+    assert!(c2.line_widgets.is_empty(), "set_content must clear line_widgets");
+}
+
+#[test]
+fn remap_byte_ranges_moves_line_widgets_under_case_and_isolates_while_keeping_inline_anchors() {
+    let mut cased = spec_of(
+        text("İx")
+            .inline(2, crate::InlineBox::new(8.0, 8.0), crate::el())
+            .text_case(TextCase::Lowercase),
+    );
+    cased.cold.line_widgets.push(crate::text::LineWidgetRun { at: 2, height: 20.0, child: 0 });
+    cased.apply_case();
+    assert_eq!(cased.content, "i\u{307}x");
+    assert_eq!(cased.cold.inline_boxes[0].at, 3);
+    assert_eq!(cased.cold.inline_anchors[0].at, 2, "inline_anchors stay in authored bytes");
+    assert_eq!(cased.cold.line_widgets[0].at, 3, "line_widgets follow cased byte offsets");
+
+    let mut isolated = spec_of(text("run npm now").isolate(4..7, crate::Direction::Ltr));
+    isolated.cold.line_widgets.push(crate::text::LineWidgetRun { at: 8, height: 20.0, child: 0 });
+    isolated.apply_isolates();
+    // LRI (3 bytes) + PDI (3 bytes) inserted around 4..7 shift byte 8 -> 14.
+    assert_eq!(isolated.cold.line_widgets[0].at, 14, "line_widgets shift across bidi isolate marks");
+}

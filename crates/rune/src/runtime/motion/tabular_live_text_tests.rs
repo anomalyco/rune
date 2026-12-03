@@ -333,3 +333,81 @@ fn tabular_live_text_survives_memo_reuse_across_commits_without_reshaping() {
         "memo-reused + updated tabular LiveText must match full shaping bit-for-bit"
     );
 }
+
+#[test]
+fn live_text_preserves_dynamic_element_font_features_across_ticks() {
+    struct State {
+        live: crate::LiveText,
+        plain: String,
+        rebuild: bool,
+    }
+    fn view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        let base = crate::TextStyle::new(14.0, 400.0);
+        let label = if s.rebuild {
+            crate::text(s.plain.clone()).font(base.features("'tnum' 1"))
+        } else {
+            crate::text("000.00 bar")
+                .font(base)
+                .font_features([(*b"tnum", 1)])
+                .live_text(&s.live)
+        };
+        crate::col()
+            .size(240.0, 40.0)
+            .child(label.key("readout").size(200.0, 24.0))
+    }
+
+    let mut rt = crate::Runtime::new(
+        State {
+            live: crate::LiveText::new("000.00 bar"),
+            plain: "000.00 bar".into(),
+            rebuild: false,
+        },
+        view,
+        (240.0, 40.0),
+        crate::Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    let span_right = |instances: &[crate::render::Instance]| -> f32 {
+        instances
+            .iter()
+            .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH)
+            .map(|inst| inst.rect[0] + inst.rect[2])
+            .fold(0.0_f32, f32::max)
+    };
+
+    let mut right_111 = 0.0;
+    let mut right_888 = 0.0;
+    for (step, sample) in ["111.11 bar", "888.88 bar", "456.78 bar"].into_iter().enumerate() {
+        rt.state.live.set(sample);
+        rt.frame((step + 1) as f64 / 60.0);
+        if sample.starts_with("111") {
+            right_111 = span_right(&rt.instances);
+        } else if sample.starts_with("888") {
+            right_888 = span_right(&rt.instances);
+        }
+
+        let mut fresh = crate::Runtime::new(
+            State {
+                live: crate::LiveText::new(""),
+                plain: sample.into(),
+                rebuild: true,
+            },
+            view,
+            (240.0, 40.0),
+            crate::Env::new(true, 2.0),
+        );
+        fresh.frame(0.0);
+        assert_eq!(
+            glyph_rects_bits(&rt.instances),
+            glyph_rects_bits(&fresh.instances),
+            "tick {step} ({sample}): El::font_features must stay active across single-line live_text updates"
+        );
+    }
+    // Under tabular figures (`tnum`), "111.11 bar" and "888.88 bar" advance the trailing 'r' to
+    // the exact same x position (whereas proportional digits would differ substantially).
+    assert!(
+        (right_111 - right_888).abs() < 0.01,
+        "tnum must keep '111.11 bar' ({right_111}) and '888.88 bar' ({right_888}) equal-width"
+    );
+}

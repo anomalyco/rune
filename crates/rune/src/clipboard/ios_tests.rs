@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::html::declare_utf8;
 use super::ios::{
     IosItemValue, UTI_HTML, UTI_PNG, UTI_RTF, UTI_UTF8_PLAIN_TEXT, assemble_content,
-    change_count_to_revision, declare_utf8, map_pasteboard_types, prepare_offer, prepare_write,
+    change_count_to_revision, map_pasteboard_types, prepare_offer, prepare_write,
 };
 use super::native::Worker;
 use super::*;
@@ -30,7 +31,9 @@ fn ios_declare_utf8_adds_meta_only_when_missing() {
         "<meta charset=\"utf-8\"><b>hi</b>"
     );
     let already = "<meta charset=\"UTF-8\"><b>hi</b>";
-    assert_eq!(declare_utf8(already), already);
+    let kept = declare_utf8(already);
+    assert!(matches!(kept, std::borrow::Cow::Borrowed(_)), "existing charset must borrow without allocating");
+    assert_eq!(kept, already);
 }
 
 #[test]

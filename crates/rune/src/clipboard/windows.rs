@@ -138,6 +138,53 @@ pub(crate) fn unpack_hdrop(raw: &[u8]) -> Vec<PathBuf> {
     out
 }
 
+/// Packs straight-alpha sRGB RGBA8 into a bottom-up 32-bit `CF_DIBV5` (`BITMAPV5HEADER` + BGRA
+/// pixels, `BI_BITFIELDS`, `LCS_sRGB`) so legacy Windows apps (Paint, Word) paste it cleanly
+/// alongside the registered `"PNG"` format.
+pub(crate) fn pack_dibv5(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    const HEADER: usize = 124;
+    const BI_BITFIELDS: u32 = 3;
+    const LCS_SRGB: u32 = 0x7352_4742;
+    const LCS_GM_IMAGES: u32 = 4;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w_i32 = i32::try_from(width).ok()?;
+    let h_i32 = i32::try_from(height).ok()?;
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
+    let pixel_bytes = row_bytes.checked_mul(usize::try_from(height).ok()?)?;
+    if rgba.len() != pixel_bytes {
+        return None;
+    }
+    let size_image = u32::try_from(pixel_bytes).ok()?;
+    let total = HEADER.checked_add(pixel_bytes)?;
+    let mut out = vec![0u8; total];
+    out[0..4].copy_from_slice(&(HEADER as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&w_i32.to_le_bytes());
+    out[8..12].copy_from_slice(&h_i32.to_le_bytes());
+    out[12..14].copy_from_slice(&1u16.to_le_bytes());
+    out[14..16].copy_from_slice(&32u16.to_le_bytes());
+    out[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+    out[20..24].copy_from_slice(&size_image.to_le_bytes());
+    out[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+    out[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+    out[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+    out[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+    out[56..60].copy_from_slice(&LCS_SRGB.to_le_bytes());
+    out[108..112].copy_from_slice(&LCS_GM_IMAGES.to_le_bytes());
+    for y in 0..height as usize {
+        let src_row = &rgba[(height as usize - 1 - y) * row_bytes..][..row_bytes];
+        let dst_row = &mut out[HEADER + y * row_bytes..][..row_bytes];
+        for (src, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+    }
+    Some(out)
+}
+
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(super) mod win32 {
@@ -155,10 +202,9 @@ pub(super) mod win32 {
 
     use super::{
         CF_DIBV5, CF_HDROP, CF_UNICODETEXT, WinFormatKind, decode_utf16_nul, encode_utf16_nul,
-        mime_to_win_format, pack_hdrop, unpack_hdrop, win_format_name_to_mime,
+        mime_to_win_format, pack_dibv5, pack_hdrop, unpack_hdrop, win_format_name_to_mime,
     };
     use crate::clipboard::html;
-    use crate::clipboard::native::pack_dibv5;
     use crate::clipboard::offer::{
         ClipboardOffer, MAX_FORMAT_BYTES, MIME_TEXT_UTF8, MIME_URI_LIST, normalize_offered_types,
         parse_uri_list_paths, uri_list_from_paths,
@@ -417,5 +463,98 @@ pub(super) mod win32 {
         // SAFETY: clipboard was opened above.
         unsafe { let _ = CloseClipboard(); }
         result
+    }
+
+    /// Writes registered `"PNG"` first and `CF_DIBV5` second in one clipboard transaction,
+    /// matching Chromium's `ClipboardWin::WriteBitmap`. Allocates both buffers before emptying
+    /// the clipboard so a failure never wipes what the user already had.
+    pub(in crate::clipboard) fn write_image(
+        png: &[u8],
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        let dib = pack_dibv5(width, height, rgba)
+            .ok_or_else(|| "clipboard image exceeds DIB size limits".to_string())?;
+        let png_h = alloc_global(png)?;
+        let dib_h = match alloc_global(&dib) {
+            Ok(h) => h,
+            Err(e) => {
+                // SAFETY: `png_h` was allocated by `alloc_global` and has not been handed to Windows.
+                unsafe { let _ = GlobalFree(png_h); }
+                return Err(e);
+            }
+        };
+        let png_fmt = register_format("PNG");
+        if !open_clipboard_retry() {
+            // SAFETY: clipboard could not be opened; both handles belong to us.
+            unsafe {
+                let _ = GlobalFree(png_h);
+                let _ = GlobalFree(dib_h);
+            }
+            return Err("OpenClipboard failed".into());
+        }
+        // SAFETY: clipboard is held open; handles transferred to `SetClipboardData` are owned by
+        // Windows on success and freed here on failure.
+        unsafe {
+            if EmptyClipboard() == 0 {
+                let _ = CloseClipboard();
+                let _ = GlobalFree(png_h);
+                let _ = GlobalFree(dib_h);
+                return Err("EmptyClipboard failed".into());
+            }
+            let png_ok = if png_fmt != 0 && !SetClipboardData(png_fmt, png_h).is_null() {
+                true
+            } else {
+                let _ = GlobalFree(png_h);
+                false
+            };
+            let dib_ok = if !SetClipboardData(CF_DIBV5, dib_h).is_null() {
+                true
+            } else {
+                let _ = GlobalFree(dib_h);
+                false
+            };
+            let _ = CloseClipboard();
+            if png_ok || dib_ok {
+                Ok(())
+            } else {
+                Err("SetClipboardData failed for clipboard image".into())
+            }
+        }
+    }
+
+    /// Reads Windows `CF_HTML` (`HTML Format`) directly so `-1` offsets and
+    /// `<!--StartFragment-->` markers from other apps work instead of failing `clipboard-win`'s
+    /// unsigned offset parser.
+    pub(in crate::clipboard) fn read_html() -> Option<String> {
+        let format = register_format("HTML Format");
+        // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
+        if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
+            return None;
+        }
+        if !open_clipboard_retry() {
+            return None;
+        }
+        // SAFETY: clipboard is held open around `GetClipboardData` and closed before returning,
+        // and `ptr` is non-null and locked via `GlobalLock` for `size` bytes.
+        unsafe {
+            let handle = GetClipboardData(format);
+            let out = if !handle.is_null() {
+                let size = GlobalSize(handle);
+                let ptr = GlobalLock(handle) as *const u8;
+                let res = (!ptr.is_null() && size > 0 && size <= html::MAX_RICH_BYTES * 2)
+                    .then(|| html::unpack_cf_html(core::slice::from_raw_parts(ptr, size)))
+                    .flatten();
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(handle);
+                }
+                res
+            } else {
+                None
+            };
+            let _ = CloseClipboard();
+            out
+        }
     }
 }

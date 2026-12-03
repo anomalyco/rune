@@ -89,19 +89,18 @@ fn prepare_text(
     if let Some(t) = text && t.redacted {
         // Rich links carry URLs and can expose them through hover, copy and tree children.
         let t: &mut TextSpec = t;
+        let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
         t.selectable = false;
         if let Some(cold) = t.cold.get_mut_if_some() {
-            crate::el::wipe_links(&mut cold.links);
-            cold.rings.clear();
-            cold.overlines.clear();
-            cold.span_boxes.clear();
-            cold.no_wrap_ranges.clear();
-            cold.span_styles.clear();
-            cold.inline_boxes.clear();
-            cold.inline_anchors.clear();
+            let (strikes, highlights) = if keep_revealed_deco {
+                (std::mem::take(&mut cold.strikes), std::mem::take(&mut cold.highlights))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            cold.clear_content_ranges(true);
+            cold.strikes = strikes;
+            cold.highlights = highlights;
             cold.trailing_last_line = None;
-            cold.line_widgets.clear();
-            cold.line_fills.clear();
             cold.text_indent = 0.0;
             cold.hanging_indent = crate::text::HangingIndent::None;
             cold.advance_in = None;
@@ -134,6 +133,7 @@ fn prepare_text(
             || !t.cold.overlines.is_empty()
             || !t.cold.span_boxes.is_empty()
             || !t.cold.no_wrap_ranges.is_empty()
+            || !t.cold.span_styles.is_empty()
             || !t.cold.highlights.is_empty()
             || !t.cold.line_fills.is_empty()
             || !t.cold.blocks.is_empty()

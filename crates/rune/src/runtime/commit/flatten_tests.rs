@@ -408,3 +408,70 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
     assert_eq!(spec.cold.caret, Some(custom_caret));
     assert_eq!(spec.cold.selection, custom_sel);
 }
+
+#[test]
+fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_styles() {
+    let hi_c = Color { r: 0.9, g: 0.8, b: 0.1, a: 1.0 };
+    let st_c = Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 };
+
+    // 1. Secure text_input clears strikes, highlights, and isolates on flatten.
+    let pw = TextEdit::new("hunter2secret").secure();
+    let field = text_input(&pw, TextStyle::new(14.0, 400.0))
+        .single_line()
+        .strike(2, 7, Some(st_c))
+        .text_highlight(crate::TextHighlight::new(2..7, hi_c))
+        .secure();
+    let (nodes, _) = run_flatten(field, None);
+    let fspec = nodes[0].text.as_ref().unwrap();
+    assert!(fspec.cold.strikes.is_empty(), "masked secure input must clear strikes");
+    assert!(fspec.cold.highlights.is_empty(), "masked secure input must clear highlights");
+    assert!(fspec.cold.isolates.is_empty(), "masked secure input must clear isolates");
+
+    // 2. Revealed secure static label keeps highlights while open and clears them on exit conceal.
+    struct Card {
+        open: bool,
+        hi_c: Color,
+    }
+    fn card_view(s: &Card, _: &mut Cx<Card>) -> El {
+        let mut root = col().size(200.0, 80.0);
+        if s.open {
+            root = root.child(
+                text("hunter2secret")
+                    .key("sec")
+                    .text_highlight(crate::TextHighlight::new(0..7, s.hi_c))
+                    .secure()
+                    .revealed(true)
+                    .transition(crate::Transition::blur_replace()),
+            );
+        }
+        root
+    }
+    let mut rt = Runtime::new(Card { open: true, hi_c }, card_view, (200.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let open_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    assert_eq!(open_node.text.as_ref().unwrap().cold.highlights.len(), 1);
+    rt.update(|s, _| s.open = false);
+    assert!(rt.frame(1.0 / 60.0));
+    let exit_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    assert!(rt.is_exiting(exit_node.id));
+    assert!(
+        exit_node.text.as_ref().unwrap().cold.highlights.is_empty(),
+        "exiting revealed secure label must clear highlights on conceal"
+    );
+
+    // 3. Byte-indexed span_styles (span_family / span_features) are incompatible with live_text.
+    let live = crate::LiveText::new("updated");
+    let (fam_nodes, _) = run_flatten(text("hello").span_family(0..5, "monospace").live_text(&live), None);
+    assert!(
+        fam_nodes[0].text.as_ref().unwrap().cold.live.is_none(),
+        "span_family must disable live_text rather than retaining stale byte ranges"
+    );
+    let (feat_nodes, _) = run_flatten(
+        text("hello").span_features(0..5, [(*b"tnum", 1)]).live_text(&live),
+        None,
+    );
+    assert!(
+        feat_nodes[0].text.as_ref().unwrap().cold.live.is_none(),
+        "span_features must disable live_text rather than retaining stale byte ranges"
+    );
+}

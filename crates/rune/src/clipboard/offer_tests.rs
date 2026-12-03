@@ -4,17 +4,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::offer::{
     MIME_HTML, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST, SelectionKind,
-    decode_primary_text, match_mime, normalize_offered_types, parse_uri_list_paths,
-    uri_list_from_paths,
+    assemble_offered_content, decode_primary_text, match_mime, normalize_offered_types,
+    parse_uri_list_paths, uri_list_from_paths,
 };
 use super::windows::{
     WinFormatKind, decode_utf16_nul, encode_utf16_nul, mime_to_win_format, pack_hdrop,
     unpack_hdrop, win_format_name_to_mime,
 };
 use super::x11::{
-    IncrReceiveStep, IncrReceiver, IncrSender, x11_filter_advertised_targets,
-    x11_offered_target_names, x11_resolve_target_mime, x11_save_targets_names,
-    x11_selection_atom, x11_should_clear_ownership,
+    AtomCache, IncrReceiveStep, IncrReceiver, IncrSender, MAX_DYNAMIC_ATOMS,
+    x11_filter_advertised_targets, x11_offered_target_names, x11_resolve_target_mime,
+    x11_save_targets_names, x11_selection_atom, x11_should_clear_ownership,
 };
 use super::*;
 use crate::{El, Env, Runtime, el};
@@ -516,4 +516,102 @@ fn non_linux_primary_reads_are_clean_noops() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.got_text, Some(None));
     assert_eq!(rt.state.got_fmt, Some(None));
+}
+
+#[test]
+fn assemble_offered_content_queries_only_advertised_mimes_and_falls_back_when_targets_empty() {
+    // 1. Plain-text X11 selection advertising only UTF8_STRING: queries ONLY UTF8_STRING once,
+    //    never probing text/html, image/png, or text/uri-list even when `all = true`.
+    let mut queries = Vec::new();
+    let plain = assemble_offered_content(
+        vec!["UTF8_STRING".into(), "application/x-extra".into()],
+        true,
+        |req, matched| {
+            queries.push((req.to_owned(), matched.to_owned()));
+            (matched == "UTF8_STRING").then(|| b"hello x11".to_vec())
+        },
+    )
+    .expect("plain content");
+    assert_eq!(queries, vec![(MIME_TEXT_UTF8.to_owned(), "UTF8_STRING".to_owned())]);
+    assert_eq!(plain.text(), "hello x11");
+    assert_eq!(plain.offered_types(), &["UTF8_STRING", "application/x-extra"]);
+
+    // 2. Rich + image + URI list: `all = false` skips image/png and text/uri-list; `all = true` reads them.
+    let png = ClipboardImage::from_rgba(1, 1, &[10, 20, 30, 255]).unwrap().png().to_vec();
+    let offered = vec![
+        "text/plain; charset=utf-8".into(),
+        MIME_HTML.into(),
+        MIME_PNG.into(),
+        MIME_URI_LIST.into(),
+    ];
+    let mut paste_queries = Vec::new();
+    let rich_paste = assemble_offered_content(offered.clone(), false, |_, matched| {
+        paste_queries.push(matched.to_owned());
+        match matched {
+            "text/plain; charset=utf-8" => Some(b"hi".to_vec()),
+            MIME_HTML => Some(b"<b>hi</b>".to_vec()),
+            _ => unreachable!("unrequested format queried when all=false: {matched}"),
+        }
+    })
+    .expect("rich paste");
+    assert_eq!(paste_queries, vec!["text/plain; charset=utf-8", MIME_HTML]);
+    assert_eq!(rich_paste.text(), "hi");
+    assert_eq!(rich_paste.html(), Some("<b>hi</b>"));
+    assert!(rich_paste.image().is_none() && rich_paste.files().is_empty());
+    assert!(rich_paste.offered_types().is_empty());
+
+    let full = assemble_offered_content(offered, true, |_, matched| match matched {
+        "text/plain; charset=utf-8" => Some(b"hi".to_vec()),
+        MIME_HTML => Some(b"<b>hi</b>".to_vec()),
+        MIME_PNG => Some(png.clone()),
+        MIME_URI_LIST => Some(b"file:///fixtures/a.txt\r\n".to_vec()),
+        _ => None,
+    })
+    .expect("full content");
+    assert_eq!(full.image().map(ClipboardImage::size), Some((1, 1)));
+    assert_eq!(full.files().len(), 1);
+
+    // 3. Legacy X11 client that rejects TARGETS (`offered.is_empty()`): falls back to probing UTF8_STRING
+    //    without querying HTML, PNG, or URI-list.
+    let mut fallback_queries = Vec::new();
+    let legacy = assemble_offered_content(Vec::new(), true, |req, matched| {
+        fallback_queries.push((req.to_owned(), matched.to_owned()));
+        (matched == "UTF8_STRING").then(|| b"legacy-xterm".to_vec())
+    })
+    .expect("legacy fallback text");
+    assert_eq!(fallback_queries, vec![("UTF8_STRING".into(), "UTF8_STRING".into())]);
+    assert_eq!(legacy.text(), "legacy-xterm");
+}
+
+#[test]
+fn x11_atom_cache_caps_dynamic_entries_at_512_and_never_evicts_core_atoms() {
+    let mut cache = AtomCache::with_core([
+        ("CLIPBOARD", 1),
+        ("TARGETS", 2),
+        ("SAVE_TARGETS", 3),
+    ]);
+    for i in 0..600u32 {
+        cache.insert(format!("application/x-foreign-{i}"), 1000 + i);
+    }
+    assert_eq!(cache.dynamic_len(), MAX_DYNAMIC_ATOMS);
+    assert_eq!(MAX_DYNAMIC_ATOMS, 512);
+
+    // Core atoms stay pinned regardless of dynamic churn.
+    assert_eq!(cache.get_atom("CLIPBOARD"), Some(1));
+    assert_eq!(cache.get_name(1), Some("CLIPBOARD"));
+    assert_eq!(cache.get_atom("TARGETS"), Some(2));
+    assert_eq!(cache.get_name(2), Some("TARGETS"));
+    assert_eq!(cache.get_atom("SAVE_TARGETS"), Some(3));
+    assert_eq!(cache.get_name(3), Some("SAVE_TARGETS"));
+
+    // Oldest 88 dynamic atoms were evicted from both maps; newest 512 remain bijective.
+    for evicted in 0..88u32 {
+        assert_eq!(cache.get_atom(&format!("application/x-foreign-{evicted}")), None);
+        assert_eq!(cache.get_name(1000 + evicted), None);
+    }
+    for kept in 88..600u32 {
+        let name = format!("application/x-foreign-{kept}");
+        assert_eq!(cache.get_atom(&name), Some(1000 + kept));
+        assert_eq!(cache.get_name(1000 + kept), Some(name.as_str()));
+    }
 }

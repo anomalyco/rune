@@ -104,16 +104,83 @@ pub(in crate::runtime) struct Queued {
 #[derive(Default)]
 pub(in crate::runtime) struct ActionQueue(Vec<Queued>);
 
+impl Action {
+    /// Whether `self` counts as user input (`CommitWhy::INPUT`, `Tx::input_waiting`) when queued
+    /// without a host arrival timestamp. Exhaustive (no `_` wildcard) so adding any `Action`
+    /// variant requires an explicit classification at compile time.
+    pub(in crate::runtime) fn is_user_input_by_default(&self) -> bool {
+        match self {
+            Action::Layout(..)
+            | Action::ScreenLayout(..)
+            | Action::DrawnLayout(..)
+            | Action::Visible(..)
+            | Action::VisibleRows(..)
+            | Action::AtBottom(..)
+            | Action::GrowthSettled(..)
+            | Action::FarFromBottom(..)
+            | Action::SelectionChange(..)
+            | Action::WindowFocus(_)
+            | Action::FinishIme { reset_ime: true }
+            | Action::KeyboardClosed(_)
+            | Action::ClipboardRead(..)
+            | Action::PrimarySelectionRead(..)
+            | Action::ClipboardFormats(..)
+            | Action::ClipboardFormatRead(..)
+            | Action::CopyImageDone(..)
+            | Action::UrlOpened(..)
+            | Action::FrameCaptured(..)
+            | Action::SubtreeCapture(..) => false,
+            Action::Physical(ev, _, _) => !matches!(ev, crate::PhysicalInput::FocusLost),
+            Action::FocusControl(_)
+            | Action::HoverFocus(_)
+            | Action::Dismiss(_)
+            | Action::PointerMove(..)
+            | Action::PointerLockMotion(..)
+            | Action::Hover(_)
+            | Action::HoverChange(..)
+            | Action::Press(..)
+            | Action::DoublePress(..)
+            | Action::MiddlePress(..)
+            | Action::AnyPress(..)
+            | Action::Link(..)
+            | Action::LinkSecondary(..)
+            | Action::LinkHover(..)
+            | Action::SecondaryPress(..)
+            | Action::SecondaryRepost { .. }
+            | Action::Drag(..)
+            | Action::DragRepeat(..)
+            | Action::DragStart(_)
+            | Action::DragEnd(..)
+            | Action::EdgeDrag(..)
+            | Action::Files(_)
+            | Action::AppDrag(_)
+            | Action::Key { .. }
+            | Action::KeyUp(_)
+            | Action::Wheel { .. }
+            | Action::ScrimWheelDismiss(_)
+            | Action::WheelRepost(_)
+            | Action::Gesture(..)
+            | Action::Ime(_)
+            | Action::FinishIme { reset_ime: false }
+            | Action::KeyboardEdit { .. }
+            | Action::Paste(..)
+            | Action::FileDialog(..)
+            | Action::Focus(..)
+            | Action::FieldMenu(..)
+            | Action::HandleDrag(..)
+            | Action::Blur
+            | Action::A11y(..) => true,
+        }
+    }
+}
+
 impl ActionQueue {
     /// Queues `action` stamped with the input being dispatched now, if any.
     pub(in crate::runtime) fn push(&mut self, action: Action) {
-        // A host can dispatch input without a timestamp. Layout and state observers, on the
-        // other hand, don't become input just because they have a queued callback.
+        // A host can dispatch input without a timestamp. Layout, observer, and async query-reply
+        // callbacks don't become input unless queued inside an active host input scope.
         let at = crate::input::time::current();
-        let input = !matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
-            | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..)
-            | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true } | Action::KeyboardClosed(_)
-            | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::FrameCaptured(..) | Action::SelectionChange(..)) || at.is_some();
+        let input = action.is_user_input_by_default() || at.is_some();
         self.0.push(Queued { action, at, input });
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
@@ -222,7 +289,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
 }
 
 /// The handler an action runs, for the stall warning.
-#[cfg(debug_assertions)]
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
 pub(super) fn handler_name(action: &Action) -> &'static str {
     live_only_handler(action).unwrap_or(match action {
         Action::Physical(..) => "on_key",
@@ -240,12 +307,23 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::Paste(..) => "on_paste",
         Action::ClipboardRead(..) => "a `read_clipboard` callback",
         Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",
+        Action::ClipboardFormats(..) => "a `clipboard_formats` callback",
+        Action::ClipboardFormatRead(..) => "a `read_clipboard_format` callback",
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
         Action::FrameCaptured(..) => "a `capture_frame` callback",
         Action::SubtreeCapture(..) => "a `capture_subtree` callback",
-        _ => "a handler",
+        Action::FieldMenu(..) => "a field menu",
+        Action::HandleDrag(..) => "a selection handle drag",
+        Action::A11y(..) => "an accessibility action",
+        Action::WindowFocus(_) | Action::DrawnLayout(..) | Action::Visible(..) | Action::Layout(..)
+        | Action::PointerMove(..) | Action::PointerLockMotion(..) | Action::Hover(_) | Action::HoverChange(..)
+        | Action::SelectionChange(..) | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
+        | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
+        | Action::SecondaryPress(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_)
+        | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_)
+        | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) => "a handler",
     })
 }
 

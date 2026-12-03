@@ -17,11 +17,14 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::{
-    IncrReceiveStep, IncrReceiver, IncrSender, x11_filter_advertised_targets,
+    AtomCache, IncrReceiveStep, IncrReceiver, IncrSender, x11_filter_advertised_targets,
     x11_offered_target_names, x11_resolve_target_mime, x11_save_targets_names,
     x11_selection_atom, x11_should_clear_ownership,
 };
-use crate::clipboard::offer::{ClipboardOffer, MIME_PASSWORD_HINT, SelectionKind, match_mime};
+use crate::clipboard::offer::{
+    ClipboardOffer, MIME_PASSWORD_HINT, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, SelectionKind,
+    is_plain_text_mime, match_mime,
+};
 use crate::platform::wayland::pipe::timeout_ms;
 
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -62,8 +65,7 @@ pub(super) struct X11State {
     pub(super) window: u32,
     pub(super) atoms: Atoms,
     chunk_size: usize,
-    name_to_atom: HashMap<String, u32>,
-    atom_to_name: HashMap<u32, String>,
+    atom_cache: AtomCache,
     owned: Option<OwnedOffer>,
     incrs: HashMap<(u32, u32), ActiveIncr>,
 }
@@ -107,26 +109,39 @@ impl X11State {
         conn.flush().ok();
         let max_req = conn.maximum_request_bytes();
         let chunk_size = (max_req / 4).clamp(4096, MAX_INCR_CHUNK);
+        let atom_cache = AtomCache::with_core([
+            ("CLIPBOARD", atoms.clipboard),
+            ("PRIMARY", atoms.primary),
+            ("TARGETS", atoms.targets),
+            ("TIMESTAMP", atoms.timestamp),
+            ("MULTIPLE", atoms.multiple),
+            ("ATOM_PAIR", atoms.atom_pair),
+            ("INCR", atoms.incr),
+            ("CLIPBOARD_MANAGER", atoms.clipboard_manager),
+            ("SAVE_TARGETS", atoms.save_targets),
+            (MIME_PASSWORD_HINT, atoms.password_hint),
+            ("RUNE_CLIPBOARD_DATA", atoms.prop_data),
+            ("RUNE_SAVE_TARGETS", atoms.prop_save),
+            ("RUNE_CLIPBOARD_TS", atoms.prop_ts),
+        ]);
         Some(Self {
             conn,
             window,
             atoms,
             chunk_size,
-            name_to_atom: HashMap::new(),
-            atom_to_name: HashMap::new(),
+            atom_cache,
             owned: None,
             incrs: HashMap::new(),
         })
     }
 
     fn intern(&mut self, name: &str) -> Option<u32> {
-        if let Some(&atom) = self.name_to_atom.get(name) {
+        if let Some(atom) = self.atom_cache.get_atom(name) {
             return Some(atom);
         }
         let atom = self.conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom;
         if atom != x11rb::NONE {
-            self.name_to_atom.insert(name.to_owned(), atom);
-            self.atom_to_name.insert(atom, name.to_owned());
+            self.atom_cache.insert(name.to_owned(), atom);
             Some(atom)
         } else {
             None
@@ -134,13 +149,12 @@ impl X11State {
     }
 
     fn atom_name(&mut self, atom: u32) -> Option<String> {
-        if let Some(name) = self.atom_to_name.get(&atom) {
-            return Some(name.clone());
+        if let Some(name) = self.atom_cache.get_name(atom) {
+            return Some(name.to_owned());
         }
         let raw = self.conn.get_atom_name(atom).ok()?.reply().ok()?.name;
         let name = String::from_utf8(raw).ok()?;
-        self.atom_to_name.insert(atom, name.clone());
-        self.name_to_atom.insert(name.clone(), atom);
+        self.atom_cache.insert(name.clone(), atom);
         Some(name)
     }
 
@@ -482,6 +496,19 @@ impl X11State {
         x11_filter_advertised_targets(names)
     }
 
+    fn read_selection_target(&mut self, selection: u32, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let target_atom = self.intern(target)?;
+        let (_, bytes) = self.convert_and_read(selection, target_atom, max_bytes)?;
+        Some(bytes)
+    }
+
+    pub(super) fn read_target_for(&mut self, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        if let Some(owned) = &self.owned {
+            return owned.offer.resolve(target).filter(|b| b.len() <= max_bytes);
+        }
+        self.read_selection_target(self.atoms.clipboard, target, max_bytes)
+    }
+
     pub(super) fn read_format_for(&mut self, kind: SelectionKind, mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
         if kind == SelectionKind::Clipboard
             && let Some(owned) = &self.owned
@@ -490,10 +517,19 @@ impl X11State {
         }
         let selection = x11_selection_atom(kind, self.atoms.clipboard, self.atoms.primary);
         let offered = self.available_formats_for(selection);
-        let target_name = match_mime(&offered, mime).unwrap_or(mime).to_owned();
-        let target_atom = self.intern(&target_name)?;
-        let (_, bytes) = self.convert_and_read(selection, target_atom, max_bytes)?;
-        Some(bytes)
+        if offered.is_empty() {
+            if is_plain_text_mime(mime) {
+                for probe in ["UTF8_STRING", MIME_TEXT_UTF8, MIME_TEXT_PLAIN, "STRING"] {
+                    if let Some(bytes) = self.read_selection_target(selection, probe, max_bytes) {
+                        return Some(bytes);
+                    }
+                }
+                return None;
+            }
+            return self.read_selection_target(selection, mime, max_bytes);
+        }
+        let target_name = match_mime(&offered, mime)?.to_owned();
+        self.read_selection_target(selection, &target_name, max_bytes)
     }
 
     /// Hands every form of a non-secret owned offer to `CLIPBOARD_MANAGER` via `SAVE_TARGETS`

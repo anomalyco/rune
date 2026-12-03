@@ -20,7 +20,7 @@ use objc2_foundation::{
     NSArray, NSAttributedString, NSData, NSDictionary, NSNumber, NSRange, NSString, NSURL, NSUTF8StringEncoding,
 };
 use zeroize::Zeroizing;
-use super::html::MAX_RICH_BYTES;
+use super::html::{MAX_RICH_BYTES, declare_utf8};
 use super::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN,
     MIME_TEXT_UTF8, MIME_URI_LIST, normalize_offered_types, parse_uri_list_paths,
@@ -335,13 +335,6 @@ pub(super) fn rtf_to_html(rtf: &[u8]) -> Option<String> {
         if data.len() > MAX_RICH_BYTES { return None; }
         String::from_utf8(data.to_vec()).ok()
     })
-}
-
-/// Browsers read pasteboard HTML without a charset as Latin-1; say it's UTF-8.
-fn declare_utf8(html: &str) -> std::borrow::Cow<'_, str> {
-    let head = &html.as_bytes()[..html.len().min(1024)];
-    if head.windows(7).any(|w| w.eq_ignore_ascii_case(b"charset")) { return html.into(); }
-    format!("<meta charset=\"utf-8\">{html}").into()
 }
 
 #[cfg(test)]

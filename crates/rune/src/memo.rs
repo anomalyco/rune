@@ -121,6 +121,8 @@ pub(crate) struct MemoCache {
     pub(crate) reused_scratch: Vec<crate::runtime::memo_reuse::ReusedSpan>,
     pub(crate) skip_scratch: Vec<crate::runtime::memo_reuse::CleanApplySpan>,
     pub(crate) split_scratch: Vec<bool>,
+    pub(crate) remount_spine: Vec<bool>,
+    pub(crate) remount_old_to_new: Vec<u32>,
     pub(crate) taken_paths_scratch: Vec<(u32, u32)>,
     pub(crate) path_scratch: String,
     id_scratch: String,
@@ -160,6 +162,8 @@ impl MemoCache {
         self.reused_scratch.clear();
         self.skip_scratch.clear();
         self.split_scratch.clear();
+        self.remount_spine.clear();
+        self.remount_old_to_new.clear();
         self.taken_paths_scratch.clear();
         self.path_scratch.clear();
         self.id_scratch.clear();
@@ -169,6 +173,8 @@ impl MemoCache {
         shrink_vec(&mut self.reused_scratch, 32);
         shrink_vec(&mut self.skip_scratch, 32);
         shrink_vec(&mut self.split_scratch, 64);
+        shrink_vec(&mut self.remount_spine, 64);
+        shrink_vec(&mut self.remount_old_to_new, 64);
         shrink_vec(&mut self.taken_paths_scratch, 32);
         if self.path_scratch.capacity() > 256 { self.path_scratch.shrink_to(256); }
         if self.id_scratch.capacity() > 256 { self.id_scratch.shrink_to(256); }

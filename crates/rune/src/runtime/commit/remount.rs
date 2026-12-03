@@ -416,7 +416,10 @@ impl Measurement<'_> {
             }
         }
 
-        let mut on_spine = vec![false; self.nodes.len()];
+        let old_len = self.nodes.len();
+        let mut on_spine = std::mem::take(&mut self.memo.remount_spine);
+        on_spine.clear();
+        on_spine.resize(old_len, false);
         for plan in &plans {
             let idx = plan.old_idx();
             on_spine[idx] = true;
@@ -435,16 +438,18 @@ impl Measurement<'_> {
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
-        nodes.reserve(self.nodes.len().max(32));
+        nodes.reserve(old_len.max(32));
         let mut pending = std::mem::take(&mut self.memo.pending_scratch);
         pending.clear();
         let mut reused = std::mem::take(&mut self.memo.reused_scratch);
         reused.clear();
         let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
         path_buf.clear();
+        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        old_to_new.clear();
+        old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
 
-        let old_len = self.nodes.len();
         let mut emit = EmitCtx {
             old_nodes: self.nodes,
             node_index: self.node_index,
@@ -456,17 +461,22 @@ impl Measurement<'_> {
             scale,
             virtuals: self.virtuals,
             on_spine: &on_spine,
-            plans: plans.into_iter().map(Some).collect(),
+            plans: plans.into_iter().map(|p| (p.old_idx(), Some(p))).collect(),
+            plan_cursor: 0,
             taffy,
             nodes,
             pending,
             reused,
             path_buf,
-            old_to_new: vec![u32::MAX; old_len],
+            old_to_new,
         };
         emit.emit_range(0..old_len, None);
-        let EmitCtx { mut taffy, nodes, mut pending, mut reused, mut path_buf, .. } = emit;
+        let EmitCtx { mut taffy, nodes, mut pending, mut reused, mut path_buf, mut old_to_new, .. } = emit;
 
+        on_spine.clear();
+        self.memo.remount_spine = on_spine;
+        old_to_new.clear();
+        self.memo.remount_old_to_new = old_to_new;
         path_buf.clear();
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();

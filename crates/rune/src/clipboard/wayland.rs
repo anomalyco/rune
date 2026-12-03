@@ -9,12 +9,11 @@ use zeroize::Zeroizing;
 
 mod wire;
 
-use super::html;
 use super::offer::{
-    ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8,
-    MIME_URI_LIST, SelectionKind, decode_primary_text, parse_uri_list_paths,
+    ClipboardOffer, MAX_FORMAT_BYTES, MIME_TEXT_UTF8, SelectionKind, assemble_offered_content,
+    decode_primary_text,
 };
-use super::{Backend, ClipboardContent, ClipboardImage, ClipboardWrite, MAX_IMAGE_BYTES};
+use super::{Backend, ClipboardContent, ClipboardWrite};
 use crate::platform::wayland::drop::{ClipboardCmd, has_clipboard, send_clipboard};
 use crate::platform::wayland::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
@@ -144,42 +143,16 @@ impl Backend for DataControlBoard {
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
         self.read_format(MIME_TEXT_UTF8)
-            .or_else(|| self.read_format(MIME_TEXT_PLAIN))
             .and_then(|b| String::from_utf8(b).ok())
             .map(Zeroizing::new)
     }
 
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
         let offered = self.available_formats();
-        let text = self.text();
-        let html = self
-            .read_format(MIME_HTML)
-            .filter(|b| !b.is_empty() && b.len() <= html::MAX_RICH_BYTES)
-            .and_then(|b| String::from_utf8(b).ok());
-        let image = all
-            .then(|| self.read_format(MIME_PNG))
-            .flatten()
-            .filter(|b| b.len() <= MAX_IMAGE_BYTES)
-            .and_then(ClipboardImage::from_png);
-        let files = all
-            .then(|| self.read_format(MIME_URI_LIST))
-            .flatten()
-            .map(|b| parse_uri_list_paths(&b))
-            .unwrap_or_default();
-        if text.is_none() && html.is_none() && image.is_none() && files.is_empty() {
+        if offered.is_empty() {
             return None;
         }
-        let mut content = ClipboardContent::from(text.unwrap_or_default()).with_files(files);
-        if let Some(html) = html {
-            content = content.with_html(html);
-        }
-        if let Some(image) = image {
-            content = content.with_image(image);
-        }
-        if all {
-            content = content.with_offered_types(offered);
-        }
-        Some(content)
+        assemble_offered_content(offered, all, |_, matched| self.read_format(matched))
     }
 
     fn available_formats(&mut self) -> Vec<String> {
@@ -199,7 +172,6 @@ impl Backend for DataControlBoard {
 
     fn primary_text(&mut self) -> Option<String> {
         self.read_primary_format(MIME_TEXT_UTF8)
-            .or_else(|| self.read_primary_format(MIME_TEXT_PLAIN))
             .and_then(decode_primary_text)
     }
 
@@ -255,28 +227,6 @@ impl Clipboard {
         pipe.read_to_end(&mut bytes).ok()?;
         String::from_utf8(bytes).ok().filter(|t| !t.is_empty())
     }
-}
-
-/// `paths` as a `text/uri-list`: one `file://` URI per line, each byte outside RFC 3986's
-/// unreserved set and `/` percent-encoded.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn uri_list(paths: &[std::path::PathBuf]) -> String {
-    use std::fmt::Write as _;
-    use std::os::unix::ffi::OsStrExt as _;
-    let mut out = String::new();
-    for path in paths {
-        let Ok(path) = std::path::absolute(path) else { continue };
-        out.push_str("file://");
-        for &b in path.as_os_str().as_bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
-                out.push(b as char);
-            } else {
-                write!(out, "%{b:02X}").ok();
-            }
-        }
-        out.push_str("\r\n");
-    }
-    out
 }
 
 #[cfg(test)]

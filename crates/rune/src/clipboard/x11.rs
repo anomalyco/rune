@@ -1,10 +1,84 @@
 //! X11 multi-MIME clipboard protocol helpers (`TARGETS`, `SAVE_TARGETS`, `INCR`,
 //! `SelectionClear`) and live `x11rb` clipboard owner/reader under `#[cfg(x11)]`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use super::offer::{
     MIME_PASSWORD_HINT, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, SelectionKind, is_plain_text_mime,
     normalize_offered_types,
 };
+
+/// Maximum foreign X11 target atoms cached dynamically beyond the pinned core protocol atoms.
+pub(crate) const MAX_DYNAMIC_ATOMS: usize = 512;
+
+/// Bounded bidirectional X11 atom cache whose pinned core protocol atoms are never evicted.
+#[derive(Debug, Default)]
+pub(crate) struct AtomCache {
+    core_atoms: HashSet<u32>,
+    name_to_atom: HashMap<String, u32>,
+    atom_to_name: HashMap<u32, String>,
+    dynamic: VecDeque<(String, u32)>,
+}
+
+impl AtomCache {
+    pub(crate) fn with_core(core: impl IntoIterator<Item = (&'static str, u32)>) -> Self {
+        let mut cache = Self::default();
+        for (name, atom) in core {
+            if atom != 0 {
+                cache.core_atoms.insert(atom);
+                cache.name_to_atom.insert(name.to_owned(), atom);
+                cache.atom_to_name.insert(atom, name.to_owned());
+            }
+        }
+        cache
+    }
+
+    #[inline]
+    pub(crate) fn get_atom(&self, name: &str) -> Option<u32> {
+        self.name_to_atom.get(name).copied()
+    }
+
+    #[inline]
+    pub(crate) fn get_name(&self, atom: u32) -> Option<&str> {
+        self.atom_to_name.get(&atom).map(String::as_str)
+    }
+
+    pub(crate) fn insert(&mut self, name: String, atom: u32) {
+        if atom == 0 || self.core_atoms.contains(&atom) {
+            return;
+        }
+        if self.atom_to_name.get(&atom).is_some_and(|n| n == &name)
+            && self.name_to_atom.get(&name) == Some(&atom)
+        {
+            return;
+        }
+        if self.name_to_atom.get(&name).is_some_and(|a| self.core_atoms.contains(a)) {
+            return;
+        }
+        if let Some(prev_atom) = self.name_to_atom.remove(&name) {
+            self.atom_to_name.remove(&prev_atom);
+            self.dynamic.retain(|(_, a)| *a != prev_atom);
+        }
+        if let Some(prev_name) = self.atom_to_name.remove(&atom) {
+            self.name_to_atom.remove(&prev_name);
+            self.dynamic.retain(|(n, _)| n != &prev_name);
+        }
+        while self.dynamic.len() >= MAX_DYNAMIC_ATOMS {
+            if let Some((ev_name, ev_atom)) = self.dynamic.pop_front() {
+                self.name_to_atom.remove(&ev_name);
+                self.atom_to_name.remove(&ev_atom);
+            }
+        }
+        self.name_to_atom.insert(name.clone(), atom);
+        self.atom_to_name.insert(atom, name.clone());
+        self.dynamic.push_back((name, atom));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dynamic_len(&self) -> usize {
+        self.dynamic.len()
+    }
+}
 
 /// X11 selection metadata target names filtered out when reporting available MIME formats.
 pub(crate) const X11_METADATA_ATOMS: &[&str] = &[
