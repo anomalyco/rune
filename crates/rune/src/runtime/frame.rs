@@ -566,7 +566,6 @@ impl RuntimeCore {
         }
         self.release_files();
         self.schedule_wakes(tx.wakes.drain(..));
-        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, &mut tx);
         if self.edit.caret_watch && self.caret_moved(None) { self.commit.dirty = true; }
         let read_moved = self.layout_reads_moved();
         self.commit.set_read_moved(read_moved);
@@ -596,6 +595,8 @@ impl RuntimeCore {
             self.commit.set_state_unchanged(!ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0);
             #[cfg(debug_assertions)]
             if ran_other || besides || ran_layout || read_moved { self.frame.clear_live_check(); }
+            let tracing = self.tracing();
+            self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
             self.capture_keeps(&mut tx);
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
             // Motion has a cause: the user, in this window. A commit nothing in this frame's
@@ -771,7 +772,8 @@ impl RuntimeCore {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
-        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tx);
+        let tracing = self.tracing();
+        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),

@@ -55,8 +55,8 @@ pub(crate) struct TxCold {
     pub(crate) keep_on_screen: Vec<String>,
     /// `Tx::fly_text`: (source, destination).
     pub(crate) text_flights: Vec<(String, String)>,
-    /// `Tx::launch`: (source, destination).
-    pub(crate) launches: Vec<(String, String)>,
+    /// `Tx::launch` / `Tx::launch_gated`: (source, destination, optional landing gate).
+    pub(crate) launches: Vec<(String, String, Option<crate::Live<f32>>)>,
     /// `Tx::unclipped_flights`.
     pub(crate) unclipped_flights: bool,
     /// Virtual growth stacks whose visible tail may grow for this commit alone: (selector,

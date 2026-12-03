@@ -1,0 +1,1 @@
+- Added `Tx::launch_gated`, slot-clipped `Tx::launch` handling for scrolled/overflowing editors, geometry-driven placeholder clearance, and `commit` / `launches` / `F::FLYING` motion trace telemetry (`ElementInfo::flying`).

@@ -272,6 +272,7 @@ impl Trace {
                 | if clipped { F::CLIPPED } else { 0 }
                 | if blank.contains(e.path.as_str()) { F::BLANK } else { 0 }
                 | if e.loop_phase.is_some() { F::LOOPING } else { 0 }
+                | if e.flying { F::FLYING } else { 0 }
                 | intent << 8;
             let q = [
                 (f64::from(x) * 100.0).round() as i64,
@@ -390,6 +391,28 @@ impl Trace {
         }
         if !handovers.is_empty() {
             line["handover"] = handovers.into();
+        }
+        if let Some(kind) = rt.commit.take_commit_kind() {
+            line["commit"] = kind.into();
+        }
+        if rt.reduced_motion {
+            line["reduced_motion"] = true.into();
+        }
+        let launch_evs = rt.motion.take_launch_trace_events();
+        if !launch_evs.is_empty() {
+            line["launches"] = launch_evs
+                .into_iter()
+                .map(|ev| {
+                    let mut o = json!({ "ev": ev.ev, "target": ev.target });
+                    if let Some(from) = ev.from { o["from"] = json!(from.map(r2)); }
+                    if let Some(fc) = ev.from_clip { o["from_clip"] = json!(fc.map(r2)); }
+                    if let Some(st) = ev.start { o["start"] = json!(st.map(r2)); }
+                    if let Some(to) = ev.to { o["to"] = json!(to.map(r2)); }
+                    if let Some(r) = ev.reason { o["reason"] = r.into(); }
+                    o
+                })
+                .collect::<Vec<_>>()
+                .into();
         }
         // How far scrolling carries each element, when that changed: [id, x, y] in points.
         if !scrolled.is_empty() {

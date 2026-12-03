@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) mod content_slide;
 pub(super) mod flights;
+pub(super) mod launches;
 pub(super) mod fold_hold;
 pub(super) mod growth_rows;
 pub(super) mod growth_runs;

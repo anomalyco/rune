@@ -14,6 +14,7 @@ impl Default for ElementInfo {
             focus_visible: false,
             inert: false,
             exiting: false,
+            flying: false,
             path: String::new(),
             key: None,
             test_id: None,

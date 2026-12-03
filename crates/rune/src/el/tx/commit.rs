@@ -29,6 +29,17 @@ pub(crate) enum Commit {
 }
 
 impl Commit {
+    pub(crate) fn trace_name(self, unprompted: bool) -> &'static str {
+        match (self, unprompted) {
+            (Self::Unprompted, _) | (Self::Animate, true) => "unprompted",
+            (Self::Animate, false) => "animate",
+            (Self::Instant, _) => "instant",
+            (Self::Settle, _) => "settle",
+            (Self::SettleKeepScroll, _) => "settle-keep-scroll",
+            (Self::SettleAnimated, _) => "settle-animated",
+        }
+    }
+
     pub(crate) fn without_input(self) -> Self {
         if self == Self::Animate { Self::Unprompted } else { self.instant() }
     }

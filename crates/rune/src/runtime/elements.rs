@@ -30,6 +30,7 @@ pub struct ElementInfo {
     /// Playing its exit transition, or inside an element that is. Lookups by key treat it
     /// as gone; it stays listed so tools can watch the exit.
     pub exiting: bool,
+    pub flying: bool,
     pub path: String,
     pub key: Option<String>,
     /// Test selector identifier ([`El::test_id`](crate::El::test_id)).
@@ -323,7 +324,17 @@ impl RuntimeCore {
                     [c.x + (drawn[0] - d.x) * zx, c.y + (drawn[1] - d.y) * zy, drawn[2] * zx, drawn[3] * zy]
                 });
                 let s = self.env.scale;
-                let clip = if self.motion.launches().flying(n.id) { NO_CLIP } else {
+                let clip = if self.motion.launches().flying(n.id) {
+                    let dest_top = n.parent
+                        .and_then(|p| self.paint.inh_scratch.get(p))
+                        .map_or(n.target[1], |h| {
+                            let c = self.paint.inh_cold_of(h);
+                            let (k, a, ato) = c.still;
+                            let dy = h.dy - c.cover[1];
+                            ato[1] + (n.target[1] + dy - a[1]) * k
+                        });
+                    self.motion.launches().slot_clip(&self.scene, n.id, rect[1], dest_top, s).unwrap_or(NO_CLIP)
+                } else {
                     flight.map_or_else(|| self.screen_clip_of_parent(n.parent), |f| f.clip.map(|v| v * s))
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
@@ -431,6 +442,7 @@ impl RuntimeCore {
                     focus_visible: self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(&n.path),
                     inert: !self.allowed(i) || exiting,
                     exiting,
+                    flying: self.motion.launches().flying(n.id),
                     path: n.path.clone(),
                     key: n.key.clone(),
                     test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
@@ -518,7 +530,7 @@ impl RuntimeCore {
                 trace_name: None,
                 trace_namespace: None,
                 loop_phase: None,
-                focusable: false, focused: false, focus_visible: false, inert: true, exiting: false,
+                focusable: false, focused: false, focus_visible: false, inert: true, exiting: false, flying: true,
                 key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,

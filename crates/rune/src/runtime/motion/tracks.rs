@@ -253,6 +253,9 @@ impl MotionState {
     pub(in crate::runtime) fn launches_mut(&mut self) -> &mut flights::Launches {
         &mut self.launches
     }
+    pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
+        self.launches.take_trace_events()
+    }
 
     #[inline]
     pub(in crate::runtime) fn insert_fold_header(&mut self, id: NodeId, header: String) {
@@ -502,10 +505,11 @@ impl MotionState {
         }
     }
 
-    /// Drops landed matched/launch flights from `flying` and `launches`; returns whether any left.
-    pub(in crate::runtime) fn prune_landed_flights(&mut self, scene: &Scene) -> bool {
+    /// Drops landed matched/launch flights from `flying` and `launches`; returns
+    /// `(any_pruned, any_gate_flipped)`.
+    pub(in crate::runtime) fn prune_landed_flights(&mut self, scene: &Scene, tracing: bool) -> (bool, bool) {
         if self.flying.is_empty() {
-            return false;
+            return (false, false);
         }
         let before = self.flying.len();
         // Screen travel ends once it lands and no ancestor still moves. An exiting flight
@@ -513,10 +517,10 @@ impl MotionState {
         self.flying.retain(|(id, _)| scene.store().has(*id, prop::TRAVEL)
             || matches!(scene.phase(*id), Some(PresencePhase::Exiting { .. })));
         if self.flying.len() != before {
-            self.launches.keep(&self.flying);
-            true
+            let flipped = self.launches.keep(&self.flying, tracing);
+            (true, flipped)
         } else {
-            false
+            (false, false)
         }
     }
 
@@ -552,6 +556,7 @@ impl MotionState {
         scene: &Scene,
         node_index: &NodeIndex,
         reveals_limit: usize,
+        tracing: bool,
     ) {
         if !self.loops.is_empty() {
             self.loops.retain(|id, _| scene.contains(*id));
@@ -571,7 +576,7 @@ impl MotionState {
         }
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));
-        self.launches.keep(&self.flying);
+        self.launches.keep(&self.flying, tracing);
     }
 
     #[inline]

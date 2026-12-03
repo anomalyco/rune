@@ -97,6 +97,8 @@ pub mod flags {
     pub const LOOPING: u32 = 32;
     /// Draws nothing and holds nothing: a hit or hover zone, a spacer.
     pub const BLANK: u32 = 64;
+    /// Airborne launch or unclipped matched flight.
+    pub const FLYING: u32 = 128;
 }
 
 /// motion-lint intent classes (motion-lint's `Intent`): in flags at `<< 8` (own) and `<< 16`

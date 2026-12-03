@@ -50,6 +50,8 @@ pub(crate) struct CommitState {
     state_unchanged: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
     commit_why: u16,
+    /// Commit kind applied on this frame, drained by the trace writer (`"animate"`, `"unprompted"`, etc.).
+    last_commit_kind: Option<&'static str>,
     pub(crate) commits: u64,
     /// Commits whose cause was not purely `CommitWhy::VIRTUAL` (the initial commit counts).
     pub(crate) non_virtual_commits: u64,
@@ -124,6 +126,7 @@ impl CommitState {
             state_unchanged: false,
             reuse: Default::default(),
             commit_why: 0,
+            last_commit_kind: None,
             watch: Default::default(),
             key_warnings: None,
             defaults: Default::default(),
@@ -211,6 +214,12 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn commit_gen(&self) -> u64 {
         self.commit_gen
+    }
+    pub(in crate::runtime) fn note_commit_kind(&mut self, kind: &'static str) {
+        self.last_commit_kind = Some(kind);
+    }
+    pub(crate) fn take_commit_kind(&mut self) -> Option<&'static str> {
+        self.last_commit_kind.take()
     }
 
     #[cfg(test)]
