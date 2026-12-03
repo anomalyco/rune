@@ -404,8 +404,8 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     let smoothing = font_smoothing_override
         .or(spec.font_smoothing)
         .unwrap_or(defaults.font_smoothing);
-    core.set_font_smoothing(smoothing);
     core.set_respect_user_font_smoothing(respect_user_font_smoothing);
+    core.set_font_smoothing(smoothing);
     if let Some(emoji) = defaults.emoji_family.as_deref() {
         core.set_emoji_family(Some(emoji));
     }
