@@ -196,9 +196,11 @@ impl RuntimeCore {
             // `El::layer_opacity` fades paint only; hit testing and `ElementInfo::opacity` keep
             // `own` (`ElementInfo::layer_opacity` reports the composed static fade separately).
             let paint_own = own * n.vis.layer_opacity;
+            let size_frac = pose::size_frac(&self.scene, n);
             let shape_size = [
-                p.rect.w.max(0.0),
-                if self.paint.row_h[i] >= 0.0 { self.paint.row_h[i].max(0.0) } else { p.rect.h.max(0.0) },
+                p.rect.w.max(0.0) * size_frac[0].unwrap_or(1.0),
+                if self.paint.row_h[i] >= 0.0 { self.paint.row_h[i].max(0.0) } else { p.rect.h.max(0.0) }
+                    * size_frac[1].unwrap_or(1.0),
             ];
             // A fading node with children, or a shape whose pieces overlap, takes its opacity
             // once as a layer rather than each primitive taking it over the ones beneath. So
@@ -327,6 +329,8 @@ impl RuntimeCore {
             if self.tree.has_sticky {
                 pose::update_sticky_frame(&mut self.scroll.sticky_frame, i, n, raw_edges);
             }
+            let base_edges = raw_edges;
+            raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
                 pose::flight_frame(&self.scene, n, &p, own_sc, self.paint.row_h[i], dest)
@@ -343,7 +347,7 @@ impl RuntimeCore {
             // Land a sub-quantum size residual before snapping both edges. Otherwise a
             // translating/scaling box can alternate between neighbouring widths at rest.
             if !snap_disabled {
-                for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
+                for (axis, target) in [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)].into_iter().enumerate() {
                     let target = grid(target, s);
                     if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
                         rect_pt[axis + 2] = rect_pt[axis] + target;
@@ -370,7 +374,8 @@ impl RuntimeCore {
             let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
             let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
-            let gliding = snaps && (rest.is_some() || press_gliding || !unscaled);
+            let frac_rest_edges = if snaps && !steps { pose::frac_rest_edges(&self.scene, n, base_edges, raw_edges, size_frac) } else { None };
+            let gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some() || !unscaled);
             let mut self_origin_state = if n.above.is_some() || is_flight || self.paint.self_origin_delta.is_empty() {
                 ([0.0; 2], [0.0; 2])
             } else {
@@ -468,7 +473,8 @@ impl RuntimeCore {
                 if self.paint.row_h[i] >= 0.0 {
                     edges[3] = edges[1] + self.paint.row_h[i];
                 }
-                pixel_snap::offset_snap_rect(edges, off_d_rest, [n.local.w, n.local.h], s)
+                edges = pose::apply_size_frac(edges, n.vis.origin, size_frac);
+                pixel_snap::offset_snap_rect(edges, off_d_rest, [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)], s)
             } else {
                 [
                     r_exact[0] + off_d_rest[0],
@@ -488,10 +494,11 @@ impl RuntimeCore {
             };
             let (mut r, snap_rest) = if !snaps {
                 (r_paint_exact, None)
-            } else if rest.is_none() && !press_gliding && unscaled {
+            } else if rest.is_none() && !press_gliding && frac_rest_edges.is_none() && unscaled {
                 self.paint.pixel_snap.at_rest(n.id, r_paint_exact, rigid, pcold.snap_parent)
             } else {
                 let growth_row = self.paint.row_h[i] >= 0.0;
+                let mut frac_applied = false;
                 let motion = if off_d_rest != [0.0; 2]
                     && unscaled
                     && !is_flight
@@ -503,12 +510,20 @@ impl RuntimeCore {
                     rest_edges[2] += pinh.dx;
                     rest_edges[1] += pinh.dy;
                     rest_edges[3] += pinh.dy;
-                    let r_rest_paint = pixel_snap::offset_snap_rect(rest_edges, off_d_rest, [exact_rest.w, exact_rest.h], s);
+                    let rf = pose::rest_size_frac(&self.scene, n, size_frac);
+                    rest_edges = pose::apply_size_frac(rest_edges, n.vis.origin, rf);
+                    frac_applied = true;
+                    let r_rest_paint = pixel_snap::offset_snap_rect(rest_edges, off_d_rest, [exact_rest.w * rf[0].unwrap_or(1.0), exact_rest.h * rf[1].unwrap_or(1.0)], s);
                     Some(pixel_snap::motion_from_px(r_paint_exact, r_rest_paint, rest_key, growth_row))
                 } else {
                     pixel_snap::motion(&p, rest, s, n.above.is_some(), growth_row)
                 };
                 let motion = pixel_snap::with_offset_motion(motion, raw_edges, press_off_by, s);
+                let motion = if !frac_applied && let Some(re) = frac_rest_edges {
+                    pixel_snap::with_frac_motion(motion, raw_edges, re, s)
+                } else {
+                    motion
+                };
                 let raw = if unscaled { r_paint_exact } else { raw_edges.map(snap_px) };
                 let snap_ctx = pixel_snap::RigidSnap {
                     rigid,

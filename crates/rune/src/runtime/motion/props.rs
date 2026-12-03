@@ -60,6 +60,8 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         98 => "group-lit",
         99 => "icon-progress",
         100 => "brightness",
+        101 => "w-frac",
+        102 => "h-frac",
         _ => "custom",
     }
 }
@@ -79,6 +81,10 @@ pub(in crate::runtime) const P_TRIM: Prop<rune_motion::Vec2> = Prop::custom(95, 
 pub(in crate::runtime) const P_ICON_PROGRESS: Prop<f32> = Prop::custom(99, PropClass::Other);
 /// `El::brightness`'s presented sRGB brightness multiplier (default `1.0`).
 pub(in crate::runtime) const P_BRIGHTNESS: Prop<f32> = Prop::custom(100, PropClass::Opacity);
+/// `El::live_w_frac`'s presented width fraction (clamped `>= 0.0`, default `1.0`).
+pub(in crate::runtime) const P_W_FRAC: Prop<f32> = Prop::custom(101, PropClass::Scale);
+/// `El::live_h_frac`'s presented height fraction (clamped `>= 0.0`, default `1.0`).
+pub(in crate::runtime) const P_H_FRAC: Prop<f32> = Prop::custom(102, PropClass::Scale);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),

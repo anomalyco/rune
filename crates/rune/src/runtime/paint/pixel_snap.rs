@@ -110,6 +110,25 @@ pub(in crate::runtime) fn with_offset_motion(m: Option<Motion>, raw_edges: [f32;
     })
 }
 
+/// Adds an animating `El::live_w_frac` / `El::live_h_frac` edge delta (`cur_edges - rest_edges`,
+/// in points) onto `m`, so smoothed fractional bars glide sub-pixel smoothly and land snapped.
+pub(in crate::runtime) fn with_frac_motion(m: Option<Motion>, cur_edges: [f32; 4], rest_edges: [f32; 4], s: f32) -> Option<Motion> {
+    let by = core::array::from_fn(|k| (cur_edges[k] - rest_edges[k]) * s);
+    if by == [0.0; 4] {
+        return m;
+    }
+    Some(match m {
+        Some(mut m) => {
+            for k in 0..4 {
+                m.by[k] += by[k];
+                m.rest[k] += rest_edges[k] - cur_edges[k];
+            }
+            m
+        }
+        None => Motion { by, rest: rest_edges, k: 1.0 },
+    })
+}
+
 /// How far a gliding box's top (device px) sits below its nearest whole pixel: its glyphs lay
 /// out from that pixel (moved by the fraction its resting box sits off the grid, as at rest) and
 /// move down by this ([`crate::text::TextSystem::set_glide`]), so they keep their place against

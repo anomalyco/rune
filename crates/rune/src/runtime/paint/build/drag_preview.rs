@@ -498,7 +498,8 @@ impl RuntimeCore {
             let effective_opacity = (own * pinh.opacity).clamp(0.0, 1.0);
             let next = (i + 1 < n_nodes).then_some(i + 1);
             let paint_own = own * n.vis.layer_opacity;
-            let shape_size = [p.rect.w.max(0.0), p.rect.h.max(0.0)];
+            let size_frac = pose::size_frac(&self.scene, n);
+            let shape_size = [p.rect.w.max(0.0) * size_frac[0].unwrap_or(1.0), p.rect.h.max(0.0) * size_frac[1].unwrap_or(1.0)];
             let mut isolate = effective_opacity > 0.001
                 && (p.blur > 0.0
                     || (paint_own > 0.001 && paint_own < 1.0
@@ -533,6 +534,7 @@ impl RuntimeCore {
             let mut raw_edges = p.rect.edges();
             (raw_edges[0], raw_edges[2], raw_edges[1], raw_edges[3]) =
                 (raw_edges[0] + pinh.dx, raw_edges[2] + pinh.dx, raw_edges[1] + pinh.dy, raw_edges[3] + pinh.dy);
+            raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
             let rect_pt = if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
                 [
                     anchor_to[0] + (raw_edges[0] - anchor[0]) * sc, anchor_to[1] + (raw_edges[1] - anchor[1]) * sc,
