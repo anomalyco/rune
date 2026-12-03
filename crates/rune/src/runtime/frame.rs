@@ -271,6 +271,7 @@ impl RuntimeCore {
         self.fire_hover_delays();
         self.fire_press_repeat();
         self.fire_edge_scroll();
+        self.fire_drag_edge_scroll();
         self.fire_autoscroll();
         self.fire_touch_hold(app);
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words

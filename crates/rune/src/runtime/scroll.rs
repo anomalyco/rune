@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) mod anchor;
 pub(super) mod bottom;
+pub(super) mod drag_edge;
 pub(super) mod drawn;
 pub(super) mod edge;
 pub(super) mod mode;

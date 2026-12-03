@@ -34,6 +34,8 @@ pub(crate) struct ScrollTables {
     pub(super) wheel_lock: scroll_x::WheelLock,
     /// Phased trackpad pan and release-velocity state machine (`runtime/scroll/trackpad.rs`).
     trackpad: super::trackpad::State,
+    /// Frame-paced edge auto-scroll of viewports under an active in-app drag (`runtime/scroll/drag_edge.rs`).
+    pub(in crate::runtime) drag_edge: super::drag_edge::DragEdgeScroll,
     /// Synthesize trackpad rubber-band and release coasting for hosts without OS momentum.
     trackpad_momentum: bool,
     /// Whole notches of a mouse wheel ease where the platform's browsers do (`Runtime::set_wheel_glide`).
@@ -57,6 +59,7 @@ impl ScrollTables {
             requests: Default::default(),
             wheel_lock: Default::default(),
             trackpad: super::trackpad::State::Idle,
+            drag_edge: Default::default(),
             trackpad_momentum: false,
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,

@@ -333,6 +333,7 @@ impl RuntimeCore {
             }
         }
         self.queue_app_drag_hover_move(id, payload, at);
+        self.drag_edge_scroll_moved(at.0, at.1);
         true
     }
 
@@ -343,7 +344,7 @@ impl RuntimeCore {
         self.queue_app_drag_hover_move(active.id, active.payload, (x, y));
     }
 
-    fn queue_app_drag_hover_move(&mut self, id: AppDragId, payload: DragPayload, at: (f32, f32)) {
+    pub(in crate::runtime) fn queue_app_drag_hover_move(&mut self, id: AppDragId, payload: DragPayload, at: (f32, f32)) {
         if let Some(Action::AppDrag(AppDragAction::HoverMove {
             id: prev_id,
             at: prev_at,
@@ -360,6 +361,7 @@ impl RuntimeCore {
     /// Pointer left this window: clear any hovered in-app drop target here without cancelling the
     /// active cross-window drag session.
     pub(super) fn app_drag_pointer_leave(&mut self) {
+        self.stop_drag_edge_scroll();
         self.frame.queue.retain(|a| !matches!(a, Action::AppDrag(AppDragAction::HoverMove { .. })));
         if self.pointer.app_drag.has_hover()
             && !matches!(self.frame.queue.last_mut(), Some(Action::AppDrag(AppDragAction::HoverLeave)))
@@ -375,6 +377,7 @@ impl RuntimeCore {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Release);
             return false;
         }
+        self.stop_drag_edge_scroll();
         let outside = !self.in_viewport(x, y);
         let screen = outside.then(|| self.screen_at(x, y)).flatten();
         if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
@@ -459,6 +462,9 @@ impl RuntimeCore {
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.
     /// Zero lock acquisition when this window is neither dragging nor hovering a drop target.
     pub(in crate::runtime) fn sync_remote_app_drag(&mut self) {
+        if self.scroll.drag_edge.active() && !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none() {
+            self.stop_drag_edge_scroll();
+        }
         if self.pointer.app_drag.is_idle() && !self.pointer.app_drag.has_hover() {
             return;
         }
@@ -490,6 +496,9 @@ impl RuntimeCore {
     /// already ended in another window.
     #[inline]
     pub(crate) fn has_app_drag_pending(&self) -> bool {
+        if self.scroll.drag_edge.active() && !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none() {
+            return true;
+        }
         if self.pointer.app_drag.is_idle() && !self.pointer.app_drag.has_hover() {
             return false;
         }

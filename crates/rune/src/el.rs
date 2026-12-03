@@ -97,6 +97,7 @@ pub use pills::{InlineIcon, InlineImage};
 pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElFlags, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
+pub use scroll::DragAutoScroll;
 pub(crate) use scroll::FadeStyle;
 pub use scroll::ScrollFade;
 pub use scroll::ScrollSpec;

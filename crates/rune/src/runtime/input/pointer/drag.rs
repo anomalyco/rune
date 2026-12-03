@@ -48,6 +48,7 @@ impl RuntimeCore {
     /// drag it was making, and with it the list's edge scroll. Returns the press.
     pub(in crate::runtime) fn drop_press(&mut self) -> Option<Box<capture::Held>> {
         self.select_step(selectable::phase::Event::Release);
+        self.stop_drag_edge_scroll();
         let held = self.pointer.press.drop_held();
         if held.is_some() {
             self.pointer.hover_dirty = true;

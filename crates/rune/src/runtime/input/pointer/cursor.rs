@@ -37,6 +37,7 @@ impl RuntimeCore {
             self.host.titlebar.move_pointer(x, y);
             if crate::app_drag::is_globally_active() {
                 self.app_drag_pointer_move(x, y);
+                self.drag_edge_scroll_moved(x, y);
             }
         }
         let Some(held) = self.pointer.press.held() else {
@@ -69,6 +70,9 @@ impl RuntimeCore {
         }
         self.selection_drag(x, y);
         self.edge_scroll_moved(x, y);
+        if drag_move {
+            self.drag_edge_scroll_moved(x, y);
+        }
         if self.edit.input_click.captured() {
             self.input_drag(x, y, drag_move);
             return;
@@ -112,6 +116,7 @@ impl RuntimeCore {
         let prev_link_pressed = self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside());
         let prev_sel = self.selection_drag_snapshot();
         let prev_edge = self.edit.selectable.edge.running();
+        let prev_drag_edge = self.scroll.drag_edge.running();
         let prev_autoscroll = self.pointer.autoscroll_armed();
         self.pointer_move(app, x, y);
         (!was_dirty && self.commit.dirty)
@@ -123,6 +128,7 @@ impl RuntimeCore {
             || self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside()) != prev_link_pressed
             || self.selection_drag_snapshot() != prev_sel
             || (!prev_edge && self.edit.selectable.edge.running())
+            || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
             || crate::app_drag::is_globally_active()
             || self.interaction_changes()
@@ -164,10 +170,12 @@ impl RuntimeCore {
             || self.dragging_files()
             || !self.pointer.app_drag.is_idle()
             || self.pointer.app_drag.has_hover()
+            || self.scroll.drag_edge.running()
     }
 
     pub fn pointer_leave(&mut self) {
         if self.pointer_position_locked() { return; }
+        self.stop_drag_edge_scroll();
         self.wheel_lost();
         self.host.titlebar.leave();
         self.pointer.hovered = None;

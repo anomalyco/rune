@@ -154,6 +154,7 @@ impl RuntimeCore {
             animating |= repaint_anim;
         }
         animating |= edge.queued;
+        animating |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
         self.report_at_bottom();
         animating |= self.report_visible_rows();
