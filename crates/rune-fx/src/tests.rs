@@ -537,3 +537,92 @@ fn motion_blur_in_place_sample_update_packs_identically() {
     assert_eq!(bytemuck::bytes_of(&i_reused), bytemuck::bytes_of(&i_fresh));
     assert_eq!(xf_reused, xf_fresh);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn clip_wgsl_matches_rune() {
+    assert_eq!(
+        crate::pipes::CLIP.replace("\r\n", "\n"),
+        rune::render::CLIP_WGSL,
+        "crates/rune-fx/src/shaders/clip.wgsl drifted from crates/rune/src/shaders/clip.wgsl; keep them byte-identical"
+    );
+}
+
+#[test]
+fn src_includes_stay_within_crate_root() {
+    use std::path::{Component, Path, PathBuf};
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn escapes_crate_root(rel_dir: &Path, include_path: &str) -> bool {
+        let mut depth: isize = rel_dir
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count() as isize;
+        for comp in Path::new(include_path).components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => return true,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return true;
+                    }
+                }
+                Component::Normal(_) => depth += 1,
+            }
+        }
+        false
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest_dir.join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    assert!(!files.is_empty(), "expected Rust sources under {}", src_dir.display());
+
+    let mut violations = Vec::new();
+    for file in files {
+        let rel_file = file.strip_prefix(manifest_dir).expect("inside manifest dir");
+        let rel_dir = rel_file.parent().unwrap_or(Path::new(""));
+        let source = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        for macro_name in ["include_str!", "include_bytes!"] {
+            let mut rest = source.as_str();
+            while let Some(idx) = rest.find(macro_name) {
+                rest = &rest[idx + macro_name.len()..];
+                let trimmed = rest.trim_start();
+                let Some(after_open) = trimmed.strip_prefix('(') else { continue };
+                let after_ws = after_open.trim_start();
+                let Some(after_quote) = after_ws.strip_prefix('"') else { continue };
+                let Some(end_quote) = after_quote.find('"') else { continue };
+                let inc_path = &after_quote[..end_quote];
+                if escapes_crate_root(rel_dir, inc_path) {
+                    violations.push(format!(
+                        "{}: {macro_name}(\"{inc_path}\") escapes crate root",
+                        rel_file.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "rune-fx source files must not include files outside the crate root:\n{}",
+        violations.join("\n")
+    );
+}

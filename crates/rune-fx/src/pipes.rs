@@ -9,7 +9,11 @@ use std::sync::OnceLock;
 use crate::FxBlend;
 use crate::pack::KINDS;
 
-pub(crate) const CLIP: &str = include_str!("../../rune/src/shaders/clip.wgsl");
+// Crate-local copy of `crates/rune/src/shaders/clip.wgsl` (kept byte-identical by
+// `tests::clip_wgsl_matches_rune`) so `rune-fx` builds without reaching outside its crate root
+// under name-version vendoring (e.g. Nix `importCargoLock`) or `cargo package`, while keeping
+// `rune-fx` free of a runtime dependency on `rune`.
+pub(crate) const CLIP: &str = include_str!("shaders/clip.wgsl");
 pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
 pub(crate) const SOURCES: [(&str, &str); KINDS] = [
     ("glow", include_str!("shaders/glow.wgsl")),
