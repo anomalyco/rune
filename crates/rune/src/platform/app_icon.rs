@@ -121,8 +121,9 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             }
         };
         let image = image::load_from_memory(&bytes).map_err(|e| format!("set_app_icon_choice: {e}"))?.into_rgba8();
-        let size = |px: u32| image::imageops::resize(&image, px, px, image::imageops::FilterType::Lanczos3).into_raw();
-        *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowsIcon::Pixels { small: size(SMALL), big: size(BIG) });
+        let (w, h) = image.dimensions();
+        let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
+        *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowsIcon::Pixels { small, big });
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
@@ -208,7 +209,8 @@ const LINUX_SIZE: u32 = 256;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn linux_pixels(image: &image::RgbaImage) -> Vec<u8> {
-    image::imageops::resize(image, LINUX_SIZE, LINUX_SIZE, image::imageops::FilterType::Lanczos3).into_raw()
+    let (w, h) = image.dimensions();
+    resize::resize_icon_rgba(w, h, image.as_raw(), LINUX_SIZE, LINUX_SIZE)
 }
 
 /// Linux: `attrs` with the app's icon, once `set_app_icon` has one. winit sends it as
@@ -269,6 +271,12 @@ fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
 mod mac;
 #[cfg(target_os = "macos")]
 use mac::apply;
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    test,
+))]
+mod resize;
 
 #[cfg(test)]
 #[path = "app_icon_tests.rs"]

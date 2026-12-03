@@ -1,0 +1,1 @@
+- `rune-image` mipmap generation uses a precomputed `u16` fixed-point linear-light sRGB LUT with a pure-integer 2×2 box-halving fast path for even dimensions (keeping float area resampling for odd dimensions), and Windows/Linux `set_app_icon` replaces synchronous `Lanczos3` resizing with pure-integer premultiplied 2×2 box halving and separable integer box/bilinear resizing.
