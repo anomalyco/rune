@@ -5,7 +5,7 @@ use super::*;
 mod source;
 
 pub(in crate::runtime) use source::{fit_room, fitted, pixel_ratio};
-pub(super) use source::{FlattenTarget, Place};
+pub(in crate::runtime) use source::{FlattenTarget, Place};
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     merge_path_handlers, picture_key, picture_side,
@@ -328,7 +328,7 @@ fn pack_cold_ref(c: Option<&crate::el::ElCold>, meta: ColdMeta) -> crate::cold::
     crate::cold::Cold::from_owned(node_cold_from!(clone, c, meta))
 }
 
-pub(super) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+pub(in crate::runtime) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
     if t.path_buf.capacity() < t.path_buf.len() + 128 { t.path_buf.reserve(128); }
     flatten_owned(el, at, t)
 }

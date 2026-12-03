@@ -114,16 +114,21 @@ impl AppDragId {
     }
 }
 
-/// Optional preview metadata attached to an in-app drag source ([`El::drag_preview_label`],
-/// [`El::drag_ghost_offset`]).
+/// Default opacity applied when Rune renders the source element itself as the in-app drag
+/// preview (when neither [`El::drag_preview`] nor [`El::drag_preview_label`] is set).
+pub const DEFAULT_DRAG_PREVIEW_OPACITY: f32 = 0.85;
+
+/// Optional preview configuration attached to an in-app drag source ([`El::drag_preview`],
+/// [`El::drag_preview_label`], [`El::drag_preview_opacity`], [`El::drag_ghost_offset`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppDragPreview {
     label: Option<String>,
     ghost_offset: [f32; 2],
+    opacity: Option<f32>,
 }
 
 impl AppDragPreview {
-    /// An empty preview with no label and zero ghost offset.
+    /// An empty preview with no label, zero ghost offset, and default opacity.
     pub fn new() -> Self {
         Self::default()
     }
@@ -140,6 +145,14 @@ impl AppDragPreview {
         self
     }
 
+    /// Sets an explicit opacity override (`0.0..=1.0`) for the rendered drag preview.
+    pub fn opacity(mut self, alpha: f32) -> Self {
+        if alpha.is_finite() {
+            self.opacity = Some(alpha.clamp(0.0, 1.0));
+        }
+        self
+    }
+
     /// Preview label text, if set.
     #[inline]
     pub fn text(&self) -> Option<&str> {
@@ -150,6 +163,12 @@ impl AppDragPreview {
     #[inline]
     pub fn offset(&self) -> [f32; 2] {
         self.ghost_offset
+    }
+
+    /// Explicit preview opacity override (`0.0..=1.0`), if set.
+    #[inline]
+    pub fn preview_opacity(&self) -> Option<f32> {
+        self.opacity
     }
 }
 
@@ -268,13 +287,18 @@ impl PayloadHover {
 }
 
 /// Read-only snapshot of the currently active in-app drag session, returned by
-/// [`Runtime::active_app_drag`](crate::Runtime::active_app_drag).
+/// [`Runtime::active_app_drag`](crate::Runtime::active_app_drag),
+/// [`Cx::active_app_drag`](crate::Cx::active_app_drag), and
+/// [`Tx::active_app_drag`](crate::Tx::active_app_drag).
 #[derive(Clone, Debug)]
 pub struct ActiveAppDragInfo {
     id: AppDragId,
     payload: DragPayload,
     preview: AppDragPreview,
     source_path: String,
+    pointer: Option<[f32; 2]>,
+    grab_offset: [f32; 2],
+    source_size: [f32; 2],
 }
 
 impl ActiveAppDragInfo {
@@ -308,6 +332,32 @@ impl ActiveAppDragInfo {
         self.preview.offset()
     }
 
+    /// Explicit preview opacity configured on the source element, if any.
+    #[inline]
+    pub fn preview_opacity(&self) -> Option<f32> {
+        self.preview.preview_opacity()
+    }
+
+    /// Current pointer position in this window's logical points while the pointer is inside the
+    /// window, or `None` when outside or unknown.
+    #[inline]
+    pub fn pointer(&self) -> Option<[f32; 2]> {
+        self.pointer
+    }
+
+    /// Logical point offset `[press_x - source_x, press_y - source_y]` from the source element's
+    /// top-left corner to where the drag press began.
+    #[inline]
+    pub fn grab_offset(&self) -> [f32; 2] {
+        self.grab_offset
+    }
+
+    /// Logical `[width, height]` of the source element when the drag began.
+    #[inline]
+    pub fn source_size(&self) -> [f32; 2] {
+        self.source_size
+    }
+
     /// Tree path of the source element that started the drag.
     #[inline]
     pub fn source_path(&self) -> &str {
@@ -318,6 +368,7 @@ impl ActiveAppDragInfo {
 // ── Internal handler specs ───────────────────────────────────────────────────────────────────
 
 pub(crate) type PayloadBuildFn = Rc<dyn Fn(StatesRef<'_>) -> Option<DragPayload>>;
+pub(crate) type PreviewBuildFn = Rc<dyn Fn(StatesRef<'_>) -> El>;
 pub(crate) type PayloadDragStartFn = Rc<dyn Fn(States<'_>, &DragPayload, &mut Tx)>;
 pub(crate) type PayloadDragEndFn = Rc<dyn Fn(States<'_>, PayloadDragOutcome, &mut Tx)>;
 pub(crate) type AcceptsPayloadFn = Rc<dyn Fn(StatesRef<'_>, &DragPayload) -> bool>;
@@ -329,6 +380,7 @@ pub(crate) type PayloadDropFn = Rc<dyn Fn(States<'_>, &DragPayload, PointerEvent
 pub(crate) struct AppDragSourceSpec {
     pub payload: Option<PayloadBuildFn>,
     pub preview: AppDragPreview,
+    pub preview_el: Option<PreviewBuildFn>,
     pub on_start: Option<PayloadDragStartFn>,
     pub on_end: Option<PayloadDragEndFn>,
 }
@@ -408,15 +460,48 @@ impl El {
         self
     }
 
+    /// Supplies a custom preview element drawn in a raised, non-hit-tested overlay that follows
+    /// the pointer during an in-app payload drag from this source.
+    ///
+    /// Rune preserves the source element's grab point under the pointer (shifted by
+    /// [`El::drag_ghost_offset`]) and moves the preview on every presented frame without
+    /// intercepting pointer hits or drop targets. Percent widths/heights on the returned element
+    /// (such as [`El::w_full`]) resolve against the source element's size.
+    ///
+    /// When neither `drag_preview` nor [`El::drag_preview_label`] is set, Rune draws a ghost copy
+    /// of the source element itself at [`DEFAULT_DRAG_PREVIEW_OPACITY`] (or
+    /// [`El::drag_preview_opacity`]).
+    pub fn drag_preview<S: 'static>(mut self, f: impl Fn(&S) -> El + 'static) -> Self {
+        self.handlers.app_drag.get_or_insert_default().preview_el = Some(Rc::new(move |s| {
+            f(s.cast::<S>()
+                .expect("handler registered for a different state type than the app's"))
+        }));
+        self
+    }
+
     /// Sets an optional preview label on this in-app drag source, exposed through
-    /// [`ActiveAppDragInfo::preview_label`].
+    /// [`ActiveAppDragInfo::preview_label`] and rendered as a compact pill following the pointer
+    /// when no custom [`El::drag_preview`] builder is set.
     pub fn drag_preview_label(mut self, label: impl Into<String>) -> Self {
         self.handlers.app_drag.get_or_insert_default().preview.label = Some(label.into());
         self
     }
 
-    /// Sets an optional ghost offset (in logical points) on this in-app drag source, exposed
-    /// through [`ActiveAppDragInfo::ghost_offset`].
+    /// Sets an optional opacity (`0.0..=1.0`) for the rendered in-app drag preview.
+    ///
+    /// Overrides the default opacity of the automatic source-element ghost
+    /// ([`DEFAULT_DRAG_PREVIEW_OPACITY`]), label pill, or custom [`El::drag_preview`] overlay.
+    /// Setting `0.0` suppresses Rune's built-in preview overlay while keeping drag metadata active.
+    pub fn drag_preview_opacity(mut self, alpha: f32) -> Self {
+        if alpha.is_finite() {
+            self.handlers.app_drag.get_or_insert_default().preview.opacity =
+                Some(alpha.clamp(0.0, 1.0));
+        }
+        self
+    }
+
+    /// Sets an optional ghost offset (in logical points) added to the preview's position relative
+    /// to the pointer, exposed through [`ActiveAppDragInfo::ghost_offset`].
     pub fn drag_ghost_offset(mut self, dx: f32, dy: f32) -> Self {
         self.handlers.app_drag.get_or_insert_default().preview.ghost_offset = [dx, dy];
         self
@@ -521,15 +606,21 @@ pub(crate) struct ActiveAppDrag {
     pub preview: AppDragPreview,
     pub source_window: AppDragWindowId,
     pub source_path: String,
+    pub grab_offset: [f32; 2],
+    pub source_size: [f32; 2],
+    pub prepared: Rc<RefCell<Option<crate::runtime::PreparedDragPreview>>>,
 }
 
 impl ActiveAppDrag {
-    pub(crate) fn info(&self) -> ActiveAppDragInfo {
+    pub(crate) fn info_at(&self, pointer: Option<[f32; 2]>) -> ActiveAppDragInfo {
         ActiveAppDragInfo {
             id: self.id,
             payload: self.payload.clone(),
             preview: self.preview.clone(),
             source_path: self.source_path.clone(),
+            pointer,
+            grab_offset: self.grab_offset,
+            source_size: self.source_size,
         }
     }
 }
@@ -586,8 +677,13 @@ pub(crate) fn peek_global() -> Option<ActiveAppDrag> {
     APP_DRAG.with(|slot| slot.borrow().active.clone())
 }
 
-pub(crate) fn active_info() -> Option<ActiveAppDragInfo> {
-    peek_global().map(|d| d.info())
+pub(crate) fn active_info_at(pointer: Option<[f32; 2]>) -> Option<ActiveAppDragInfo> {
+    peek_global().map(|d| d.info_at(pointer))
+}
+
+#[inline]
+pub(crate) fn global_id() -> Option<AppDragId> {
+    APP_DRAG.with(|slot| slot.borrow().active.as_ref().map(|d| d.id))
 }
 
 pub(crate) fn is_global_id(id: AppDragId) -> bool {

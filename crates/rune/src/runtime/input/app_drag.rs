@@ -5,7 +5,7 @@
 //! cancelled, escaped, or completed remotely in another window).
 
 use crate::app_drag::{
-    ActiveAppDrag, ActiveAppDragInfo, AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn,
+    ActiveAppDrag, AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn,
     PayloadDragOutcome, PayloadHover, PayloadHoverFn, PayloadHoverPhase,
 };
 use crate::machine::Effects;
@@ -192,6 +192,7 @@ pub(in crate::runtime) struct AppDragState {
     phase: AppDragPhase,
     end_handler: Option<PayloadDragEndFn>,
     hovered: Option<HoveredAppDrop>,
+    pub(in crate::runtime) preview: super::paint::build::drag_preview::AppDragPreviewState,
 }
 
 impl AppDragState {
@@ -201,29 +202,14 @@ impl AppDragState {
             phase: AppDragPhase::Idle,
             end_handler: None,
             hovered: None,
+            preview: Default::default(),
         }
     }
 
-    #[inline]
-    pub(in crate::runtime) fn is_idle(&self) -> bool {
-        matches!(self.phase, AppDragPhase::Idle)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn is_pending(&self) -> bool {
-        matches!(self.phase, AppDragPhase::Pending { .. })
-    }
-
-
-    #[inline]
-    pub(in crate::runtime) fn owns_active(&self) -> bool {
-        matches!(&self.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id))
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn has_hover(&self) -> bool {
-        self.hovered.is_some()
-    }
+    #[inline] pub(in crate::runtime) fn is_idle(&self) -> bool { matches!(self.phase, AppDragPhase::Idle) }
+    #[inline] pub(in crate::runtime) fn is_pending(&self) -> bool { matches!(self.phase, AppDragPhase::Pending { .. }) }
+    #[inline] pub(in crate::runtime) fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id)) }
+    #[inline] pub(in crate::runtime) fn has_hover(&self) -> bool { self.hovered.is_some() }
 
     pub(in crate::runtime) fn rebind_path(&mut self, old: &str, next: &str) {
         if let AppDragPhase::Pending { path, .. } = &mut self.phase
@@ -241,6 +227,7 @@ impl AppDragState {
         self.phase = AppDragPhase::Idle;
         self.end_handler = None;
         self.hovered = None;
+        self.preview.clear_all();
     }
 }
 
@@ -256,6 +243,8 @@ impl Drop for AppDragState {
 impl RuntimeCore {
     /// Arms a pending in-app drag on primary press-down over an `app_drag` source element.
     pub(super) fn arm_app_drag(&mut self, path: String, origin: (f32, f32), threshold: f32) {
+        let armed_rect = self.live_index(&path).and_then(|i| self.source_drag_rect(i));
+        self.pointer.app_drag.preview.note_armed_rect(armed_rect);
         let effects = step_app_drag(
             &mut self.pointer.app_drag.phase,
             AppDragEvent::Arm { path, origin, threshold },
@@ -309,14 +298,12 @@ impl RuntimeCore {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
-        let id = crate::app_drag::alloc_drag_id();
-        let source_window = self.pointer.app_drag.window_id;
+        let origin = match self.pointer.app_drag.phase { AppDragPhase::Pending { origin, .. } => origin, _ => at };
+        let (grab_offset, source_size, prepared) = self.init_app_drag_preview(i, origin, &spec);
+        let (id, source_window) = (crate::app_drag::alloc_drag_id(), self.pointer.app_drag.window_id);
         crate::app_drag::publish_global(ActiveAppDrag {
-            id,
-            payload: payload.clone(),
-            preview: spec.preview,
-            source_window,
-            source_path: path.to_owned(),
+            id, payload: payload.clone(), preview: spec.preview, source_window,
+            source_path: path.to_owned(), grab_offset, source_size, prepared,
         });
         self.pointer.app_drag.end_handler = spec.on_end;
         let effects = step_app_drag(
@@ -340,6 +327,7 @@ impl RuntimeCore {
     /// Routes pointer motion over this window while an in-app drag is globally active (same
     /// window or cross-window).
     pub(super) fn app_drag_pointer_move(&mut self, x: f32, y: f32) {
+        self.pointer.app_drag.preview.set_pointer_left(false);
         let Some(active) = crate::app_drag::peek_global() else { return };
         self.queue_app_drag_hover_move(active.id, active.payload, (x, y));
     }
@@ -362,6 +350,7 @@ impl RuntimeCore {
     /// active cross-window drag session.
     pub(super) fn app_drag_pointer_leave(&mut self) {
         self.stop_drag_edge_scroll();
+        self.pointer.app_drag.preview.set_pointer_left(true);
         self.frame.queue.retain(|a| !matches!(a, Action::AppDrag(AppDragAction::HoverMove { .. })));
         if self.pointer.app_drag.has_hover()
             && !matches!(self.frame.queue.last_mut(), Some(Action::AppDrag(AppDragAction::HoverLeave)))
@@ -496,7 +485,9 @@ impl RuntimeCore {
     /// already ended in another window.
     #[inline]
     pub(crate) fn has_app_drag_pending(&self) -> bool {
-        if self.scroll.drag_edge.active() && !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none() {
+        if self.pointer.app_drag.preview.has_stale_drawn()
+            || (self.scroll.drag_edge.active() && !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none())
+        {
             return true;
         }
         if self.pointer.app_drag.is_idle() && !self.pointer.app_drag.has_hover() {
@@ -514,11 +505,6 @@ impl RuntimeCore {
     #[inline]
     pub fn is_app_dragging(&self) -> bool {
         crate::app_drag::is_globally_active()
-    }
-
-    /// Read-only snapshot of the currently active in-app payload drag session, if any.
-    pub fn active_app_drag(&self) -> Option<ActiveAppDragInfo> {
-        crate::app_drag::active_info()
     }
 
     /// Key (or path when unkeyed) of the currently hovered in-app drop target in this window.
@@ -569,7 +555,9 @@ impl RuntimeCore {
     /// hovering drop targets underneath the covering window. Returns `true` if hover changed.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn track_covered_app_drag_move(&mut self, x: f32, y: f32) -> bool {
-        let had_hover = self.pointer.app_drag.has_hover() || self.pointer.hovered.is_some();
+        let had_hover = self.pointer.app_drag.has_hover()
+            || self.pointer.hovered.is_some()
+            || self.pointer.app_drag.preview.drawn_rect().is_some();
         self.pointer.pos = Some((x, y));
         self.pointer_leave();
         had_hover
@@ -796,6 +784,7 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         log_event!(self, "app-drag-end {outcome:?} {path}");
+        self.pointer.app_drag.preview.clear_session();
         let fallback = self.pointer.app_drag.end_handler.take();
         let live = self
             .node(path)

@@ -57,6 +57,10 @@ pub fn commit_generation() -> u64 {
     COMMITS.get()
 }
 
+/// Bitmask recorded by `CxCore::app_drag_read`: bit 0 = drag active state, bit 1 = pointer.
+pub(in crate::runtime) const APP_DRAG_READ_STATE: u8 = 1;
+pub(in crate::runtime) const APP_DRAG_READ_POINTER: u8 = 2;
+
 /// Primary pointer capability and hover mode (`Cx::hover_none`, `Cx::touch_controls`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PrimaryPointer {
@@ -122,6 +126,8 @@ pub(crate) struct CxCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) primary_pointer: PrimaryPointer,
     pub(super) primary_pointer_read: std::cell::Cell<bool>,
+    pub(super) app_drag_pointer: Option<[f32; 2]>,
+    pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
     pub(super) layout: layout_read::LayoutRects,
@@ -147,6 +153,7 @@ impl CxCore {
         self.caret_read.set(self.caret_read.get() || other.caret_read.get());
         self.wm_state_read.set(self.wm_state_read.get() || other.wm_state_read.get());
         self.primary_pointer_read.set(self.primary_pointer_read.get() || other.primary_pointer_read.get());
+        self.app_drag_read.set(self.app_drag_read.get() | other.app_drag_read.get());
         let mut reads = self.layout_reads.borrow_mut();
         for read in other.layout_reads.into_inner() {
             layout_read::note_read_at(&mut reads, &read.key, read.same, read.at);
@@ -622,6 +629,28 @@ impl<S> Cx<S> {
     /// [`Self::window_size`] too.
     #[inline(always)]
     pub fn zoom(&mut self, k: f32) { self.core.zoom(k); }
+    /// Whether an in-app payload drag session is currently active in this process.
+    ///
+    /// A view that reads this re-runs when a drag starts or ends without rebuilding on every
+    /// pointer move.
+    #[inline]
+    pub fn is_app_dragging(&self) -> bool {
+        self.core.app_drag_read.set(self.core.app_drag_read.get() | APP_DRAG_READ_STATE);
+        crate::app_drag::is_globally_active()
+    }
+
+    /// Read-only snapshot of the currently active in-app payload drag session (including
+    /// [`ActiveAppDragInfo::pointer`](crate::ActiveAppDragInfo::pointer) in this window's logical
+    /// points).
+    ///
+    /// A view that reads this re-runs when a drag starts, ends, or moves in this window so apps
+    /// can react to drag state or render custom overlays alongside Rune's built-in drag preview.
+    #[inline]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
+        self.core.app_drag_read.set(self.core.app_drag_read.get() | APP_DRAG_READ_STATE | APP_DRAG_READ_POINTER);
+        crate::app_drag::active_info_at(self.core.app_drag_pointer)
+    }
+
     /// The focused text field's caret line in window points `[x, y, w, h]`, as last drawn (after
     /// scrolling, at the cursor inside an IME composition), when that field is keyed `key` or sits
     /// inside an element keyed `key`. A view that reads it re-runs when the caret moves, so a

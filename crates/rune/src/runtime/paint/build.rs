@@ -1,6 +1,7 @@
 //! Frame paint pass: `Scene` presented poses, clips, layers and text → GPU `Instance`s.
 use super::*;
 
+pub(in crate::runtime) mod drag_preview;
 mod finish;
 mod layers;
 pub(in crate::runtime) mod pose;

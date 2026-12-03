@@ -1,0 +1,506 @@
+use crate::app_drag::{DEFAULT_DRAG_PREVIEW_OPACITY, PayloadDragOutcome, PayloadHoverPhase, reset_global_for_test};
+use crate::render::{Instance, Kind};
+use crate::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el, text};
+
+struct DragTestGuard;
+
+impl DragTestGuard {
+    fn acquire() -> Self {
+        reset_global_for_test();
+        Self
+    }
+}
+
+impl Drop for DragTestGuard {
+    fn drop(&mut self) {
+        reset_global_for_test();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowId(u32);
+
+const fn rgb(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+fn approx_eq(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
+fn assert_rect_approx(actual: Option<[f32; 4]>, expected: [f32; 4], label: &str) {
+    let r = actual.unwrap_or_else(|| panic!("{label}: expected Some({expected:?}), got None"));
+    assert!(
+        approx_eq(r[0], expected[0])
+            && approx_eq(r[1], expected[1])
+            && approx_eq(r[2], expected[2])
+            && approx_eq(r[3], expected[3]),
+        "{label}: expected {expected:?}, got {r:?}"
+    );
+}
+
+fn find_layer_opacity(instances: &[Instance], expected: f32) -> bool {
+    instances
+        .iter()
+        .any(|inst| inst.kind() == Some(Kind::Layer) && (inst.fill[3] - expected).abs() < 0.01)
+}
+
+fn find_rect_at(instances: &[Instance], expected: [f32; 4]) -> bool {
+    instances.iter().any(|inst| {
+        inst.kind() == Some(Kind::Rect)
+            && approx_eq(inst.rect[0], expected[0])
+            && approx_eq(inst.rect[1], expected[1])
+            && approx_eq(inst.rect[2], expected[2])
+            && approx_eq(inst.rect[3], expected[3])
+    })
+}
+
+#[derive(Default)]
+struct CustomPreviewApp {
+    label: String,
+    selected_count: usize,
+    dragging: bool,
+    hovers: Vec<PayloadHoverPhase>,
+    drops: Vec<u32>,
+    ends: Vec<PayloadDragOutcome>,
+    ghost_offset: [f32; 2],
+    preview_opacity: Option<f32>,
+    chip_mode: bool,
+}
+
+fn custom_preview_view(s: &CustomPreviewApp, _: &mut Cx<CustomPreviewApp>) -> El {
+    let mut src = el()
+        .key("row")
+        .absolute(20.0, 40.0)
+        .size(240.0, 36.0)
+        .fill(rgb(0.15, 0.2, 0.28))
+        .opacity(if s.dragging { 0.5 } else { 1.0 })
+        .drag_payload(RowId(42))
+        .drag_threshold(5.0)
+        .drag_ghost_offset(s.ghost_offset[0], s.ghost_offset[1])
+        .drag_preview(|s: &CustomPreviewApp| {
+            if s.chip_mode {
+                let w = 80.0 + s.selected_count as f32 * 10.0;
+                el().size(w, 28.0)
+                    .fill(rgb(0.2, 0.5, 0.9))
+                    .radius(6.0)
+                    .child(text(format!("{} selected", s.selected_count)))
+            } else {
+                // Percent w_full() must resolve against the 240pt source row, not the 600pt viewport.
+                el().w_full()
+                    .h(36.0)
+                    .fill(rgb(0.2, 0.6, 0.9))
+                    .child(text(s.label.clone()))
+            }
+        })
+        .on_payload_drag_start(|s: &mut CustomPreviewApp, _, _| {
+            s.dragging = true;
+            if s.selected_count == 0 {
+                s.selected_count = 3;
+            }
+        })
+        .on_payload_drag_end(|s: &mut CustomPreviewApp, outcome, _| {
+            s.dragging = false;
+            s.ends.push(outcome);
+        });
+    if let Some(alpha) = s.preview_opacity {
+        src = src.drag_preview_opacity(alpha);
+    }
+    let target = el()
+        .key("target")
+        .absolute(320.0, 120.0)
+        .size(160.0, 120.0)
+        .fill(rgb(0.1, 0.1, 0.12))
+        .accepts_payload(|_: &CustomPreviewApp, p| p.is::<RowId>())
+        .on_payload_hover(|s: &mut CustomPreviewApp, h, _| {
+            s.hovers.push(h.phase());
+            if h.entered() {
+                s.selected_count = 5;
+            }
+        })
+        .on_payload_drop_as(|s: &mut CustomPreviewApp, r: &RowId, _, _| s.drops.push(r.0));
+    col().w_full().h_full().child(src).child(target)
+}
+
+#[test]
+fn custom_drag_preview_follows_pointer_at_grab_and_ghost_offset_without_blocking_targets() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = Runtime::new(
+        CustomPreviewApp {
+            label: "Row Alpha".into(),
+            ghost_offset: [6.0, -4.0],
+            preview_opacity: Some(0.95),
+            ..Default::default()
+        },
+        custom_preview_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let baseline_instances = rt.instances.len();
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // Press at (80, 55) inside row (20..260, 40..76) -> grab_offset = [60, 15].
+    rt.pointer_down(80.0, 55.0);
+    rt.pointer_move(82.0, 55.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.is_app_dragging());
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // Move past threshold to (140, 110): top-left = (140 - 60 + 6, 110 - 15 - 4) = (86, 91), size = (240, 36).
+    assert!(rt.observe_pointer(140.0, 110.0));
+    rt.frame(2.0 / 60.0);
+    assert!(rt.is_app_dragging());
+    let info = rt.active_app_drag().expect("active drag");
+    assert_eq!(info.grab_offset(), [60.0, 15.0]);
+    assert_eq!(info.source_size(), [240.0, 36.0]);
+    assert_eq!(info.pointer(), Some([140.0, 110.0]));
+    assert_eq!(info.preview_opacity(), Some(0.95));
+    assert_rect_approx(rt.app_drag_preview_rect(), [86.0, 91.0, 240.0, 36.0], "initial custom preview");
+    assert!(find_layer_opacity(&rt.instances, 0.95), "preview wrapped in 0.95 opacity layer");
+    assert!(find_rect_at(&rt.instances, [86.0, 91.0, 240.0, 36.0]), "preview rect painted at expected offset");
+    // Preview sits above the entire tree (after baseline instances).
+    assert!(rt.instances.len() > baseline_instances);
+
+    // Moving over empty space updates preview with ZERO view commits.
+    let commits_before = rt.stats.commits;
+    assert!(rt.observe_pointer(210.0, 175.0), "pointer move during drag must schedule a frame");
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.stats.commits, commits_before, "plain preview motion must not rebuild view");
+    assert_rect_approx(rt.app_drag_preview_rect(), [156.0, 156.0, 240.0, 36.0], "moved custom preview");
+    assert!(find_rect_at(&rt.instances, [156.0, 156.0, 240.0, 36.0]));
+
+    // Presenting another frame with no new input still keeps the preview drawn at the pointer.
+    rt.frame(4.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [156.0, 156.0, 240.0, 36.0], "presented frame preview");
+
+    // Drag directly onto target (320..480, 120..240): raised preview must NOT block hover or drop.
+    rt.pointer_move(360.0, 160.0);
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.app_drag_hovered().as_deref(), Some("target"));
+    assert_rect_approx(rt.app_drag_preview_rect(), [306.0, 141.0, 240.0, 36.0], "over target preview");
+
+    rt.pointer_up(360.0, 160.0);
+    rt.frame(6.0 / 60.0);
+    assert!(!rt.is_app_dragging());
+    assert_eq!(rt.state.drops, [42]);
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::Dropped]);
+    assert_eq!(rt.app_drag_preview_rect(), None, "preview disappears after drop");
+    assert_eq!(rt.instances.len(), baseline_instances, "no lingering preview instances after drop");
+}
+
+#[test]
+fn custom_drag_preview_sees_drag_start_and_hover_state_and_clamps_small_chip_grab() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = Runtime::new(
+        CustomPreviewApp { chip_mode: true, ..Default::default() },
+        custom_preview_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Grab near the right edge of the 240pt row at x = 230 (grab_x = 210, grab_y = 15).
+    rt.pointer_down(230.0, 55.0);
+    rt.pointer_move(250.0, 80.0);
+    rt.frame(1.0 / 60.0);
+    // on_payload_drag_start set selected_count = 3 -> chip width = 80 + 30 = 110.
+    // grab_x (210) clamps to chip width (110) so the chip stays attached to the pointer.
+    assert_rect_approx(rt.app_drag_preview_rect(), [140.0, 65.0, 110.0, 28.0], "chip after start");
+
+    // Hovering target updates selected_count = 5 -> chip rebuilds to width = 130.
+    rt.pointer_move(360.0, 160.0);
+    rt.frame(2.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [230.0, 145.0, 130.0, 28.0], "chip after hover commit");
+
+    // Escape removes preview immediately.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(3.0 / 60.0);
+    assert!(!rt.is_app_dragging());
+    assert_eq!(rt.app_drag_preview_rect(), None);
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::Escaped]);
+}
+
+#[derive(Default)]
+struct LabelApp {
+    ghost_offset: [f32; 2],
+    opacity: Option<f32>,
+}
+
+fn label_view(s: &LabelApp, _: &mut Cx<LabelApp>) -> El {
+    let mut src = el()
+        .key("src")
+        .absolute(10.0, 10.0)
+        .size(200.0, 32.0)
+        .fill(rgb(0.2, 0.2, 0.2))
+        .drag_payload(RowId(1))
+        .drag_preview_label("Item")
+        .drag_ghost_offset(s.ghost_offset[0], s.ghost_offset[1])
+        .drag_threshold(4.0);
+    if let Some(a) = s.opacity {
+        src = src.drag_preview_opacity(a);
+    }
+    col().w_full().h_full().child(src)
+}
+
+#[test]
+fn drag_preview_label_renders_pill_at_pointer_plus_ghost_offset_and_zero_opacity_suppresses() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = Runtime::new(
+        LabelApp { ghost_offset: [10.0, 12.0], opacity: None },
+        label_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let base_len = rt.instances.len();
+
+    rt.pointer_down(150.0, 24.0);
+    rt.pointer_move(180.0, 90.0);
+    rt.frame(1.0 / 60.0);
+    let r = rt.app_drag_preview_rect().expect("label pill drawn");
+    assert!(approx_eq(r[0], 190.0) && approx_eq(r[1], 102.0), "pill anchored at pointer + ghost_offset, got {r:?}");
+    assert!(r[2] > 20.0 && r[3] > 16.0, "pill has positive laid-out bounds: {r:?}");
+    assert!(rt.instances.len() > base_len, "pill emits GPU instances");
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+    assert_eq!(rt.instances.len(), base_len);
+
+    // Explicit opacity 0.0 suppresses preview while keeping drag metadata active.
+    rt.state.opacity = Some(0.0);
+    rt.invalidate();
+    rt.frame(3.0 / 60.0);
+    let base_len2 = rt.instances.len();
+    rt.pointer_down(40.0, 24.0);
+    rt.pointer_move(80.0, 80.0);
+    rt.frame(4.0 / 60.0);
+    assert!(rt.is_app_dragging());
+    assert_eq!(rt.active_app_drag().and_then(|d| d.preview_opacity()), Some(0.0));
+    assert_eq!(rt.app_drag_preview_rect(), None);
+    assert_eq!(rt.instances.len(), base_len2);
+}
+
+#[derive(Default)]
+struct SourceGhostApp {
+    dragging: bool,
+    hide_source: bool,
+    opacity: Option<f32>,
+}
+
+fn source_ghost_view(s: &SourceGhostApp, _: &mut Cx<SourceGhostApp>) -> El {
+    let mut root = col().w_full().h_full();
+    if !s.hide_source {
+        let mut src = el()
+            .key("row")
+            .absolute(30.0, 50.0)
+            .size(180.0, 40.0)
+            .fill(rgb(0.3, 0.5, 0.7))
+            .opacity(if s.dragging { 0.5 } else { 1.0 })
+            .drag_payload(RowId(7))
+            .drag_threshold(4.0)
+            .on_payload_drag_start(|s: &mut SourceGhostApp, _, _| s.dragging = true)
+            .on_payload_drag_end(|s: &mut SourceGhostApp, _, _| s.dragging = false)
+            .child(text("Source Row"));
+        if let Some(a) = s.opacity {
+            src = src.drag_preview_opacity(a);
+        }
+        root = root.child(src);
+    }
+    root
+}
+
+#[test]
+fn default_source_snapshot_draws_at_configured_opacity_and_survives_dim_and_unmount() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = Runtime::new(
+        SourceGhostApp { opacity: Some(0.75), ..Default::default() },
+        source_ghost_view,
+        (500.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Grab at (70, 62) inside (30..210, 50..90) -> grab_offset = [40, 12].
+    rt.pointer_down(70.0, 62.0);
+    rt.pointer_move(140.0, 122.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.dragging, "source row dimmed to 0.5");
+    assert_rect_approx(rt.app_drag_preview_rect(), [100.0, 110.0, 180.0, 40.0], "source snapshot rect");
+    assert!(find_layer_opacity(&rt.instances, 0.75), "snapshot uses configured 0.75 opacity");
+    assert!(find_rect_at(&rt.instances, [100.0, 110.0, 180.0, 40.0]));
+
+    // Unmount source mid-drag: snapshot still follows pointer cleanly.
+    rt.state.hide_source = true;
+    rt.invalidate();
+    rt.pointer_move(240.0, 172.0);
+    rt.frame(2.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 160.0, 180.0, 40.0], "snapshot survives unmount");
+    assert!(find_rect_at(&rt.instances, [200.0, 160.0, 180.0, 40.0]));
+
+    rt.cancel_pointer();
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // Default opacity (when drag_preview_opacity is omitted) is DEFAULT_DRAG_PREVIEW_OPACITY.
+    rt.state.hide_source = false;
+    rt.state.opacity = None;
+    rt.invalidate();
+    rt.frame(4.0 / 60.0);
+    rt.pointer_down(70.0, 62.0);
+    rt.pointer_move(140.0, 122.0);
+    rt.frame(5.0 / 60.0);
+    assert!(find_layer_opacity(&rt.instances, DEFAULT_DRAG_PREVIEW_OPACITY));
+}
+
+#[derive(Default)]
+struct CxTxDragApp {
+    read_pointer: bool,
+    view_runs: usize,
+    seen_cx_pointer: std::cell::RefCell<Option<[f32; 2]>>,
+    seen_tx_pointers: Vec<Option<[f32; 2]>>,
+}
+
+fn cx_tx_drag_view(s: &CxTxDragApp, cx: &mut Cx<CxTxDragApp>) -> El {
+    let seen_ptr = if s.read_pointer {
+        cx.active_app_drag().and_then(|d| d.pointer())
+    } else {
+        let _ = cx.is_app_dragging();
+        None
+    };
+    *s.seen_cx_pointer.borrow_mut() = seen_ptr;
+    col().w_full().h_full()
+        .child(
+            el().key("src")
+                .absolute(10.0, 10.0)
+                .size(80.0, 30.0)
+                .drag_payload(RowId(3))
+                .drag_threshold(4.0)
+                .on_payload_drag_start(|s: &mut CxTxDragApp, _, tx| {
+                    s.seen_tx_pointers.push(tx.active_app_drag().and_then(|d| d.pointer()));
+                }),
+        )
+        .child(
+            el().key("dst")
+                .absolute(120.0, 10.0)
+                .size(200.0, 200.0)
+                .on_payload_hover(|s: &mut CxTxDragApp, _, tx| {
+                    s.seen_tx_pointers.push(tx.active_app_drag().and_then(|d| d.pointer()));
+                })
+                .on_payload_drop(|_: &mut CxTxDragApp, _, _, _| {}),
+        )
+}
+
+#[test]
+fn cx_and_tx_active_app_drag_expose_pointer_and_only_rebuild_views_that_read_it() {
+    let _g = DragTestGuard::acquire();
+
+    // 1. View reading cx.active_app_drag() receives live window pointer on every move.
+    let mut rt = Runtime::new(
+        CxTxDragApp { read_pointer: true, ..Default::default() },
+        cx_tx_drag_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(*rt.state.seen_cx_pointer.borrow(), None);
+
+    rt.pointer_down(30.0, 20.0);
+    rt.pointer_move(60.0, 25.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*rt.state.seen_cx_pointer.borrow(), Some([60.0, 25.0]));
+    assert_eq!(rt.state.seen_tx_pointers, [Some([60.0, 25.0])]);
+
+    // Move over empty space (no hover target): view re-commits because it read cx.active_app_drag().
+    rt.pointer_move(75.0, 100.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(*rt.state.seen_cx_pointer.borrow(), Some([75.0, 100.0]));
+
+    // Move onto target: tx.active_app_drag() inside on_payload_hover sees the pointer too.
+    rt.pointer_move(160.0, 80.0);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(*rt.state.seen_cx_pointer.borrow(), Some([160.0, 80.0]));
+    assert_eq!(rt.state.seen_tx_pointers.last().copied().flatten(), Some([160.0, 80.0]));
+
+    rt.pointer_up(160.0, 80.0);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(*rt.state.seen_cx_pointer.borrow(), None);
+
+    // 2. View reading only cx.is_app_dragging() does NOT rebuild on empty-space pointer moves.
+    let mut rt2 = Runtime::new(
+        CxTxDragApp { read_pointer: false, ..Default::default() },
+        cx_tx_drag_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt2.frame(0.0);
+    rt2.pointer_down(30.0, 20.0);
+    rt2.pointer_move(60.0, 25.0);
+    rt2.frame(1.0 / 60.0);
+    let commits_after_start = rt2.stats.commits;
+    rt2.pointer_move(75.0, 100.0);
+    rt2.frame(2.0 / 60.0);
+    rt2.pointer_move(85.0, 120.0);
+    rt2.frame(3.0 / 60.0);
+    assert_eq!(rt2.stats.commits, commits_after_start, "cx.is_app_dragging() must not commit on pointer moves");
+    let _ = rt2.state.view_runs;
+}
+
+#[derive(Default)]
+struct PeerWin;
+
+fn peer_win_view(_: &PeerWin, _: &mut Cx<PeerWin>) -> El {
+    col().w_full().h_full().child(el().size(200.0, 200.0))
+}
+
+#[test]
+fn cross_window_preview_transfers_across_scales_and_clears_on_leave_cover_and_remote_escape() {
+    let _g = DragTestGuard::acquire();
+    // Window A at 2x scale, Window B (different state type!) at 1x scale.
+    let mut rt_a = Runtime::new(
+        CustomPreviewApp { label: "Cross Win".into(), ..Default::default() },
+        custom_preview_view,
+        (600.0, 400.0),
+        Env::new(true, 2.0),
+    );
+    let mut rt_b = Runtime::new(
+        PeerWin,
+        peer_win_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+    let b_base = rt_b.instances.len();
+
+    // Start drag in Window A at (80, 55) -> grab_offset = [60, 15], size = [240, 36].
+    rt_a.pointer_down(80.0, 55.0);
+    rt_a.pointer_move(140.0, 110.0);
+    rt_a.frame(1.0 / 60.0);
+    assert_rect_approx(rt_a.app_drag_preview_rect(), [80.0, 95.0, 240.0, 36.0], "window A preview");
+    assert_eq!(rt_b.app_drag_preview_rect(), None);
+
+    // Another window covers Window A: track_covered_app_drag_move returns true (needs redraw)
+    // and clears Window A's preview on the next frame.
+    assert!(rt_a.core_mut().track_covered_app_drag_move(150.0, 115.0));
+    rt_a.frame(2.0 / 60.0);
+    assert_eq!(rt_a.app_drag_preview_rect(), None, "covered window clears preview");
+
+    // Pointer enters Window B at (100, 70): Window B draws the same 240x36 preview at 1x scale!
+    rt_b.pointer_move(100.0, 70.0);
+    rt_b.frame(2.0 / 60.0);
+    assert_rect_approx(rt_b.app_drag_preview_rect(), [40.0, 55.0, 240.0, 36.0], "window B preview");
+    assert!(rt_b.instances.len() > b_base);
+    assert!(find_rect_at(&rt_b.instances, [40.0, 55.0, 240.0, 36.0]));
+
+    // Escape in Window A ends the drag: Window B reports has_app_drag_pending() so host wakes it
+    // to clear the preview even though Window B had no hovered drop target.
+    rt_a.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt_a.frame(3.0 / 60.0);
+    assert!(!rt_b.is_app_dragging());
+    assert!(rt_b.core().has_app_drag_pending(), "window B must wake to clear stale drawn preview");
+    rt_b.frame(3.0 / 60.0);
+    assert_eq!(rt_b.app_drag_preview_rect(), None);
+    assert_eq!(rt_b.instances.len(), b_base);
+}

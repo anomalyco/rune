@@ -119,6 +119,8 @@ impl RuntimeCore {
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
+            app_drag_pointer: crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
+            app_drag_read: 0,
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
             commits: self.commit.commits,
@@ -326,6 +328,7 @@ impl Measurement<'_> {
             window_size_read: Some(self.window_size_read),
             wm_state_read: Some(self.wm_state_read),
             primary_pointer_read: Some(self.primary_pointer_read),
+            app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
             memo_reused,
@@ -372,6 +375,8 @@ impl Measurement<'_> {
             wm_state_read: std::cell::Cell::new(false),
             primary_pointer: this.primary_pointer,
             primary_pointer_read: std::cell::Cell::new(false),
+            app_drag_pointer: this.app_drag_pointer,
+            app_drag_read: std::cell::Cell::new(0),
             safe_area: this.safe_area,
             keyboard_inset: this.keyboard_inset,
             layout: this.layout_seen.clone(),
@@ -487,6 +492,7 @@ impl Measurement<'_> {
             self.window_size_read = cx.window_size_read.get() || replayed.window_size;
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
+            self.app_drag_read = cx.app_drag_read.get();
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
 

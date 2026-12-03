@@ -411,6 +411,7 @@ impl RuntimeCore {
         self.release_files();
         self.schedule_wakes(tx.wakes.drain(..));
         if self.edit.caret_watch && self.caret_moved(None) { self.commit.dirty = true; }
+        if self.app_drag_view_dirty() { self.commit.dirty = true; }
         let read_moved = self.layout_reads_moved();
         self.commit.set_read_moved(read_moved);
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() { self.commit.relayout = true; }
@@ -542,6 +543,7 @@ impl RuntimeCore {
             for event in trace.events { self.trace_event(event); }
             for (name, kind, value) in trace.channels { self.trace_channel(name, kind, value); }
         }
+        self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating;
