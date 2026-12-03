@@ -248,7 +248,19 @@ impl Inner {
 
     fn error_el<S: 'static>(&self, message: &str, dark: bool) -> El {
         let palette = self.palette.borrow().clone();
-        error_card(message, &palette, dark, attach::<S>(), self.weak.clone())
+        let snippet = crate::card::extract_location(message, |file| self.has_source(file))
+            .and_then(|loc| {
+                let src = self.source_text(&loc.file)?;
+                crate::card::build_snippet(&src, loc)
+            });
+        error_card(
+            message,
+            snippet.as_ref(),
+            &palette,
+            dark,
+            attach::<S>(),
+            self.weak.clone(),
+        )
     }
 
     fn run_render<S: 'static>(
@@ -424,6 +436,7 @@ impl Inner {
             version: self.version.get(),
             dark,
             reduced_motion,
+            strict_props: self.options.strict_props,
             memo_failed: Cell::new(false),
             palette: self.palette.borrow().clone(),
             shadows: self.shadows.borrow().clone(),

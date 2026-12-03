@@ -90,16 +90,28 @@ impl ModuleLoader {
     }
 
     fn find_file(&self, base: &str) -> Option<String> {
-        let candidates = if base.ends_with(".js") || base.ends_with(".json") {
-            vec![base.to_owned()]
-        } else {
-            vec![
-                format!("{base}.js"),
-                format!("{base}/index.js"),
-                format!("{base}/init.js"),
-                format!("{base}.json"),
-            ]
-        };
+        if self.compiled.module(base).is_some() || self.compiled.json(base).is_some() {
+            return Some(base.to_owned());
+        }
+        if let Some(stem) = base.strip_suffix(".js") {
+            let ts = format!("{stem}.ts");
+            if self.compiled.module(&ts).is_some() {
+                return Some(ts);
+            }
+            return None;
+        }
+        if base.ends_with(".ts") || base.ends_with(".json") {
+            return None;
+        }
+        let candidates = [
+            format!("{base}.js"),
+            format!("{base}.ts"),
+            format!("{base}/index.js"),
+            format!("{base}/index.ts"),
+            format!("{base}/init.js"),
+            format!("{base}/init.ts"),
+            format!("{base}.json"),
+        ];
         candidates
             .into_iter()
             .find(|p| self.compiled.module(p).is_some() || self.compiled.json(p).is_some())

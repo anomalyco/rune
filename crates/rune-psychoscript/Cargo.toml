@@ -3,7 +3,7 @@ name = "rune-psychoscript"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Sandboxed pure-Rust PsychoScript (JS) scripting for Rune UIs, with direct element builders, native Promises, async task scheduling, and hot reload."
+description = "Sandboxed pure-Rust PsychoScript (JS/TS) scripting for Rune UIs, with direct element builders, native Promises, async task scheduling, and hot reload."
 
 [features]
 default = []
@@ -13,6 +13,12 @@ watch = ["dep:notify"]
 serde = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
+oxc_allocator = "0.159"
+oxc_ast = "0.159"
+oxc_ast_visit = "0.159"
+oxc_parser = { version = "0.159", default-features = false }
+oxc_span = "0.159"
+oxc_syntax = "0.159"
 psychoscript = { workspace = true }
 rune = { workspace = true }
 rustc-hash = { workspace = true }

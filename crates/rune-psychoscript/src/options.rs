@@ -68,6 +68,7 @@ pub struct ScriptOptions {
     pub(crate) on_log: Option<Rc<LogFn>>,
     pub(crate) text: TextStyle,
     pub(crate) weights: [f32; 4],
+    pub(crate) strict_props: bool,
 }
 
 impl Default for ScriptOptions {
@@ -85,6 +86,7 @@ impl Default for ScriptOptions {
             on_log: None,
             text: TextStyle::new(13.0, 400.0),
             weights: [400.0, 500.0, 600.0, 700.0],
+            strict_props: cfg!(debug_assertions),
         }
     }
 }
@@ -162,6 +164,14 @@ impl ScriptOptions {
     /// Receives `console.{log,warn,error}` and script error lines as they occur.
     pub fn on_log(mut self, f: impl Fn(LogLevel, &str) + 'static) -> Self {
         self.on_log = Some(Rc::new(f));
+        self
+    }
+
+    /// Whether unknown `ui.*` props throw a runtime error (`true`) or log a one-time warning (`false`).
+    ///
+    /// Defaults to `true` in debug builds and `false` in release builds.
+    pub fn strict_props(mut self, strict: bool) -> Self {
+        self.strict_props = strict;
         self
     }
 }

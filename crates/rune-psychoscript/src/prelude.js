@@ -1,12 +1,16 @@
 // Runs once in every VM before user code executes.
-// Captures JS intrinsics at bootstrap, builds global `task`, `console`, and standard JS timers
-// (`setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`), and returns helpers for
-// signals and async Promises.
+// Captures JS intrinsics at bootstrap, builds global `task`, `console`, standard JS timers
+// (`setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`), and WHATWG `AbortController` /
+// `AbortSignal`, and returns helpers for signals, disposal, and async Promises.
 return (function(host) {
   const PromiseCtor = Promise;
+  const ErrorCtor = Error;
   const TypeErrorCtor = TypeError;
   const NumberCtor = Number;
+  const StringCtor = String;
+  const isFiniteNum = Number.isFinite;
   const createObj = Object.create;
+  const defineProp = Object.defineProperty;
   // Disjoint ID namespace from host `Sched` task IDs (which start at 1) so
   // `task.cancel(setTimeout(...))` can never cancel an unrelated `task.*` handle.
   const TIMER_ID_BASE = 0x40000000;
@@ -124,7 +128,280 @@ return (function(host) {
     return makeTaskHandle(id, state);
   }
 
+  // ---- Timers (defined before AbortSignal so AbortSignal.timeout can use setTimeoutFn) ----
+
+  let nextTimerId = TIMER_ID_BASE;
+  const activeTimers = createObj(null);
+
+  function toDelaySeconds(ms) {
+    const n = ms === undefined ? 0 : +ms;
+    return n > 0 && n <= MAX_TIMER_MS ? n / 1000 : 0;
+  }
+
+  function setTimeoutFn(fn, ms, ...args) {
+    if (typeof fn !== "function") {
+      throw new TypeErrorCtor("setTimeout needs a function");
+    }
+    const delaySec = toDelaySeconds(ms);
+    const timerId = nextTimerId++;
+    const entry = { hostId: 0, cancelled: false };
+    const hid = host.delay(delaySec, function() {
+      delete activeTimers[timerId];
+      if (entry.cancelled) return;
+      runCatching(fn, args);
+    });
+    if (hid > 0) {
+      entry.hostId = hid;
+      activeTimers[timerId] = entry;
+    }
+    return timerId;
+  }
+
+  function setIntervalFn(fn, ms, ...args) {
+    if (typeof fn !== "function") {
+      throw new TypeErrorCtor("setInterval needs a function");
+    }
+    const delaySec = toDelaySeconds(ms);
+    const timerId = nextTimerId++;
+    const entry = { hostId: 0, cancelled: false };
+    function tick() {
+      entry.hostId = 0;
+      if (entry.cancelled) {
+        delete activeTimers[timerId];
+        return;
+      }
+      try {
+        runCatching(fn, args);
+      } finally {
+        if (!entry.cancelled) {
+          const hid = host.delay(delaySec, tick);
+          if (hid > 0) {
+            entry.hostId = hid;
+          } else {
+            entry.cancelled = true;
+            delete activeTimers[timerId];
+          }
+        } else {
+          delete activeTimers[timerId];
+        }
+      }
+    }
+    const hid = host.delay(delaySec, tick);
+    if (hid > 0) {
+      entry.hostId = hid;
+      activeTimers[timerId] = entry;
+    }
+    return timerId;
+  }
+
+  function clearTimerFn(id) {
+    let n;
+    try {
+      n = typeof id === "number" ? id : NumberCtor(id);
+    } catch (_) {
+      return;
+    }
+    if (!(n >= TIMER_ID_BASE)) return;
+    const entry = activeTimers[n];
+    if (!entry) return;
+    entry.cancelled = true;
+    delete activeTimers[n];
+    if (entry.hostId > 0) {
+      const hid = entry.hostId;
+      entry.hostId = 0;
+      host.cancel(hid);
+    }
+  }
+
+  // ---- Standard AbortController / AbortSignal ---------------------------------------------
+
+  function makeNamedError(name, message) {
+    const err = new ErrorCtor(message);
+    err.name = name;
+    return err;
+  }
+
+  const ABORT_TOKEN = {};
+
+  class AbortSignalCtor {
+    constructor(token) {
+      if (token !== ABORT_TOKEN) {
+        throw new TypeErrorCtor("Illegal constructor");
+      }
+    }
+
+    static abort(reason) {
+      const pair = createAbortPair();
+      pair.trigger(reason);
+      return pair.signal;
+    }
+
+    static timeout(ms) {
+      const n = NumberCtor(ms);
+      if (!isFiniteNum(n) || n < 0) {
+        throw new TypeErrorCtor("AbortSignal.timeout requires a non-negative finite number of milliseconds");
+      }
+      const pair = createAbortPair();
+      // Schedule directly on host.delay (in seconds) rather than setTimeout so large timeouts
+      // (> 2^31-1 ms) are not clamped to 0 ms.
+      host.delay(n / 1000, function() {
+        pair.trigger(makeNamedError("TimeoutError", "The operation timed out."));
+      });
+      return pair.signal;
+    }
+
+    static any(signals) {
+      if (signals === null || signals === undefined || typeof signals !== "object") {
+        throw new TypeErrorCtor("AbortSignal.any requires an iterable of AbortSignals");
+      }
+      const unique = [];
+      let alreadyAborted = null;
+      for (const s of signals) {
+        if (!(s instanceof AbortSignalCtor)) {
+          throw new TypeErrorCtor("AbortSignal.any requires AbortSignal elements");
+        }
+        if (alreadyAborted === null && s.aborted) {
+          alreadyAborted = s;
+        }
+        if (arrIndexOf(unique, s) < 0) {
+          arrPush(unique, s);
+        }
+      }
+      const pair = createAbortPair();
+      if (alreadyAborted !== null) {
+        pair.trigger(alreadyAborted.reason);
+        return pair.signal;
+      }
+      const cleanups = [];
+      function detachAll() {
+        for (let i = 0; i < cleanups.length; i++) {
+          const c = cleanups[i];
+          c.sig.removeEventListener("abort", c.fn);
+        }
+        cleanups.length = 0;
+      }
+      for (let i = 0; i < unique.length; i++) {
+        const s = unique[i];
+        const fn = function() {
+          detachAll();
+          pair.trigger(s.reason);
+        };
+        arrPush(cleanups, { sig: s, fn });
+        s.addEventListener("abort", fn, { once: true });
+      }
+      return pair.signal;
+    }
+  }
+
+  function createAbortPair() {
+    let aborted = false;
+    let reason = undefined;
+    let onabort = null;
+    const listeners = [];
+
+    const signal = new AbortSignalCtor(ABORT_TOKEN);
+
+    function findListener(fn) {
+      for (let i = 0; i < listeners.length; i++) {
+        if (listeners[i].fn === fn) return i;
+      }
+      return -1;
+    }
+
+    function trigger(r) {
+      if (aborted) return;
+      aborted = true;
+      reason = r !== undefined ? r : makeNamedError("AbortError", "The operation was aborted.");
+      const event = { type: "abort", target: signal, currentTarget: signal };
+      const snap = listeners.length > 0 ? arrSlice(listeners) : null;
+      if (typeof onabort === "function") {
+        try {
+          fnCall(onabort, signal, event);
+        } catch (err) {
+          reportTaskError(err);
+        }
+      }
+      listeners.length = 0;
+      if (snap !== null) {
+        for (let i = 0; i < snap.length; i++) {
+          const entry = snap[i];
+          if (entry.removed) continue;
+          entry.removed = true;
+          try {
+            if (typeof entry.fn === "function") {
+              fnCall(entry.fn, signal, event);
+            } else if (entry.fn && typeof entry.fn.handleEvent === "function") {
+              fnCall(entry.fn.handleEvent, entry.fn, event);
+            }
+          } catch (err) {
+            reportTaskError(err);
+          }
+        }
+      }
+    }
+
+    defineProp(signal, "aborted", {
+      enumerable: true,
+      configurable: true,
+      get() { return aborted; },
+    });
+    defineProp(signal, "reason", {
+      enumerable: true,
+      configurable: true,
+      get() { return reason; },
+    });
+    defineProp(signal, "onabort", {
+      enumerable: true,
+      configurable: true,
+      get() { return onabort; },
+      set(fn) { onabort = typeof fn === "function" ? fn : null; },
+    });
+    signal.addEventListener = function(type, fn, opts) {
+      if (aborted || type !== "abort") return;
+      if (typeof fn !== "function" && !(fn && typeof fn === "object" && typeof fn.handleEvent === "function")) {
+        return;
+      }
+      if (findListener(fn) >= 0) return;
+      const once = !!(opts && typeof opts === "object" && opts.once);
+      const entry = { fn, once, removed: false };
+      arrPush(listeners, entry);
+    };
+    signal.removeEventListener = function(type, fn) {
+      if (type !== "abort") return;
+      const idx = findListener(fn);
+      if (idx >= 0) {
+        listeners[idx].removed = true;
+        arrSplice(listeners, idx, 1);
+      }
+    };
+    signal.throwIfAborted = function() {
+      if (aborted) throw reason;
+    };
+
+    return { signal, trigger };
+  }
+
+  class AbortControllerCtor {
+    constructor() {
+      const pair = createAbortPair();
+      defineProp(this, "signal", {
+        enumerable: true,
+        configurable: true,
+        get() { return pair.signal; },
+      });
+      this.abort = function(reason) {
+        pair.trigger(reason);
+      };
+    }
+  }
+
+  // Per-VM disposal controller aborted by the host on hot reload or VM teardown.
+  const disposePair = createAbortPair();
+
   const task = {
+    get signal() {
+      return disposePair.signal;
+    },
     spawn(fn, ...args) {
       if (typeof fn !== "function") {
         throw new TypeErrorCtor("task.spawn needs a function");
@@ -307,89 +584,6 @@ return (function(host) {
     };
   }
 
-  let nextTimerId = TIMER_ID_BASE;
-  const activeTimers = createObj(null);
-
-  function toDelaySeconds(ms) {
-    const n = ms === undefined ? 0 : +ms;
-    return n > 0 && n <= MAX_TIMER_MS ? n / 1000 : 0;
-  }
-
-  function setTimeoutFn(fn, ms, ...args) {
-    if (typeof fn !== "function") {
-      throw new TypeErrorCtor("setTimeout needs a function");
-    }
-    const delaySec = toDelaySeconds(ms);
-    const timerId = nextTimerId++;
-    const entry = { hostId: 0, cancelled: false };
-    const hid = host.delay(delaySec, function() {
-      delete activeTimers[timerId];
-      if (entry.cancelled) return;
-      runCatching(fn, args);
-    });
-    if (hid > 0) {
-      entry.hostId = hid;
-      activeTimers[timerId] = entry;
-    }
-    return timerId;
-  }
-
-  function setIntervalFn(fn, ms, ...args) {
-    if (typeof fn !== "function") {
-      throw new TypeErrorCtor("setInterval needs a function");
-    }
-    const delaySec = toDelaySeconds(ms);
-    const timerId = nextTimerId++;
-    const entry = { hostId: 0, cancelled: false };
-    function tick() {
-      entry.hostId = 0;
-      if (entry.cancelled) {
-        delete activeTimers[timerId];
-        return;
-      }
-      try {
-        runCatching(fn, args);
-      } finally {
-        if (!entry.cancelled) {
-          const hid = host.delay(delaySec, tick);
-          if (hid > 0) {
-            entry.hostId = hid;
-          } else {
-            entry.cancelled = true;
-            delete activeTimers[timerId];
-          }
-        } else {
-          delete activeTimers[timerId];
-        }
-      }
-    }
-    const hid = host.delay(delaySec, tick);
-    if (hid > 0) {
-      entry.hostId = hid;
-      activeTimers[timerId] = entry;
-    }
-    return timerId;
-  }
-
-  function clearTimerFn(id) {
-    let n;
-    try {
-      n = typeof id === "number" ? id : NumberCtor(id);
-    } catch (_) {
-      return;
-    }
-    if (!(n >= TIMER_ID_BASE)) return;
-    const entry = activeTimers[n];
-    if (!entry) return;
-    entry.cancelled = true;
-    delete activeTimers[n];
-    if (entry.hostId > 0) {
-      const hid = entry.hostId;
-      entry.hostId = 0;
-      host.cancel(hid);
-    }
-  }
-
   const consoleObj = {
     debug(...args) { host.log(0, args); },
     log(...args) { host.log(0, args); },
@@ -405,6 +599,14 @@ return (function(host) {
     clearTimeout: clearTimerFn,
     setInterval: setIntervalFn,
     clearInterval: clearTimerFn,
+    AbortController: AbortControllerCtor,
+    AbortSignal: AbortSignalCtor,
+    disposeSignal: disposePair.signal,
+    abortDispose(reason) {
+      disposePair.trigger(
+        reason !== undefined ? makeNamedError("AbortError", StringCtor(reason)) : undefined
+      );
+    },
     signal() { return makeSignal(false); },
     scriptSignal() { return makeSignal(true).signal; },
     asyncFn: makeAsync,
