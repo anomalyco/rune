@@ -117,3 +117,25 @@ fn every_direction_draws_smooth_edges_that_reach_their_nodes() {
         }
     }
 }
+
+#[test]
+fn lr_single_incoming_arrows_center_vertically_on_target_nodes() {
+    let paint = DiagramStyle::neutral(true);
+    let src = "flowchart LR\n  subgraph S1[\"Backend\"]\n    D[diff] --> I[core]\n    I --> O[ops]\n    O --> M[tools]\n  end\n  subgraph S2[\"Admin\"]\n    E[drawer]\n    R[models]\n  end\n  I --> E\n  I --> R";
+    let Some(crate::Parsed { diagram: crate::Diagram::Flowchart(f), .. }) = crate::parse(src) else { panic!() };
+    let c = crate::graph::flowchart::draw_canvas(&f, &paint, Some((crate::Hover::Edges, paint.text))).expect("draws");
+    let tips: Vec<[f32; 2]> = c.ops.iter().filter_map(|op| match op {
+        Op::Fill(p, col) if *col == paint.line && p.len() == 3 => Some(p[0]),
+        _ => None,
+    }).collect();
+    assert_eq!(tips.len(), 5, "one arrowhead per edge");
+    // Every target node receives a single arrow, so every arrowhead tip should land at the
+    // vertical centre of the node it touches instead of its top or bottom corner.
+    for tip in tips {
+        let region = c.regions.iter().find(|r| (0..r.len()).any(|k| seg_dist(tip, r[k], r[(k + 1) % r.len()]) < 1.0)).expect("tip touches a node");
+        let min_y = region.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+        let max_y = region.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+        let mid_y = (min_y + max_y) / 2.0;
+        assert!((tip[1] - mid_y).abs() < 0.5, "arrow tip {tip:?} off vertical centre {mid_y} of [{min_y}..{max_y}]");
+    }
+}

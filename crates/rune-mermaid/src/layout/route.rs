@@ -216,8 +216,8 @@ impl<'a> Ctx<'a> {
             let (a, b) = (anchors[0], anchors[n - 1]);
             // `dir_start` in layout axes is `[0, -s0]`, `dir_end` is `[0, s1]`.
             let side = |dy: f32| if dy > 0.0 { -1 } else { 1 };
-            ends.push((from, side(-s0), a[0], b[0], i, 0));
-            ends.push((to, side(s1), b[0], a[0], i, 1));
+            ends.push((from, side(-s0), a[0], anchors[1][0], i, 0));
+            ends.push((to, side(s1), b[0], anchors[n - 2][0], i, 1));
             *slot = Some((anchors, at));
         }
         ends.sort_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)));
@@ -249,8 +249,8 @@ impl<'a> Ctx<'a> {
         self.screen(self.sizes[v])
     }
 
-    /// Where an edge may touch node `v`: within this far of its centre across the rank axis.
-    fn port_reach(&self, v: usize) -> f32 {
+    /// How far along `v`'s side its shape stays flat/usable for ports.
+    fn shape_reach(&self, v: usize) -> f32 {
         let half = self.size(v)[0] / 2.0;
         let flat = match self.shapes[v] {
             NodeShape::Cylinder | NodeShape::LinedCylinder => !self.across,
@@ -266,6 +266,17 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Where a single edge may touch node `v`: within this far of its centre across the rank
+    /// axis. In left-to-right / right-to-left layouts, regular nodes keep single arrows vertically
+    /// centred on their left/right sides instead of sliding them into the top or bottom corners;
+    /// multiple edges on one side still spread symmetrically via [`Ctx::fan_reach`].
+    fn port_reach(&self, v: usize) -> f32 {
+        if self.across && v < self.sizes.len() - self.stops.len() {
+            return 0.0;
+        }
+        self.shape_reach(v)
+    }
+
     /// How far from its centre fanned ends may spread across `v`: on a flat side, nearly to its
     /// corners.
     fn fan_reach(&self, v: usize) -> f32 {
@@ -273,7 +284,7 @@ impl<'a> Ctx<'a> {
             NodeShape::Cylinder | NodeShape::LinedCylinder => !self.across,
             s => s.flat(),
         };
-        let reach = self.port_reach(v);
+        let reach = self.shape_reach(v);
         if flat { reach.max(self.size(v)[0] / 2.0 - 6.0) } else { reach }
     }
 
@@ -478,11 +489,14 @@ impl<'a> Ctx<'a> {
                 }
             }
         } else {
-            // Each end on its own: the port nearest straight at its neighbour that stays clear.
+            // Each end on its own: the port nearest its target (centre when `port_reach == 0`,
+            // else straight toward its neighbour) that stays clear.
             let near = |v: usize, toward: [f32; 2], s: f32, first: bool| {
-                let (c, r) = (self.centers[v][0], self.port_reach(v));
-                let mut xs: Vec<f32> = (0..=8).map(|k| c - r + 2.0 * r * k as f32 / 8.0).chain([toward[0].clamp(c - r, c + r)]).collect();
-                xs.sort_by(|a, b| (a - toward[0]).abs().total_cmp(&(b - toward[0]).abs()));
+                let c = self.centers[v][0];
+                let r = self.port_reach(v);
+                let (span, aim) = if r > 0.0 { (r, toward[0]) } else { (self.shape_reach(v), c) };
+                let mut xs: Vec<f32> = (0..=8).map(|k| c - span + 2.0 * span * k as f32 / 8.0).chain([aim.clamp(c - span, c + span)]).collect();
+                xs.sort_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()));
                 if let Some(x) = slot[usize::from(!first)] {
                     xs.insert(0, x);
                 }

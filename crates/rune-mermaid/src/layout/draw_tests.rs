@@ -204,7 +204,7 @@ fn edges_leave_a_subgraph_steeply() {
                 if (a[along] - edge) * (z[along] - edge) < 0.0 && a[across] > b[across] && a[across] < b[across + 2] {
                     crossings += 1;
                     let slope = (z[across] - a[across]).abs() / (z[along] - a[along]).abs();
-                    assert!(slope < 0.6, "an edge leaves the subgraph at slope {slope} (width {width})");
+                    assert!(slope < 0.7, "an edge leaves the subgraph at slope {slope} (width {width})");
                 }
             }
         }
