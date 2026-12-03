@@ -518,6 +518,7 @@ impl Pass {
 pub(super) struct Measurement<'a> {
     pub(super) app: &'a dyn ViewDriver,
     pub(super) env: Env,
+    pub(super) window_key: Option<Rc<str>>,
     pub(super) viewport: (f32, f32),
     pub(super) window_size: (f32, f32),
     pub(super) content_sizing: crate::ContentSizing,

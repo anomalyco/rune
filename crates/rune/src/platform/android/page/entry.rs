@@ -341,6 +341,7 @@ impl<S: 'static> TypedPage<S> {
             }
         };
         let core = rt.core_mut();
+        core.set_window_key(Some(&self.key));
         core.transparent = self.transparent;
         core.set_touch_controls(true);
         core.set_os_drag(false);

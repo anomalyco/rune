@@ -137,7 +137,7 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
             app.spec.size = (w as f32 / scale, h as f32 / scale);
         }
         if args.html.is_some() {
-            return crate::tooling::html::export(app, &args).map_err(StartError::Window);
+            return crate::tooling::html::export(app, &key, &args).map_err(StartError::Window);
         }
         if args.list_scenes {
             for (n, _) in app.spec.scenes { println!("{n}"); }

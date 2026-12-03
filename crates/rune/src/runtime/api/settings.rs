@@ -4,6 +4,28 @@ use super::*;
 
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
+    /// The key of the window hosting this runtime, matching [`Cx::window_key`] and
+    /// [`Tx::window_key`]. Returns `None` for a standalone headless `Runtime` unless set with
+    /// [`Self::set_window_key`].
+    #[inline(always)]
+    pub fn window_key(&self) -> Option<&str> { self.core().window_key() }
+
+    /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report in headless tests, marking the
+    /// view and its memos dirty when it changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(cx.window_key().unwrap_or("none"))
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("panel-1"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("panel-1").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn set_window_key(&mut self, key: Option<&str>) { self.core_mut().set_window_key(key); }
+
     #[inline(always)]
     pub fn set_system_dark(&mut self, dark: bool) { self.core_mut().set_system_dark(dark); }
 

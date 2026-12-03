@@ -84,6 +84,7 @@ impl PrimaryPointer {
 #[derive(Clone)]
 pub(crate) struct CxCore {
     pub(super) env: Env,
+    pub(super) window_key: Option<Rc<str>>,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
@@ -167,6 +168,7 @@ impl CxCore {
     }
 
     pub(crate) fn clear_chrome(&mut self) {
+        self.window_key = None;
         self.wm_state = crate::WindowManagerState::default();
         self.titlebar_inset = 0.0;
         self.chrome = crate::ChromeInsets::default();
@@ -177,6 +179,7 @@ impl CxCore {
         self.renderer_kind = crate::RendererKind::Gpu;
     }
 
+    pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
     pub(crate) fn env(&self) -> Env { self.env }
     pub(crate) fn system_dark(&self) -> bool { self.env.system_dark }
     pub(crate) fn titlebar_inset(&self) -> f32 { self.titlebar_inset }

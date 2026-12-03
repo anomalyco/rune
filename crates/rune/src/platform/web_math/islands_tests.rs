@@ -248,3 +248,73 @@ fn island_registry_guards_duplicates_frees_on_unmount_and_exits_when_last_leaves
     assert!(reg.register(3, "board").is_ok());
     assert!(!reg.should_exit_loop());
 }
+
+#[test]
+fn shared_web_island_exposes_canvas_id_as_window_key() {
+    #[derive(Default)]
+    struct KeyState {
+        press_key: Option<String>,
+        focus_key: Option<String>,
+    }
+
+    fn view(_s: &KeyState, cx: &mut Cx<KeyState>) -> El {
+        let key = cx.window_key().unwrap_or("none").to_owned();
+        el().key(format!("island-{key}"))
+            .w(120.0)
+            .h(40.0)
+            .on_press_tx(|s: &mut KeyState, tx: &mut crate::Tx| {
+                s.press_key = tx.window_key().map(str::to_owned);
+            })
+    }
+
+    let spec = AppSpec::new("Web", (200.0, 80.0), KeyState::default, view);
+    let app = App::new(spec);
+    let wake: crate::Waker = Arc::new(|| {});
+    let (mut rt, shared, _, _, spec_fonts) = crate::platform::web_math::start_web_runtime(
+        app,
+        (200.0, 80.0),
+        Env::new(false, 1.0),
+        wake.clone(),
+        wake.clone(),
+    );
+    rt.core_mut().set_window_key(Some("main"));
+    let defaults = SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+    };
+    let mut primary = SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    let island = WebIsland::new("board", view)
+        .size((200.0, 80.0))
+        .on_focus(|s: &mut KeyState, _focused, tx| {
+            s.focus_key = tx.window_key().map(str::to_owned);
+        });
+    let mut sibling = primary.spawn_sibling(&island, (200.0, 80.0), Env::new(false, 1.0), wake);
+
+    assert_eq!(primary.rt().window_key(), Some("main"));
+    assert_eq!(sibling.rt().window_key(), Some("board"));
+
+    primary.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    sibling.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    assert!(primary.rt().find("island-main").is_some());
+    assert!(sibling.rt().find("island-board").is_some());
+
+    let (x, y) = sibling.rt().find("island-board").unwrap();
+    sibling.with_driver(&mut |core, app| {
+        core.pointer_down(app, x, y);
+        core.pointer_up(app, x, y);
+        core.window_focus(app, true);
+        core.frame(app, 1.0 / 60.0);
+    });
+    assert_eq!(sibling.state.state.borrow().press_key.as_deref(), Some("board"));
+    assert_eq!(sibling.state.state.borrow().focus_key.as_deref(), Some("board"));
+}

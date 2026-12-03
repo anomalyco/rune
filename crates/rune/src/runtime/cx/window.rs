@@ -2,6 +2,31 @@
 use super::*;
 
 impl<S> Cx<S> {
+    /// The key of the window this view is building for: the key passed to
+    /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
+    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
+    /// (matching [`WindowHandle::key`](crate::WindowHandle::key) and
+    /// [`FrameEncoded::window`](crate::FrameEncoded::window)), or the `canvas_id` of a shared
+    /// [`WebIsland`](crate::WebIsland).
+    ///
+    /// Returns `None` for native overlays, staged playground subviews, and standalone headless
+    /// [`Runtime`](crate::Runtime)s unless set with
+    /// [`Runtime::set_window_key`](crate::Runtime::set_window_key). Handlers and window hooks
+    /// (`on_key`, `on_close_request`, `poll`, etc.) read the same key from
+    /// [`Tx::window_key`](crate::Tx::window_key).
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(cx.window_key().unwrap_or("unbound")).w(100.0).h(20.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("panel-2"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("panel-2").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn window_key(&self) -> Option<&str> { self.core.window_key() }
     /// The window's content size in view points `(width, height)` that this commit lays out into
     /// (the headless viewport in headless runs, the stage size in an open playground, or the
     /// browser layout viewport in `App::web_document`, divided by [`Self::zoom`]).

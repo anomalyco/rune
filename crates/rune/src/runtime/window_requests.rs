@@ -66,6 +66,8 @@ pub(crate) struct HostState {
     pub(crate) window_resting: bool,
     /// A frame change for the window (`Tx::resize_window`), with its spring resolved.
     pub(crate) window_frame: Option<crate::window::frame::FrameRequest>,
+    /// Key of the window hosting this runtime (`Cx::window_key`, `Tx::window_key`).
+    pub(in crate::runtime) window_key: Option<Rc<str>>,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
     pub(crate) window_title: Title,
     /// Per-window native color scheme requested via `Tx::set_color_scheme`, taken by the host.
@@ -239,6 +241,7 @@ impl HostState {
             window_focused: None,
             window_resting: false,
             window_frame: None,
+            window_key: None,
             window_title: Default::default(),
             window_color_scheme: None,
             window_backdrop_request: None,

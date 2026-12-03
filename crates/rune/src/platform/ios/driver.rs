@@ -272,6 +272,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
         {
             let rt = host.runtime_mut();
+            rt.set_window_key(Some(self.handle.key()));
             rt.set_live_visible(true);
             rt.window_focus(true);
         }

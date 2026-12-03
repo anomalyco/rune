@@ -248,6 +248,7 @@ impl Host {
             let rt = runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
             (spec, rt, shared)
         };
+        rt.core_mut().set_window_key(Some(&key));
         rt.core_mut().set_resize_edges_config(resize_edges, options.borderless);
         rt.core_mut().set_trackpad_momentum(crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
         if let Some(attach) = attach_playground { attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true); }
