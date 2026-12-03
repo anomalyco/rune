@@ -13,6 +13,8 @@
 mod devices;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod linux_sources;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 mod ring;
@@ -629,6 +631,8 @@ fn unpack_level(bits: u64) -> Level {
     Level::new(f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32))
 }
 
+#[cfg(test)]
+mod linux_tests;
 #[cfg(test)]
 mod ring_tests;
 #[cfg(test)]
