@@ -64,6 +64,20 @@ impl AnyWindowSpec {
         Self(Box::new(ErasedShared { spec, shared_state, handle }))
     }
 
+    /// Extracts the typed `(SharedWindowSpec<S>, WindowHandle)` when this spec is a shared
+    /// secondary window for state `S`, returning `Err(self)` otherwise.
+    pub(crate) fn into_shared_spec<S: 'static>(
+        self,
+    ) -> Result<(super::SharedWindowSpec<S>, crate::WindowHandle), Self> {
+        match self.0.into_shared_any() {
+            Ok(boxed) => match boxed.downcast::<(super::SharedWindowSpec<S>, crate::WindowHandle)>() {
+                Ok(pair) => Ok(*pair),
+                Err(_) => unreachable!("App<S>::windows only holds SharedWindowSpec<S> for its own S"),
+            },
+            Err(erased) => Err(Self(erased)),
+        }
+    }
+
     pub(crate) fn resolve_args(&mut self, inherited: crate::tooling::Args) -> crate::tooling::Args { self.0.resolve_args(inherited) }
 
     /// Render this window headless; `scale` converts a physical size option to points.
@@ -115,6 +129,7 @@ impl<S: 'static> From<WindowSpec<S>> for AnyWindowSpec {
 trait ErasedWindow {
     fn key(&self) -> &str;
     fn is_shared(&self) -> bool { false }
+    fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>>;
     fn take_windows(&mut self) -> Vec<AnyWindowSpec>;
     fn resolve_args(&mut self, inherited: crate::tooling::Args) -> crate::tooling::Args;
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError>;
@@ -148,6 +163,7 @@ struct Erased<S: 'static> {
 
 impl<S: 'static> ErasedWindow for Erased<S> {
     fn key(&self) -> &str { &self.spec.key }
+    fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { std::mem::take(&mut self.spec.app.windows) }
     fn resolve_args(&mut self, inherited: crate::tooling::Args) -> crate::tooling::Args { self.spec.app.resolve_args(inherited) }
     // A trait object's methods are all linked with it: without the `tooling` feature these
@@ -218,6 +234,10 @@ struct ErasedShared<S: 'static> {
 impl<S: 'static> ErasedWindow for ErasedShared<S> {
     fn key(&self) -> &str { &self.spec.key }
     fn is_shared(&self) -> bool { true }
+    fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> {
+        let ErasedShared { spec, handle, .. } = *self;
+        Ok(Box::new((spec, handle)))
+    }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
     fn resolve_args(&mut self, inherited: crate::tooling::Args) -> crate::tooling::Args { inherited }
     #[cfg(not(any(feature = "tooling", debug_assertions)))]

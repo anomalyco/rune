@@ -70,6 +70,7 @@ impl<S: 'static> Runtime<S> {
     pub fn set_live_visible(&mut self, visible: bool) {
         let (core, mut app) = self.split_mut();
         core.set_live_visible(&mut app, visible);
+        self.drain_headless_shared_windows();
     }
 
     #[inline(always)]

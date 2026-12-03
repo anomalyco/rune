@@ -110,6 +110,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     #[allow(clippy::type_complexity)]
     pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &super::PanicReport, &mut Tx)>>,
     pub(crate) playground: Option<Box<crate::playground::Live<S>>>,
+    pub(crate) shared_windows: Option<Box<super::shared_state::HeadlessSharedState<S>>>,
 }
 
 impl<S: 'static> RuntimeHooks<S> {
@@ -129,6 +130,7 @@ impl<S: 'static> RuntimeHooks<S> {
             panic_fallback: None,
             on_panic: None,
             playground: None,
+            shared_windows: None,
         }
     }
 }
@@ -381,6 +383,9 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn notify_state_changed(&mut self) {
         if let Some(flag) = self.state_mutated.as_deref_mut() {
             *flag = true;
+        }
+        if let Some(shared) = self.hooks.shared_windows.as_deref_mut() {
+            shared.note_mutated();
         }
     }
 }
