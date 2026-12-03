@@ -1,7 +1,9 @@
-//! Live rect & scroll-offset registry for [`SortableList`](super::SortableList).
+//! Live rect, scroll-offset, and floating ghost offset registry for
+//! [`SortableList`](super::SortableList).
 //!
-//! Uses [`El::drawn_rect_into`] and [`El::chain_scroll_offset`] so measured item/header/body
-//! rects and viewport scroll position stay current on every frame with zero extra view rebuilds.
+//! Uses [`El::drawn_rect_into`], [`El::chain_scroll_offset`], and [`El::live_offset`] so measured
+//! item/header/body rects, viewport scroll position, and the floating drag ghost stay current on
+//! every frame with zero extra view rebuilds.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -33,8 +35,12 @@ pub(crate) struct MeasuredGroup {
 /// Shared live measurement handles for one [`SortableList`](super::SortableList).
 pub(crate) struct SortableMeasure {
     viewport_rect: Live<[f32; 4]>,
+    host_rect: Live<[f32; 4]>,
+    ghost_offset: Live<[f32; 2]>,
     scroll_pos: Cell<ScrollPos>,
+    painted_scroll: Cell<[f32; 2]>,
     has_viewport: Cell<bool>,
+    host_is_scrolled: Cell<bool>,
     groups: RefCell<Vec<MeasuredGroup>>,
 }
 
@@ -55,8 +61,12 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
             .or_insert_with(|| {
                 Rc::new(SortableMeasure {
                     viewport_rect: Live::new([0.0; 4]),
+                    host_rect: Live::new([0.0; 4]),
+                    ghost_offset: Live::new([0.0; 2]),
                     scroll_pos: Cell::new(ScrollPos::default()),
+                    painted_scroll: Cell::new([0.0; 2]),
                     has_viewport: Cell::new(false),
+                    host_is_scrolled: Cell::new(false),
                     groups: RefCell::new(Vec::new()),
                 })
             })
@@ -79,10 +89,50 @@ pub(crate) fn watch_scroll_inner(scroll: El, m: &Rc<SortableMeasure>) -> El {
     m.has_viewport.set(true);
     let rect = m.viewport_rect.clone();
     let shared = m.clone();
-    scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| shared.scroll_pos.set(at))
+    scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| {
+        shared.scroll_pos.set(at);
+        shared.painted_scroll.set(at.offset);
+    })
 }
 
 impl SortableMeasure {
+    /// Live drawn rect handle for the ghost's containing element.
+    pub(crate) fn host_rect(&self) -> &Live<[f32; 4]> {
+        &self.host_rect
+    }
+
+    /// Live parent-space `[x, y]` offset handle bound to the floating drag ghost.
+    pub(crate) fn ghost_offset(&self) -> &Live<[f32; 2]> {
+        &self.ghost_offset
+    }
+
+    /// Records whether the ghost's parent element moves with the enclosing scroll container
+    /// (`true` when using an external [`watch_scroll_viewport`], `false` for built-in scrollable
+    /// lists where the ghost sits outside the scroll clip).
+    pub(crate) fn set_host_is_scrolled(&self, scrolled: bool) {
+        self.host_is_scrolled.set(scrolled);
+    }
+
+    /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position, keeping
+    /// the floating ghost glued to the pointer even during same-frame auto-scroll steps.
+    pub(crate) fn update_ghost_offset(&self, ghost_window_pos: Option<[f32; 2]>) {
+        let Some([gx, gy]) = ghost_window_pos else {
+            return;
+        };
+        if !gx.is_finite() || !gy.is_finite() {
+            return;
+        }
+        let host = self.host_rect.get();
+        let (adj_x, adj_y) = if self.host_is_scrolled.get() {
+            let cur = self.scroll_pos.get().offset;
+            let painted = self.painted_scroll.get();
+            (cur[0] - painted[0], cur[1] - painted[1])
+        } else {
+            (0.0, 0.0)
+        };
+        self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
+    }
+
     /// Replaces the tracked group/item handles for the current view build, seeding each new
     /// `Live<[f32; 4]>` with the previous rect for that key so already-measured rects stay valid
     /// immediately before the next paint completes.
@@ -126,6 +176,21 @@ impl SortableMeasure {
         let mut pos = self.scroll_pos.get();
         pos.offset[1] = y;
         self.scroll_pos.set(pos);
+    }
+
+    /// Updates the cached horizontal scroll offset immediately after an auto-scroll step, before
+    /// the next paint's `on_scroll_offset` arrives.
+    pub(crate) fn set_scroll_x(&self, x: f32) {
+        let mut pos = self.scroll_pos.get();
+        pos.offset[0] = x;
+        self.scroll_pos.set(pos);
+    }
+
+    /// Current horizontal `(scroll_offset, max_scroll)` for an enclosing `scroll_x` / `scroll_xy`
+    /// container.
+    pub(crate) fn scroll_x_bounds(&self) -> (f32, f32) {
+        let pos = self.scroll_pos.get();
+        (pos.offset[0], pos.max[0])
     }
 
     /// Reads a plain-data [`SortableLayout`] snapshot from the live rect handles.

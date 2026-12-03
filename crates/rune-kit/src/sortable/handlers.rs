@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use rune::{Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx};
 
+use super::auto_scroll::{can_auto_scroll, can_auto_scroll_axis, compute_auto_scroll_axis};
 use super::layout::{KeyboardStep, SortableLayout, can_step_from};
-use super::list::{group_key, item_key};
+use super::list::{SortableDragPresentation, group_key, item_key};
 use super::machine::{
     SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove, SortableReveal,
     SortableState,
@@ -25,6 +26,7 @@ pub(crate) struct ItemBindCtx<'a, S: 'static> {
     pub held: bool,
     pub is_kbd_lifted: bool,
     pub keyboard_mode: SortableKeyboardMode,
+    pub presentation: SortableDragPresentation,
     pub access: &'a StateAccess<S>,
     pub on_move: &'a Option<MoveHandler<S>>,
     pub measure: &'a Rc<SortableMeasure>,
@@ -57,7 +59,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, ctx: ItemBindCtx<'_, 
         });
     }
 
-    // Pointer drag handler (mixed-height midpoints + edge auto-scroll).
+    // Pointer drag handler (mixed-height midpoints + display-frame-paced edge auto-scroll).
     {
         let acc = ctx.access.clone();
         let on_move = ctx.on_move.clone();
@@ -68,10 +70,11 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, ctx: ItemBindCtx<'_, 
         let iid = ctx.item_id.clone();
         let ilabel = ctx.item_label.clone();
         let index = ctx.index;
+        let presentation = ctx.presentation;
 
         slot = slot.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
             let layout = meas.snapshot();
-            let (effects, visual_changed) = match d.phase {
+            let (effects, visual_changed, animate_move) = match d.phase {
                 Phase::Down => {
                     let was_held = acc(s).is_held();
                     let fx = acc(s).step(
@@ -85,27 +88,83 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, ctx: ItemBindCtx<'_, 
                         },
                         &layout,
                     );
-                    (fx, !was_held)
+                    (fx, !was_held, false)
                 }
                 Phase::Move => {
                     let st = acc(s);
                     let prev_active = st.is_active();
                     let prev_target = st.target().cloned();
-                    let dt_secs = if tx.drag_repeat() {
-                        st.auto_scroll_config().interval.as_secs_f32()
+                    let point = d.window_point();
+                    let (scroll_x, max_scroll_x) = meas.scroll_x_bounds();
+                    let outside_x = st.is_outside_cancel_x(point[0]);
+                    let in_v_edge = layout.viewport_rect.is_some_and(|vr| {
+                        can_auto_scroll(
+                            st.auto_scroll_config(),
+                            point[1],
+                            vr,
+                            layout.scroll_offset,
+                            layout.max_scroll,
+                        )
+                    });
+                    let in_h_edge = layout.viewport_rect.is_some_and(|vr| {
+                        can_auto_scroll_axis(
+                            st.auto_scroll_config(),
+                            point[0],
+                            vr[0],
+                            vr[2],
+                            scroll_x,
+                            max_scroll_x,
+                        )
+                    });
+                    let in_edge = !outside_x && (in_v_edge || in_h_edge);
+                    let dt_secs = if prev_active && in_edge {
+                        st.step_auto_scroll_clock(tx.clock(), true)
                     } else {
-                        1.0 / 60.0
+                        let _ = st.step_auto_scroll_clock(tx.clock(), false);
+                        0.0
                     };
                     let fx = st.step(
                         SortableEvent::PointerMove {
-                            point: d.window_point(),
+                            point,
                             dt_secs,
                             repeat: tx.drag_repeat(),
                         },
                         &layout,
                     );
-                    let changed = prev_active != st.is_active() || prev_target.as_ref() != st.target();
-                    (fx, changed)
+                    if !prev_active && st.is_active() && in_edge {
+                        let _ = st.step_auto_scroll_clock(tx.clock(), true);
+                    }
+                    if st.is_active()
+                        && !outside_x
+                        && in_h_edge
+                        && let (Some(sk), Some(vr)) = (&sk, layout.viewport_rect)
+                    {
+                        if dt_secs > 0.0 {
+                            if let Some(x_step) = compute_auto_scroll_axis(
+                                st.auto_scroll_config(),
+                                point[0],
+                                vr[0],
+                                vr[2],
+                                scroll_x,
+                                max_scroll_x,
+                                dt_secs,
+                            ) {
+                                meas.set_scroll_x(x_step.next_offset);
+                                tx.scroll_to_x(sk.clone(), x_step.next_offset);
+                                tx.drag_repeat_after(x_step.repeat_after);
+                            }
+                        } else {
+                            tx.drag_repeat_after(st.auto_scroll_config().interval);
+                        }
+                    }
+
+                    let is_lift = matches!(presentation, SortableDragPresentation::Lift);
+                    let changed = if is_lift {
+                        prev_active || st.is_active()
+                    } else {
+                        prev_active != st.is_active() || prev_target.as_ref() != st.target()
+                    };
+                    (fx, changed, is_lift && st.is_active())
                 }
                 Phase::Up => {
                     let st = acc(s);
@@ -120,13 +179,18 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, ctx: ItemBindCtx<'_, 
                         );
                     }
                     let fx = st.step(SortableEvent::PointerUp { cancelled: d.cancelled() }, &layout);
-                    (fx, true)
+                    (fx, true, false)
                 }
             };
-            if !visual_changed {
+            if animate_move {
+                tx.animated();
+            } else if !visual_changed {
                 tx.live_only();
             }
             apply_effects(s, effects, &on_move, &meas, &lk, &sk, tx);
+            if matches!(presentation, SortableDragPresentation::Ghost { .. }) {
+                meas.update_ghost_offset(acc(s).ghost_position());
+            }
         });
     }
 
@@ -304,7 +368,7 @@ fn apply_effects<S: 'static>(
             SortableEffect::ScrollTo(y) => {
                 if let Some(sk) = scroll_key {
                     measure.set_scroll_y(y);
-                    tx.scroll_to_instant(sk.clone(), 0.0, y);
+                    tx.scroll_to_y(sk.clone(), y);
                 }
             }
             SortableEffect::DragRepeatAfter(delay) => {

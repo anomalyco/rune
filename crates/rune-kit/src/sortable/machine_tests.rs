@@ -431,3 +431,141 @@ fn lost_release_observation_recovers_back_to_idle() {
     state.step(SortableEvent::ObservePointer { point: [10.0, 60.0] }, &layout);
     assert_eq!(state.phase(), &SortablePhase::Idle);
 }
+
+#[test]
+fn frame_paced_auto_scroll_zero_at_dt_zero_proportional_to_dt_and_horizontal() {
+    let cfg = AutoScrollConfig::new().edge_zone(40.0).min_speed(60.0).max_speed(600.0);
+    assert_eq!(cfg.interval, Duration::ZERO, "default auto-scroll is display-frame paced");
+
+    let vp = [10.0, 100.0, 200.0, 200.0];
+    // Zero, negative, and NaN dt never scroll.
+    assert_eq!(compute_auto_scroll(&cfg, 300.0, vp, 50.0, 300.0, 0.0), None);
+    assert_eq!(compute_auto_scroll(&cfg, 300.0, vp, 50.0, 300.0, -0.016), None);
+    assert_eq!(compute_auto_scroll(&cfg, 300.0, vp, 50.0, 300.0, f32::NAN), None);
+    assert!(can_auto_scroll(&cfg, 300.0, vp, 50.0, 300.0));
+    assert!(!can_auto_scroll(&cfg, 300.0, vp, 300.0, 300.0));
+
+    // Displacement is strictly proportional to dt across 60 Hz, 120 Hz, and 240 Hz frames.
+    let s60 = compute_auto_scroll(&cfg, 300.0, vp, 50.0, 300.0, 1.0 / 60.0).unwrap();
+    let s120 = compute_auto_scroll(&cfg, 300.0, vp, 50.0, 300.0, 1.0 / 120.0).unwrap();
+    let s240 = compute_auto_scroll(&cfg, 300.0, vp, 50.0, 300.0, 1.0 / 240.0).unwrap();
+    let d60 = s60.next_offset - 50.0;
+    let d120 = s120.next_offset - 50.0;
+    let d240 = s240.next_offset - 50.0;
+    assert!((d60 - 2.0 * d120).abs() < 1e-4, "60Hz step should be 2x 120Hz step: {d60} vs {d120}");
+    assert!((d120 - 2.0 * d240).abs() < 1e-4, "120Hz step should be 2x 240Hz step: {d120} vs {d240}");
+    assert_eq!(s120.repeat_after, Duration::ZERO);
+
+    // Horizontal axis scrolls left/right and stops at bounds.
+    let right = compute_auto_scroll_axis(&cfg, 210.0, 10.0, 200.0, 20.0, 150.0, 1.0 / 120.0).unwrap();
+    assert!(right.velocity > 0.0 && right.next_offset > 20.0);
+    let left = compute_auto_scroll_axis(&cfg, 10.0, 10.0, 200.0, 20.0, 150.0, 1.0 / 120.0).unwrap();
+    assert!(left.velocity < 0.0 && left.next_offset < 20.0);
+    assert_eq!(compute_auto_scroll_axis(&cfg, 10.0, 10.0, 200.0, 0.0, 150.0, 1.0 / 120.0), None);
+    assert_eq!(compute_auto_scroll_axis(&cfg, 210.0, 10.0, 200.0, 150.0, 150.0, 1.0 / 120.0), None);
+
+    // Clock integration: entry yields dt == 0, same-frame duplicates yield dt == 0, next frame
+    // yields exact elapsed dt, hitch clamps to MAX_AUTO_SCROLL_DT, leaving resets cleanly.
+    let mut state = SortableState::new().auto_scroll(cfg);
+    assert_eq!(state.step_auto_scroll_clock(1.0, true), 0.0, "entry frame scrolls 0");
+    assert_eq!(state.step_auto_scroll_clock(1.0, true), 0.0, "same-frame duplicate scrolls 0");
+    let dt120 = state.step_auto_scroll_clock(1.0 + 1.0 / 120.0, true);
+    assert!((dt120 - 1.0 / 120.0).abs() < 1e-5);
+    let clamped = state.step_auto_scroll_clock(2.5, true);
+    assert!((clamped - super::auto_scroll::MAX_AUTO_SCROLL_DT).abs() < 1e-5);
+    assert_eq!(state.step_auto_scroll_clock(2.6, false), 0.0, "leaving edge zone clears clock");
+    assert_eq!(state.step_auto_scroll_clock(5.0, true), 0.0, "re-entering starts fresh at dt == 0");
+
+    // In the state machine, dt_secs == 0.0 inside an edge zone arms repeat without scrolling.
+    let mut layout = mixed_height_flat_layout();
+    layout.viewport_rect = Some(vp);
+    layout.scroll_offset = 20.0;
+    layout.max_scroll = 300.0;
+    state.step(
+        SortableEvent::PointerDown {
+            item_id: "a".into(),
+            item_label: "Short".into(),
+            group: None,
+            index: 0,
+            point: [50.0, 120.0],
+            grab_offset: [50.0, 10.0],
+        },
+        &layout,
+    );
+    let zero_dt_fx: Vec<_> = state
+        .step(SortableEvent::PointerMove { point: [50.0, 295.0], dt_secs: 0.0, repeat: false }, &layout)
+        .into_iter()
+        .collect();
+    assert_eq!(zero_dt_fx, vec![SortableEffect::DragRepeatAfter(Duration::ZERO)]);
+}
+
+#[test]
+fn lift_offset_ghost_position_and_mixed_height_item_shifts() {
+    let mut layout = mixed_height_flat_layout();
+    layout.scroll_offset = 10.0;
+    let mut state = SortableState::new().cancel_outside_x(80.0);
+
+    // Grab Short (index 0, h=24, rect [0, 0, 200, 24]) at grab_offset [30, 10], pointer [30, 10].
+    state.step(
+        SortableEvent::PointerDown {
+            item_id: "a".into(),
+            item_label: "Short".into(),
+            group: None,
+            index: 0,
+            point: [30.0, 10.0],
+            grab_offset: [30.0, 10.0],
+        },
+        &layout,
+    );
+    assert_eq!(state.lift_offset(), None);
+    assert_eq!(state.ghost_position(), None);
+
+    // Drag past Tall's midpoint (y = 90) with scroll advanced by +25pt (10 -> 35).
+    layout.scroll_offset = 35.0;
+    state.step(SortableEvent::PointerMove { point: [55.0, 90.0], dt_secs: 0.0, repeat: false }, &layout);
+    assert_eq!(state.dragged_rect(), Some([0.0, 0.0, 200.0, 24.0]));
+    assert_eq!(state.ghost_position(), Some([25.0, 80.0]));
+    // dy = (90 - 10) + (35 - 10) = 105.0
+    assert_eq!(state.lift_offset(), Some(105.0));
+    // Mixed-height pitch = 24 + 4 = 28: Tall (index 1) shifts -28, Medium (index 2) stays 0.
+    assert_eq!(state.item_shift(None, 0, 4.0), 105.0);
+    assert_eq!(state.item_shift(None, 1, 4.0), -28.0);
+    assert_eq!(state.item_shift(None, 2, 4.0), 0.0);
+
+    // Outside cancel_outside_x: dragged item keeps lift_offset, siblings return to 0.
+    state.step(SortableEvent::PointerMove { point: [200.0, 90.0], dt_secs: 0.0, repeat: false }, &layout);
+    assert_eq!(state.target(), None);
+    assert_eq!(state.item_shift(None, 0, 4.0), 105.0);
+    assert_eq!(state.item_shift(None, 1, 4.0), 0.0);
+
+    // Cancel clears all tracking cleanly.
+    state.cancel();
+    assert_eq!(state.dragged_rect(), None);
+    assert_eq!(state.lift_offset(), None);
+    assert_eq!(state.ghost_position(), None);
+    assert_eq!(state.item_shift(None, 0, 4.0), 0.0);
+    assert_eq!(state.item_shift(None, 1, 4.0), 0.0);
+
+    // Cross-group displacement: dragging Alpha (h=36, gap=4 -> pitch=40) from "todo" index 0
+    // into "done" before Gamma (index 0) closes source slot (-40 for Beta) and opens target slot (+40 for Gamma).
+    let grouped = grouped_layout_with_empty();
+    state.step(
+        SortableEvent::PointerDown {
+            item_id: "t1".into(),
+            item_label: "Alpha".into(),
+            group: Some("todo".into()),
+            index: 0,
+            point: [40.0, 46.0],
+            grab_offset: [40.0, 18.0],
+        },
+        &grouped,
+    );
+    state.step(SortableEvent::PointerMove { point: [40.0, 260.0], dt_secs: 0.0, repeat: false }, &grouped);
+    assert_eq!(state.item_shift(Some("todo"), 1, 4.0), -40.0);
+    assert_eq!(state.item_shift(Some("done"), 0, 4.0), 40.0);
+
+    // Targeting a group header highlights the header without shifting target items.
+    state.step(SortableEvent::PointerMove { point: [40.0, 232.0], dt_secs: 0.0, repeat: false }, &grouped);
+    assert!(state.target().is_some_and(|t| t.on_header));
+    assert_eq!(state.item_shift(Some("done"), 0, 4.0), 0.0);
+}
