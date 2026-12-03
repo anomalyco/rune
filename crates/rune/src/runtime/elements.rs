@@ -295,7 +295,7 @@ impl RuntimeCore {
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
-                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::Rect => 1 | 2,
+                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac => 1 | 2,
                 crate::live::Property::Opacity => 4,
                 _ => 0,
             })
@@ -303,7 +303,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-            || store.is_animating(id, P_SCALE) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
+            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
             || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)));
         let sel_ranges = self.selection_ranges();
         let mut elements: Vec<_> = self.tree.nodes

@@ -388,9 +388,10 @@ impl RuntimeCore {
                 && n.parent.is_some_and(|pr| self.paint.dissolve_scratch.get(pr).copied().unwrap_or(false));
             let paint_own = own * n.vis.layer_opacity;
             let row_h = self.paint.row_h.get(i).copied().unwrap_or(-1.0);
+            let size_frac = pose::size_frac(&self.scene, n);
             let shape_size = [
-                p.rect.w.max(0.0),
-                if row_h >= 0.0 { row_h.max(0.0) } else { p.rect.h.max(0.0) },
+                p.rect.w.max(0.0) * size_frac[0].unwrap_or(1.0),
+                if row_h >= 0.0 { row_h.max(0.0) } else { p.rect.h.max(0.0) } * size_frac[1].unwrap_or(1.0),
             ];
             let mut isolate = effective_opacity > 0.001
                 && (p.blur > 0.0
@@ -453,6 +454,7 @@ impl RuntimeCore {
             if row_h >= 0.0 {
                 raw_edges[3] = raw_edges[1] + row_h;
             }
+            raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
             let mut rect_pt = if let Some(dest) = flight_dest {
                 pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest)
             } else if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
@@ -466,7 +468,7 @@ impl RuntimeCore {
                 raw_edges
             };
             if !snap_disabled {
-                for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
+                for (axis, target) in [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)].into_iter().enumerate() {
                     let target = grid(target, s);
                     if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
                         rect_pt[axis + 2] = rect_pt[axis] + target;

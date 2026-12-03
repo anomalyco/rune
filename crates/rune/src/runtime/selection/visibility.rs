@@ -86,9 +86,12 @@ impl RuntimeCore {
                 {
                     return true;
                 }
+                let [wf, hf] = crate::runtime::paint::build::pose::size_frac(&self.scene, n);
+                let pw = p.rect.w * wf.unwrap_or(1.0);
+                let ph = p.rect.h * hf.unwrap_or(1.0);
                 if !p.mask.is_none() {
-                    let mw = p.rect.w - p.mask.inset.0[0] - p.mask.inset.0[2];
-                    let mh = p.rect.h - p.mask.inset.0[1] - p.mask.inset.0[3];
+                    let mw = pw - p.mask.inset.0[0] - p.mask.inset.0[2];
+                    let mh = ph - p.mask.inset.0[1] - p.mask.inset.0[3];
                     if mw <= 0.0 || mh <= 0.0 {
                         return true;
                     }
@@ -98,7 +101,7 @@ impl RuntimeCore {
                         || n.vis.clip_radius.is_some()
                         || n.collapsing
                         || n.scroll.is_some();
-                    if clips && (p.rect.w <= 0.0 || p.rect.h <= 0.0) {
+                    if clips && (pw <= 0.0 || ph <= 0.0) {
                         return true;
                     }
                 } else {
@@ -107,8 +110,8 @@ impl RuntimeCore {
                         || n.elided.is_some()
                         || n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
-                        let cw = p.rect.w - n.inset[0] - n.inset[2];
-                        let ch = p.rect.h - n.inset[1] - n.inset[3];
+                        let cw = pw - n.inset[0] - n.inset[2];
+                        let ch = ph - n.inset[1] - n.inset[3];
                         if cw <= 0.0 || ch <= 0.0 {
                             return true;
                         }

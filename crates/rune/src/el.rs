@@ -574,6 +574,37 @@ impl El {
     pub fn live_scale(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
         self.bind_live(crate::live::Bound::new(value, crate::live::Property::Scale)); self
     }
+    /// Bind the element's own presented width as a fraction of its laid-out width (clamped
+    /// `>= 0.0`, default `1.0`), anchored by [`origin`](Self::origin) (default centre
+    /// `(0.5, 0.5)`; use `(0.0, 0.5)` for left-anchored progress bars), without rebuilding,
+    /// reflowing siblings, or allocating offscreen layers.
+    ///
+    /// Unlike uniform [`live_scale`](Self::live_scale), height and descendants stay untouched and
+    /// corner [`radius`](Self::radius) stays circular (clamped to half the shorter side as in CSS
+    /// `border-radius`). Accepts `&Live<f32>`, [`Live::smooth`](crate::Live::smooth) /
+    /// [`Live::smooth_with`](crate::Live::smooth_with) / [`Binding::rest`](crate::live::Binding::rest),
+    /// and [`&Tween<f32>`](crate::Tween); composes with `scale` / `live_scale` / `rotate` /
+    /// `live_offset`, and keeps hit testing and reported drawn rects aligned with the presented
+    /// box.
+    pub fn live_w_frac(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::WidthFrac)); self
+    }
+    /// Bind the element's own presented height as a fraction of its laid-out height (clamped
+    /// `>= 0.0`, default `1.0`), anchored by [`origin`](Self::origin) (default centre
+    /// `(0.5, 0.5)` for symmetric waveforms; use `(0.5, 1.0)` for bottom-up VU meters), without
+    /// rebuilding, reflowing siblings, or allocating offscreen layers.
+    ///
+    /// Unlike uniform [`live_scale`](Self::live_scale), width and descendants stay untouched and
+    /// corner [`radius`](Self::radius) stays circular (clamped to half the shorter side as in CSS
+    /// `border-radius`), so narrow pill bars (e.g. `3 × 22 pt` with `.radius(1.5)`) keep round
+    /// caps down to a dot at low levels. Accepts `&Live<f32>`,
+    /// [`Live::smooth`](crate::Live::smooth) / [`Live::smooth_with`](crate::Live::smooth_with) /
+    /// [`Binding::rest`](crate::live::Binding::rest), and [`&Tween<f32>`](crate::Tween);
+    /// composes with `scale` / `live_scale` / `rotate` / `live_offset`, and keeps hit testing
+    /// and reported drawn rects aligned with the presented box.
+    pub fn live_h_frac(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::HeightFrac)); self
+    }
     /// Bind clockwise rotation in radians about the element's [`origin`](Self::origin) (default
     /// centre `(0.5, 0.5)`), without rebuilding or laying out the view.
     ///

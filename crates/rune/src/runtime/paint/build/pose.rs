@@ -40,6 +40,107 @@ pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &N
     sticky_frame[i] = [v[0], v[1], v[2], v[3], x[0], x[1], x[2], x[3]];
 }
 
+/// Presented `[w_frac, h_frac]` from `El::live_w_frac` / `El::live_h_frac`, clamped `>= 0.0`.
+/// Returns `[None, None]` in O(1) without touching the animation store when `n` has no live
+/// bindings.
+#[inline(always)]
+pub(in crate::runtime) fn size_frac(scene: &Scene, n: &Node) -> [Option<f32>; 2] {
+    let Some(cold) = n.cold.get() else { return [None, None] };
+    if cold.live.is_empty() {
+        return [None, None];
+    }
+    let mut out = [None, None];
+    for b in &cold.live {
+        match b.property {
+            crate::live::Property::WidthFrac => {
+                out[0] = Some(scene.get(n.id, P_W_FRAC).unwrap_or(1.0).max(0.0));
+            }
+            crate::live::Property::HeightFrac => {
+                out[1] = Some(scene.get(n.id, P_H_FRAC).unwrap_or(1.0).max(0.0));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Target `[w_frac, h_frac]` at rest for `pixel_snap` gliding while a smoothed `live_w_frac` /
+/// `live_h_frac` spring is in flight.
+#[inline(always)]
+pub(super) fn rest_size_frac(scene: &Scene, n: &Node, cur: [Option<f32>; 2]) -> [Option<f32>; 2] {
+    let store = scene.store();
+    [
+        cur[0].map(|v| store.target(n.id, P_W_FRAC).unwrap_or(v).max(0.0)),
+        cur[1].map(|v| store.target(n.id, P_H_FRAC).unwrap_or(v).max(0.0)),
+    ]
+}
+
+/// Scales `[x0, y0, x1, y1]` along X and/or Y by `frac` (`>= 0.0`) anchored at `origin`
+/// (default `[0.5, 0.5]`), leaving unbound axes bit-identical.
+#[inline(always)]
+pub(in crate::runtime) fn apply_size_frac(mut edges: [f32; 4], origin: Option<[f32; 2]>, frac: [Option<f32>; 2]) -> [f32; 4] {
+    if frac[0].is_none() && frac[1].is_none() {
+        return edges;
+    }
+    let [ox, oy] = origin.unwrap_or([0.5, 0.5]);
+    if let Some(wf) = frac[0] {
+        let wf = if wf.is_finite() { wf.max(0.0) } else { 0.0 };
+        if wf != 1.0 {
+            let w = (edges[2] - edges[0]).max(0.0);
+            let nw = (w * wf).min(1e15);
+            if ox == 0.0 {
+                edges[2] = edges[0] + nw;
+            } else if ox == 1.0 {
+                edges[0] = edges[2] - nw;
+            } else {
+                let x0 = edges[0] + ox * (w - nw);
+                edges[0] = x0;
+                edges[2] = x0 + nw;
+            }
+        }
+    }
+    if let Some(hf) = frac[1] {
+        let hf = if hf.is_finite() { hf.max(0.0) } else { 0.0 };
+        if hf != 1.0 {
+            let h = (edges[3] - edges[1]).max(0.0);
+            let nh = (h * hf).min(1e15);
+            if oy == 0.0 {
+                edges[3] = edges[1] + nh;
+            } else if oy == 1.0 {
+                edges[1] = edges[3] - nh;
+            } else {
+                let y0 = edges[1] + oy * (h - nh);
+                edges[1] = y0;
+                edges[3] = y0 + nh;
+            }
+        }
+    }
+    edges
+}
+
+/// Resting edges for an actively animating `live_w_frac` / `live_h_frac` spring, or `None` when
+/// neither fraction is springing or the resting edges already match `cur_edges`.
+#[inline(always)]
+pub(super) fn frac_rest_edges(
+    scene: &Scene,
+    n: &Node,
+    base_edges: [f32; 4],
+    cur_edges: [f32; 4],
+    cur: [Option<f32>; 2],
+) -> Option<[f32; 4]> {
+    if cur[0].is_none() && cur[1].is_none() {
+        return None;
+    }
+    let store = scene.store();
+    if !(cur[0].is_some() && store.is_animating(n.id, P_W_FRAC))
+        && !(cur[1].is_some() && store.is_animating(n.id, P_H_FRAC))
+    {
+        return None;
+    }
+    let rest_edges = apply_size_frac(base_edges, n.vis.origin, rest_size_frac(scene, n, cur));
+    (rest_edges != cur_edges).then_some(rest_edges)
+}
+
 /// Destination transform a lifted matched flight blends into as `prop::TRAVEL` runs from 0 to 1.
 #[derive(Clone, Copy)]
 pub(super) struct FlightDest {
@@ -81,11 +182,13 @@ pub(in crate::runtime) fn flight_rest_delta(
     root_dy: f32,
 ) -> [f32; 4] {
     let (k_d, a_d, a_to) = held;
+    let frac = size_frac(scene, n);
     if (k_d - 1.0).abs() <= 1e-5
         && a_d == a_to
         && dxy == [0.0, root_dy]
         && anc_off == [0.0; 2]
         && (own_sc - 1.0).abs() <= 1e-5
+        && frac == [None, None]
     {
         return [0.0; 4];
     }
@@ -99,12 +202,12 @@ pub(in crate::runtime) fn flight_rest_delta(
     if row_h >= 0.0 {
         end[3] = end[1] + row_h;
     }
-    let rest_raw = [
+    let rest_raw = apply_size_frac([
         end[0] + anc_off[0] + dxy[0],
         end[1] + anc_off[1] + dxy[1],
         end[2] + anc_off[0] + dxy[0],
         end[3] + anc_off[1] + dxy[1],
-    ];
+    ], n.vis.origin, frac);
     let rest = if (own_sc - 1.0).abs() > 1e-5 {
         let pivot = match n.vis.origin {
             Some([ox, oy]) => [end_rect.x + anc_off[0] + ox * end_rect.w, end_rect.y + anc_off[1] + oy * end_rect.h],

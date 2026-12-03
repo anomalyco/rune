@@ -430,6 +430,16 @@ impl timer_wake::FrameState {
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
+                    Property::WidthFrac => apply(
+                        scene, node.id, P_W_FRAC, enter, leave,
+                        |b| f32::decode(b).max(0.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
+                    Property::HeightFrac => apply(
+                        scene, node.id, P_H_FRAC, enter, leave,
+                        |b| f32::decode(b).max(0.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
                     Property::Rotation => apply(
                         scene, node.id, prop::ROTATION, enter, leave,
                         f32::decode, op,
