@@ -747,6 +747,7 @@ impl RuntimeCore {
         self.commit.layout = taffy;
         self.commit.reuse.built(self.env.scale, self.cx_window_size(), self.paint.srgb_blend(), above_fit_styles);
         self.text.end_commit();
+        self.commit.text_epoch = self.text.text_epoch();
         self.commit.dirty = false;
         self.commit.relayout = false;
         self.clear_a11y_activation_build();

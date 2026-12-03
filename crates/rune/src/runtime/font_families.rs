@@ -98,18 +98,30 @@ impl RuntimeCore {
         }
     }
 
+    /// Whether `self.text.text_epoch()` has moved past the epoch that laid out the committed
+    /// tree (for example after synchronous cached fallback registration, `set_language`, or direct
+    /// font updates on `TextSystem`).
+    #[inline]
+    pub(in crate::runtime) fn text_epoch_behind(&self) -> bool {
+        self.commit.commits > 0 && self.commit.text_epoch != self.text.text_epoch()
+    }
+
     pub(crate) fn follow_font_families(&mut self) -> bool {
         let faces = self.text.follow_full_faces();
         let chosen = self.text.follow_chosen();
         let fallbacks = self.text.follow_async_fallbacks();
-        if !(faces || chosen || fallbacks) {
-            return false;
+        if faces || chosen || fallbacks {
+            self.commit.clear_memo();
+            self.commit.layout.mark_all_dirty();
+            self.commit.dirty = true;
+            self.commit.relayout = true;
+            return true;
         }
-        self.commit.clear_memo();
-        self.commit.layout.mark_all_dirty();
-        self.commit.dirty = true;
-        self.commit.relayout = true;
-        true
+        if self.text_epoch_behind() {
+            self.commit.relayout = true;
+            return true;
+        }
+        false
     }
 }
 

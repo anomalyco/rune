@@ -771,24 +771,6 @@ impl TextSystem {
             added,
         );
     }
-
-    /// Appends the system fonts for `fonts.script` as that script's fallbacks synchronously.
-    pub(super) fn register_script_fallbacks_sync(
-        &mut self,
-        fonts: &fallback::ScriptFonts,
-        sample: char,
-        locale: Option<&str>,
-    ) {
-        // The whole family, so a medium label takes its Semibold and a heading its Bold.
-        let files = platform::fallback_family_files(&[sample], locale);
-        let added = load_files(
-            &mut self.font_cx.collection,
-            &mut self.family_aliases,
-            &mut self.font_files,
-            files.into_iter().take(16),
-        );
-        self.append_script_fallbacks(fonts.script, &added);
-    }
 }
 
 #[cfg(test)]
