@@ -379,3 +379,155 @@ fn windows_tooltip_truncation_keeps_utf16_surrogate_pairs_intact() {
     assert!(String::from_utf16(&d.szTip[..len]).is_ok(), "tooltip split a UTF-16 surrogate pair: {:?}", &d.szTip[len.saturating_sub(2)..len]);
     assert_eq!(len, 126);
 }
+
+#[test]
+fn scaled_icon_size_preserves_aspect_ratio_and_clamps_to_at_least_one() {
+    assert_eq!(scaled_icon_size(64, 64, 32), (32, 32));
+    assert_eq!(scaled_icon_size(16, 16, 32), (32, 32));
+    assert_eq!(scaled_icon_size(32, 32, 32), (32, 32));
+    assert_eq!(scaled_icon_size(64, 32, 32), (32, 16));
+    assert_eq!(scaled_icon_size(32, 64, 32), (16, 32));
+    assert_eq!(scaled_icon_size(16, 8, 32), (32, 16));
+    assert_eq!(scaled_icon_size(100, 1, 32), (32, 1));
+    assert_eq!(scaled_icon_size(1, 100, 32), (1, 32));
+    assert_eq!(scaled_icon_size(0, 32, 32), (0, 0));
+    assert_eq!(scaled_icon_size(32, 0, 32), (0, 0));
+    assert_eq!(scaled_icon_size(32, 32, 0), (0, 0));
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+fn encode_test_png(width: u32, height: u32, color: ::png::ColorType, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = ::png::Encoder::new(&mut out, width, height);
+    enc.set_color(color);
+    enc.set_depth(::png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("valid PNG header");
+    writer.write_image_data(data).expect("valid PNG pixel data");
+    drop(writer);
+    out
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[test]
+fn tray_icon_from_png_decodes_rgba_rgb_and_transparent_pixels() {
+    let rgba = vec![
+        255, 0, 0, 255,     // opaque red
+        0, 255, 0, 128,     // semi-transparent green (straight alpha)
+        0, 0, 255, 0,       // fully transparent blue
+        10, 20, 30, 255,    // opaque dark
+        200, 150, 100, 64,  // translucent warm
+        0, 0, 0, 0,         // transparent black
+    ];
+    let png = encode_test_png(3, 2, ::png::ColorType::Rgba, &rgba);
+    let icon = TrayIcon::from_png(&png).expect("decode 3x2 RGBA PNG");
+    assert_eq!(icon.width, 3);
+    assert_eq!(icon.height, 2);
+    assert_eq!(icon.rgba, rgba);
+    assert!(!icon.template);
+    assert!(validate_icon(&icon).is_ok());
+
+    let templated = icon.clone().template(true);
+    assert!(templated.template);
+
+    // 3-channel opaque RGB PNG expands to straight RGBA with alpha = 255.
+    let rgb = vec![12, 34, 56, 200, 210, 220];
+    let rgb_png = encode_test_png(2, 1, ::png::ColorType::Rgb, &rgb);
+    let rgb_icon = TrayIcon::from_png(&rgb_png).expect("decode 2x1 RGB PNG");
+    assert_eq!(rgb_icon.width, 2);
+    assert_eq!(rgb_icon.height, 1);
+    assert_eq!(rgb_icon.rgba, vec![12, 34, 56, 255, 200, 210, 220, 255]);
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[test]
+fn tray_icon_from_png_resized_downscales_upscales_keeps_aspect_and_avoids_dark_halos() {
+    // 64x64: left half opaque white, right half fully transparent black.
+    // Downscaling to 16x16 must keep opaque white on the left, fully transparent on the right,
+    // and never darken edge RGB pixels by mixing transparent black RGB.
+    let mut src = vec![0u8; 64 * 64 * 4];
+    for y in 0..64 {
+        for x in 0..32 {
+            let i = (y * 64 + x) * 4;
+            src[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let png = encode_test_png(64, 64, ::png::ColorType::Rgba, &src);
+    let down = TrayIcon::from_png_resized(&png, 16).expect("downscale 64x64 -> 16x16");
+    assert_eq!((down.width, down.height), (16, 16));
+    assert_eq!(down.rgba.len(), 16 * 16 * 4);
+    assert!(validate_icon(&down).is_ok());
+    for y in 0..16 {
+        for x in 0..16 {
+            let p = &down.rgba[(y * 16 + x) * 4..(y * 16 + x + 1) * 4];
+            if x < 8 {
+                assert_eq!(p, &[255, 255, 255, 255], "opaque left side at ({x}, {y})");
+            } else {
+                assert_eq!(p, &[0, 0, 0, 0], "transparent right side at ({x}, {y})");
+            }
+        }
+    }
+
+    // Odd ratio (3x1: white opaque + transparent black + white opaque -> 2x1) exercises premul
+    // blending at the transparent boundary: visible pixels must stay bright white (no gray halo).
+    let edge_src = vec![
+        255, 255, 255, 255,
+        0, 0, 0, 0,
+        255, 255, 255, 255,
+    ];
+    let edge_png = encode_test_png(3, 1, ::png::ColorType::Rgba, &edge_src);
+    let edge_down = TrayIcon::from_png_resized(&edge_png, 2).expect("downscale 3x1 -> 2x1");
+    assert_eq!((edge_down.width, edge_down.height), (2, 1));
+    for p in edge_down.rgba.as_chunks::<4>().0 {
+        assert_eq!(&p[..3], &[255, 255, 255], "transparent neighbor must not darken RGB");
+        assert!(p[3] > 0 && p[3] < 255, "partial alpha expected at boundary, got {}", p[3]);
+    }
+
+    // Identity size returns exact pixels unchanged.
+    let same = TrayIcon::from_png_resized(&png, 64).expect("identity 64x64 -> 64x64");
+    assert_eq!((same.width, same.height), (64, 64));
+    assert_eq!(same.rgba, src);
+
+    // Upscale small 4x4 PNG to 16x16.
+    let small_rgba = [40, 120, 220, 255].repeat(4 * 4);
+    let small_png = encode_test_png(4, 4, ::png::ColorType::Rgba, &small_rgba);
+    let up = TrayIcon::from_png_resized(&small_png, 16).expect("upscale 4x4 -> 16x16");
+    assert_eq!((up.width, up.height), (16, 16));
+    assert_eq!(up.rgba, [40, 120, 220, 255].repeat(16 * 16));
+
+    // Rectangular PNG preserves aspect ratio (64x32 -> 32x16 and 32x64 -> 16x32).
+    let wide_png = encode_test_png(64, 32, ::png::ColorType::Rgba, &[10, 20, 30, 255].repeat(64 * 32));
+    let wide = TrayIcon::from_png_resized(&wide_png, 32).expect("resize 64x32 -> 32x16");
+    assert_eq!((wide.width, wide.height), (32, 16));
+    assert!(validate_icon(&wide).is_ok());
+
+    let tall_png = encode_test_png(32, 64, ::png::ColorType::Rgba, &[10, 20, 30, 255].repeat(32 * 64));
+    let tall = TrayIcon::from_png_resized(&tall_png, 32).expect("resize 32x64 -> 16x32");
+    assert_eq!((tall.width, tall.height), (16, 32));
+    assert!(validate_icon(&tall).is_ok());
+
+    // Fully transparent PNG stays fully transparent.
+    let clear_png = encode_test_png(16, 16, ::png::ColorType::Rgba, &vec![0u8; 16 * 16 * 4]);
+    let clear = TrayIcon::from_png_resized(&clear_png, 8).expect("resize clear 16x16 -> 8x8");
+    assert_eq!((clear.width, clear.height), (8, 8));
+    assert_eq!(clear.rgba, vec![0u8; 8 * 8 * 4]);
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[test]
+fn tray_icon_from_png_rejects_invalid_bytes_and_out_of_range_sizes() {
+    let valid_png = encode_test_png(4, 4, ::png::ColorType::Rgba, &[255; 4 * 4 * 4]);
+    let mut corrupted = valid_png.clone();
+    let mid = corrupted.len() / 2;
+    corrupted[mid] ^= 0xFF;
+
+    for bad in [&[][..], b"not a png", &valid_png[..12], &corrupted] {
+        assert!(matches!(TrayIcon::from_png(bad), Err(TrayError::Backend(_))));
+        assert!(matches!(TrayIcon::from_png_resized(bad, 32), Err(TrayError::Backend(_))));
+    }
+
+    assert!(matches!(TrayIcon::from_png_resized(&valid_png, 0), Err(TrayError::Backend(_))));
+    assert!(matches!(
+        TrayIcon::from_png_resized(&valid_png, MAX_PNG_SIDE + 1),
+        Err(TrayError::Backend(_))
+    ));
+}
