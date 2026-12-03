@@ -224,6 +224,48 @@ const b = 2;";
 }
 
 #[test]
+fn caret_aligns_with_utf16_columns_and_wide_emoji() {
+    // 4 spaces + `const s = "` (11) + `🚀` (2 UTF-16, 2 cells) + `✨` (1 UTF-16, 2 cells) + `" + (` (5)
+    // => 'n' of `null` is at 1-based UTF-16 column 24, and monospace visual offset 24 cells.
+    let src = "    const s = \"🚀✨\" + (null as any).x;\n";
+    let snip = build_snippet(
+        src,
+        SourceLocation {
+            file: "init.ts".into(),
+            line: 1,
+            col: Some(24),
+        },
+    )
+    .expect("emoji snippet");
+    let line = &snip.lines[0];
+    let caret = line.caret.as_ref().expect("caret");
+    let caret_cells = caret.find('^').expect("^");
+    let n_char_idx = line.code.chars().position(|c| c == 'n').expect("n in null");
+    // Wait: 'n' also appears in `const` (idx 6); locate `(null` specifically.
+    let null_byte = line.code.find("(null").expect("(null") + 1;
+    let prefix = &line.code[..null_byte];
+    let expected_cells: usize = prefix.chars().map(char_display_width).sum();
+    assert!(n_char_idx < prefix.chars().count());
+    assert_eq!(
+        caret_cells, expected_cells,
+        "caret must align under 'n' of null:\n{}\n{caret}",
+        line.code
+    );
+
+    // Confirm transform compile errors also emit 1-based UTF-16 columns after emoji.
+    let bad_ts = "    const s = \"🚀✨\" + <any>null;\n";
+    let err = Sources::new()
+        .with("init.ts", bad_ts)
+        .compile()
+        .expect_err("angle-bracket assertion rejected");
+    assert!(
+        err.message.contains("init.ts:1:23:"),
+        "expected UTF-16 col 23 for `<any>null` after 🚀✨, got: {}",
+        err.message
+    );
+}
+
+#[test]
 fn oversized_module_fails_before_transform() {
     let huge = "a".repeat(2 * 1024 * 1024 + 16);
     let err = Sources::new()

@@ -81,7 +81,7 @@ pub(crate) fn is_watched_path(path: &Path) -> bool {
     }
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("js" | "ts" | "json")
+        Some("js" | "jsx" | "ts" | "tsx" | "json")
     )
 }
 

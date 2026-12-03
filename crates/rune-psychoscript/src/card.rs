@@ -152,6 +152,8 @@ pub(crate) fn build_snippet(source: &str, location: SourceLocation) -> Option<Sn
     })
 }
 
+const TAB_WIDTH: usize = 2;
+
 fn expand_tabs(line: &str) -> String {
     if !line.contains('\t') {
         return line.to_owned();
@@ -159,29 +161,94 @@ fn expand_tabs(line: &str) -> String {
     line.replace('\t', "  ")
 }
 
-fn visual_col(raw_line: &str, col_1based: usize) -> usize {
+/// Approximate monospace cell width of `ch` (0 for combining/zero-width marks, 2 for wide CJK,
+/// fullwidth forms, and wide emoji/symbol blocks, 1 otherwise).
+fn char_display_width(ch: char) -> usize {
+    if ch == '\t' {
+        return TAB_WIDTH;
+    }
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x25FD..=0x25FE
+            | 0x2600..=0x27BF
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F000..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Maps a 1-based UTF-16 code-unit column in `raw_line` to the corresponding `char` index in
+/// `expand_tabs(raw_line)`.
+fn utf16_col_to_expanded_char(raw_line: &str, col_1based: usize) -> usize {
     let target = col_1based.saturating_sub(1);
-    let mut visual = 0usize;
-    for (idx, ch) in raw_line.chars().enumerate() {
-        if idx >= target {
+    let mut utf16 = 0usize;
+    let mut expanded_idx = 0usize;
+    for ch in raw_line.chars() {
+        if utf16 >= target {
             break;
         }
-        visual += if ch == '\t' { 2 } else { 1 };
+        utf16 += ch.len_utf16();
+        expanded_idx += if ch == '\t' { TAB_WIDTH } else { 1 };
     }
-    visual
+    expanded_idx
+}
+
+fn caret_for_column(
+    chars: &[char],
+    win_start: usize,
+    focus_char: usize,
+    prefix_cells: usize,
+) -> String {
+    let end = focus_char.min(chars.len());
+    let start = win_start.min(end);
+    let cells: usize = prefix_cells
+        + chars[start..end]
+            .iter()
+            .map(|&ch| char_display_width(ch))
+            .sum::<usize>();
+    format!("{}^", " ".repeat(cells))
 }
 
 fn window_line(raw_line: &str, col_1based: Option<usize>) -> (String, Option<String>) {
     let expanded = expand_tabs(raw_line);
     let chars: Vec<char> = expanded.chars().collect();
-    let caret_visual = col_1based.map(|c| visual_col(raw_line, c));
+    let focus_char = col_1based.map(|c| utf16_col_to_expanded_char(raw_line, c));
 
     if chars.len() <= MAX_CODE_CHARS {
-        let caret = caret_visual.map(|v| format!("{}^", " ".repeat(v)));
+        let caret = focus_char.map(|f| caret_for_column(&chars, 0, f, 0));
         return (expanded, caret);
     }
 
-    let focus = caret_visual.unwrap_or(0).min(chars.len());
+    let focus = focus_char.unwrap_or(0).min(chars.len());
     let max_start = chars.len().saturating_sub(MAX_CODE_CHARS);
     let win_start = focus.saturating_sub(MAX_CODE_CHARS / 2).min(max_start);
     let has_left = win_start > 0;
@@ -203,10 +270,8 @@ fn window_line(raw_line: &str, col_1based: Option<usize>) -> (String, Option<Str
         out.push('…');
     }
 
-    let caret = caret_visual.map(|v| {
-        let rel = v.saturating_sub(win_start) + usize::from(has_left);
-        format!("{}^", " ".repeat(rel.min(MAX_CODE_CHARS)))
-    });
+    let caret = focus_char
+        .map(|f| caret_for_column(&chars, win_start, f.min(win_end), usize::from(has_left)));
     (out, caret)
 }
 

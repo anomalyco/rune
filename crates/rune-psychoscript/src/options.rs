@@ -53,6 +53,12 @@ pub(crate) type AroundReadFn = dyn Fn(&dyn Any, &mut dyn FnMut());
 /// Maps an elevation name (`raised`, `floating`, `overlay`) to its shadows for light or dark mode.
 pub type Shadows = Rc<dyn Fn(&str, bool) -> Option<Vec<Shadow>>>;
 
+/// Routes UI event callbacks created inside [`Script::with_event_tag`](crate::Script::with_event_tag).
+///
+/// Receives the active render tag and a closure that dispatches the JS callback; call the closure
+/// synchronously inside the desired host context (or skip it to drop the event).
+pub type EventRouter = Rc<dyn Fn(u64, &mut dyn FnMut())>;
+
 /// Host configuration for a [`Script`](crate::Script).
 #[derive(Clone)]
 pub struct ScriptOptions {
@@ -62,6 +68,7 @@ pub struct ScriptOptions {
     pub(crate) start: Option<Rc<StartFn>>,
     pub(crate) around: Option<Rc<AroundFn>>,
     pub(crate) around_read: Option<Rc<AroundReadFn>>,
+    pub(crate) event_router: Option<EventRouter>,
     pub(crate) nodes: Vec<HostNode>,
     pub(crate) time_limit: Duration,
     pub(crate) memory_limit: usize,
@@ -80,6 +87,7 @@ impl Default for ScriptOptions {
             start: None,
             around: None,
             around_read: None,
+            event_router: None,
             nodes: Vec::new(),
             time_limit: Duration::from_millis(250),
             memory_limit: 64 << 20,
@@ -133,6 +141,12 @@ impl ScriptOptions {
     /// Wraps read-only UI entries (`virtualList` `renderRow` and `rowKey`).
     pub fn around_read(mut self, around: impl Fn(&dyn Any, &mut dyn FnMut()) + 'static) -> Self {
         self.around_read = Some(Rc::new(around));
+        self
+    }
+
+    /// Routes tagged UI callbacks created inside [`Script::with_event_tag`](crate::Script::with_event_tag).
+    pub fn event_router(mut self, router: impl Fn(u64, &mut dyn FnMut()) + 'static) -> Self {
+        self.event_router = Some(Rc::new(router));
         self
     }
 

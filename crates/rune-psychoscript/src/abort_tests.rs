@@ -259,3 +259,27 @@ module.exports = {
         "3_000_000_000 ms timeout must not clamp to 0 ms"
     );
 }
+
+#[test]
+fn abort_signal_any_survives_poisoned_array_iterator() {
+    let src = r#"
+Array.prototype[Symbol.iterator] = () => {
+  throw new Error("poisoned");
+};
+const c1 = new AbortController();
+const c2 = new AbortController();
+const combined = AbortSignal.any([c1.signal, c2.signal]);
+c2.abort("boom");
+module.exports = {
+  probe() {
+    return [combined.aborted, combined.reason].join("|");
+  },
+};
+"#;
+    let script = Script::new("abort-any-poisoned-iter", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        script.query("probe", []).expect("probe"),
+        Data::from("true|boom")
+    );
+}

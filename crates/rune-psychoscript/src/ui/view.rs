@@ -28,7 +28,12 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     }
     let Some((salt, prefix)) = top(|f| {
         (
-            mix_salt(f.env.salt, f.env.dark, f.env.reduced_motion),
+            mix_salt(
+                f.env.salt,
+                f.env.dark,
+                f.env.reduced_motion,
+                f.env.event_tag,
+            ),
             f.env.prefix.clone(),
         )
     }) else {
@@ -77,7 +82,12 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         let seq = f.env.each_seq.get();
         f.env.each_seq.set(seq.wrapping_add(1));
         (
-            mix_salt(f.env.salt, f.env.dark, f.env.reduced_motion),
+            mix_salt(
+                f.env.salt,
+                f.env.dark,
+                f.env.reduced_motion,
+                f.env.event_tag,
+            ),
             f.env.prefix.clone(),
             f.env.surface.clone(),
             seq,
@@ -216,6 +226,8 @@ pub(crate) fn mix(version: u64, salt: u64) -> u64 {
     h.finish()
 }
 
-pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool) -> u64 {
-    mix(salt, u64::from(reduced_motion) | (u64::from(dark) << 1))
+pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: Option<u64>) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    (salt, dark, reduced_motion, event_tag).hash(&mut h);
+    h.finish()
 }

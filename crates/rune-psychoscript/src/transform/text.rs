@@ -241,7 +241,7 @@ pub(super) fn byte_to_line_col(source: &str, offset: usize) -> (usize, usize) {
             line += 1;
             col = 1;
         } else {
-            col += 1;
+            col += ch.len_utf16();
         }
     }
     (line, col)

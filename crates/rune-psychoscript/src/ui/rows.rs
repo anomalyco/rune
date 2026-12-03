@@ -195,7 +195,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
             }
         }
 
-        let env_salt = mix_salt(env.salt, env.dark, env.reduced_motion);
+        let env_salt = mix_salt(env.salt, env.dark, env.reduced_motion, env.event_tag);
         let explicit_version = version;
         let version = mix(explicit_version.unwrap_or(env.version), env_salt);
         let keys_version = match (row_key.is_some(), explicit_version) {

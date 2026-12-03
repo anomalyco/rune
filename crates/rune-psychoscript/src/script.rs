@@ -10,7 +10,7 @@ use rune::{Cx, El, Tx};
 use rustc_hash::FxHashSet;
 
 use crate::bridge::{HostCtx, Session, Val};
-use crate::options::{ScriptOptions, Shadows};
+use crate::options::{EventRouter, ScriptOptions, Shadows};
 use crate::scroll::{PendingScroll, ScrollState};
 use crate::sources::{Compiled, Sources};
 use crate::task::{self, Sched};
@@ -35,6 +35,8 @@ pub(crate) struct Inner {
     pub(crate) options: ScriptOptions,
     pub(crate) palette: RefCell<Palette>,
     pub(crate) shadows: RefCell<Option<Shadows>>,
+    pub(crate) event_router: RefCell<Option<EventRouter>>,
+    pub(crate) event_tags: RefCell<Vec<u64>>,
     vm: RefCell<Option<Rc<Vm>>>,
     pub(crate) compiled: RefCell<Option<Rc<Compiled>>>,
     pub(crate) sources: RefCell<Sources>,
@@ -68,6 +70,7 @@ impl Script {
         let nodes: Rc<[HostNode]> = options.nodes.clone().into();
         let palette = options.palette.clone();
         let shadows = options.shadows.clone();
+        let event_router = options.event_router.clone();
         let inner = Rc::new_cyclic(|weak| Inner {
             weak: weak.clone(),
             name: name.into(),
@@ -75,6 +78,8 @@ impl Script {
             options,
             palette: RefCell::new(palette),
             shadows: RefCell::new(shadows),
+            event_router: RefCell::new(event_router),
+            event_tags: RefCell::new(Vec::new()),
             vm: RefCell::new(None),
             compiled: RefCell::new(None),
             sources: RefCell::new(sources.clone()),
@@ -154,7 +159,7 @@ impl Script {
         i.reduced_motion.set(cx.is_reduced_motion());
         let reduced = i.effective_reduced_motion();
         let id = format!("{}{name}", i.prefix);
-        let salt = mix_salt(i.salt.get(), dark, reduced);
+        let salt = mix_salt(i.salt.get(), dark, reduced, i.current_event_tag());
         rune::memo::memo_with_hash(id.clone(), mix(i.version.get(), salt), || {
             i.render::<S>(name, dark, reduced).key(id)
         })
@@ -591,23 +596,6 @@ impl Inner {
         reloaded || scrolled || resumed > 0
     }
 
-    pub(crate) fn handle(&self, cb: &Callback, event: Event<'_>, tx: Option<&mut Tx>) {
-        if self.vm().is_none_or(|vm| vm.id != cb.vm) {
-            return;
-        }
-        let func_handle = cb.func;
-        self.enter(tx, |vm, session| {
-            let run_task = vm.run_task;
-            session
-                .with_ctx(|ctx| {
-                    let ev_val = event.to_val(ctx);
-                    let f = ctx.get_fn(func_handle);
-                    Vm::spawn_task_in_ctx(ctx, run_task, f, &[ev_val])
-                })
-                .map_err(ScriptError::from)?
-        });
-    }
-
     pub(crate) fn reload_from_card(&self, _tx: &mut Tx) {
         let sources = self.sources.borrow().clone();
         let start = rune::time::now();
@@ -778,3 +766,7 @@ mod tests;
 #[cfg(test)]
 #[path = "reduced_motion_tests.rs"]
 mod reduced_motion_tests;
+
+#[cfg(test)]
+#[path = "router_tests.rs"]
+mod router_tests;

@@ -212,6 +212,7 @@ impl Base {
                     let sig_val = get(ctx, "signal");
                     let script_sig_val = get(ctx, "scriptSignal");
                     let async_val = get(ctx, "asyncFn");
+                    let make_jsx_val = get(ctx, "makeJsx");
                     let run_task_val = get(ctx, "runTask");
 
                     let sig_fn = ctx.pin_fn(sig_val).ok_or_else(|| {
@@ -246,7 +247,7 @@ impl Base {
                     let ssf = ctx.get_fn(script_sig_fn);
                     ctx.obj_set_str(signal_mod, "new", ssf);
 
-                    let ui_mod = ctx.new_object(16 + nodes.len());
+                    let ui_mod = ctx.new_object(18 + nodes.len());
                     install_builtins(ctx, ui_mod);
                     install_host_nodes(ctx, ui_mod, &nodes);
 
@@ -258,10 +259,11 @@ impl Base {
                     ctx.obj_set_str(view_obj, "dark", Val::bool(false));
                     ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
 
+                    let ui_handle = ctx.pin_val(ui_mod);
                     {
                         let mut m = modules.borrow_mut();
                         m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
-                        m.insert("@rune/ui".to_owned(), ctx.pin_val(ui_mod));
+                        m.insert("@rune/ui".to_owned(), ui_handle);
                     }
 
                     let view = ctx.pin_val(view_obj);
@@ -277,6 +279,19 @@ impl Base {
                         };
                         host_setup(&mut host)?;
                     }
+
+                    let ui_live = ctx.get_val(ui_handle);
+                    let jsx_pair = ctx
+                        .call_fn_val(make_jsx_val, Val::UNDEFINED, &[ui_live])
+                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                    let jsx_fn = ctx.obj_get_str(jsx_pair, "h").unwrap_or(Val::UNDEFINED);
+                    let frag_val = ctx
+                        .obj_get_str(jsx_pair, "Fragment")
+                        .unwrap_or(Val::UNDEFINED);
+                    ctx.obj_set_str(ui_live, "h", jsx_fn);
+                    ctx.obj_set_str(ui_live, "Fragment", frag_val);
+                    ctx.set_global("__rune_jsx", jsx_fn);
+                    ctx.set_global("__rune_frag", frag_val);
 
                     Ok((view, run_task_fn, dispose_abort_fn))
                 },

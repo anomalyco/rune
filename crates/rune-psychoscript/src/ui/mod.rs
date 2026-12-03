@@ -54,6 +54,7 @@ pub(crate) struct Callback {
     pub(crate) func: FnHandle,
     _guard: Rc<PinGuard>,
     pub(crate) vm: u64,
+    pub(crate) tag: Option<u64>,
     pub(crate) script: Weak<Inner>,
 }
 
@@ -88,6 +89,7 @@ pub(crate) struct Env {
     pub(crate) version: u64,
     pub(crate) dark: bool,
     pub(crate) reduced_motion: bool,
+    pub(crate) event_tag: Option<u64>,
     pub(crate) strict_props: bool,
     pub(crate) memo_failed: Cell<bool>,
     pub(crate) palette: Palette,
@@ -678,6 +680,7 @@ impl Env {
             func,
             _guard: PinGuard::new(Some(func.root()), self.vm, ctx.garbage()),
             vm: self.vm,
+            tag: self.event_tag,
             script: self.script.clone(),
         }))
     }

@@ -7,11 +7,16 @@ use std::sync::Arc;
 
 use crate::{ErrorKind, ScriptError};
 
-/// The default file a script starts from (`init.js`, falling back to `init.ts`).
+/// The default file a script starts from (`init.js`, falling back to `init.ts`, `init.tsx`, `init.jsx`).
 pub const ENTRY: &str = "init.js";
 
 /// The fallback TypeScript entry file used when `init.js` is absent.
 pub const ENTRY_TS: &str = "init.ts";
+
+/// The fallback TSX entry file used when `init.js` and `init.ts` are absent.
+pub const ENTRY_TSX: &str = "init.tsx";
+
+const ENTRY_JSX: &str = "init.jsx";
 
 /// Maximum module source size accepted when compiling plugin modules (2 MiB).
 const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
@@ -57,18 +62,17 @@ impl Sources {
         self.entry.as_deref()
     }
 
-    /// The module the script starts from (`init.js` if present, else `init.ts` if present, else `init.js`).
+    /// The module the script starts from (`init.js` -> `init.ts` -> `init.tsx` -> `init.jsx`).
     pub fn entry_path(&self) -> &str {
         if let Some(entry) = self.entry.as_deref() {
             return entry;
         }
-        if self.files.contains_key(ENTRY) {
-            ENTRY
-        } else if self.files.contains_key(ENTRY_TS) {
-            ENTRY_TS
-        } else {
-            ENTRY
+        for candidate in [ENTRY, ENTRY_TS, ENTRY_TSX, ENTRY_JSX] {
+            if self.files.contains_key(candidate) {
+                return candidate;
+            }
         }
+        ENTRY
     }
 
     /// The script folder's own name.
@@ -195,9 +199,12 @@ impl Sources {
     }
 }
 
-/// Whether `path` is a runnable JS or TypeScript module (skipping `.d.ts` declaration files).
+/// Whether `path` is a runnable JS, JSX, TS, or TSX module (skipping `.d.ts` declaration files).
 pub(crate) fn is_script_path(path: &str) -> bool {
-    path.ends_with(".js") || (path.ends_with(".ts") && !path.ends_with(".d.ts"))
+    path.ends_with(".js")
+        || path.ends_with(".jsx")
+        || path.ends_with(".tsx")
+        || (path.ends_with(".ts") && !path.ends_with(".d.ts"))
 }
 
 /// Wraps a module body in a CommonJS-compatible function expression without adding a leading
