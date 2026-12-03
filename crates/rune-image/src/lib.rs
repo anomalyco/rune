@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) mod animated;
 mod app_icon;
+mod atlas;
 mod avif;
 mod cache;
 mod decode;

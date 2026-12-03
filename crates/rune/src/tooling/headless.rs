@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
-use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 
 use super::*;
@@ -12,16 +11,25 @@ use super::*;
 mod app;
 #[path = "headless/capture.rs"]
 mod capture;
+#[path = "headless/chrome.rs"]
+mod chrome;
 #[path = "headless/frame.rs"]
 mod frame;
 #[path = "headless/shared.rs"]
 mod shared;
+#[path = "headless/timeline.rs"]
+mod timeline;
 #[path = "headless/windows.rs"]
 mod windows;
 #[cfg(test)]
 use app::HeadlessApp;
 use capture::{OutputSink, rebind_capture_target, report_run_summary};
+pub(super) use chrome::paint_traffic_lights;
+#[cfg(test)]
+pub(super) use chrome::traffic_light_overlaps;
+use chrome::report_traffic_light_overlaps;
 use frame::{HeadlessFrame, HeadlessLoop};
+pub(crate) use timeline::Timeline;
 pub(crate) use windows::{HostedWindow, OpenedGuard};
 use windows::{WindowPool, await_key_in_pool, fire_in_pool};
 
@@ -667,75 +675,6 @@ fn run_headless_pool(
     Ok(())
 }
 
-/// Which frames a headless run renders and dumps.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Timeline {
-    pub fps: f64,
-    pub dt: f64,
-    pub start_frame: usize,
-    /// Frames dumped from `start_frame` (0 when nothing is dumped).
-    pub frames: usize,
-    pub snap_frame: usize,
-    /// `(frame, index)` pairs from `--tree-at`, in argument order.
-    pub tree_frames: Vec<(usize, usize)>,
-    pub last_frame: usize,
-}
-
-impl Timeline {
-    pub(crate) fn of(args: &Args, script: &[Ev]) -> Result<Timeline, String> {
-        let mark = |name: &str| script.iter().find_map(|e| matches!(&e.kind, Kind::Mark(n) if n == name).then_some(e.t));
-        let resolve = |spec: &String| {
-            // Exact names win over offsets, including names such as "step-1" or "end+0.5".
-            if let Some(t) = mark(spec) { return Ok(t); }
-            let names: Vec<_> = script.iter().filter_map(|e| match &e.kind { Kind::Mark(n) => Some(n.as_str()), _ => None }).collect();
-            let known = if names.is_empty() { "none".into() } else { names.join(", ") };
-            // Only a complete numeric suffix is an offset. Starting at the first valid sign
-            // keeps a scientific exponent's sign inside the number (end-1e-3).
-            for (i, _) in spec.char_indices().skip(1).filter(|&(_, c)| c == '+' || c == '-') {
-                if let Ok(offset) = spec[i..].parse::<f64>() && offset.is_finite() {
-                    let name = &spec[..i];
-                    return mark(name).map(|t| (t + offset).max(0.0))
-                        .ok_or_else(|| format!("no mark {name:?} in the script (marks: {known})"));
-                }
-            }
-            if spec.contains(['+', '-']) {
-                Err(format!("invalid mark time {spec:?}: expected an exact mark name or NAME+SECONDS/NAME-SECONDS (marks: {known})"))
-            } else {
-                Err(format!("no mark {spec:?} in the script (marks: {known})"))
-            }
-        };
-        let fps = args.fps.max(1.0);
-        let dt = 1.0 / fps;
-        let start = args.start_mark.as_ref().map_or(Ok(args.start), resolve)?;
-        let at = args.at_mark.as_ref().map(resolve).transpose()?.or(args.at);
-        let start_frame = (start * fps).round() as usize;
-        let script_end = script.last().map_or(0.0, |e| e.t);
-        // Output without a length runs to the `end` mark, or one second after the script.
-        let until = |t: f64| ((t * fps).round() as usize).saturating_sub(start_frame) + 1;
-        let auto = || until(mark("end").unwrap_or(script_end + 1.0));
-        let frames = args.frames.unwrap_or_else(|| match (args.duration, args.video.is_some() || args.out.is_some()) {
-            (Some(Length::Seconds(d)), _) => (d * fps).round().max(1.0) as usize,
-            (Some(Length::Auto), _) | (None, true) => auto(),
-            (None, false) => 0,
-        });
-        let snap_t = at.unwrap_or(if frames > 0 {
-            (start_frame + frames - 1) as f64 * dt
-        } else if script.is_empty() {
-            0.0
-        } else {
-            script_end + 1.0
-        });
-        let snap_frame = (snap_t * fps).round() as usize;
-        let tree_frames: Vec<(usize, usize)> = args.tree_at.iter().enumerate().map(|(i, spec)| {
-            let t = match spec { TreeTime::Seconds(s) => *s, TreeTime::Mark(m) => resolve(m)? };
-            Ok(((t * fps).round() as usize, i))
-        }).collect::<Result<Vec<_>, String>>()?;
-        let max_tree = tree_frames.iter().map(|&(f, _)| f).max().unwrap_or(0);
-        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1).max(max_tree);
-        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame })
-    }
-}
-
 /// A frame whose pixels are being read back, and where they go.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Shot {
@@ -743,66 +682,6 @@ pub(crate) struct Shot {
     pub dump: bool,
     pub video: bool,
     pub snap: bool,
-}
-
-/// The 4 pt clearance box `[left, top, right, bottom]` around all three traffic lights,
-/// whether Close sits on the left (LTR) or the right (RTL).
-fn traffic_light_zone(lights: &[[f32; 4]; 3]) -> [f32; 4] {
-    let m = 4.0;
-    let left = lights.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
-    let top = lights.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
-    let right = lights.iter().map(|r| r[0] + r[2]).fold(f32::NEG_INFINITY, f32::max);
-    let bottom = lights.iter().map(|r| r[1] + r[3]).fold(f32::NEG_INFINITY, f32::max);
-    [left - m, top - m, right + m, bottom + m]
-}
-
-/// Antialiased discs where macOS draws close, minimise and zoom, plus a hairline box 4 pt
-/// around them (the clearance an app should keep).
-pub(super) fn paint_traffic_lights(px: &mut [u8], w: u32, h: u32, scale: f32, lights: &[[f32; 4]; 3]) {
-    const COLORS: [[f32; 3]; 3] = [[255.0, 95.0, 87.0], [254.0, 188.0, 46.0], [40.0, 200.0, 64.0]];
-    let mut blend = |x: i64, y: i64, c: [f32; 3], a: f32| {
-        if x < 0 || y < 0 || x >= i64::from(w) || y >= i64::from(h) || a <= 0.0 {
-            return;
-        }
-        let i = ((y as u32 * w + x as u32) * 4) as usize;
-        for k in 0..3 {
-            px[i + k] = (f32::from(px[i + k]) * (1.0 - a) + c[k] * a).round() as u8;
-        }
-    };
-    for (r, c) in lights.iter().zip(COLORS) {
-        let (cx, cy, rad) = ((r[0] + r[2] / 2.0) * scale, (r[1] + r[3] / 2.0) * scale, r[2] / 2.0 * scale);
-        for y in (cy - rad - 1.0) as i64..=(cy + rad + 1.0) as i64 {
-            for x in (cx - rad - 1.0) as i64..=(cx + rad + 1.0) as i64 {
-                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-                blend(x, y, c, (rad - d + 0.5).clamp(0.0, 1.0));
-            }
-        }
-    }
-    let zone = traffic_light_zone(lights);
-    let (x0, y0) = (zone[0] * scale, zone[1] * scale);
-    let (x1, y1) = (zone[2] * scale, zone[3] * scale);
-    let cyan = [0.0, 200.0, 255.0];
-    for x in x0 as i64..=x1 as i64 {
-        blend(x, y0 as i64, cyan, 0.8);
-        blend(x, y1 as i64, cyan, 0.8);
-    }
-    for y in y0 as i64..=y1 as i64 {
-        blend(x0 as i64, y, cyan, 0.8);
-        blend(x1 as i64, y, cyan, 0.8);
-    }
-}
-
-/// Visible text, icons and controls whose drawn rect comes within 4 pt of a traffic light.
-pub(super) fn traffic_light_overlaps(rt: &RuntimeCore, lights: &[[f32; 4]; 3]) -> Vec<(String, [f32; 4])> {
-    let zone = traffic_light_zone(lights);
-    rt.elements().into_iter().filter_map(|e| {
-        let drawn = e.text.is_some() || matches!(e.role, "icon" | "button" | "textbox");
-        let v = e.visible;
-        let (x1, y1) = (v[0] + v[2], v[1] + v[3]);
-        (drawn && e.opacity > 0.01 && v[2] > 0.0 && v[3] > 0.0
-            && v[0] < zone[2] && x1 > zone[0] && v[1] < zone[3] && y1 > zone[1])
-            .then_some((e.path, e.visible))
-    }).collect()
 }
 
 /// Maximum sleep interval between element checks while a keyed script event waits (`wait_s`).
@@ -836,15 +715,6 @@ fn await_key(
         }
         wake.wait_timeout(remaining.min(AWAIT_KEY_POLL_STEP));
     }
-}
-
-/// Lists visible text, icons and controls whose drawn rect comes within 4 pt of a traffic light.
-fn report_traffic_light_overlaps(rt: &RuntimeCore, lights: &[[f32; 4]; 3]) {
-    let overlaps = traffic_light_overlaps(rt, lights);
-    for (path, visible) in &overlaps {
-        eprintln!("rune: chrome: {path} overlaps the traffic lights at {:?}", visible.map(r2));
-    }
-    eprintln!("rune: chrome: traffic lights at {:?}, {} overlapping elements", lights[0].map(r2), overlaps.len());
 }
 
 /// Waits until `deadline` on the wall clock for a `--realtime` frame tick, waking early on
