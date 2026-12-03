@@ -240,6 +240,10 @@ impl RuntimeCore {
         self.host.titlebar.release_primary();
         if self.finish_app_drag_on_up(x, y) {
             self.pointer.pos = Some((x, y));
+            if self.in_viewport(x, y) {
+                self.pointer.set_left(false);
+            }
+            self.leave_after_release(false);
             return;
         }
         if self.pointer.press.held().is_some_and(|h| h.button != crate::PointerButton::Primary) {
@@ -254,6 +258,11 @@ impl RuntimeCore {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn pointer_release_lost(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         self.pointer.note_button_up(crate::PointerButton::Primary);
+        if self.cancel_app_drag_with(false) {
+            self.pointer.pos = Some((x, y));
+            self.leave_after_release(false);
+            return;
+        }
         let held = self.pointer.press.held().filter(|h| h.button == crate::PointerButton::Primary)
             .map(|h| (h.left, h.moved || !press_run::within_slop(h.at, (x, y))));
         if let Some((left, moved)) = held && self.cancel_drag_at(Some((x, y))) {

@@ -159,10 +159,32 @@ impl AppDragPreview {
 pub enum PayloadDragOutcome {
     /// An accepting target received the drop via [`El::on_payload_drop`].
     Dropped,
-    /// The drag ended without an accepting drop target (released outside, rejected, or cancelled).
+    /// The drag was released outside every window of this Rune process.
+    ///
+    /// `screen` carries the release point in physical desktop pixels — the space
+    /// `WindowOptions::position`, `AppHandle::set_position`, and `WindowHandle::set_position`
+    /// take — when the window's desktop position is known (`None` on Wayland, on the web, or in
+    /// headless runs without [`Runtime::set_window_pixels`](crate::Runtime::set_window_pixels)).
+    ReleasedOutside {
+        /// Release position in physical desktop pixels, when known.
+        screen: Option<(i32, i32)>,
+    },
+    /// The drag ended without an accepting drop target (released inside a window over a
+    /// non-accepting area, or cancelled by focus loss, a modal, or pointer reset).
     Cancelled,
     /// The user pressed Escape to cancel the drag.
     Escaped,
+}
+
+impl PayloadDragOutcome {
+    /// Release position in physical desktop pixels for [`Self::ReleasedOutside`], when known.
+    #[inline]
+    pub fn screen_point(self) -> Option<(i32, i32)> {
+        match self {
+            Self::ReleasedOutside { screen } => screen,
+            _ => None,
+        }
+    }
 }
 
 /// Lifecycle phase of a dragged [`DragPayload`] hovering over an accepting drop target.
@@ -411,9 +433,9 @@ impl El {
         self
     }
 
-    /// Called once when an in-app drag started from this source finishes (dropped, cancelled, or
-    /// escaped), including when the drop or Escape happened in another window or after this
-    /// source element unmounted.
+    /// Called once when an in-app drag started from this source finishes (dropped, released outside
+    /// every window, cancelled, or escaped), including when the drop or Escape happened in
+    /// another window or after this source element unmounted.
     pub fn on_payload_drag_end<S: 'static>(
         mut self,
         f: impl Fn(&mut S, PayloadDragOutcome, &mut Tx) + 'static,

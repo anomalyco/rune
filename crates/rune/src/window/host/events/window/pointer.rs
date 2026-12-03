@@ -264,6 +264,13 @@ impl Host {
 
     pub(in crate::window) fn host_app_drag_last_outside_screen(&self) -> Option<(i32, i32)> {
         let rt = self.app.rt();
+        #[cfg(target_os = "windows")]
+        if let Some(l) = self.win.as_ref()
+            && let Some((px, py)) = crate::platform::win32::press_point::current(&l.window)
+        {
+            let s = rt.input_scale();
+            return rt.app_drag_outside_screen_point(px as f32 / s, py as f32 / s);
+        }
         let (x, y) = rt.pointer()?;
         rt.app_drag_outside_screen_point(x, y)
     }
