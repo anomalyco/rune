@@ -3,7 +3,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::bridge::{DirectArgs, HostCtx, Key, Val};
+use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::El;
 
 use super::props::{self, Value};
@@ -26,11 +26,10 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     if !ctx.is_fn(build_fn) {
         return Err(ctx.error("view.Memo needs a build function"));
     }
-    let Some((salt, prefix, handle_key)) = top(|f| {
+    let Some((salt, prefix)) = top(|f| {
         (
             mix_salt(f.env.salt, f.env.dark, f.env.reduced_motion),
             f.env.prefix.clone(),
-            f.env.keys.el_handle,
         )
     }) else {
         return Err(ctx.error("view.Memo can only be called while rendering"));
@@ -40,15 +39,7 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     let memo_key = format!("{prefix}{key_str}");
     let id = memo_key.clone();
     let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
-        build_el(
-            ctx,
-            build_fn,
-            &[],
-            handle_key,
-            &mut failed,
-            "view.Memo build",
-        )
-        .key(id)
+        build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(id)
     });
     if let Some(message) = failed {
         top(|f| f.env.memo_failed.set(true));
@@ -58,7 +49,7 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     let handle = top(|f| f.put(el))
         .ok_or_else(|| ctx.error("view.Memo can only be called while rendering"))?
         .map_err(|m| ctx.error(&m))?;
-    Ok(wrap_handle(ctx, handle_key, handle))
+    Ok(wrap_handle(ctx, handle))
 }
 
 /// `view.Handler(fn)`: identity helper for symmetry with hosts that wrap handlers.
@@ -82,7 +73,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
             "ui.each needs items (array), a key and a version (field names or functions) and a build function",
         ));
     }
-    let Some((salt, prefix, surface, each_seq, handle_key)) = top(|f| {
+    let Some((salt, prefix, surface, each_seq)) = top(|f| {
         let seq = f.env.each_seq.get();
         f.env.each_seq.set(seq.wrapping_add(1));
         (
@@ -90,7 +81,6 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
             f.env.prefix.clone(),
             f.env.surface.clone(),
             seq,
-            f.env.keys.el_handle,
         )
     }) else {
         return Err(ctx.error("ui.each can only be called while rendering"));
@@ -103,7 +93,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     if len > MAX_ITEMS {
         return Err(ctx.error(&format!("ui.each: too many items ({len}; max {MAX_ITEMS})")));
     }
-    let out = ctx.new_array(len.min(1024));
+    let mut out = Vec::with_capacity(len.min(1024));
 
     for i in 0..len {
         let item = ctx.array_get(items, i).unwrap_or(Val::UNDEFINED);
@@ -132,7 +122,6 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
                 ctx,
                 build_fn,
                 &[item, Val::from(i)],
-                handle_key,
                 &mut failed,
                 "ui.each build",
             )
@@ -145,10 +134,9 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         let handle = top(|f| f.put(el))
             .ok_or_else(|| ctx.error("ui.each can only be called while rendering"))?
             .map_err(|m| ctx.error(&m))?;
-        let node_val = wrap_handle(ctx, handle_key, handle);
-        ctx.array_push(out, node_val);
+        out.push(wrap_handle(ctx, handle));
     }
-    Ok(out)
+    Ok(ctx.new_array_from(&out))
 }
 
 fn eval_picker(
@@ -175,7 +163,6 @@ fn build_el(
     ctx: &mut HostCtx<'_>,
     build_fn: Val,
     call_args: &[Val],
-    handle_key: Key,
     failed: &mut Option<String>,
     what: &str,
 ) -> El {
@@ -188,7 +175,7 @@ fn build_el(
             if out.is_nullish() {
                 return rune::el();
             }
-            let Some(handle) = unwrap_handle(ctx, handle_key, out) else {
+            let Some(handle) = unwrap_handle(ctx, out) else {
                 *failed = Some(format!("{what} must return a ui node"));
                 return rune::el();
             };

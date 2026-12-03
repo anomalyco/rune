@@ -637,3 +637,174 @@ module.exports = {
         "mutable style object must not be cached in Templates (expected center x 60, got {x2})"
     );
 }
+
+/// `HostCtx::async_fn` creates native Promise-returning JS functions directly from any `&mut HostCtx`
+/// (preserving `this`, variadic args, async resolve/reject, and immediate sync `Err(val)` rejection).
+#[test]
+fn host_ctx_async_fn_resolves_rejects_and_preserves_this() {
+    let options = ScriptOptions::new().setup(|host| {
+        let ctx = host.ctx();
+        let api = ctx.new_object(3);
+        let tag = ctx.new_str("api-obj");
+        ctx.obj_set_str(api, "tag", tag);
+        let add = ctx.async_fn("add", |ctx, args, done| {
+            let this_tag = ctx
+                .obj_get_str(args.this(), "tag")
+                .and_then(|v| ctx.as_str(v))
+                .unwrap_or_default();
+            let a = args
+                .get(0)
+                .as_i64()
+                .ok_or_else(|| ctx.type_error("a must be int"))?;
+            let b = args.get(1).as_i64().unwrap_or(0);
+            if a < 0 {
+                done.reject("negative");
+            } else {
+                done.complete(format!("{this_tag}:{}", a + b));
+            }
+            Ok(())
+        });
+        ctx.obj_set_str(api, "add", add);
+        host.global("API", api);
+        Ok(())
+    });
+
+    let src = r#"
+let okVal = null;
+let failMsg = null;
+let syncErr = null;
+let lateVal = null;
+module.exports = {
+    run() {
+        task.spawn(async () => {
+            okVal = await API.add(20, 22);
+            try {
+                await API.add(-1, 5);
+            } catch (e) {
+                failMsg = e.message;
+            }
+            try {
+                await API.add("bad", 1);
+            } catch (e) {
+                syncErr = e.message;
+            }
+            lateVal = await LATE_ASYNC(7);
+        });
+    },
+    state() {
+        return { okVal, failMsg, syncErr, lateVal };
+    },
+};
+"#;
+    let script = Script::with_options("async_fn_test", Sources::single(src), options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    // Also prove `HostCtx::async_fn` works outside `setup` via `Script::with_ctx`.
+    script
+        .with_ctx(|ctx| {
+            let late = ctx.async_fn("late", |_ctx, args, done| {
+                let n = args.get(0).as_i64().unwrap_or(0);
+                done.complete(n * 3);
+                Ok(())
+            });
+            ctx.set_global("LATE_ASYNC", late);
+        })
+        .expect("with_ctx");
+
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("run", []).expect("run");
+    for step in 1..=6 {
+        rt.frame(step as f64 * 0.016);
+    }
+
+    let st = rt.state.query("state", []).expect("state");
+    assert_eq!(st.get("okVal").as_str(), Some("api-obj:42"));
+    assert_eq!(st.get("failMsg").as_str(), Some("negative"));
+    assert_eq!(st.get("syncErr").as_str(), Some("a must be int"));
+    assert_eq!(st.get("lateVal").as_i64(), Some(21));
+    assert!(
+        rt.state.log().is_empty(),
+        "unexpected logs: {:?}",
+        rt.state.log()
+    );
+}
+
+/// `HostCtx::new_array_from` builds inline and overflow arrays cleanly (also exercising `ValBuf`
+/// overflow past 16 slots), and `with_user_data_or_default` lazily initializes per-VM state.
+#[test]
+fn host_ctx_new_array_from_and_with_user_data_or_default() {
+    #[derive(Default)]
+    struct Counter {
+        hits: u32,
+        labels: Vec<String>,
+    }
+
+    let script = Script::new(
+        "array_and_userdata",
+        Sources::single("module.exports = {};"),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let (empty_len, small_sum, big_len, big_last, hits_after_ctx) = script
+        .with_ctx(|ctx| {
+            let empty = ctx.new_array_from(&[]);
+            let empty_len = ctx.array_len(empty);
+
+            let small_items: Vec<Val> = (1..=4).map(Val::from).collect();
+            let small = ctx.new_array_from(&small_items);
+            let small_sum: i64 = (0..4)
+                .filter_map(|i| ctx.array_get(small, i).and_then(Val::as_i64))
+                .sum();
+
+            // 24 heap-backed string Vals exceed the 16-slot inline ValBuf and exercise overflow.
+            let big_items: Vec<Val> = (0..24).map(|i| ctx.new_str(&format!("item-{i}"))).collect();
+            let big = ctx.new_array_from(&big_items);
+            let big_len = ctx.array_len(big);
+            let big_last = ctx.array_get(big, 23).and_then(|v| ctx.as_str(v));
+
+            let first = ctx
+                .with_user_data_or_default::<Counter, _>(|c| {
+                    c.hits += 1;
+                    c.labels.push("first".to_owned());
+                    c.hits
+                })
+                .expect("first user_data_or_default");
+            assert_eq!(first, 1);
+
+            let second = ctx
+                .with_user_data_or_default::<Counter, _>(|c| {
+                    c.hits += 2;
+                    c.labels.push("second".to_owned());
+                    c.hits
+                })
+                .expect("second user_data_or_default");
+
+            (empty_len, small_sum, big_len, big_last, second)
+        })
+        .expect("with_ctx");
+
+    assert_eq!(empty_len, Some(0));
+    assert_eq!(small_sum, 10);
+    assert_eq!(big_len, Some(24));
+    assert_eq!(big_last.as_deref(), Some("item-23"));
+    assert_eq!(hits_after_ctx, 3);
+
+    let labels = script
+        .with_session(|s| {
+            s.with_user_data_or_default::<Counter, _>(|c| {
+                c.hits += 1;
+                (c.hits, c.labels.clone())
+            })
+        })
+        .flatten()
+        .expect("session user_data_or_default");
+    assert_eq!(labels.0, 4);
+    assert_eq!(labels.1, vec!["first".to_owned(), "second".to_owned()]);
+}

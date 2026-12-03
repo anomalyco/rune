@@ -3,37 +3,45 @@
 //! Uses a private lifetime-erased `dyn RawHost` inside a `RefCell` so all read methods work on
 //! `&HostCtx<'_>` and callers never see the invariant VM lifetime `'a`.
 
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::cell::RefCell;
+use std::rc::Weak;
 
-use super::raw::{EntryKey, RawHost};
-use super::{DirectArgs, FnHandle, Key, SlotKind, Val, ValHandle};
+use super::raw::RawHost;
+use super::{
+    DirectArgs, FnHandle, Key, SlotKind, Val, ValHandle, user_data_get, user_data_set,
+    user_data_with, user_data_with_mut, user_data_with_or_default,
+};
+use crate::Completer;
+use crate::task::Sched;
 
 /// Active host execution context inside a PsychoScript session entry or host callback.
 pub struct HostCtx<'a> {
     raw: RefCell<&'a mut dyn RawHost>,
-    vm_id: u64,
 }
 
 impl<'a> HostCtx<'a> {
-    pub(crate) fn new(raw: &'a mut dyn RawHost, vm_id: u64) -> Self {
+    pub(crate) fn new(raw: &'a mut dyn RawHost) -> Self {
         HostCtx {
             raw: RefCell::new(raw),
-            vm_id,
         }
     }
 
     pub(crate) fn reborrow(&mut self) -> HostCtx<'_> {
         HostCtx {
             raw: RefCell::new(*self.raw.get_mut()),
-            vm_id: self.vm_id,
         }
     }
 
     /// Unique identifier for the active VM session.
     #[inline]
     pub fn vm_id(&self) -> u64 {
-        self.vm_id
+        self.raw.borrow().vm_id()
+    }
+
+    #[inline]
+    pub(crate) fn garbage(&self) -> Weak<RefCell<Vec<psychoscript::Root>>> {
+        self.raw.borrow().garbage()
     }
 
     /// Whether a fatal VM condition (e.g. slice/memory limit) has ended this session.
@@ -56,16 +64,6 @@ impl<'a> HostCtx<'a> {
             Val::Slot(_, _, SlotKind::Object | SlotKind::Array | SlotKind::Bytes) => "object",
             Val::Slot(_, _, SlotKind::Other) => self.raw.borrow().type_of_other(v),
         }
-    }
-
-    #[inline]
-    pub fn type_of(&self, v: Val) -> &'static str {
-        self.type_name(v)
-    }
-
-    #[inline]
-    pub fn is_str(&self, v: Val) -> bool {
-        v.is_str()
     }
 
     #[inline]
@@ -92,11 +90,6 @@ impl<'a> HostCtx<'a> {
     }
 
     #[inline]
-    pub fn is_function(&self, v: Val) -> bool {
-        self.is_fn(v)
-    }
-
-    #[inline]
     pub fn is_bytes(&self, v: Val) -> bool {
         matches!(v, Val::Slot(_, _, SlotKind::Bytes))
     }
@@ -109,6 +102,7 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow().text(v)
     }
 
+    #[deprecated(note = "use as_str")]
     #[inline]
     pub fn to_string_lossy(&self, v: Val) -> Option<String> {
         self.as_str(v)
@@ -169,7 +163,13 @@ impl<'a> HostCtx<'a> {
 
     #[inline]
     pub fn new_array(&mut self, _capacity: usize) -> Val {
-        self.raw.borrow_mut().new_array()
+        self.raw.borrow_mut().new_array_from(&[])
+    }
+
+    /// Creates a JS array initialized from `items` in a single native allocation.
+    #[inline]
+    pub fn new_array_from(&mut self, items: &[Val]) -> Val {
+        self.raw.borrow_mut().new_array_from(items)
     }
 
     #[inline]
@@ -192,11 +192,6 @@ impl<'a> HostCtx<'a> {
     #[inline]
     pub fn key(&mut self, name: &str) -> Key {
         Key::intern(name)
-    }
-
-    #[inline]
-    pub fn key_name(&self, key: Key) -> &'static str {
-        key.as_str()
     }
 
     #[inline]
@@ -234,34 +229,14 @@ impl<'a> HostCtx<'a> {
         }
     }
 
-    #[inline]
-    pub fn obj_push_new(&mut self, o: Val, key: Key, val: Val) {
-        self.obj_set(o, key, val);
-    }
-
     /// Iterates own enumerable properties of `o` safely without interning or leaking keys.
     pub fn obj_for_each(&self, o: Val, mut f: impl FnMut(&str, Val)) {
         if !o.is_obj_ref() {
             return;
         }
         let entries = self.raw.borrow_mut().obj_entries(o);
-        for (key, val) in entries {
-            f(key.as_str(), val);
-        }
-    }
-
-    /// Iterates own enumerable properties of `o`, looking up already-interned [`Key`]s read-only
-    /// (never allocating or leaking dynamic keys).
-    pub fn obj_for_each_key(&self, o: Val, mut f: impl FnMut(Option<Key>, &str, Val)) {
-        if !o.is_obj_ref() {
-            return;
-        }
-        let entries = self.raw.borrow_mut().obj_entries(o);
-        for (entry_key, val) in entries {
-            match entry_key {
-                EntryKey::Known(k) => f(Some(k), k.as_str(), val),
-                EntryKey::Dynamic(name) => f(None, &name, val),
-            }
+        for (start, end, val) in entries.entries {
+            f(&entries.names[start..end], val);
         }
     }
 
@@ -293,21 +268,6 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow_mut().parse_json(text)
     }
 
-    pub fn array_for_each(&self, a: Val, mut f: impl FnMut(usize, Val)) {
-        const MAX_ITER: usize = 100_000;
-        let Some(len) = self.array_len(a) else {
-            return;
-        };
-        let count = len.min(MAX_ITER);
-        let mut items = Vec::with_capacity(count.min(1024));
-        for i in 0..count {
-            items.push(self.array_get(a, i).unwrap_or(Val::Undefined));
-        }
-        for (i, item) in items.into_iter().enumerate() {
-            f(i, item);
-        }
-    }
-
     // ---- Globals ------------------------------------------------------------------------------
 
     #[inline]
@@ -318,11 +278,6 @@ impl<'a> HostCtx<'a> {
     #[inline]
     pub fn get_global(&self, name: &str) -> Option<Val> {
         self.raw.borrow_mut().get_global(name)
-    }
-
-    #[inline]
-    pub fn get_global_by_key(&self, key: Key) -> Option<Val> {
-        self.get_global(key.as_str())
     }
 
     // ---- Functions & Pinning ------------------------------------------------------------------
@@ -353,6 +308,45 @@ impl<'a> HostCtx<'a> {
         })
     }
 
+    /// Creates a JS function returning a native `Promise` settled when `f` completes its [`Completer`].
+    ///
+    /// Returning `Err(val)` immediately rejects the returned `Promise` with `val` and releases
+    /// the settlement handle.
+    pub fn async_fn(
+        &mut self,
+        name: &str,
+        f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>, Completer) -> Result<(), Val> + 'static,
+    ) -> Val {
+        let Some((shared, prelude_async)) = self
+            .with_user_data::<Sched, _>(|s| Some((s.shared.clone(), s.prelude_async()?)))
+            .flatten()
+        else {
+            return self.new_local_fn(name, |ctx, _| {
+                Err(ctx.error("async_fn requires a Script VM session"))
+            });
+        };
+        let submit = self.new_local_fn(name, move |ctx, args| {
+            let Some(settle) = ctx.pin_fn(args.get(0)) else {
+                return Err(ctx.type_error("async submit missing settle"));
+            };
+            let done = shared.job();
+            let job_id = done.id;
+            ctx.with_user_data_mut::<Sched, _>(|s| s.register_job(job_id, settle));
+            if let Err(err) = f(ctx, args.tail(), done) {
+                if let Some(Some(handle)) =
+                    ctx.with_user_data_mut::<Sched, _>(|s| s.cancel_job(job_id))
+                {
+                    ctx.unpin_fn(handle);
+                }
+                return Err(err);
+            }
+            Ok(Val::UNDEFINED)
+        });
+        let wrapper = self.get_fn(prelude_async);
+        self.call_fn_val(wrapper, Val::UNDEFINED, &[submit])
+            .unwrap_or(Val::UNDEFINED)
+    }
+
     #[inline]
     pub fn call_fn_val(&mut self, f: Val, this: Val, args: &[Val]) -> Result<Val, Val> {
         self.raw.borrow_mut().call_fn_val(f, this, args)
@@ -361,7 +355,6 @@ impl<'a> HostCtx<'a> {
     #[inline]
     pub fn pin_val(&mut self, v: Val) -> ValHandle {
         ValHandle {
-            vm_id: self.vm_id,
             root: self.raw.borrow_mut().root(v),
         }
     }
@@ -372,17 +365,11 @@ impl<'a> HostCtx<'a> {
             return None;
         }
         let root = self.raw.borrow_mut().root(v)?;
-        Some(FnHandle {
-            vm_id: self.vm_id,
-            root,
-        })
+        Some(FnHandle { root })
     }
 
     #[inline]
     pub fn get_val(&self, h: ValHandle) -> Val {
-        if h.vm_id != self.vm_id {
-            return Val::Undefined;
-        }
         match h.root {
             Some(root) => self.raw.borrow_mut().get_root(root),
             None => Val::Undefined,
@@ -391,26 +378,19 @@ impl<'a> HostCtx<'a> {
 
     #[inline]
     pub fn get_fn(&self, h: FnHandle) -> Val {
-        if h.vm_id != self.vm_id {
-            return Val::Undefined;
-        }
         self.raw.borrow_mut().get_root(h.root)
     }
 
     #[inline]
     pub fn unpin_val(&mut self, h: ValHandle) {
-        if h.vm_id == self.vm_id
-            && let Some(root) = h.root
-        {
+        if let Some(root) = h.root {
             self.raw.borrow_mut().unroot(root);
         }
     }
 
     #[inline]
     pub fn unpin_fn(&mut self, h: FnHandle) {
-        if h.vm_id == self.vm_id {
-            self.raw.borrow_mut().unroot(h.root);
-        }
+        self.raw.borrow_mut().unroot(h.root);
     }
 
     // ---- Modules ------------------------------------------------------------------------------
@@ -428,27 +408,19 @@ impl<'a> HostCtx<'a> {
     // ---- User data ----------------------------------------------------------------------------
 
     pub fn set_user_data<T: Any + 'static>(&mut self, data: T) {
-        let Some(table) = self.raw.borrow().user_data_table() else {
-            return;
-        };
-        let old = table.borrow_mut().insert(TypeId::of::<T>(), Box::new(data));
-        drop(old);
+        if let Some(table) = self.raw.borrow().user_data_table() {
+            user_data_set(&table, data);
+        }
     }
 
     pub fn get_user_data<T: Any + Clone + 'static>(&self) -> Option<T> {
         let table = self.raw.borrow().user_data_table()?;
-        table
-            .borrow()
-            .get(&TypeId::of::<T>())
-            .and_then(|b| b.downcast_ref::<T>())
-            .cloned()
+        user_data_get(&table)
     }
 
     pub fn with_user_data<T: Any + 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         let table = self.raw.borrow().user_data_table()?;
-        let map = table.borrow();
-        let val = map.get(&TypeId::of::<T>())?.downcast_ref::<T>()?;
-        Some(f(val))
+        user_data_with(&table, f)
     }
 
     pub fn with_user_data_mut<T: Any + 'static, R>(
@@ -456,8 +428,15 @@ impl<'a> HostCtx<'a> {
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
         let table = self.raw.borrow().user_data_table()?;
-        let mut map = table.borrow_mut();
-        let val = map.get_mut(&TypeId::of::<T>())?.downcast_mut::<T>()?;
-        Some(f(val))
+        user_data_with_mut(&table, f)
+    }
+
+    /// Borrows typed per-VM host state mutably, inserting `T::default()` if absent.
+    pub fn with_user_data_or_default<T: Default + 'static, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let table = self.raw.borrow().user_data_table()?;
+        user_data_with_or_default(&table, f)
     }
 }

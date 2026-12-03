@@ -170,11 +170,11 @@ fn from_val_inner(ctx: &HostCtx<'_>, v: Val, depth: usize, budget: &mut usize) -
     if let Some(n) = v.as_f64() {
         return Data::Number(n);
     }
-    if let Some(s) = ctx.to_string_lossy(v) {
+    if let Some(s) = ctx.as_str(v) {
         return Data::String(s);
     }
     if let Some(bytes) = ctx.as_bytes(v) {
-        return Data::Bytes(bytes.to_vec());
+        return Data::Bytes(bytes);
     }
     if depth >= MAX_DEPTH {
         return Data::Nil;
@@ -213,12 +213,11 @@ fn to_val_inner(data: &Data, ctx: &mut HostCtx<'_>, depth: usize) -> Val {
         Data::Bytes(b) => ctx.new_bytes(b),
         Data::List(_) | Data::Map(_) if depth >= MAX_DEPTH => Val::NULL,
         Data::List(items) => {
-            let arr = ctx.new_array(items.len());
-            for item in items {
-                let v = to_val_inner(item, ctx, depth + 1);
-                ctx.array_push(arr, v);
-            }
-            arr
+            let vals: Vec<Val> = items
+                .iter()
+                .map(|item| to_val_inner(item, ctx, depth + 1))
+                .collect();
+            ctx.new_array_from(&vals)
         }
         Data::Map(fields) => {
             let obj = ctx.new_object(fields.len());

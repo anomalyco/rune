@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use crate::bridge::{DirectArgs, HostCtx, Key, Val};
+use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, GrowthSpec, col};
 use rustc_hash::FxHashMap;
 
@@ -39,7 +39,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         return Err(ctx.error("ui.virtualList needs a props object"));
     }
 
-    let built = (|| -> Result<(u64, Key), String> {
+    let built = (|| -> Result<u64, String> {
         let env = top(|f| f.env.clone()).ok_or("ui nodes can only be built while rendering")?;
         let mut p = Props::new(&env);
         let mut list = col();
@@ -54,13 +54,13 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         let mut scroll_to_index: Option<Option<i64>> = None;
         let mut err: Option<String> = None;
 
-        ctx.obj_for_each_key(props_obj, |prop_key, name, val| {
+        ctx.obj_for_each(props_obj, |name, val| {
             if err.is_some() {
                 return;
             }
             let owned = props::read(ctx, val);
             let v = owned.as_ref();
-            match (prop_key.and_then(|k| env.keys.atom(k)), v) {
+            match (props::atom(name), v) {
                 (Some(Atom::Count), Value::Num(n)) => {
                     if !(n.is_finite() && (0.0..=1_000_000.0).contains(&n)) {
                         err = Some("ui.virtualList count must be 0..1000000".into());
@@ -226,14 +226,13 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         top(|frame| {
             p.finish(&mut list, &frame.env, false, None, frame.attach);
             let el = (frame.attach.rows)(list, spec);
-            let handle = frame.put(el)?;
-            Ok((handle, frame.env.keys.el_handle))
+            frame.put(el)
         })
         .ok_or("ui nodes can only be built while rendering")?
     })();
 
-    let (handle, handle_key) = built.map_err(|msg| ctx.error(&msg))?;
-    Ok(wrap_handle(ctx, handle_key, handle))
+    let handle = built.map_err(|msg| ctx.error(&msg))?;
+    Ok(wrap_handle(ctx, handle))
 }
 
 fn read_versions(ctx: &HostCtx<'_>, arr: Val, count: usize) -> Result<Vec<u64>, String> {

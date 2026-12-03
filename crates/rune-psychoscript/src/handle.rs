@@ -4,18 +4,8 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use crate::bridge::{FnHandle, HostCtx, Key, Session, Val, ValHandle};
-
 use crate::Data;
-
-/// Direct alias for a live PsychoScript session.
-pub type JsRuntime = Session;
-
-/// Direct alias for a borrowed VM context inside host functions.
-pub type JsCtx<'a> = HostCtx<'a>;
-
-/// Shared per-VM queue of native pinned [`psychoscript::Root`]s released when Rust handles drop.
-pub(crate) type GarbageQueue = Rc<RefCell<Vec<psychoscript::Root>>>;
+use crate::bridge::{FnHandle, HostCtx, Key, Val, ValHandle};
 
 /// Tracks a pinned VM root; dropping the last clone queues the root for O(1) release on the next VM entry.
 pub(crate) struct PinGuard {
@@ -52,13 +42,6 @@ impl Drop for PinGuard {
     }
 }
 
-/// Per-VM metadata stored in `Session` user data so `HostCtx` can mint auto-unpinning [`JsVal`] / [`JsFn`] / [`JsObj`].
-#[derive(Clone)]
-pub(crate) struct PinOwner {
-    pub(crate) vm_id: u64,
-    pub(crate) garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
-}
-
 /// A GC-rooted, reference-counted handle to an arbitrary JS value.
 #[derive(Clone)]
 pub struct JsVal {
@@ -69,12 +52,11 @@ pub struct JsVal {
 impl JsVal {
     /// Pins `val` inside `ctx`'s active VM so it stays rooted until the last clone of [`JsVal`] drops.
     pub fn pin(ctx: &mut HostCtx<'_>, val: Val) -> Option<Self> {
-        let owner = ctx.get_user_data::<PinOwner>()?;
         let handle = ctx.pin_val(val);
-        handle.root()?;
+        let root = handle.root()?;
         Some(JsVal {
             handle,
-            guard: PinGuard::new(handle.root(), owner.vm_id, owner.garbage),
+            guard: PinGuard::new(Some(root), ctx.vm_id(), ctx.garbage()),
         })
     }
 
@@ -107,24 +89,12 @@ impl JsObj {
         if !val.is_obj_ref() {
             return None;
         }
-        let owner = ctx.get_user_data::<PinOwner>()?;
         let handle = ctx.pin_val(val);
-        handle.root()?;
+        let root = handle.root()?;
         Some(JsObj {
             handle,
-            guard: PinGuard::new(handle.root(), owner.vm_id, owner.garbage),
+            guard: PinGuard::new(Some(root), ctx.vm_id(), ctx.garbage()),
         })
-    }
-
-    pub(crate) fn from_pinned(
-        handle: ValHandle,
-        vm_id: u64,
-        garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
-    ) -> Self {
-        JsObj {
-            handle,
-            guard: PinGuard::new(handle.root(), vm_id, garbage),
-        }
     }
 
     /// The VM id this handle belongs to.
@@ -163,7 +133,7 @@ impl JsObj {
     /// Reads an own string property.
     pub fn get_str(&self, ctx: &mut HostCtx<'_>, name: &str) -> Option<String> {
         let v = self.get(ctx, name)?;
-        ctx.to_string_lossy(v)
+        ctx.as_str(v)
     }
 
     /// Reads an own numeric property.
@@ -187,11 +157,10 @@ pub struct JsFn {
 impl JsFn {
     /// Pins a callable [`Val`] inside `ctx`'s active VM. Returns `None` if `val` is not callable.
     pub fn pin(ctx: &mut HostCtx<'_>, val: Val) -> Option<Self> {
-        let owner = ctx.get_user_data::<PinOwner>()?;
         let handle = ctx.pin_fn(val)?;
         Some(JsFn {
             handle,
-            guard: PinGuard::new(Some(handle.root()), owner.vm_id, owner.garbage),
+            guard: PinGuard::new(Some(handle.root()), ctx.vm_id(), ctx.garbage()),
         })
     }
 

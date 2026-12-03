@@ -11,13 +11,12 @@ use rustc_hash::FxHashMap;
 
 use crate::bridge::{FnHandle, HostCtx, Session, Val, ValHandle};
 use crate::error::{JsError, JsResult};
-use crate::handle::{GarbageQueue, JsObj, PinOwner};
+use crate::handle::JsObj;
 use crate::require::ModuleLoader;
 use crate::sources::Compiled;
 use crate::task::{self, Sched};
 use crate::ui::host::{HostNode, install_host_nodes};
 use crate::ui::nodes::install_builtins;
-use crate::ui::props::PropKeys;
 use crate::ui::view::{view_handler, view_memo};
 use crate::workers::Shared;
 use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
@@ -41,8 +40,6 @@ pub(crate) struct Vm {
     pub(crate) id: u64,
     pub(crate) module: RefCell<Option<ValHandle>>,
     pub(crate) view: ValHandle,
-    pub(crate) keys: Rc<PropKeys>,
-    pub(crate) garbage: GarbageQueue,
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     pub(crate) run_task: FnHandle,
@@ -51,12 +48,10 @@ pub(crate) struct Vm {
 /// Host registration context passed to [`ScriptOptions::setup`](crate::ScriptOptions::setup).
 pub struct Host<'a> {
     ctx: HostCtx<'a>,
-    shared: &'a Arc<Shared>,
     modules: &'a Rc<RefCell<FxHashMap<String, ValHandle>>>,
     signals: &'a Rc<RefCell<FxHashMap<String, FnHandle>>>,
     prelude_signal: FnHandle,
     prelude_script_signal: FnHandle,
-    prelude_async: FnHandle,
 }
 
 impl<'a> Host<'a> {
@@ -91,15 +86,13 @@ impl<'a> Host<'a> {
             .ctx
             .call_fn_val(f, Val::UNDEFINED, &[])
             .map_err(|e| JsError::runtime(self.ctx.format_val(e)))?;
-        let sig_k = self.ctx.key("signal");
-        let fire_k = self.ctx.key("fire");
         let sig = self
             .ctx
-            .obj_get(pair, sig_k)
+            .obj_get_str(pair, "signal")
             .ok_or_else(|| JsError::runtime("prelude signal missing"))?;
         let fire_val = self
             .ctx
-            .obj_get(pair, fire_k)
+            .obj_get_str(pair, "fire")
             .ok_or_else(|| JsError::runtime("prelude signal fire missing"))?;
         let fire = self
             .ctx
@@ -122,40 +115,13 @@ impl<'a> Host<'a> {
         name: &str,
         start: impl Fn(&mut HostCtx<'_>, Vec<Val>, Completer) -> JsResult<()> + 'static,
     ) -> JsResult<Val> {
-        let shared = self.shared.clone();
-        let submit = self.ctx.new_local_fn(name, move |ctx, args| {
-            let Some(resolve) = ctx.pin_fn(args.get(0)) else {
-                return Err(ctx.type_error("async submit missing resolve"));
-            };
-            let Some(reject) = ctx.pin_fn(args.get(1)) else {
-                ctx.unpin_fn(resolve);
-                return Err(ctx.type_error("async submit missing reject"));
-            };
-            let arr = args.get(2);
-            let len = ctx.array_len(arr).unwrap_or(0).min(10_000);
-            let mut user_args = Vec::with_capacity(len.min(1024));
-            for i in 0..len {
-                user_args.push(ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED));
+        let wrapped = self.ctx.async_fn(name, move |ctx, args, done| {
+            let mut user_args = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                user_args.push(args.get(i));
             }
-            let done = shared.job();
-            let job_id = done.id;
-            ctx.with_user_data_mut::<Sched, _>(|s| s.register_job(job_id, resolve, reject));
-            if let Err(err) = start(ctx, user_args, done) {
-                if let Some(Some((r, j))) =
-                    ctx.with_user_data_mut::<Sched, _>(|s| s.cancel_job(job_id))
-                {
-                    ctx.unpin_fn(r);
-                    ctx.unpin_fn(j);
-                }
-                return Err(err.to_val(ctx));
-            }
-            Ok(Val::UNDEFINED)
+            start(ctx, user_args, done).map_err(|err| err.to_val(ctx))
         });
-        let async_fn = self.ctx.get_fn(self.prelude_async);
-        let wrapped = self
-            .ctx
-            .call_fn_val(async_fn, Val::UNDEFINED, &[submit])
-            .map_err(|e| JsError::runtime(self.ctx.format_val(e)))?;
         Ok(wrapped)
     }
 }
@@ -174,8 +140,6 @@ pub(crate) struct Base {
     session: Session,
     id: u64,
     view: ValHandle,
-    keys: Rc<PropKeys>,
-    garbage: GarbageQueue,
     modules: Rc<RefCell<FxHashMap<String, ValHandle>>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     run_task: FnHandle,
@@ -192,122 +156,105 @@ impl Base {
         .map_err(ScriptError::from)?;
 
         let id = session.vm_id();
-        let garbage: GarbageQueue = Rc::default();
-        session.set_user_data(PinOwner {
-            vm_id: id,
-            garbage: Rc::downgrade(&garbage),
-        });
-        session.set_user_data(Sched::new(setup.shared.clone(), 0.0));
+        session.set_user_data(Sched::new(setup.shared, 0.0));
 
         let prelude_mod = prelude_module()?;
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
         let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
 
-        let modules_in = modules.clone();
-        let signals_in = signals.clone();
-        let shared = setup.shared;
         let nodes = setup.nodes;
         let host_setup = setup.host;
         let log_fn = setup.log;
 
-        let (keys, view, run_task) = session
-            .with_ctx(
-                move |ctx| -> Result<(Rc<PropKeys>, ValHandle, FnHandle), ScriptError> {
-                    let keys = Rc::new(PropKeys::new(ctx));
-                    let prelude_factory = ctx
-                        .eval_compiled(prelude_mod)
-                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
-                    let bridge = task::build_host_bridge(ctx, log_fn);
-                    let prelude = ctx
-                        .call_fn_val(prelude_factory, Val::UNDEFINED, &[bridge])
-                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+        let (view, run_task) = session
+            .with_ctx(|ctx| -> Result<(ValHandle, FnHandle), ScriptError> {
+                let prelude_factory = ctx
+                    .eval_compiled(prelude_mod)
+                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                let bridge = task::build_host_bridge(ctx, log_fn);
+                let prelude = ctx
+                    .call_fn_val(prelude_factory, Val::UNDEFINED, &[bridge])
+                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
 
-                    let get = |ctx: &mut HostCtx<'_>, k: &str| {
-                        let key = ctx.key(k);
-                        ctx.obj_get(prelude, key).unwrap_or(Val::UNDEFINED)
+                let get = |ctx: &HostCtx<'_>, k: &str| {
+                    ctx.obj_get_str(prelude, k).unwrap_or(Val::UNDEFINED)
+                };
+                let task_val = get(ctx, "task");
+                let console_val = get(ctx, "console");
+                let set_timeout_val = get(ctx, "setTimeout");
+                let clear_timeout_val = get(ctx, "clearTimeout");
+                let set_interval_val = get(ctx, "setInterval");
+                let clear_interval_val = get(ctx, "clearInterval");
+                let sig_val = get(ctx, "signal");
+                let script_sig_val = get(ctx, "scriptSignal");
+                let async_val = get(ctx, "asyncFn");
+                let run_task_val = get(ctx, "runTask");
+
+                let sig_fn = ctx.pin_fn(sig_val).ok_or_else(|| {
+                    ScriptError::new(ErrorKind::Runtime, "prelude.signal missing")
+                })?;
+                let script_sig_fn = ctx.pin_fn(script_sig_val).ok_or_else(|| {
+                    ScriptError::new(ErrorKind::Runtime, "prelude.scriptSignal missing")
+                })?;
+                let async_fn = ctx.pin_fn(async_val).ok_or_else(|| {
+                    ScriptError::new(ErrorKind::Runtime, "prelude.asyncFn missing")
+                })?;
+                let run_task_fn = ctx.pin_fn(run_task_val).ok_or_else(|| {
+                    ScriptError::new(ErrorKind::Runtime, "prelude.runTask missing")
+                })?;
+
+                ctx.with_user_data_mut::<Sched, _>(|s| s.set_prelude_async(async_fn));
+
+                ctx.set_global("task", task_val);
+                ctx.set_global("console", console_val);
+                ctx.set_global("setTimeout", set_timeout_val);
+                ctx.set_global("clearTimeout", clear_timeout_val);
+                ctx.set_global("setInterval", set_interval_val);
+                ctx.set_global("clearInterval", clear_interval_val);
+
+                let signal_mod = ctx.new_object(1);
+                let ssf = ctx.get_fn(script_sig_fn);
+                ctx.obj_set_str(signal_mod, "new", ssf);
+
+                let ui_mod = ctx.new_object(16 + nodes.len());
+                install_builtins(ctx, ui_mod);
+                install_host_nodes(ctx, ui_mod, &nodes);
+
+                let view_obj = ctx.new_object(4);
+                let memo_fn = ctx.new_local_fn("Memo", view_memo);
+                let handler_fn = ctx.new_local_fn("Handler", view_handler);
+                ctx.obj_set_str(view_obj, "Memo", memo_fn);
+                ctx.obj_set_str(view_obj, "Handler", handler_fn);
+                ctx.obj_set_str(view_obj, "dark", Val::bool(false));
+                ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
+
+                {
+                    let mut m = modules.borrow_mut();
+                    m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
+                    m.insert("@rune/ui".to_owned(), ctx.pin_val(ui_mod));
+                }
+
+                let view = ctx.pin_val(view_obj);
+
+                if let Some(host_setup) = host_setup {
+                    let mut host = Host {
+                        ctx: ctx.reborrow(),
+                        modules: &modules,
+                        signals: &signals,
+                        prelude_signal: sig_fn,
+                        prelude_script_signal: script_sig_fn,
                     };
-                    let task_val = get(ctx, "task");
-                    let console_val = get(ctx, "console");
-                    let set_timeout_val = get(ctx, "setTimeout");
-                    let clear_timeout_val = get(ctx, "clearTimeout");
-                    let set_interval_val = get(ctx, "setInterval");
-                    let clear_interval_val = get(ctx, "clearInterval");
-                    let sig_val = get(ctx, "signal");
-                    let script_sig_val = get(ctx, "scriptSignal");
-                    let async_val = get(ctx, "asyncFn");
-                    let run_task_val = get(ctx, "runTask");
+                    host_setup(&mut host)?;
+                }
 
-                    let sig_fn = ctx.pin_fn(sig_val).ok_or_else(|| {
-                        ScriptError::new(ErrorKind::Runtime, "prelude.signal missing")
-                    })?;
-                    let script_sig_fn = ctx.pin_fn(script_sig_val).ok_or_else(|| {
-                        ScriptError::new(ErrorKind::Runtime, "prelude.scriptSignal missing")
-                    })?;
-                    let async_fn = ctx.pin_fn(async_val).ok_or_else(|| {
-                        ScriptError::new(ErrorKind::Runtime, "prelude.asyncFn missing")
-                    })?;
-                    let run_task_fn = ctx.pin_fn(run_task_val).ok_or_else(|| {
-                        ScriptError::new(ErrorKind::Runtime, "prelude.runTask missing")
-                    })?;
-
-                    ctx.set_global("task", task_val);
-                    ctx.set_global("console", console_val);
-                    ctx.set_global("setTimeout", set_timeout_val);
-                    ctx.set_global("clearTimeout", clear_timeout_val);
-                    ctx.set_global("setInterval", set_interval_val);
-                    ctx.set_global("clearInterval", clear_interval_val);
-
-                    let signal_mod = ctx.new_object(1);
-                    let k_new = ctx.key("new");
-                    let ssf = ctx.get_fn(script_sig_fn);
-                    ctx.obj_push_new(signal_mod, k_new, ssf);
-
-                    let ui_mod = ctx.new_object(16 + nodes.len());
-                    install_builtins(ctx, ui_mod);
-                    install_host_nodes(ctx, ui_mod, &nodes);
-
-                    let view_obj = ctx.new_object(4);
-                    let memo_fn = ctx.new_local_fn("Memo", view_memo);
-                    let handler_fn = ctx.new_local_fn("Handler", view_handler);
-                    let k_memo = ctx.key("Memo");
-                    let k_handler = ctx.key("Handler");
-                    ctx.obj_push_new(view_obj, k_memo, memo_fn);
-                    ctx.obj_push_new(view_obj, k_handler, handler_fn);
-                    ctx.obj_push_new(view_obj, keys.dark, Val::bool(false));
-                    ctx.obj_push_new(view_obj, keys.reduced_motion, Val::bool(false));
-
-                    {
-                        let mut m = modules_in.borrow_mut();
-                        m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
-                        m.insert("@rune/ui".to_owned(), ctx.pin_val(ui_mod));
-                    }
-
-                    let view = ctx.pin_val(view_obj);
-
-                    if let Some(host_setup) = host_setup {
-                        let mut host = Host {
-                            ctx: ctx.reborrow(),
-                            shared: &shared,
-                            modules: &modules_in,
-                            signals: &signals_in,
-                            prelude_signal: sig_fn,
-                            prelude_script_signal: script_sig_fn,
-                            prelude_async: async_fn,
-                        };
-                        host_setup(&mut host)?;
-                    }
-
-                    Ok((keys, view, run_task_fn))
-                },
-            )
+                Ok((view, run_task_fn))
+            })
             .map_err(ScriptError::from)??;
 
         Ok(Base {
             session,
             id,
             view,
-            keys,
-            garbage,
             modules,
             signals,
             run_task,
@@ -325,19 +272,16 @@ impl Vm {
             mut session,
             id,
             view,
-            keys,
-            garbage,
             modules,
             signals,
             run_task,
         } = base;
         session.with_user_data_mut::<Sched, _>(|s| s.set_clock(clock));
         let loader = ModuleLoader::new(compiled.clone(), modules);
-        let loader_in = loader.clone();
         let entry = compiled.entry.clone();
         session
-            .with_ctx(move |ctx| {
-                let root_require = loader_in.make_require(ctx, entry);
+            .with_ctx(|ctx| {
+                let root_require = loader.make_require(ctx, entry);
                 ctx.set_global("require", root_require);
             })
             .map_err(ScriptError::from)?;
@@ -346,8 +290,6 @@ impl Vm {
             id,
             module: RefCell::new(None),
             view,
-            keys,
-            garbage,
             templates: Rc::default(),
             signals,
             run_task,
@@ -363,8 +305,7 @@ impl Vm {
     ) -> Result<ValHandle, ScriptError> {
         let obj = if ctx.is_fn(val) {
             let o = ctx.new_object(1);
-            let k = ctx.key("render");
-            ctx.obj_push_new(o, k, val);
+            ctx.obj_set_str(o, "render", val);
             o
         } else if ctx.is_object(val) {
             val
@@ -389,25 +330,13 @@ impl Vm {
     pub(crate) fn module_obj(&self) -> Option<JsObj> {
         let handle = (*self.module.borrow())?;
         let mut session = self.session.borrow_mut();
-        let pin = session
-            .with_ctx(move |ctx| {
+        session
+            .with_ctx(|ctx| {
                 let v = ctx.get_val(handle);
-                ctx.pin_val(v)
+                JsObj::pin(ctx, v)
             })
-            .ok()?;
-        Some(JsObj::from_pinned(
-            pin,
-            self.id,
-            Rc::downgrade(&self.garbage),
-        ))
-    }
-
-    /// Releases any pinned JS roots queued by dropped `JsVal` / `JsObj` / `JsFn` / `Callback` handles.
-    pub(crate) fn collect_pins(&self, session: &mut Session) {
-        let roots = std::mem::take(&mut *self.garbage.borrow_mut());
-        if !roots.is_empty() {
-            session.unpin_roots(&roots);
-        }
+            .ok()
+            .flatten()
     }
 
     /// Fires host signal `name` with `args`.
@@ -415,13 +344,13 @@ impl Vm {
         &self,
         session: &mut Session,
         name: &str,
-        args: Vec<Data>,
+        args: &[Data],
     ) -> Result<bool, ScriptError> {
         let Some(fire_fn) = self.signals.borrow().get(name).copied() else {
             return Ok(false);
         };
         session
-            .with_ctx(move |ctx| -> Result<(), ScriptError> {
+            .with_ctx(|ctx| -> Result<(), ScriptError> {
                 let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
                 let f = ctx.get_fn(fire_fn);
                 ctx.call_fn_val(f, Val::UNDEFINED, &js_args)
@@ -432,32 +361,37 @@ impl Vm {
         Ok(true)
     }
 
-    /// Runs `func` via `prelude.runTask(func, argsArr)` inside an active `HostCtx`.
+    /// Runs `func` via `prelude.runTask(func, ...args)` inside an active `HostCtx`.
     pub(crate) fn spawn_task_in_ctx(
         ctx: &mut HostCtx<'_>,
         run_task: FnHandle,
         func: Val,
         args: &[Val],
     ) -> Result<(), ScriptError> {
-        let arr = ctx.new_array(args.len());
-        for &v in args {
-            ctx.array_push(arr, v);
-        }
         let runner = ctx.get_fn(run_task);
-        ctx.call_fn_val(runner, Val::UNDEFINED, &[func, arr])
-            .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+        let res = if args.len() < 8 {
+            let mut call_args = [Val::UNDEFINED; 8];
+            call_args[0] = func;
+            call_args[1..=args.len()].copy_from_slice(args);
+            ctx.call_fn_val(runner, Val::UNDEFINED, &call_args[..=args.len()])
+        } else {
+            let mut call_args = Vec::with_capacity(1 + args.len());
+            call_args.push(func);
+            call_args.extend_from_slice(args);
+            ctx.call_fn_val(runner, Val::UNDEFINED, &call_args)
+        };
+        res.map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
         Ok(())
     }
 }
 
 pub(crate) fn export_fn_in_ctx(
-    ctx: &mut HostCtx<'_>,
+    ctx: &HostCtx<'_>,
     module: Option<ValHandle>,
     name: &str,
 ) -> Option<Val> {
     let mod_val = module.map_or(Val::UNDEFINED, |h| ctx.get_val(h));
-    let k = ctx.key(name);
-    let v = ctx.obj_get(mod_val, k)?;
+    let v = ctx.obj_get_str(mod_val, name)?;
     ctx.is_fn(v).then_some(v)
 }
 

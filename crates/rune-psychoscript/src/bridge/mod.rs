@@ -24,8 +24,8 @@ const MAX_INTERNED_KEYS: usize = 4096;
 
 /// Interned JS property key (`Copy`, lock-free `&'static str` access).
 ///
-/// Only host-known static property names should be interned via [`Key::intern`]. Dynamic or
-/// untrusted JS object keys should use `obj_get_str` / `obj_set_str` or [`Key::lookup`].
+/// Use [`Key::new`] for compile-time static names, [`Key::intern`] for runtime-known static names,
+/// and `obj_get_str` / `obj_set_str` for dynamic or untrusted JS object keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(&'static str);
 
@@ -35,6 +35,12 @@ fn keys() -> &'static RwLock<FxHashSet<&'static str>> {
 }
 
 impl Key {
+    /// Creates a [`Key`] directly from a compile-time static property name without locking.
+    #[inline]
+    pub const fn new(name: &'static str) -> Self {
+        Key(name)
+    }
+
     /// Interns a host-known property `name` and returns its compact [`Key`].
     pub fn intern(name: &str) -> Self {
         if let Ok(read) = keys().read()
@@ -53,13 +59,6 @@ impl Key {
         let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
         write.insert(leaked);
         Key(leaked)
-    }
-
-    /// Read-only lookup for an already-interned [`Key`] without ever allocating or leaking.
-    #[inline]
-    pub fn lookup(name: &str) -> Option<Self> {
-        let read = keys().read().ok()?;
-        read.get(name).copied().map(Key)
     }
 
     /// Returns the static string name for this key without locking.
@@ -241,7 +240,6 @@ impl From<usize> for Val {
 /// A GC-rooted handle to any JS value pinned in a [`Session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValHandle {
-    pub(crate) vm_id: u64,
     pub(crate) root: Option<psychoscript::Root>,
 }
 
@@ -256,7 +254,6 @@ impl ValHandle {
 /// A GC-rooted handle to a callable JS function pinned in a [`Session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FnHandle {
-    pub(crate) vm_id: u64,
     pub(crate) root: psychoscript::Root,
 }
 
@@ -282,6 +279,14 @@ impl<'a> DirectArgs<'a> {
     }
 
     #[inline]
+    pub(crate) fn tail(&self) -> DirectArgs<'a> {
+        DirectArgs {
+            this: self.this,
+            args: self.args.get(1..).unwrap_or(&[]),
+        }
+    }
+
+    #[inline]
     pub fn this(&self) -> Val {
         self.this
     }
@@ -302,6 +307,9 @@ impl<'a> DirectArgs<'a> {
     }
 }
 
+/// Shared per-VM queue of native pinned [`psychoscript::Root`]s released when Rust handles drop.
+pub(crate) type GarbageQueue = Rc<RefCell<Vec<psychoscript::Root>>>;
+
 pub(crate) type UserDataTable = RefCell<FxHashMap<TypeId, Box<dyn Any>>>;
 
 /// Per-session typed user-data map stored inside `LiveSession`'s native thread-local store.
@@ -309,6 +317,49 @@ pub(crate) type UserDataTable = RefCell<FxHashMap<TypeId, Box<dyn Any>>>;
 /// before invoking user closures.
 #[derive(Default)]
 pub(crate) struct UserDataMap(pub(crate) Rc<UserDataTable>);
+
+pub(crate) fn user_data_set<T: Any + 'static>(table: &UserDataTable, data: T) {
+    let old = table.borrow_mut().insert(TypeId::of::<T>(), Box::new(data));
+    drop(old);
+}
+
+pub(crate) fn user_data_get<T: Any + Clone + 'static>(table: &UserDataTable) -> Option<T> {
+    table
+        .borrow()
+        .get(&TypeId::of::<T>())
+        .and_then(|b| b.downcast_ref::<T>())
+        .cloned()
+}
+
+pub(crate) fn user_data_with<T: Any + 'static, R>(
+    table: &UserDataTable,
+    f: impl FnOnce(&T) -> R,
+) -> Option<R> {
+    let map = table.borrow();
+    let item = map.get(&TypeId::of::<T>())?.downcast_ref::<T>()?;
+    Some(f(item))
+}
+
+pub(crate) fn user_data_with_mut<T: Any + 'static, R>(
+    table: &UserDataTable,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    let mut map = table.borrow_mut();
+    let item = map.get_mut(&TypeId::of::<T>())?.downcast_mut::<T>()?;
+    Some(f(item))
+}
+
+pub(crate) fn user_data_with_or_default<T: Any + Default + 'static, R>(
+    table: &UserDataTable,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    let mut map = table.borrow_mut();
+    let entry = map
+        .entry(TypeId::of::<T>())
+        .or_insert_with(|| Box::new(T::default()));
+    let item = entry.downcast_mut::<T>()?;
+    Some(f(item))
+}
 
 /// Bootstrap-captured `JSON.parse` function root, immune to script tampering with global `JSON`.
 pub(crate) struct JsonParseRoot(pub(crate) psychoscript::Root);
@@ -379,7 +430,7 @@ fn empty_program_code() -> psychoscript::Code<'static> {
 pub struct Session {
     inner: psychoscript::LiveSession,
     vm_id: u64,
-    unhandled: Vec<String>,
+    garbage: GarbageQueue,
     last_heap_bytes: Cell<usize>,
 }
 
@@ -405,7 +456,7 @@ impl Session {
         Ok(Session {
             inner,
             vm_id,
-            unhandled: Vec::new(),
+            garbage: Rc::default(),
             last_heap_bytes: Cell::new(initial_bytes),
         })
     }
@@ -422,6 +473,15 @@ impl Session {
         self.inner.is_fatal()
     }
 
+    /// Releases any pinned JS roots queued by dropped `JsVal` / `JsObj` / `JsFn` / `Callback` handles.
+    #[inline]
+    pub(crate) fn collect_pins(&mut self) {
+        let roots = std::mem::take(&mut *self.garbage.borrow_mut());
+        if !roots.is_empty() {
+            self.inner.unroot(&roots);
+        }
+    }
+
     /// Enters the session directly on the calling thread with zero JS trampoline overhead.
     ///
     /// Microtasks spawned during `f` are drained before returning, idle GC runs automatically,
@@ -430,39 +490,16 @@ impl Session {
         &mut self,
         f: impl FnOnce(&mut HostCtx<'_>) -> R,
     ) -> Result<R, psychoscript::Diagnostic> {
+        self.collect_pins();
         let vm_id = self.vm_id;
+        let garbage = Rc::downgrade(&self.garbage);
         let res = self.inner.enter(|inner| {
-            let mut raw = RawCtx::new(inner, vm_id);
-            let mut ctx = HostCtx::new(&mut raw, vm_id);
+            let mut raw = RawCtx::new(inner, vm_id, garbage);
+            let mut ctx = HostCtx::new(&mut raw);
             f(&mut ctx)
         });
         let _ = self.inner.take_logs();
         res
-    }
-
-    /// Evaluates a precompiled [`psychoscript::CompiledModule`] directly in this session.
-    pub fn eval_compiled(
-        &mut self,
-        module: &psychoscript::CompiledModule,
-    ) -> psychoscript::Outcome {
-        let outcome = self.inner.eval_compiled(module);
-        for w in &outcome.warnings {
-            self.unhandled.push(w.message_lossy());
-        }
-        let _ = self.inner.take_logs();
-        self.last_heap_bytes.set(self.inner.heap_bytes());
-        outcome
-    }
-
-    /// Compiles and evaluates a named module directly in this session.
-    pub fn eval_module(&mut self, source: &str, name: &str) -> psychoscript::Outcome {
-        let outcome = self.inner.eval_module(source, name);
-        for w in &outcome.warnings {
-            self.unhandled.push(w.message_lossy());
-        }
-        let _ = self.inner.take_logs();
-        self.last_heap_bytes.set(self.inner.heap_bytes());
-        outcome
     }
 
     /// Releases a slice of native [`psychoscript::Root`] handles in O(1) per root without entering JS.
@@ -476,9 +513,7 @@ impl Session {
     /// Releases a pinned [`ValHandle`].
     #[inline]
     pub fn unpin_val(&mut self, h: ValHandle) {
-        if h.vm_id == self.vm_id
-            && let Some(root) = h.root
-        {
+        if let Some(root) = h.root {
             self.inner.unroot(&[root]);
         }
     }
@@ -486,9 +521,7 @@ impl Session {
     /// Releases a pinned [`FnHandle`].
     #[inline]
     pub fn unpin_fn(&mut self, h: FnHandle) {
-        if h.vm_id == self.vm_id {
-            self.inner.unroot(&[h.root]);
-        }
+        self.inner.unroot(&[h.root]);
     }
 
     fn user_data_table(&self) -> Option<Rc<UserDataTable>> {
@@ -497,29 +530,21 @@ impl Session {
 
     /// Stores typed per-VM host state without entering JS.
     pub fn set_user_data<T: Any + 'static>(&self, data: T) {
-        let Some(table) = self.user_data_table() else {
-            return;
-        };
-        let old = table.borrow_mut().insert(TypeId::of::<T>(), Box::new(data));
-        drop(old);
+        if let Some(table) = self.user_data_table() {
+            user_data_set(&table, data);
+        }
     }
 
     /// Clones typed per-VM host state without entering JS.
     pub fn get_user_data<T: Any + Clone + 'static>(&self) -> Option<T> {
         let table = self.user_data_table()?;
-        table
-            .borrow()
-            .get(&TypeId::of::<T>())
-            .and_then(|b| b.downcast_ref::<T>())
-            .cloned()
+        user_data_get(&table)
     }
 
     /// Borrows typed per-VM host state immutably without entering JS.
     pub fn with_user_data<T: Any + 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         let table = self.user_data_table()?;
-        let map = table.borrow();
-        let item = map.get(&TypeId::of::<T>())?.downcast_ref::<T>()?;
-        Some(f(item))
+        user_data_with(&table, f)
     }
 
     /// Borrows typed per-VM host state mutably without entering JS.
@@ -528,42 +553,23 @@ impl Session {
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
         let table = self.user_data_table()?;
-        let mut map = table.borrow_mut();
-        let item = map.get_mut(&TypeId::of::<T>())?.downcast_mut::<T>()?;
-        Some(f(item))
+        user_data_with_mut(&table, f)
+    }
+
+    /// Borrows typed per-VM host state mutably, inserting `T::default()` if absent.
+    pub fn with_user_data_or_default<T: Default + 'static, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let table = self.user_data_table()?;
+        user_data_with_or_default(&table, f)
     }
 
     /// Drains unhandled promise rejections collected since the last call (and any buffered VM logs).
     pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
         let _ = self.inner.take_logs();
-        let mut out = std::mem::take(&mut self.unhandled);
-        out.extend(self.inner.take_unhandled_rejections());
-        out
+        self.inner.take_unhandled_rejections()
     }
-
-    /// Microtasks are drained automatically by [`Session::with_ctx`].
-    #[inline]
-    pub fn has_pending_jobs(&self) -> bool {
-        false
-    }
-
-    /// Drains any pending microtask jobs directly without entering JS.
-    #[inline]
-    pub fn drain_jobs(&mut self) -> Result<(), psychoscript::Diagnostic> {
-        if self.inner.is_fatal() {
-            return Ok(());
-        }
-        let res = self.inner.enter(|_| ());
-        let _ = self.inner.take_logs();
-        res
-    }
-
-    /// Slice limits are configured on the runtime and reset per entry by [`psychoscript::LiveSession::enter`].
-    #[inline]
-    pub fn arm_slice(&mut self, _limit_ms: u64) {}
-
-    #[inline]
-    pub fn disarm_slice(&mut self) {}
 
     /// Runs one bounded incremental GC step when due and refreshes cached heap bytes.
     #[inline]
@@ -576,6 +582,7 @@ impl Session {
     /// and refreshes cached heap bytes.
     #[inline]
     pub fn collect_garbage(&mut self) {
+        self.collect_pins();
         self.inner.collect_garbage();
         self.last_heap_bytes.set(self.inner.heap_bytes());
     }

@@ -6,7 +6,7 @@ use crate::bridge::{HostCtx, Val};
 use rune::{Align, Color, El, ScrollSpec, TextStyle};
 
 pub use super::atoms::prop_names;
-pub(crate) use super::atoms::{Atom, NAMES, PropKeys};
+pub(crate) use super::atoms::{Atom, NAMES, atom};
 use super::effects::{self, Gradient};
 use super::motion::{self, Presence};
 use super::values::{
@@ -290,22 +290,22 @@ impl Props {
                 return Ok(());
             }
             Atom::Pin if ctx.is_plain_object(raw) => {
-                let [l, t, r, b] = numbers::<4>(ctx, raw, &env.keys.pin_sides)?;
+                let [l, t, r, b] = numbers::<4>(ctx, raw, &["left", "top", "right", "bottom"])?;
                 e.set_pin(l, t, r, b);
                 return Ok(());
             }
             Atom::Origin if ctx.is_plain_object(raw) => {
-                let [x, y] = xy_pair(ctx, raw, "origin", env.keys.xy, [0.5, 0.5])?;
+                let [x, y] = xy_pair(ctx, raw, "origin", [0.5, 0.5])?;
                 with(e, |e| e.origin(x, y));
                 return Ok(());
             }
             Atom::Offset if ctx.is_plain_object(raw) => {
-                let [x, y] = xy_pair(ctx, raw, "offset", env.keys.xy, [0.0, 0.0])?;
+                let [x, y] = xy_pair(ctx, raw, "offset", [0.0, 0.0])?;
                 with(e, |e| e.offset(x, y));
                 return Ok(());
             }
             Atom::PressOffset if ctx.is_plain_object(raw) => {
-                let [x, y] = xy_pair(ctx, raw, "pressOffset", env.keys.xy, [0.0, 0.0])?;
+                let [x, y] = xy_pair(ctx, raw, "pressOffset", [0.0, 0.0])?;
                 with(e, |e| e.press_offset(x, y));
                 return Ok(());
             }
