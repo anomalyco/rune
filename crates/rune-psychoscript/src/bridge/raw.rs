@@ -1,6 +1,7 @@
 //! Lifetime-erased `RawHost` trait and `RawCtx<'a, 'b>` wrapping native `psychoscript::HostCtx<'a>`.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use super::ctx::HostCtx;
 use super::{DirectArgs, JsonParseRoot, Key, SlotKind, UserDataMap, UserDataTable, Val};
@@ -124,7 +125,7 @@ pub(crate) trait RawHost {
     fn type_of_other(&self, v: Val) -> &'static str;
     fn text(&self, v: Val) -> Option<String>;
     fn bytes_copy(&self, v: Val) -> Option<Vec<u8>>;
-    fn format_val(&self, v: Val) -> String;
+    fn format_val(&mut self, v: Val) -> String;
     fn parse_json(&mut self, text: &str) -> Result<Val, Val>;
     fn new_str(&mut self, s: &str) -> Val;
     fn new_object(&mut self) -> Val;
@@ -149,7 +150,7 @@ pub(crate) trait RawHost {
     fn unroot(&mut self, root: psychoscript::Root);
     fn eval_compiled(&mut self, module: &psychoscript::CompiledModule) -> Result<Val, Val>;
     fn eval_module(&mut self, source: &str, name: &str) -> Result<Val, Val>;
-    fn with_user_data_map(&self, f: &mut dyn FnMut(&UserDataTable));
+    fn user_data_table(&self) -> Option<Rc<UserDataTable>>;
 }
 
 impl RawHost for RawCtx<'_, '_> {
@@ -169,8 +170,17 @@ impl RawHost for RawCtx<'_, '_> {
         self.inner.bytes(self.to_inner(v)).map(|b| b.to_vec())
     }
 
-    fn format_val(&self, v: Val) -> String {
-        self.inner.format_val(self.to_inner(v))
+    fn format_val(&mut self, v: Val) -> String {
+        let iv = self.to_inner(v);
+        if matches!(v, Val::Slot(_, _, SlotKind::Object))
+            && !self.inner.is_fatal()
+            && let Ok(stack_val) = self.inner.get(iv, "stack")
+            && let Some(stack) = self.inner.text(stack_val)
+            && !stack.is_empty()
+        {
+            return stack.into_owned();
+        }
+        self.inner.format_val(iv)
     }
 
     fn parse_json(&mut self, text: &str) -> Result<Val, Val> {
@@ -383,7 +393,7 @@ impl RawHost for RawCtx<'_, '_> {
         }
     }
 
-    fn with_user_data_map(&self, f: &mut dyn FnMut(&UserDataTable)) {
-        self.inner.with_data::<UserDataMap, _>(|m| f(&m.0));
+    fn user_data_table(&self) -> Option<Rc<UserDataTable>> {
+        self.inner.with_data::<UserDataMap, _>(|m| Rc::clone(&m.0))
     }
 }

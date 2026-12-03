@@ -287,6 +287,11 @@ pub(crate) fn poll(session: &mut Session, now: f64, limit_ms: u64) -> usize {
 
     let mut resumed = done.len() + due.len();
     for ((resolve, reject), outcome) in done {
+        if session.is_fatal() {
+            session.unpin_fn(resolve);
+            session.unpin_fn(reject);
+            continue;
+        }
         session.arm_slice(limit_ms);
         let entry = session.with_ctx(move |ctx| -> Result<(), ScriptError> {
             let res = match outcome {
@@ -311,10 +316,14 @@ pub(crate) fn poll(session: &mut Session, now: f64, limit_ms: u64) -> usize {
             Ok(Err(err)) => record_err(session, err),
             Err(diag) => record_err(session, ScriptError::from(diag)),
         }
-        drain_microtasks(session);
+        collect_unhandled_rejections(session);
     }
 
     for p in due {
+        if session.is_fatal() {
+            session.unpin_fn(p.func);
+            continue;
+        }
         session.arm_slice(limit_ms);
         let elapsed = (now - p.since).max(0.0);
         let entry = session.with_ctx(move |ctx| -> Result<(), ScriptError> {
@@ -333,7 +342,7 @@ pub(crate) fn poll(session: &mut Session, now: f64, limit_ms: u64) -> usize {
             Ok(Err(err)) => record_err(session, err),
             Err(diag) => record_err(session, ScriptError::from(diag)),
         }
-        drain_microtasks(session);
+        collect_unhandled_rejections(session);
     }
 
     resumed += drain_defers(session, limit_ms);
@@ -342,7 +351,7 @@ pub(crate) fn poll(session: &mut Session, now: f64, limit_ms: u64) -> usize {
 
 /// Runs all queued deferred tasks (with a fresh slice per callback) and drains pending Promise microtasks.
 pub(crate) fn drain_defers(session: &mut Session, limit_ms: u64) -> usize {
-    drain_microtasks(session);
+    collect_unhandled_rejections(session);
     let mut n = 0;
     loop {
         let next = session.with_user_data_mut::<Sched, _>(|s| {
@@ -353,7 +362,7 @@ pub(crate) fn drain_defers(session: &mut Session, limit_ms: u64) -> usize {
         let Some(Some((func, active))) = next else {
             break;
         };
-        if !active {
+        if !active || session.is_fatal() {
             session.unpin_fn(func);
             continue;
         }
@@ -370,7 +379,7 @@ pub(crate) fn drain_defers(session: &mut Session, limit_ms: u64) -> usize {
             Ok(Err(err)) => record_err(session, err),
             Err(diag) => record_err(session, ScriptError::from(diag)),
         }
-        drain_microtasks(session);
+        collect_unhandled_rejections(session);
         n += 1;
         if n >= 100_000 {
             let err = ScriptError::new(
@@ -388,10 +397,7 @@ pub(crate) fn drain_defers(session: &mut Session, limit_ms: u64) -> usize {
     n
 }
 
-pub(crate) fn drain_microtasks(session: &mut Session) {
-    if let Err(diag) = session.drain_jobs() {
-        record_err(session, ScriptError::from(diag));
-    }
+fn collect_unhandled_rejections(session: &mut Session) {
     let rejections = session.take_unhandled_rejections();
     if !rejections.is_empty() {
         session.with_user_data_mut::<Sched, _>(|s| {

@@ -26,7 +26,8 @@
 //!   virtual DOM or tree diff. `view.Memo(key, version, build)` reuses a subtree without calling
 //!   `build`; `ui.virtualList` wraps `El::virtual_rows`, calling `renderRow(i)` only for rows
 //!   entering the window.
-//! - **`task`** (`spawn`, `defer`, `delay`, `wait`, `cancel`) runs on the frame clock the app's
+//! - **`task` & JS timers** (`task.spawn`, `defer`, `delay`, `wait`, `cancel`, plus standard
+//!   `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`) run on the frame clock the app's
 //!   `poll` receives, backed by native JS `Promise` / `async` / `await`; an idle script never
 //!   enters its VM. A host's **`Signal`** has `Connect`, `Once` and `Wait`; a `ScriptSignal` adds
 //!   `Fire` and `Version`. Connections run as tasks.

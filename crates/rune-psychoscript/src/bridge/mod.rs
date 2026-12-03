@@ -7,7 +7,8 @@ mod ctx;
 mod raw;
 
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
@@ -304,8 +305,10 @@ impl<'a> DirectArgs<'a> {
 pub(crate) type UserDataTable = RefCell<FxHashMap<TypeId, Box<dyn Any>>>;
 
 /// Per-session typed user-data map stored inside `LiveSession`'s native thread-local store.
+/// Wrapped in `Rc` so callers can clone the handle and drop `LiveStore` and `HostCtx` borrows
+/// before invoking user closures.
 #[derive(Default)]
-pub(crate) struct UserDataMap(pub(crate) UserDataTable);
+pub(crate) struct UserDataMap(pub(crate) Rc<UserDataTable>);
 
 /// Bootstrap-captured `JSON.parse` function root, immune to script tampering with global `JSON`.
 pub(crate) struct JsonParseRoot(pub(crate) psychoscript::Root);
@@ -323,14 +326,23 @@ struct LimitsKey {
 
 impl From<psychoscript::Limits> for LimitsKey {
     fn from(l: psychoscript::Limits) -> Self {
+        let psychoscript::Limits {
+            timeout_ms,
+            max_output_bytes,
+            max_heap_bytes,
+            max_value_depth,
+            max_source_bytes,
+            clock,
+            slice_ms,
+        } = l;
         LimitsKey {
-            timeout_ms: l.timeout_ms,
-            max_output_bytes: l.max_output_bytes,
-            max_heap_bytes: l.max_heap_bytes,
-            max_value_depth: l.max_value_depth,
-            max_source_bytes: l.max_source_bytes,
-            slice_ms: l.slice_ms,
-            clock_thread_cpu: l.clock == psychoscript::Clock::ThreadCpu,
+            timeout_ms,
+            max_output_bytes,
+            max_heap_bytes,
+            max_value_depth,
+            max_source_bytes,
+            slice_ms,
+            clock_thread_cpu: clock == psychoscript::Clock::ThreadCpu,
         }
     }
 }
@@ -368,6 +380,7 @@ pub struct Session {
     inner: psychoscript::LiveSession,
     vm_id: u64,
     unhandled: Vec<String>,
+    last_heap_bytes: Cell<usize>,
 }
 
 impl Session {
@@ -388,10 +401,12 @@ impl Session {
             inner.set_data(JsonParseRoot(root));
         }
         let _ = inner.take_logs();
+        let initial_bytes = inner.heap_bytes();
         Ok(Session {
             inner,
             vm_id,
             unhandled: Vec::new(),
+            last_heap_bytes: Cell::new(initial_bytes),
         })
     }
 
@@ -435,6 +450,7 @@ impl Session {
             self.unhandled.push(w.message_lossy());
         }
         let _ = self.inner.take_logs();
+        self.last_heap_bytes.set(self.inner.heap_bytes());
         outcome
     }
 
@@ -445,6 +461,7 @@ impl Session {
             self.unhandled.push(w.message_lossy());
         }
         let _ = self.inner.take_logs();
+        self.last_heap_bytes.set(self.inner.heap_bytes());
         outcome
     }
 
@@ -474,34 +491,35 @@ impl Session {
         }
     }
 
+    fn user_data_table(&self) -> Option<Rc<UserDataTable>> {
+        self.inner.with_data::<UserDataMap, _>(|m| Rc::clone(&m.0))
+    }
+
     /// Stores typed per-VM host state without entering JS.
     pub fn set_user_data<T: Any + 'static>(&self, data: T) {
-        let old = self
-            .inner
-            .with_data::<UserDataMap, _>(|m| {
-                m.0.borrow_mut().insert(TypeId::of::<T>(), Box::new(data))
-            })
-            .flatten();
+        let Some(table) = self.user_data_table() else {
+            return;
+        };
+        let old = table.borrow_mut().insert(TypeId::of::<T>(), Box::new(data));
         drop(old);
     }
 
     /// Clones typed per-VM host state without entering JS.
     pub fn get_user_data<T: Any + Clone + 'static>(&self) -> Option<T> {
-        self.inner.with_data::<UserDataMap, _>(|m| {
-            m.0.borrow()
-                .get(&TypeId::of::<T>())
-                .and_then(|b| b.downcast_ref::<T>())
-                .cloned()
-        })?
+        let table = self.user_data_table()?;
+        table
+            .borrow()
+            .get(&TypeId::of::<T>())
+            .and_then(|b| b.downcast_ref::<T>())
+            .cloned()
     }
 
     /// Borrows typed per-VM host state immutably without entering JS.
     pub fn with_user_data<T: Any + 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        self.inner.with_data::<UserDataMap, _>(|m| {
-            let map = m.0.borrow();
-            let item = map.get(&TypeId::of::<T>())?.downcast_ref::<T>()?;
-            Some(f(item))
-        })?
+        let table = self.user_data_table()?;
+        let map = table.borrow();
+        let item = map.get(&TypeId::of::<T>())?.downcast_ref::<T>()?;
+        Some(f(item))
     }
 
     /// Borrows typed per-VM host state mutably without entering JS.
@@ -509,11 +527,10 @@ impl Session {
         &self,
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
-        self.inner.with_data::<UserDataMap, _>(|m| {
-            let mut map = m.0.borrow_mut();
-            let item = map.get_mut(&TypeId::of::<T>())?.downcast_mut::<T>()?;
-            Some(f(item))
-        })?
+        let table = self.user_data_table()?;
+        let mut map = table.borrow_mut();
+        let item = map.get_mut(&TypeId::of::<T>())?.downcast_mut::<T>()?;
+        Some(f(item))
     }
 
     /// Drains unhandled promise rejections collected since the last call (and any buffered VM logs).
@@ -548,21 +565,32 @@ impl Session {
     #[inline]
     pub fn disarm_slice(&mut self) {}
 
-    /// Runs one bounded incremental GC step when due.
+    /// Runs one bounded incremental GC step when due and refreshes cached heap bytes.
     #[inline]
     pub fn gc_step(&mut self) {
         self.inner.gc_step();
+        self.last_heap_bytes.set(self.inner.heap_bytes());
     }
 
-    /// Runs a full garbage collection cycle, reclaiming unreachable JS values and local closures.
+    /// Runs a full garbage collection cycle, reclaiming unreachable JS values and local closures,
+    /// and refreshes cached heap bytes.
     #[inline]
     pub fn collect_garbage(&mut self) {
         self.inner.collect_garbage();
+        self.last_heap_bytes.set(self.inner.heap_bytes());
     }
 
-    /// Returns the live reachable heap bytes of this session.
+    /// Returns the cached live reachable heap bytes of this session in O(1), measuring lazily
+    /// only if no sample has been recorded yet.
     #[inline]
     pub fn memory_bytes(&self) -> usize {
-        self.inner.heap_bytes()
+        let cached = self.last_heap_bytes.get();
+        if cached == 0 {
+            let bytes = self.inner.heap_bytes();
+            self.last_heap_bytes.set(bytes);
+            bytes
+        } else {
+            cached
+        }
     }
 }

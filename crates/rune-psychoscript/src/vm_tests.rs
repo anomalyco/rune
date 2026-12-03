@@ -449,3 +449,191 @@ module.exports = {
         Data::List(vec!["baz".into(), "baz".into()])
     );
 }
+
+/// Calling `&HostCtx` methods (`get_val`, `obj_get`, `as_str`) inside `ctx.with_user_data` must
+/// not panic with `BorrowMutError` (user-data borrows drop `self.raw` and `LiveStore` first).
+#[test]
+fn with_user_data_allows_nested_host_ctx_reads_and_vm_id() {
+    struct StoredObj(crate::ValHandle);
+
+    let script = Script::new(
+        "user_data_reenter",
+        Sources::single("module.exports = { ok() { return true; } };"),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let (session_vm_id, ctx_vm_id, read_back) = script
+        .with_session(|s| {
+            let sid = s.vm_id();
+            let (cid, val) = s
+                .with_ctx(|ctx| {
+                    let obj = ctx.new_object(1);
+                    let greeting = ctx.new_str("hi-from-userdata");
+                    ctx.obj_set_str(obj, "msg", greeting);
+                    let handle = ctx.pin_val(obj);
+                    ctx.set_user_data(StoredObj(handle));
+
+                    let read = ctx
+                        .with_user_data::<StoredObj, _>(|stored| {
+                            let live = ctx.get_val(stored.0);
+                            let field = ctx.obj_get_str(live, "msg")?;
+                            ctx.as_str(field)
+                        })
+                        .flatten();
+                    (ctx.vm_id(), read)
+                })
+                .expect("with_ctx");
+            (sid, cid, val)
+        })
+        .expect("with_session");
+
+    assert_eq!(ctx_vm_id, session_vm_id);
+    assert_eq!(read_back.as_deref(), Some("hi-from-userdata"));
+}
+
+/// A `new_once_local_fn` callback that calls itself re-entrantly must return `undefined` on the
+/// inner call instead of panicking with `BorrowMutError`.
+#[test]
+fn new_once_local_fn_self_reentrancy_returns_undefined() {
+    let options = ScriptOptions::new().setup(|host| {
+        let ctx = host.ctx();
+        let make = ctx.new_local_fn("makeOnce", |ctx, _| {
+            let calls = Rc::new(Cell::new(0u32));
+            let calls_in = calls.clone();
+            let once = ctx.new_once_local_fn("once", move |ctx, args| {
+                calls_in.set(calls_in.get() + 1);
+                let self_fn = args.get(0);
+                // Re-enter the same once-function from inside its own body.
+                let inner = ctx.call_fn_val(self_fn, Val::UNDEFINED, &[self_fn])?;
+                assert!(
+                    inner.is_undefined(),
+                    "re-entrant call must return undefined"
+                );
+                Ok(Val::num(calls_in.get() as f64))
+            });
+            Ok(once)
+        });
+        host.global("makeOnce", make);
+        Ok(())
+    });
+
+    let src = r#"
+module.exports = {
+    run() {
+        const f = makeOnce();
+        const first = f(f);
+        const second = f(f);
+        return { first, second };
+    },
+};
+"#;
+    let script = Script::with_options("once_reenter", Sources::single(src), options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let res = script.query("run", []).expect("run");
+    assert_eq!(res.get("first").as_i64(), Some(1));
+    assert_eq!(res.get("second"), &Data::Nil);
+}
+
+/// Synchronous render, `require`, and `query` errors preserve `init.js:<line>` stack traces,
+/// and hostile `.stack` getters fall back cleanly without panicking.
+#[test]
+fn sync_errors_preserve_stack_traces_and_survive_hostile_stack_getter() {
+    let src = r#"
+const ui = require("@rune/ui");
+function failRender() {
+    throw new Error("sync-boom");
+}
+module.exports = {
+    render() {
+        failRender();
+        return ui.box({});
+    },
+    hostile() {
+        throw {
+            get stack() {
+                throw new Error("hostile-stack-getter");
+            },
+            toString() {
+                return "hostile-obj";
+            },
+        };
+    },
+};
+"#;
+    let script = Script::new("sync_stack", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let _ = script.render_uncached::<()>("render", true);
+    assert!(
+        script
+            .log()
+            .iter()
+            .any(|l| l.message.contains("sync-boom") && l.message.contains("init.js:")),
+        "expected synchronous render error stack naming init.js:<line>, got {:?}",
+        script.log()
+    );
+
+    let err = script.query("hostile", []).expect_err("hostile must throw");
+    assert!(
+        !err.message.is_empty(),
+        "hostile stack getter should fall back cleanly to non-empty formatted message"
+    );
+}
+/// Bootstrap-captured `JSON.parse` still loads `.json` modules even after global `JSON` is
+/// overwritten with `null`, and `Templates` never caches mutable (non-frozen) style objects.
+#[test]
+fn json_global_null_still_loads_json_and_mutable_style_is_not_cached() {
+    let sources = Sources::new().with("cfg.json", r#"{"val": 99}"#).with(
+        "init.js",
+        r#"
+const ui = require("@rune/ui");
+const cfg = require("@self/cfg.json");
+const style = { w: 40, h: 20 };
+module.exports = {
+    render() {
+        return ui.col({ w: 200, h: 200 }, [
+            ui.box(style, { key: "target" }),
+            ui.box({ key: "btn", w: 40, h: 20, onPress() { style.w = 120; } }),
+        ]);
+    },
+    val() {
+        return { val: cfg.val, jsonIsNull: JSON === null };
+    },
+};
+"#,
+    );
+    let options = ScriptOptions::new().setup(|host| {
+        // Overwrite global `JSON` with `null` before entry loads `@self/cfg.json`.
+        host.global("JSON", Val::NULL);
+        Ok(())
+    });
+    let script = Script::with_options("json_null_and_mutable_style", sources, options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let val = script.query("val", []).expect("val");
+    assert_eq!(val.get("val").as_i64(), Some(99));
+    assert_eq!(val.get("jsonIsNull"), &Data::Bool(true));
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (x1, _) = rt.find("target").expect("target 1");
+    assert!(
+        (x1 - 20.0).abs() < 0.5,
+        "initial center x expected 20, got {x1}"
+    );
+
+    let (bx, by) = rt.find("btn").expect("btn");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    for _ in 0..60 {
+        rt.frame(0.016);
+    }
+    let (x2, _) = rt.find("target").expect("target 2");
+    assert!(
+        (x2 - 60.0).abs() < 0.5,
+        "mutable style object must not be cached in Templates (expected center x 60, got {x2})"
+    );
+}

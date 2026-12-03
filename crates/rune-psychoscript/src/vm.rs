@@ -1,4 +1,5 @@
-//! One PsychoScript VM: sandboxed globals (`task`, `console`, `require`), `@rune/ui`,
+//! One PsychoScript VM: sandboxed globals (`task`, `console`, `setTimeout`/`clearTimeout`,
+//! `setInterval`/`clearInterval`, `require`), `@rune/ui`,
 //! `@rune/signal`, host bindings, and the loaded entry module.
 
 use std::cell::RefCell;

@@ -71,6 +71,7 @@ impl JsVal {
     pub fn pin(ctx: &mut HostCtx<'_>, val: Val) -> Option<Self> {
         let owner = ctx.get_user_data::<PinOwner>()?;
         let handle = ctx.pin_val(val);
+        handle.root()?;
         Some(JsVal {
             handle,
             guard: PinGuard::new(handle.root(), owner.vm_id, owner.garbage),
@@ -108,6 +109,7 @@ impl JsObj {
         }
         let owner = ctx.get_user_data::<PinOwner>()?;
         let handle = ctx.pin_val(val);
+        handle.root()?;
         Some(JsObj {
             handle,
             guard: PinGuard::new(handle.root(), owner.vm_id, owner.garbage),

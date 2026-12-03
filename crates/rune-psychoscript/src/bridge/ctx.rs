@@ -30,6 +30,12 @@ impl<'a> HostCtx<'a> {
         }
     }
 
+    /// Unique identifier for the active VM session.
+    #[inline]
+    pub fn vm_id(&self) -> u64 {
+        self.vm_id
+    }
+
     /// Whether a fatal VM condition (e.g. slice/memory limit) has ended this session.
     #[inline]
     pub fn is_fatal(&self) -> bool {
@@ -116,10 +122,10 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow().bytes_copy(v)
     }
 
-    /// Formats `v` into a human-readable string safely in Rust without invoking JS.
+    /// Formats `v` into a human-readable string, preserving `Error.stack` traces when present.
     #[inline]
     pub fn format_val(&self, v: Val) -> String {
-        self.raw.borrow().format_val(v)
+        self.raw.borrow_mut().format_val(v)
     }
 
     /// Whether `v` is an object frozen via `Object.freeze` (O(1) Rust flag check).
@@ -338,9 +344,12 @@ impl<'a> HostCtx<'a> {
         f: impl FnOnce(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static,
     ) -> Val {
         let cell = RefCell::new(Some(f));
-        self.new_local_fn(name, move |ctx, args| match cell.borrow_mut().take() {
-            Some(cb) => cb(ctx, args),
-            None => Ok(Val::Undefined),
+        self.new_local_fn(name, move |ctx, args| {
+            let cb = cell.borrow_mut().take();
+            match cb {
+                Some(cb) => cb(ctx, args),
+                None => Ok(Val::Undefined),
+            }
         })
     }
 
@@ -419,60 +428,36 @@ impl<'a> HostCtx<'a> {
     // ---- User data ----------------------------------------------------------------------------
 
     pub fn set_user_data<T: Any + 'static>(&mut self, data: T) {
-        let mut old: Option<Box<dyn Any>> = None;
-        let mut data = Some(Box::new(data) as Box<dyn Any>);
-        self.raw.borrow().with_user_data_map(&mut |cell| {
-            if let Some(val) = data.take() {
-                old = cell.borrow_mut().insert(TypeId::of::<T>(), val);
-            }
-        });
+        let Some(table) = self.raw.borrow().user_data_table() else {
+            return;
+        };
+        let old = table.borrow_mut().insert(TypeId::of::<T>(), Box::new(data));
         drop(old);
     }
 
     pub fn get_user_data<T: Any + Clone + 'static>(&self) -> Option<T> {
-        let mut out = None;
-        self.raw.borrow().with_user_data_map(&mut |cell| {
-            out = cell
-                .borrow()
-                .get(&TypeId::of::<T>())
-                .and_then(|b| b.downcast_ref::<T>())
-                .cloned();
-        });
-        out
+        let table = self.raw.borrow().user_data_table()?;
+        table
+            .borrow()
+            .get(&TypeId::of::<T>())
+            .and_then(|b| b.downcast_ref::<T>())
+            .cloned()
     }
 
     pub fn with_user_data<T: Any + 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        let mut f = Some(f);
-        let mut out = None;
-        self.raw.borrow().with_user_data_map(&mut |cell| {
-            let map = cell.borrow();
-            if let Some(val) = map
-                .get(&TypeId::of::<T>())
-                .and_then(|b| b.downcast_ref::<T>())
-                && let Some(cb) = f.take()
-            {
-                out = Some(cb(val));
-            }
-        });
-        out
+        let table = self.raw.borrow().user_data_table()?;
+        let map = table.borrow();
+        let val = map.get(&TypeId::of::<T>())?.downcast_ref::<T>()?;
+        Some(f(val))
     }
 
     pub fn with_user_data_mut<T: Any + 'static, R>(
         &mut self,
         f: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
-        let mut f = Some(f);
-        let mut out = None;
-        self.raw.borrow().with_user_data_map(&mut |cell| {
-            let mut map = cell.borrow_mut();
-            if let Some(val) = map
-                .get_mut(&TypeId::of::<T>())
-                .and_then(|b| b.downcast_mut::<T>())
-                && let Some(cb) = f.take()
-            {
-                out = Some(cb(val));
-            }
-        });
-        out
+        let table = self.raw.borrow().user_data_table()?;
+        let mut map = table.borrow_mut();
+        let val = map.get_mut(&TypeId::of::<T>())?.downcast_mut::<T>()?;
+        Some(f(val))
     }
 }
