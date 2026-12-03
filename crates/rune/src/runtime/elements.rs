@@ -678,44 +678,33 @@ impl RuntimeCore {
         let mut elements: Option<Vec<ElementInfo>> = None;
         let mut ran_shared = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
-            let mut one = self.transaction(app);
-            let ok = self.run_guarded_handler(app, &mut one, |this, app, out| match read {
-                crate::el::PickRead::Element { within, x, y, pick, f } => {
-                    let picked = this.element_at_within(within.as_deref(), x, y, pick);
-                    if let Some(f) = f.take() { f(app.states(), picked, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Stack { within, x, y, pick, f } => {
-                    if let Some(f) = f.take() { let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::TextOffset { key, x, y, f } => {
-                    if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
-                    let offset = this.text_offset_at(&key, x, y);
-                    if let Some(f) = f.take() { f(app.states(), offset, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::TextLine { key, byte, f } => {
-                    let line = this.text_line(&key, byte);
-                    if let Some(f) = f.take() { f(app.states(), line, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Elements { f } => {
-                    if let Some(f) = f.take() { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Layout { key, f } => {
-                    if let Some(f) = f.take() { let rect = this.window_layout_now(&key); f(app.states(), rect, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Presented { key, f } => {
-                    if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
-                }
+            // Run against `tx` so `*tx = before` discards prior requests, isolating local flags per callback.
+            let outer = (std::mem::take(&mut tx.live_only), std::mem::take(&mut tx.local_only));
+            let mut cb_shared = false;
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| {
+                let ran = match read {
+                    crate::el::PickRead::Element { within, x, y, pick, f } => {
+                        let picked = this.element_at_within(within.as_deref(), x, y, pick);
+                        f.take().is_some_and(|f| { f(app.states(), picked, out); true })
+                    }
+                    crate::el::PickRead::Stack { within, x, y, pick, f } => f.take().is_some_and(|f| { let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out); true }),
+                    crate::el::PickRead::TextOffset { key, x, y, f } => {
+                        if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
+                        let offset = this.text_offset_at(&key, x, y);
+                        f.take().is_some_and(|f| { f(app.states(), offset, out); true })
+                    }
+                    crate::el::PickRead::TextLine { key, byte, f } => f.take().is_some_and(|f| { let line = this.text_line(&key, byte); f(app.states(), line, out); true }),
+                    crate::el::PickRead::Elements { f } => f.take().is_some_and(|f| { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); true }),
+                    crate::el::PickRead::Layout { key, f } => f.take().is_some_and(|f| { let rect = this.window_layout_now(&key); f(app.states(), rect, out); true }),
+                    crate::el::PickRead::Presented { key, f } => f.take().is_some_and(|f| { let drawn = this.presented(&key); f(app.states(), drawn, out); true }),
+                };
+                if ran { this.commit.dirty = true; cb_shared = !out.stays_local(); }
             });
-            if !ok {
-                ran_shared = true;
-                break;
-            }
-            if !one.stays_local() { ran_shared = true; }
-            merge(tx, one);
+            (tx.live_only, tx.local_only) = outer;
+            if !ok { ran_shared = true; break; }
+            ran_shared |= cb_shared;
         }
-        if ran_shared {
-            app.notify_state_changed();
-        }
+        if ran_shared { app.notify_state_changed(); }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
         let again = tx.take_cold(|cold| &mut cold.pick_reads);
         if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }

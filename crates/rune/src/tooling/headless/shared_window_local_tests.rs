@@ -538,3 +538,80 @@ fn poll_update_and_on_mount_respect_tx_local_only() {
     assert_eq!(wakes_b.load(Ordering::Relaxed), 1, "shared poll must wake peer");
     assert!(host_b.is_shared_stale());
 }
+
+#[test]
+fn pick_reads_respect_tx_local_only_and_isolate_outer_flags() {
+    struct State {
+        local_hits: usize,
+        shared_hits: usize,
+    }
+
+    fn view_a(s: &State, _: &mut Cx<State>) -> El {
+        col().size(200.0, 120.0).child(el().key(format!("hits-{}-{}", s.local_hits, s.shared_hits)).size(80.0, 20.0))
+    }
+
+    fn view_b(s: &State, _: &mut Cx<State>) -> El {
+        el().size(200.0, 120.0).child(text(format!("Shared: {}", s.shared_hits)))
+    }
+
+    let (mut host_a, mut host_b, _wakes_a, wakes_b) = make_pair(
+        State { local_hits: 0, shared_hits: 0 },
+        view_a,
+        view_b,
+        None,
+    );
+    host_a.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    host_b.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+
+    // 1. Local outer update + local pick callback: peer stays clean.
+    host_a.update(|_, tx| {
+        tx.local_only();
+        tx.element_at::<State>(-50.0, -50.0, |s, _, tx| {
+            s.local_hits += 1;
+            tx.local_only();
+        });
+    });
+    assert_eq!(host_a.with_state_ref(|s| s.local_hits), 1);
+    assert_eq!(wakes_b.load(Ordering::Relaxed), 0, "local pick callback inside local update must not wake peer");
+    assert!(!host_b.is_shared_stale());
+
+    // 2. Local outer update + non-local pick callback: peer wakes.
+    host_a.update(|_, tx| {
+        tx.local_only();
+        tx.element_at::<State>(-50.0, -50.0, |s, _, _| {
+            s.shared_hits += 1;
+        });
+    });
+    assert_eq!(host_a.with_state_ref(|s| s.shared_hits), 1);
+    assert_eq!(wakes_b.load(Ordering::Relaxed), 1, "shared pick callback inside local update must wake peer");
+    assert!(host_b.is_shared_stale());
+    host_b.with_driver(&mut |core, app| { core.frame(app, 1.0 / 60.0); });
+
+    // 3. Shared outer update + local pick callback: peer still wakes for the outer update.
+    host_a.update(|s, tx| {
+        s.shared_hits += 1;
+        tx.element_at::<State>(-50.0, -50.0, |s, _, tx| {
+            s.local_hits += 1;
+            tx.local_only();
+        });
+    });
+    assert_eq!(host_a.with_state_ref(|s| (s.local_hits, s.shared_hits)), (2, 2));
+    assert_eq!(wakes_b.load(Ordering::Relaxed), 2, "local pick callback must not suppress outer shared update");
+    assert!(host_b.is_shared_stale());
+    host_b.with_driver(&mut |core, app| { core.frame(app, 1.0 / 60.0); });
+
+    // 4. Two pick callbacks in a local update: first local, second shared -> peer wakes.
+    host_a.update(|_, tx| {
+        tx.local_only();
+        tx.element_at::<State>(-50.0, -50.0, |s, _, tx| {
+            s.local_hits += 1;
+            tx.local_only();
+        });
+        tx.element_at::<State>(-50.0, -50.0, |s, _, _| {
+            s.shared_hits += 1;
+        });
+    });
+    assert_eq!(host_a.with_state_ref(|s| (s.local_hits, s.shared_hits)), (3, 3));
+    assert_eq!(wakes_b.load(Ordering::Relaxed), 3, "later shared pick callback must not inherit earlier local_only");
+    assert!(host_b.is_shared_stale());
+}
