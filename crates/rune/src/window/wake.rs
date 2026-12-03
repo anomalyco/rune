@@ -110,12 +110,20 @@ pub(crate) trait AnyHost {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent);
     /// Raw relative mouse motion from the OS device while pointer lock may be active.
     fn pointer_motion(&mut self, _dx: f64, _dy: f64) {}
-    /// Desktop pixel coordinates when this host owns an active in-app drag and `pos` lies outside it.
-    fn app_drag_outside_screen(&self, _pos: winit::dpi::PhysicalPosition<f64>) -> Option<(i32, i32)> { None }
-    /// Last desktop pixel coordinates when this host owns an active in-app drag outside its bounds.
-    fn app_drag_last_outside_screen(&self) -> Option<(i32, i32)> { None }
+    /// Desktop pixel coordinates and OS topmost-window probe when this host owns an active in-app drag.
+    fn app_drag_screen(&self, _pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> { None }
+    /// Last desktop pixel coordinates and OS topmost-window probe when this host owns an active in-app drag.
+    fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> { None }
+    /// Candidate metadata for cross-window in-app drag z-order hit-testing at desktop pixels `(sx, sy)`.
+    fn app_drag_target_candidate(&self, _slot: usize, _sx: i32, _sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> { None }
     /// Delivers a cross-window in-app drag move or release at desktop pixels `(sx, sy)`.
     fn deliver_cross_window_app_drag(&mut self, _sx: i32, _sy: i32, _release: bool) -> bool { false }
+    /// Clears any stale cross-window in-app drag hover on this host.
+    fn clear_cross_window_app_drag_hover(&mut self) {}
+    /// Records pointer coordinates on the drag source while another window covers it, clearing local hover.
+    fn track_covered_app_drag_move(&mut self, _pos: winit::dpi::PhysicalPosition<f64>) {}
+    /// Finishes an active in-app drag owned by this host when released outside or over own chrome.
+    fn finish_covered_app_drag_release(&mut self, _outside: bool, _screen: Option<(i32, i32)>) -> bool { false }
     /// Requests a redraw if this host has pending cross-window in-app drag outcomes or stale hover.
     fn wake_if_app_drag_pending(&mut self) {}
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.

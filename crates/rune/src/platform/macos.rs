@@ -125,6 +125,33 @@ pub(crate) fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWin
     content_view(window)?.window()
 }
 
+/// Positive AppKit `NSWindow.windowNumber` for `window` (or its adopting `NSPanel`).
+pub(crate) fn window_number(window: &winit::window::Window) -> Option<u64> {
+    u64::try_from(ns_window(window)?.windowNumber()).ok().filter(|&n| n > 0)
+}
+
+/// Frontmost macOS `NSWindow.windowNumber` that would receive a mouse-down at `local_pt`
+/// (top-down points relative to `source`'s content view), via
+/// `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:0]`.
+pub(crate) fn top_window_at_local_point(
+    source: &winit::window::Window,
+    local_pt: (f64, f64),
+) -> crate::window::app_drag::OsTopWindow {
+    let (Some(mtm), Some(ns)) = (MainThreadMarker::new(), ns_window(source)) else {
+        return crate::window::app_drag::OsTopWindow::Unsupported;
+    };
+    let content = ns.contentRectForFrameRect(ns.frame());
+    let point = NSPoint::new(
+        content.origin.x + local_pt.0,
+        content.origin.y + content.size.height - local_pt.1,
+    );
+    let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm);
+    match u64::try_from(number).ok().filter(|&n| n > 0) {
+        Some(n) => crate::window::app_drag::OsTopWindow::Window(n),
+        None => crate::window::app_drag::OsTopWindow::None,
+    }
+}
+
 /// Whether `window` is an `NSPanel` instance (an overlay or an ordinary window adopted by
 /// `Panel::adopt_window`).
 #[allow(unsafe_code)]

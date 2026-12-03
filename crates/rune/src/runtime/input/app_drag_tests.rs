@@ -777,3 +777,48 @@ fn lost_release_during_outside_app_drag_cancels_instead_of_releasing_outside() {
     assert!(!rt.is_app_dragging());
     assert_eq!(rt.state.ends, [PayloadDragOutcome::Cancelled]);
 }
+
+#[test]
+fn app_drag_screen_point_and_covered_move_or_release_suppress_local_targets() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = board_rt(true);
+    rt.set_window_pixels(Some((100, 200)));
+
+    // 1. Start drag and hover the local "inner" target at (170, 80) inside source's viewport.
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(170.0, 80.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.app_drag_hovered().as_deref(), Some("inner"));
+    // app_drag_screen_point reports desktop pixels even INSIDE the source viewport so another
+    // window lying on top of the source can claim hover and drop.
+    assert_eq!(rt.core().app_drag_screen_point(170.0, 80.0), Some((270, 280)));
+
+    // 2. Another window covers (175, 85) inside the source viewport: track_covered_app_drag_move
+    //    records the latest pointer position for release while clearing local hover underneath.
+    assert!(rt.core_mut().track_covered_app_drag_move(175.0, 85.0));
+    assert_eq!(rt.pointer(), Some((175.0, 85.0)));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.app_drag_hovered(), None);
+    assert!(rt.is_app_dragging());
+
+    // 3. Releasing while covered by another app's window reports ReleasedOutside and never drops
+    //    into the local "inner" target underneath.
+    assert!(rt.core_mut().finish_covered_app_drag_release(true, Some((275, 285))));
+    rt.frame(3.0 / 60.0);
+    assert!(!rt.is_app_dragging());
+    assert_eq!(rt.pointer(), None);
+    assert!(rt.state.drops.is_empty());
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::ReleasedOutside { screen: Some((275, 285)) }]);
+
+    // 4. Releasing while covered by a Rune window's non-content chrome reports Cancelled without
+    //    dropping into the local target underneath.
+    rt.state.ends.clear();
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(170.0, 80.0);
+    rt.frame(4.0 / 60.0);
+    assert!(rt.core_mut().finish_covered_app_drag_release(false, None));
+    rt.frame(5.0 / 60.0);
+    assert!(!rt.is_app_dragging());
+    assert!(rt.state.drops.is_empty());
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::Cancelled]);
+}

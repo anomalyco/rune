@@ -41,6 +41,8 @@ use crate::el::Tx;
 use crate::tooling::Chrome;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod app_drag;
+#[cfg(not(target_arch = "wasm32"))]
 mod app_events;
 mod backdrop;
 #[cfg(not(target_arch = "wasm32"))]

@@ -42,6 +42,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 let traced = trace_window.as_deref() == Some(spec.key());
                 spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
             }, |host| host.resumed(event_loop));
+            for (slot, host) in this.hosts.iter().enumerate() {
+                if host.is_some() {
+                    this.focus_order.promote(slot);
+                }
+            }
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             if let Some(path) = dev_state_path
                 && this.hosts.iter().flatten().any(|h| h.has_dev_state())
@@ -175,6 +180,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
             if matches!(event, WakeEvent::App(_)) {
                 crate::platform::wayland::primary_selection::wire::drain_completed_reads(false);
             }
+            if matches!(event, WakeEvent::Focus(_)) {
+                this.focus_order.promote(slot);
+            }
             if let Some(Some(host)) = this.hosts.get_mut(slot) {
                 host.user_event(event_loop, event);
             }
@@ -192,32 +200,44 @@ impl ApplicationHandler<WakeEvent> for Windows {
             {
                 host.closing_ends_app();
             }
-            let cross_window = crate::app_drag::is_globally_active().then(|| match &event {
-                WindowEvent::CursorMoved { position, .. } => this.hosts.iter().flatten()
-                    .find(|h| h.owns(id))
-                    .and_then(|h| h.app_drag_outside_screen(*position))
-                    .map(|p| (p, false)),
-                WindowEvent::MouseInput { state: winit::event::ElementState::Released, button: winit::event::MouseButton::Left, .. } => this.hosts.iter().flatten()
-                    .find(|h| h.owns(id))
-                    .and_then(|h| h.app_drag_last_outside_screen())
-                    .map(|p| (p, true)),
-                _ => None,
-            }).flatten();
-            let mut delivered_remote = false;
-            if let Some(((sx, sy), release)) = cross_window {
-                for host in this.hosts.iter_mut().flatten() {
-                    if !host.owns(id) {
-                        delivered_remote |= host.deliver_cross_window_app_drag(sx, sy, release);
-                    }
-                }
+            let owner_slot = this.hosts.iter().position(|h| h.as_ref().is_some_and(|h| h.owns(id)));
+            if matches!(event, WindowEvent::Focused(true))
+                && let Some(slot) = owner_slot
+            {
+                this.focus_order.promote(slot);
             }
-            if let Some(host) = this.hosts.iter_mut().flatten().find(|h| h.owns(id)) {
+            let drag_route = if crate::app_drag::is_globally_active()
+                && let Some(slot) = owner_slot
+            {
+                match &event {
+                    WindowEvent::CursorMoved { position, .. } => app_drag::route_cross_window_app_drag(
+                        &mut this.hosts,
+                        &this.focus_order,
+                        slot,
+                        app_drag::DragRouteEvent::Move(*position),
+                    ),
+                    WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Released,
+                        button: winit::event::MouseButton::Left,
+                        ..
+                    } => app_drag::route_cross_window_app_drag(
+                        &mut this.hosts,
+                        &this.focus_order,
+                        slot,
+                        app_drag::DragRouteEvent::Release,
+                    ),
+                    _ => app_drag::DragRouteOutcome { skip_source_event: false, wake_pending: false },
+                }
+            } else {
+                app_drag::DragRouteOutcome { skip_source_event: false, wake_pending: false }
+            };
+            if !drag_route.skip_source_event
+                && let Some(host) = owner_slot.and_then(|s| this.hosts.get_mut(s)).and_then(Option::as_mut)
+            {
                 let _input = crate::input::time::arrived(&event);
-                if !(delivered_remote && matches!(event, WindowEvent::MouseInput { state: winit::event::ElementState::Released, button: winit::event::MouseButton::Left, .. })) {
-                    host.window_event(event_loop, id, event);
-                }
+                host.window_event(event_loop, id, event);
             }
-            if crate::app_drag::has_pending_ends() || delivered_remote {
+            if crate::app_drag::has_pending_ends() || drag_route.wake_pending {
                 for host in this.hosts.iter_mut().flatten() {
                     host.wake_if_app_drag_pending();
                 }

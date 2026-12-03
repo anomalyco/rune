@@ -67,6 +67,8 @@ pub(super) struct Windows {
     pub(super) power_watch: crate::power::PowerWatch,
     /// Wayland `ext_session_lock_v1` lifecycle controller (reports `Unsupported` off Wayland).
     pub(super) session_lock: session_lock::SessionLockController,
+    /// Front-to-back host focus/open order for cross-window in-app drag z-order fallback.
+    pub(super) focus_order: app_drag::FocusOrder,
     /// Closed overlay host slots available for reuse by subsequent overlays.
     pub(super) free_overlay_slots: Vec<usize>,
     /// Desktop dev-restart state handoff (`App::dev_state` + `RUNE_DEV_STATE_FILE`).
@@ -131,7 +133,10 @@ impl Windows {
                 let slot = self.hosts.len();
                 let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
                 self.hosts.push(host);
-                if let Some(Some(host)) = self.hosts.get_mut(slot) { host.resumed(event_loop); }
+                if let Some(Some(host)) = self.hosts.get_mut(slot) {
+                    host.resumed(event_loop);
+                    self.focus_order.promote(slot);
+                }
                 self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
                 self.connect_overlays(overlays, event_loop);
             }
@@ -220,6 +225,12 @@ impl Windows {
             Vec::new()
         };
         let should_exit = app_events::cleanup_hosts(&mut self.hosts, &mut self.on_display_close, !exiting && ok, exiting, fast_exit, crate::quit::send);
+        self.focus_order.retain(|slot| {
+            self.hosts
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|h| !h.finished())
+        });
         self.free_overlay_slots.extend(closed_overlays);
         // Another window's quit: a menu still tracking would hold the loop open.
         if exiting || should_exit {
