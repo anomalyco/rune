@@ -8,12 +8,14 @@ use std::borrow::Cow;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    AccessorPropertyType, Class, ClassElement, Declaration, ExportAllDeclaration,
-    ExportDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
-    ExportFromDeclaration, ExportNamedDeclaration, ExportSpecifier, Expression, FormalParameter,
-    FormalParameterRest, Function, ImportDeclaration, ImportDeclarationSpecifier,
-    ImportOrExportKind, MethodDefinitionType, PropertyDefinitionType, Statement, StringLiteral,
-    TSExportAssignment, TSNamespaceExportDeclaration, VariableDeclarator,
+    AccessorPropertyType, ArrowFunctionExpression, CallExpression, CatchParameter, Class,
+    ClassElement, Declaration, ExportAllDeclaration, ExportDeclaration, ExportDefaultDeclaration,
+    ExportDefaultDeclarationKind, ExportFromDeclaration, ExportNamedDeclaration, ExportSpecifier,
+    FormalParameter, FormalParameterRest, Function, ImportDeclaration, ImportDeclarationSpecifier,
+    ImportOrExportKind, MethodDefinitionType, NewExpression, PropertyDefinitionType, Statement,
+    StringLiteral, TSAsExpression, TSExportAssignment, TSInstantiationExpression,
+    TSNamespaceExportDeclaration, TSNonNullExpression, TSSatisfiesExpression, TSTypeAnnotation,
+    TSTypeAssertion, TaggedTemplateExpression, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser};
@@ -26,7 +28,7 @@ use crate::{ErrorKind, ScriptError};
 use text::{
     Edit, apply_edits, byte_to_line_col, collect_binding_names, contains_esm_keyword,
     export_name_str, find_export_default_end, find_last_keyword, is_ident_continue, is_ident_start,
-    js_string_literal, prop_access, skip_ws_and_comments, str_lit,
+    js_string_literal, needs_asi_semicolon, prop_access, skip_ws_and_comments, str_lit,
 };
 
 /// Transforms TypeScript (`.ts`) and ESM (`import`/`export`) modules into plain CommonJS JS
@@ -69,10 +71,14 @@ pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>,
         edits: Vec::new(),
         error: None,
         next_mod: 0,
+        has_esm: false,
     };
     c.visit_program(&ret.program);
     if let Some(err) = c.error {
         return Err(err);
+    }
+    if c.has_esm {
+        c.insert(0, "\"use strict\"; ".to_owned());
     }
     if c.edits.is_empty() {
         return Ok(Cow::Borrowed(source));
@@ -86,11 +92,25 @@ struct Collector<'s> {
     edits: Vec<Edit>,
     error: Option<ScriptError>,
     next_mod: usize,
+    has_esm: bool,
 }
 
 impl<'s> Collector<'s> {
     fn erase(&mut self, s: Span) {
         self.erase_range(s.start as usize, s.end as usize);
+    }
+
+    /// Erases a statement/declaration span, emitting a leading `;` to prevent ASI merging between
+    /// the preceding statement and the following line.
+    fn erase_stmt(&mut self, s: Span) {
+        let (start, end) = (s.start as usize, s.end as usize);
+        if start < end {
+            self.edits.push(Edit {
+                start,
+                end,
+                text: Some(";".to_owned()),
+            });
+        }
     }
 
     fn erase_opt(&mut self, s: Option<Span>) {
@@ -138,9 +158,9 @@ impl<'s> Collector<'s> {
         }
     }
 
-    fn erase_or_reject(&mut self, outer: Span, err_span: Span, allow: bool, msg: &str) {
+    fn erase_stmt_or_reject(&mut self, outer: Span, err_span: Span, allow: bool, msg: &str) {
         if allow {
-            self.erase(outer);
+            self.erase_stmt(outer);
         } else {
             self.reject(err_span, msg);
         }
@@ -156,34 +176,36 @@ impl<'s> Collector<'s> {
         match decl {
             Declaration::TSTypeAliasDeclaration(_)
             | Declaration::TSInterfaceDeclaration(_)
-            | Declaration::TSGlobalDeclaration(_) => self.erase(outer),
-            Declaration::TSImportEqualsDeclaration(d) => self.erase_or_reject(
+            | Declaration::TSGlobalDeclaration(_) => self.erase_stmt(outer),
+            Declaration::TSImportEqualsDeclaration(d) => self.erase_stmt_or_reject(
                 outer,
                 d.span,
                 d.import_kind == ImportOrExportKind::Type,
                 "TypeScript `import =` is not supported",
             ),
-            Declaration::TSEnumDeclaration(d) => self.erase_or_reject(
+            Declaration::TSEnumDeclaration(d) => self.erase_stmt_or_reject(
                 outer,
                 d.span,
                 d.declare,
                 "TypeScript `enum` requires runtime code generation; use `as const` objects instead",
             ),
-            Declaration::TSNamespaceDeclaration(d) => self.erase_or_reject(
+            Declaration::TSNamespaceDeclaration(d) => self.erase_stmt_or_reject(
                 outer,
                 d.span,
                 d.declare,
                 "TypeScript `namespace`/`module` requires runtime code generation",
             ),
-            Declaration::TSExternalModuleDeclaration(d) => self.erase_or_reject(
+            Declaration::TSExternalModuleDeclaration(d) => self.erase_stmt_or_reject(
                 outer,
                 d.span,
                 d.declare,
                 "TypeScript `module` declaration requires runtime code generation",
             ),
-            Declaration::VariableDeclaration(v) if v.declare => self.erase(outer),
-            Declaration::FunctionDeclaration(f) if f.declare || f.body.is_none() => self.erase(outer),
-            Declaration::ClassDeclaration(c) if c.declare => self.erase(outer),
+            Declaration::VariableDeclaration(v) if v.declare => self.erase_stmt(outer),
+            Declaration::FunctionDeclaration(f) if f.declare || f.body.is_none() => {
+                self.erase_stmt(outer);
+            }
+            Declaration::ClassDeclaration(c) if c.declare => self.erase_stmt(outer),
             _ => return false,
         }
         true
@@ -203,9 +225,7 @@ impl<'s> Collector<'s> {
             }
             match &self.source[kw..i] {
                 "public" | "private" | "protected" | "readonly" | "override" | "abstract"
-                | "declare" => {
-                    self.erase_range(kw, i);
-                }
+                | "declare" => self.erase_range(kw, i),
                 "static" | "async" | "get" | "set" | "accessor" => {}
                 _ => break,
             }
@@ -248,6 +268,13 @@ impl<'s> Collector<'s> {
         );
     }
 
+    fn ensure_trailing_semi(&mut self, end: u32) {
+        let pos = end as usize;
+        if pos == 0 || self.source.as_bytes().get(pos - 1) != Some(&b';') {
+            self.insert(pos, ";".to_owned());
+        }
+    }
+
     fn export_binding(&mut self, end: u32, key: &str, local: &str) {
         self.insert(
             end as usize,
@@ -262,15 +289,26 @@ impl<'s> Collector<'s> {
         specifiers: &[ExportSpecifier<'_>],
         source: Option<&StringLiteral<'_>>,
     ) {
+        self.has_esm = true;
         if kind == ImportOrExportKind::Type {
-            return self.erase(span);
+            return self.erase_stmt(span);
         }
         let specs: Vec<_> = specifiers
             .iter()
             .filter(|s| s.export_kind != ImportOrExportKind::Type)
             .collect();
         if specs.is_empty() {
-            return self.erase(span);
+            if specifiers.is_empty()
+                && let Some(src) = source
+            {
+                let lit = js_string_literal(&str_lit(src));
+                return self.replace(
+                    span.start as usize,
+                    span.end as usize,
+                    format!("require({lit});"),
+                );
+            }
+            return self.erase_stmt(span);
         }
         let (tmp, mut out) = match source {
             Some(src) => {
@@ -299,8 +337,22 @@ impl<'s> Collector<'s> {
 
 impl<'a> Visit<'a> for Collector<'_> {
     fn visit_statement(&mut self, it: &Statement<'a>) {
-        if self.error.is_none() {
-            walk::walk_statement(self, it);
+        if self.error.is_some() {
+            return;
+        }
+        let guard_asi = matches!(
+            it,
+            Statement::ExpressionStatement(_)
+                | Statement::VariableDeclaration(_)
+                | Statement::ReturnStatement(_)
+                | Statement::ThrowStatement(_)
+        );
+        walk::walk_statement(self, it);
+        if guard_asi {
+            let end = it.span().end as usize;
+            if needs_asi_semicolon(self.source, end) {
+                self.insert(end, ";".to_owned());
+            }
         }
     }
 
@@ -310,8 +362,10 @@ impl<'a> Visit<'a> for Collector<'_> {
         }
     }
 
+    fn visit_ts_type_annotation(&mut self, _it: &TSTypeAnnotation<'a>) {}
+
     fn visit_ts_namespace_export_declaration(&mut self, it: &TSNamespaceExportDeclaration<'a>) {
-        self.erase(it.span);
+        self.erase_stmt(it.span);
     }
 
     fn visit_ts_export_assignment(&mut self, it: &TSExportAssignment<'a>) {
@@ -333,9 +387,14 @@ impl<'a> Visit<'a> for Collector<'_> {
         walk::walk_variable_declarator(self, it);
     }
 
+    fn visit_catch_parameter(&mut self, it: &CatchParameter<'a>) {
+        self.erase_opt(it.type_annotation.as_ref().map(|a| a.span));
+        walk::walk_catch_parameter(self, it);
+    }
+
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         if it.declare || it.body.is_none() {
-            return self.erase(it.span);
+            return self.erase_stmt(it.span);
         }
         self.erase_opt(it.type_parameters.as_ref().map(|t| t.span));
         if let Some(tp) = &it.this_param {
@@ -378,7 +437,7 @@ impl<'a> Visit<'a> for Collector<'_> {
 
     fn visit_class(&mut self, it: &Class<'a>) {
         if it.declare {
-            return self.erase(it.span);
+            return self.erase_stmt(it.span);
         }
         if it.r#abstract {
             let start = it.decorators.last().map_or(it.span.start, |d| d.span.end) as usize;
@@ -411,12 +470,12 @@ impl<'a> Visit<'a> for Collector<'_> {
 
     fn visit_class_element(&mut self, it: &ClassElement<'a>) {
         match it {
-            ClassElement::TSIndexSignature(sig) => self.erase(sig.span),
+            ClassElement::TSIndexSignature(sig) => self.erase_stmt(sig.span),
             ClassElement::MethodDefinition(m) => {
                 if m.r#type == MethodDefinitionType::TSAbstractMethodDefinition
                     || m.value.body.is_none()
                 {
-                    return self.erase(m.span);
+                    return self.erase_stmt(m.span);
                 }
                 let start = m.decorators.last().map_or(m.span.start, |d| d.span.end) as usize;
                 self.erase_ts_modifiers(start, m.key.span().start as usize);
@@ -432,7 +491,7 @@ impl<'a> Visit<'a> for Collector<'_> {
             }
             ClassElement::PropertyDefinition(p) => {
                 if p.declare || p.r#type == PropertyDefinitionType::TSAbstractPropertyDefinition {
-                    return self.erase(p.span);
+                    return self.erase_stmt(p.span);
                 }
                 let start = p.decorators.last().map_or(p.span.start, |d| d.span.end) as usize;
                 self.erase_ts_modifiers(start, p.key.span().start as usize);
@@ -451,10 +510,17 @@ impl<'a> Visit<'a> for Collector<'_> {
             }
             ClassElement::AccessorProperty(a) => {
                 if a.r#type == AccessorPropertyType::TSAbstractAccessorProperty {
-                    return self.erase(a.span);
+                    return self.erase_stmt(a.span);
                 }
                 let start = a.decorators.last().map_or(a.span.start, |d| d.span.end) as usize;
                 self.erase_ts_modifiers(start, a.key.span().start as usize);
+                let limit = a
+                    .type_annotation
+                    .as_ref()
+                    .map_or(a.span.end, |t| t.span.start) as usize;
+                if a.definite {
+                    self.erase_member_marker(a.key.span().end as usize, limit, a.computed, b'!');
+                }
                 self.erase_opt(a.type_annotation.as_ref().map(|t| t.span));
                 walk::walk_accessor_property(self, a);
             }
@@ -462,76 +528,74 @@ impl<'a> Visit<'a> for Collector<'_> {
         }
     }
 
-    fn visit_expression(&mut self, it: &Expression<'a>) {
-        match it {
-            Expression::TSAsExpression(e) => {
-                self.erase_keyword_between(
-                    e.expression.span().end as usize,
-                    e.type_annotation.span().start as usize,
-                    "as",
-                    e.span.end as usize,
-                );
-                self.visit_expression(&e.expression);
-            }
-            Expression::TSSatisfiesExpression(e) => {
-                self.erase_keyword_between(
-                    e.expression.span().end as usize,
-                    e.type_annotation.span().start as usize,
-                    "satisfies",
-                    e.span.end as usize,
-                );
-                self.visit_expression(&e.expression);
-            }
-            Expression::TSNonNullExpression(e) => {
-                let end = e.span.end as usize;
-                if end > 0 && self.source.as_bytes().get(end - 1) == Some(&b'!') {
-                    self.erase_range(end - 1, end);
-                }
-                self.visit_expression(&e.expression);
-            }
-            Expression::TSTypeAssertion(e) => {
-                let bytes = self.source.as_bytes();
-                let after = skip_ws_and_comments(
-                    bytes,
-                    e.type_annotation.span().end as usize,
-                    e.span.end as usize,
-                );
-                let gt_end = if after < e.span.end as usize && bytes[after] == b'>' {
-                    after + 1
-                } else {
-                    e.expression.span().start as usize
-                };
-                self.erase_range(e.span.start as usize, gt_end);
-                self.visit_expression(&e.expression);
-            }
-            Expression::TSInstantiationExpression(e) => {
-                self.erase(e.type_arguments.span);
-                self.visit_expression(&e.expression);
-            }
-            Expression::ArrowFunctionExpression(e) => {
-                self.erase_opt(e.type_parameters.as_ref().map(|t| t.span));
-                self.erase_opt(e.return_type.as_ref().map(|t| t.span));
-                walk::walk_arrow_function_expression(self, e);
-            }
-            Expression::CallExpression(e) => {
-                self.erase_opt(e.type_arguments.as_ref().map(|t| t.span));
-                walk::walk_call_expression(self, e);
-            }
-            Expression::NewExpression(e) => {
-                self.erase_opt(e.type_arguments.as_ref().map(|t| t.span));
-                walk::walk_new_expression(self, e);
-            }
-            Expression::TaggedTemplateExpression(e) => {
-                self.erase_opt(e.type_arguments.as_ref().map(|t| t.span));
-                walk::walk_tagged_template_expression(self, e);
-            }
-            _ => walk::walk_expression(self, it),
+    // Node-level expression & assignment-target visitors so `ChainElement` (`obj?.fn<T>()`,
+    // `obj?.v!`) and `SimpleAssignmentTarget` (`a! = 1`, `(a as any) = 2`, `a!++`) are all erased.
+
+    fn visit_ts_as_expression(&mut self, it: &TSAsExpression<'a>) {
+        self.erase_keyword_between(
+            it.expression.span().end as usize,
+            it.type_annotation.span().start as usize,
+            "as",
+            it.span.end as usize,
+        );
+        self.visit_expression(&it.expression);
+    }
+
+    fn visit_ts_satisfies_expression(&mut self, it: &TSSatisfiesExpression<'a>) {
+        self.erase_keyword_between(
+            it.expression.span().end as usize,
+            it.type_annotation.span().start as usize,
+            "satisfies",
+            it.span.end as usize,
+        );
+        self.visit_expression(&it.expression);
+    }
+
+    fn visit_ts_non_null_expression(&mut self, it: &TSNonNullExpression<'a>) {
+        let end = it.span.end as usize;
+        if end > 0 && self.source.as_bytes().get(end - 1) == Some(&b'!') {
+            self.erase_range(end - 1, end);
         }
+        self.visit_expression(&it.expression);
+    }
+
+    fn visit_ts_type_assertion(&mut self, it: &TSTypeAssertion<'a>) {
+        self.reject(
+            it.span,
+            "TypeScript angle-bracket type assertion `<T>expr` is not supported; use `expr as T` instead",
+        );
+    }
+
+    fn visit_ts_instantiation_expression(&mut self, it: &TSInstantiationExpression<'a>) {
+        self.erase(it.type_arguments.span);
+        self.visit_expression(&it.expression);
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.erase_opt(it.type_parameters.as_ref().map(|t| t.span));
+        self.erase_opt(it.return_type.as_ref().map(|t| t.span));
+        walk::walk_arrow_function_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.erase_opt(it.type_arguments.as_ref().map(|t| t.span));
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        self.erase_opt(it.type_arguments.as_ref().map(|t| t.span));
+        walk::walk_new_expression(self, it);
+    }
+
+    fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
+        self.erase_opt(it.type_arguments.as_ref().map(|t| t.span));
+        walk::walk_tagged_template_expression(self, it);
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        self.has_esm = true;
         if it.import_kind == ImportOrExportKind::Type {
-            return self.erase(it.span);
+            return self.erase_stmt(it.span);
         }
         let lit = js_string_literal(&str_lit(&it.source));
         let Some(specs) = it.specifiers.as_deref().filter(|s| !s.is_empty()) else {
@@ -545,10 +609,10 @@ impl<'a> Visit<'a> for Collector<'_> {
         for s in specs {
             match s {
                 ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
-                    def = Some(d.local.name.as_str())
+                    def = Some(d.local.name.as_str());
                 }
                 ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
-                    ns = Some(n.local.name.as_str())
+                    ns = Some(n.local.name.as_str());
                 }
                 ImportDeclarationSpecifier::ImportSpecifier(n)
                     if n.import_kind != ImportOrExportKind::Type =>
@@ -559,7 +623,7 @@ impl<'a> Visit<'a> for Collector<'_> {
             }
         }
         if def.is_none() && ns.is_none() && named.is_empty() {
-            return self.erase(it.span);
+            return self.erase_stmt(it.span);
         }
         let code = if def.is_none()
             && named.is_empty()
@@ -593,6 +657,7 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_export_declaration(&mut self, it: &ExportDeclaration<'a>) {
+        self.has_esm = true;
         if self.handle_ts_decl(it.span, &it.declaration) {
             return;
         }
@@ -629,12 +694,13 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
+        self.has_esm = true;
         match &it.declaration {
-            ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => self.erase(it.span),
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => self.erase_stmt(it.span),
             ExportDefaultDeclarationKind::FunctionDeclaration(f)
                 if f.declare || f.body.is_none() =>
             {
-                self.erase(it.span)
+                self.erase_stmt(it.span);
             }
             ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
@@ -644,9 +710,12 @@ impl<'a> Visit<'a> for Collector<'_> {
                 } else {
                     self.export_default_prefix(it.span, f.span.start);
                     self.visit_function(f, ScopeFlags::Function);
+                    self.ensure_trailing_semi(it.span.end);
                 }
             }
-            ExportDefaultDeclarationKind::ClassDeclaration(c) if c.declare => self.erase(it.span),
+            ExportDefaultDeclarationKind::ClassDeclaration(c) if c.declare => {
+                self.erase_stmt(it.span);
+            }
             ExportDefaultDeclarationKind::ClassDeclaration(c) => {
                 if let Some(id) = &c.id {
                     self.erase_range(it.span.start as usize, c.span.start as usize);
@@ -655,11 +724,13 @@ impl<'a> Visit<'a> for Collector<'_> {
                 } else {
                     self.export_default_prefix(it.span, c.span.start);
                     self.visit_class(c);
+                    self.ensure_trailing_semi(it.span.end);
                 }
             }
             other => {
                 self.export_default_prefix(it.span, other.span().start);
                 walk::walk_export_default_declaration_kind(self, other);
+                self.ensure_trailing_semi(it.span.end);
             }
         }
     }
@@ -673,8 +744,9 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
+        self.has_esm = true;
         if it.export_kind == ImportOrExportKind::Type {
-            return self.erase(it.span);
+            return self.erase_stmt(it.span);
         }
         let lit = js_string_literal(&str_lit(&it.source));
         let t = self.fresh_mod();
@@ -685,7 +757,7 @@ impl<'a> Visit<'a> for Collector<'_> {
             )
         } else {
             format!(
-                "const {t} = require({lit}); exports.__esModule = true; if ({t} && typeof {t} === \"object\") {{ for (const __k of Object.keys({t})) {{ if (__k !== \"default\" && __k !== \"__esModule\") exports[__k] = {t}[__k]; }} }}"
+                "const {t} = require({lit}); exports.__esModule = true; if ({t} && (typeof {t} === \"object\" || typeof {t} === \"function\")) {{ for (const __k of Object.keys({t})) {{ if (__k !== \"default\" && __k !== \"__esModule\") exports[__k] = {t}[__k]; }} }}"
             )
         };
         self.replace(it.span.start as usize, it.span.end as usize, code);

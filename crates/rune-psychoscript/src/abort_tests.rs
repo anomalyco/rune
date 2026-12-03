@@ -143,10 +143,119 @@ module.exports = { ok() { return !task.signal.aborted; } };
     assert_eq!(events.borrow().as_slice(), &["disposed:reload".to_owned()]);
     assert_eq!(script.query("ok", []).expect("ok after"), Data::from(true));
 
-    // Dropping the script aborts the active VM's disposal signal too.
+    // Dropping the script aborts the active VM's disposal signal too (and does not double-fire).
     drop(script);
     assert_eq!(
         events.borrow().as_slice(),
         &["disposed:reload".to_owned(), "disposed:disposed".to_owned()]
+    );
+
+    // An error thrown by a disposal listener on reload is drained and logged instead of lost.
+    let throwing = r#"
+task.signal.addEventListener("abort", () => { throw new Error("cleanup-boom"); });
+module.exports = { ok() { return true; } };
+"#;
+    let s2 = Script::new("dispose-err", Sources::single(throwing));
+    s2.reload(Sources::single(
+        "module.exports = { ok() { return true; } };",
+    ))
+    .expect("reload");
+    assert!(
+        s2.log()
+            .iter()
+            .any(|l| l.level == crate::LogLevel::Error && l.message.contains("cleanup-boom")),
+        "expected disposal listener error in log, got: {:?}",
+        s2.log()
+    );
+}
+
+#[test]
+fn abort_signal_any_supports_iterables_validates_and_detaches_listeners() {
+    let src = r#"
+const c1 = new AbortController();
+const c2 = new AbortController();
+const set = new Set([c1.signal, c2.signal, c1.signal]);
+const combined = AbortSignal.any(set);
+
+let firedCount = 0;
+combined.addEventListener("abort", () => { firedCount += 1; });
+c2.abort("from-c2");
+// Aborting c1 afterwards must not fire combined again (listeners were detached).
+c1.abort("from-c1");
+
+const already = AbortSignal.any([c1.signal, AbortSignal.abort("first")]);
+
+let nonIterableErr = false;
+try { AbortSignal.any(123); } catch (e) { nonIterableErr = e instanceof TypeError; }
+
+let badElemErr = false;
+try { AbortSignal.any([c1.signal, { aborted: false }]); } catch (e) { badElemErr = e instanceof TypeError; }
+
+// Verify AbortSignal.any detaches from task.signal when another input aborts.
+let extraAbort = new AbortController();
+const race = AbortSignal.any([task.signal, extraAbort.signal]);
+let raceFires = 0;
+race.addEventListener("abort", () => { raceFires += 1; });
+extraAbort.abort("local-stop");
+
+// Verify onabort adding a late listener does not fire that listener in the same abort.
+const c3 = new AbortController();
+const seq = [];
+c3.signal.onabort = () => {
+  seq.push("onabort");
+  c3.signal.addEventListener("abort", () => { seq.push("late"); });
+};
+c3.signal.addEventListener("abort", () => { seq.push("registered"); });
+c3.abort("done");
+
+module.exports = {
+  probe() {
+    return [
+      combined.aborted,
+      combined.reason,
+      firedCount,
+      already.aborted,
+      already.reason,
+      nonIterableErr,
+      badElemErr,
+      race.aborted,
+      race.reason,
+      raceFires,
+      seq.join(","),
+    ].join("|");
+  },
+};
+"#;
+    let script = Script::new("abort-any", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        script.query("probe", []).expect("probe"),
+        Data::from("true|from-c2|1|true|from-c1|true|true|true|local-stop|1|onabort,registered")
+    );
+}
+
+#[test]
+fn abort_signal_timeout_above_32bit_ms_does_not_fire_immediately() {
+    let src = r#"
+const far = AbortSignal.timeout(3_000_000_000);
+module.exports = {
+  aborted() { return far.aborted; },
+};
+"#;
+    let script = Script::new("abort-far", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |_s, _cx| rune::el(),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.frame(1.0);
+    assert_eq!(
+        rt.state.query("aborted", []).expect("aborted"),
+        Data::from(false),
+        "3_000_000_000 ms timeout must not clamp to 0 ms"
     );
 }

@@ -2,7 +2,7 @@
 //! `setInterval`/`clearInterval`, `AbortController`, `AbortSignal`, `require`), `@rune/ui`,
 //! `@rune/signal`, host bindings, and the loaded entry module.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -44,6 +44,7 @@ pub(crate) struct Vm {
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     pub(crate) run_task: FnHandle,
     dispose_abort: FnHandle,
+    disposed: Cell<bool>,
 }
 
 impl Drop for Vm {
@@ -327,44 +328,87 @@ impl Vm {
             signals,
             run_task,
             dispose_abort,
+            disposed: Cell::new(false),
         };
         Ok((vm, loader))
     }
 
-    /// Aborts the VM's disposal `AbortSignal` (`task.signal`) on hot reload or teardown.
-    pub(crate) fn abort_dispose(&self, reason: &str) {
-        if let Ok(mut session) = self.session.try_borrow_mut() {
-            let abort_fn = self.dispose_abort;
-            session
-                .with_ctx(|ctx| {
-                    let f = ctx.get_fn(abort_fn);
-                    let msg = ctx.new_str(reason);
-                    ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
-                })
-                .ok();
+    /// Aborts the VM's disposal `AbortSignal` (`task.signal`) once on hot reload or teardown,
+    /// returning any errors reported by abort listeners.
+    pub(crate) fn abort_dispose(&self, reason: &str) -> Vec<ScriptError> {
+        if self.disposed.replace(true) {
+            return Vec::new();
         }
+        let Ok(mut session) = self.session.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let abort_fn = self.dispose_abort;
+        session
+            .with_ctx(|ctx| {
+                let f = ctx.get_fn(abort_fn);
+                let msg = ctx.new_str(reason);
+                ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
+            })
+            .ok();
+        session
+            .with_user_data_mut::<Sched, _>(|s| std::mem::take(&mut s.errors))
+            .unwrap_or_default()
     }
 
     /// Accepts what `init.js` / `init.ts` returned (inside an active `HostCtx`): an exports object,
-    /// an ESM default export (`{ __esModule: true, default }`), or a single `render` function.
+    /// an ESM default export (`{ __esModule: true, default }`, preserving any sibling named exports
+    /// such as `saveHotState`/`loadHotState`), or a single `render` function.
     pub(crate) fn set_module_in_ctx(
         &self,
         ctx: &mut HostCtx<'_>,
         val: Val,
     ) -> Result<ValHandle, ScriptError> {
-        let val = if ctx.is_object(val)
+        let obj = if ctx.is_object(val)
             && ctx
                 .obj_get_str(val, "__esModule")
                 .is_some_and(|v| v.as_bool() == Some(true))
+            && let Some(def) = ctx
+                .obj_get_str(val, "default")
+                .filter(|v| !v.is_undefined())
         {
-            match ctx.obj_get_str(val, "default") {
-                Some(def) if !def.is_undefined() => def,
-                _ => val,
+            let mut named: Vec<(String, Val)> = Vec::new();
+            ctx.obj_for_each(val, |k, v| {
+                if k != "__esModule" && k != "default" {
+                    named.push((k.to_owned(), v));
+                }
+            });
+            if ctx.is_fn(def) {
+                let o = ctx.new_object(1 + named.len());
+                for (k, v) in named {
+                    ctx.obj_set_str(o, &k, v);
+                }
+                ctx.obj_set_str(o, "render", def);
+                o
+            } else if ctx.is_object(def) {
+                if named.is_empty() {
+                    def
+                } else {
+                    let mut def_entries: Vec<(String, Val)> = Vec::new();
+                    ctx.obj_for_each(def, |k, v| def_entries.push((k.to_owned(), v)));
+                    let o = ctx.new_object(named.len() + def_entries.len());
+                    for (k, v) in named {
+                        ctx.obj_set_str(o, &k, v);
+                    }
+                    for (k, v) in def_entries {
+                        ctx.obj_set_str(o, &k, v);
+                    }
+                    o
+                }
+            } else {
+                return Err(ScriptError::new(
+                    ErrorKind::Missing,
+                    format!(
+                        "the entry module must return an object of functions or a render function, not a {}",
+                        ctx.type_name(def)
+                    ),
+                ));
             }
-        } else {
-            val
-        };
-        let obj = if ctx.is_fn(val) {
+        } else if ctx.is_fn(val) {
             let o = ctx.new_object(1);
             ctx.obj_set_str(o, "render", val);
             o

@@ -8,6 +8,9 @@ use rune::{Color, El, TextStyle, col, row, text};
 use crate::script::Inner;
 use crate::ui::{Attach, Palette};
 
+/// Maximum characters displayed per source snippet line before horizontal windowing with `…`.
+const MAX_CODE_CHARS: usize = 120;
+
 /// Parsed source location extracted from an error message or stack frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceLocation {
@@ -49,7 +52,6 @@ pub(crate) fn extract_location(
 }
 
 fn parse_line_location(line: &str, has_file: &impl Fn(&str) -> bool) -> Option<SourceLocation> {
-    // 1. Stack frame or inline `file:line:col` / `file:line` inside parens or after `at `.
     if let (Some(open), Some(close)) = (line.rfind('('), line.rfind(')'))
         && open < close
     {
@@ -57,7 +59,6 @@ fn parse_line_location(line: &str, has_file: &impl Fn(&str) -> bool) -> Option<S
         if let Some(loc) = parse_file_line_col(inside, has_file) {
             return Some(loc);
         }
-        // Handle `file: message (line:col)` format produced by `ScriptError::from(Diagnostic)`.
         if let Some((ln, col)) = parse_line_col_pair(inside)
             && let Some(colon) = line[..open].find(':')
         {
@@ -72,13 +73,11 @@ fn parse_line_location(line: &str, has_file: &impl Fn(&str) -> bool) -> Option<S
         }
     }
 
-    // 2. Leading `at file:line:col` or bare `file:line:col: message` / `file:line: message`.
     let candidate = line.strip_prefix("at ").map_or(line, str::trim_start);
     if let Some(loc) = parse_file_line_col(candidate, has_file) {
         return Some(loc);
     }
 
-    // 3. Token-by-token scan for embedded `file:line:col` / `file:line`.
     for tok in line.split_whitespace() {
         let tok = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '\'' | '"'));
         if let Some(loc) = parse_file_line_col(tok, has_file) {
@@ -89,7 +88,6 @@ fn parse_line_location(line: &str, has_file: &impl Fn(&str) -> bool) -> Option<S
 }
 
 fn parse_file_line_col(s: &str, has_file: &impl Fn(&str) -> bool) -> Option<SourceLocation> {
-    // Try `file:line:col` (with optional `: trailing text`), then `file:line`.
     let mut parts = s.splitn(4, ':');
     let file = parts.next()?.trim();
     if file.is_empty() || !has_file(file) {
@@ -119,24 +117,26 @@ fn parse_line_col_pair(s: &str) -> Option<(usize, usize)> {
 }
 
 /// Builds a 5-line source excerpt (2 lines before, offending line, 2 lines after) with a caret
-/// line aligned to `location.col` when present.
+/// line aligned to `location.col` when present. Clamps EOF errors (`len + 1`) to the last line
+/// and horizontally windows lines longer than [`MAX_CODE_CHARS`].
 pub(crate) fn build_snippet(source: &str, location: SourceLocation) -> Option<Snippet> {
     let all: Vec<&str> = source.lines().collect();
-    if location.line == 0 || location.line > all.len() {
+    if all.is_empty() || location.line == 0 || location.line > all.len() + 1 {
         return None;
     }
-    let start = location.line.saturating_sub(2).max(1);
-    let end = (location.line + 2).min(all.len());
+    let focus_line = location.line.min(all.len());
+    let start = focus_line.saturating_sub(2).max(1);
+    let end = (focus_line + 2).min(all.len());
     let gutter_width = end.to_string().len().max(2);
     let mut lines = Vec::with_capacity(end - start + 1);
     for number in start..=end {
         let raw = all[number - 1].trim_end_matches('\r');
-        let code = expand_tabs(raw);
-        let is_error = number == location.line;
-        let caret = if is_error {
-            location.col.map(|col| caret_for_column(raw, col))
+        let is_error = number == focus_line;
+        let (code, caret) = if is_error {
+            window_line(raw, location.col)
         } else {
-            None
+            let (code, _) = window_line(raw, None);
+            (code, None)
         };
         lines.push(SnippetLine {
             number,
@@ -159,7 +159,7 @@ fn expand_tabs(line: &str) -> String {
     line.replace('\t', "  ")
 }
 
-fn caret_for_column(raw_line: &str, col_1based: usize) -> String {
+fn visual_col(raw_line: &str, col_1based: usize) -> usize {
     let target = col_1based.saturating_sub(1);
     let mut visual = 0usize;
     for (idx, ch) in raw_line.chars().enumerate() {
@@ -168,12 +168,46 @@ fn caret_for_column(raw_line: &str, col_1based: usize) -> String {
         }
         visual += if ch == '\t' { 2 } else { 1 };
     }
-    let mut s = String::with_capacity(visual + 1);
-    for _ in 0..visual {
-        s.push(' ');
+    visual
+}
+
+fn window_line(raw_line: &str, col_1based: Option<usize>) -> (String, Option<String>) {
+    let expanded = expand_tabs(raw_line);
+    let chars: Vec<char> = expanded.chars().collect();
+    let caret_visual = col_1based.map(|c| visual_col(raw_line, c));
+
+    if chars.len() <= MAX_CODE_CHARS {
+        let caret = caret_visual.map(|v| format!("{}^", " ".repeat(v)));
+        return (expanded, caret);
     }
-    s.push('^');
-    s
+
+    let focus = caret_visual.unwrap_or(0).min(chars.len());
+    let max_start = chars.len().saturating_sub(MAX_CODE_CHARS);
+    let win_start = focus.saturating_sub(MAX_CODE_CHARS / 2).min(max_start);
+    let has_left = win_start > 0;
+    let body_cap = MAX_CODE_CHARS - usize::from(has_left);
+    let mut win_end = (win_start + body_cap).min(chars.len());
+    let has_right = win_end < chars.len();
+    if has_right && win_end > win_start {
+        win_end -= 1;
+    }
+
+    let mut out = String::with_capacity(MAX_CODE_CHARS + 4);
+    if has_left {
+        out.push('…');
+    }
+    for &ch in &chars[win_start..win_end] {
+        out.push(ch);
+    }
+    if has_right {
+        out.push('…');
+    }
+
+    let caret = caret_visual.map(|v| {
+        let rel = v.saturating_sub(win_start) + usize::from(has_left);
+        format!("{}^", " ".repeat(rel.min(MAX_CODE_CHARS)))
+    });
+    (out, caret)
 }
 
 pub(crate) fn error_card(
@@ -233,6 +267,7 @@ pub(crate) fn error_card(
             );
         let w = snip.gutter_width;
         let empty_gutter = " ".repeat(w);
+        let mono_style = TextStyle::new(11.0, 400.0).mono();
         for line in &snip.lines {
             let gutter = format!("{:>w$} | ", line.number);
             let mut line_row = row()
@@ -240,16 +275,14 @@ pub(crate) fn error_card(
                 .px(4.0)
                 .py(1.0)
                 .radius(3.0)
-                .child(
-                    text(gutter)
-                        .font(
-                            TextStyle::new(11.0, if line.is_error { 600.0 } else { 400.0 }).mono(),
-                        )
-                        .color(if line.is_error { danger } else { weak }),
-                )
+                .child(text(gutter).font(mono_style).color(if line.is_error {
+                    danger
+                } else {
+                    weak
+                }))
                 .child(
                     text(line.code.clone())
-                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .font(mono_style)
                         .color(if line.is_error { fg } else { weak }),
                 );
             if line.is_error {
@@ -263,14 +296,10 @@ pub(crate) fn error_card(
                         .px(4.0)
                         .child(
                             text(format!("{empty_gutter} | "))
-                                .font(TextStyle::new(11.0, 400.0).mono())
+                                .font(mono_style)
                                 .color(weak),
                         )
-                        .child(
-                            text(caret.clone())
-                                .font(TextStyle::new(11.0, 700.0).mono())
-                                .color(danger),
-                        ),
+                        .child(text(caret.clone()).font(mono_style).color(danger)),
                 );
             }
         }

@@ -248,12 +248,11 @@ impl Inner {
 
     fn error_el<S: 'static>(&self, message: &str, dark: bool) -> El {
         let palette = self.palette.borrow().clone();
-        let snippet =
-            crate::card::extract_location(message, |file| self.source_text(file).is_some())
-                .and_then(|loc| {
-                    let src = self.source_text(&loc.file)?;
-                    crate::card::build_snippet(&src, loc)
-                });
+        let snippet = crate::card::extract_location(message, |file| self.has_source(file))
+            .and_then(|loc| {
+                let src = self.source_text(&loc.file)?;
+                crate::card::build_snippet(&src, loc)
+            });
         error_card(
             message,
             snippet.as_ref(),

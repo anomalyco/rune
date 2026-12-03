@@ -162,6 +162,12 @@ impl Sources {
                 modules.insert(path.clone(), same.clone());
                 continue;
             }
+            if source.len() > MAX_MODULE_BYTES {
+                return Err(ScriptError::new(
+                    ErrorKind::Syntax,
+                    format!("{path}: module exceeds maximum size ({MAX_MODULE_BYTES} bytes)"),
+                ));
+            }
             let transformed = crate::transform::transform(path, source)?;
             let wrapped = wrap_module_source(&transformed);
             let compiled = rt.compile_module(&wrapped, path).map_err(|diag| {
@@ -223,6 +229,12 @@ impl Compiled {
     /// The script folder's name, if known.
     pub fn folder(&self) -> Option<&str> {
         self.folder.as_deref()
+    }
+
+    /// Whether `file` is present in this compiled bundle without copying its text.
+    pub fn has_source(&self, file: &str) -> bool {
+        let key = normalize(file);
+        self.modules.contains_key(&key) || self.json_files.contains_key(&key)
     }
 
     /// The original source text of `file` (before any TypeScript/ESM transform).

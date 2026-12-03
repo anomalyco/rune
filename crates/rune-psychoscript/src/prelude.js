@@ -7,6 +7,7 @@ return (function(host) {
   const ErrorCtor = Error;
   const TypeErrorCtor = TypeError;
   const NumberCtor = Number;
+  const StringCtor = String;
   const isFiniteNum = Number.isFinite;
   const createObj = Object.create;
   const defineProp = Object.defineProperty;
@@ -241,31 +242,52 @@ return (function(host) {
         throw new TypeErrorCtor("AbortSignal.timeout requires a non-negative finite number of milliseconds");
       }
       const pair = createAbortPair();
-      setTimeoutFn(function() {
+      // Schedule directly on host.delay (in seconds) rather than setTimeout so large timeouts
+      // (> 2^31-1 ms) are not clamped to 0 ms.
+      host.delay(n / 1000, function() {
         pair.trigger(makeNamedError("TimeoutError", "The operation timed out."));
-      }, n);
+      });
       return pair.signal;
     }
 
     static any(signals) {
+      if (signals === null || signals === undefined || typeof signals !== "object") {
+        throw new TypeErrorCtor("AbortSignal.any requires an iterable of AbortSignals");
+      }
+      const unique = [];
+      let alreadyAborted = null;
+      for (const s of signals) {
+        if (!(s instanceof AbortSignalCtor)) {
+          throw new TypeErrorCtor("AbortSignal.any requires AbortSignal elements");
+        }
+        if (alreadyAborted === null && s.aborted) {
+          alreadyAborted = s;
+        }
+        if (arrIndexOf(unique, s) < 0) {
+          arrPush(unique, s);
+        }
+      }
       const pair = createAbortPair();
-      if (!signals || typeof signals.length !== "number") {
-        throw new TypeErrorCtor("AbortSignal.any requires an array of AbortSignals");
+      if (alreadyAborted !== null) {
+        pair.trigger(alreadyAborted.reason);
+        return pair.signal;
       }
-      for (let i = 0; i < signals.length; i++) {
-        const s = signals[i];
-        if (s && s.aborted) {
+      const cleanups = [];
+      function detachAll() {
+        for (let i = 0; i < cleanups.length; i++) {
+          const c = cleanups[i];
+          c.sig.removeEventListener("abort", c.fn);
+        }
+        cleanups.length = 0;
+      }
+      for (let i = 0; i < unique.length; i++) {
+        const s = unique[i];
+        const fn = function() {
+          detachAll();
           pair.trigger(s.reason);
-          return pair.signal;
-        }
-      }
-      for (let i = 0; i < signals.length; i++) {
-        const s = signals[i];
-        if (s && typeof s.addEventListener === "function") {
-          s.addEventListener("abort", function() {
-            pair.trigger(s.reason);
-          }, { once: true });
-        }
+        };
+        arrPush(cleanups, { sig: s, fn });
+        s.addEventListener("abort", fn, { once: true });
       }
       return pair.signal;
     }
@@ -291,6 +313,7 @@ return (function(host) {
       aborted = true;
       reason = r !== undefined ? r : makeNamedError("AbortError", "The operation was aborted.");
       const event = { type: "abort", target: signal, currentTarget: signal };
+      const snap = listeners.length > 0 ? arrSlice(listeners) : null;
       if (typeof onabort === "function") {
         try {
           fnCall(onabort, signal, event);
@@ -298,15 +321,12 @@ return (function(host) {
           reportTaskError(err);
         }
       }
-      if (listeners.length > 0) {
-        const snap = arrSlice(listeners);
+      listeners.length = 0;
+      if (snap !== null) {
         for (let i = 0; i < snap.length; i++) {
           const entry = snap[i];
           if (entry.removed) continue;
-          if (entry.once) {
-            entry.removed = true;
-            removeItem(listeners, entry);
-          }
+          entry.removed = true;
           try {
             if (typeof entry.fn === "function") {
               fnCall(entry.fn, signal, event);
@@ -337,7 +357,7 @@ return (function(host) {
       set(fn) { onabort = typeof fn === "function" ? fn : null; },
     });
     signal.addEventListener = function(type, fn, opts) {
-      if (type !== "abort") return;
+      if (aborted || type !== "abort") return;
       if (typeof fn !== "function" && !(fn && typeof fn === "object" && typeof fn.handleEvent === "function")) {
         return;
       }
@@ -584,7 +604,7 @@ return (function(host) {
     disposeSignal: disposePair.signal,
     abortDispose(reason) {
       disposePair.trigger(
-        reason !== undefined ? makeNamedError("AbortError", String(reason)) : undefined
+        reason !== undefined ? makeNamedError("AbortError", StringCtor(reason)) : undefined
       );
     },
     signal() { return makeSignal(false); },

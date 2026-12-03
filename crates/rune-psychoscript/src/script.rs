@@ -307,6 +307,18 @@ impl Inner {
         self.vm.borrow().clone()
     }
 
+    pub(crate) fn has_source(&self, file: &str) -> bool {
+        if let Some(c) = self.compiled.borrow().as_ref()
+            && c.has_source(file)
+        {
+            return true;
+        }
+        self.sources
+            .borrow()
+            .get(&crate::sources::normalize(file))
+            .is_some()
+    }
+
     pub(crate) fn source_text(&self, file: &str) -> Option<String> {
         if let Some(c) = self.compiled.borrow().as_ref()
             && let Some(text) = c.source_text(file)
@@ -723,7 +735,9 @@ impl Inner {
             self.settle(&vm, None, true);
         }
         if let Some(old) = old {
-            old.abort_dispose("reload");
+            for err in old.abort_dispose("reload") {
+                self.log(LogLevel::Error, &err.message);
+            }
             drop(old);
         }
         Ok(Reload {

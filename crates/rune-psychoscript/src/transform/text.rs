@@ -53,8 +53,10 @@ pub(super) fn collect_binding_names<'a>(pat: &BindingPattern<'a>, out: &mut Vec<
 pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
     edits.sort_by(|a, b| {
         a.start.cmp(&b.start).then_with(|| {
-            (a.start == a.end)
-                .cmp(&(b.start == b.end))
+            // Zero-width inserts at `pos` sort BEFORE non-empty edits starting at `pos` so
+            // trailing `; exports.a = a;` on statement A is never skipped by adjacent statement B.
+            (b.start == b.end)
+                .cmp(&(a.start == a.end))
                 .then_with(|| b.end.cmp(&a.end))
         })
     });
@@ -62,6 +64,10 @@ pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
     let mut cursor = 0usize;
     for Edit { start, end, text } in edits {
         if start < cursor {
+            debug_assert!(
+                text.is_none(),
+                "unexpected overlapping replacement/insert edit at {start}..{end} (cursor {cursor})"
+            );
             continue;
         }
         out.push_str(&source[cursor..start]);
@@ -91,6 +97,24 @@ pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
     out
 }
 
+/// Returns `true` when a statement ending at `end` has no trailing `;` and the next significant
+/// token across a newline starts with a JS continuation token (`(`, `[`, `` ` ``, `/`, `+`, `-`).
+pub(super) fn needs_asi_semicolon(source: &str, end: usize) -> bool {
+    let bytes = source.as_bytes();
+    if end == 0 || end >= bytes.len() || bytes[end - 1] == b';' {
+        return false;
+    }
+    let next = skip_ws_and_comments(bytes, end, bytes.len());
+    if next >= bytes.len() {
+        return false;
+    }
+    let has_newline = bytes[end..next].contains(&b'\n');
+    if !has_newline {
+        return false;
+    }
+    matches!(bytes[next], b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
+}
+
 pub(super) fn contains_esm_keyword(source: &str) -> bool {
     let b = source.as_bytes();
     [b"import".as_slice(), b"export".as_slice()]
@@ -108,6 +132,7 @@ pub(super) fn contains_esm_keyword(source: &str) -> bool {
 pub(super) fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
+
 pub(super) fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }

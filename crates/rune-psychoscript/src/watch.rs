@@ -16,6 +16,9 @@ use crate::{Script, ScriptError};
 /// Quiet window after a filesystem write before recompiling, coalescing multi-file saves.
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(40);
 
+/// Maximum time a continuous burst of writes may defer a reload.
+const MAX_DEBOUNCE: Duration = Duration::from_millis(500);
+
 type Ready = Arc<Mutex<WatchSlot>>;
 type WatchOutcome = Result<(Sources, Compiled, Duration), ScriptError>;
 
@@ -78,13 +81,14 @@ pub(crate) fn is_watched_path(path: &Path) -> bool {
     }
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("js" | "ts" | "toml" | "json" | "svg")
+        Some("js" | "ts" | "json")
     )
 }
 
 impl Script {
-    /// Reloads from `dir` whenever a `.js`, `.ts` (excluding `.d.ts`), `.toml`, `.json`, or `.svg`
-    /// file changes, debouncing bursts by 40 ms so multi-file saves trigger a single reload.
+    /// Reloads from `dir` whenever a `.js`, `.ts` (excluding `.d.ts`), or `.json`
+    /// file changes, debouncing bursts by 40 ms (capped at 500 ms) so multi-file saves trigger
+    /// a single reload.
     pub fn watch(&self, dir: impl AsRef<Path>) -> notify::Result<()> {
         let dir: PathBuf = dir.as_ref().to_owned();
         let ready: Ready = Arc::default();
@@ -105,9 +109,14 @@ impl Script {
             .spawn(move || {
                 let mut last: Option<(Sources, Option<Compiled>)> = Some((initial_sources, None));
                 while rx.recv().is_ok() {
-                    // Coalesce bursts until 40 ms of quiet elapses.
+                    // Coalesce bursts until 40 ms of quiet elapses (capped at 500 ms).
+                    let burst_start = rune::time::now();
                     loop {
-                        match rx.recv_timeout(DEBOUNCE) {
+                        let remaining = MAX_DEBOUNCE.saturating_sub(burst_start.elapsed());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match rx.recv_timeout(DEBOUNCE.min(remaining)) {
                             Ok(()) => continue,
                             Err(RecvTimeoutError::Timeout) => break,
                             Err(RecvTimeoutError::Disconnected) => return,

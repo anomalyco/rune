@@ -181,3 +181,55 @@ fn strict_props_controls_unknown_prop_error_vs_warning() {
         rt_lenient.state.log()
     );
 }
+
+#[test]
+fn snippet_clamps_eof_line_and_windows_long_minified_lines() {
+    let eof_src = "const a = 1;
+const b = 2;";
+    let eof = build_snippet(
+        eof_src,
+        SourceLocation {
+            file: "init.ts".into(),
+            line: 3,
+            col: Some(1),
+        },
+    )
+    .expect("eof snippet");
+    assert_eq!(eof.lines.last().expect("last").number, 2);
+    assert!(eof.lines.last().expect("last").is_error);
+
+    let long_line = format!("{}BOOM{}", "x".repeat(180), "y".repeat(60));
+    let snip = build_snippet(
+        &long_line,
+        SourceLocation {
+            file: "min.js".into(),
+            line: 1,
+            col: Some(181),
+        },
+    )
+    .expect("windowed snippet");
+    let line = &snip.lines[0];
+    assert!(line.code.starts_with('…') && line.code.ends_with('…'));
+    assert!(line.code.chars().count() <= MAX_CODE_CHARS);
+    assert!(line.code.contains("BOOM"));
+    let caret_pos = line.caret.as_ref().expect("caret").find('^').expect("^");
+    let boom_pos = line
+        .code
+        .chars()
+        .collect::<Vec<_>>()
+        .windows(4)
+        .position(|w| w == ['B', 'O', 'O', 'M'])
+        .expect("BOOM in windowed code");
+    assert_eq!(caret_pos, boom_pos);
+}
+
+#[test]
+fn oversized_module_fails_before_transform() {
+    let huge = "a".repeat(2 * 1024 * 1024 + 16);
+    let err = Sources::new()
+        .with("init.ts", huge)
+        .compile()
+        .expect_err("oversized module must fail");
+    assert_eq!(err.kind, crate::ErrorKind::Syntax);
+    assert!(err.message.contains("maximum size"), "msg: {}", err.message);
+}

@@ -13,6 +13,8 @@ fn watched_path_includes_ts_and_skips_d_ts() {
     assert!(is_watched_path(Path::new("views/row.ts")));
     assert!(is_watched_path(Path::new("data.json")));
     assert!(!is_watched_path(Path::new("types.d.ts")));
+    assert!(!is_watched_path(Path::new("Cargo.toml")));
+    assert!(!is_watched_path(Path::new("icon.svg")));
     assert!(!is_watched_path(Path::new("README.md")));
 }
 
@@ -36,12 +38,11 @@ fn watch_debounces_multi_file_ts_saves_into_single_reload() {
     let script = Script::new("watch-debounce", sources);
     assert_eq!(script.query("sum", []).expect("initial"), Data::from(3));
     script.watch(&dir).expect("watch");
-    // Give the OS watcher a brief moment to register.
-    std::thread::sleep(Duration::from_millis(60));
+    // Give the OS watcher time to register before writing.
+    std::thread::sleep(Duration::from_millis(100));
 
-    // Burst-write two `.ts` files back-to-back within the 40 ms debounce window.
+    // Burst-write two `.ts` files back-to-back with zero gap so both land inside the 40 ms window.
     std::fs::write(dir.join("a.ts"), "export const a: number = 10;\n").expect("write a2");
-    std::thread::sleep(Duration::from_millis(5));
     std::fs::write(dir.join("b.ts"), "export const b: number = 20;\n").expect("write b2");
 
     let mut rt = Runtime::new(
@@ -52,9 +53,9 @@ fn watch_debounces_multi_file_ts_saves_into_single_reload() {
     );
     rt.poll = Some(|s, now, tx| s.poll(now, tx));
     let start = rune::time::now();
-    while start.elapsed() < Duration::from_secs(3) {
+    while start.elapsed() < Duration::from_secs(5) {
         rt.frame(0.016);
-        if rt.state.metrics().reloads > 0 {
+        if rt.state.query("sum", []).ok() == Some(Data::from(30)) {
             break;
         }
         std::thread::sleep(Duration::from_millis(15));

@@ -268,3 +268,168 @@ fn from_dir_loads_ts_and_skips_d_ts_files() {
         Data::from("hello-from-index-ts")
     );
 }
+
+#[test]
+fn erases_catch_chain_assignment_targets_and_accessor_definite() {
+    let acc_src = "class Box { public accessor x!: number; }";
+    let acc_js = transform("acc.ts", acc_src).expect("transform accessor");
+    assert!(
+        !acc_js.contains("public") && !acc_js.contains('!') && !acc_js.contains(": number"),
+        "accessor TS syntax must be erased, got: {acc_js}"
+    );
+
+    let err = transform("angle.ts", "const x = <number>1;").expect_err("reject angle assertion");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+    assert!(err.message.contains("as T"), "msg: {}", err.message);
+
+    let ts = r#"
+class Counter {
+  n?: number;
+  constructor() { this.n = 1; }
+  bump(): number {
+    this.n! += 2;
+    return this.n!;
+  }
+}
+
+export default {
+  probe(): string {
+    let caught = "";
+    try {
+      throw new Error("boom");
+    } catch (e: unknown) {
+      caught = (e as Error).message;
+    }
+
+    const obj: { fn?: <T>(x: T) => T } = { fn: <T,>(x: T): T => x };
+    const chained = obj?.fn<string>("ok");
+    const map = new Map<string, { v?: number }>([["k", { v: 9 }]]);
+    const fromMap = map.get("k")?.v!;
+
+    let a: number | undefined = 0;
+    a! = 1;
+    (a as any) = 2;
+    a!++;
+    const counter = new Counter();
+    const bumped = counter.bump();
+    [a!] = [10];
+    const o = { x: 20 };
+    ({ x: a! } = o);
+
+    return [caught, chained, fromMap, bumped, a].join("|");
+  },
+};
+"#;
+    let script = Script::new("node-level", Sources::new().with("init.ts", ts));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        script.query("probe", []).expect("probe"),
+        Data::from("boom|ok|9|3|20")
+    );
+}
+
+#[test]
+fn handles_adjacent_exports_asi_strict_mode_and_callable_reexports() {
+    let sources = Sources::new()
+        .with(
+            "adj.ts",
+            "export function f(): number { return 1; }export function g(): number { return 2; }export const h: number = 3;",
+        )
+        .with("side_flag.ts", "export const flag = { ran: false };")
+        .with("side.ts", "import { flag } from './side_flag'; flag.ran = true;")
+        .with("re_side.ts", "export {} from './side';")
+        .with(
+            "callable.js",
+            "function fn() { return 5; } fn.extra = 99; module.exports = fn;",
+        )
+        .with("re_call.ts", "export * from './callable';")
+        .with(
+            "asi_default.ts",
+            "let calls = 0;
+function bump() { calls += 1; }
+export default function() { return 7; }
+(bump)()
+export function getCalls() { return calls; }
+",
+        )
+        .with(
+            "asi_types.ts",
+            "let log = '';
+function hit(s: string) { log += s; }
+let a = 1
+type X = string
+(hit)('A')
+const b: unknown = 2
+const c = b as number
+(hit)('B')
+export const out = log + a + c;
+",
+        )
+        .with(
+            "init.ts",
+            r#"
+import "./re_side";
+import { flag } from "./side_flag";
+import { f, g, h } from "./adj";
+import { extra } from "./re_call";
+import defFn, { getCalls } from "./asi_default";
+import { out } from "./asi_types";
+
+export default {
+  probe(): string {
+    return [f(), g(), h, flag.ran, extra, defFn(), getCalls(), out].join("|");
+  },
+};
+"#,
+        );
+    let script = Script::new("asi-esm", sources);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        script.query("probe", []).expect("probe"),
+        Data::from("1|2|3|true|99|7|1|AB12")
+    );
+
+    // ESM modules run in strict mode (undeclared global assignment throws ReferenceError).
+    let strict_src = Sources::new().with(
+        "init.ts",
+        "export const x = 1;
+export default { bad() { undeclaredGlobal = 1; } };",
+    );
+    let strict_script = Script::new("esm-strict", strict_src);
+    assert!(strict_script.error().is_none());
+    let err = strict_script
+        .query("bad", [])
+        .expect_err("strict mode must reject undeclared assignment");
+    assert!(
+        err.message.contains("ReferenceError") || err.message.contains("undeclaredGlobal"),
+        "got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn mixed_default_and_named_entry_preserves_hot_state_exports() {
+    let v1 = Sources::new().with(
+        "init.ts",
+        r#"
+import ui from "@rune/ui";
+let count: number = 41;
+export function saveHotState() { return { count }; }
+export function loadHotState(s: { count: number }) { count = s.count + 1; }
+export function current(): number { return count; }
+export default function render() {
+  return ui.col([ui.text(String(count), { key: "cnt" })]);
+}
+"#,
+    );
+    let script = Script::new("mixed-entry", v1.clone());
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(script.query("current", []).expect("v1"), Data::from(41));
+
+    script.reload(v1).expect("reload");
+    assert_eq!(
+        script.query("current", []).expect("v2"),
+        Data::from(42),
+        "saveHotState/loadHotState named exports must survive export default function render"
+    );
+}
