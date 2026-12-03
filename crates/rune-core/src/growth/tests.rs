@@ -392,3 +392,44 @@ fn streaming_c2_zero_overshoot_and_exact_pause_landing() {
     assert_eq!(t.h, t.target);
     assert_eq!(t.mask, 0.0);
 }
+
+#[test]
+fn ride_up_within_keeps_lift_zero_through_spare_and_reaches_end_at_stage() {
+    // Fits within spare + sweep (end == 0): lift stays 0 everywhere.
+    let mut t = GrowTrack::settled(40.0);
+    t.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, 900.0)));
+    t.retarget(460.0);
+    t.ride_up_within(600.0, 320.0, 420.0);
+    assert_eq!(t.stop_at(), Some(460.0));
+    for h in [40.0, 200.0, 459.0, 460.0] {
+        t.h = h;
+        assert_eq!(t.lift(), 0.0, "fits in spare+sweep: lift must be 0 at h={h}");
+    }
+
+    // Exceeds spare + sweep (end > 0): lift stays 0 through [h, h + spare], then rises to end at stage.
+    let mut t = GrowTrack::settled(40.0);
+    t.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, 900.0)));
+    t.retarget(1040.0); // delta = 1000
+    t.ride_up_within(1200.0, 320.0, 200.0); // stage = 40 + 520 = 560, end = 480
+    assert_eq!(t.stop_at(), Some(560.0));
+    for h in [40.0, 140.0, 240.0] {
+        t.h = h;
+        assert_eq!(t.lift(), 0.0, "during spare: lift must be 0 at h={h}");
+    }
+    t.h = 400.0; // halfway through sweep (160/320)
+    assert!((t.lift() - 240.0).abs() < 1e-3, "halfway through sweep: {}", t.lift());
+    t.h = 560.0;
+    assert!((t.lift() - 480.0).abs() < 1e-3, "at stage: {}", t.lift());
+
+    // Reopening while already lifted (from > 0) ignores spare and matches ride_up.
+    let mut a = GrowTrack::settled(640.0);
+    a.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, 900.0)));
+    a.retarget(120.0);
+    a.hide_above(100.0);
+    a.retarget(640.0);
+    let mut b = a;
+    a.ride_up(300.0);
+    b.ride_up_within(300.0, f32::INFINITY, 250.0);
+    assert_eq!(a.stop_at(), b.stop_at());
+    assert!((a.lift() - b.lift()).abs() < 1e-4);
+}

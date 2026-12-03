@@ -271,7 +271,14 @@ impl RuntimeCore {
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
         if !held_folds.is_empty() { self.give_way(nodes, c, &std::mem::take(&mut held_folds)); }
-        for (j, giving, lifted) in reopened.drain(..) { self.ride_from_end(nodes, c, j, giving, lifted); }
+        if !reopened.is_empty() {
+            let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
+            let mut remaining_spare = self.viewport_spare(nodes, c, stack_h);
+            for (j, giving, lifted) in reopened.drain(..) {
+                let consumed = self.ride_from_end(nodes, c, j, giving, lifted, remaining_spare);
+                remaining_spare = (remaining_spare - consumed).max(0.0);
+            }
+        }
         if let Some(&last) = rows.last()
             && !self.scene.contains(nodes[last].id)
             && let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)

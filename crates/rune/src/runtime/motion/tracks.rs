@@ -665,16 +665,22 @@ impl MotionState {
         any
     }
 
+    /// Presented content extent of a growth stack from its `order` and `grows` (points).
+    #[inline]
+    pub(in crate::runtime) fn stack_presented_h(stack: &Stack, order: &[NodeId], grows: &HashMap<NodeId, GrowTrack>) -> f64 {
+        let mut count = 0usize;
+        let rows: f64 = order.iter().filter_map(|id| grows.get(id)).map(|g| { count += 1; f64::from(g.h) }).sum();
+        let gaps = f64::from(stack.gap) * count.saturating_sub(1) as f64;
+        f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom)
+    }
+
     /// Presented content extent of node `c` if it is a growth stack (points).
     #[inline]
     pub(in crate::runtime) fn stack_extent(&self, nodes: &[Node], c: usize) -> Option<f64> {
         let n = &nodes[c];
         n.growth.as_ref()?;
         let stack = self.stacks.get(&n.id)?;
-        let mut count = 0usize;
-        let rows: f64 = stack.order.iter().filter_map(|id| self.grows.get(id)).map(|g| { count += 1; f64::from(g.h) }).sum();
-        let gaps = f64::from(stack.gap) * count.saturating_sub(1) as f64;
-        Some(f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom))
+        Some(Self::stack_presented_h(stack, &stack.order, &self.grows))
     }
 }
 

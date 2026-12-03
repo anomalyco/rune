@@ -333,7 +333,15 @@ impl RuntimeCore {
                             let dy = h.dy - c.cover[1];
                             ato[1] + (n.target[1] + dy - a[1]) * k
                         });
-                    self.motion.launches().slot_clip(&self.scene, n.id, rect[1], dest_top, s).unwrap_or(NO_CLIP)
+                    let mut clip = self.motion.launches().slot_clip(&self.scene, n.id, rect[1], dest_top, s).unwrap_or(NO_CLIP);
+                    let parent_clip_top = self.screen_clip_of_parent(n.parent)[1];
+                    let parent_paint_top = n.parent
+                        .and_then(|p| self.paint.inh_scratch.get(p))
+                        .map_or(parent_clip_top, |h| h.paint_clip[1].max(parent_clip_top));
+                    if self.motion.launches().source_top(n.id).is_some_and(|st| st * s >= parent_paint_top - 1.0) {
+                        clip[1] = clip[1].max(parent_paint_top);
+                    }
+                    clip
                 } else {
                     flight.map_or_else(|| self.screen_clip_of_parent(n.parent), |f| f.clip.map(|v| v * s))
                 };

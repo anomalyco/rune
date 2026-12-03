@@ -184,7 +184,7 @@ pub(super) struct Launched {
     pub(super) folded_at: [f32; 2],
     /// Source screen clip `[l, t, r, b]` in logical points (the editor slot that launched it).
     pub(super) from_clip: Option<[f32; 4]>,
-    /// Vertical pixels above `from_clip[1]` hidden at takeoff (unrolled smoothly with `travel.y`).
+    /// Vertical pixels above `from_clip[1]` hidden at takeoff (unrolled smoothly with `travel.x.min(travel.y)`).
     pub(super) hidden_top: f32,
     /// Visible screen rect of the launching source input `[l, t, r, b]` in logical points.
     pub(super) source_rect: [f32; 4],
@@ -409,10 +409,16 @@ impl Launches {
     /// A launch in the air, which flies at its own size.
     pub(in crate::runtime) fn launched(&self, id: NodeId) -> bool { self.flight(id).is_some() }
 
+    /// Top screen coordinate (logical points) of the launching source rect, if airborne.
+    pub(in crate::runtime) fn source_top(&self, id: NodeId) -> Option<f32> {
+        self.flight(id).map(|l| l.source_rect[1])
+    }
+
     /// Slot clip in physical pixels for an airborne `Tx::launch`: holds the bottom edge at the
     /// launching editor's clip bottom whenever the destination top sits above it (so a rising
     /// prompt can never paint over the toolbar below it), and unrolls lines that started scrolled
-    /// above the slot's top edge smoothly with `travel.y`.
+    /// above the slot's top edge smoothly with flight progress (`travel.x.min(travel.y)` so
+    /// launches whose vertical origin sits near their destination still unroll across x travel).
     pub(in crate::runtime) fn slot_clip(
         &self,
         scene: &Scene,
@@ -423,9 +429,9 @@ impl Launches {
     ) -> Option<[f32; 4]> {
         let l = self.flight(id)?;
         let fc = l.from_clip?;
-        let travel_y = scene.get(id, prop::TRAVEL).map_or(1.0, |v| v.y).clamp(0.0, 1.0);
+        let travel = scene.get(id, prop::TRAVEL).map_or(1.0, |v| v.x.min(v.y)).clamp(0.0, 1.0);
         let top_px = if l.hidden_top > 0.5 {
-            (drawn_top_pt + l.hidden_top * (1.0 - travel_y)) * scale
+            (drawn_top_pt + l.hidden_top * (1.0 - travel)) * scale
         } else {
             crate::render::NO_CLIP[1]
         };

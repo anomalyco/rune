@@ -179,3 +179,94 @@ fn peer_launch_does_not_evict_active_overlapping_placeholder() {
     launches.launched_from(b, 0.25);
     assert_eq!(launches.placeholder_alpha(a, 0.25, false), 0.0, "A's active flight still holds its placeholder at 0");
 }
+
+#[test]
+fn slot_clip_unrolls_hidden_top_across_x_travel_when_y_already_landed() {
+    let mut launches = Launches::default();
+    launches.wait(NodeId(1), "u-1/bubble".into(), [0.0, 200.0], Some([0.0, 500.0, 400.0, 680.0]), [0.0, 500.0, 400.0, 680.0], None, false);
+    let asked = mounts(&mut launches);
+    let id = NodeId(10);
+    let mut f = flight(id);
+    f.from_clip = Some([0.0, 500.0, 400.0, 680.0]);
+    f.hidden_top = 300.0;
+    f.source_rect = [0.0, 500.0, 400.0, 680.0];
+    launches.take_off(asked[0].0, f);
+
+    // Simulate a flight whose y-axis already landed (travel.y = 1.0) while x is still at 0.25.
+    let mut scene = Scene::default();
+    scene.insert(id, rune_motion::NodeSpec::new(MRect::new(200.0, 200.0, 180.0, 500.0)), rune_motion::Mount::Initial);
+    scene.set(id, prop::TRAVEL, rune_motion::Vec2::new(0.25, 1.0));
+    scene.present();
+    let clip = launches.slot_clip(&scene, id, 200.0, 200.0, 1.0).unwrap();
+    // 200 + 300 * (1 - 0.25) = 425, NOT 200 (unclipped).
+    assert!((clip[1] - 425.0).abs() < 0.5, "hidden_top should still clip at 425 while x travels: {clip:?}");
+}
+
+#[test]
+fn tall_upward_launch_clips_below_sticky_scroll_header() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollFade, ScrollSpec, TextStyle, col, el, text};
+    fn view(sent: &bool, _: &mut Cx<bool>) -> El {
+        let long: String = (0..30).map(|k| format!("line-{k:02} asdfhjkasdasjkdhfaksdjfhaksjdhfa")).collect::<Vec<_>>().join("\n");
+        let bg1 = Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
+        let bg2 = Color { r: 0.25, g: 0.25, b: 0.25, a: 1.0 };
+        let hdr_bg = Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 };
+        let mut rows = vec![
+            col().key("u-1").w_full().child(
+                col().key("bubble").w(240.0).fill(bg1).padding(8.0)
+                    .child(text(long.clone()).font(TextStyle::new(13.0, 440.0).lh(20.0)).color(Color::WHITE)),
+            ),
+        ];
+        if *sent {
+            rows.push(
+                col().key("u-2").w_full().child(
+                    col().key("bubble").w(240.0).fill(bg2).padding(8.0)
+                        .child(text(long.clone()).font(TextStyle::new(13.0, 440.0).lh(20.0)).color(Color::WHITE)),
+                ),
+            );
+        }
+        let header = el().key("hdr").w_full().h(48.0).fill(hdr_bg).sticky_top(0.0);
+        let fade = ScrollFade::strength(16.0).linear().full_at(0.01).below_sticky();
+        let scroll = col().key("scroll").w_full().grow(1.0).shrink()
+            .scroll(ScrollSpec { stick_bottom: true })
+            .scroll_fade(fade)
+            .child(header)
+            .child(col().key("timeline").w_full().growth(GrowthSpec::default()).children(rows));
+        let composer = col().key("editor-scroll").w_full().h(if *sent { 56.0 } else { 180.0 })
+            .scroll(ScrollSpec::default())
+            .child(text(if *sent { String::new() } else { long }).key("prompt").font(TextStyle::new(13.0, 440.0).lh(20.0)).color(Color::WHITE));
+        col().key("root").size(400.0, 600.0).child(scroll).child(composer)
+    }
+
+    let mut rt = Runtime::new(false, view, (400.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    rt.update(|sent, tx| {
+        *sent = true;
+        tx.motion(rune_motion::Spring::new(0.20, 0.0));
+        tx.follow_edge();
+        tx.unclipped_flights();
+        tx.launch("prompt", "u-2/bubble");
+    });
+    let mut saw_airborne = false;
+    for f in 0..60 {
+        rt.frame(1.0 / 60.0);
+        let Some(idx) = rt.tree.nodes.iter().position(|n| n.path.ends_with("u-2/bubble")) else { continue };
+        let id = rt.tree.nodes[idx].id;
+        if rt.motion.launches().launched(id) {
+            saw_airborne = true;
+            // Both paint_clip and ElementInfo::visible must stay below the 48 pt sticky header.
+            let paint_clip_top = rt.paint.inh_scratch[idx].paint_clip[1];
+            assert!(
+                paint_clip_top >= 47.5,
+                "frame {f}: airborne tall launch paint_clip top ({paint_clip_top}) crossed sticky header (48.0)"
+            );
+            let el = rt.elements().into_iter().find(|e| e.path.ends_with("u-2/bubble")).unwrap();
+            assert!(
+                el.visible[3] <= 0.5 || el.visible[1] >= 47.5,
+                "frame {f}: airborne tall launch ElementInfo::visible ({:?}) crossed sticky header (48.0)",
+                el.visible
+            );
+        }
+    }
+    assert!(saw_airborne, "launch must actually fly");
+}
