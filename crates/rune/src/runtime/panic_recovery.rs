@@ -372,6 +372,11 @@ impl RuntimeCore {
         self.commit.panic.enabled()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_panic_recovery_enabled(&mut self, enabled: bool) {
+        self.commit.panic.set_enabled(enabled);
+    }
+
     #[inline]
     pub(crate) fn is_panicked(&self) -> bool {
         self.commit.panic.is_panicked()
@@ -482,8 +487,8 @@ impl RuntimeCore {
         }
     }
 
-    /// Runs a handler closure on a fresh local `Tx`, catching panics when panic recovery is
-    /// enabled, dropping the local `Tx` on panic, and merging it into `out` on success.
+    /// Runs a handler closure on `out`, catching panics when panic recovery is enabled and
+    /// restoring `out` to its pre-call snapshot if the closure unwinds.
     pub(in crate::runtime) fn run_guarded_handler(
         &mut self,
         app: &mut dyn AppDriver,
@@ -494,11 +499,11 @@ impl RuntimeCore {
             f(self, app, out);
             return true;
         }
-        let mut one = self.transaction(app);
-        match catch_unwind(AssertUnwindSafe(|| f(self, app, &mut one))) {
-            Ok(()) => { super::merge(out, one); true }
+        let saved = out.clone();
+        match catch_unwind(AssertUnwindSafe(|| f(self, app, out))) {
+            Ok(()) => true,
             Err(payload) => {
-                drop(one);
+                *out = saved;
                 self.handle_caught_panic(app, PanicPhase::Handler, payload);
                 false
             }

@@ -678,8 +678,13 @@ impl RuntimeCore {
         let mut elements: Option<Vec<ElementInfo>> = None;
         let mut ran_shared = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
-            let mut one = self.transaction(app);
-            let ok = self.run_guarded_handler(app, &mut one, |this, app, out| match read {
+            // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
+            // earlier `Tx::minimize`), while scoping `live_only`/`local_only` to this callback so
+            // an outer `local_only` does not suppress peer wakes for a shared pick callback (and a
+            // local pick callback does not suppress peer wakes for an outer shared update).
+            let outer_live = std::mem::replace(&mut tx.live_only, false);
+            let outer_local = std::mem::replace(&mut tx.local_only, false);
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
                     let picked = this.element_at_within(within.as_deref(), x, y, pick);
                     if let Some(f) = f.take() { f(app.states(), picked, out); this.commit.dirty = true; }
@@ -706,12 +711,14 @@ impl RuntimeCore {
                     if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
                 }
             });
+            let stayed_local = tx.stays_local();
+            tx.live_only = outer_live;
+            tx.local_only = outer_local;
             if !ok {
                 ran_shared = true;
                 break;
             }
-            if !one.stays_local() { ran_shared = true; }
-            merge(tx, one);
+            if !stayed_local { ran_shared = true; }
         }
         if ran_shared {
             app.notify_state_changed();

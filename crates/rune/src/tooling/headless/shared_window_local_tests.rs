@@ -538,3 +538,101 @@ fn poll_update_and_on_mount_respect_tx_local_only() {
     assert_eq!(wakes_b.load(Ordering::Relaxed), 1, "shared poll must wake peer");
     assert!(host_b.is_shared_stale());
 }
+
+#[test]
+fn pick_callback_scopes_local_only_independently_from_outer_update() {
+    struct State {
+        local_hits: usize,
+        shared_hits: usize,
+    }
+
+    fn view_a(s: &State, _: &mut Cx<State>) -> El {
+        col().size(320.0, 240.0).child(
+            text(format!("hits-{}-{}", s.local_hits, s.shared_hits)).key("target").size(100.0, 30.0),
+        )
+    }
+
+    fn view_b(s: &State, _: &mut Cx<State>) -> El {
+        col().size(320.0, 240.0).child(text(format!("peer-{}", s.shared_hits)))
+    }
+
+    for recover in [false, true] {
+        let (mut host_a, mut host_b, _wakes_a, wakes_b) =
+            make_pair(State { local_hits: 0, shared_hits: 0 }, view_a, view_b, None);
+        if recover {
+            host_a.core_mut().set_panic_recovery_enabled(true);
+        }
+        host_a.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+        host_b.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+
+        // 1. Local update + local pick callback: peer stays asleep.
+        host_a.update(|_, tx| {
+            tx.local_only();
+            tx.element_at::<State>(10.0, 10.0, |s, _, tx| {
+                s.local_hits += 1;
+                tx.local_only();
+            });
+        });
+        assert_eq!(host_a.with_state_ref(|s| s.local_hits), 1);
+        assert_eq!(wakes_b.load(Ordering::Relaxed), 0, "local pick callback must not wake peer (recover={recover})");
+        assert!(!host_b.is_shared_stale());
+
+        // 2. Local update + shared pick callback: peer wakes even though outer update was local_only.
+        host_a.update(|_, tx| {
+            tx.local_only();
+            tx.element_at::<State>(10.0, 10.0, |s, _, _| {
+                s.shared_hits += 1;
+            });
+        });
+        assert_eq!(host_a.with_state_ref(|s| s.shared_hits), 1);
+        assert_eq!(wakes_b.load(Ordering::Relaxed), 1, "shared pick callback must wake peer (recover={recover})");
+        assert!(host_b.is_shared_stale());
+
+        host_b.with_driver(&mut |core, app| { core.frame(app, 1.0 / 60.0); });
+        let wakes_before = wakes_b.load(Ordering::Relaxed);
+
+        // 3. Shared update + local pick callback: outer shared update still wakes peer.
+        host_a.update(|s, tx| {
+            s.shared_hits += 1;
+            tx.element_at::<State>(10.0, 10.0, |s, _, tx| {
+                s.local_hits += 1;
+                tx.local_only();
+            });
+        });
+        assert_eq!(host_a.with_state_ref(|s| (s.local_hits, s.shared_hits)), (2, 2));
+        assert_eq!(
+            wakes_b.load(Ordering::Relaxed),
+            wakes_before + 1,
+            "local pick callback must not suppress outer shared wake (recover={recover})",
+        );
+        assert!(host_b.is_shared_stale());
+    }
+
+    // 4. With panic recovery enabled, a panicking pick callback on a local_only update rolls back
+    //    its partial Tx mutations (preserving outer Tx state), stops subsequent queued pick
+    //    callbacks from running, and wakes the peer window.
+    let (mut host_a, mut host_b, _wakes_a, wakes_b) =
+        make_pair(State { local_hits: 0, shared_hits: 0 }, view_a, view_b, None);
+    host_a.core_mut().set_panic_recovery_enabled(true);
+    host_a.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    host_b.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+
+    host_a.update(|_, tx| {
+        tx.local_only();
+        tx.set_title("outer-title");
+        tx.element_at::<State>(10.0, 10.0, |_, _, tx| {
+            tx.local_only();
+            tx.set_title("panicked-title");
+            panic!("pick callback boom");
+        });
+        tx.element_at::<State>(10.0, 10.0, |s, _, tx| {
+            s.local_hits += 1;
+            tx.local_only();
+        });
+    });
+    assert!(host_a.core().is_panicked(), "panic recovery must catch pick callback unwind");
+    assert_eq!(host_a.core().host.window_title.current(), Some("outer-title"), "panicking pick callback must roll back partial Tx edits");
+    assert_eq!(host_a.with_state_ref(|s| s.local_hits), 0, "subsequent queued pick callbacks must not run after panic");
+    assert!(wakes_b.load(Ordering::Relaxed) >= 1, "panicking pick callback must wake peer window");
+    assert!(host_b.is_shared_stale(), "panicking pick callback must mark peer window stale");
+}
