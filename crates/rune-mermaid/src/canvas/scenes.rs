@@ -38,7 +38,10 @@ pub(crate) struct Lookup<'a> {
 
 impl<'a> Lookup<'a> {
     pub(crate) fn new(src: &'a str, style: &'a DiagramStyle, hover: Option<(Hover, Color)>, growing: bool) -> Self {
-        let font_epoch = rune::text::font_epoch();
+        Self::with_epoch(src, style, hover, growing, rune::text::font_epoch())
+    }
+
+    pub(crate) fn with_epoch(src: &'a str, style: &'a DiagramStyle, hover: Option<(Hover, Color)>, growing: bool, font_epoch: u64) -> Self {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         src.hash(&mut h);
         style.hash(&mut h);
@@ -48,9 +51,14 @@ impl<'a> Lookup<'a> {
         Lookup { hash: h.finish(), src, style, hover, growing, font_epoch }
     }
 
+    /// Whether `self` and `other` match on every key field except `src` and `font_epoch`.
+    fn same_but_source_and_epoch(&self, other: &Lookup<'_>) -> bool {
+        self.growing == other.growing && self.hover == other.hover && same_style(self.style, other.style)
+    }
+
     /// Whether `self` and `other` differ only in source.
     fn same_but_source(&self, other: &Lookup<'_>) -> bool {
-        self.growing == other.growing && self.font_epoch == other.font_epoch && self.hover == other.hover && same_style(self.style, other.style)
+        self.font_epoch == other.font_epoch && self.same_but_source_and_epoch(other)
     }
 }
 
@@ -86,13 +94,19 @@ impl Entry {
         self.hash == k.hash && *self.src == *k.src && self.key().same_but_source(k)
     }
 
-    /// Whether a growing `k` has outgrown this: the same source, a line no shorter, cut short.
-    fn outgrown_by(&self, k: &Lookup<'_>) -> bool {
+    /// Whether inserting `k` supersedes this entry (either exact same source or an outgrown
+    /// shorter prefix on the same growing line, including entries from a superseded font epoch).
+    fn superseded_by(&self, k: &Lookup<'_>) -> bool {
+        if !self.key().same_but_source_and_epoch(k) {
+            return false;
+        }
+        if *self.src == *k.src {
+            return true;
+        }
         k.growing
             && k.src.len() > self.src.len()
             && k.src.starts_with(&*self.src)
             && !k.src[self.src.len()..].contains('\n')
-            && self.key().same_but_source(k)
     }
 }
 
@@ -125,7 +139,7 @@ impl Cache {
 
     /// Keeps `built` for `k`, estimated at `bytes`, making room for it.
     pub(crate) fn insert_sized(&mut self, k: &Lookup<'_>, built: Built, bytes: usize) {
-        self.entries.retain(|e| !e.is(k) && !e.outgrown_by(k));
+        self.entries.retain(|e| !e.superseded_by(k));
         self.recount();
         while !self.entries.is_empty() && (self.entries.len() >= CACHE_LEN || self.bytes + bytes > CACHE_BYTES) {
             let oldest = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i);
@@ -228,6 +242,32 @@ fn cached(k: &Lookup<'_>) -> Option<Built> {
     SCENES.with_borrow_mut(|c| c.get(k))
 }
 
+/// Returns the epoch to tag a freshly built scene with, or `None` if `font_epoch()` changed
+/// mid-build (outside cold global font initialization `0 -> 1`, which runs in `ensure_fonts`
+/// before the first text measurement) so a potentially stale or torn build is not cached.
+fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
+    if post == pre || (pre == 0 && post == 1) {
+        Some(post)
+    } else {
+        None
+    }
+}
+
+/// Keeps `b` in [`SCENES`] when `font_epoch()` stayed settled across `build` (or completed cold
+/// global font initialization `0 -> 1`).
+fn cache_built(pre: &Lookup<'_>, b: &Built) {
+    let now = rune::text::font_epoch();
+    let Some(epoch) = settled_epoch(pre.font_epoch, now) else {
+        return;
+    };
+    if epoch == pre.font_epoch {
+        SCENES.with_borrow_mut(|c| c.insert(pre, b.clone()));
+    } else {
+        let post = Lookup::with_epoch(pre.src, pre.style, pre.hover, pre.growing, epoch);
+        SCENES.with_borrow_mut(|c| c.insert(&post, b.clone()));
+    }
+}
+
 /// `src`'s scene, from the cache or built and kept; held to `prev` when it is `Some`.
 pub(crate) fn built(src: &str, style: &DiagramStyle, hover: Option<(Hover, Color)>, prev: Option<Option<Rc<steady::Memory>>>) -> Built {
     let key = Lookup::new(src, style, hover, prev.is_some());
@@ -235,7 +275,7 @@ pub(crate) fn built(src: &str, style: &DiagramStyle, hover: Option<(Hover, Color
         return b;
     }
     let b = build(src, style, hover, prev);
-    SCENES.with_borrow_mut(|c| c.insert(&key, b.clone()));
+    cache_built(&key, &b);
     b
 }
 
@@ -299,9 +339,10 @@ pub(crate) fn growing(src: &str, style: &DiagramStyle, hover: Option<(Hover, Col
     }
     let before = chain.first().copied();
     for s in chain.into_iter().rev() {
+        let pre = (Some(s) == before).then(|| Lookup::new(s, style, hover, true));
         let b = build(s, style, hover, Some(prev));
-        if Some(s) == before {
-            SCENES.with_borrow_mut(|c| c.insert(&Lookup::new(s, style, hover, true), b.clone()));
+        if let Some(pre) = pre {
+            cache_built(&pre, &b);
         }
         prev = b.1;
     }
