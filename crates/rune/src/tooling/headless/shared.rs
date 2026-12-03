@@ -16,7 +16,7 @@ use super::windows::HostedWindow;
 impl HostedWindow {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_shared_spec<S: 'static>(
-        spec: SharedWindowSpec<S>,
+        mut spec: SharedWindowSpec<S>,
         shared_state: Rc<SharedState<S>>,
         handle: WindowHandle,
         args: &Args,
@@ -42,15 +42,33 @@ impl HostedWindow {
         shared.core.connect(wake.waker());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-        let shared_rt = shared_runtime_for_spec(
-            &spec,
-            shared_state,
-            size,
-            Env::new(dark, scale),
-            wake.waker(),
-            args.font_smoothing,
-            false,
+        let on_frame_stage = spec
+            .on_frame_stage
+            .take()
+            .map(|mut f| Box::new(move |e: &crate::FrameStageEvent| f(e)) as crate::frame::stage::OnFrameStage);
+        let on_frame_encoded = spec
+            .on_frame_encoded
+            .take()
+            .map(|mut f| Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded);
+        let observability = crate::frame::stage::HostObservability::new(
+            crate::frame::stage::WindowObservability {
+                on_frame_stage,
+                ..Default::default()
+            },
+            Some(&spec.key),
         );
+        let shared_rt = {
+            let _startup = observability.scope_stages(None);
+            shared_runtime_for_spec(
+                &spec,
+                shared_state,
+                size,
+                Env::new(dark, scale),
+                wake.waker(),
+                args.font_smoothing,
+                false,
+            )
+        };
         let shared_core = shared.core.clone();
         let shortcuts_core = shared.shortcuts.core.clone();
         let limits = (spec.options.min_size.or(spec.min_size).unwrap_or((0.0, 0.0)), spec.options.max_size);
@@ -58,7 +76,6 @@ impl HostedWindow {
             .on_ready
             .filter(|_| args.realtime)
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
-        let observability = crate::frame::stage::HostObservability::new(Default::default(), Some(&spec.key));
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt: HostRuntime::Shared(shared_rt),
             shared,
@@ -109,7 +126,7 @@ impl HostedWindow {
             on_top,
             initial_gpu: None,
             on_ready,
-            on_frame_encoded: None,
+            on_frame_encoded,
             observability,
             life,
             size,

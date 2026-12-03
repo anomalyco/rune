@@ -1,0 +1,348 @@
+//! Unit and headless integration tests for shared secondary window `vsync` propagation/override
+//! and frame observability hooks (`on_frame_encoded`, `on_frame_presented`, `on_frame_drawn`,
+//! `on_frame_stage`).
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use super::{SharedFrameConfig, take_shared_frame_config};
+use crate::app::Shared;
+use crate::frame::encoded::FrameReports;
+use crate::frame::presented::FramePresentReports;
+use crate::frame::stage::StageGuard;
+use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::window::host::app::{TypedWindowApp, WindowApp};
+use crate::{App, AppSpec, Cx, El, FrameOutcome, FrameStage, SharedWindowSpec, StageBoundary, el};
+
+fn unit_view(_: &(), _: &mut Cx<()>) -> El {
+    el().size(40.0, 20.0)
+}
+
+#[test]
+fn shared_window_spec_with_vsync_and_frame_hooks_is_send_even_for_non_send_state() {
+    fn assert_send<T: Send + 'static>(_: T) {}
+
+    fn non_send_view(_: &Rc<Cell<u32>>, _: &mut Cx<Rc<Cell<u32>>>) -> El {
+        el().size(40.0, 20.0)
+    }
+
+    let spec = SharedWindowSpec::new("inspector", "Inspector", (200.0, 120.0), non_send_view)
+        .vsync(false)
+        .on_frame_encoded(|_| {})
+        .on_frame_presented(|_| {})
+        .on_frame_drawn(|_| {})
+        .on_frame_stage(|_| {});
+    assert_send(spec);
+}
+
+#[test]
+fn shared_window_vsync_inherits_primary_app_and_allows_per_window_override() {
+    let app_default = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view));
+    let app_no_vsync = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view)).vsync(false);
+    let app_re_enabled = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view))
+        .vsync(false)
+        .vsync(true);
+
+    let defaults_on = SharedWindowDefaults::from_app(&app_default);
+    let defaults_off = SharedWindowDefaults::from_app(&app_no_vsync);
+    let defaults_re_enabled = SharedWindowDefaults::from_app(&app_re_enabled);
+
+    assert!(defaults_on.vsync, "primary App defaults to vsync = true");
+    assert!(!defaults_off.vsync, "SharedWindowDefaults must capture App::vsync(false)");
+    assert!(defaults_re_enabled.vsync, "SharedWindowDefaults must capture re-enabled App::vsync(true)");
+
+    // Inherit primary App::vsync(true) when SharedWindowSpec::vsync is unset.
+    let mut spec = SharedWindowSpec::new("s1", "S1", (100.0, 80.0), unit_view);
+    assert!(take_shared_frame_config(&mut spec, &defaults_on, "s1").vsync);
+
+    // Inherit primary App::vsync(false) when SharedWindowSpec::vsync is unset.
+    let mut spec = SharedWindowSpec::new("s2", "S2", (100.0, 80.0), unit_view);
+    assert!(
+        !take_shared_frame_config(&mut spec, &defaults_off, "s2").vsync,
+        "shared window must inherit App::vsync(false) from primary app"
+    );
+
+    // Per-window override: disable vsync on a shared window even when primary has vsync(true).
+    let mut spec = SharedWindowSpec::new("s3", "S3", (100.0, 80.0), unit_view).vsync(false);
+    assert!(
+        !take_shared_frame_config(&mut spec, &defaults_on, "s3").vsync,
+        "SharedWindowSpec::vsync(false) must override primary vsync(true)"
+    );
+
+    // Per-window override: enable vsync on a shared window even when primary has vsync(false).
+    let mut spec = SharedWindowSpec::new("s4", "S4", (100.0, 80.0), unit_view).vsync(true);
+    assert!(
+        take_shared_frame_config(&mut spec, &defaults_off, "s4").vsync,
+        "SharedWindowSpec::vsync(true) must override primary vsync(false)"
+    );
+}
+
+#[test]
+fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_shared_state() {
+    struct State {
+        count: u32,
+    }
+
+    fn main_view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("main-root").size(120.0, 80.0)
+    }
+
+    fn insp_view(s: &State, _: &mut Cx<State>) -> El {
+        el().key(format!("insp-count-{}", s.count)).size(100.0, 60.0)
+    }
+
+    let primary_rt = Runtime::new(State { count: 42 }, main_view, (120.0, 80.0), Env::default());
+    let shared_state = SharedState::empty();
+    let defaults = SharedWindowDefaults::default();
+    let mut primary_host = HostRuntime::from_owned_with_shared(
+        primary_rt,
+        Rc::clone(&shared_state),
+        Arc::new(|| {}),
+        defaults.clone(),
+    );
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_hook = Arc::clone(&observed);
+    let mut spec = SharedWindowSpec::new("inspector", "Inspector", (100.0, 60.0), insp_view)
+        .on_frame_drawn(move |rt| {
+            let key = rt.window_key().map(str::to_owned);
+            let count = rt.state.count;
+            let has_el = rt.find(&format!("insp-count-{count}")).is_some();
+            observed_hook.lock().unwrap().push((key, count, has_el));
+        });
+
+    let SharedFrameConfig { on_frame_drawn, .. } =
+        take_shared_frame_config(&mut spec, &defaults, "inspector");
+    assert!(on_frame_drawn.is_some(), "on_frame_drawn hook must be wired from SharedWindowSpec");
+
+    let shared_rt = shared_runtime_for_spec(
+        &spec,
+        Rc::clone(&shared_state),
+        (100.0, 60.0),
+        Env::default(),
+        Arc::new(|| {}),
+        None,
+        false,
+    );
+    let mut typed = TypedWindowApp {
+        rt: HostRuntime::Shared(shared_rt),
+        shared: Arc::new(Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: Some(defaults),
+        comp: None,
+        on_frame_drawn,
+        on_close_request: None,
+        on_quit_request: None,
+        on_close: None,
+        on_rest: None,
+        on_quit: None,
+        on_reopen: None,
+        on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
+        on_geometry: None,
+        on_placement: None,
+        turn_scope: None,
+        keep_layout: None,
+        kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
+    };
+
+    // Build initial frame and invoke inspect_frame just as desktop GPU/CPU/resize-sync hosts do.
+    typed.with_driver(&mut |core, app| {
+        core.frame(app, 0.0);
+    });
+    typed.inspect_frame();
+
+    // Mutate shared state from the primary window and verify inspect_frame sees the updated state
+    // and leaves SharedState cleanly restored.
+    primary_host.update(|s, _| {
+        s.count = 99;
+    });
+    typed.with_driver(&mut |core, app| {
+        core.frame(app, 1.0 / 60.0);
+    });
+    typed.inspect_frame();
+
+    let log = observed.lock().unwrap();
+    assert_eq!(
+        *log,
+        vec![
+            (Some("inspector".to_owned()), 42, true),
+            (Some("inspector".to_owned()), 99, true),
+        ],
+        "on_frame_drawn must run for shared windows with window_key, shared state, and elements"
+    );
+    drop(log);
+
+    // State remains intact in SharedState after inspect_frame finishes.
+    primary_host.with_state_ref(|s| assert_eq!(s.count, 99));
+}
+
+#[test]
+fn shared_window_frame_hooks_tag_window_key_correlate_seq_and_stay_zero_cost_when_unset() {
+    let defaults = SharedWindowDefaults::default();
+
+    // Unset hooks must leave every optional hook empty (zero-cost fast path).
+    let mut plain = SharedWindowSpec::new("plain", "Plain", (100.0, 60.0), unit_view);
+    let plain_cfg = take_shared_frame_config(&mut plain, &defaults, "plain");
+    assert!(plain_cfg.on_frame_drawn.is_none());
+    assert!(plain_cfg.on_frame_encoded.is_none());
+    assert!(plain_cfg.on_frame_presented.is_none());
+    assert!(!plain_cfg.observability.wants_stages());
+
+    let encoded_log = Arc::new(Mutex::new(Vec::new()));
+    let presented_log = Arc::new(Mutex::new(Vec::new()));
+    let stage_log = Arc::new(Mutex::new(Vec::new()));
+
+    let enc = Arc::clone(&encoded_log);
+    let pres = Arc::clone(&presented_log);
+    let stg = Arc::clone(&stage_log);
+
+    let mut spec = SharedWindowSpec::new("inspector", "Inspector", (100.0, 60.0), unit_view)
+        .on_frame_encoded(move |f| {
+            enc.lock().unwrap().push((f.seq(), f.outcome(), f.window().map(str::to_owned)));
+        })
+        .on_frame_presented(move |p| {
+            pres.lock().unwrap().push((p.seq(), p.window().map(str::to_owned), p.presented_at().is_some()));
+        })
+        .on_frame_stage(move |e| {
+            stg.lock().unwrap().push((e.seq(), e.window().map(str::to_owned), e.stage(), e.boundary()));
+        });
+
+    let cfg = take_shared_frame_config(&mut spec, &defaults, "inspector");
+    assert!(cfg.observability.wants_stages());
+
+    let mut frame_presented = FramePresentReports::new(cfg.on_frame_presented, Some("inspector"));
+    assert!(frame_presented.wanted());
+    let mut frame_reports = FrameReports::with_presented_seq(
+        cfg.on_frame_encoded,
+        frame_presented.wanted() || cfg.observability.wants_stages(),
+        Some("inspector"),
+    );
+    assert!(frame_reports.wanted());
+
+    let started = crate::time::now();
+    let seq = frame_reports.next_seq();
+    assert_eq!(seq, Some(0));
+    {
+        let _guard = cfg.observability.scope_stages(seq);
+        let _redraw = StageGuard::enter(FrameStage::Redraw);
+    }
+    let at = frame_reports.stamp();
+    let drawn_seq = frame_reports.drawn(at, None, started, 0.5);
+    assert_eq!(drawn_seq, Some(0));
+
+    frame_presented.push_pending(1, 0);
+    frame_presented.apply_completions([(1, Some(crate::time::now()))]);
+
+    assert_eq!(
+        *encoded_log.lock().unwrap(),
+        vec![(0, FrameOutcome::Drawn, Some("inspector".to_owned()))]
+    );
+    assert_eq!(
+        *presented_log.lock().unwrap(),
+        vec![(0, Some("inspector".to_owned()), true)]
+    );
+    assert_eq!(
+        *stage_log.lock().unwrap(),
+        vec![
+            (Some(0), Some("inspector".to_owned()), FrameStage::Redraw, StageBoundary::Begin),
+            (Some(0), Some("inspector".to_owned()), FrameStage::Redraw, StageBoundary::End),
+        ]
+    );
+}
+
+#[test]
+fn shared_window_headless_and_desktop_report_on_frame_encoded_and_on_frame_stage() {
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+    let _turn = crate::tooling::headless_run::test_turn();
+    let dir = std::env::temp_dir().join(format!("rune-shared-frame-hooks-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Headless `--window inspector` reports both `on_frame_encoded` and `on_frame_stage`
+    //    for the shared secondary window with its window key.
+    let snap = dir.join("inspector.png");
+    let enc_events = Arc::new(Mutex::new(Vec::new()));
+    let stage_events = Arc::new(Mutex::new(Vec::new()));
+    let enc_hook = Arc::clone(&enc_events);
+    let stage_hook = Arc::clone(&stage_events);
+
+    let mut app = App::new(AppSpec::new("Main", (120.0, 80.0), || (), unit_view));
+    let _insp = app.shared_window(
+        SharedWindowSpec::new("inspector", "Inspector", (100.0, 60.0), unit_view)
+            .on_frame_encoded(move |f| {
+                enc_hook.lock().unwrap().push((f.seq(), f.outcome(), f.window().map(str::to_owned)));
+            })
+            .on_frame_stage(move |e| {
+                if e.boundary() == StageBoundary::End {
+                    stage_hook.lock().unwrap().push((e.seq(), e.window().map(str::to_owned), e.stage()));
+                }
+            }),
+    );
+
+    let args = [
+        "--window", "inspector",
+        "--at", "0.05",
+        "--fps", "30",
+        "--scale", "1",
+        "--snap", snap.to_str().unwrap(),
+    ];
+    app.args(args.map(String::from)).try_run().unwrap();
+
+    let encoded = enc_events.lock().unwrap();
+    assert!(!encoded.is_empty(), "shared window must report frames to on_frame_encoded in headless");
+    for (i, (seq, outcome, win)) in encoded.iter().enumerate() {
+        assert_eq!((*seq, *outcome, win.as_deref()), (i as u64, FrameOutcome::Drawn, Some("inspector")));
+    }
+    let stages = stage_events.lock().unwrap();
+    assert!(
+        stages.iter().any(|(seq, win, st)| *seq == Some(0) && win.as_deref() == Some("inspector") && *st == FrameStage::Redraw),
+        "shared window must report FrameStage::Redraw to on_frame_stage: {stages:?}"
+    );
+
+    // 2. Virtual desktop (`--desktop`) reports `on_frame_encoded` independently for both primary
+    //    and shared secondary windows, each tagged with its own window key.
+    let backdrop = dir.join("backdrop.png");
+    ::image::RgbaImage::from_pixel(160, 120, ::image::Rgba([48, 48, 48, 255])).save(&backdrop).unwrap();
+    let desktop_snap = dir.join("desktop.png");
+
+    let main_enc = Arc::new(Mutex::new(Vec::new()));
+    let insp_enc = Arc::new(Mutex::new(Vec::new()));
+    let main_hook = Arc::clone(&main_enc);
+    let insp_hook = Arc::clone(&insp_enc);
+
+    let mut desktop_app = App::new(AppSpec::new("Main", (60.0, 40.0), || (), unit_view))
+        .on_frame_encoded(move |f| {
+            main_hook.lock().unwrap().push((f.seq(), f.window().map(str::to_owned)));
+        });
+    let _insp2 = desktop_app.shared_window(
+        SharedWindowSpec::new("inspector", "Inspector", (60.0, 40.0), unit_view)
+            .on_frame_encoded(move |f| {
+                insp_hook.lock().unwrap().push((f.seq(), f.window().map(str::to_owned)));
+            }),
+    );
+
+    let desktop_args = [
+        "--desktop", backdrop.to_str().unwrap(),
+        "--at", "0.05",
+        "--fps", "30",
+        "--scale", "1",
+        "--snap", desktop_snap.to_str().unwrap(),
+    ];
+    desktop_app.args(desktop_args.map(String::from)).try_run().unwrap();
+
+    let main_frames = main_enc.lock().unwrap();
+    let insp_frames = insp_enc.lock().unwrap();
+    assert!(!main_frames.is_empty(), "primary window must report frames in --desktop");
+    assert!(!insp_frames.is_empty(), "shared secondary window must report frames in --desktop");
+    assert!(main_frames.iter().all(|(_, w)| w.as_deref() == Some("main")));
+    assert!(insp_frames.iter().all(|(_, w)| w.as_deref() == Some("inspector")));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
