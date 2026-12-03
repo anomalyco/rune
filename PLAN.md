@@ -30,7 +30,7 @@ three desktops.
 | Animation | Analytic spring tracks (`Spring::new(duration, bounce)`) sampled on the main thread today (`ARCHITECTURE.md`); dedicated display-link render thread over a command channel is **Target** | Animating by re-running views |
 | Accessibility | AccessKit (NSAccessibility, UI Automation, AT-SPI) + web DOM mirror, shared with headless agent `--tree` inspection | Custom per-OS a11y trees |
 | Shells | Vendored `winit` + native per-platform bridges (`platform/macos`, `win32`, `wayland`/`layer_shell`, `android`, Apple `LayerHost` `CAMetalLayer`, web `<canvas>`) | Unpatched `winit` alone, SDL3 |
-| Hot reload | **Built:** `rune dev` / `hot` feature via `subsecond::HotFn` on desktop, plus `rune-luau`. **Target:** ≤ 100 ms live token/literal reload without recompile and iPhone split-process dev mode | View DSL interpreters |
+| Hot reload | **Built:** `rune dev` / `hot` feature via `subsecond::HotFn` on desktop, plus `rune-psychoscript`. **Target:** ≤ 100 ms live token/literal reload without recompile and iPhone split-process dev mode | View DSL interpreters |
 
 ---
 
@@ -151,8 +151,8 @@ fn pill(s: &Recorder, _: &mut Cx<Recorder>) -> El {
 
 - **Built today:** desktop Rust function-body hot-patching via `rune dev` (`crates/rune-cli`) and
   `scripts/rune-dev` (`hot` feature, `subsecond::HotFn` in `crates/rune/src/hot.rs`; ~1 s in the
-  minimal [08](research/08-spike-hot-patch.md) spike, ~8 s on larger apps), plus sandboxed Luau
-  hot reload in `crates/rune-luau`.
+  minimal [08](research/08-spike-hot-patch.md) spike, ~8 s on larger apps), plus sandboxed
+  JavaScript hot reload in `crates/rune-psychoscript`.
 - **Target:** ≤ 50 ms live token file reload, ≤ 100 ms AST literal reload without recompiling,
   runtime shader reload, and **split-process iPhone dev mode** (app side hot-patched on Mac,
   driving the iOS `LayerHost` player over USB via the §3 command stream; [07](research/07-hot-reload.md)).

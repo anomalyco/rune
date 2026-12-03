@@ -1,0 +1,1 @@
+- Replace `crates/rune-luau` (`mlua`/C++ Luau) and `examples/luau-panel` with pure-Rust `crates/rune-psychoscript` (`psychoscript`) and `examples/psychoscript-panel`, supporting direct `rune::El` UI building, native JS `Promise`/`async`/`await` tasks, signals, hot reload, and zero-WASI-SDK `wasm32-unknown-unknown` builds.
