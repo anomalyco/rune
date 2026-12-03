@@ -72,3 +72,5 @@ jobs:
       - run: cargo test -p rune-ref
       - run: cargo test -p rune-i18n
       - run: cargo test -p rune-cli --all-targets --no-fail-fast
+      - run: cargo test -p rune-psychoscript --all-features --no-fail-fast
+      - run: cargo test -p psychoscript-panel --no-fail-fast

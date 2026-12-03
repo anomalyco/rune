@@ -57,7 +57,7 @@ pub(crate) struct Callback {
     pub(crate) script: Weak<Inner>,
 }
 
-/// Reports an unknown prop: hard error in debug builds, one-time warning in release.
+/// Reports an unknown prop: hard error when `strict_props` is enabled, one-time warning otherwise.
 pub(crate) fn unknown_prop(env: &Env, node: Option<&str>, name: &str) -> Result<(), String> {
     let escaped;
     let name = if name.contains('\0') {
@@ -70,7 +70,7 @@ pub(crate) fn unknown_prop(env: &Env, node: Option<&str>, name: &str) -> Result<
         Some(node) => format!("ui.{node}: unknown prop `{name}`"),
         None => format!("unknown prop `{name}`"),
     };
-    if cfg!(debug_assertions) {
+    if env.strict_props {
         return Err(message);
     }
     env.warn_once(format!("{message} (ignored)"));
@@ -88,6 +88,7 @@ pub(crate) struct Env {
     pub(crate) version: u64,
     pub(crate) dark: bool,
     pub(crate) reduced_motion: bool,
+    pub(crate) strict_props: bool,
     pub(crate) memo_failed: Cell<bool>,
     pub(crate) palette: Palette,
     pub(crate) shadows: Option<crate::options::Shadows>,
@@ -191,6 +192,7 @@ pub(crate) struct Attach {
     pub(crate) scroll: fn(El, Rc<Callback>, Option<Rc<str>>) -> El,
     pub(crate) rows: fn(El, rows::Spec) -> El,
     pub(crate) reload: fn(El, Weak<Inner>) -> El,
+    pub(crate) copy: fn(El, Rc<str>) -> El,
 }
 
 pub(crate) type Fields = Rc<[(&'static str, crate::Data)]>;
@@ -206,6 +208,7 @@ pub(crate) fn attach<S: 'static>() -> &'static Attach {
             scroll,
             rows: rows::attach::<S>,
             reload: reload::<S>,
+            copy: copy::<S>,
         }
     }
 }
@@ -347,6 +350,12 @@ fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
                 }
             });
         }
+    })
+}
+
+fn copy<S: 'static>(el: El, text: Rc<str>) -> El {
+    el.on_press_tx(move |_s: &mut S, tx| {
+        tx.copy(text.as_ref());
     })
 }
 

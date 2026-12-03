@@ -52,6 +52,7 @@ mod script;
 mod scroll;
 mod sources;
 mod task;
+mod transform;
 mod ui;
 mod vm;
 #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
@@ -84,6 +85,7 @@ pub use script::Reload;
 pub use script::Script;
 pub use sources::Compiled;
 pub use sources::ENTRY;
+pub use sources::ENTRY_TS;
 pub use sources::Sources;
 pub use ui::Palette;
 pub use ui::default_palette;

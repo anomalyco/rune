@@ -36,6 +36,7 @@ pub(crate) struct Inner {
     pub(crate) palette: RefCell<Palette>,
     pub(crate) shadows: RefCell<Option<Shadows>>,
     vm: RefCell<Option<Rc<Vm>>>,
+    pub(crate) compiled: RefCell<Option<Rc<Compiled>>>,
     pub(crate) sources: RefCell<Sources>,
     pub(crate) failed: RefCell<Option<ScriptError>>,
     pub(crate) version: Cell<u64>,
@@ -75,6 +76,7 @@ impl Script {
             palette: RefCell::new(palette),
             shadows: RefCell::new(shadows),
             vm: RefCell::new(None),
+            compiled: RefCell::new(None),
             sources: RefCell::new(sources.clone()),
             failed: RefCell::new(None),
             version: Cell::new(1),
@@ -303,6 +305,18 @@ impl Inner {
 
     pub(crate) fn vm(&self) -> Option<Rc<Vm>> {
         self.vm.borrow().clone()
+    }
+
+    pub(crate) fn source_text(&self, file: &str) -> Option<String> {
+        if let Some(c) = self.compiled.borrow().as_ref()
+            && let Some(text) = c.source_text(file)
+        {
+            return Some(text.to_owned());
+        }
+        self.sources
+            .borrow()
+            .get(&crate::sources::normalize(file))
+            .map(str::to_owned)
     }
 
     fn fail(&self, err: ScriptError) {
@@ -652,7 +666,8 @@ impl Inner {
             Some(base) => base,
             None => self.base()?,
         };
-        let (vm, loader) = Vm::new(base, &Rc::new(compiled), self.clock.get())?;
+        let compiled = Rc::new(compiled);
+        let (vm, loader) = Vm::new(base, &compiled, self.clock.get())?;
         let vm = Rc::new(vm);
 
         self.timed(&vm, |vm, session| -> Result<(), ScriptError> {
@@ -699,6 +714,7 @@ impl Inner {
 
         self.timed(&vm, |_, session| task::drain_defers(session));
         *self.vm.borrow_mut() = Some(vm);
+        *self.compiled.borrow_mut() = Some(compiled);
         *self.failed.borrow_mut() = None;
         self.warned.borrow_mut().clear();
         self.scroll.borrow_mut().clear();
@@ -706,7 +722,10 @@ impl Inner {
         if let Some(vm) = self.vm() {
             self.settle(&vm, None, true);
         }
-        drop(old);
+        if let Some(old) = old {
+            old.abort_dispose("reload");
+            drop(old);
+        }
         Ok(Reload {
             compile: Duration::ZERO,
             swap: start.elapsed(),

@@ -3317,6 +3317,7 @@ dependencies = [
  "oxc_data_structures",
  "oxc_diagnostics",
  "oxc_ecmascript",
+ "oxc_regular_expression",
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
@@ -4489,6 +4490,12 @@ name = "rune-psychoscript"
 version = "0.0.1"
 dependencies = [
  "notify",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_syntax",
  "psychoscript",
  "rune",
  "rustc-hash 2.1.3",

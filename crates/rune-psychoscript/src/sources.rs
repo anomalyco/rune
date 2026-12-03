@@ -7,13 +7,16 @@ use std::sync::Arc;
 
 use crate::{ErrorKind, ScriptError};
 
-/// The default file a script starts from.
+/// The default file a script starts from (`init.js`, falling back to `init.ts`).
 pub const ENTRY: &str = "init.js";
+
+/// The fallback TypeScript entry file used when `init.js` is absent.
+pub const ENTRY_TS: &str = "init.ts";
 
 /// Maximum module source size accepted when compiling plugin modules (2 MiB).
 const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
 
-/// A script's files by `/`-separated path relative to its folder (`init.js`, `views/row.js`, `data.json`).
+/// A script's files by `/`-separated path relative to its folder (`init.js`, `init.ts`, `views/row.ts`, `data.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sources {
     files: BTreeMap<String, Arc<str>>,
@@ -42,15 +45,30 @@ impl Sources {
         self.files.insert(normalize(path.as_ref()), source.into());
     }
 
-    /// The module the script starts from, [`ENTRY`] (`init.js`) unless set.
+    /// The module the script starts from, [`ENTRY`] (`init.js`) or [`ENTRY_TS`] (`init.ts`) unless set.
     pub fn entry(mut self, path: impl AsRef<str>) -> Self {
         self.entry = Some(normalize(path.as_ref()));
         self
     }
 
-    /// The module the script starts from.
+    /// The explicitly configured entry path, if [`Sources::entry`] was called.
+    #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
+    pub(crate) fn explicit_entry(&self) -> Option<&str> {
+        self.entry.as_deref()
+    }
+
+    /// The module the script starts from (`init.js` if present, else `init.ts` if present, else `init.js`).
     pub fn entry_path(&self) -> &str {
-        self.entry.as_deref().unwrap_or(ENTRY)
+        if let Some(entry) = self.entry.as_deref() {
+            return entry;
+        }
+        if self.files.contains_key(ENTRY) {
+            ENTRY
+        } else if self.files.contains_key(ENTRY_TS) {
+            ENTRY_TS
+        } else {
+            ENTRY
+        }
     }
 
     /// The script folder's own name.
@@ -59,7 +77,7 @@ impl Sources {
         self
     }
 
-    /// Reads every `.js` and `.json` file under `dir`, recursively.
+    /// Reads every `.js`, `.ts` (excluding `.d.ts`), and `.json` file under `dir`, recursively.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_dir(dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
         fn walk(
@@ -104,7 +122,7 @@ impl Sources {
         self.files.keys().map(String::as_str)
     }
 
-    /// Precompiles every `.js` file off-thread into [`psychoscript::CompiledModule`]s.
+    /// Precompiles every `.js` and `.ts` file off-thread into [`psychoscript::CompiledModule`]s.
     /// Runs safely on any thread.
     pub fn compile(&self) -> Result<Compiled, ScriptError> {
         self.compile_reusing(None)
@@ -144,7 +162,8 @@ impl Sources {
                 modules.insert(path.clone(), same.clone());
                 continue;
             }
-            let wrapped = wrap_module_source(source);
+            let transformed = crate::transform::transform(path, source)?;
+            let wrapped = wrap_module_source(&transformed);
             let compiled = rt.compile_module(&wrapped, path).map_err(|diag| {
                 let mut e = ScriptError::from(diag);
                 e.kind = ErrorKind::Syntax;
@@ -170,9 +189,9 @@ impl Sources {
     }
 }
 
-/// Whether `path` is a runnable JS module.
+/// Whether `path` is a runnable JS or TypeScript module (skipping `.d.ts` declaration files).
 pub(crate) fn is_script_path(path: &str) -> bool {
-    path.ends_with(".js")
+    path.ends_with(".js") || (path.ends_with(".ts") && !path.ends_with(".d.ts"))
 }
 
 /// Wraps a module body in a CommonJS-compatible function expression without adding a leading
@@ -204,6 +223,15 @@ impl Compiled {
     /// The script folder's name, if known.
     pub fn folder(&self) -> Option<&str> {
         self.folder.as_deref()
+    }
+
+    /// The original source text of `file` (before any TypeScript/ESM transform).
+    pub fn source_text(&self, file: &str) -> Option<&str> {
+        let key = normalize(file);
+        self.modules
+            .get(&key)
+            .map(|m| &*m.source)
+            .or_else(|| self.json_files.get(&key).map(|s| &**s))
     }
 
     pub(crate) fn module(&self, path: &str) -> Option<&Module> {

@@ -1,5 +1,5 @@
 //! One PsychoScript VM: sandboxed globals (`task`, `console`, `setTimeout`/`clearTimeout`,
-//! `setInterval`/`clearInterval`, `require`), `@rune/ui`,
+//! `setInterval`/`clearInterval`, `AbortController`, `AbortSignal`, `require`), `@rune/ui`,
 //! `@rune/signal`, host bindings, and the loaded entry module.
 
 use std::cell::RefCell;
@@ -43,6 +43,13 @@ pub(crate) struct Vm {
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     pub(crate) run_task: FnHandle,
+    dispose_abort: FnHandle,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        self.abort_dispose("disposed");
+    }
 }
 
 /// Host registration context passed to [`ScriptOptions::setup`](crate::ScriptOptions::setup).
@@ -52,6 +59,7 @@ pub struct Host<'a> {
     signals: &'a Rc<RefCell<FxHashMap<String, FnHandle>>>,
     prelude_signal: FnHandle,
     prelude_script_signal: FnHandle,
+    dispose_signal: ValHandle,
 }
 
 impl<'a> Host<'a> {
@@ -109,6 +117,12 @@ impl<'a> Host<'a> {
         self.ctx.get_fn(self.prelude_script_signal)
     }
 
+    /// Returns the per-VM disposal `AbortSignal` (also exposed as `task.signal`), aborted on hot
+    /// reload or VM teardown.
+    pub fn dispose_signal(&self) -> Val {
+        self.ctx.get_val(self.dispose_signal)
+    }
+
     /// Creates a JS function returning a native `Promise` settled when `start` finishes its [`Completer`].
     pub fn async_function(
         &mut self,
@@ -146,6 +160,7 @@ pub(crate) struct Base {
     modules: Rc<RefCell<FxHashMap<String, ValHandle>>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     run_task: FnHandle,
+    dispose_abort: FnHandle,
 }
 
 impl Base {
@@ -169,89 +184,102 @@ impl Base {
         let host_setup = setup.host;
         let log_fn = setup.log;
 
-        let (view, run_task) = session
-            .with_ctx(|ctx| -> Result<(ValHandle, FnHandle), ScriptError> {
-                let prelude_factory = ctx
-                    .eval_compiled(prelude_mod)
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
-                let bridge = task::build_host_bridge(ctx, log_fn);
-                let prelude = ctx
-                    .call_fn_val(prelude_factory, Val::UNDEFINED, &[bridge])
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+        let (view, run_task, dispose_abort) = session
+            .with_ctx(
+                |ctx| -> Result<(ValHandle, FnHandle, FnHandle), ScriptError> {
+                    let prelude_factory = ctx
+                        .eval_compiled(prelude_mod)
+                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                    let bridge = task::build_host_bridge(ctx, log_fn);
+                    let prelude = ctx
+                        .call_fn_val(prelude_factory, Val::UNDEFINED, &[bridge])
+                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
 
-                let get = |ctx: &HostCtx<'_>, k: &str| {
-                    ctx.obj_get_str(prelude, k).unwrap_or(Val::UNDEFINED)
-                };
-                let task_val = get(ctx, "task");
-                let console_val = get(ctx, "console");
-                let set_timeout_val = get(ctx, "setTimeout");
-                let clear_timeout_val = get(ctx, "clearTimeout");
-                let set_interval_val = get(ctx, "setInterval");
-                let clear_interval_val = get(ctx, "clearInterval");
-                let sig_val = get(ctx, "signal");
-                let script_sig_val = get(ctx, "scriptSignal");
-                let async_val = get(ctx, "asyncFn");
-                let run_task_val = get(ctx, "runTask");
-
-                let sig_fn = ctx.pin_fn(sig_val).ok_or_else(|| {
-                    ScriptError::new(ErrorKind::Runtime, "prelude.signal missing")
-                })?;
-                let script_sig_fn = ctx.pin_fn(script_sig_val).ok_or_else(|| {
-                    ScriptError::new(ErrorKind::Runtime, "prelude.scriptSignal missing")
-                })?;
-                let async_fn = ctx.pin_fn(async_val).ok_or_else(|| {
-                    ScriptError::new(ErrorKind::Runtime, "prelude.asyncFn missing")
-                })?;
-                let run_task_fn = ctx.pin_fn(run_task_val).ok_or_else(|| {
-                    ScriptError::new(ErrorKind::Runtime, "prelude.runTask missing")
-                })?;
-
-                ctx.with_user_data_mut::<Sched, _>(|s| s.set_prelude_async(async_fn));
-
-                ctx.set_global("task", task_val);
-                ctx.set_global("console", console_val);
-                ctx.set_global("setTimeout", set_timeout_val);
-                ctx.set_global("clearTimeout", clear_timeout_val);
-                ctx.set_global("setInterval", set_interval_val);
-                ctx.set_global("clearInterval", clear_interval_val);
-
-                let signal_mod = ctx.new_object(1);
-                let ssf = ctx.get_fn(script_sig_fn);
-                ctx.obj_set_str(signal_mod, "new", ssf);
-
-                let ui_mod = ctx.new_object(16 + nodes.len());
-                install_builtins(ctx, ui_mod);
-                install_host_nodes(ctx, ui_mod, &nodes);
-
-                let view_obj = ctx.new_object(4);
-                let memo_fn = ctx.new_local_fn("Memo", view_memo);
-                let handler_fn = ctx.new_local_fn("Handler", view_handler);
-                ctx.obj_set_str(view_obj, "Memo", memo_fn);
-                ctx.obj_set_str(view_obj, "Handler", handler_fn);
-                ctx.obj_set_str(view_obj, "dark", Val::bool(false));
-                ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
-
-                {
-                    let mut m = modules.borrow_mut();
-                    m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
-                    m.insert("@rune/ui".to_owned(), ctx.pin_val(ui_mod));
-                }
-
-                let view = ctx.pin_val(view_obj);
-
-                if let Some(host_setup) = host_setup {
-                    let mut host = Host {
-                        ctx: ctx.reborrow(),
-                        modules: &modules,
-                        signals: &signals,
-                        prelude_signal: sig_fn,
-                        prelude_script_signal: script_sig_fn,
+                    let get = |ctx: &HostCtx<'_>, k: &str| {
+                        ctx.obj_get_str(prelude, k).unwrap_or(Val::UNDEFINED)
                     };
-                    host_setup(&mut host)?;
-                }
+                    let task_val = get(ctx, "task");
+                    let console_val = get(ctx, "console");
+                    let set_timeout_val = get(ctx, "setTimeout");
+                    let clear_timeout_val = get(ctx, "clearTimeout");
+                    let set_interval_val = get(ctx, "setInterval");
+                    let clear_interval_val = get(ctx, "clearInterval");
+                    let abort_ctrl_val = get(ctx, "AbortController");
+                    let abort_sig_val = get(ctx, "AbortSignal");
+                    let dispose_sig_val = get(ctx, "disposeSignal");
+                    let abort_dispose_val = get(ctx, "abortDispose");
+                    let sig_val = get(ctx, "signal");
+                    let script_sig_val = get(ctx, "scriptSignal");
+                    let async_val = get(ctx, "asyncFn");
+                    let run_task_val = get(ctx, "runTask");
 
-                Ok((view, run_task_fn))
-            })
+                    let sig_fn = ctx.pin_fn(sig_val).ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Runtime, "prelude.signal missing")
+                    })?;
+                    let script_sig_fn = ctx.pin_fn(script_sig_val).ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Runtime, "prelude.scriptSignal missing")
+                    })?;
+                    let async_fn = ctx.pin_fn(async_val).ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Runtime, "prelude.asyncFn missing")
+                    })?;
+                    let run_task_fn = ctx.pin_fn(run_task_val).ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Runtime, "prelude.runTask missing")
+                    })?;
+                    let dispose_abort_fn = ctx.pin_fn(abort_dispose_val).ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Runtime, "prelude.abortDispose missing")
+                    })?;
+                    let dispose_signal = ctx.pin_val(dispose_sig_val);
+
+                    ctx.with_user_data_mut::<Sched, _>(|s| s.set_prelude_async(async_fn));
+
+                    ctx.set_global("task", task_val);
+                    ctx.set_global("console", console_val);
+                    ctx.set_global("setTimeout", set_timeout_val);
+                    ctx.set_global("clearTimeout", clear_timeout_val);
+                    ctx.set_global("setInterval", set_interval_val);
+                    ctx.set_global("clearInterval", clear_interval_val);
+                    ctx.set_global("AbortController", abort_ctrl_val);
+                    ctx.set_global("AbortSignal", abort_sig_val);
+
+                    let signal_mod = ctx.new_object(1);
+                    let ssf = ctx.get_fn(script_sig_fn);
+                    ctx.obj_set_str(signal_mod, "new", ssf);
+
+                    let ui_mod = ctx.new_object(16 + nodes.len());
+                    install_builtins(ctx, ui_mod);
+                    install_host_nodes(ctx, ui_mod, &nodes);
+
+                    let view_obj = ctx.new_object(4);
+                    let memo_fn = ctx.new_local_fn("Memo", view_memo);
+                    let handler_fn = ctx.new_local_fn("Handler", view_handler);
+                    ctx.obj_set_str(view_obj, "Memo", memo_fn);
+                    ctx.obj_set_str(view_obj, "Handler", handler_fn);
+                    ctx.obj_set_str(view_obj, "dark", Val::bool(false));
+                    ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
+
+                    {
+                        let mut m = modules.borrow_mut();
+                        m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
+                        m.insert("@rune/ui".to_owned(), ctx.pin_val(ui_mod));
+                    }
+
+                    let view = ctx.pin_val(view_obj);
+
+                    if let Some(host_setup) = host_setup {
+                        let mut host = Host {
+                            ctx: ctx.reborrow(),
+                            modules: &modules,
+                            signals: &signals,
+                            prelude_signal: sig_fn,
+                            prelude_script_signal: script_sig_fn,
+                            dispose_signal,
+                        };
+                        host_setup(&mut host)?;
+                    }
+
+                    Ok((view, run_task_fn, dispose_abort_fn))
+                },
+            )
             .map_err(ScriptError::from)??;
 
         Ok(Base {
@@ -261,6 +289,7 @@ impl Base {
             modules,
             signals,
             run_task,
+            dispose_abort,
         })
     }
 }
@@ -278,6 +307,7 @@ impl Vm {
             modules,
             signals,
             run_task,
+            dispose_abort,
         } = base;
         session.with_user_data_mut::<Sched, _>(|s| s.set_clock(clock));
         let loader = ModuleLoader::new(compiled.clone(), modules);
@@ -296,16 +326,44 @@ impl Vm {
             templates: Rc::default(),
             signals,
             run_task,
+            dispose_abort,
         };
         Ok((vm, loader))
     }
 
-    /// Accepts what `init.js` returned (inside an active `HostCtx`): an exports object or a single `render` function.
+    /// Aborts the VM's disposal `AbortSignal` (`task.signal`) on hot reload or teardown.
+    pub(crate) fn abort_dispose(&self, reason: &str) {
+        if let Ok(mut session) = self.session.try_borrow_mut() {
+            let abort_fn = self.dispose_abort;
+            session
+                .with_ctx(|ctx| {
+                    let f = ctx.get_fn(abort_fn);
+                    let msg = ctx.new_str(reason);
+                    ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
+                })
+                .ok();
+        }
+    }
+
+    /// Accepts what `init.js` / `init.ts` returned (inside an active `HostCtx`): an exports object,
+    /// an ESM default export (`{ __esModule: true, default }`), or a single `render` function.
     pub(crate) fn set_module_in_ctx(
         &self,
         ctx: &mut HostCtx<'_>,
         val: Val,
     ) -> Result<ValHandle, ScriptError> {
+        let val = if ctx.is_object(val)
+            && ctx
+                .obj_get_str(val, "__esModule")
+                .is_some_and(|v| v.as_bool() == Some(true))
+        {
+            match ctx.obj_get_str(val, "default") {
+                Some(def) if !def.is_undefined() => def,
+                _ => val,
+            }
+        } else {
+            val
+        };
         let obj = if ctx.is_fn(val) {
             let o = ctx.new_object(1);
             ctx.obj_set_str(o, "render", val);
@@ -401,3 +459,7 @@ pub(crate) fn export_fn_in_ctx(
 #[cfg(test)]
 #[path = "vm_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "abort_tests.rs"]
+mod abort_tests;
