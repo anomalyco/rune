@@ -1,0 +1,1 @@
+- Autolink bare `http://`, `https://`, and `www.` URLs in `rune-kit` Markdown after quotes, prose punctuation (`:`, `=`, `—`), and CJK text while stopping at CJK sentence punctuation, closing brackets, and typographic quotes (#3369).

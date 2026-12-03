@@ -52,7 +52,6 @@ pub(super) fn autolink_inline(inl: &mut Inline, image_ranges: &[(usize, usize)])
 }
 
 fn scan_bare_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(usize, usize, String)>) {
-    let bytes = text.as_bytes();
     let mut i = seg_start;
     while i < seg_end {
         let rest = &text[i..seg_end];
@@ -66,16 +65,11 @@ fn scan_bare_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(u
             i += rest.chars().next().map_or(1, char::len_utf8);
             continue;
         };
-        let valid_prev = i == 0
-            || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'*' | b'_' | b'~' | b'[')
-            || (bytes[i - 1] == b'(' && (i < 2 || bytes[i - 2] != b']'));
-        if !valid_prev {
+        if !valid_autolink_prev(&text[..i], is_www) {
             i += prefix_len;
             continue;
         }
-        let raw_len = rest
-            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
-            .unwrap_or(rest.len());
+        let raw_len = rest.find(is_url_terminator).unwrap_or(rest.len());
         let mut end = i + raw_len;
         trim_gfm_autolink(text, i, prefix_len, &mut end);
         let matched = &text[i..end];
@@ -87,6 +81,80 @@ fn scan_bare_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(u
             i += prefix_len;
         }
     }
+}
+
+/// Whether `before` allows a bare autolink to start immediately after it.
+///
+/// Rejects incomplete Markdown inline link/image destinations (`](`, `](<`) so streaming prefixes
+/// stay plain until their closing `)` arrives, rejects ASCII word prefixes before `http(s)://`,
+/// and rejects identifier/domain/email/path prefixes before `www.`. Non-ASCII characters (including
+/// CJK text, fullwidth brackets, and typographic quotes) and ASCII prose punctuation (`:`, `=`,
+/// `"`, `'`, `(`, `[`, `{`, etc.) are allowed.
+fn valid_autolink_prev(before: &str, is_www: bool) -> bool {
+    if before.ends_with("](") || before.ends_with("](<") {
+        return false;
+    }
+    let Some(&prev) = before.as_bytes().last() else {
+        return true;
+    };
+    if is_www {
+        !prev.is_ascii_alphanumeric() && !matches!(prev, b'_' | b'.' | b'@' | b'/')
+    } else {
+        !prev.is_ascii_alphanumeric()
+    }
+}
+
+/// Characters that immediately end a bare URL scan: whitespace, control characters, `<`, `>`, `"`,
+/// CJK sentence punctuation and brackets, fullwidth/halfwidth punctuation, typographic quotes,
+/// guillemets, ellipsis, em dash, and zero-width space.
+fn is_url_terminator(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '<' | '>' | '"'
+                // CJK Symbols and Punctuation (excluding iteration/ideograph marks U+3005..=U+3007
+                // and Katakana middle dot U+30FB, which can appear inside IRI paths).
+                | '\u{3001}'
+                | '\u{3002}'
+                | '\u{3008}'..='\u{3011}'
+                | '\u{3014}'..='\u{301F}'
+                // Fullwidth and halfwidth CJK punctuation and brackets.
+                | '\u{FF01}'
+                | '\u{FF02}'
+                | '\u{FF07}'
+                | '\u{FF08}'
+                | '\u{FF09}'
+                | '\u{FF0C}'
+                | '\u{FF0E}'
+                | '\u{FF1A}'
+                | '\u{FF1B}'
+                | '\u{FF1C}'
+                | '\u{FF1E}'
+                | '\u{FF1F}'
+                | '\u{FF3B}'
+                | '\u{FF3D}'
+                | '\u{FF5B}'
+                | '\u{FF5D}'
+                | '\u{FF5E}'
+                | '\u{FF5F}'
+                | '\u{FF60}'
+                | '\u{FF61}'..='\u{FF64}'
+                // Typographic quotes, guillemets, ellipsis, em dash, and zero-width space.
+                | '\u{00AB}'
+                | '\u{00BB}'
+                | '\u{200B}'
+                | '\u{2014}'
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{201A}'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '\u{201E}'
+                | '\u{2026}'
+                | '\u{2039}'
+                | '\u{203A}'
+        )
 }
 
 /// GFM 6.9 extended autolink path trailing-punctuation trimming.
@@ -101,20 +169,16 @@ fn trim_gfm_autolink(text: &str, start: usize, prefix_len: usize, end: &mut usiz
             *end -= last.len_utf8();
             continue;
         }
-        if last == ')' {
+        if let Some(open) = match last {
+            ')' => Some(b'('),
+            ']' => Some(b'['),
+            '}' => Some(b'{'),
+            _ => None,
+        } {
+            let close = last as u8;
             let body = &slice[prefix_len..];
-            let opens = body.bytes().filter(|&b| b == b'(').count();
-            let closes = body.bytes().filter(|&b| b == b')').count();
-            if closes > opens {
-                *end -= 1;
-                continue;
-            }
-            break;
-        }
-        if last == ']' {
-            let body = &slice[prefix_len..];
-            let opens = body.bytes().filter(|&b| b == b'[').count();
-            let closes = body.bytes().filter(|&b| b == b']').count();
+            let opens = body.bytes().filter(|&b| b == open).count();
+            let closes = body.bytes().filter(|&b| b == close).count();
             if closes > opens {
                 *end -= 1;
                 continue;
@@ -168,3 +232,7 @@ fn valid_autolink_domain(after_prefix: &str, is_www: bool) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+#[path = "autolink_tests.rs"]
+mod tests;
