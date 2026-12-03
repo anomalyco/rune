@@ -31,8 +31,14 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn pointer_captured(&self) -> bool { self.core().pointer_captured() }
+    /// Sets the window's content top-left in physical desktop pixels, or `None` when the host
+    /// has no desktop coordinates (headless runs, the web, Wayland).
+    ///
+    /// Used by native window hosts and by headless tests exercising desktop-pixel coordinates
+    /// such as [`Drag::screen_point`](crate::Drag::screen_point) and
+    /// [`PayloadDragOutcome::ReleasedOutside`](crate::PayloadDragOutcome::ReleasedOutside).
     #[inline(always)]
-    pub(crate) fn set_window_pixels(&mut self, pixels: Option<(i32, i32)>) { self.core_mut().set_window_pixels(pixels); }
+    pub fn set_window_pixels(&mut self, pixels: Option<(i32, i32)>) { self.core_mut().set_window_pixels(pixels); }
     #[inline(always)]
     pub(crate) fn window_moved(&mut self, dx: f32, dy: f32) { self.core_mut().window_moved(dx, dy); }
     /// Cancel any active pointer capture, drag or hover: ends a held drag with a cancelled

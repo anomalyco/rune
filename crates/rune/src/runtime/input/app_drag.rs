@@ -166,6 +166,8 @@ pub(in crate::runtime) enum AppDragAction {
         id: AppDragId,
         payload: DragPayload,
         at: (f32, f32),
+        outside: bool,
+        screen: Option<(i32, i32)>,
         source_window: AppDragWindowId,
         source_path: String,
     },
@@ -212,6 +214,11 @@ impl AppDragState {
         matches!(self.phase, AppDragPhase::Pending { .. })
     }
 
+
+    #[inline]
+    pub(in crate::runtime) fn owns_active(&self) -> bool {
+        matches!(&self.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id))
+    }
 
     #[inline]
     pub(in crate::runtime) fn has_hover(&self) -> bool {
@@ -368,6 +375,8 @@ impl RuntimeCore {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Release);
             return false;
         }
+        let outside = !self.in_viewport(x, y);
+        let screen = outside.then(|| self.screen_at(x, y)).flatten();
         if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
             let id = *id;
             if crate::app_drag::take_global_if_id(id).is_some() {
@@ -378,6 +387,8 @@ impl RuntimeCore {
                             id,
                             payload,
                             at: (x, y),
+                            outside,
+                            screen,
                             source_window: self.pointer.app_drag.window_id,
                             source_path,
                         }));
@@ -391,6 +402,8 @@ impl RuntimeCore {
                 id: active.id,
                 payload: active.payload,
                 at: (x, y),
+                outside,
+                screen,
                 source_window: active.source_window,
                 source_path: active.source_path,
             }));
@@ -462,6 +475,8 @@ impl RuntimeCore {
             );
             for effect in effects {
                 if let AppDragEffect::Finish { id: _, source_path, outcome } = effect {
+                    self.pointer.note_button_up(crate::PointerButton::Primary);
+                    self.leave_after_release(false);
                     self.frame.queue.push(Action::AppDrag(AppDragAction::End {
                         path: source_path,
                         outcome,
@@ -511,7 +526,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn owns_active_app_drag(&self) -> bool {
-        matches!(&self.pointer.app_drag.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id))
+        self.pointer.app_drag.owns_active()
     }
 
     /// Whether this window currently tracks a hovered in-app drop target.
@@ -571,24 +586,29 @@ impl RuntimeCore {
                 self.update_app_drag_hover(app, id, payload, at, tx)
             }
             AppDragAction::HoverLeave => self.clear_app_drag_hover(app, tx),
-            AppDragAction::Drop { id, payload, at, source_window, source_path } => {
-                let chain = self.drop_hit_chain(Some(at));
-                let target = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, true);
+            AppDragAction::Drop { id, payload, at, outside, screen, source_window, source_path } => {
                 let mut ran = self.clear_app_drag_hover(app, tx);
-                let outcome = if let Some(ti) = target
-                    && let Some(drop_fn) = self.tree.nodes[ti]
-                        .handlers
-                        .app_drop
-                        .as_ref()
-                        .and_then(|d| d.on_drop.clone())
-                {
-                    let point = self.pointer_event(ti, at.0, at.1);
-                    log_event!(self, "app-drag-drop {}", self.tree.nodes[ti].path);
-                    drop_fn(app.states(), &payload, point, tx);
-                    ran = true;
-                    PayloadDragOutcome::Dropped
+                let outcome = if outside {
+                    log_event!(self, "app-drag-release-outside");
+                    PayloadDragOutcome::ReleasedOutside { screen }
                 } else {
-                    PayloadDragOutcome::Cancelled
+                    let chain = self.drop_hit_chain(Some(at));
+                    let target = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, true);
+                    if let Some(ti) = target
+                        && let Some(drop_fn) = self.tree.nodes[ti]
+                            .handlers
+                            .app_drop
+                            .as_ref()
+                            .and_then(|d| d.on_drop.clone())
+                    {
+                        let point = self.pointer_event(ti, at.0, at.1);
+                        log_event!(self, "app-drag-drop {}", self.tree.nodes[ti].path);
+                        drop_fn(app.states(), &payload, point, tx);
+                        ran = true;
+                        PayloadDragOutcome::Dropped
+                    } else {
+                        PayloadDragOutcome::Cancelled
+                    }
                 };
                 if source_window == self.pointer.app_drag.window_id {
                     ran |= self.deliver_app_drag_end(app, &source_path, outcome, tx);

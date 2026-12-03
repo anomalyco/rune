@@ -624,3 +624,156 @@ fn active_drag_is_isolated_from_runtimes_on_other_threads() {
     assert_eq!(rt.state.drops, [("outer", 7, (20.0, 30.0))]);
     assert_eq!(rt.state.ends, [PayloadDragOutcome::Dropped]);
 }
+
+#[test]
+fn release_outside_reports_desktop_pixels_and_unknown_screen_separately() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = board_rt(true);
+    rt.set_window_pixels(Some((100, 200)));
+
+    // 1. Release outside right/bottom of the (400, 300) viewport reports desktop pixels.
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(520.0, 340.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(520.0, 340.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::ReleasedOutside { screen: Some((620, 540)) }]);
+    assert_eq!(rt.state.ends[0].screen_point(), Some((620, 540)));
+    assert!(rt.state.drops.is_empty());
+
+    // 2. Negative release coordinates (monitor to the left/above) work cleanly.
+    rt.state.ends.clear();
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(-250.0, -40.0);
+    rt.frame(3.0 / 60.0);
+    rt.pointer_up(-250.0, -40.0);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::ReleasedOutside { screen: Some((-150, 160)) }]);
+
+    // 3. Release inside viewport over empty space still reports Cancelled, not ReleasedOutside.
+    rt.state.ends.clear();
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(5.0, 250.0);
+    rt.frame(5.0 / 60.0);
+    rt.pointer_up(5.0, 250.0);
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::Cancelled]);
+    assert_eq!(rt.state.ends[0].screen_point(), None);
+
+    // 4. Without window_pixels (Wayland, web, or headless default), releasing outside still
+    //    reports ReleasedOutside with screen: None so callers can distinguish it from Cancelled.
+    rt.set_window_pixels(None);
+    rt.state.ends.clear();
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(450.0, 50.0);
+    rt.frame(7.0 / 60.0);
+    rt.pointer_up(450.0, 50.0);
+    rt.frame(8.0 / 60.0);
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::ReleasedOutside { screen: None }]);
+    assert_eq!(rt.state.ends[0].screen_point(), None);
+
+    // 5. screen_point() helper across all outcomes.
+    assert_eq!(PayloadDragOutcome::Dropped.screen_point(), None);
+    assert_eq!(PayloadDragOutcome::Cancelled.screen_point(), None);
+    assert_eq!(PayloadDragOutcome::Escaped.screen_point(), None);
+    assert_eq!(PayloadDragOutcome::ReleasedOutside { screen: None }.screen_point(), None);
+    assert_eq!(PayloadDragOutcome::ReleasedOutside { screen: Some((-12, 34)) }.screen_point(), Some((-12, 34)));
+}
+
+#[test]
+fn release_outside_scales_desktop_pixels_for_hidpi_and_zoom() {
+    let _g = DragTestGuard::acquire();
+    // 2x HiDPI window at desktop pixels (200, 100), logical size (400, 300).
+    let mut rt = Runtime::new(
+        Board { allow_inner: true, offer_payload: true, ..Default::default() },
+        |s: &Board, cx: &mut Cx<Board>| {
+            cx.zoom(1.5);
+            board_view(s, cx)
+        },
+        (400.0, 300.0),
+        Env::new(true, 2.0),
+    );
+    rt.set_window_pixels(Some((200, 100)));
+    rt.frame(0.0);
+    // input_scale = 2.0 * 1.5 = 3.0; zoomed viewport is (400/1.5, 300/1.5) = (266.67, 200.0).
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(300.0, -20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(300.0, -20.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        rt.state.ends,
+        [PayloadDragOutcome::ReleasedOutside { screen: Some((200 + 900, 100 - 60)) }],
+    );
+}
+
+#[test]
+fn pointer_leave_preserves_outside_release_point_and_clears_after_drop() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = board_rt(true);
+    rt.set_window_pixels(Some((50, 60)));
+
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(60.0, 25.0);
+    assert!(rt.core().pointer_captured(), "active in-app drag holds pointer capture");
+
+    // Drag outside the viewport and receive an OS CursorLeft before MouseInput::Released.
+    rt.pointer_move(480.0, 120.0);
+    rt.pointer_leave();
+    assert_eq!(rt.pointer(), Some((480.0, 120.0)));
+    assert_eq!(rt.core().app_drag_outside_screen_point(480.0, 120.0), Some((530, 180)));
+
+    rt.pointer_up(480.0, 120.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::ReleasedOutside { screen: Some((530, 180)) }]);
+    assert!(!rt.core().pointer_captured());
+    assert_eq!(rt.pointer(), None, "releasing outside clears stale pointer position");
+}
+
+#[test]
+fn cross_window_non_accepting_release_cancels_while_outside_all_windows_reports_released_outside() {
+    let _g = DragTestGuard::acquire();
+    let mut rt_a = Runtime::new(SourceWin::default(), source_win_view, (300.0, 200.0), Env::new(true, 1.0));
+    let mut rt_b = Runtime::new(TargetWin::default(), target_win_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt_a.set_window_pixels(Some((0, 0)));
+    rt_b.set_window_pixels(Some((400, 0)));
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+
+    // 1. Release inside Window B over empty space (10, 10) -> Cancelled, not ReleasedOutside.
+    rt_a.pointer_down(25.0, 25.0);
+    rt_a.pointer_move(410.0, 10.0);
+    rt_a.frame(1.0 / 60.0);
+    assert_eq!(rt_b.core().window_point_from_screen(410, 10), Some((10.0, 10.0)));
+    rt_b.pointer_move(10.0, 10.0);
+    rt_b.pointer_up(10.0, 10.0);
+    rt_b.frame(2.0 / 60.0);
+    rt_a.frame(2.0 / 60.0);
+    assert_eq!(rt_a.state.ended, [PayloadDragOutcome::Cancelled]);
+    assert!(rt_b.state.drops.is_empty());
+
+    // 2. Release at (800, 150) outside both windows -> source receives ReleasedOutside with (800, 150).
+    rt_a.state.ended.clear();
+    rt_a.pointer_down(25.0, 25.0);
+    rt_a.pointer_move(800.0, 150.0);
+    rt_a.frame(3.0 / 60.0);
+    assert_eq!(rt_b.core().window_point_from_screen(800, 150), None);
+    rt_a.pointer_up(800.0, 150.0);
+    rt_a.frame(4.0 / 60.0);
+    assert_eq!(rt_a.state.ended, [PayloadDragOutcome::ReleasedOutside { screen: Some((800, 150)) }]);
+}
+
+#[test]
+fn lost_release_during_outside_app_drag_cancels_instead_of_releasing_outside() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = board_rt(true);
+    rt.set_window_pixels(Some((100, 100)));
+
+    rt.pointer_down(30.0, 25.0);
+    rt.pointer_move(500.0, 50.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_release_lost(500.0, 50.0);
+    rt.frame(2.0 / 60.0);
+    assert!(!rt.is_app_dragging());
+    assert_eq!(rt.state.ends, [PayloadDragOutcome::Cancelled]);
+}
