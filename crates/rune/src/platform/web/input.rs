@@ -1,6 +1,6 @@
 use super::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
-use winit::event::{ElementState, TouchPhase};
+use winit::event::{ElementState, TouchPhase, WindowEvent};
 use winit::keyboard::ModifiersState;
 
 #[wasm_bindgen(module = "/src/platform/web/bridge.js")]

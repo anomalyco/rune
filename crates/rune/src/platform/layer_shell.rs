@@ -3,10 +3,10 @@
 //! input regions and the rendered buffer share a commit. Global pointer observation and
 //! capture exclusion are unavailable. wgpu draws through the raw `wl_surface`.
 
-use std::os::fd::{OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
@@ -43,11 +43,17 @@ mod role;
 mod surface;
 mod sync;
 mod text_input;
+mod watch;
 pub(crate) use activation::PendingActivationToken;
 pub(crate) use dead::classify_turn_error;
 pub(crate) use dead::display_error;
 pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
 pub(crate) use sync::{HideSync, SyncPoll};
+#[cfg_attr(wayland_only, allow(unused_imports))]
+pub(crate) use watch::Watch;
+use keymap::{key_event, key_modifier_state, key_mods, read_keymap_fd, unmodified_text};
+#[cfg(test)]
+use keymap::{feed_compose, modifier_keysym, named_keysym};
 
 pub(crate) enum Input {
     Move(f32, f32), Leave, Cancel, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
@@ -416,162 +422,6 @@ impl State {
     }
 }
 
-/// Reads a Wayland `wl_keyboard.keymap` fd from offset `0` without touching the open file
-/// description's file offset. Compositors such as Hyprland and niri share one open file
-/// description across clients and binds, so sequential `read()` advances the shared offset and
-/// leaves later readers at EOF.
-fn read_keymap_fd(fd: OwnedFd, size: u32) -> Option<String> {
-    use std::os::unix::fs::FileExt;
-    let file = std::fs::File::from(fd);
-    keyboard::decode_keymap(size, |buf, offset| file.read_exact_at(buf, offset))
-}
-
-fn key_mods(state: &xkbcommon::xkb::State, masks: crate::input::xkb_mods::ResolvedModMasks) -> crate::Mods {
-    use xkbcommon::xkb;
-    let active = |name: &str| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
-    let eff = state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
-    crate::input::key_table::mods_from_keys(
-        active(xkb::MOD_NAME_SHIFT),
-        active(xkb::MOD_NAME_CTRL),
-        masks.alt_active(eff),
-        masks.super_active(eff),
-    )
-}
-
-fn key_modifier_state(state: &xkbcommon::xkb::State, masks: crate::input::xkb_mods::ResolvedModMasks) -> crate::KeyModifierState {
-    use xkbcommon::xkb;
-    let effective = xkb::STATE_MODS_EFFECTIVE;
-    let eff = state.serialize_mods(effective);
-    let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective);
-    let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, effective);
-    let scroll_lock = state.mod_name_is_active("ScrollLock", effective)
-        || state.led_name_is_active(xkb::LED_NAME_SCROLL);
-    let alt_graph = if state.get_keymap().mod_get_index("LevelThree") != xkb::MOD_INVALID {
-        state.mod_name_is_active("LevelThree", effective)
-    } else {
-        state.mod_name_is_active(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, effective)
-    };
-    crate::KeyModifierState::default()
-        .with_caps_lock(caps_lock)
-        .with_num_lock(num_lock)
-        .with_scroll_lock(scroll_lock)
-        .with_alt_graph(alt_graph)
-        .with_hyper(masks.hyper_active(eff))
-        .with_xkb_meta(masks.meta_active(eff))
-}
-
-/// The text `code` (an XKB keycode, wire key + 8) types in its current layout with no
-/// modifiers (its first shift level).
-fn unmodified_text(state: &xkbcommon::xkb::State, code: u32) -> Option<String> {
-    use xkbcommon::xkb;
-    let code = xkb::Keycode::new(code);
-    let sym = *state.get_keymap().key_get_syms_by_level(code, state.key_get_layout(code), 0).first()?;
-    Some(xkb::keysym_to_utf8(sym)).filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
-}
-
-fn feed_compose(compose: &mut xkbcommon::xkb::compose::State, sym: xkbcommon::xkb::Keysym) -> keyboard::ComposeOutcome {
-    use xkbcommon::xkb::compose::{FeedResult, Status};
-    match compose.feed(sym) {
-        FeedResult::Ignored => keyboard::ComposeOutcome::Nothing,
-        FeedResult::Accepted => match compose.status() {
-            Status::Nothing => keyboard::ComposeOutcome::Nothing,
-            Status::Composing => keyboard::ComposeOutcome::Composing,
-            Status::Composed => {
-                let text = compose.utf8();
-                compose.reset();
-                keyboard::ComposeOutcome::Composed(text)
-            }
-            Status::Cancelled => {
-                compose.reset();
-                keyboard::ComposeOutcome::Cancelled
-            }
-        },
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn key_event(
-    state: &xkbcommon::xkb::State,
-    masks: crate::input::xkb_mods::ResolvedModMasks,
-    compose: Option<&mut xkbcommon::xkb::compose::State>,
-    escape_cancel: &mut crate::input::dead_key::State,
-    code: u32,
-    physical: Option<crate::PhysicalKeyCode>,
-    pressed: bool,
-    repeat: bool,
-) -> (Option<String>, Option<crate::KeyEvent>, Option<crate::Modifier>) {
-    use xkbcommon::xkb;
-    let code = xkb::Keycode::new(code);
-    let sym = state.key_get_one_sym(code);
-    let base_sym = state.get_keymap().key_get_syms_by_level(code, state.key_get_layout(code), 0).first().map(|s| s.raw());
-    let mods = key_mods(state, masks);
-    let named = named_keysym(sym.raw());
-    let logical_modifier = modifier_keysym(sym.raw(), base_sym);
-    let is_escape = named == Some(crate::Key::Escape);
-    let outcome = match (compose, keyboard::compose_action(pressed, repeat, mods)) {
-        (Some(compose), keyboard::ComposeAction::Feed) => feed_compose(compose, sym),
-        (Some(compose), keyboard::ComposeAction::ResetAndBypass) => {
-            compose.reset();
-            keyboard::ComposeOutcome::Nothing
-        }
-        (_, keyboard::ComposeAction::Bypass) | (None, _) => keyboard::ComposeOutcome::Nothing,
-    };
-    if matches!(outcome, keyboard::ComposeOutcome::Cancelled) && is_escape {
-        escape_cancel.arm_swallow_escape();
-        return (None, None, None);
-    }
-    if escape_cancel.step_escape_swallow(is_escape, pressed, repeat) {
-        return (None, None, None);
-    }
-    let state_utf8 = state.key_get_utf8(code);
-    let sym_utf8 = xkb::keysym_to_utf8(sym);
-    let text = keyboard::physical_text(pressed, &outcome, &state_utf8, &sym_utf8);
-    let logical = keyboard::key_event_with_compose(outcome, named, xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
-    (text, logical, logical_modifier)
-}
-
-/// Layout-level logical modifier override for an XKB keysym (`ISO_Level3_*` -> `AltGraph`,
-/// `Hyper_L/R` -> `HyperLeft/Right`, `Meta_L/R` -> `MetaLeft/Right` unless level 0 is `Alt_L/R`).
-fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<crate::Modifier> {
-    match symbol {
-        0xfe03..=0xfe05 => Some(crate::Modifier::AltGraph),
-        0xffed => Some(crate::Modifier::HyperLeft),
-        0xffee => Some(crate::Modifier::HyperRight),
-        0xffe7 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(crate::Modifier::MetaLeft),
-        0xffe8 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(crate::Modifier::MetaRight),
-        _ => None,
-    }
-}
-
-/// The named key an XKB keysym is, or None for one that types (or nothing Rune names).
-fn named_keysym(symbol: u32) -> Option<crate::Key> {
-    Some(match symbol {
-        0xff1b => crate::Key::Escape, 0xff0d | 0xff8d => crate::Key::Enter, 0xff08 => crate::Key::Backspace,
-        0xffff | 0xff9f => crate::Key::Delete, 0xff09 | 0xfe20 | 0xff89 => crate::Key::Tab,
-        0xff50 | 0xff95 => crate::Key::Home, 0xff57 | 0xff9c => crate::Key::End,
-        0xff55 | 0xff9a => crate::Key::PageUp, 0xff56 | 0xff9b => crate::Key::PageDown,
-        0xff51 | 0xff96 => crate::Key::Left, 0xff52 | 0xff97 => crate::Key::Up,
-        0xff53 | 0xff98 => crate::Key::Right, 0xff54 | 0xff99 => crate::Key::Down,
-        0xffbe..=0xffd5 => crate::Key::Function((symbol - 0xffbe + 1) as u8),
-        0xff91..=0xff94 => crate::Key::Function((symbol - 0xff91 + 1) as u8),
-        0xff67 => crate::Key::ContextMenu,
-        0xff63 | 0xff9e => crate::Key::Insert, 0xff61 | 0xff15 => crate::Key::PrintScreen,
-        0xffe5 => crate::Key::CapsLock, 0xff7f => crate::Key::NumLock,
-        0xff14 => crate::Key::ScrollLock, 0xff7e => crate::Key::ModeChange,
-        0xfe08 => crate::Key::GroupNext, 0xff13 | 0xff6b => crate::Key::Pause,
-        0x1008_ff14 => crate::Key::Media(crate::MediaKey::Play),
-        0x1008_ff31 => crate::Key::Media(crate::MediaKey::Pause),
-        0x1008_ff17 => crate::Key::Media(crate::MediaKey::Next),
-        0x1008_ff16 => crate::Key::Media(crate::MediaKey::Previous),
-        0x1008_ff15 => crate::Key::Media(crate::MediaKey::Stop),
-        0x1008_ff97 => crate::Key::Media(crate::MediaKey::FastForward),
-        0x1008_ff3e => crate::Key::Media(crate::MediaKey::Rewind),
-        0x1008_ff26 => crate::Key::BrowserBack,
-        0x1008_ff27 => crate::Key::BrowserForward,
-        _ => return None,
-    })
-}
-
 impl Dispatch<WlRegion, ()> for State {
     fn event(_: &mut Self, _: &WlRegion, _: <WlRegion as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
@@ -684,123 +534,6 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
                 state.step_readiness(readiness::Event::Closed, conn, qh);
             }
             _ => {}
-        }
-    }
-}
-
-/// Wakes the event loop when an XWayland overlay's own X connection becomes readable.
-/// Wayland layer surfaces wake through winit's `set_wake_on_wayland_read` instead of a
-/// background reader thread.
-#[cfg_attr(wayland_only, allow(dead_code))]
-pub(crate) struct Watch {
-    stop: Arc<AtomicBool>,
-    /// Wakes `poll(2)` immediately on drop so teardown joins without waiting out a poll timeout.
-    stop_signal: Option<Arc<crate::platform::wayland::pipe::unix::StopSignal>>,
-    /// How many times the overlay has dispatched, so the watcher waits for the loop to read
-    /// what woke it instead of spinning on a socket that stays readable until then.
-    turns: Arc<(Mutex<u64>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg_attr(wayland_only, allow(dead_code))]
-impl Watch {
-    #[allow(unsafe_code)]
-    pub(crate) fn spawn(fd: RawFd, wake: Waker) -> Watch {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_signal = crate::platform::wayland::pipe::unix::StopSignal::new().map(Arc::new);
-        let turns = Arc::new((Mutex::new(0u64), Condvar::new()));
-        let (stopped, stop_fd, seen) = (stop.clone(), stop_signal.clone(), turns.clone());
-        let thread = std::thread::Builder::new().name("rune-layer-watch".into()).spawn(move || {
-            while !stopped.load(Ordering::Acquire) {
-                let mut pfds = [
-                    libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
-                    libc::pollfd {
-                        fd: stop_fd.as_ref().map_or(-1, |signal| signal.poll_fd()),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                let (nfds, timeout): (libc::nfds_t, libc::c_int) = if stop_fd.is_some() { (2, -1) } else { (1, 250) };
-                // SAFETY: `fd` belongs to the display connection and stays open until `Watch::drop`
-                // joins this thread; when `nfds == 2`, `stop_fd` stays owned by `Arc<StopSignal>`
-                // for the thread's lifetime.
-                let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
-                if stopped.load(Ordering::Acquire) || (nfds == 2 && pfds[1].revents != 0) {
-                    break;
-                }
-                let result = if ret < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                        connection::WatchPoll::Interrupted
-                    } else {
-                        connection::WatchPoll::Error
-                    }
-                } else if ret == 0 {
-                    connection::WatchPoll::TimedOut
-                } else {
-                    connection::WatchPoll::Ready {
-                        readable: pfds[0].revents & libc::POLLIN != 0,
-                        hangup_or_error: pfds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0,
-                        invalid: pfds[0].revents & libc::POLLNVAL != 0,
-                    }
-                };
-                match connection::watch_action(result) {
-                    connection::WatchAction::Continue => {}
-                    connection::WatchAction::Stop => break,
-                    connection::WatchAction::WakeAndStop => {
-                        if !stopped.load(Ordering::Acquire) { wake(); }
-                        break;
-                    }
-                    connection::WatchAction::Wake => {
-                        let (count, turned) = &*seen;
-                        let before = *count.lock().unwrap_or_else(|e| e.into_inner());
-                        if stopped.load(Ordering::Acquire) { break; }
-                        wake();
-                        turned.wait_timeout_while(
-                            count.lock().unwrap_or_else(|e| e.into_inner()),
-                            Duration::from_millis(100),
-                            |n| *n == before && !stopped.load(Ordering::Acquire),
-                        ).ok();
-                    }
-                }
-            }
-        }).ok();
-        Watch { stop, stop_signal, turns, thread }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn join(mut self) {
-        if let Some(handle) = self.thread.take()
-            && handle.thread().id() != std::thread::current().id()
-        {
-            handle.join().ok();
-        }
-    }
-
-    pub(crate) fn turned(&self) {
-        let (count, turned) = &*self.turns;
-        let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
-        *count = count.wrapping_add(1);
-        turned.notify_all();
-    }
-}
-
-impl Drop for Watch {
-    /// Signals the watch thread out of `poll(2)` or its turn wait and joins it so the watched
-    /// descriptor cannot be closed or reused while the thread still polls it.
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(signal) = &self.stop_signal {
-            signal.signal();
-        }
-        {
-            let (count, turned) = &*self.turns;
-            let _guard = count.lock().unwrap_or_else(|e| e.into_inner());
-            turned.notify_all();
-        }
-        if let Some(handle) = self.thread.take()
-            && handle.thread().id() != std::thread::current().id()
-        {
-            handle.join().ok();
         }
     }
 }
