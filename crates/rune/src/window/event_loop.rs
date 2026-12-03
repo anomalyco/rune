@@ -223,6 +223,7 @@ fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: crate::power::PowerWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
+        focus_order: super::app_drag::FocusOrder::default(),
         free_overlay_slots: Vec::new(),
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,

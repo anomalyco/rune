@@ -94,6 +94,24 @@ pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
     Some(h.hwnd.get() as HWND)
 }
 
+/// Top-level `HWND` visually frontmost at desktop physical pixel `(sx, sy)` via
+/// `WindowFromPoint` + `GetAncestor(..., GA_ROOT)`, or `None` when no interactive window lies
+/// under the point.
+#[allow(unsafe_code)]
+pub(crate) fn top_window_at(sx: i32, sy: i32) -> Option<u64> {
+    // SAFETY: `WindowFromPoint` and `GetAncestor` are read-only Win32 queries called on the UI
+    // thread with a by-value `POINT` and a handle returned by the OS.
+    unsafe {
+        let hit = WindowFromPoint(POINT { x: sx, y: sy });
+        if hit.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let top = if root.is_null() { hit } else { root };
+        (!top.is_null()).then_some(top as usize as u64)
+    }
+}
+
 /// Atomically updates an overlay window's physical desktop origin and size in one `SetWindowPos`.
 #[allow(unsafe_code)]
 pub(crate) fn set_window_rect(window: &winit::window::Window, origin: (i32, i32), size: (u32, u32)) {

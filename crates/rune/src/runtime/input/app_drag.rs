@@ -537,12 +537,78 @@ impl RuntimeCore {
     }
 
     /// Desktop pixel coordinates for logical point `(x, y)` when this window owns an active
-    /// in-app drag and `(x, y)` lies outside its viewport.
+    /// in-app drag (whether `(x, y)` lies inside or outside this window's viewport, so another
+    /// window overlapping the source can still receive hover and drop).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn app_drag_outside_screen_point(&self, x: f32, y: f32) -> Option<(i32, i32)> {
-        (self.owns_active_app_drag() && !self.in_viewport(x, y))
+    pub(crate) fn app_drag_screen_point(&self, x: f32, y: f32) -> Option<(i32, i32)> {
+        self.owns_active_app_drag()
             .then(|| self.screen_at(x, y))
             .flatten()
+    }
+
+    /// Desktop pixel coordinates for logical point `(x, y)` when this window owns an active
+    /// in-app drag and `(x, y)` lies outside its viewport.
+    #[cfg(test)]
+    pub(crate) fn app_drag_outside_screen_point(&self, x: f32, y: f32) -> Option<(i32, i32)> {
+        (!self.in_viewport(x, y))
+            .then(|| self.app_drag_screen_point(x, y))
+            .flatten()
+    }
+
+    /// Records pointer coordinates `(x, y)` on the drag source while another window covers that
+    /// point (or while the pointer is outside every Rune window), clearing local hover without
+    /// hovering drop targets underneath the covering window. Returns `true` if hover changed.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn track_covered_app_drag_move(&mut self, x: f32, y: f32) -> bool {
+        let had_hover = self.pointer.app_drag.has_hover() || self.pointer.hovered.is_some();
+        self.pointer.pos = Some((x, y));
+        self.pointer_leave();
+        had_hover
+    }
+
+    /// Ends an active in-app drag owned by this window when primary release landed outside every
+    /// visible Rune content viewport (`outside = true` -> `ReleasedOutside { screen }`) or on a
+    /// Rune window's non-content chrome (`outside = false` -> `Cancelled`), without hit-testing
+    /// local drop targets underneath a covering window.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn finish_covered_app_drag_release(
+        &mut self,
+        outside: bool,
+        screen: Option<(i32, i32)>,
+    ) -> bool {
+        if !self.owns_active_app_drag() {
+            return false;
+        }
+        if !self.pointer.is_touch_input() {
+            self.sync_primary_pointer(cx::PrimaryPointer::Hover);
+        }
+        self.pointer.note_button_up(crate::PointerButton::Primary);
+        #[cfg(target_os = "linux")]
+        self.primary_released();
+        self.host.titlebar.release_primary();
+        let outcome = if outside {
+            log_event!(self, "app-drag-release-outside");
+            PayloadDragOutcome::ReleasedOutside { screen }
+        } else {
+            PayloadDragOutcome::Cancelled
+        };
+        if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
+            let id = *id;
+            if crate::app_drag::take_global_if_id(id).is_some() {
+                let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Cancel);
+                self.app_drag_pointer_leave();
+                for effect in effects {
+                    if let AppDragEffect::Finish { source_path, .. } = effect {
+                        self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                            path: source_path,
+                            outcome,
+                        }));
+                    }
+                }
+            }
+        }
+        self.leave_after_release(true);
+        true
     }
 
     /// Maps desktop pixel coordinates `(sx, sy)` into this window's logical points when they

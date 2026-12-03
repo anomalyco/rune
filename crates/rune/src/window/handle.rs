@@ -17,6 +17,9 @@ pub(super) struct NativeWindow {
     pub(super) scale_bits: std::sync::atomic::AtomicU64,
     /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
     pub(super) keep_awake: std::sync::atomic::AtomicU8,
+    /// Whether pointer hit-testing is currently disabled (`WindowOptions::click_through` /
+    /// `WindowHandle::set_click_through`).
+    pub(super) click_through: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
@@ -333,6 +336,7 @@ impl WindowHandle {
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
         let window = self.window()?;
         window.set_cursor_hittest(!click_through).map_err(|e| e.to_string())?;
+        self.native.click_through.store(click_through, Ordering::Release);
         #[cfg(target_os = "windows")]
         if let Some(hwnd) = crate::platform::win32::hwnd(&window) {
             crate::platform::win32::apply_hwnd_styles(
