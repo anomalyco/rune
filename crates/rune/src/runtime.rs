@@ -526,7 +526,12 @@ impl<S: 'static> Runtime<S> {
     /// rt.frame(0.0);
     /// ```
     pub fn new(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env) -> Self {
-        Self::with_text(state, view, viewport, env, TextSystem::default())
+        let mut text = TextSystem::default();
+        // Standalone runtimes are headless/deterministic like `App::headless_runtime`, so
+        // `FontSmoothing::On` does not query macOS `AppleFontSmoothing` (avoiding the
+        // `CFPreferences` / `CFBundleGetMainBundle` executable-directory scan in test binaries).
+        text.set_respect_user_font_smoothing(false);
+        Self::with_text(state, view, viewport, env, text)
     }
 
     /// Creates a standalone runtime with a caller-supplied [`TextSystem`].

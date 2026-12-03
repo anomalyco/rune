@@ -139,6 +139,36 @@ fn ignoring_user_font_smoothing_keeps_on_smoothed_and_off_unsmoothed() {
 }
 
 #[test]
+fn on_pipeline_defers_user_preference_until_first_raster_and_never_defers_when_disabled() {
+    let mut text = TextSystem::empty();
+    assert_eq!(text.apple_pipeline_deferred(), cfg!(target_os = "macos"));
+
+    // Selecting On while respecting user smoothing stays deferred rather than querying eagerly.
+    text.set_font_smoothing(FontSmoothing::On);
+    assert!(text.apple_pipeline_deferred(), "On with respect_user_smoothing=true must stay deferred");
+
+    // Non-On modes resolve immediately without needing the host preference.
+    for mode in [FontSmoothing::Off, FontSmoothing::Windfoil, FontSmoothing::WindfoilChromium] {
+        text.set_font_smoothing(mode);
+        assert!(!text.apple_pipeline_deferred(), "{mode:?} must not defer on AppleFontSmoothing");
+    }
+
+    // Disabling user smoothing resolves On immediately to SMOOTHED without deferring.
+    text.set_font_smoothing(FontSmoothing::On);
+    assert!(text.apple_pipeline_deferred());
+    text.set_respect_user_font_smoothing(false);
+    assert!(!text.apple_pipeline_deferred(), "disabling user preference resolves On immediately");
+    assert_eq!(text.apple_pipeline(), ApplePipeline::SMOOTHED);
+
+    // Re-enabling user smoothing on On returns to deferred until glyph rasterization resolves it once.
+    let mut live = TextSystem::default();
+    live.set_font_smoothing(FontSmoothing::On);
+    assert!(live.apple_pipeline_deferred());
+    let _ = quads(&mut live, 0.0);
+    assert!(!live.apple_pipeline_deferred(), "first glyph rasterization resolves and caches pipeline");
+}
+
+#[test]
 fn linux_grayscale_and_outline_modes_take_linux_gamma_while_windows_and_apple_keep_theirs() {
     let black = [0.0, 0.0, 0.0, 1.0];
     let mid_grey = [92.0 / 255.0, 92.0 / 255.0, 92.0 / 255.0, 1.0];

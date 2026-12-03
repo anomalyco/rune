@@ -131,15 +131,41 @@ pub(crate) fn browser_default(platform: &str, touch_points: u32) -> FontSmoothin
     if mac && touch_points <= 1 { FontSmoothing::On } else { FontSmoothing::Off }
 }
 
+#[cfg(target_os = "macos")]
+static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+static USER_SMOOTHING_QUERIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `AppleFontSmoothing` read once (`text::macos::smoothing_allowed_by_user`); true off macOS.
 fn smoothing_allowed_by_user() -> bool {
+    USER_SMOOTHING_QUERIED.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
-        static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ALLOWED.get_or_init(super::macos::smoothing_allowed_by_user)
     }
     #[cfg(not(target_os = "macos"))]
     true
+}
+
+/// Whether the host macOS `AppleFontSmoothing` preference has been queried in this process.
+/// Exposed for tests verifying that `TextSystem` construction and headless runtimes never
+/// trigger a `CFPreferences` / `CFBundleGetMainBundle` lookup.
+#[doc(hidden)]
+pub fn user_font_smoothing_queried() -> bool {
+    USER_SMOOTHING_QUERIED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Cached value of [`smoothing_allowed_by_user`] if already queried in this process, without
+/// triggering a `CFPreferences` lookup otherwise.
+pub(crate) fn cached_smoothing_allowed_by_user() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        ALLOWED.get().copied()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        USER_SMOOTHING_QUERIED.load(std::sync::atomic::Ordering::Relaxed).then_some(true)
+    }
 }
 
 impl FontSmoothing {
@@ -148,7 +174,10 @@ impl FontSmoothing {
     /// `On` draws as `Off` when the user turned smoothing off (`AppleFontSmoothing` 0), as AppKit
     /// and SwiftUI then do.
     pub fn pipeline(self) -> ApplePipeline {
-        self.pipeline_with_user_smoothing(smoothing_allowed_by_user())
+        match self {
+            FontSmoothing::On => self.pipeline_with_user_smoothing(smoothing_allowed_by_user()),
+            _ => self.pipeline_with_user_smoothing(true),
+        }
     }
 
     /// [`Self::pipeline`] with macOS's `AppleFontSmoothing` user setting supplied explicitly

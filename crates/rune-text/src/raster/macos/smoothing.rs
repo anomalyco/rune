@@ -88,9 +88,34 @@ impl Cmd {
     }
 }
 
+/// How the CoreGraphics pipeline is held on [`Smoothing`]: either resolved or deferred until
+/// first observation. Deferring `FontSmoothing::On` when `respect_user_smoothing` is true keeps
+/// `TextSystem` construction, headless runtimes, and layout-only tests from calling macOS
+/// `CFPreferencesCopyAppValue` (which makes CoreFoundation resolve the main bundle and scan
+/// the executable's entire directory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipelineState {
+    /// `FontSmoothing::On` honouring macOS `AppleFontSmoothing`, not yet queried.
+    Deferred,
+    /// Concrete pipeline (for any mode other than `On`, when `respect_user_smoothing` is
+    /// false, after first resolution, or when pinned by `set_apple_pipeline`).
+    Resolved(ApplePipeline),
+}
+
+impl PipelineState {
+    #[inline]
+    pub(crate) fn from_mode(mode: crate::FontSmoothing, respect_user_smoothing: bool) -> Self {
+        if respect_user_smoothing && mode == crate::FontSmoothing::On {
+            Self::Deferred
+        } else {
+            Self::Resolved(mode.pipeline_with_user_smoothing(true))
+        }
+    }
+}
+
 /// The selected pipeline, per-ink dilation state and the autohinter's per-face metrics.
 pub(crate) struct Smoothing {
-    pipeline: ApplePipeline,
+    pipeline: PipelineState,
     /// Luminance bucket per `Ink`: 0 is the element's colour, n is `spans[n - 1]`'s.
     inks: Vec<u8>,
     metrics: HashMap<(u64, u32, u64), Option<HintMetrics>>,
@@ -98,7 +123,11 @@ pub(crate) struct Smoothing {
 
 impl Default for Smoothing {
     fn default() -> Self {
-        Smoothing { pipeline: crate::FontSmoothing::default().pipeline(), inks: Vec::new(), metrics: HashMap::new() }
+        Smoothing {
+            pipeline: PipelineState::from_mode(crate::FontSmoothing::default(), true),
+            inks: Vec::new(),
+            metrics: HashMap::new(),
+        }
     }
 }
 
@@ -117,17 +146,43 @@ pub(crate) struct Job<'a> {
 }
 
 impl Smoothing {
+    #[inline]
     pub(crate) fn pipeline(&self) -> ApplePipeline {
+        match self.pipeline {
+            PipelineState::Resolved(p) => p,
+            PipelineState::Deferred => crate::FontSmoothing::On.pipeline(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve(&mut self) -> ApplePipeline {
+        match self.pipeline {
+            PipelineState::Resolved(p) => p,
+            PipelineState::Deferred => {
+                let p = crate::FontSmoothing::On.pipeline();
+                self.pipeline = PipelineState::Resolved(p);
+                p
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn state(&self) -> PipelineState {
         self.pipeline
     }
 
+    #[inline]
+    pub(crate) fn set_state(&mut self, state: PipelineState) {
+        self.pipeline = state;
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: ApplePipeline) {
-        self.pipeline = pipeline;
+        self.pipeline = PipelineState::Resolved(pipeline);
     }
 
     /// The glyph key's pipeline tag: glyphs from different pipelines never share masks.
-    pub(crate) fn key(&self) -> u8 {
-        self.pipeline.bits()
+    pub(crate) fn key(&mut self) -> u8 {
+        self.resolve().bits()
     }
 
     /// The colours the next glyphs draw in, which choose their dilation.
@@ -144,8 +199,8 @@ impl Smoothing {
     /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without the dilation
     /// stage). The radius, not the bucket, keys the atlas: buckets that reach the cap share
     /// masks.
-    pub(crate) fn radius(&self, ink: u32, ppem: f32) -> f64 {
-        if !self.pipeline.dilate { return 0.0; }
+    pub(crate) fn radius(&mut self, ink: u32, ppem: f32) -> f64 {
+        if !self.resolve().dilate { return 0.0; }
         let bucket = self.inks.get(ink as usize).or(self.inks.first()).copied().unwrap_or(0);
         radius_for_bucket(ppem as f64, bucket)
     }
@@ -153,14 +208,15 @@ impl Smoothing {
     /// The y autohint `mask` applies to an upright glyph of face `key` at `ppem` dilated by
     /// `radius`, for a glyph drawn from its outline instead.
     pub(crate) fn hint(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
-        if !self.pipeline.hint || !hint::eligible(ppem) {
+        let pipeline = self.resolve();
+        if !pipeline.hint || !hint::eligible(ppem) {
             return None;
         }
         if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&key) {
             self.metrics.clear();
         }
         let metrics = (*self.metrics.entry(key).or_insert_with(|| truetype_metrics(font, coords)))?;
-        autohint(metrics, ppem, if self.pipeline.dilate { radius } else { 0.0 })
+        autohint(metrics, ppem, if pipeline.dilate { radius } else { 0.0 })
     }
 
     pub(crate) fn rasterize(&mut self, atlas: &mut Atlas, job: Job<'_>) -> Rasterized {
@@ -176,7 +232,7 @@ impl Smoothing {
 
     /// The glyph's coverage and placement (`top` is rows above the baseline).
     pub(crate) fn mask(&mut self, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
-        let pipeline = self.pipeline;
+        let pipeline = self.resolve();
         let path = design_outline(job.font, job.coords, job.glyph, job.ppem as f64)?;
         let path = if job.skew == 0 { path } else {
             let t = (job.skew as f64).to_radians().tan();

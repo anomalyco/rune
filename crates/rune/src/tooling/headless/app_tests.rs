@@ -281,6 +281,15 @@ fn headless_runtime_ignores_user_font_smoothing_and_distinguishes_on_and_off() {
             .sum()
     };
     assert!(ink(&off) < ink(&on), "On must dilate more than Off in headless runtime: off={} on={}", ink(&off), ink(&on));
+
+    // Standalone Runtime::new also ignores host AppleFontSmoothing so unit tests stay deterministic
+    // and skip the macOS CFPreferences / CFBundleGetMainBundle directory scan.
+    let mut standalone = Runtime::new((), |_: &(), _: &mut Cx<()>| {
+        text("Hamburgefonstiv").size(14.0, 400.0).color(Color::WHITE)
+    }, (240.0, 80.0), Env::new(true, 2.0));
+    standalone.set_font_smoothing(FontSmoothing::On);
+    assert!(!standalone.core().respect_user_font_smoothing());
+    assert_eq!(standalone.text.apple_pipeline(), crate::text::ApplePipeline::SMOOTHED);
 }
 
 #[test]
