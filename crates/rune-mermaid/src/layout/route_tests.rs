@@ -2,6 +2,14 @@ use super::*;
 use crate::canvas::Op;
 use crate::{DiagramStyle, scene};
 
+fn cubic(a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
+    curve_with_slopes(&[a, b], &[0.0, 0.0])
+}
+
+fn curve(anchors: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    curve_with_slopes(anchors, &anchor_slopes(anchors))
+}
+
 /// The largest turn between consecutive segments of `pts`, in degrees.
 fn sharpest_turn(pts: &[[f32; 2]]) -> f32 {
     let dirs: Vec<f32> = pts.windows(2).filter(|w| crate::canvas::dist(w[0], w[1]) > 1e-3).map(|w| (w[1][1] - w[0][1]).atan2(w[1][0] - w[0][0])).collect();
@@ -44,7 +52,6 @@ fn flowchart_edges_draw_without_kinks() {
     assert_eq!(c.traces.len(), 7, "every edge keeps a trace for hover");
     assert!(scene(src, &paint, None).is_some());
 }
-
 
 #[test]
 fn arrows_point_into_the_node_they_reach() {
@@ -153,4 +160,46 @@ fn multi_bend_curve_flows_through_monotonic_bends_without_flat_shelves() {
     assert!(slopes[3] < -0.3, "ascending bend keeps return slope: {}", slopes[3]);
     let pts = curve(&anchors);
     assert!(sharpest_turn(&pts) < 12.0, "smooth without kinks: {}", sharpest_turn(&pts));
+}
+
+#[test]
+fn bypass_edges_glide_along_one_level_lane_without_wobble() {
+    let paint = DiagramStyle { max_width: 1600.0, ..DiagramStyle::neutral(true) };
+    for (dir, across) in [("LR", true), ("RL", true), ("TD", false), ("BT", false)] {
+        let src = format!("flowchart {dir}\n  A[Start] --> B[Left]\n  A --> C[Right]\n  B --> D[End]\n  C -- label --> D\n  A --> D");
+        let Some(crate::Parsed { diagram: crate::Diagram::Flowchart(f), .. }) = crate::parse(&src) else { panic!() };
+        let c = crate::graph::flowchart::draw_canvas(&f, &paint, Some((crate::Hover::Edges, paint.text))).expect("draws");
+        // Edge 4 (`A --> D`) bypasses `Right` via one level lane: its cross-axis coordinate
+        // moves monotonically out to the bypass lane, holds level, and moves monotonically back.
+        let bypass = &c.traces[4].line;
+        assert!(sharpest_turn(bypass) < 10.0, "{dir}: bypass turns {}° at once", sharpest_turn(bypass));
+        let cross = usize::from(across);
+        let max_c = bypass.iter().map(|p| p[cross]).fold(f32::MIN, f32::max);
+        let flat_span = bypass
+            .windows(2)
+            .filter(|w| (w[0][cross] - max_c).abs() < 0.1 && (w[1][cross] - max_c).abs() < 0.1)
+            .map(|w| crate::canvas::dist(w[0], w[1]))
+            .sum::<f32>();
+        assert!(flat_span > if across { 20.0 } else { 4.0 }, "{dir}: bypass holds a clean level lane ({flat_span} pt)");
+        // Unimodal detour: descends smoothly to `max_c`, holds level, then ascends smoothly back
+        // without any intermediate dip or reversal.
+        let mut peaked = false;
+        for w in bypass.windows(2) {
+            let dc = w[1][cross] - w[0][cross];
+            if dc < -1e-3 {
+                peaked = true;
+            } else if dc > 1e-3 {
+                assert!(!peaked, "{dir}: bypass wobbles after reaching lane: {w:?}");
+            }
+        }
+
+        // Subgraph bypasses (`start --> finish` and `aside --> finish`) also enter/exit their
+        // lanes smoothly instead of kinking at adjacent half-ranks.
+        let sub = format!("flowchart {dir}\n  A[start] --> B[finish]\n  subgraph S[In between]\n    M1[one] --> M2[two] --> M3[three]\n  end\n  A --> M1\n  M3 --> B\n  A --> C[aside] --> B");
+        let Some(crate::Parsed { diagram: crate::Diagram::Flowchart(sf), .. }) = crate::parse(&sub) else { panic!() };
+        let sc = crate::graph::flowchart::draw_canvas(&sf, &paint, Some((crate::Hover::Edges, paint.text))).expect("draws");
+        for t in &sc.traces {
+            assert!(sharpest_turn(&t.line) < 9.0, "{dir}: subgraph edge {:?} turns {}°", t.ends, sharpest_turn(&t.line));
+        }
+    }
 }

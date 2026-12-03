@@ -257,6 +257,7 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
             })
             .collect(),
         ids: ids.to_vec(),
+        across,
     };
     let placed = layout(&graph, spacing)?;
     let pt = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
