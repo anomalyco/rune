@@ -1,0 +1,1 @@
+- On macOS, `insertText:replacementRange:` calls outside `keyDown:` (such as picking an emoji or symbol from Emoji & Symbols or using dictation) now commit into the focused text field and honor `replacementRange` without interfering with dead keys, CJK composition, or normal keyboard input.

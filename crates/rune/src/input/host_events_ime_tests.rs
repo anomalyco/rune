@@ -448,3 +448,50 @@ fn vendored_winit_x11_ime_drains_before_key_filter_and_refocuses_replacement_xic
         "vendor/winit.patch must record the X11 XIM request-drain and focus-restoration fix",
     );
 }
+
+#[test]
+fn should_take_select_waits_for_non_empty_preedit_or_commit() {
+    use super::should_take_select;
+    use winit::event::Ime as WIme;
+
+    assert!(!should_take_select(&WIme::Enabled));
+    assert!(!should_take_select(&WIme::Disabled));
+    assert!(!should_take_select(&WIme::Preedit(String::new(), None)));
+    assert!(!should_take_select(&WIme::Commit(String::new())));
+    assert!(should_take_select(&WIme::Preedit("に".into(), Some((0, 3)))));
+    assert!(should_take_select(&WIme::Commit("👍".into())));
+
+    // Clearing Preedit("", None) ahead of Commit leaves a pending replacement range for the
+    // Commit itself so TextEdit transitions Composing -> Idle before applying Ime::Select.
+    let mut edit = TextEdit::new("cafe");
+    edit.focused = true;
+    edit.set_caret(4);
+    let mut rt = Runtime::new(
+        edit,
+        |s: &TextEdit, _: &mut Cx<TextEdit>| {
+            text_input(s, TextStyle::new(14.0, 400.0))
+                .key("field")
+                .label("Field")
+                .size(200.0, 32.0)
+                .on_edit(|s: &mut TextEdit| s)
+        },
+        (240.0, 80.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+
+    ime_core(rt.core_mut(), None, Ime::Preedit("´".into(), Some((0, 2)), Vec::new()));
+    rt.frame(0.0);
+    let mut pending_select = Some(3..4); // "e" in "cafe"
+    let clear = WIme::Preedit(String::new(), None);
+    let clear_select = should_take_select(&clear).then(|| pending_select.take()).flatten();
+    ime_core(rt.core_mut(), clear_select, Ime::Preedit(String::new(), None, Vec::new()));
+    assert_eq!(pending_select, Some(3..4), "clearing preedit must not consume replacement range");
+
+    let commit = WIme::Commit("é".into());
+    let commit_select = should_take_select(&commit).then(|| pending_select.take()).flatten();
+    ime_core(rt.core_mut(), commit_select, Ime::Commit("é".into()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.text, "café");
+    assert_eq!(pending_select, None);
+}
