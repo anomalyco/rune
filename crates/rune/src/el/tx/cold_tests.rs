@@ -25,6 +25,7 @@ fn hot_requests_and_reads_box_nothing() {
     tx.color_motion(Spring::new(0.3, 0.0));
     tx.follow_edge();
     tx.live_only();
+    tx.local_only();
     tx.wake_after(std::time::Duration::from_millis(5));
     tx.wake_at(1.0);
     tx.request_poll();

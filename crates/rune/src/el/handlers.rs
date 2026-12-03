@@ -614,4 +614,25 @@ impl El {
         { self.handlers.sites.pointer_lock = Some(std::panic::Location::caller()); }
         self
     }
+
+    /// Marks this element's handlers and text edits as local to the active window in shared-state
+    /// windows ([`App::shared_window`](crate::App::shared_window), [`Tx::open_shared_window`])
+    /// and sibling web islands ([`WebIsland`](crate::WebIsland)).
+    ///
+    /// When `true`, running a handler or edit bound to this element—or to a descendant that does
+    /// not override it with `local_only(false)`—commits this window's own view normally without
+    /// bumping the shared revision or waking peer windows. This lets `Tx`-less handlers such as
+    /// [`El::on_edit`], [`El::on_press`], [`El::on_hover`], and [`El::on_double_press`] (as well
+    /// as typing, caret moves, pastes, and IME edits in a [`text_input`](crate::text_input)) stay
+    /// local to the active window just like calling [`Tx::local_only`].
+    ///
+    /// Pass `false` on a descendant inside a `local_only(true)` subtree to restore shared-window
+    /// invalidation for that control.
+    pub fn local_only(mut self, local_only: bool) -> Self {
+        self.handlers.local_only = Some(local_only);
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.local_only = local_only;
+        }
+        self
+    }
 }

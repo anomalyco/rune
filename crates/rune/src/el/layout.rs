@@ -231,8 +231,11 @@ impl PathBind {
             Some(prev) => Rc::new(move |p, tx| {
                 prev(p, tx);
                 let prev_live = std::mem::take(&mut tx.live_only);
+                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
                 f(p, tx);
+                let next_local = tx.stays_local();
                 tx.live_only &= prev_live;
+                tx.local_only = !tx.live_only && prev_local && next_local;
             }),
             None => Rc::new(f),
         });
@@ -247,8 +250,11 @@ impl PathBind {
             Some(prev) => Rc::new(move |inside, tx| {
                 prev(inside, tx);
                 let prev_live = std::mem::take(&mut tx.live_only);
+                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
                 f(inside, tx);
+                let next_local = tx.stays_local();
                 tx.live_only &= prev_live;
+                tx.local_only = !tx.live_only && prev_local && next_local;
             }),
             None => Rc::new(f),
         });

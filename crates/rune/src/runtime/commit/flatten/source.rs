@@ -133,8 +133,11 @@ pub(super) fn merge_path_handlers(
             Some(prev) => Rc::new(move |st, p, tx| {
                 prev(st, p, tx);
                 let prev_live = std::mem::take(&mut tx.live_only);
+                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
                 next(p, tx);
+                let next_local = tx.stays_local();
                 tx.live_only &= prev_live;
+                tx.local_only = !tx.live_only && prev_local && next_local;
             }),
             None => Rc::new(move |_, p, tx| next(p, tx)),
         });
@@ -149,8 +152,11 @@ pub(super) fn merge_path_handlers(
             Some(prev) => Rc::new(move |st, inside, tx| {
                 prev(st, inside, tx);
                 let prev_live = std::mem::take(&mut tx.live_only);
+                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
                 next(inside, tx);
+                let next_local = tx.stays_local();
                 tx.live_only &= prev_live;
+                tx.local_only = !tx.live_only && prev_local && next_local;
             }),
             None => Rc::new(move |_, inside, tx| next(inside, tx)),
         });

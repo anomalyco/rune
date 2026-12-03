@@ -676,10 +676,10 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
-        let mut ran_any = false;
+        let mut ran_shared = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
-            ran_any = true;
-            let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
+            let mut one = self.transaction(app);
+            let ok = self.run_guarded_handler(app, &mut one, |this, app, out| match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
                     let picked = this.element_at_within(within.as_deref(), x, y, pick);
                     if let Some(f) = f.take() { f(app.states(), picked, out); this.commit.dirty = true; }
@@ -706,9 +706,14 @@ impl RuntimeCore {
                     if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
                 }
             });
-            if !ok { break; }
+            if !ok {
+                ran_shared = true;
+                break;
+            }
+            if !one.stays_local() { ran_shared = true; }
+            merge(tx, one);
         }
-        if ran_any {
+        if ran_shared {
             app.notify_state_changed();
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.

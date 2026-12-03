@@ -131,12 +131,18 @@ impl RuntimeCore {
             Some(id) => self.trace_event(format_args!("popup-menu:pick:{id}")),
             None => self.trace_event("popup-menu:cancel"),
         }
+        let mut one = self.transaction(app);
+        let field_local = request.field.as_ref().is_some_and(|f| self.path_local_only(f.path()));
         if let (Some(field), Some(id)) = (request.field, picked) {
-            self.field_menu_pick(app, *field, id, out_tx);
+            self.field_menu_pick(app, *field, id, &mut one);
         }
-        (request.on_pick)(app.states(), picked, out_tx);
+        (request.on_pick)(app.states(), picked, &mut one);
+        let local_only = one.stays_local() || field_local;
+        merge(out_tx, one);
         self.commit.dirty = true;
-        app.notify_state_changed();
+        if !local_only {
+            app.notify_state_changed();
+        }
         Ok(())
     }
 

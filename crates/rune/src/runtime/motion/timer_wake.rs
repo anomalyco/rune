@@ -470,12 +470,19 @@ impl RuntimeCore {
         if !has_poll && !has_playground { return patched; }
         let queued = self.frame.queue.len();
         let mut one = self.transaction(app);
+        let mut shared_changed = false;
         let mut changed = if has_poll {
             match self.run_poll_step(app, self.clock, &mut one, false) {
-                Some(changed) => changed,
+                Some(changed) => {
+                    if changed && !one.stays_local() {
+                        shared_changed = true;
+                    }
+                    changed
+                }
                 None => {
                     drop(one);
                     self.commit.dirty = true;
+                    app.notify_state_changed();
                     return true;
                 }
             }
@@ -485,11 +492,15 @@ impl RuntimeCore {
         if has_playground {
             let mut stage = self.transaction(app);
             let clock = self.clock;
-            changed |= self.poll_playground(app, clock, &mut stage);
+            let pg = self.poll_playground(app, clock, &mut stage);
+            if pg && !stage.stays_local() {
+                shared_changed = true;
+            }
+            changed |= pg;
             merge(&mut one, stage);
         }
         self.commit.dirty |= changed;
-        if changed {
+        if shared_changed {
             app.notify_state_changed();
         }
         if changed && !self.live_visible() {

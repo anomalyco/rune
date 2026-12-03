@@ -98,6 +98,9 @@ pub(crate) struct Handlers {
     pub cursor: Option<Cursor>,
     pub press_scale: Option<f32>,
     pub press_offset: Option<[f32; 2]>,
+    /// `El::local_only`: `Some(true)` keeps handlers and edits on this element (and descendants
+    /// without an explicit override) local to the active shared window / web island.
+    pub local_only: Option<bool>,
     /// Debug builds: where the app set the handlers the commit warnings name.
     #[cfg(debug_assertions)]
     pub sites: HandlerSites,
@@ -228,6 +231,7 @@ impl Empty for Handlers {
         cursor: None,
         press_scale: None,
         press_offset: None,
+        local_only: None,
         #[cfg(debug_assertions)]
         sites: HandlerSites { hover: None, hover_change: None, pointer_move: None, pointer_lock: None, layout: None, drawn_layout: None, visible_rows: None },
     };

@@ -22,9 +22,10 @@ impl RuntimeCore {
         let moved = old_path.as_deref() != path.as_deref();
         let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle);
         let mut cb_changed = false;
-        if moved && let Some((dirty, mut cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
+        if moved && let Some((dirty, cb_shared, mut cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
             cb_changed = dirty;
             if dirty { self.commit.dirty = true; }
+            if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
         }
         (changed, cb_changed)
@@ -39,33 +40,42 @@ impl RuntimeCore {
 
     /// Delivers `El::on_focus_change` and `El::on_focus_within_change` for a transition from
     /// `old_path` to the current `self.kbd.focus.path()`, leaves before enters, innermost first.
-    pub(super) fn notify_focus_change(&mut self, app: &mut dyn AppDriver, old_path: Option<&str>, old_nodes: Option<&[Node]>) -> Option<(bool, Tx)> {
+    /// Returns `(local_dirty, shared_dirty, merged_tx)`.
+    pub(super) fn notify_focus_change(&mut self, app: &mut dyn AppDriver, old_path: Option<&str>, old_nodes: Option<&[Node]>) -> Option<(bool, bool, Tx)> {
         let new_path = self.kbd.focus.owned();
         let new_ref = new_path.as_deref();
-        let calls: Vec<(crate::el::WindowFocusFn, bool)> = {
-            let find = |path: &str, within: bool, allow_old: bool| -> Option<crate::el::WindowFocusFn> {
-                let pick = |n: &Node| {
-                    let h = n.handlers.get()?;
-                    if within { h.on_focus_within_change.clone() } else { h.on_focus_change.clone() }
+        let calls: Vec<(crate::el::WindowFocusFn, bool, bool)> = {
+            let find = |path: &str, within: bool, allow_old: bool| -> Option<(crate::el::WindowFocusFn, bool)> {
+                let pick = |nodes: &[Node], idx: usize| {
+                    let h = nodes[idx].handlers.get()?;
+                    let f = if within { h.on_focus_within_change.clone() } else { h.on_focus_change.clone() }?;
+                    Some((f, super::super::action::nodes_local_only(nodes, idx)))
                 };
                 self.tree.nodes.iter().enumerate()
                     .find(|&(i, n)| n.path == path && (allow_old || old_nodes.is_some() || !self.subtree_exiting(i)))
-                    .and_then(|(_, n)| pick(n))
-                    .or_else(|| allow_old.then(|| old_nodes?.iter().find(|n| !n.is_moved_stub() && n.path == path).and_then(pick)).flatten())
+                    .and_then(|(i, _)| pick(&self.tree.nodes, i))
+                    .or_else(|| {
+                        allow_old.then(|| {
+                            let old = old_nodes?;
+                            old.iter().enumerate()
+                                .find(|(_, n)| !n.is_moved_stub() && n.path == path)
+                                .and_then(|(i, _)| pick(old, i))
+                        }).flatten()
+                    })
             };
             let mut out = Vec::new();
             if let Some(old) = old_path {
-                if let Some(f) = find(old, false, true) { out.push((f, false)); }
+                if let Some((f, local)) = find(old, false, true) { out.push((f, false, local)); }
                 for anc in ancestor_paths(old) {
                     if new_ref.is_some_and(|n| path_holds(anc, n)) { break; }
-                    if let Some(f) = find(anc, true, true) { out.push((f, false)); }
+                    if let Some((f, local)) = find(anc, true, true) { out.push((f, false, local)); }
                 }
             }
             if let Some(new) = new_ref {
-                if let Some(f) = find(new, false, false) { out.push((f, true)); }
+                if let Some((f, local)) = find(new, false, false) { out.push((f, true, local)); }
                 for anc in ancestor_paths(new) {
                     if old_path.is_some_and(|o| path_holds(anc, o)) { break; }
-                    if let Some(f) = find(anc, true, false) { out.push((f, true)); }
+                    if let Some((f, local)) = find(anc, true, false) { out.push((f, true, local)); }
                 }
             }
             out
@@ -73,9 +83,11 @@ impl RuntimeCore {
         if calls.is_empty() { return None; }
         let mut out = Tx::default();
         let mut dirty = false;
-        for (f, focused) in calls {
+        let mut shared_dirty = false;
+        for (f, focused, node_local) in calls {
             let mut one = self.transaction(app);
             f(app.states(), focused, &mut one);
+            if node_local { one.local_only = true; }
             if std::mem::take(&mut one.live_only) {
                 one.commit = Commit::Animate;
                 one.motion = None;
@@ -83,10 +95,11 @@ impl RuntimeCore {
                 one.color_motion = None;
             } else {
                 dirty = true;
+                if !one.local_only { shared_dirty = true; }
             }
             merge(&mut out, one);
         }
-        Some((dirty, out))
+        Some((dirty, shared_dirty, out))
     }
 
     pub(super) fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass) -> bool {
@@ -97,7 +110,10 @@ impl RuntimeCore {
         // method let through, a click on another control, `Tx::focus`).
         if moved && self.focused_input().is_some() && self.composing(app) {
             let mut tx = self.transaction(app);
-            self.finish_field_composition(app, &mut tx);
+            let finished = self.finish_field_composition(app, &mut tx);
+            if finished && !tx.stays_local() {
+                app.notify_state_changed();
+            }
             self.latch_requests(app, &mut tx);
             merge(&mut self.frame.pending, tx);
         }
@@ -111,7 +127,14 @@ impl RuntimeCore {
         {
             self.clear_text_selection();
         }
-        let mut changed = moved && self.physical_focus_lost(app);
+        let mut changed = false;
+        if moved {
+            let (phys_changed, phys_shared) = self.physical_focus_lost_shared(app);
+            changed = phys_changed;
+            if phys_shared {
+                app.notify_state_changed();
+            }
+        }
         let prev = self.kbd.focus.path();
         let next = path.as_deref();
         if sync_all { self.kbd.synced_inputs_gen = self.kbd.synced_inputs_gen.wrapping_add(1); }

@@ -142,7 +142,7 @@ impl RuntimeCore {
             if reports.is_empty() { break; }
             let mut changed = false;
             for (path, range) in reports {
-                changed |= self.run_action(app, Action::VisibleRows(path, range), &mut scratch_tx);
+                changed |= self.run_action(app, Action::VisibleRows(path, range), &mut scratch_tx).ran;
             }
             if !changed || !self.layout_feedback_open() { break; }
             self.count_layout_echo(true, false);

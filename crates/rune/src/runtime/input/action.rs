@@ -7,7 +7,7 @@ mod queue;
 #[cfg(debug_assertions)]
 pub(in crate::runtime) use queue::action_path;
 pub(crate) use queue::merge;
-pub(in crate::runtime) use queue::{ActionQueue, Queued, live_only_handler, order_drag_ends};
+pub(in crate::runtime) use queue::{ActionQueue, ActionResult, Queued, live_only_handler, nodes_local_only, order_drag_ends};
 #[cfg(debug_assertions)]
 use queue::{handler_name, stall_path};
 
@@ -132,15 +132,15 @@ pub(in crate::runtime) struct WheelRepost {
 
 impl RuntimeCore {
     /// Runs `action`'s handlers; debug builds warn when they block the main thread.
-    pub(in crate::runtime) fn run_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn run_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
         #[cfg(debug_assertions)]
         let (name, path, at) = (handler_name(&action), stall_path(&action).map(str::to_owned), self.handler_location(&action));
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
-        let ran = self.dispatch_action(app, action, tx);
-        if ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
+        let res = self.dispatch_action(app, action, tx);
+        if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
         #[cfg(debug_assertions)]
-        if ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
+        if res.ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
         #[cfg(debug_assertions)]
         stall.end(|| match path {
             Some(path) => (crate::tooling::perf_warn::handler_site(name, &path), format!("`{name}` on {path:?}")),
@@ -148,7 +148,7 @@ impl RuntimeCore {
         });
         #[cfg(not(debug_assertions))]
         stall.end(|| unreachable!());
-        ran
+        res
     }
 
     /// Where the app set the handler `action` runs, for the commit warnings.
@@ -167,7 +167,7 @@ impl RuntimeCore {
         }
     }
 
-    fn dispatch_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> bool {
+    fn dispatch_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
         // A caret key or a press reads the field's layout where it lands: a long paste's
         // paragraphs still waiting there are shaped first. Typing at the caret needs none.
         if !self.paint.text_rows.is_empty() && reads_text_layout(&action) { self.fill_text_near(); }
@@ -180,6 +180,7 @@ impl RuntimeCore {
         });
         #[cfg(not(debug_assertions))]
         let live_label = live_only_handler(&action);
+        let element_local = self.action_local_only(&action);
         let is_physical = matches!(action, Action::Physical(..));
         let ran = if self.panic_recovery_enabled() {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -189,16 +190,20 @@ impl RuntimeCore {
                 Err(payload) => {
                     drop(one);
                     self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
-                    return true;
+                    return ActionResult { ran: true, shared: true };
                 }
             }
         } else {
             self.dispatch_action_inner(app, action, &mut one)
         };
         let live_only = std::mem::take(&mut one.live_only);
+        let local_only = std::mem::take(&mut one.local_only) || element_local;
         if is_physical {
             merge(tx, one);
-            return if ran && live_only { self.skip_view("a key handler") } else { ran };
+            if ran && live_only {
+                return ActionResult { ran: self.skip_view("a key handler"), shared: false };
+            }
+            return ActionResult { ran, shared: ran && !local_only };
         }
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
@@ -209,9 +214,9 @@ impl RuntimeCore {
         }
         merge(tx, one);
         if ran && live_only && let Some(label) = live_label {
-            return self.skip_view(label);
+            return ActionResult { ran: self.skip_view(label), shared: false };
         }
-        ran
+        ActionResult { ran, shared: ran && !local_only }
     }
 
     fn dispatch_action_inner(&mut self, app: &mut dyn AppDriver, action: Action, one: &mut Tx) -> bool {
@@ -230,6 +235,7 @@ impl RuntimeCore {
             }
             Action::FocusControl(path) => {
                 self.set_focus(app, Some(path), false);
+                one.local_only = true;
                 true
             }
             Action::HoverFocus(path) => match path {
@@ -237,11 +243,13 @@ impl RuntimeCore {
                     self.set_focus(app, Some(path), false);
                     self.kbd.focus.step(focus_machine::FocusEvent::Hover(true));
                     one.commit = one.commit.instant();
+                    one.local_only = true;
                     true
                 }
                 None => {
                     let lit = self.kbd.focus.hovered();
                     self.kbd.focus.step(focus_machine::FocusEvent::Hover(false));
+                    one.local_only = true;
                     lit
                 }
             },
@@ -526,6 +534,7 @@ impl RuntimeCore {
             Action::Blur => {
                 if self.kbd.focus.path().is_none() { return false; }
                 self.set_focus(app, None, self.kbd.focus.keyboard());
+                one.local_only = true;
                 true
             }
             Action::A11y(path, act) => self.run_a11y(app, path, act, one),

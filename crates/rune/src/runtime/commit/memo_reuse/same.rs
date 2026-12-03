@@ -322,6 +322,7 @@ fn same_handlers(
         cursor,
         press_scale,
         press_offset,
+        local_only,
         #[cfg(debug_assertions)]
         sites: _,
     } = &**b;
@@ -405,6 +406,7 @@ fn same_handlers(
         && a.cursor == *cursor
         && a.press_scale == *press_scale
         && a.press_offset == *press_offset
+        && a.local_only == *local_only
 }
 
 /// Exhaustively checks that `el` has not been mutated by builders after `Built::placeholder`
