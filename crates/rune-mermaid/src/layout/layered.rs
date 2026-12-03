@@ -25,6 +25,9 @@ pub struct Graph {
     pub clusters: Vec<GCluster>,
     /// Each node's name, which a build of a diagram streaming in knows it by (empty: by index).
     pub ids: Vec<String>,
+    /// Whether the layout's cross-rank axis is vertical on screen (`LR`/`RL`), where single ports
+    /// stay centred instead of sliding across the node face.
+    pub across: bool,
 }
 
 pub struct GEdge {
@@ -343,8 +346,9 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     // twice as far along the ranks as across them, so it leaves nodes and subgraph borders
     // steeply instead of squeezed.
     let drawn = |v: usize| matches!(nodes[v].kind, Kind::Real(_) | Kind::Dummy(_, true));
-    // How far a port can slide toward the other end: a node's ports spread across its middle.
-    let slide = |v: usize| if matches!(nodes[v].kind, Kind::Real(_)) { nodes[v].size[0] / 4.0 } else { 0.0 };
+    // How far a port can slide toward the other end: across top/bottom faces in vertical layouts,
+    // none on left/right faces where single ports stay vertically centred.
+    let slide = |v: usize| if !g.across && matches!(nodes[v].kind, Kind::Real(_)) { nodes[v].size[0] / 4.0 } else { 0.0 };
     let base = y.clone();
     let mut grown = 0.0;
     for r in 1..ranks {
