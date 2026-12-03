@@ -36,6 +36,9 @@ pub(in crate::window) mod window_script;
 #[cfg(test)]
 #[path = "host/frame_move_tests.rs"]
 mod frame_move_tests;
+#[cfg(test)]
+#[path = "host/park_gpu_tests.rs"]
+mod park_gpu_tests;
 
 pub(in crate::window) use app::{CompositorFrame, WindowApp};
 use init::{HostInit, HostWaker};
@@ -158,6 +161,10 @@ pub(in crate::window) struct Host {
     pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
     pub(in crate::window) win: Option<Win>,
     pub(in crate::window) gpu: Option<(Arc<Gpu>, Renderer)>,
+    /// Parked `(Arc<Gpu>, Renderer)` kept across `release_gpu_when_closed` while a live sibling
+    /// still owns the shared `Gpu`, avoiding D3D12 PSO recompilation and handle churn on reopen.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub(in crate::window) parked_gpu: Option<(Arc<Gpu>, Renderer)>,
     pub(in crate::window) initial_gpu: Option<Arc<Gpu>>,
     pub(in crate::window) gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     /// A window has shown before: the next one opens settled.
@@ -259,6 +266,43 @@ impl Host {
     pub(in crate::window) fn publish(&self) {
         let visible = self.life.shown() && self.win.is_some();
         self.shared.set_visible(visible);
+    }
+
+    /// Whether this host currently holds a parked `(Arc<Gpu>, Renderer)` ready for reopen.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub(in crate::window) fn has_parked_gpu(&self) -> bool {
+        self.parked_gpu.is_some()
+    }
+
+    /// Whether `self.gpu_pool` currently upgrades to the same live `Gpu` instance.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub(in crate::window) fn gpu_pool_matches(&self, gpu: &Arc<Gpu>) -> bool {
+        self.gpu_pool
+            .borrow()
+            .upgrade()
+            .is_some_and(|pooled| !pooled.is_lost() && Arc::ptr_eq(&pooled, gpu))
+    }
+
+    /// Drops `self.parked_gpu` if the device is lost, the host is terminal-latched, `gpu_pool`
+    /// rotated or cleared, or no live sibling still holds the shared `Gpu`.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub(in crate::window) fn evict_stale_parked_gpu(&mut self) {
+        let stale = self.parked_gpu.as_ref().is_some_and(|(gpu, _)| {
+            gpu.is_lost()
+                || self.gpu_loss_failed()
+                || Arc::strong_count(gpu) <= 1
+                || !self.gpu_pool_matches(gpu)
+        });
+        if stale {
+            self.parked_gpu = None;
+        }
+    }
+
+    /// Takes a valid parked `(Arc<Gpu>, Renderer)` for instant reuse on reopen, dropping it if stale.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub(in crate::window::host) fn take_valid_parked_gpu(&mut self) -> Option<(Arc<Gpu>, Renderer)> {
+        self.evict_stale_parked_gpu();
+        self.parked_gpu.take()
     }
 }
 

@@ -211,6 +211,25 @@ impl AnyHost for Host {
     fn app_drag_last_outside_screen(&self) -> Option<(i32, i32)> { self.host_app_drag_last_outside_screen() }
     fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.host_deliver_cross_window_app_drag(sx, sy, release) }
     fn wake_if_app_drag_pending(&mut self) { self.host_wake_if_app_drag_pending() }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn parked_gpu_info(&self) -> Option<crate::window::ParkedGpuInfo> {
+        self.parked_gpu.as_ref().map(|(gpu, _)| crate::window::ParkedGpuInfo {
+            gpu_id: std::sync::Arc::as_ptr(gpu) as usize,
+            strong_count: std::sync::Arc::strong_count(gpu),
+            invalid: gpu.is_lost() || self.gpu_loss_failed(),
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn drop_parked_gpu(&mut self) {
+        if let Some((gpu, renderer)) = self.parked_gpu.take() {
+            drop(renderer);
+            if !gpu.is_lost() && std::sync::Arc::strong_count(&gpu) > 1 {
+                self.retire.retire_now(&gpu, crate::time::now());
+            } else {
+                self.retire.clear();
+            }
+        }
+    }
 }
 
 /// Whether a host's turn is inside its app's turn scope now.

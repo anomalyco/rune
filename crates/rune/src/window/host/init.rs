@@ -557,7 +557,10 @@ impl Host {
             file_dialog,
             app,
             win: None,
-            gpu: None, initial_gpu, gpu_pool,
+            gpu: None,
+            #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+            parked_gpu: None,
+            initial_gpu, gpu_pool,
             shown: false,
             startup_error: None,
             started: false,

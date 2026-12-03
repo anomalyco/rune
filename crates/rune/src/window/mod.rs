@@ -224,6 +224,8 @@ pub(in crate::window) use startup::{Windows, start_all};
 pub(crate) use startup::{Start, start, start_shared};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};
 
 #[cfg(test)]

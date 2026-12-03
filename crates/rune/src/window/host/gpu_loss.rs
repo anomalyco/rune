@@ -170,6 +170,10 @@ impl Host {
         }
         self.reset_frame_presented();
         self.gpu = None;
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        {
+            self.parked_gpu = None;
+        }
         self.retire.clear();
         self.app.release_compositor_gpu();
         #[cfg(any(test, target_os = "macos"))]

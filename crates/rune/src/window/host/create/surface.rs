@@ -42,8 +42,17 @@ impl Host {
         }
         drop(w.surface.take());
         self.frame_presented.reset();
-        self.gpu = None;
+        let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+            drop(renderer);
+            gpu
+        });
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        {
+            self.parked_gpu = None;
+        }
+        evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
+        drop(old_gpu);
         {
             let rt = self.app.rt_mut();
             rt.text.atlas.invalidate();
@@ -292,7 +301,7 @@ impl Host {
         self.record_live_window_state();
         self.stop_showing();
         self.wind_down();
-        self.release();
+        self.release_dropping_gpu();
         self.idle = true;
         self.shared.set_window_error(Some(reason));
         false
@@ -357,6 +366,26 @@ pub(in crate::window::host) fn set_window_alpha(
     }
     #[cfg(not(target_os = "windows"))]
     let _ = gpu;
+}
+
+/// Clears `gpu_pool` if it still upgrades to the evicted `old_gpu` or to any GPU already marked
+/// lost, without dropping a healthy replacement GPU another window already installed.
+pub(in crate::window) fn evict_stale_gpu_pool(
+    gpu_pool: &std::cell::RefCell<Weak<Gpu>>,
+    old_gpu: Option<&Arc<Gpu>>,
+) -> bool {
+    let should_clear = {
+        let pool = gpu_pool.borrow();
+        match (old_gpu, pool.upgrade()) {
+            (Some(old), Some(pooled)) => Arc::ptr_eq(&pooled, old) || pooled.is_lost(),
+            (None, Some(pooled)) => pooled.is_lost(),
+            (_, None) => false,
+        }
+    };
+    if should_clear {
+        *gpu_pool.borrow_mut() = Weak::default();
+    }
+    should_clear
 }
 
 /// Installs a freshly made device as the window's GPU, attaching the window's terminal latch to it

@@ -97,7 +97,9 @@ impl Host {
         // An externally supplied non-DX12 GPU (e.g. Vulkan on Windows) cannot attach to a
         // DirectComposition visual, so use a plain HWND surface for it.
         #[cfg(target_os = "windows")]
-        let dcomp_eligible = self.initial_gpu.as_ref().or(self.gpu.as_ref().map(|(g, _)| g))
+        let dcomp_eligible = self.initial_gpu.as_ref()
+            .or(self.gpu.as_ref().map(|(g, _)| g))
+            .or(self.parked_gpu.as_ref().map(|(g, _)| g))
             .is_none_or(|g| g.backend() == wgpu::Backend::Dx12);
         #[cfg(target_os = "windows")]
         let dcomp_handover = match if dcomp_eligible {
@@ -159,10 +161,19 @@ impl Host {
         // compositor resources on it before making another (D3D12 keeps a removed device alive per
         // adapter until every resource made on it is dropped).
         if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost()) {
-            self.gpu = None;
+            let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+                drop(renderer);
+                gpu
+            });
+            evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
             self.app.release_compositor_gpu();
+            drop(old_gpu);
         }
-        let (gpu, surface, configured) = match self.gpu.take() {
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        let existing = self.gpu.take().or_else(|| self.take_valid_parked_gpu());
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+        let existing = self.gpu.take();
+        let (gpu, surface, configured) = match existing {
             Some((gpu, renderer)) => {
                 let surface = match make_surface(&gpu.instance) {
                     Ok(surface) => surface,

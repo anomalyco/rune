@@ -50,8 +50,8 @@ pub(in crate::window) use plan::{macos_defers_initial_show, x11_defers_initial_s
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
-#[allow(unused_imports)] // named in `Host::reattach`
-pub(in crate::window) use surface::{ReattachError, install_gpu};
+#[allow(unused_imports)] // named in `Host::reattach` and handover paths
+pub(in crate::window) use surface::{ReattachError, evict_stale_gpu_pool, install_gpu};
 pub(in crate::window::host) use surface::set_window_alpha;
 
 impl Host {
@@ -60,6 +60,8 @@ impl Host {
         if self.poll_gpu_loss() {
             return Err(self.terminal_loss.reason().unwrap_or_else(|| "the GPU device was lost".into()));
         }
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        self.evict_stale_parked_gpu();
         // A released window reopens at the height its content reached while it was gone.
         crate::marks::mark("window.create");
         let built = self.shown && self.build_for_show();

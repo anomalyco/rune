@@ -205,6 +205,24 @@ pub(crate) trait AnyHost {
     /// policy notification.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     fn on_material_policy_changed(&mut self) {}
+    /// Identity and health of a `release_gpu_when_closed` parked `Gpu` held by this host.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn parked_gpu_info(&self) -> Option<ParkedGpuInfo> { None }
+    /// Drops any parked `(Arc<Gpu>, Renderer)` held by this host.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn drop_parked_gpu(&mut self) {}
+}
+
+/// Snapshot of a host's parked `(Arc<Gpu>, Renderer)` slot for multi-window reconciliation.
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParkedGpuInfo {
+    /// Raw pointer identity of the parked `Arc<Gpu>`.
+    pub(crate) gpu_id: usize,
+    /// Current `Arc::strong_count(&gpu)`.
+    pub(crate) strong_count: usize,
+    /// `true` when the parked device is lost or this host's terminal latch has failed.
+    pub(crate) invalid: bool,
 }
 
 /// Coalesces repeated app-wake calls onto one in-flight event-loop wake until the UI thread clears
