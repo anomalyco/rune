@@ -235,10 +235,19 @@ impl<'a> MipSteps<'a> {
         let srgb = &*SRGB;
         // Mip 0 is the source with RGB premultiplied in linear light; an opaque pixel is unchanged.
         let mut top = bytes.to_vec();
+        let dec = &srgb.decode_u16;
         for p in top.as_chunks_mut::<4>().0 {
-            if p[3] == 255 { continue; }
-            let a = p[3] as f32 / 255.0;
-            for c in 0..3 { p[c] = srgb.encode(srgb.decode[p[c] as usize] * a, p[3]); }
+            let a = p[3];
+            if a == 255 { continue; }
+            if a == 0 {
+                *p = [0; 4];
+                continue;
+            }
+            let a32 = u32::from(a);
+            for c in 0..3 {
+                let lin = ((u32::from(dec[p[c] as usize]) * a32 + 127) / 255) as u16;
+                p[c] = srgb.encode_u16(lin, a);
+            }
         }
         Ok(MipSteps { source: bytes, mips: vec![Mip { width, height, pixels: top }], next: Vec::new(), row: 0 })
     }
@@ -258,13 +267,19 @@ impl<'a> MipSteps<'a> {
             let range = self.row..self.row + rows;
             // Mip 1 filters the straight source, so a translucent edge is premultiplied once,
             // not quantized first. Each later mip filters the bytes of the one above it.
-            if self.mips.len() == 1 {
-                downsample_rows(w, h, self.source, range, &mut self.next, |p| {
+            if w.is_multiple_of(2) && h.is_multiple_of(2) {
+                if self.mips.len() == 1 {
+                    downsample_rows_2x2_straight_u16(w, self.source, range, &mut self.next, srgb);
+                } else {
+                    downsample_rows_2x2_premul_u16(w, &last.pixels, range, &mut self.next, srgb);
+                }
+            } else if self.mips.len() == 1 {
+                downsample_rows_odd(w, h, self.source, range, &mut self.next, srgb, |p| {
                     let a = p[3] as f32 / 255.0;
                     [srgb.decode[p[0] as usize] * a, srgb.decode[p[1] as usize] * a, srgb.decode[p[2] as usize] * a, a]
                 });
             } else {
-                downsample_rows(w, h, &last.pixels, range, &mut self.next, |p| {
+                downsample_rows_odd(w, h, &last.pixels, range, &mut self.next, srgb, |p| {
                     [srgb.decode[p[0] as usize], srgb.decode[p[1] as usize], srgb.decode[p[2] as usize], p[3] as f32 / 255.0]
                 });
             }
@@ -280,30 +295,138 @@ impl<'a> MipSteps<'a> {
     pub(super) fn finish(self) -> Decoded { Decoded { mips: self.mips, motion: None, intrinsic: None } }
 }
 
-/// Rows `rows` of `w`×`h` RGBA8 `src` halved by area, appended to `out`, summing `linear`
-/// (premultiplied linear RGBA) of each source pixel. Area resampling includes the last
-/// row/column of odd-sized sources.
-fn downsample_rows(w: u32, h: u32, src: &[u8], rows: std::ops::Range<u32>, out: &mut Vec<u8>, linear: impl Fn(&[u8; 4]) -> [f32; 4]) {
+/// Pure-integer `u16` linear-light 2×2 box halving for straight-alpha sRGB RGBA8 (`mip 0 → mip 1`),
+/// premultiplying each pixel once before averaging so translucent edges keep full precision.
+fn downsample_rows_2x2_straight_u16(
+    w: u32,
+    src: &[u8],
+    rows: std::ops::Range<u32>,
+    out: &mut Vec<u8>,
+    srgb: &Srgb,
+) {
+    let src = src.as_chunks::<4>().0;
+    let w = w as usize;
+    let nw = w / 2;
+    let dec = &srgb.decode_u16;
+    let row_count = (rows.end - rows.start) as usize;
+    let start = out.len();
+    out.resize(start + row_count * nw * 4, 0);
+    let dst_rows = out[start..].as_chunks_mut::<4>().0.chunks_exact_mut(nw);
+    for (y, dst_row) in (rows.start as usize..rows.end as usize).zip(dst_rows) {
+        let row0 = &src[2 * y * w..(2 * y + 1) * w];
+        let row1 = &src[(2 * y + 1) * w..(2 * y + 2) * w];
+        for ((&[p0, p1], &[p2, p3]), dst) in row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0).zip(dst_row) {
+            if (p0[3] & p1[3] & p2[3] & p3[3]) == 255 {
+                let r = ((u32::from(dec[p0[0] as usize])
+                    + u32::from(dec[p1[0] as usize])
+                    + u32::from(dec[p2[0] as usize])
+                    + u32::from(dec[p3[0] as usize])
+                    + 2) >> 2) as u16;
+                let g = ((u32::from(dec[p0[1] as usize])
+                    + u32::from(dec[p1[1] as usize])
+                    + u32::from(dec[p2[1] as usize])
+                    + u32::from(dec[p3[1] as usize])
+                    + 2) >> 2) as u16;
+                let b = ((u32::from(dec[p0[2] as usize])
+                    + u32::from(dec[p1[2] as usize])
+                    + u32::from(dec[p2[2] as usize])
+                    + u32::from(dec[p3[2] as usize])
+                    + 2) >> 2) as u16;
+                *dst = [
+                    srgb.encode_u16_opaque(r),
+                    srgb.encode_u16_opaque(g),
+                    srgb.encode_u16_opaque(b),
+                    255,
+                ];
+                continue;
+            }
+            let a0 = u32::from(p0[3]);
+            let a1 = u32::from(p1[3]);
+            let a2 = u32::from(p2[3]);
+            let a3 = u32::from(p3[3]);
+            let a = ((a0 + a1 + a2 + a3 + 2) >> 2) as u8;
+            if a == 0 {
+                continue;
+            }
+            let r = ((u32::from(dec[p0[0] as usize]) * a0
+                + u32::from(dec[p1[0] as usize]) * a1
+                + u32::from(dec[p2[0] as usize]) * a2
+                + u32::from(dec[p3[0] as usize]) * a3
+                + 510) / 1020) as u16;
+            let g = ((u32::from(dec[p0[1] as usize]) * a0
+                + u32::from(dec[p1[1] as usize]) * a1
+                + u32::from(dec[p2[1] as usize]) * a2
+                + u32::from(dec[p3[1] as usize]) * a3
+                + 510) / 1020) as u16;
+            let b = ((u32::from(dec[p0[2] as usize]) * a0
+                + u32::from(dec[p1[2] as usize]) * a1
+                + u32::from(dec[p2[2] as usize]) * a2
+                + u32::from(dec[p3[2] as usize]) * a3
+                + 510) / 1020) as u16;
+            *dst = [srgb.encode_u16(r, a), srgb.encode_u16(g, a), srgb.encode_u16(b, a), a];
+        }
+    }
+}
+
+/// Pure-integer `u16` linear-light 2×2 box halving for already-premultiplied sRGB RGBA8
+/// (`mip k → mip k+1` for `k ≥ 1`).
+fn downsample_rows_2x2_premul_u16(
+    w: u32,
+    src: &[u8],
+    rows: std::ops::Range<u32>,
+    out: &mut Vec<u8>,
+    srgb: &Srgb,
+) {
+    let src = src.as_chunks::<4>().0;
+    let w = w as usize;
+    let nw = w / 2;
+    let dec = &srgb.decode_u16;
+    let row_count = (rows.end - rows.start) as usize;
+    let start = out.len();
+    out.resize(start + row_count * nw * 4, 0);
+    let dst_rows = out[start..].as_chunks_mut::<4>().0.chunks_exact_mut(nw);
+    for (y, dst_row) in (rows.start as usize..rows.end as usize).zip(dst_rows) {
+        let row0 = &src[2 * y * w..(2 * y + 1) * w];
+        let row1 = &src[(2 * y + 1) * w..(2 * y + 2) * w];
+        for ((&[p0, p1], &[p2, p3]), dst) in row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0).zip(dst_row) {
+            let sum_a = u32::from(p0[3]) + u32::from(p1[3]) + u32::from(p2[3]) + u32::from(p3[3]);
+            let a = ((sum_a + 2) >> 2) as u8;
+            if a == 0 {
+                continue;
+            }
+            let r = ((u32::from(dec[p0[0] as usize])
+                + u32::from(dec[p1[0] as usize])
+                + u32::from(dec[p2[0] as usize])
+                + u32::from(dec[p3[0] as usize])
+                + 2) >> 2) as u16;
+            let g = ((u32::from(dec[p0[1] as usize])
+                + u32::from(dec[p1[1] as usize])
+                + u32::from(dec[p2[1] as usize])
+                + u32::from(dec[p3[1] as usize])
+                + 2) >> 2) as u16;
+            let b = ((u32::from(dec[p0[2] as usize])
+                + u32::from(dec[p1[2] as usize])
+                + u32::from(dec[p2[2] as usize])
+                + u32::from(dec[p3[2] as usize])
+                + 2) >> 2) as u16;
+            *dst = [srgb.encode_u16(r, a), srgb.encode_u16(g, a), srgb.encode_u16(b, a), a];
+        }
+    }
+}
+
+/// Rows `rows` of odd-sized `w`×`h` RGBA8 `src` halved by area, appended to `out`, summing `linear`
+/// (premultiplied linear RGBA) of each source pixel so the last odd row/column is included.
+fn downsample_rows_odd(
+    w: u32,
+    h: u32,
+    src: &[u8],
+    rows: std::ops::Range<u32>,
+    out: &mut Vec<u8>,
+    srgb: &Srgb,
+    linear: impl Fn(&[u8; 4]) -> [f32; 4],
+) {
     let src = src.as_chunks::<4>().0;
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut emit = |sum: [f32; 4], area: f32| {
-        let [r, g, b, a] = sum.map(|v| v / area);
-        let a = byte(a);
-        out.extend_from_slice(&[SRGB.encode(r, a), SRGB.encode(g, a), SRGB.encode(b, a), a]);
-    };
-    if w.is_multiple_of(2) && h.is_multiple_of(2) {
-        // Each target pixel is exactly a 2×2 block.
-        let w = w as usize;
-        for y in rows.start as usize..rows.end as usize { for x in 0..nw as usize {
-            let i = 2 * y * w + 2 * x;
-            let mut sum = [0.0; 4];
-            for p in [i, i + 1, i + w, i + w + 1].map(|i| linear(&src[i])) {
-                for c in 0..4 { sum[c] += p[c]; }
-            }
-            emit(sum, 4.0);
-        }}
-        return;
-    }
     for y in rows { for x in 0..nw {
         let (x0, x1) = (x as f32 * w as f32 / nw as f32, (x + 1) as f32 * w as f32 / nw as f32);
         let (y0, y1) = (y as f32 * h as f32 / nh as f32, (y + 1) as f32 * h as f32 / nh as f32);
@@ -316,7 +439,10 @@ fn downsample_rows(w: u32, h: u32, src: &[u8], rows: std::ops::Range<u32>, out: 
                 for c in 0..4 { sum[c] += p[c] * weight; }
             }
         }
-        emit(sum, (x1 - x0) * (y1 - y0));
+        let area = (x1 - x0) * (y1 - y0);
+        let [r, g, b, a] = sum.map(|v| v / area);
+        let a = byte(a);
+        out.extend_from_slice(&[srgb.encode(r, a), srgb.encode(g, a), srgb.encode(b, a), a]);
     }}
 }
 /// Mip 0's linear-premultiplied bytes back to straight-alpha sRGB RGBA8, undoing
@@ -340,24 +466,54 @@ pub(super) fn straight_rgba(pixels: &[u8]) -> Vec<u8> {
 
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }
 
+#[cfg(test)]
+pub(super) fn srgb_encode_u16(v: u16, a: u8) -> u8 { SRGB.encode_u16(v, a) }
+
+#[cfg(test)]
+pub(super) fn srgb_decode_u16(b: u8) -> u16 { SRGB.decode_u16[b as usize] }
+
 /// sRGB transfer tables, so mip generation runs no `powf` per pixel.
 struct Srgb {
-    /// Linear light of each sRGB byte.
+    /// Linear light of each sRGB byte in `[0.0, 1.0]`.
     decode: [f32; 256],
     /// `up[k]`: the linear value at and above which the sRGB encoding rounds past byte `k`.
     up: [f32; 256],
     /// The byte at the low edge of each 1/`STEPS` of linear light. The curve's steepest
     /// slope (12.92) crosses under one byte per step, so one `up` comparison finishes it.
     coarse: [u8; STEPS + 1],
+    /// Linear light of each sRGB byte quantized to `0..=65535`.
+    decode_u16: [u16; 256],
+    /// `up_u16[k]`: the smallest `u16` linear value whose sRGB encoding rounds past byte `k`.
+    up_u16: [u16; 256],
+    /// The byte at the low edge of each 16-wide `u16` bin `(v >> 4)`, capped at 254 so
+    /// `b + u8::from(v >= up_u16[b])` reaches 255 without overflowing `u8`.
+    coarse_u16: [u8; STEPS],
 }
 const STEPS: usize = 4096;
 static SRGB: std::sync::LazyLock<Srgb> = std::sync::LazyLock::new(|| {
+    let decode: [f32; 256] = std::array::from_fn(|i| rune_core::color::srgb_decode(i as f32 / 255.0));
     let mut up: [f32; 256] = std::array::from_fn(|k| rune_core::color::srgb_decode((k as f32 + 0.5) / 255.0));
     up[255] = f32::INFINITY;
+    let decode_u16: [u16; 256] = std::array::from_fn(|i| (decode[i] * 65535.0).round() as u16);
+    let mut up_u16 = [u16::MAX; 256];
+    for k in 0..255usize {
+        let mut t = (up[k] * 65535.0).floor().clamp(0.0, 65535.0) as u32;
+        while t < 65535 && byte(rune_core::color::srgb_encode(t as f32 / 65535.0)) <= k as u8 {
+            t += 1;
+        }
+        up_u16[k] = t as u16;
+    }
+    let coarse_u16: [u8; STEPS] = std::array::from_fn(|bin| {
+        let low = (bin as u16) << 4;
+        (up_u16.partition_point(|&t| t <= low) as u8).min(254)
+    });
     Srgb {
-        decode: std::array::from_fn(|i| rune_core::color::srgb_decode(i as f32 / 255.0)),
         coarse: std::array::from_fn(|i| up.partition_point(|&t| t <= i as f32 / STEPS as f32) as u8),
+        decode,
         up,
+        decode_u16,
+        up_u16,
+        coarse_u16,
     }
 });
 impl Srgb {
@@ -367,5 +523,19 @@ impl Srgb {
         let v = v.clamp(0.0, a as f32 / 255.0);
         let b = self.coarse[(v * STEPS as f32) as usize];
         b + u8::from(v >= self.up[b as usize])
+    }
+
+    /// The sRGB byte of opaque linear `v` (`0..=65535`), using pure integer bit-shift + LUT.
+    #[inline(always)]
+    fn encode_u16_opaque(&self, v: u16) -> u8 {
+        let b = self.coarse_u16[(v >> 4) as usize];
+        b + u8::from(v >= self.up_u16[b as usize])
+    }
+
+    /// The sRGB byte of premultiplied linear `v` (`0..=65535`), capped by its quantized alpha `a`
+    /// (`a * 257` maps `0..=255` onto `0..=65535` identically to `a / 255.0`).
+    #[inline(always)]
+    fn encode_u16(&self, v: u16, a: u8) -> u8 {
+        self.encode_u16_opaque(v.min(u16::from(a) * 257))
     }
 }
