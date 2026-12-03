@@ -93,6 +93,28 @@ impl El {
         }
         self
     }
+    /// Whether right-clicking (or pressing the context-menu key on) an inline [`Link`] span with
+    /// a real address opens Rune's default Open Link / Copy Link context menu (`true` by default).
+    ///
+    /// The default menu appears only for non-redacted `role("link")` spans that carry an explicit
+    /// [`Link::href`] or an `id` passing `open_url::check` (`http:`, `https:`, `mailto:`), and
+    /// yields to [`El::on_link_secondary`](crate::El::on_link_secondary) and any element or
+    /// ancestor [`El::on_secondary_press`](crate::El::on_secondary_press). Pass `false` to opt out
+    /// while keeping plain selectable-text Copy.
+    ///
+    /// ```
+    /// use rune::{Link, text};
+    ///
+    /// let _plain = text("See https://example.com")
+    ///     .link(Link::new(4..23, "https://example.com"))
+    ///     .link_menu(false);
+    /// ```
+    pub fn link_menu(mut self, on: bool) -> Self {
+        if let Some(t) = &mut self.text {
+            t.flags.set(crate::el::text_spec::TextFlags::NO_LINK_MENU, !on);
+        }
+        self
+    }
     /// Mark this text field's misspelled words, as a browser's `spellcheck` does: the platform's
     /// checker (Windows' spell checking API, AppKit's `NSSpellChecker` on macOS, installed system
     /// Hunspell dictionaries on Linux or fetched Hunspell dictionaries on the web when the

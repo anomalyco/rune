@@ -1,0 +1,170 @@
+//! Hidden and covered host wakes, pre-show sizing builds, and post-layout scene setup.
+use super::*;
+
+impl RuntimeCore {
+    /// A hidden or windowless host's due timer.
+    pub(crate) fn hidden_timer_frame(&mut self, app: &mut dyn AppDriver) {
+        self.frame(app, 0.0);
+    }
+
+    /// Builds what changed while a window that fits its content was hidden, before the host
+    /// shows it, so the content's height (`window_frame`, a jump) is known before the window
+    /// is ordered in and its first drawable taken. Lands every track, as showing does.
+    /// Returns whether it built; the first frame then has nothing left to build.
+    pub(crate) fn build_for_show(&mut self, app: &mut dyn AppDriver) -> bool {
+        if !self.host.content_sizing.fits_any() || self.commit.commits == 0 || !self.stale() { return false; }
+        self.settle_reveal();
+        self.hidden_timer_frame(app);
+        true
+    }
+
+    /// A hidden or covered host's due timer or wake. `poll` and due timers run now; the view
+    /// and layout wait, dirty, for the frame that shows the host. Queued input and drag ends—
+    /// whether already waiting at entry or queued by `poll` (such as `Tx::send_key`,
+    /// `Play::press`, or a paste)—take a zero-dt frame without drawing (`hidden_timer_frame`)
+    /// so their handlers hear them in this same wake with the poll's clock, then drain chained
+    /// input through [`drain::drain_turn`]. Returns whether the last drawn frame went out of date.
+    pub(crate) fn hidden_wake(&mut self, app: &mut dyn AppDriver) -> bool {
+        let commits = self.stats.commits;
+        let mut poll_stale = false;
+        let wake_clock = if self.has_pending_input() || self.drag_ends_pending() {
+            self.hidden_timer_frame(app);
+            self.polled_at()
+        } else {
+            let (stale, pending) = self.poll_hidden_or_arm_follow_up(app);
+            poll_stale = stale;
+            if !pending {
+                return poll_stale;
+            }
+            let polled = self.clock;
+            self.hidden_timer_frame(app);
+            polled
+        };
+        self.drain_hidden_input(app, wake_clock);
+        poll_stale || self.stats.commits != commits
+    }
+
+    /// Drains chained user input, drag ends, or held file steps left queued after a non-drawable
+    /// frame through [`drain::drain_turn`], preserving `wake_clock` without re-polling. When
+    /// [`drain::MAX_POLL_ROUNDS`] is hit with work still waiting, schedules a continuation wake
+    /// (paced by `TIMER_FRAME` on the host) instead of spinning.
+    pub(crate) fn drain_hidden_input(&mut self, app: &mut dyn AppDriver, wake_clock: f64) {
+        if self.frame.poll_capped() {
+            return;
+        }
+        let outcome = drain::drain_turn(
+            self,
+            |rt| !rt.frame.poll_capped() && rt.hidden_follow_up_waiting(),
+            |rt, _| {
+                rt.frame.set_follow_up_poll(wake_clock);
+                rt.hidden_timer_frame(app);
+            },
+        );
+        if outcome.capped {
+            self.schedule_wakes_from(wake_clock, [std::time::Duration::ZERO]);
+        }
+    }
+
+    #[inline]
+    fn hidden_follow_up_waiting(&self) -> bool {
+        self.has_input_waiting() || self.drag_ends_pending() || self.files_held()
+    }
+
+    /// [`Runtime::hidden_wake`] for a shown window that can't draw (covered, minimised, on a
+    /// locked or sleeping display). Like Chrome Blink's occluded lifecycle, ordinary updates do
+    /// not rebuild the view while covered even with an assistive client attached; the tree
+    /// catches up in one frame when the window uncovers. Three exceptions still build at once,
+    /// without drawing or motion: an assistive client's own action (handled by `hidden_wake`
+    /// via pending input), the window's first activation when out of date, and a programmatic
+    /// focus request (`Tx::focus`, `Tx::focus_when_shown`, `Tx::return_focus`, `Tx::blur`).
+    /// Returns what `hidden_wake` does.
+    pub(crate) fn covered_wake(&mut self, app: &mut dyn AppDriver) -> bool {
+        let stale = self.hidden_wake(app);
+        if self.host.a11y.is_some()
+            && (self.a11y_activation_build_pending() || self.has_focus_request())
+            && (self.needs_commit() || self.commit.commits == 0)
+        {
+            let wake_clock = self.polled_at();
+            self.frame.set_follow_up_poll(wake_clock);
+            self.hidden_timer_frame(app);
+            self.drain_hidden_input(app, wake_clock);
+        }
+        stale
+    }
+
+    /// Whether the app has a latched or pending programmatic focus request.
+    fn has_focus_request(&self) -> bool {
+        self.kbd.focus_request.is_some()
+            || self.frame.pending.cold().is_some_and(|cold| cold.focus_to.is_some())
+            || self.frame.pending.blur
+    }
+
+    /// Programmatically focuses the element keyed `key` (as `Tx::focus(key, ring)`),
+    /// used by `--script`'s `focus_key` event and `rune::scene_focus`.
+    pub(crate) fn script_focus_key(&mut self, key: String, ring: bool) {
+        self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(
+            key,
+            ring,
+            crate::el::FocusAsk::Focus,
+        ));
+        self.commit.dirty = true;
+    }
+
+    pub(super) fn finish_scene_setup(&mut self, app: &mut dyn AppDriver, animating: bool) -> bool {
+        if !self.tree.built {
+            return animating;
+        }
+        let Some(setup) = self.frame.take_scene_setup() else {
+            return animating;
+        };
+        self.apply_scene_setup(app, setup)
+    }
+
+    /// Applies `rune::scene_hover` and `rune::scene_focus` once the scene's initial layout and
+    /// hit tree are built, settling hover/group tracks and callbacks before frame 0 renders.
+    fn apply_scene_setup(&mut self, app: &mut dyn AppDriver, setup: crate::SceneSetup) -> bool {
+        let commits0 = self.commit.commits;
+        let mut hovered = false;
+        if let Some(key) = setup.hover
+            && let Ok((x, y)) = self.find_shown(&key)
+        {
+            self.pointer_move(app, x, y);
+            hovered = true;
+            if !self.frame.queue.is_empty() || self.needs_commit() {
+                self.frame.set_follow_up_poll(self.clock);
+                self.frame_step(app, 0.0, 0.0, 0.0);
+            }
+        }
+        let hover_committed = self.commit.commits != commits0;
+        let mut focused = false;
+        if let Some((key, ring)) = setup.focus {
+            self.script_focus_key(key, ring);
+            focused = true;
+        }
+        if !hovered && !focused {
+            return self.animating;
+        }
+        if focused || hover_committed || self.needs_commit() || !self.frame.queue.is_empty() {
+            self.settle_all();
+            self.frame.set_follow_up_poll(self.clock);
+            self.frame_step(app, 0.0, 0.0, 0.0);
+        }
+        let mut repaint = self.update_interaction(None);
+        for n in &self.tree.nodes {
+            for prop in [P_HOVER, P_GROUP_LIT] {
+                if let Some(target) = self.scene.store().target(n.id, prop)
+                    && (self.scene.get(n.id, prop) != Some(target)
+                        || self.scene.store().is_animating(n.id, prop))
+                {
+                    self.scene.set(n.id, prop, target);
+                    repaint = true;
+                }
+            }
+        }
+        if repaint {
+            self.frame.set_follow_up_poll(self.clock);
+            self.frame_step(app, 0.0, 0.0, 0.0);
+        }
+        self.animating
+    }
+}

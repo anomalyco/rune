@@ -185,4 +185,6 @@ impl IncrReceiver {
 }
 
 #[cfg(x11)]
+mod protocol;
+#[cfg(x11)]
 pub(super) mod wire;
