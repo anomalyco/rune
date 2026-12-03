@@ -48,8 +48,8 @@ pub fn sources() -> Sources {
 fn init() -> State {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let dir = std::env::var("PSYCHOSCRIPT_DIR")
-            .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/panel").to_owned());
+        let dir = rune::env::var("PSYCHOSCRIPT_DIR")
+            .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/panel").to_owned());
         if let Ok(sources) = Sources::from_dir(&dir) {
             let options = rune_psychoscript::ScriptOptions::new()
                 .on_log(|level, line| eprintln!("psychoscript-panel {level:?}: {line}"));
