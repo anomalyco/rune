@@ -862,3 +862,119 @@ fn vendored_winit_macos_key_down_guards_input_source_change_while_marked_text_ac
         "vendor/winit.patch must record the macOS input-source-change marked-text guard",
     );
 }
+
+#[test]
+fn macos_emoji_picker_insert_reaches_focused_text_field_and_honors_replacement_range() {
+    #[derive(Default)]
+    struct Form {
+        edit: TextEdit,
+        secure: bool,
+        ups: Vec<Key>,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let mut field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .key("f")
+            .label("Field")
+            .size(240.0, 40.0)
+            .on_edit(|s: &mut Form| &mut s.edit)
+            .on_key_up(|s: &mut Form, ev, _| { s.ups.push(ev.key.clone()); true });
+        if s.secure {
+            field = field.secure();
+        }
+        field
+    }
+    let mut edit = TextEdit::new("");
+    edit.focused = true;
+    let mut rt = Runtime::new(
+        Form { edit, secure: false, ups: Vec::new() },
+        view,
+        (240.0, 40.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+
+    let mut dc = DirectCommit::new();
+
+    // Emoji & Symbols picker calls insertText: outside keyDown: with no marked text:
+    // DirectCommit ignores it (no leak into a later keypress) and winit delivers Ime::Commit.
+    for emoji in ["👍", "👍🏽", "❤️", "👨‍👩‍👧"] {
+        dc.record_insert(1, false, emoji);
+        assert_eq!(dc.take(1), None);
+        ime_core(rt.core_mut(), None, Ime::Commit(emoji.into()));
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.edit.text, "👍👍🏽❤️👨‍👩‍👧");
+
+    // Plain typing right after picking emojis types once and delivers key_up normally.
+    dc.begin(key(Some("a")));
+    dc.record_insert(1, false, "a");
+    assert_eq!(dc.take(1), None);
+    for pressed in [true, false] {
+        let (core, mut app) = rt.split_mut();
+        keyboard_core(core, &mut app, KeyInput {
+            physical: Some(PhysicalKeyCode::KeyA),
+            logical: Some(KeyEvent { key: Key::Text("a".into()), mods: Mods::default() }),
+            base: Some('a'),
+            mods: Mods::default(),
+            pressed,
+            repeat: false,
+            unhandled: None,
+            text: pressed.then(|| "a".into()),
+            consumed_mods: Default::default(),
+        });
+        if pressed { dc.end(); }
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.edit.text, "👍👍🏽❤️👨‍👩‍👧a");
+    assert_eq!(rt.state.ups, [Key::Text("a".into())]);
+
+    // An insertText: with a replacementRange replaces the target range instead of landing beside it.
+    let replace_start = rt.state.edit.text.len() - 1;
+    let replace_end = rt.state.edit.text.len();
+    ime_core(rt.core_mut(), Some(replace_start..replace_end), Ime::Commit("🎉".into()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "👍👍🏽❤️👨‍👩‍👧🎉");
+
+    // Secure password fields still ignore IME commits even if an external insertText: arrives.
+    rt.update(|s, _| { s.secure = true; });
+    rt.frame(0.0);
+    ime_core(rt.core_mut(), None, Ime::Commit("🔑".into()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "👍👍🏽❤️👨‍👩‍👧🎉");
+}
+
+/// Structural seam guard for #3401: vendored winit's macOS `WinitView::insert_text` must
+/// commit direct inserts outside `keyDown:` (`InsertTextAction::CommitDirect`), honor
+/// `replacement_range` via `super::ime_text::REPLACEMENT`, and record both in
+/// `vendor/winit.patch`.
+#[test]
+fn vendored_winit_macos_insert_text_commits_direct_and_honors_replacement_range() {
+    let view_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit/src/platform_impl/macos/view.rs"
+    ))
+    .expect("read vendor/winit macOS view.rs");
+
+    let insert_body = view_rs
+        .split("fn insert_text")
+        .nth(1)
+        .and_then(|s| s.split("fn do_command_by_selector").next())
+        .expect("insert_text body");
+    assert!(
+        insert_body.contains("InsertTextAction::CommitDirect")
+            && insert_body.contains("replacement_range.location != NSNotFound as NSUInteger")
+            && insert_body.contains("super::ime_text::REPLACEMENT.with_borrow_mut(|r| *r = Some(a..b))"),
+        "insert_text must handle CommitDirect and replacement_range: {insert_body}",
+    );
+
+    let patch = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit.patch"
+    ))
+    .expect("read vendor/winit.patch");
+    assert!(
+        patch.contains("CommitDirect")
+            && patch.contains("fn insert_text(&self, string: &NSObject, replacement_range: NSRange)"),
+        "vendor/winit.patch must record macOS external insertText: and replacement_range handling",
+    );
+}

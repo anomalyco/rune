@@ -561,6 +561,15 @@ impl ImeSync {
     }
 }
 
+/// Whether a winit `Ime` event should consume a pending platform replacement/reconversion range.
+/// Empty preedits (such as the clearing `Preedit("", None)` queued before `Commit` on macOS) and
+/// `Enabled`/`Disabled` leave the pending range for the non-empty `Preedit` or `Commit` that
+/// replaces text.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn should_take_select(ime: &WIme) -> bool {
+    matches!(ime, WIme::Preedit(s, _) | WIme::Commit(s) if !s.is_empty())
+}
+
 /// Translates a winit `Ime` event (plus any native reconversion range and clauses) into the
 /// runtime.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -573,7 +582,7 @@ pub(crate) fn ime(rt: &mut RuntimeCore, window: &Window, ime_state: &mut ImeSync
     if matches!(ime, WIme::Enabled | WIme::Disabled) {
         ime_state.invalidate_area();
     }
-    let select = crate::platform::ime::take_select(window);
+    let select = should_take_select(&ime).then(|| crate::platform::ime::take_select(window)).flatten();
     let event = match ime {
         WIme::Preedit(s, cur) => {
             let clauses = crate::platform::ime::take_clauses(window, &s);

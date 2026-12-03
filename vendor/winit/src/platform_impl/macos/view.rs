@@ -395,8 +395,7 @@ declare_class!(
         }
 
         #[method(insertText:replacementRange:)]
-        fn insert_text(&self, string: &NSObject, _replacement_range: NSRange) {
-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
+        fn insert_text(&self, string: &NSObject, replacement_range: NSRange) {
             trace_scope!("insertText:replacementRange:");
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
@@ -411,15 +410,34 @@ declare_class!(
             };
 
             // Rune: clear marked text immediately on commit as required by `NSTextInputClient`,
-            // and let `MacosIme` forward a follow-up `insertText:` (e.g. Space ending a Telex word
-            // or punctuation after a Korean syllable) in the same `keyDown:`.
+            // commit direct inserts outside `keyDown:` (Emoji & Symbols picker, dictation),
+            // honor `replacement_range` when committing, and let `MacosIme` forward a follow-up
+            // `insertText:` (e.g. Space ending a Telex word or punctuation after a Korean syllable)
+            // in the same `keyDown:`.
             let has_marked_text = unsafe { self.hasMarkedText() };
-            if self.with_ime(|ime| ime.insert_text(has_marked_text, &string))
-                == InsertTextAction::CommitMarked
+            let action = self.with_ime(|ime| ime.insert_text(has_marked_text, &string));
+            if matches!(action, InsertTextAction::CommitMarked | InsertTextAction::CommitDirect)
+                && replacement_range.location != NSNotFound as NSUInteger
             {
-                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
-                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
-                self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+                super::ime_text::TEXT.with_borrow(|t| if let Some((text, _)) = t {
+                    let a = super::ime_text::byte_of(text, replacement_range.location);
+                    let b = super::ime_text::byte_of(
+                        text,
+                        replacement_range.location.saturating_add(replacement_range.length),
+                    );
+                    super::ime_text::REPLACEMENT.with_borrow_mut(|r| *r = Some(a..b));
+                });
+            }
+            match action {
+                InsertTextAction::CommitMarked => {
+                    *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                    self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+                    self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+                },
+                InsertTextAction::CommitDirect => {
+                    self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+                },
+                InsertTextAction::None => {},
             }
         }
 
