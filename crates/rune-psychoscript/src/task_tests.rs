@@ -314,3 +314,246 @@ module.exports = {
         "loadHotState task.defer must drain"
     );
 }
+
+/// Standard JS `setTimeout`, `clearTimeout`, `setInterval`, and `clearInterval` operate in
+/// milliseconds on Rune's frame clock, forward extra arguments, and leave zero parked timers
+/// after cancellation or completion.
+#[test]
+fn standard_js_timers_set_timeout_and_set_interval() {
+    let src = r#"
+const events = [];
+let cancelledRuns = 0;
+let intervalTicks = 0;
+let intervalId = 0;
+let selfCancelTicks = 0;
+let selfCancelId = 0;
+
+module.exports = {
+    start() {
+        setTimeout((a, b) => { events.push(`t1:${a}:${b}`); }, 200, "x", 2);
+        const cancelMe = setTimeout(() => { cancelledRuns += 1; }, 150);
+        clearTimeout(cancelMe);
+        // Clearing twice or with non-numeric/invalid IDs must be a safe no-op.
+        clearTimeout(cancelMe);
+        clearTimeout(null);
+        clearInterval(undefined);
+
+        intervalId = setInterval((tag) => {
+            intervalTicks += 1;
+            events.push(`iv:${tag}:${intervalTicks}`);
+        }, 250, "p");
+
+        selfCancelId = setInterval(() => {
+            selfCancelTicks += 1;
+            if (selfCancelTicks >= 2) {
+                clearInterval(selfCancelId);
+            }
+        }, 100);
+    },
+    stopInterval() {
+        clearInterval(intervalId);
+    },
+    state() {
+        return { events, cancelledRuns, intervalTicks, selfCancelTicks };
+    },
+};
+"#;
+    let script = Script::new("js_timers", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("start", []).expect("start");
+
+    // 160 ms: selfCancelId fires once (at 100 ms); cancelled 150 ms timeout must NOT fire;
+    // 200 ms timeout and 250 ms interval have not fired yet.
+    rt.frame(0.16);
+    let st = rt.state.query("state", []).expect("state 160ms");
+    assert_eq!(st.get("cancelledRuns").as_i64(), Some(0));
+    assert_eq!(st.get("selfCancelTicks").as_i64(), Some(1));
+    assert_eq!(st.get("intervalTicks").as_i64(), Some(0));
+    assert_eq!(st.get("events"), &Data::List(vec![]));
+
+    // 320 ms: 200 ms timeout fires, 250 ms interval fires tick 1, selfCancelId fires tick 2 and self-clears.
+    rt.frame(0.16);
+    let st = rt.state.query("state", []).expect("state 320ms");
+    assert_eq!(st.get("selfCancelTicks").as_i64(), Some(2));
+    assert_eq!(st.get("intervalTicks").as_i64(), Some(1));
+    assert_eq!(
+        st.get("events"),
+        &Data::List(vec!["t1:x:2".into(), "iv:p:1".into()])
+    );
+
+    // 620 ms: intervalId fires tick 2; selfCancelId must NOT fire a 3rd time.
+    rt.frame(0.30);
+    let st = rt.state.query("state", []).expect("state 620ms");
+    assert_eq!(st.get("selfCancelTicks").as_i64(), Some(2));
+    assert_eq!(st.get("intervalTicks").as_i64(), Some(2));
+
+    // Stop intervalId and advance further: neither interval must ever fire again, and zero timers remain parked.
+    rt.state.call("stopInterval", []).expect("stopInterval");
+    assert_eq!(
+        heap_stats(&rt.state).1,
+        0,
+        "all timers must be unpinned after clearInterval and completion"
+    );
+    for _ in 0..5 {
+        rt.frame(0.50);
+    }
+    let final_st = rt.state.query("state", []).expect("final state");
+    assert_eq!(final_st.get("cancelledRuns").as_i64(), Some(0));
+    assert_eq!(final_st.get("selfCancelTicks").as_i64(), Some(2));
+    assert_eq!(final_st.get("intervalTicks").as_i64(), Some(2));
+    assert_eq!(
+        final_st.get("events"),
+        &Data::List(vec!["t1:x:2".into(), "iv:p:1".into(), "iv:p:2".into()])
+    );
+    assert!(
+        rt.state.log().is_empty(),
+        "unexpected logs: {:?}",
+        rt.state.log()
+    );
+}
+
+/// Standard JS timer hardening: `setInterval(fn, 0)` runs at most once per `poll()` frame,
+/// negative/`NaN`/`Infinity`/`> 2147483647`/omitted delays coerce cleanly, non-functions throw
+/// `TypeError`, hostile thrown error getters do not break `setInterval`, `task.cancel(timerId)`
+/// never cancels unrelated `task.delay` handles, and cross-cancellation + string IDs work.
+#[test]
+fn standard_js_timers_hardening_and_namespace_isolation() {
+    let src = r#"
+let zeroTicks = 0;
+let zeroId = 0;
+let coercedRuns = 0;
+let hostileTicks = 0;
+let hostileId = 0;
+let taskDelayRan = 0;
+let crossCancelledRan = 0;
+let strCancelledRan = 0;
+let nonFnErrors = 0;
+
+module.exports = {
+    start() {
+        try { setTimeout("not a fn", 10); } catch (e) { if (e instanceof TypeError) nonFnErrors += 1; }
+        try { setInterval(123, 10); } catch (e) { if (e instanceof TypeError) nonFnErrors += 1; }
+
+        // Disjoint namespace: task.cancel(setTimeout(...)) must NOT cancel an unrelated task.delay.
+        task.delay(0.05, () => { taskDelayRan += 1; });
+        const jsTimerId = setTimeout(() => {}, 5000);
+        task.cancel(jsTimerId);
+        clearTimeout(jsTimerId);
+
+        // Cross-cancellation (clearInterval on timeout, clearTimeout on stringified interval ID).
+        const tCross = setTimeout(() => { crossCancelledRan += 1; }, 100);
+        clearInterval(tCross);
+        const iStr = setInterval(() => { strCancelledRan += 1; }, 100);
+        clearTimeout(String(iStr));
+
+        // Coerced edge delays (missing, negative, NaN, Infinity, > 2147483647 ms -> 0).
+        setTimeout(() => { coercedRuns += 1; });
+        setTimeout(() => { coercedRuns += 1; }, -50);
+        setTimeout(() => { coercedRuns += 1; }, NaN);
+        setTimeout(() => { coercedRuns += 1; }, Infinity);
+        setTimeout(() => { coercedRuns += 1; }, 2147483648);
+
+        // setInterval(fn, 0) must fire at most once per poll() frame without hanging.
+        zeroId = setInterval(() => { zeroTicks += 1; }, 0);
+
+        // Hostile error object with throwing .stack getter must not kill setInterval.
+        hostileId = setInterval(() => {
+            hostileTicks += 1;
+            if (hostileTicks === 1) {
+                throw {
+                    get stack() { throw new Error("boom-in-stack"); },
+                    get message() { throw new Error("boom-in-message"); },
+                };
+            }
+        }, 0);
+    },
+    stop() {
+        clearInterval(zeroId);
+        clearInterval(hostileId);
+    },
+    state() {
+        return {
+            zeroTicks,
+            coercedRuns,
+            hostileTicks,
+            taskDelayRan,
+            crossCancelledRan,
+            strCancelledRan,
+            nonFnErrors,
+        };
+    },
+};
+"#;
+    struct State {
+        script: Script,
+        polls: i64,
+    }
+    let script = Script::new("js_timers_hardening", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        State { script, polls: 0 },
+        |_: &State, _: &mut Cx<State>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| {
+        s.polls += 1;
+        s.script.poll(now, tx)
+    });
+    rt.frame(0.0);
+    rt.state.polls = 0;
+    rt.state.script.call("start", []).expect("start");
+
+    // Frame 1: coerced 0ms timeouts fire once, zeroId and hostileId each fire ONCE per poll().
+    rt.frame(0.016);
+    let polls_1 = rt.state.polls;
+    assert_eq!(polls_1, 1, "expected single poll step");
+    let st1 = rt.state.script.query("state", []).expect("state 1");
+    assert_eq!(st1.get("nonFnErrors").as_i64(), Some(2));
+    assert_eq!(st1.get("coercedRuns").as_i64(), Some(5));
+    assert_eq!(
+        st1.get("zeroTicks").as_i64(),
+        Some(polls_1),
+        "setInterval(fn, 0) must fire at most once per poll() frame"
+    );
+    assert_eq!(st1.get("hostileTicks").as_i64(), Some(polls_1));
+
+    // Advance past 50ms: zeroId and hostileId fire at most once per poll() (hostile throw didn't kill it),
+    // and the unrelated task.delay still runs!
+    rt.frame(0.15);
+    let polls_2 = rt.state.polls;
+    assert!(polls_2 > polls_1);
+    let st2 = rt.state.script.query("state", []).expect("state 2");
+    assert_eq!(
+        st2.get("zeroTicks").as_i64(),
+        Some(polls_2),
+        "setInterval(fn, 0) must fire at most once per poll() call"
+    );
+    assert_eq!(
+        st2.get("hostileTicks").as_i64(),
+        Some(polls_2),
+        "hostile error getter in interval must not stop subsequent ticks"
+    );
+    assert_eq!(
+        st2.get("taskDelayRan").as_i64(),
+        Some(1),
+        "task.cancel(setTimeout(...)) must not cancel unrelated task.delay"
+    );
+    assert_eq!(st2.get("crossCancelledRan").as_i64(), Some(0));
+    assert_eq!(st2.get("strCancelledRan").as_i64(), Some(0));
+
+    rt.state.script.call("stop", []).expect("stop");
+    assert_eq!(
+        heap_stats(&rt.state.script).1,
+        0,
+        "all timers must be unpinned"
+    );
+}

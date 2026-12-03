@@ -93,7 +93,7 @@ pub(crate) struct Env {
     pub(crate) shadows: Option<crate::options::Shadows>,
     pub(crate) text: rune::TextStyle,
     pub(crate) weights: [f32; 4],
-    pub(crate) garbage: Weak<RefCell<Vec<u64>>>,
+    pub(crate) garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
     pub(crate) prefix: Rc<str>,
     pub(crate) surface: Rc<str>,
     pub(crate) list_seq: Cell<u32>,
@@ -108,7 +108,7 @@ pub(crate) struct Env {
 
 /// Cache of nodes decoded from `Object.freeze(...)` style objects, keyed by `(obj_id, kind)`.
 #[derive(Default)]
-pub(crate) struct Templates(FxHashMap<(u32, u8), Template>);
+pub(crate) struct Templates(FxHashMap<(u64, u8), Template>);
 
 const TEMPLATES_CAP: usize = 1024;
 
@@ -130,7 +130,7 @@ pub(crate) enum Reuse {
 }
 
 impl Templates {
-    pub(crate) fn get(&self, key: (u32, u8), env: &Env, layered: bool) -> Option<Reuse> {
+    pub(crate) fn get(&self, key: (u64, u8), env: &Env, layered: bool) -> Option<Reuse> {
         let t = self.0.get(&key)?;
         if t.checked.get() != env.render {
             let holds = t.dark == env.dark
@@ -155,7 +155,7 @@ impl Templates {
         &mut self,
         ctx: &mut HostCtx<'_>,
         style_val: Val,
-        key: (u32, u8),
+        key: (u64, u8),
         env: &Env,
         el: El,
         under: El,
@@ -166,7 +166,7 @@ impl Templates {
             self.0.clear();
         }
         let h = ctx.pin_val(style_val);
-        let pinned = PinGuard::new(h.raw(), env.vm, env.garbage.clone());
+        let pinned = PinGuard::new(h.root(), env.vm, env.garbage.clone());
         self.0.insert(
             key,
             Template {
@@ -671,7 +671,7 @@ impl Env {
         let func = ctx.pin_fn(val)?;
         Some(Rc::new(Callback {
             func,
-            _guard: PinGuard::new(func.raw(), self.vm, self.garbage.clone()),
+            _guard: PinGuard::new(Some(func.root()), self.vm, self.garbage.clone()),
             vm: self.vm,
             script: self.script.clone(),
         }))

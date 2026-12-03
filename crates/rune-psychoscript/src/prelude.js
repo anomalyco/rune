@@ -1,9 +1,16 @@
 // Runs once in every VM before user code executes.
-// Captures JS intrinsics at bootstrap, installs global `task` and `console`, and returns helpers
-// for signals and async Promises.
+// Captures JS intrinsics at bootstrap, builds global `task`, `console`, and standard JS timers
+// (`setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`), and returns helpers for
+// signals and async Promises.
 return (function(host) {
   const PromiseCtor = Promise;
   const TypeErrorCtor = TypeError;
+  const NumberCtor = Number;
+  const createObj = Object.create;
+  // Disjoint ID namespace from host `Sched` task IDs (which start at 1) so
+  // `task.cancel(setTimeout(...))` can never cancel an unrelated `task.*` handle.
+  const TIMER_ID_BASE = 0x40000000;
+  const MAX_TIMER_MS = 2147483647;
   const call = Function.prototype.call;
   const bind = Function.prototype.bind;
   const fnApply = bind.call(call, Function.prototype.apply);
@@ -15,15 +22,22 @@ return (function(host) {
   const resolvedPromise = PromiseCtor.resolve();
 
   function reportTaskError(err) {
-    if (err && typeof err === "object") {
-      if (typeof err.stack === "string" && err.stack.length > 0) {
-        host.reportError(err.stack);
-        return;
+    try {
+      if (err && typeof err === "object") {
+        const stack = err.stack;
+        if (typeof stack === "string" && stack.length > 0) {
+          host.reportError(stack);
+          return;
+        }
+        const message = err.message;
+        if (typeof message === "string") {
+          const name = err.name;
+          host.reportError(name ? (name + ": " + message) : message);
+          return;
+        }
       }
-      if (typeof err.message === "string") {
-        host.reportError(err.name ? (err.name + ": " + err.message) : err.message);
-        return;
-      }
+    } catch (_) {
+      // Hostile getter on thrown error object: fall back to host-side formatting.
     }
     host.reportError(err);
   }
@@ -188,10 +202,10 @@ return (function(host) {
       if (handle && typeof handle === "object") {
         if (typeof handle.cancel === "function") {
           handle.cancel();
-        } else if (typeof handle.__id === "number" && handle.__id > 0) {
+        } else if (typeof handle.__id === "number" && handle.__id > 0 && handle.__id < TIMER_ID_BASE) {
           host.cancel(handle.__id);
         }
-      } else if (typeof handle === "number" && handle > 0) {
+      } else if (typeof handle === "number" && handle > 0 && handle < TIMER_ID_BASE) {
         host.cancel(handle);
       }
     },
@@ -293,6 +307,89 @@ return (function(host) {
     };
   }
 
+  let nextTimerId = TIMER_ID_BASE;
+  const activeTimers = createObj(null);
+
+  function toDelaySeconds(ms) {
+    const n = ms === undefined ? 0 : +ms;
+    return n > 0 && n <= MAX_TIMER_MS ? n / 1000 : 0;
+  }
+
+  function setTimeoutFn(fn, ms, ...args) {
+    if (typeof fn !== "function") {
+      throw new TypeErrorCtor("setTimeout needs a function");
+    }
+    const delaySec = toDelaySeconds(ms);
+    const timerId = nextTimerId++;
+    const entry = { hostId: 0, cancelled: false };
+    const hid = host.delay(delaySec, function() {
+      delete activeTimers[timerId];
+      if (entry.cancelled) return;
+      runCatching(fn, args);
+    });
+    if (hid > 0) {
+      entry.hostId = hid;
+      activeTimers[timerId] = entry;
+    }
+    return timerId;
+  }
+
+  function setIntervalFn(fn, ms, ...args) {
+    if (typeof fn !== "function") {
+      throw new TypeErrorCtor("setInterval needs a function");
+    }
+    const delaySec = toDelaySeconds(ms);
+    const timerId = nextTimerId++;
+    const entry = { hostId: 0, cancelled: false };
+    function tick() {
+      entry.hostId = 0;
+      if (entry.cancelled) {
+        delete activeTimers[timerId];
+        return;
+      }
+      try {
+        runCatching(fn, args);
+      } finally {
+        if (!entry.cancelled) {
+          const hid = host.delay(delaySec, tick);
+          if (hid > 0) {
+            entry.hostId = hid;
+          } else {
+            entry.cancelled = true;
+            delete activeTimers[timerId];
+          }
+        } else {
+          delete activeTimers[timerId];
+        }
+      }
+    }
+    const hid = host.delay(delaySec, tick);
+    if (hid > 0) {
+      entry.hostId = hid;
+      activeTimers[timerId] = entry;
+    }
+    return timerId;
+  }
+
+  function clearTimerFn(id) {
+    let n;
+    try {
+      n = typeof id === "number" ? id : NumberCtor(id);
+    } catch (_) {
+      return;
+    }
+    if (!(n >= TIMER_ID_BASE)) return;
+    const entry = activeTimers[n];
+    if (!entry) return;
+    entry.cancelled = true;
+    delete activeTimers[n];
+    if (entry.hostId > 0) {
+      const hid = entry.hostId;
+      entry.hostId = 0;
+      host.cancel(hid);
+    }
+  }
+
   const consoleObj = {
     debug(...args) { host.log(0, args); },
     log(...args) { host.log(0, args); },
@@ -304,6 +401,10 @@ return (function(host) {
   return {
     task,
     console: consoleObj,
+    setTimeout: setTimeoutFn,
+    clearTimeout: clearTimerFn,
+    setInterval: setIntervalFn,
+    clearInterval: clearTimerFn,
     signal() { return makeSignal(false); },
     scriptSignal() { return makeSignal(true).signal; },
     asyncFn: makeAsync,
