@@ -4,7 +4,7 @@
 
 /// Resizes straight-alpha RGBA8 `src` (`src_w × src_h`) to straight-alpha RGBA8 (`dst_w × dst_h`)
 /// using pure-integer premultiplied 2×2 box halving and separable 1D integer box/bilinear passes.
-pub(super) fn resize_icon_rgba(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub(crate) fn resize_icon_rgba(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32) -> Vec<u8> {
     if dst_w == 0 || dst_h == 0 {
         return Vec::new();
     }

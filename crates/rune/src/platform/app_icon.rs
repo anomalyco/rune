@@ -271,12 +271,8 @@ fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
 mod mac;
 #[cfg(target_os = "macos")]
 use mac::apply;
-#[cfg(any(
-    target_os = "windows",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-    test,
-))]
-mod resize;
+#[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
+pub(crate) mod resize;
 
 #[cfg(test)]
 #[path = "app_icon_tests.rs"]
