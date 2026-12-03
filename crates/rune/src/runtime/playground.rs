@@ -60,6 +60,7 @@ impl RuntimeCore {
         self.drop_drag_out_request();
         self.select_step(selectable::phase::Event::Release);
         self.edit.clear_input_click();
+        self.stop_drag_edge_scroll();
         self.pointer.clear_for_stage();
         self.host.clear_titlebar();
         let Some(playground) = app.playground_mut() else { return };
