@@ -463,7 +463,35 @@ fn decode_props(
     Ok(press_val.and_then(|v| env.reference(ctx, v)))
 }
 
-/// Takes elements from a children array; strings/numbers become text, nullish/false are skipped.
+const MAX_CHILDREN: usize = 1_000_000;
+const MAX_CHILD_NEST_DEPTH: usize = 32;
+
+/// Takes a rendered root or memo result: `null`/`undefined` becomes an empty element, a UI node
+/// handle is unwrapped, and a Fragment array yields empty / single unwrapped element / `col`.
+pub(crate) fn take_node_or_fragment(ctx: &HostCtx<'_>, out: Val, what: &str) -> Result<El, String> {
+    if out.is_nullish() {
+        return Ok(rune::el());
+    }
+    if let Some(handle) = unwrap_handle(ctx, out) {
+        return top(|f| f.take(handle)).unwrap_or_else(|| Err("no render in progress".into()));
+    }
+    if ctx.is_array(out) {
+        let mut els = top(|f| take_children(ctx, out, f))
+            .unwrap_or_else(|| Err("no render in progress".into()))?;
+        return Ok(match els.len() {
+            0 => rune::el(),
+            1 => els.swap_remove(0),
+            _ => col().children(els),
+        });
+    }
+    Err(format!(
+        "{what} must return a ui node, not a {}",
+        ctx.type_name(out)
+    ))
+}
+
+/// Takes elements from a children array (flattening nested arrays such as JSX Fragments);
+/// strings/numbers become text, nullish/false are skipped.
 pub(crate) fn take_children(
     ctx: &HostCtx<'_>,
     arr: Val,
@@ -480,6 +508,8 @@ pub(crate) struct Children<'a, 'ctx> {
     arr: Val,
     next: usize,
     len: usize,
+    stack: Vec<(Val, usize, usize)>,
+    seen: usize,
     slots: Slots<'a>,
     env: &'a Env,
     failed: &'a mut Option<String>,
@@ -493,7 +523,6 @@ impl<'a, 'ctx> Children<'a, 'ctx> {
         env: &'a Env,
         failed: &'a mut Option<String>,
     ) -> Self {
-        const MAX_CHILDREN: usize = 1_000_000;
         let raw_len = ctx.array_len(arr).unwrap_or(0);
         let len = if raw_len > MAX_CHILDREN {
             *failed = Some(format!("too many children ({raw_len}; max {MAX_CHILDREN})"));
@@ -506,6 +535,8 @@ impl<'a, 'ctx> Children<'a, 'ctx> {
             arr,
             next: 0,
             len,
+            stack: Vec::new(),
+            seen: 0,
             slots,
             env,
             failed,
@@ -517,11 +548,42 @@ impl Iterator for Children<'_, '_> {
     type Item = El;
 
     fn next(&mut self) -> Option<El> {
-        while self.next < self.len && self.failed.is_none() {
+        while self.failed.is_none() {
+            while self.next >= self.len {
+                let (arr, next, len) = self.stack.pop()?;
+                self.arr = arr;
+                self.next = next;
+                self.len = len;
+            }
             let i = self.next;
             self.next += 1;
+            self.seen += 1;
+            if self.seen > MAX_CHILDREN {
+                *self.failed = Some(format!("too many children (max {MAX_CHILDREN})"));
+                return None;
+            }
             let item = self.ctx.array_get(self.arr, i).unwrap_or(Val::UNDEFINED);
             if item.is_nullish() || item.as_bool() == Some(false) {
+                continue;
+            }
+            if self.ctx.is_array(item) {
+                if self.stack.len() >= MAX_CHILD_NEST_DEPTH {
+                    *self.failed = Some("children arrays nested too deeply".into());
+                    return None;
+                }
+                let nested_len = self.ctx.array_len(item).unwrap_or(0);
+                if nested_len > MAX_CHILDREN {
+                    *self.failed = Some(format!(
+                        "too many children ({nested_len}; max {MAX_CHILDREN})"
+                    ));
+                    return None;
+                }
+                if nested_len > 0 {
+                    self.stack.push((self.arr, self.next, self.len));
+                    self.arr = item;
+                    self.next = 0;
+                    self.len = nested_len;
+                }
                 continue;
             }
             if let Some(handle) = unwrap_handle(self.ctx, item) {
@@ -561,7 +623,11 @@ impl Iterator for Children<'_, '_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.len.saturating_sub(self.next);
-        (left.min(64), Some(left))
+        if self.stack.is_empty() {
+            let left = self.len.saturating_sub(self.next);
+            (left.min(64), Some(left))
+        } else {
+            (0, None)
+        }
     }
 }

@@ -81,7 +81,7 @@ impl Press {
     }
 
     pub fn run<S: 'static>(&self, s: &mut S, tx: &mut rune::Tx, fields: Vec<(&'static str, Data)>) {
-        super::run_press(s, tx, &self.cb, self.key.as_deref(), &fields.into());
+        super::run_press(s, tx, &self.cb, self.key.clone(), &fields.into());
     }
 }
 

@@ -11,6 +11,9 @@ return (function(host) {
   const isFiniteNum = Number.isFinite;
   const createObj = Object.create;
   const defineProp = Object.defineProperty;
+  const objKeys = Object.keys;
+  const objFreeze = Object.freeze;
+  const isArray = Array.isArray;
   // Disjoint ID namespace from host `Sched` task IDs (which start at 1) so
   // `task.cancel(setTimeout(...))` can never cancel an unrelated `task.*` handle.
   const TIMER_ID_BASE = 0x40000000;
@@ -256,7 +259,7 @@ return (function(host) {
       }
       const unique = [];
       let alreadyAborted = null;
-      for (const s of signals) {
+      function accept(s) {
         if (!(s instanceof AbortSignalCtor)) {
           throw new TypeErrorCtor("AbortSignal.any requires AbortSignal elements");
         }
@@ -265,6 +268,15 @@ return (function(host) {
         }
         if (arrIndexOf(unique, s) < 0) {
           arrPush(unique, s);
+        }
+      }
+      if (isArray(signals)) {
+        for (let i = 0; i < signals.length; i++) {
+          accept(signals[i]);
+        }
+      } else {
+        for (const s of signals) {
+          accept(s);
         }
       }
       const pair = createAbortPair();
@@ -584,6 +596,141 @@ return (function(host) {
     };
   }
 
+  // ---- Zero-build JSX runtime (`ui.h`, `ui.Fragment`, global `__rune_jsx`, `__rune_frag`) ----
+
+  const FRAGMENT = objFreeze(createObj(null));
+
+  function pushJsxChild(item, out) {
+    if (item === null || item === undefined || item === false || item === true) {
+      return;
+    }
+    if (isArray(item)) {
+      for (let i = 0; i < item.length; i++) {
+        pushJsxChild(item[i], out);
+      }
+      return;
+    }
+    arrPush(out, item);
+  }
+
+  const CONTAINER_TAGS = createObj(null);
+  CONTAINER_TAGS.box = true;
+  CONTAINER_TAGS.row = true;
+  CONTAINER_TAGS.col = true;
+  CONTAINER_TAGS.scroll = true;
+  CONTAINER_TAGS.spacer = true;
+  CONTAINER_TAGS.divider = true;
+
+  function makeJsx(ui) {
+    // Snapshot all own UI node constructors on `@rune/ui` into a null-prototype map so JSX
+    // dispatch is immune to prototype pollution or later tampering of the module object.
+    const registry = createObj(null);
+    const uiKeys = objKeys(ui);
+    for (let i = 0; i < uiKeys.length; i++) {
+      const k = uiKeys[i];
+      if (k !== "h" && k !== "Fragment" && k !== "each" && k !== "hex" && typeof ui[k] === "function") {
+        registry[k] = ui[k];
+      }
+    }
+
+    function h(tag, props) {
+      const argc = arguments.length;
+      if (props !== null && props !== undefined && (typeof props !== "object" || isArray(props))) {
+        throw new TypeErrorCtor("JSX props must be an object, null, or undefined");
+      }
+      if (tag === FRAGMENT) {
+        const flat = [];
+        for (let i = 2; i < argc; i++) {
+          pushJsxChild(arguments[i], flat);
+        }
+        return flat.length > 0 ? flat : null;
+      }
+      if (typeof tag === "function") {
+        let nextProps;
+        if (argc <= 2) {
+          nextProps = props != null ? props : createObj(null);
+        } else {
+          nextProps = createObj(null);
+          if (props != null) {
+            const pKeys = objKeys(props);
+            for (let i = 0; i < pKeys.length; i++) {
+              const k = pKeys[i];
+              nextProps[k] = props[k];
+            }
+          }
+          if (argc === 3) {
+            nextProps.children = arguments[2];
+          } else {
+            const list = [];
+            for (let i = 2; i < argc; i++) {
+              arrPush(list, arguments[i]);
+            }
+            nextProps.children = list;
+          }
+        }
+        return tag(nextProps);
+      }
+      if (typeof tag === "string") {
+        const ctor = registry[tag];
+        if (typeof ctor !== "function") {
+          throw new TypeErrorCtor("unknown JSX element <" + tag + ">");
+        }
+        const flat = [];
+        for (let i = 2; i < argc; i++) {
+          pushJsxChild(arguments[i], flat);
+        }
+        if (tag === "text") {
+          let out = "";
+          for (let i = 0; i < flat.length; i++) {
+            const c = flat[i];
+            if (typeof c === "string") {
+              out += c;
+            } else if (typeof c === "number") {
+              out += StringCtor(c);
+            } else {
+              throw new TypeErrorCtor(
+                "JSX <text> children must be strings or numbers, got " +
+                  typeof c +
+                  " (use <rich> for inline styled elements)"
+              );
+            }
+          }
+          return props != null ? fnCall(ctor, ui, out, props) : fnCall(ctor, ui, out);
+        }
+        if (tag === "rich") {
+          return props != null ? fnCall(ctor, ui, flat, props) : fnCall(ctor, ui, flat);
+        }
+        if (tag === "virtualList") {
+          return props != null ? fnCall(ctor, ui, props) : fnCall(ctor, ui);
+        }
+        if (!CONTAINER_TAGS[tag] && flat.length > 0) {
+          let allText = true;
+          for (let i = 0; i < flat.length; i++) {
+            const t = typeof flat[i];
+            if (t !== "string" && t !== "number") {
+              allText = false;
+              break;
+            }
+          }
+          if (allText) {
+            let label = "";
+            for (let i = 0; i < flat.length; i++) {
+              label += typeof flat[i] === "string" ? flat[i] : StringCtor(flat[i]);
+            }
+            return props != null ? fnCall(ctor, ui, label, props) : fnCall(ctor, ui, label);
+          }
+        }
+        if (flat.length > 0) {
+          return props != null ? fnCall(ctor, ui, props, flat) : fnCall(ctor, ui, flat);
+        }
+        return props != null ? fnCall(ctor, ui, props) : fnCall(ctor, ui);
+      }
+      throw new TypeErrorCtor("invalid JSX element type: " + typeof tag);
+    }
+
+    return { h, Fragment: FRAGMENT };
+  }
+
   const consoleObj = {
     debug(...args) { host.log(0, args); },
     log(...args) { host.log(0, args); },
@@ -610,6 +757,7 @@ return (function(host) {
     signal() { return makeSignal(false); },
     scriptSignal() { return makeSignal(true).signal; },
     asyncFn: makeAsync,
+    makeJsx,
     runTask(fn, ...args) { return runCatching(fn, args); },
   };
 });

@@ -10,12 +10,14 @@ use rune::{El, Tx};
 use crate::bridge::{HostCtx, Val};
 use crate::card::{error_card, row_error};
 use crate::handle::{JsFn, JsObj};
+use crate::options::{EventRouter, RoutedEvent};
 use crate::script::{Inner, LogLevel, Reload};
 use crate::sources::{Compiled, Sources};
+use crate::ui::nodes::take_node_or_fragment;
 use crate::ui::props;
 use crate::ui::rows::Spec;
-use crate::ui::view::{mix, mix_salt};
-use crate::ui::{Callback, Env, attach, top, unwrap_handle, with_frame};
+use crate::ui::view::{mix, mix_salt, tag_id};
+use crate::ui::{Callback, Env, Event, attach, with_frame};
 use crate::vm::{Vm, export_fn_in_ctx};
 use crate::{Data, ErrorKind, Script, ScriptError};
 
@@ -68,8 +70,9 @@ impl Script {
         let i = &self.inner;
         i.dark.set(dark);
         let surface: Rc<str> = Rc::from(id);
-        let id = format!("{}{id}", i.prefix);
-        let salt = mix_salt(i.salt.get(), dark, i.effective_reduced_motion());
+        let tag = i.current_event_tag();
+        let id = tag_id(format!("{}{id}", i.prefix), tag);
+        let salt = mix_salt(i.salt.get(), dark, i.effective_reduced_motion(), tag);
         rune::memo::memo_with_hash(id.clone(), mix(version, salt), || {
             i.render_with::<S>(surface, dark, f, build_args).key(id)
         })
@@ -185,6 +188,29 @@ impl Script {
         out.inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))
     }
 
+    /// Replaces the event router invoked around tagged UI callbacks.
+    pub fn set_event_router(&self, router: Option<EventRouter>) {
+        *self.inner.event_router.borrow_mut() = router;
+    }
+
+    /// Runs `f` with `tag` pushed onto this script's active render-tag stack.
+    ///
+    /// Every UI callback created during renders inside `f` — including `onPress`, `onHover`,
+    /// `onDrag`, `onLink`, `onScroll`, `HostNode` handlers, and `ui.virtualList` row callbacks
+    /// — inherits `tag` and routes through the active [`EventRouter`] when fired. Nested calls
+    /// restore the enclosing tag on exit or unwind.
+    pub fn with_event_tag<R>(&self, tag: u64, f: impl FnOnce() -> R) -> R {
+        struct Pop<'a>(&'a Inner);
+        impl Drop for Pop<'_> {
+            fn drop(&mut self) {
+                self.0.event_tags.borrow_mut().pop();
+            }
+        }
+        self.inner.event_tags.borrow_mut().push(tag);
+        let _pop = Pop(&self.inner);
+        f()
+    }
+
     /// Pre-builds a spare VM base ahead of an upcoming hot reload.
     pub fn prewarm(&self) {
         self.inner.prewarm();
@@ -209,6 +235,56 @@ impl Script {
 }
 
 impl Inner {
+    pub(crate) fn current_event_tag(&self) -> Option<u64> {
+        self.event_tags.borrow().last().copied()
+    }
+
+    pub(crate) fn handle(&self, cb: &Rc<Callback>, event: Event, tx: Option<&mut Tx>) -> bool {
+        if self.vm().is_none_or(|vm| vm.id != cb.vm) {
+            return false;
+        }
+        let routed = cb.tag.and_then(|tag| {
+            self.event_router
+                .borrow()
+                .clone()
+                .map(|router| (tag, router))
+        });
+        if let Some((tag, router)) = routed {
+            let ev = RoutedEvent {
+                script: self.weak.clone(),
+                cb: cb.clone(),
+                event,
+                tag,
+            };
+            router(tag, ev, tx)
+        } else {
+            self.dispatch_callback(cb, &event, tx)
+        }
+    }
+
+    pub(crate) fn dispatch_callback(
+        &self,
+        cb: &Callback,
+        event: &Event,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        if self.vm().is_none_or(|vm| vm.id != cb.vm) {
+            return false;
+        }
+        let func_handle = cb.func;
+        self.enter(tx, |vm, session| {
+            let run_task = vm.run_task;
+            session
+                .with_ctx(|ctx| {
+                    let ev_val = event.to_val(ctx);
+                    let f = ctx.get_fn(func_handle);
+                    Vm::spawn_task_in_ctx(ctx, run_task, f, &[ev_val])
+                })
+                .map_err(ScriptError::from)?
+        })
+        .is_some()
+    }
+
     pub(crate) fn not_running(&self) -> ScriptError {
         self.failed
             .borrow()
@@ -263,16 +339,18 @@ impl Inner {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_render<S: 'static>(
         &self,
         vm: &Vm,
         surface: Rc<str>,
         dark: bool,
         reduced_motion: bool,
+        event_tag: Option<u64>,
         is_row: bool,
         call: impl FnOnce(&mut HostCtx<'_>, Val) -> Result<Val, ScriptError>,
     ) -> Result<El, ScriptError> {
-        let env = self.env(vm, surface, dark, reduced_motion);
+        let env = self.env(vm, surface, dark, reduced_motion, event_tag);
         let built = with_frame(attach::<S>(), env.clone(), || {
             self.timed(vm, |vm, session| -> Result<El, ScriptError> {
                 let view_handle = vm.view;
@@ -351,6 +429,7 @@ impl Inner {
             surface,
             dark,
             reduced_motion,
+            self.current_event_tag(),
             false,
             |ctx, view_val| {
                 let extra = build_args(ctx);
@@ -375,6 +454,7 @@ impl Inner {
             spec.id.clone(),
             spec.dark,
             spec.reduced_motion,
+            spec.render.tag,
             true,
             |ctx, _| {
                 let func = ctx.get_fn(f_handle);
@@ -427,6 +507,7 @@ impl Inner {
         surface: Rc<str>,
         dark: bool,
         reduced_motion: bool,
+        event_tag: Option<u64>,
     ) -> Rc<Env> {
         Rc::new(Env {
             script: self.weak.clone(),
@@ -436,6 +517,7 @@ impl Inner {
             version: self.version.get(),
             dark,
             reduced_motion,
+            event_tag,
             strict_props: self.options.strict_props,
             memo_failed: Cell::new(false),
             palette: self.palette.borrow().clone(),
@@ -467,6 +549,7 @@ impl Inner {
             Rc::from(name),
             dark,
             reduced_motion,
+            self.current_event_tag(),
             false,
             |ctx, view_val| {
                 let render = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
@@ -485,21 +568,8 @@ impl Inner {
 }
 
 pub(crate) fn take_root(ctx: &HostCtx<'_>, out: Val) -> Result<El, ScriptError> {
-    if out.is_nullish() {
-        return Ok(rune::el());
-    }
-    if let Some(handle) = unwrap_handle(ctx, out) {
-        return top(|f| f.take(handle))
-            .unwrap_or_else(|| Err("no render in progress".into()))
-            .map_err(|msg| ScriptError::new(ErrorKind::Runtime, msg));
-    }
-    Err(ScriptError::new(
-        ErrorKind::Runtime,
-        format!(
-            "a render function must return a ui node, not a {}",
-            ctx.type_name(out)
-        ),
-    ))
+    take_node_or_fragment(ctx, out, "a render function")
+        .map_err(|msg| ScriptError::new(ErrorKind::Runtime, msg))
 }
 
 #[cfg(test)]

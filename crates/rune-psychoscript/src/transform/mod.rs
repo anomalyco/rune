@@ -1,8 +1,8 @@
-//! Zero-config TypeScript type erasure and ESM-to-CJS lowering using Oxc.
+//! Zero-config TypeScript type erasure, JSX lowering, and ESM-to-CJS lowering using Oxc.
 //!
-//! Preserves 1:1 original line numbers across every erased TypeScript span and rewritten ESM
-//! import/export statement so runtime stack traces and syntax diagnostics point directly to the
-//! author's `.ts` / `.js` source lines.
+//! Preserves 1:1 original line numbers across every erased TypeScript span, lowered JSX element,
+//! and rewritten ESM import/export statement so runtime stack traces and syntax diagnostics point
+//! directly to the author's `.ts` / `.tsx` / `.jsx` / `.js` source lines.
 
 use std::borrow::Cow;
 
@@ -12,16 +12,18 @@ use oxc_ast::ast::{
     ClassElement, Declaration, ExportAllDeclaration, ExportDeclaration, ExportDefaultDeclaration,
     ExportDefaultDeclarationKind, ExportFromDeclaration, ExportNamedDeclaration, ExportSpecifier,
     FormalParameter, FormalParameterRest, Function, ImportDeclaration, ImportDeclarationSpecifier,
-    ImportOrExportKind, MethodDefinitionType, NewExpression, PropertyDefinitionType, Statement,
-    StringLiteral, TSAsExpression, TSExportAssignment, TSInstantiationExpression,
-    TSNamespaceExportDeclaration, TSNonNullExpression, TSSatisfiesExpression, TSTypeAnnotation,
-    TSTypeAssertion, TaggedTemplateExpression, VariableDeclarator,
+    ImportOrExportKind, JSXElement, JSXFragment, MethodDefinitionType, NewExpression,
+    PropertyDefinitionType, Statement, StringLiteral, TSAsExpression, TSExportAssignment,
+    TSInstantiationExpression, TSNamespaceExportDeclaration, TSNonNullExpression,
+    TSSatisfiesExpression, TSTypeAnnotation, TSTypeAssertion, TaggedTemplateExpression,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 
+mod jsx;
 mod text;
 
 use crate::{ErrorKind, ScriptError};
@@ -31,17 +33,23 @@ use text::{
     js_string_literal, needs_asi_semicolon, prop_access, skip_ws_and_comments, str_lit,
 };
 
-/// Transforms TypeScript (`.ts`) and ESM (`import`/`export`) modules into plain CommonJS JS
-/// while keeping line numbers identical to the input.
+/// Transforms TypeScript (`.ts`/`.tsx`), JSX (`.jsx`/`.tsx`), and ESM (`import`/`export`)
+/// modules into plain CommonJS JS while keeping line numbers identical to the input.
 ///
 /// Plain CommonJS `.js` files with no `import`/`export` tokens bypass parsing completely.
 pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>, ScriptError> {
+    let is_tsx = path.ends_with(".tsx");
+    let is_jsx = path.ends_with(".jsx");
     let is_ts = path.ends_with(".ts");
-    if !is_ts && !contains_esm_keyword(source) {
+    if !is_ts && !is_tsx && !is_jsx && !contains_esm_keyword(source) {
         return Ok(Cow::Borrowed(source));
     }
     let allocator = Allocator::default();
-    let st = if is_ts {
+    let st = if is_tsx {
+        SourceType::tsx()
+    } else if is_jsx {
+        SourceType::unambiguous().with_jsx(true)
+    } else if is_ts {
         SourceType::ts()
     } else {
         SourceType::unambiguous()
@@ -590,6 +598,14 @@ impl<'a> Visit<'a> for Collector<'_> {
     fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
         self.erase_opt(it.type_arguments.as_ref().map(|t| t.span));
         walk::walk_tagged_template_expression(self, it);
+    }
+
+    fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
+        jsx::visit_element(self, it);
+    }
+
+    fn visit_jsx_fragment(&mut self, it: &JSXFragment<'a>) {
+        jsx::visit_fragment(self, it);
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {

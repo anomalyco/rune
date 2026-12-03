@@ -9,7 +9,7 @@ use rune::{El, GrowthSpec, col};
 use rustc_hash::FxHashMap;
 
 use super::props::{self, Atom, Props, Value};
-use super::view::{mix, mix_salt, version_hash};
+use super::view::{mix, mix_salt, tag_id, version_hash};
 use super::{Callback, Event, top, wrap_handle};
 use crate::script::Inner;
 
@@ -195,7 +195,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
             }
         }
 
-        let env_salt = mix_salt(env.salt, env.dark, env.reduced_motion);
+        let env_salt = mix_salt(env.salt, env.dark, env.reduced_motion, env.event_tag);
         let explicit_version = version;
         let version = mix(explicit_version.unwrap_or(env.version), env_salt);
         let keys_version = match (row_key.is_some(), explicit_version) {
@@ -213,7 +213,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
             key: row_key,
             visible,
             gap,
-            id: format!("{}{key}", env.prefix).into(),
+            id: tag_id(format!("{}{key}", env.prefix), env.event_tag).into(),
             inline: !own,
             dark: env.dark,
             reduced_motion: env.reduced_motion,
@@ -358,7 +358,9 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
                 href: None,
                 fields: Rc::new([]),
             };
-            script.around_write(s, None, |tx| script.handle(&cb, event, tx));
+            script.around_write(s, None, |tx| {
+                let _ = script.handle(&cb, event, tx);
+            });
             true
         });
     }

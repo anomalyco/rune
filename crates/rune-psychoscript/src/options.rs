@@ -1,7 +1,7 @@
 //! [`ScriptOptions`]: host configuration for running a PsychoScript plugin VM.
 
 use std::any::Any;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use crate::bridge::{HostCtx, Val};
@@ -53,6 +53,40 @@ pub(crate) type AroundReadFn = dyn Fn(&dyn Any, &mut dyn FnMut());
 /// Maps an elevation name (`raised`, `floating`, `overlay`) to its shadows for light or dark mode.
 pub type Shadows = Rc<dyn Fn(&str, bool) -> Option<Vec<Shadow>>>;
 
+/// An owned, deferrable UI callback invocation passed to an [`EventRouter`].
+///
+/// A synchronous router invokes [`RoutedEvent::run`] immediately with the provided `tx`; a
+/// cross-window host can store or queue the `RoutedEvent` and run it later on the owning window's
+/// context.
+pub struct RoutedEvent {
+    pub(crate) script: Weak<crate::script::Inner>,
+    pub(crate) cb: Rc<crate::ui::Callback>,
+    pub(crate) event: crate::ui::Event,
+    pub(crate) tag: u64,
+}
+
+impl RoutedEvent {
+    /// The render tag captured when this callback was created inside [`Script::with_event_tag`](crate::Script::with_event_tag).
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    /// Dispatches this callback into its VM using `tx`, returning `true` if the script and
+    /// originating VM were still live.
+    pub fn run(self, tx: Option<&mut Tx>) -> bool {
+        let Some(script) = self.script.upgrade() else {
+            return false;
+        };
+        script.dispatch_callback(&self.cb, &self.event, tx)
+    }
+}
+
+/// Routes UI event callbacks created inside [`Script::with_event_tag`](crate::Script::with_event_tag).
+///
+/// Receives the render tag, an owned [`RoutedEvent`], and the originating `Option<&mut Tx>`.
+/// Return `true` if the event was handled or queued, or `false` to drop it.
+pub type EventRouter = Rc<dyn Fn(u64, RoutedEvent, Option<&mut Tx>) -> bool>;
+
 /// Host configuration for a [`Script`](crate::Script).
 #[derive(Clone)]
 pub struct ScriptOptions {
@@ -62,6 +96,7 @@ pub struct ScriptOptions {
     pub(crate) start: Option<Rc<StartFn>>,
     pub(crate) around: Option<Rc<AroundFn>>,
     pub(crate) around_read: Option<Rc<AroundReadFn>>,
+    pub(crate) event_router: Option<EventRouter>,
     pub(crate) nodes: Vec<HostNode>,
     pub(crate) time_limit: Duration,
     pub(crate) memory_limit: usize,
@@ -80,6 +115,7 @@ impl Default for ScriptOptions {
             start: None,
             around: None,
             around_read: None,
+            event_router: None,
             nodes: Vec::new(),
             time_limit: Duration::from_millis(250),
             memory_limit: 64 << 20,
@@ -133,6 +169,15 @@ impl ScriptOptions {
     /// Wraps read-only UI entries (`virtualList` `renderRow` and `rowKey`).
     pub fn around_read(mut self, around: impl Fn(&dyn Any, &mut dyn FnMut()) + 'static) -> Self {
         self.around_read = Some(Rc::new(around));
+        self
+    }
+
+    /// Routes tagged UI callbacks created inside [`Script::with_event_tag`](crate::Script::with_event_tag).
+    pub fn event_router(
+        mut self,
+        router: impl Fn(u64, RoutedEvent, Option<&mut Tx>) -> bool + 'static,
+    ) -> Self {
+        self.event_router = Some(Rc::new(router));
         self
     }
 

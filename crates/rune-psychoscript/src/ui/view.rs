@@ -6,8 +6,9 @@ use std::hash::{Hash, Hasher};
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::El;
 
+use super::nodes::take_node_or_fragment;
 use super::props::{self, Value};
-use super::{top, unwrap_handle, wrap_handle};
+use super::{top, wrap_handle};
 
 /// `view.Memo(key, version, build)`: caches the rendered subtree by `(key, version)`.
 pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
@@ -26,17 +27,23 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     if !ctx.is_fn(build_fn) {
         return Err(ctx.error("view.Memo needs a build function"));
     }
-    let Some((salt, prefix)) = top(|f| {
+    let Some((salt, prefix, event_tag)) = top(|f| {
         (
-            mix_salt(f.env.salt, f.env.dark, f.env.reduced_motion),
+            mix_salt(
+                f.env.salt,
+                f.env.dark,
+                f.env.reduced_motion,
+                f.env.event_tag,
+            ),
             f.env.prefix.clone(),
+            f.env.event_tag,
         )
     }) else {
         return Err(ctx.error("view.Memo can only be called while rendering"));
     };
 
     let mut failed: Option<String> = None;
-    let memo_key = format!("{prefix}{key_str}");
+    let memo_key = tag_id(format!("{prefix}{key_str}"), event_tag);
     let id = memo_key.clone();
     let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
         build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(id)
@@ -73,14 +80,20 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
             "ui.each needs items (array), a key and a version (field names or functions) and a build function",
         ));
     }
-    let Some((salt, prefix, surface, each_seq)) = top(|f| {
+    let Some((salt, prefix, surface, each_seq, event_tag)) = top(|f| {
         let seq = f.env.each_seq.get();
         f.env.each_seq.set(seq.wrapping_add(1));
         (
-            mix_salt(f.env.salt, f.env.dark, f.env.reduced_motion),
+            mix_salt(
+                f.env.salt,
+                f.env.dark,
+                f.env.reduced_motion,
+                f.env.event_tag,
+            ),
             f.env.prefix.clone(),
             f.env.surface.clone(),
             seq,
+            f.env.event_tag,
         )
     }) else {
         return Err(ctx.error("ui.each can only be called while rendering"));
@@ -115,7 +128,10 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
             .map_err(|e| ctx.error(&format!("ui.each: item {i}: {e}")))?;
 
         let mut failed: Option<String> = None;
-        let memo_id = format!("{prefix}{surface}:each:{each_seq}:{item_key}");
+        let memo_id = tag_id(
+            format!("{prefix}{surface}:each:{each_seq}:{item_key}"),
+            event_tag,
+        );
         let id = memo_id.clone();
         let el = rune::memo::memo_with_hash(memo_id, mix(version, salt), || {
             build_el(
@@ -172,23 +188,13 @@ fn build_el(
             *failed = Some(ctx.format_val(e));
             rune::el()
         }
-        Ok(out) => {
-            if out.is_nullish() {
-                return rune::el();
+        Ok(out) => match take_node_or_fragment(ctx, out, what) {
+            Ok(el) => el,
+            Err(message) => {
+                *failed = Some(message);
+                rune::el()
             }
-            let Some(handle) = unwrap_handle(ctx, out) else {
-                *failed = Some(format!("{what} must return a ui node"));
-                return rune::el();
-            };
-            match top(|f| f.take(handle)) {
-                Some(Ok(el)) => el,
-                Some(Err(message)) => {
-                    *failed = Some(message);
-                    rune::el()
-                }
-                None => rune::el(),
-            }
-        }
+        },
     }
 }
 
@@ -216,6 +222,17 @@ pub(crate) fn mix(version: u64, salt: u64) -> u64 {
     h.finish()
 }
 
-pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool) -> u64 {
-    mix(salt, u64::from(reduced_motion) | (u64::from(dark) << 1))
+pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: Option<u64>) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    (salt, dark, reduced_motion, event_tag).hash(&mut h);
+    h.finish()
+}
+
+/// Appends `@<tag>` to a memo ID when `event_tag` is active so rendering the same surface or
+/// memo key under two different tags in the same frame never collides in `rune::memo`.
+pub(crate) fn tag_id(base: String, event_tag: Option<u64>) -> String {
+    match event_tag {
+        Some(tag) => format!("{base}@{tag}"),
+        None => base,
+    }
 }

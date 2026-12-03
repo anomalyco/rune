@@ -1,4 +1,4 @@
-//! [`Script::watch`]: watches `.js`, `.ts` (excluding `.d.ts`), and `.json` files under a script
+//! [`Script::watch`]: watches `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` files under a script
 //! folder on a background thread with a 40 ms debounce and swaps the VM cleanly on the next
 //! [`Script::poll`].
 
@@ -81,12 +81,12 @@ pub(crate) fn is_watched_path(path: &Path) -> bool {
     }
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("js" | "ts" | "json")
+        Some("js" | "jsx" | "ts" | "tsx" | "json")
     )
 }
 
 impl Script {
-    /// Reloads from `dir` whenever a `.js`, `.ts` (excluding `.d.ts`), or `.json`
+    /// Reloads from `dir` whenever a `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), or `.json`
     /// file changes, debouncing bursts by 40 ms (capped at 500 ms) so multi-file saves trigger
     /// a single reload.
     pub fn watch(&self, dir: impl AsRef<Path>) -> notify::Result<()> {

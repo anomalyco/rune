@@ -94,22 +94,37 @@ impl ModuleLoader {
             return Some(base.to_owned());
         }
         if let Some(stem) = base.strip_suffix(".js") {
-            let ts = format!("{stem}.ts");
-            if self.compiled.module(&ts).is_some() {
-                return Some(ts);
+            for ext in [".ts", ".tsx", ".jsx"] {
+                let cand = format!("{stem}{ext}");
+                if self.compiled.module(&cand).is_some() {
+                    return Some(cand);
+                }
             }
             return None;
         }
-        if base.ends_with(".ts") || base.ends_with(".json") {
+        if let Some(stem) = base.strip_suffix(".jsx") {
+            let tsx = format!("{stem}.tsx");
+            if self.compiled.module(&tsx).is_some() {
+                return Some(tsx);
+            }
+            return None;
+        }
+        if base.ends_with(".ts") || base.ends_with(".tsx") || base.ends_with(".json") {
             return None;
         }
         let candidates = [
             format!("{base}.js"),
             format!("{base}.ts"),
+            format!("{base}.tsx"),
+            format!("{base}.jsx"),
             format!("{base}/index.js"),
             format!("{base}/index.ts"),
+            format!("{base}/index.tsx"),
+            format!("{base}/index.jsx"),
             format!("{base}/init.js"),
             format!("{base}/init.ts"),
+            format!("{base}/init.tsx"),
+            format!("{base}/init.jsx"),
             format!("{base}.json"),
         ];
         candidates

@@ -9,8 +9,11 @@ use crate::{Data, Script, Sources};
 #[test]
 fn watched_path_includes_ts_and_skips_d_ts() {
     assert!(is_watched_path(Path::new("init.js")));
+    assert!(is_watched_path(Path::new("init.jsx")));
     assert!(is_watched_path(Path::new("init.ts")));
+    assert!(is_watched_path(Path::new("init.tsx")));
     assert!(is_watched_path(Path::new("views/row.ts")));
+    assert!(is_watched_path(Path::new("views/Card.tsx")));
     assert!(is_watched_path(Path::new("data.json")));
     assert!(!is_watched_path(Path::new("types.d.ts")));
     assert!(!is_watched_path(Path::new("Cargo.toml")));
