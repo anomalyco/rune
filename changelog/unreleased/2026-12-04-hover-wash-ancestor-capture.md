@@ -1,0 +1,1 @@
+- Fix hover washes and hover groups flashing off and back on during a click when an ancestor captures the press (such as clickable containers or selectable Markdown tables inside focusable containers): already-lit elements now stay lit while the pointer remains over them, while capture continues to gate new hover entries and keyboard or shared-group hover.

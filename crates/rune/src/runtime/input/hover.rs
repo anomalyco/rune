@@ -612,22 +612,23 @@ impl RuntimeCore {
     fn hover_flip(&self, i: usize, top: Option<usize>, captured: Option<&str>, alone: Option<usize>, shared: &[Rc<str>]) -> Option<Flip> {
         let n = &self.tree.nodes[i];
         if !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()) || self.subtree_exiting(i) { return None; }
-        let vc = n.vis.cold.get();
-        let inside = self.pointer_hovers(i, top)
+        let (vc, pointer_inside) = (n.vis.cold.get(), self.pointer_hovers(i, top));
+        let inside = pointer_inside
             || (!shared.is_empty() && vc.and_then(|c| c.hover_share.as_ref()).is_some_and(|k| shared.contains(k)))
             || (n.vis_flags.hover_group() && !vc.is_some_and(|c| c.hover_pointer_only) && self.keyboard_within(i));
-        let capture_inside = if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
-        let held = captured == Some(n.path.as_str()) && capture_inside;
+        let held = captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let allowed = self.allowed(i);
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
-        let on = allowed && (inside || held) && !shadowed && captured.is_none_or(|p| holds(&n.path, p));
+        let prev = self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0);
+        // Keep an already-lit element on while pointer_hovers stays true; capture still gates new entries and shared/keyboard hover.
+        let on = allowed && (inside || held) && !shadowed
+            && (captured.is_none_or(|p| holds(&n.path, p)) || (prev > 0.0 && pointer_inside));
         let anim = match n.hover_motion() {
             Some((enter, exit)) => if on { enter } else { exit },
             None if on => Anim::INSTANT,
             None => rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).into(),
         };
-        let changed = self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0) != on as u8 as f32;
-        Some(Flip { i, id: n.id, on, anim, changed, now: !on && !allowed, member: false })
+        Some(Flip { i, id: n.id, on, anim, changed: prev != on as u8 as f32, now: !on && !allowed, member: false })
     }
 
     fn group_above(&self, i: usize) -> Option<usize> {
@@ -817,3 +818,6 @@ mod tests;
 #[cfg(test)]
 #[path = "../hover_within_tests.rs"]
 mod within_tests;
+#[cfg(test)]
+#[path = "../hover_capture_tests.rs"]
+mod capture_tests;
