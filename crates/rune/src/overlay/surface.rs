@@ -244,9 +244,13 @@ impl OverlayCore {
         }
         // The overlay's own device was already the best for its surface, translucent or not; a
         // device shared from another overlay must composite this one's translucent pixels.
-        let pooled = self.gpu.clone().map(|gpu| (gpu, false)).or_else(|| self.gpu_pool.borrow().upgrade().filter(|gpu| {
-            !gpu.is_lost() && gpu.device.features().contains(features & gpu.adapter.features())
-        }).map(|gpu| (gpu, true)));
+        let pooled = self.gpu.clone().map(|gpu| (gpu, false)).or_else(|| {
+            self.gpu_pool.borrow().upgrade()
+                .filter(|gpu| !gpu.is_lost())
+                .or_else(crate::render::live_surface_gpu)
+                .filter(|gpu| gpu.device.features().contains(features & gpu.adapter.features()))
+                .map(|gpu| (gpu, true))
+        });
         let reused = pooled.and_then(|(gpu, translucent)| make(&gpu.instance).filter(|s| crate::render::translucency::serves(&gpu, s, features, translucent)).map(|s| (gpu, s)));
         let logical = self.at.size;
         let srgb_blend = app.rt().srgb_blend();
@@ -330,6 +334,8 @@ impl OverlayCore {
                             }
                             return None;
                         }
+                        *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
+                        crate::render::surface_gpu(&gpu);
                         self.gpu = Some(gpu);
                         (surface, configured, had_own)
                     }

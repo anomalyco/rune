@@ -21,6 +21,7 @@ pub(super) struct WarmRenderer {
     pub(super) shader: dxbc::Shaders,
     pub(super) layout: wgpu::PipelineLayout,
     pub(super) vertex_entry: &'static str,
+    pub(super) uber_key: super::pipelines::cache::UberKey,
     pub(super) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub(super) bind_group: wgpu::BindGroup,
     pub(super) bind_layout: wgpu::BindGroupLayout,
@@ -80,6 +81,7 @@ impl Renderer {
             shader,
             layout,
             vertex_entry,
+            uber_key,
             extra,
             bind_group,
             bind_layout,
@@ -131,6 +133,7 @@ impl Renderer {
             shader,
             layout,
             vertex_entry,
+            uber_key,
             extra,
             bind_group,
             bind_layout,
@@ -212,6 +215,7 @@ impl Renderer {
             shader,
             layout,
             vertex_entry,
+            uber_key,
             extra,
             bind_group,
             bind_layout,
@@ -261,6 +265,7 @@ impl Renderer {
             shader,
             layout,
             vertex_entry,
+            uber_key,
             extra,
             bind_group,
             bind_layout,
@@ -310,6 +315,16 @@ pub(crate) fn surface_gpu(gpu: &std::sync::Arc<super::Gpu>) {
     super::prewarm::surface_gpu(gpu);
     #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
     let _ = gpu;
+}
+
+/// The active non-lost `Gpu` currently backing a live window or overlay surface, if any.
+/// Returns `None` on macOS (where panels and windows prewarm/pool independently).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn live_surface_gpu() -> Option<std::sync::Arc<super::Gpu>> {
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    { super::prewarm::live() }
+    #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+    { None }
 }
 
 /// A hidden overlay's device and renderer, its surface dropped, for the next window's or

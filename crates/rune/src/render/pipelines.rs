@@ -1,6 +1,8 @@
 //! Building the renderer and its uber pipelines: the pipeline for each target format and blend,
 //! the sampled textures the CPU fills, and the bind group the uber shader reads.
 
+pub(super) mod cache;
+
 use super::{
     ATLAS_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
     shader_check::{self, ShaderError, UberCheck},
@@ -61,7 +63,6 @@ impl Renderer {
         let stand_in = Self::image_texture(device, 1, 1);
         // Subpixel text waits for the subpixel pipeline (`lcd_ready`), not just the feature.
         if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) { crate::text::note_dual_source(false); }
-        let spring_layout = properties.map(|_| crate::gpu::springs::Bindings::layout(device));
         let vertex_entry = if properties.is_some() { "vs_springs" } else { "vs" };
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
         let mut uber_check = UberCheck::default();
@@ -78,32 +79,85 @@ impl Renderer {
         } else {
             Self::start_windfoil(device, &variant::BuildContext { format, vertex_entry, globals: &globals, stand_in: &stand_in })
         };
-        let built = match windfoil {
-            Some(built) => Ok((built.bind_layout, built.layout, built.shader, built.pipeline)),
+        let (uber_key, built) = match windfoil {
+            Some(built) => (
+                cache::UberKey::Windfoil { precompiled: cache::windfoil_precompiled() },
+                Ok((built.bind_layout, built.layout, None, built.shader, built.pipeline)),
+            ),
             None => {
-                let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: None,
-                    entries: &metallib::uber_bind_entries(),
-                });
-                let layouts = [Some(&bgl), spring_layout.as_ref()];
-                let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(
-                    &layouts, properties.is_some(),
-                ));
-                let make_pipeline = |shader: &dxbc::Shaders| Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver);
-                let res = if properties.is_some() {
-                    let source = format!("{}\n{}", super::uber_wgsl::classic(), crate::gpu::springs::SHADER);
-                    shader_check::checked_sync(device, || {
-                        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("uber"),
-                            source: wgpu::ShaderSource::Wgsl(source.into()),
-                        }));
-                        let pipeline = make_pipeline(&shader);
-                        (shader, pipeline)
-                    })
+                let uber_key = if properties.is_some() {
+                    cache::UberKey::ClassicSprings
                 } else {
-                    metallib::uber_shader_and_pipeline(device, make_pipeline)
+                    cache::UberKey::Classic { precompiled: cache::classic_precompiled() }
                 };
-                res.map(|(shader, pipeline)| (bgl, layout, shader, pipeline))
+                #[cfg(test)]
+                let refuse_classic = shader_check::refuse_classic();
+                #[cfg(not(test))]
+                let refuse_classic = false;
+                let device_cache = (!refuse_classic).then(|| cache::for_device(device)).flatten();
+                let pipe_key = cache::UberPipelineKey {
+                    uber: uber_key,
+                    format,
+                    vertex_entry,
+                    blend: Blend::SourceOver,
+                };
+                let cached_uber = device_cache.as_ref().and_then(|c| c.get_uber(uber_key));
+                let cached_pipe = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key));
+                let built = match (cached_uber, cached_pipe) {
+                    (Some(u), Some(pipeline)) => {
+                        Ok((u.bind_layout, u.layout, u.spring_layout, u.shader, pipeline))
+                    }
+                    (Some(u), None) => {
+                        let pipeline = shader_check::checked_sync(device, || {
+                            Self::pipeline(device, &u.layout, &u.shader, format, vertex_entry, Blend::SourceOver)
+                        });
+                        pipeline.map(|pipeline| {
+                            if let Some(c) = &device_cache {
+                                c.put_uber_pipeline(pipe_key, pipeline.clone());
+                            }
+                            (u.bind_layout, u.layout, u.spring_layout, u.shader, pipeline)
+                        })
+                    }
+                    (None, _) => {
+                        let spring_layout = properties.map(|_| crate::gpu::springs::Bindings::layout(device));
+                        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: None,
+                            entries: &metallib::uber_bind_entries(),
+                        });
+                        let layouts = [Some(&bgl), spring_layout.as_ref()];
+                        let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(
+                            &layouts, properties.is_some(),
+                        ));
+                        let make_pipeline = |shader: &dxbc::Shaders| Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver);
+                        let res = if properties.is_some() {
+                            let source = format!("{}\n{}", super::uber_wgsl::classic(), crate::gpu::springs::SHADER);
+                            shader_check::checked_sync(device, || {
+                                let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                                    label: Some("uber"),
+                                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                                }));
+                                let pipeline = make_pipeline(&shader);
+                                (shader, pipeline)
+                            })
+                        } else {
+                            metallib::uber_shader_and_pipeline(device, make_pipeline)
+                        };
+                        res.map(|(shader, pipeline)| {
+                            if let Some(c) = &device_cache {
+                                c.put_uber(uber_key, cache::CachedUber {
+                                    bind_layout: bgl.clone(),
+                                    layout: layout.clone(),
+                                    spring_layout: spring_layout.clone(),
+                                    shader: shader.clone(),
+                                    source: variant::Source::Compiled,
+                                });
+                                c.put_uber_pipeline(pipe_key, pipeline.clone());
+                            }
+                            (bgl, layout, spring_layout, shader, pipeline)
+                        })
+                    }
+                };
+                (uber_key, built)
             }
         };
         #[cfg(target_arch = "wasm32")]
@@ -111,7 +165,7 @@ impl Renderer {
             let answer = shader_check::pop_scope_answer(scopes, &uber_check_wake);
             let _ = uber_check.step(&mut uber_check_seq, shader_check::UberCheckEvent::Started(answer));
         }
-        let (bgl, layout, shader, pipeline) = built?;
+        let (bgl, layout, spring_layout, shader, pipeline) = built?;
         let atlas = Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS);
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, None);
         let instances = rune_staging::GrowBuffer::new(
@@ -133,6 +187,7 @@ impl Renderer {
             shader,
             layout,
             vertex_entry,
+            uber_key,
             extra: Vec::new(),
             bind_group,
             bind_layout: bgl,
@@ -187,6 +242,29 @@ impl Renderer {
         blend: Blend,
     ) -> wgpu::RenderPipeline {
         Self::pipeline_with(device, layout, shader, format, vertex_entry, "uber", super::blend_state(blend))
+    }
+
+    pub(super) fn cached_uber_pipeline(
+        device: &wgpu::Device,
+        uber: cache::UberKey,
+        layout: &wgpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: wgpu::TextureFormat,
+        vertex_entry: &'static str,
+        blend: Blend,
+    ) -> wgpu::RenderPipeline {
+        let key = cache::UberPipelineKey { uber, format, vertex_entry, blend };
+        let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+            .then(|| cache::for_device(device))
+            .flatten();
+        if let Some(pipeline) = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(key)) {
+            return pipeline;
+        }
+        let pipeline = Self::pipeline(device, layout, shader, format, vertex_entry, blend);
+        if let Some(c) = &device_cache {
+            c.put_uber_pipeline(key, pipeline.clone());
+        }
+        pipeline
     }
 
     pub(super) fn pipeline_with(
@@ -296,7 +374,7 @@ impl Renderer {
     /// Builds the pipeline for another target format (e.g. an `Rgba16Float` layer), once.
     pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
-            let p = Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
+            let p = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
             self.extra.push((format, p));
         }
         if self.layer_stats().targets > 0 { self.add_layer_format(device, format); }
@@ -323,17 +401,32 @@ impl Renderer {
         let next = match self.extra.iter().position(|(f, _)| *f == format) {
             Some(i) => self.extra.swap_remove(i).1,
             None => {
-                #[cfg(target_arch = "wasm32")]
-                let web_scopes = crate::platform::web::health::Scopes::push(device);
-                let built = shader_check::checked_sync(device, || {
-                    Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver)
-                });
-                #[cfg(target_arch = "wasm32")]
-                if let Some(scopes) = web_scopes {
-                    let answer = shader_check::pop_scope_answer(scopes, &self.uber_check_wake);
-                    let _ = self.uber_check.step(&mut self.uber_check_seq, shader_check::UberCheckEvent::Started(answer));
+                let pipe_key = cache::UberPipelineKey {
+                    uber: self.uber_key,
+                    format,
+                    vertex_entry: self.vertex_entry,
+                    blend: Blend::SourceOver,
+                };
+                let device_cache = cache::for_device(device);
+                if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key)) {
+                    cached
+                } else {
+                    #[cfg(target_arch = "wasm32")]
+                    let web_scopes = crate::platform::web::health::Scopes::push(device);
+                    let built = shader_check::checked_sync(device, || {
+                        Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver)
+                    });
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(scopes) = web_scopes {
+                        let answer = shader_check::pop_scope_answer(scopes, &self.uber_check_wake);
+                        let _ = self.uber_check.step(&mut self.uber_check_seq, shader_check::UberCheckEvent::Started(answer));
+                    }
+                    let pipeline = built?;
+                    if let Some(c) = &device_cache {
+                        c.put_uber_pipeline(pipe_key, pipeline.clone());
+                    }
+                    pipeline
                 }
-                built?
             }
         };
         let old = std::mem::replace(&mut self.pipeline, next);

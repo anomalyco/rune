@@ -1,0 +1,318 @@
+use std::sync::Arc;
+
+use bytemuck::Zeroable;
+
+use super::{BoundedList, DeviceId, MAX_PIPELINES_PER_FAMILY, for_device, is_registered};
+use crate::render::{
+    Blend, Gpu, Instance, KIND_BACKDROP_BLUR, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
+    OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, backdrop_blur, layer_blur, layers,
+    surface_alpha::AlphaSurface,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::render::csd_corners::CsdCorners;
+
+#[cfg(feature = "test-gpu-counters")]
+fn hal_counters(device: &wgpu::Device) -> (isize, isize) {
+    let c = device.get_internal_counters().hal;
+    (c.shader_modules.read(), c.render_pipelines.read())
+}
+
+fn rect(bounds: [f32; 4], fill: [f32; 4]) -> Instance {
+    Instance { rect: bounds, fill, clip: NO_CLIP, params: [0.0, KIND_RECT, 0.0, 1.0], ..Instance::zeroed() }
+}
+
+fn render_one(gpu: &Gpu, renderer: &mut Renderer, target: &Offscreen, instances: &[Instance]) -> Vec<u8> {
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, instances, (target.width, target.height));
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    target.read(&gpu.device)
+}
+
+#[test]
+fn bounded_list_evicts_oldest_entries_at_capacity() {
+    let mut list = BoundedList::<usize, usize>::default();
+    for i in 0..(MAX_PIPELINES_PER_FAMILY + 4) {
+        list.insert(i, i * 10);
+    }
+    assert_eq!(list.len(), MAX_PIPELINES_PER_FAMILY);
+    for evicted in 0..4 {
+        assert_eq!(list.get(&evicted), None, "oldest entry {evicted} must be evicted");
+    }
+    for kept in 4..(MAX_PIPELINES_PER_FAMILY + 4) {
+        assert_eq!(list.get(&kept), Some(kept * 10));
+    }
+}
+
+#[test]
+fn two_renderers_on_same_gpu_share_uber_shaders_layouts_and_pipelines() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    assert!(is_registered(&gpu.device));
+
+    let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r1.wait_pinned();
+
+    #[cfg(feature = "test-gpu-counters")]
+    let before = hal_counters(&gpu.device);
+
+    let mut r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r2.wait_pinned();
+
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(
+        hal_counters(&gpu.device),
+        before,
+        "second Renderer on the same Gpu must create zero extra shader modules or render pipelines",
+    );
+
+    assert_eq!(r1.pipeline, r2.pipeline, "renderers on one device share the uber pipeline");
+    assert_eq!(r1.shader.vertex, r2.shader.vertex, "renderers share uber vertex module");
+    assert_eq!(r1.shader.fragment, r2.shader.fragment, "renderers share uber fragment module");
+    assert_eq!(r1.bind_layout, r2.bind_layout, "renderers share uber bind group layout");
+    assert_eq!(r1.layout, r2.layout, "renderers share uber pipeline layout");
+    assert_ne!(r1.globals, r2.globals, "mutable uniform buffers remain per-Renderer");
+    assert_ne!(r1.atlas, r2.atlas, "mutable glyph atlases remain per-Renderer");
+    assert_ne!(r1.device_key(), r2.device_key(), "each Renderer keeps its own DeviceKey");
+
+    // Both renderers draw independently without interfering with each other's state.
+    let t1 = Offscreen::new(&gpu.device, 16, 16);
+    let t2 = Offscreen::new(&gpu.device, 16, 16);
+    let p1 = render_one(&gpu, &mut r1, &t1, &[rect([0.0, 0.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0])]);
+    let p2 = render_one(&gpu, &mut r2, &t2, &[rect([0.0, 0.0, 16.0, 16.0], [0.0, 0.0, 1.0, 1.0])]);
+    let center = (8 * 16 + 8) * 4;
+    assert_eq!(&p1[center..center + 4], &[255, 0, 0, 255]);
+    assert_eq!(&p2[center..center + 4], &[0, 0, 255, 255]);
+}
+
+#[test]
+fn classic_and_springs_renderers_share_per_variant_without_colliding() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let c1 = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
+    let c2 = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
+    assert_eq!(c1.pipeline, c2.pipeline);
+    assert_eq!(c1.shader.vertex, c2.shader.vertex);
+    assert_eq!(c1.bind_layout, c2.bind_layout);
+
+    use crate::gpu::springs::{Node, Track};
+    let node = Node { x: Track::constant(0.0), y: Track::constant(0.0), opacity: Track::constant(1.0) };
+    let s1 = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &[0]);
+    let s2 = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &[0]);
+    assert_eq!(s1.pipeline, s2.pipeline);
+    assert_eq!(s1.shader.vertex, s2.shader.vertex);
+    assert_ne!(c1.pipeline, s1.pipeline, "classic and spring variants must not collide");
+}
+
+#[test]
+fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r1.wait_pinned();
+    r2.wait_pinned();
+
+    // Isolated layers + PlusLighter + LayerBlur + BackdropBlur on r1 populate the cache.
+    let target = Offscreen::new(&gpu.device, 32, 32);
+    let scene = [
+        rect([0.0, 0.0, 32.0, 32.0], [0.2, 0.3, 0.4, 1.0]),
+        Instance::begin_layer(
+            [4.0, 4.0, 16.0, 16.0],
+            NO_CLIP,
+            LayerSpec { opacity: 0.7, blend: Blend::PlusLighter, blur: 3.0, ..Default::default() },
+        ),
+        rect([4.0, 4.0, 16.0, 16.0], [0.8, 0.2, 0.2, 1.0]),
+        Instance::end_layer(),
+        Instance {
+            rect: [0.0, 16.0, 32.0, 16.0],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            clip: NO_CLIP,
+            params: [4.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+            ..Instance::zeroed()
+        },
+    ];
+    let _ = render_one(&gpu, &mut r1, &target, &scene);
+
+    // Trigger LayerBlur, AlphaSurface, CsdCorners, and BackdropBlur directly too.
+    let lb1 = layer_blur::Pipeline::new(&gpu.device, layers::FORMAT);
+    let alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
+    #[cfg(not(target_arch = "wasm32"))]
+    let csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key);
+    bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+
+    #[cfg(feature = "test-gpu-counters")]
+    let before = hal_counters(&gpu.device);
+
+    // Second renderer and second pass instances on the same device must hit the cache.
+    let _ = render_one(&gpu, &mut r2, &target, &scene);
+    let lb2 = layer_blur::Pipeline::new(&gpu.device, layers::FORMAT);
+    let alpha2 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
+    #[cfg(not(target_arch = "wasm32"))]
+    let csd2 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key);
+    bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(
+        hal_counters(&gpu.device),
+        before,
+        "recreating built-in passes on the same Gpu must allocate zero new shader modules or pipelines",
+    );
+
+    // Ensure r1 and r2 share the additive and layer-blur pipelines.
+    assert_eq!(r1.layers.additive, r2.layers.additive);
+    assert!(r1.layers.additive.is_some());
+    assert!(r1.layers.blur.is_some() && r2.layers.blur.is_some());
+    let _ = (lb1, lb2, alpha1, alpha2, bb1, bb2);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (csd1, csd2);
+
+    // Format switch on r2 reuses the pipeline already cached by r1.
+    r1.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r1.wait_pinned();
+    #[cfg(feature = "test-gpu-counters")]
+    let before_switch = hal_counters(&gpu.device);
+    r2.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r2.wait_pinned();
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(
+        hal_counters(&gpu.device),
+        before_switch,
+        "switching a second Renderer to an already-built format reuses cached pipelines",
+    );
+    assert_eq!(r1.pipeline, r2.pipeline);
+}
+
+#[test]
+fn damage_blit_and_clear_pipelines_are_cached_per_device() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let target = Offscreen::new(&gpu.device, 32, 32);
+    let rects = [rect([2.0, 2.0, 12.0, 12.0], [1.0, 0.5, 0.2, 1.0])];
+
+    // Transparent clear + non-COPY_DST blit path builds both Clear and Blit pipelines on r1.
+    for _ in 0..2 {
+        r1.prepare(&gpu.device, &gpu.queue, &mut atlas, &rects, (32, 32));
+        r1.arm_damage(&gpu.device, &gpu.queue, &[[2, 2, 12, 12]], [0.0; 4], (32, 32), OFFSCREEN_FORMAT, false);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r1.draw(&mut enc, &target.view, [0.0; 4]);
+        r1.submit(&gpu.queue, enc);
+    }
+
+    let cache = for_device(&gpu.device).expect("live cache");
+    assert!(cache.get_damage_blit(OFFSCREEN_FORMAT).is_some(), "damage blit pipeline cached");
+    assert!(cache.get_damage_clear(OFFSCREEN_FORMAT).is_some(), "damage clear pipeline cached");
+
+    #[cfg(feature = "test-gpu-counters")]
+    let before = hal_counters(&gpu.device);
+    for _ in 0..2 {
+        r2.prepare(&gpu.device, &gpu.queue, &mut atlas, &rects, (32, 32));
+        r2.arm_damage(&gpu.device, &gpu.queue, &[[2, 2, 12, 12]], [0.0; 4], (32, 32), OFFSCREEN_FORMAT, false);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r2.draw(&mut enc, &target.view, [0.0; 4]);
+        r2.submit(&gpu.queue, enc);
+    }
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(
+        hal_counters(&gpu.device),
+        before,
+        "second Renderer damage blit & clear must reuse cached pipelines",
+    );
+}
+
+#[test]
+fn cache_evicts_cleanly_on_gpu_mark_lost_and_on_gpu_drop() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let cache = for_device(&gpu.device).expect("registered cache");
+    assert!(cache.total_entries() > 0);
+    assert!(cache.uber_pipeline_count() > 0);
+
+    // Eviction on mark_lost clears every cached GPU handle immediately and refuses new inserts.
+    gpu.mark_lost();
+    assert!(!is_registered(&gpu.device), "mark_lost must unregister the device");
+    assert!(for_device(&gpu.device).is_none(), "lost device must not return a cache");
+    assert_eq!(cache.total_entries(), 0, "mark_lost must drop all cached pipelines/shaders");
+    cache.put_uber_pipeline(
+        super::UberPipelineKey {
+            uber: super::UberKey::ClassicSprings,
+            format: OFFSCREEN_FORMAT,
+            vertex_entry: "vs",
+            blend: Blend::SourceOver,
+        },
+        r.pipeline.clone(),
+    );
+    assert_eq!(cache.total_entries(), 0, "evicted cache must reject post-eviction inserts");
+    drop((r, cache, gpu));
+
+    // Eviction on Gpu::drop releases the cache immediately without leaking any handles.
+    let Some(gpu2) = Gpu::test_headless() else { return };
+    let r2 = Renderer::new(&gpu2.device, OFFSCREEN_FORMAT);
+    let weak = Arc::downgrade(&for_device(&gpu2.device).expect("registered cache"));
+    assert!(weak.upgrade().is_some_and(|c| c.total_entries() > 0));
+    drop(r2);
+    drop(gpu2);
+    assert!(weak.upgrade().is_none(), "dropping Gpu must release its DevicePipelineCache");
+}
+
+#[test]
+fn cache_evicts_on_device_destroy_lost_callback() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let _r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let cache = for_device(&gpu.device).expect("registered cache");
+    assert!(cache.total_entries() > 0);
+
+    gpu.device.destroy();
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    assert!(gpu.is_lost(), "destroyed device triggers lost callback");
+    assert!(!is_registered(&gpu.device), "lost callback must unregister the device");
+    assert_eq!(cache.total_entries(), 0, "lost callback must clear all cached GPU handles");
+}
+
+#[test]
+fn separate_gpu_devices_have_distinct_identities_and_never_collide() {
+    let Some(gpu_a) = Gpu::test_headless() else { return };
+    let Some(gpu_b) = Gpu::test_headless() else { return };
+    assert_ne!(
+        DeviceId::of(&gpu_a.device),
+        DeviceId::of(&gpu_b.device),
+        "distinct live wgpu::Devices must have distinct DeviceIds",
+    );
+    let mut ra = Renderer::new(&gpu_a.device, OFFSCREEN_FORMAT);
+    let mut rb = Renderer::new(&gpu_b.device, OFFSCREEN_FORMAT);
+    let ta = Offscreen::new(&gpu_a.device, 8, 8);
+    let tb = Offscreen::new(&gpu_b.device, 8, 8);
+    let pa = render_one(&gpu_a, &mut ra, &ta, &[rect([0.0, 0.0, 8.0, 8.0], [0.0, 1.0, 0.0, 1.0])]);
+    let pb = render_one(&gpu_b, &mut rb, &tb, &[rect([0.0, 0.0, 8.0, 8.0], [1.0, 1.0, 0.0, 1.0])]);
+    let center = (4 * 8 + 4) * 4;
+    assert_eq!(&pa[center..center + 4], &[0, 255, 0, 255]);
+    assert_eq!(&pb[center..center + 4], &[255, 255, 0, 255]);
+}
+
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[test]
+fn live_surface_gpu_reuses_active_gpu_and_clears_on_loss_or_drop() {
+    let _prewarm = crate::render::lock_prewarm_for_test();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let gpu = Arc::new(gpu);
+    crate::render::surface_gpu(&gpu);
+
+    let live = crate::render::live_surface_gpu().expect("live surface GPU should be reusable on Windows and Linux");
+    assert!(Arc::ptr_eq(&live, &gpu));
+    drop(live);
+
+    gpu.mark_lost();
+    assert!(crate::render::live_surface_gpu().is_none(), "lost GPU must not be reused");
+    drop(gpu);
+
+    let Some(gpu2) = Gpu::test_headless() else { return };
+    let gpu2 = Arc::new(gpu2);
+    crate::render::surface_gpu(&gpu2);
+    assert!(crate::render::live_surface_gpu().is_some_and(|g| Arc::ptr_eq(&g, &gpu2)));
+    drop(gpu2);
+    assert!(crate::render::live_surface_gpu().is_none(), "dropped GPU must not stay alive in LIVE");
+}

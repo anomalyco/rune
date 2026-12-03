@@ -35,10 +35,23 @@ pub(crate) struct CsdCorners {
 
 impl CsdCorners {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rounded corners"),
-            source: wgpu::ShaderSource::Wgsl(
-                r#"
+        // A vertex is its clip-space position, its corner arc's centre in device pixels, and the
+        // arc's radius.
+        let vertex = std::mem::size_of::<f32>() as wgpu::BufferAddress;
+        let stride = 5 * vertex;
+        let cache = super::pipelines::cache::for_device(device);
+        let pipeline = cache
+            .as_ref()
+            .and_then(|c| c.get_csd_corners(format))
+            .unwrap_or_else(|| {
+                let shader = cache
+                    .as_ref()
+                    .and_then(|c| c.get_csd_corners_shader())
+                    .unwrap_or_else(|| {
+                        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("rounded corners"),
+                            source: wgpu::ShaderSource::Wgsl(
+                                r#"
 // `centre` is the corner arc's centre in device pixels, flat across the corner's square, and
 // `radius` is the arc's radius in device pixels, so the fade is one pixel wide whatever the scale.
 // Measuring from `@builtin(position).xy` uses the rasterizer's exact pixel centre instead of an
@@ -65,59 +78,65 @@ struct Vertex {
     return vec4(0.0, 0.0, 0.0, outside);
 }
 "#
-                .into(),
-            ),
-        });
-        // A vertex is its clip-space position, its corner arc's centre in device pixels, and the
-        // arc's radius.
-        let vertex = std::mem::size_of::<f32>() as wgpu::BufferAddress;
-        let stride = 5 * vertex;
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rounded corners"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: stride,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 2 * vertex, shader_location: 1 },
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4 * vertex, shader_location: 2 },
-                    ],
-                })],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // The target's colour and alpha both times the arc's coverage: what the
-                    // fragment keeps, and nothing where it is outside the arc.
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
+                                .into(),
+                            ),
+                        });
+                        if let Some(c) = &cache {
+                            c.put_csd_corners_shader(shader.clone());
+                        }
+                        shader
+                    });
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("rounded corners"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: stride,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &[
+                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
+                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 2 * vertex, shader_location: 1 },
+                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4 * vertex, shader_location: 2 },
+                            ],
+                        })],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            // The target's colour and alpha both times the arc's coverage: what the
+                            // fragment keeps, and nothing where it is outside the arc.
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
                     }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+                    multiview_mask: None,
+                    cache: None,
+                });
+                if let Some(c) = &cache {
+                    c.put_csd_corners(format, pipeline.clone());
+                }
+                pipeline
+            });
         let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rounded corners"),
             // Two corners, two triangles each, five values a vertex.

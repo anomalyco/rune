@@ -75,7 +75,6 @@ pub(crate) fn surface_gpu(gpu: &Arc<Gpu>) {
 
 /// The device a surface draws with now, if any. A lost one is no device to share, so it reads as
 /// none and `warm` makes another.
-#[cfg(target_os = "linux")]
 pub(super) fn live() -> Option<Arc<Gpu>> {
     lock(&LIVE).upgrade().filter(|gpu| !gpu.is_lost())
 }

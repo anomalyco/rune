@@ -124,6 +124,8 @@ pub(crate) use layers::MAX_CACHE_DIM;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use warmup::live_surface_gpu;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::surface_gpu;
 #[cfg(target_os = "linux")]
 pub(crate) use warmup::{warm_gpu_made, warm_gpu_then};
@@ -344,6 +346,7 @@ pub struct Renderer {
     shader: dxbc::Shaders,
     layout: wgpu::PipelineLayout,
     vertex_entry: &'static str,
+    uber_key: pipelines::cache::UberKey,
     /// Pipelines for other target formats a compositor draws into (`add_format`).
     extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     bind_group: wgpu::BindGroup,

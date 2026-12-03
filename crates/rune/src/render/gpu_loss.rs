@@ -28,6 +28,10 @@ pub(crate) struct GpuCallbacks {
     lost: Arc<AtomicBool>,
     uncaptured_logged: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
+    pipelines: super::pipelines::cache::WeakCache,
+    #[cfg(target_arch = "wasm32")]
+    pipeline_id: Option<super::pipelines::cache::DeviceId>,
+    #[cfg(not(target_arch = "wasm32"))]
     printed: Arc<Mutex<Printed>>,
     #[cfg(not(target_arch = "wasm32"))]
     terminal: TerminalLatches,
@@ -58,19 +62,31 @@ impl GpuHost {
 }
 
 impl GpuCallbacks {
-    pub(crate) fn new(device: &wgpu::Device, draws_surfaces: bool) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        draws_surfaces: bool,
+        pipelines: &super::pipelines::cache::DevicePipelineGuard,
+    ) -> Self {
         let lost = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipelines = pipelines.downgrade();
+        #[cfg(target_arch = "wasm32")]
+        let pipeline_id = pipelines.id();
         #[cfg(not(target_arch = "wasm32"))]
         let terminal: TerminalLatches = Arc::default();
         #[cfg(not(target_arch = "wasm32"))]
         let clean_drop = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
-        install_lost_callback(device, &lost, Arc::clone(&terminal), Arc::clone(&clean_drop));
+        install_lost_callback(device, &lost, pipelines.clone(), Arc::clone(&terminal), Arc::clone(&clean_drop));
         #[cfg(target_arch = "wasm32")]
-        install_lost_callback_web(device, &lost);
+        install_lost_callback_web(device, &lost, pipeline_id);
         let callbacks = Self {
             lost,
             uncaptured_logged: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            pipelines,
+            #[cfg(target_arch = "wasm32")]
+            pipeline_id,
             #[cfg(not(target_arch = "wasm32"))]
             printed: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -102,7 +118,7 @@ impl GpuCallbacks {
             list.push(latch);
         }
         self.uncaptured_logged.store(true, Ordering::Release);
-        install_lost_callback(device, &self.lost, Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
+        install_lost_callback(device, &self.lost, self.pipelines.clone(), Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
         install_uncaptured_terminal(
             device,
             Arc::clone(&self.printed),
@@ -134,6 +150,9 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn mark_lost(&self) {
         self.lost.store(true, Ordering::Release);
+        if let Some(cache) = self.pipelines.upgrade() {
+            cache.evict();
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -144,6 +163,9 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notify_removed(&self) {
         self.lost.store(true, Ordering::Release);
+        if let Some(cache) = self.pipelines.upgrade() {
+            cache.evict();
+        }
         let latches = self.terminal.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for latch in latches {
             let _ = latch.record_failure(
@@ -190,7 +212,7 @@ impl GpuCallbacks {
     pub(crate) fn restore(&self, device: &wgpu::Device) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            install_lost_callback(device, &self.lost, Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
+            install_lost_callback(device, &self.lost, self.pipelines.clone(), Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
             let has_terminal = !self.terminal.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             if has_terminal {
                 install_uncaptured_terminal(
@@ -210,7 +232,7 @@ impl GpuCallbacks {
             } else if device.as_webgpu().is_some() {
                 crate::platform::web::health::restore_webgpu(device);
             } else {
-                install_lost_callback_web(device, &self.lost);
+                install_lost_callback_web(device, &self.lost, self.pipeline_id);
             }
         }
     }
@@ -220,6 +242,7 @@ impl GpuCallbacks {
 fn install_lost_callback(
     device: &wgpu::Device,
     lost: &Arc<AtomicBool>,
+    pipelines: super::pipelines::cache::WeakCache,
     terminal: TerminalLatches,
     clean_drop: Arc<AtomicBool>,
 ) {
@@ -228,6 +251,9 @@ fn install_lost_callback(
         // Before anything reads it: a lost device's surface can't be configured, and wgpu
         // reports that failure nowhere (`is_lost`).
         lost_by_callback.store(true, Ordering::Release);
+        if let Some(cache) = pipelines.upgrade() {
+            cache.evict();
+        }
         let destroyed = matches!(reason, wgpu::DeviceLostReason::Destroyed);
         let intentional_drop = destroyed && clean_drop.load(Ordering::Acquire);
         if !intentional_drop {
@@ -251,10 +277,15 @@ fn install_lost_callback(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn install_lost_callback_web(device: &wgpu::Device, lost: &Arc<AtomicBool>) {
+fn install_lost_callback_web(
+    device: &wgpu::Device,
+    lost: &Arc<AtomicBool>,
+    pipeline_id: Option<super::pipelines::cache::DeviceId>,
+) {
     let lost_by_callback = Arc::clone(lost);
     device.set_device_lost_callback(move |_reason, _message| {
         lost_by_callback.store(true, Ordering::Release);
+        super::pipelines::cache::evict_by_id(pipeline_id);
     });
 }
 
@@ -341,12 +372,14 @@ impl Gpu {
         draws_surfaces: bool) -> Gpu {
         #[cfg(not(target_arch = "wasm32"))]
         let backend = adapter.get_info().backend;
-        let callbacks = GpuCallbacks::new(&device, draws_surfaces);
+        let pipelines = super::pipelines::cache::DevicePipelineGuard::register(&device);
+        let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines);
         let removal = rune_gpu::health::Removal::watch(&device);
         let lease = crate::compose::Lease::new(&device, &queue);
         Gpu {
             instance,
             adapter,
+            pipelines,
             device,
             queue,
             #[cfg(not(target_arch = "wasm32"))]
@@ -384,7 +417,16 @@ impl Gpu {
     /// Nothing can be drawn with it, and its surfaces can't be configured, so its owner makes a
     /// new GPU and surface instead (`Host::reattach`).
     /// On D3D12 the device is asked too: wgpu hears of a removal only at the next submission.
-    pub fn is_lost(&self) -> bool { self.callbacks.is_lost() || self.removal.removed() }
+    pub fn is_lost(&self) -> bool {
+        if self.callbacks.is_lost() {
+            return true;
+        }
+        if self.removal.removed() {
+            self.pipelines.evict();
+            return true;
+        }
+        false
+    }
 
     /// Attaches a `GpuLossPolicy::Terminal` latch onto this GPU's shared `GpuCallbacks`.
     #[cfg(not(target_arch = "wasm32"))]

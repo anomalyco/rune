@@ -306,8 +306,15 @@ std::thread_local! {
 
 /// `RUNE_DISABLE_DXBC=1` compiles the WGSL instead, as before.
 #[cfg(target_os = "windows")]
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     FORCE.with(std::cell::Cell::get).unwrap_or_else(|| !rune_core::env::flag("RUNE_DISABLE_DXBC"))
+}
+
+/// True inside `with_dxbc_enabled(false, ...)` so tests that capture Naga HLSL always compile
+/// WGSL fresh instead of hitting the per-device pipeline cache.
+#[cfg(all(test, target_os = "windows"))]
+pub(super) fn is_forced_off() -> bool {
+    FORCE.with(std::cell::Cell::get) == Some(false)
 }
 
 #[cfg(all(test, target_os = "windows"))]

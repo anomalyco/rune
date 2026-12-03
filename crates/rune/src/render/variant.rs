@@ -281,7 +281,63 @@ impl Renderer {
         while let Some(effect) = queue.pop() {
             match effect {
                 Effect::Build => {
+                    use super::pipelines::cache;
                     let outlines = Self::outline_texture(device, outlines::MIN_ROWS);
+
+                    #[cfg(test)]
+                    let refuse_windfoil = super::shader_check::refuse_windfoil();
+                    #[cfg(not(test))]
+                    let refuse_windfoil = false;
+                    let uber_key = cache::UberKey::Windfoil { precompiled: cache::windfoil_precompiled() };
+                    let pipe_key = cache::UberPipelineKey {
+                        uber: uber_key,
+                        format: cx.format,
+                        vertex_entry: cx.vertex_entry,
+                        blend: Blend::SourceOver,
+                    };
+                    let device_cache = (cx.vertex_entry == "vs" && !refuse_windfoil)
+                        .then(|| cache::for_device(device))
+                        .flatten();
+                    if let Some(c) = &device_cache
+                        && let Some(cached) = c.get_uber(uber_key)
+                    {
+                        let uber_pipe = match c.get_uber_pipeline(pipe_key) {
+                            Some(p) => Ok(p),
+                            None => super::shader_check::checked_sync(device, || {
+                                Self::pipeline(device, &cached.layout, &cached.shader, cx.format, cx.vertex_entry, Blend::SourceOver)
+                            })
+                            .inspect(|p| c.put_uber_pipeline(pipe_key, p.clone()))
+                            .map_err(String::from),
+                        };
+                        let next = match uber_pipe {
+                            Ok(pipeline) => {
+                                let fill_pipe = c.get_fill_pipeline(uber_key).unwrap_or_else(|| {
+                                    let p = fill::FillPass::build_pipeline(device, &cached.layout, &cached.shader);
+                                    c.put_fill_pipeline(uber_key, p.clone());
+                                    p
+                                });
+                                let fill = fill::FillPass::from_pipeline(device, fill_pipe, fill::FillBindings {
+                                    layout: &cached.bind_layout,
+                                    globals: cx.globals,
+                                    outlines: &outlines,
+                                    stand_in: cx.stand_in,
+                                });
+                                let event = Event::Built { source: cached.source, outlines, fill };
+                                built = Some(Built {
+                                    bind_layout: cached.bind_layout,
+                                    layout: cached.layout,
+                                    shader: cached.shader,
+                                    pipeline,
+                                    source: cached.source,
+                                });
+                                event
+                            }
+                            Err(why) => Event::Refused(why),
+                        };
+                        queue.extend(state.step(next));
+                        continue;
+                    }
+
                     let fill_pass = |layout: &wgpu::PipelineLayout, bind_layout: &wgpu::BindGroupLayout, shader: &dxbc::Shaders| {
                         fill::FillPass::new(device, layout, shader, fill::FillBindings { layout: bind_layout, globals: cx.globals, outlines: &outlines, stand_in: cx.stand_in })
                     };
@@ -293,6 +349,17 @@ impl Renderer {
                     let next = match Self::build_windfoil(device, cx.format, cx.vertex_entry, &with) {
                         Ok(b) => {
                             let fill = made.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| fill_pass(&b.layout, &b.bind_layout, &b.shader));
+                            if let Some(c) = &device_cache {
+                                c.put_uber(uber_key, cache::CachedUber {
+                                    bind_layout: b.bind_layout.clone(),
+                                    layout: b.layout.clone(),
+                                    spring_layout: None,
+                                    shader: b.shader.clone(),
+                                    source: b.source,
+                                });
+                                c.put_uber_pipeline(pipe_key, b.pipeline.clone());
+                                c.put_fill_pipeline(uber_key, fill.pipeline().clone());
+                            }
                             let event = Event::Built { source: b.source, outlines, fill };
                             built = Some(b);
                             event
@@ -394,17 +461,48 @@ impl Renderer {
     }
 
     fn start_lcd(&self, device: &wgpu::Device) -> Result<Lcd, String> {
+        use super::pipelines::cache;
         if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
             return Err("the device has no dual-source blending".into());
+        }
+        let precompiled = cache::windfoil_precompiled();
+        let lcd_key = cache::LcdPipelineKey {
+            uber: self.uber_key,
+            format: self.format,
+            vertex_entry: self.vertex_entry,
+            precompiled,
+        };
+        let device_cache = cache::for_device(device);
+        if let Some(pipeline) = device_cache.as_ref().and_then(|c| c.get_lcd_pipeline(lcd_key)) {
+            return Ok(Lcd::Built(pipeline));
         }
         let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
         #[cfg(target_os = "windows")]
-        if let Some((_, pipeline)) = dxbc::uber_dual(device, |shader| lcd_pipeline(device, &layout, format, entry, shader)) {
+        if let Some((shaders, pipeline)) = dxbc::uber_dual(device, |shader| lcd_pipeline(device, &layout, format, entry, shader)) {
+            if let Some(c) = &device_cache {
+                c.put_lcd_shader(true, shaders);
+                c.put_lcd_pipeline(lcd_key, pipeline.clone());
+            }
             return Ok(Lcd::Built(pipeline));
         }
         #[cfg(target_arch = "wasm32")]
-        return compile(device, &wgsl, |shader| lcd_pipeline(device, &layout, format, entry, shader)).map(|(_, pipeline)| Lcd::Built(pipeline));
+        {
+            let res = if let Some(shaders) = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
+                super::shader_check::checked_sync(device, || lcd_pipeline(device, &layout, format, entry, &shaders))
+                    .map(|pipeline| (shaders, pipeline))
+                    .map_err(String::from)
+            } else {
+                compile(device, &wgsl, |shader| lcd_pipeline(device, &layout, format, entry, shader))
+            };
+            return res.map(|(shaders, pipeline)| {
+                if let Some(c) = &device_cache {
+                    c.put_lcd_shader(false, shaders);
+                    c.put_lcd_pipeline(lcd_key, pipeline.clone());
+                }
+                Lcd::Built(pipeline)
+            });
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (sent, done) = std::sync::mpsc::channel();
@@ -412,8 +510,22 @@ impl Renderer {
             std::thread::Builder::new()
                 .name("rune-subpixel-shader".into())
                 .spawn(move || {
+                    let built = if let Some(shaders) = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
+                        super::shader_check::checked_sync(&device, || lcd_pipeline(&device, &layout, format, entry, &shaders))
+                            .map(|pipeline| (shaders, pipeline))
+                            .map_err(String::from)
+                    } else {
+                        compile(&device, &wgsl, |shader| lcd_pipeline(&device, &layout, format, entry, shader))
+                    };
+                    let pipeline = built.map(|(shaders, pipeline)| {
+                        if let Some(c) = &device_cache {
+                            c.put_lcd_shader(false, shaders);
+                            c.put_lcd_pipeline(lcd_key, pipeline.clone());
+                        }
+                        pipeline
+                    });
                     // A renderer dropped meanwhile has no receiver: nothing to tell.
-                    sent.send(compile(&device, &wgsl, |shader| lcd_pipeline(&device, &layout, format, entry, shader)).map(|(_, pipeline)| pipeline)).ok();
+                    sent.send(pipeline).ok();
                     if let Some(wake) = wake { wake.notify(); }
                 })
                 .map_err(|e| format!("no thread to compile it on: {e}"))?;
@@ -467,6 +579,11 @@ impl Renderer {
         self.pinned_building = None;
         #[cfg(target_os = "windows")]
         if matches!(self.uber, Uber::Windfoil { source: Source::Precompiled, .. }) && self.vertex_entry == "vs" {
+            let device_cache = super::pipelines::cache::for_device(device);
+            if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_pinned(self.format, true)) {
+                self.pinned = Some(cached);
+                return;
+            }
             let (sent, done) = std::sync::mpsc::channel();
             let (device, layout, format) = (device.clone(), self.layout.clone(), self.format);
             let spawned = std::thread::Builder::new()
@@ -477,7 +594,11 @@ impl Renderer {
                     // 150 ms compile, which mustn't compete with the first input.
                     // SAFETY: this thread's pseudo-handle.
                     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
-                    sent.send(make_pinned(&device, &layout, format)).ok();
+                    let pinned = make_pinned(&device, &layout, format);
+                    if !pinned.is_empty() && let Some(c) = &device_cache {
+                        c.put_pinned(format, true, pinned.clone());
+                    }
+                    sent.send(pinned).ok();
                 });
             if spawned.is_ok() {
                 self.pinned_building = Some((format, done));
@@ -521,13 +642,16 @@ impl Renderer {
     /// Takes `built` as the renderer's shader: every pipeline again from it. Bind groups follow
     /// once the outline texture exists (`rebind_all`).
     fn adopt(&mut self, device: &wgpu::Device, built: Built) {
+        self.uber_key = super::pipelines::cache::UberKey::Windfoil {
+            precompiled: super::pipelines::cache::windfoil_precompiled(),
+        };
         self.bind_layout = built.bind_layout;
         self.layout = built.layout;
         self.shader = built.shader;
         self.pipeline = built.pipeline;
         for index in 0..self.extra.len() {
             let format = self.extra[index].0;
-            self.extra[index].1 = Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
+            self.extra[index].1 = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
         }
         self.shader_changed(device);
         // Built on the old bind layout; made again at the next backdrop blur and subpixel frame.
