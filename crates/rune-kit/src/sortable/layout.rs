@@ -1,7 +1,7 @@
 //! Plain-data layout snapshot, mixed-height pointer hit-testing, and keyboard slot stepping for
 //! [`SortableState`](super::SortableState).
 
-use super::machine::SortableTarget;
+use super::machine::{SortableReveal, SortableTarget};
 
 /// A keyboard reorder step direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -323,4 +323,36 @@ pub(crate) fn can_step_from(
     };
     step_keyboard_target(layout, from_group, from_index, &current, step)
         .is_some_and(|next| next.group.as_deref() != from_group || next.index != from_index)
+}
+
+/// Finds the measured `[x, y, w, h]` rect of `item_id` (preferring `(group, index)` when valid).
+pub(crate) fn find_item_rect(
+    layout: &SortableLayout,
+    group: Option<&str>,
+    index: usize,
+    item_id: &str,
+) -> Option<[f32; 4]> {
+    if let Some(g) = layout.group(group)
+        && let Some(it) = g.items.get(index)
+        && it.id == item_id
+        && it.rect[3] > 0.0
+    {
+        return Some(it.rect);
+    }
+    for g in &layout.groups {
+        if let Some(it) = g.items.iter().find(|it| it.id == item_id && it.rect[3] > 0.0) {
+            return Some(it.rect);
+        }
+    }
+    None
+}
+
+/// Picks the element or group to reveal when stepping to `target` with the keyboard.
+pub(crate) fn reveal_for_target(target: &SortableTarget, layout: &SortableLayout) -> Option<SortableReveal> {
+    let g = layout.group(target.group.as_deref())?;
+    if !g.collapsed && !g.items.is_empty() {
+        let idx = target.gap.min(g.items.len() - 1);
+        return Some(SortableReveal::Item(g.items[idx].id.clone()));
+    }
+    g.id.as_ref().map(|id| SortableReveal::Group(id.clone()))
 }

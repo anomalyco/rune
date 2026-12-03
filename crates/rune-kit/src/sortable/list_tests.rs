@@ -493,3 +493,386 @@ fn existing_reorder_and_sidebar_row_reorder_remain_compatible() {
     assert_eq!(rt.state.reorder.dragging(), None);
     assert_eq!(rt.state.items, ["Alpha", "Beta", "Gamma"]);
 }
+
+fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<rune::ElementInfo> {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+}
+
+fn inner_rect_of<S: 'static>(rt: &Runtime<S>, list_key: &str, item_id: &str) -> [f32; 4] {
+    let slot_suffix = format!("{}/inner", item_key(list_key, item_id));
+    rt.elements()
+        .into_iter()
+        .find(|e| e.path.ends_with(&slot_suffix))
+        .unwrap_or_else(|| panic!("inner element ending with {slot_suffix:?} should exist"))
+        .rect
+}
+
+fn inner_info_of<S: 'static>(rt: &Runtime<S>, list_key: &str, item_id: &str) -> rune::ElementInfo {
+    let slot_suffix = format!("{}/inner", item_key(list_key, item_id));
+    rt.elements()
+        .into_iter()
+        .find(|e| e.path.ends_with(&slot_suffix))
+        .unwrap_or_else(|| panic!("inner element ending with {slot_suffix:?} should exist"))
+}
+
+#[test]
+fn runtime_ghost_presentation_tracks_pointer_at_grab_offset_without_sibling_motion() {
+    struct GhostApp {
+        items: Vec<Card>,
+        sortable: SortableState,
+    }
+    fn view(s: &GhostApp, _: &mut Cx<GhostApp>) -> El {
+        let k = Kit::neutral(true);
+        let list = SortableList::new("ghost")
+            .items(s.items.iter().map(|c| {
+                SortableItem::new(&c.id, &c.label, el().w_full().h(c.height).child(text(&c.label)))
+            }))
+            .gap(4.0)
+            .drag_presentation(SortableDragPresentation::ghost())
+            .state(&s.sortable, |s: &mut GhostApp| &mut s.sortable)
+            .on_move(|s: &mut GhostApp, mv| {
+                let item = s.items.remove(mv.from_index);
+                s.items.insert(mv.to_index, item);
+            })
+            .build(&k);
+        col().size(240.0, 300.0).child(list)
+    }
+
+    let app = GhostApp {
+        items: vec![
+            Card { id: "s".into(), label: "Short".into(), height: 24.0 },
+            Card { id: "t".into(), label: "Tall".into(), height: 100.0 },
+            Card { id: "m".into(), label: "Medium".into(), height: 40.0 },
+        ],
+        sortable: SortableState::new(),
+    };
+    let mut rt = Runtime::new(app, view, (240.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let r_short = rect_of(&rt, &item_key("ghost", "s"));
+    let r_tall_before = inner_rect_of(&rt, "ghost", "t");
+    assert!(find_el(&rt, &drag_ghost_key("ghost")).is_none(), "no ghost while idle");
+
+    // Grab Short at grab_offset (25, 10) inside the item and drag past Tall's midpoint in 2D.
+    let grab_x = r_short[0] + 25.0;
+    let grab_y = r_short[1] + 10.0;
+    rt.pointer_move(grab_x, grab_y);
+    rt.pointer_down(grab_x, grab_y);
+    rt.pointer_move(75.0, 95.0);
+    rt.frame(1.0 / 60.0);
+
+    let ghost = find_el(&rt, &drag_ghost_key("ghost")).expect("ghost should mount while dragging");
+    assert!(
+        (ghost.rect[0] - 50.0).abs() < 0.5 && (ghost.rect[1] - 85.0).abs() < 0.5,
+        "ghost top-left tracks pointer minus grab offset: {:?}",
+        ghost.rect
+    );
+    assert!(
+        (ghost.rect[2] - r_short[2]).abs() < 0.5 && (ghost.rect[3] - r_short[3]).abs() < 0.5,
+        "ghost matches dragged item dimensions: ghost={:?}, item={:?}",
+        ghost.rect,
+        r_short
+    );
+    assert!(
+        (ghost.layer_opacity - DEFAULT_GHOST_OPACITY).abs() < 1e-3,
+        "ghost layer_opacity defaults to 0.95, got {}",
+        ghost.layer_opacity
+    );
+
+    // Dimmed source stays at original slot with 0.5 opacity; siblings do not shift.
+    let src = inner_info_of(&rt, "ghost", "s");
+    assert!((src.rect[1] - r_short[1]).abs() < 0.5, "source remains in place");
+    assert!((src.opacity - DEFAULT_GHOST_SOURCE_OPACITY).abs() < 1e-3, "source dimmed to 0.5");
+    let r_tall_during = inner_rect_of(&rt, "ghost", "t");
+    assert!(
+        (r_tall_during[1] - r_tall_before[1]).abs() < 0.5,
+        "Ghost mode has no sibling motion: before={:?}, during={:?}",
+        r_tall_before,
+        r_tall_during
+    );
+
+    // Moving within the same target slot updates ghost via Live without waiting for target change.
+    rt.pointer_move(85.0, 102.0);
+    rt.frame(1.0 / 60.0);
+    let ghost_moved = find_el(&rt, &drag_ghost_key("ghost")).expect("ghost remains mounted");
+    assert!(
+        (ghost_moved.rect[0] - 60.0).abs() < 0.5 && (ghost_moved.rect[1] - 92.0).abs() < 0.5,
+        "ghost follows pointer continuously: {:?}",
+        ghost_moved.rect
+    );
+
+    // Release commits reorder and immediately unmounts the ghost.
+    rt.pointer_up(85.0, 102.0);
+    rt.frame(1.0 / 60.0);
+    assert!(find_el(&rt, &drag_ghost_key("ghost")).is_none(), "ghost unmounts immediately on drop");
+    let ids: Vec<_> = rt.state.items.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["t", "s", "m"]);
+    assert!((inner_info_of(&rt, "ghost", "s").opacity - 1.0).abs() < 1e-3);
+}
+
+#[test]
+fn runtime_lift_presentation_tracks_pointer_displaces_neighbours_and_settles_with_reduced_motion() {
+    struct LiftApp {
+        items: Vec<Card>,
+        sortable: SortableState,
+    }
+    fn view(s: &LiftApp, _: &mut Cx<LiftApp>) -> El {
+        let k = Kit::neutral(true);
+        let list = SortableList::new("lift")
+            .items(s.items.iter().map(|c| {
+                SortableItem::new(&c.id, &c.label, el().w_full().h(c.height).child(text(&c.label)))
+            }))
+            .gap(4.0)
+            .drag_presentation(SortableDragPresentation::Lift)
+            .state(&s.sortable, |s: &mut LiftApp| &mut s.sortable)
+            .on_move(|s: &mut LiftApp, mv| {
+                let item = s.items.remove(mv.from_index);
+                s.items.insert(mv.to_index, item);
+            })
+            .build(&k);
+        col().size(240.0, 300.0).child(list)
+    }
+
+    let make_rt = |reduced_motion: bool| {
+        let app = LiftApp {
+            items: vec![
+                Card { id: "s".into(), label: "Short".into(), height: 24.0 },
+                Card { id: "t".into(), label: "Tall".into(), height: 100.0 },
+                Card { id: "m".into(), label: "Medium".into(), height: 40.0 },
+            ],
+            sortable: SortableState::new(),
+        };
+        let mut rt = Runtime::new(app, view, (240.0, 300.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(reduced_motion);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    };
+
+    // 1. Standard motion: lifted item tracks pointer immediately, neighbour springs aside, drop settles.
+    let mut rt = make_rt(false);
+    let r_short = rect_of(&rt, &item_key("lift", "s"));
+    let sx = r_short[0] + 20.0;
+    let sy = r_short[1] + 12.0; // center of 24pt Short
+
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    // Drag past Tall's midpoint (y=78) to y=100 (Short visual top = 88, new slot after drop = 104).
+    rt.pointer_move(sx, 100.0);
+    rt.frame(1.0 / 60.0);
+
+    let lifted_y = inner_rect_of(&rt, "lift", "s")[1];
+    assert!((lifted_y - 88.0).abs() < 0.5, "lifted item follows pointer instantly: y={lifted_y}");
+
+    // Tall (originally at y=28) is springing upward toward y=0 (not yet fully landed on frame 1).
+    let tall_mid_spring = inner_rect_of(&rt, "lift", "t")[1];
+    assert!(
+        tall_mid_spring > 0.5 && tall_mid_spring < 27.5,
+        "neighbour springs aside smoothly: y={tall_mid_spring}"
+    );
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let tall_settled = inner_rect_of(&rt, "lift", "t")[1];
+    assert!(tall_settled.abs() < 0.5, "neighbour finishes at y=0 to open the gap: y={tall_settled}");
+
+    // Drop Short at y=100 (drawn top 88.0 -> resting new slot 104.0): settles on spring!
+    rt.pointer_up(sx, 100.0);
+    rt.frame(1.0 / 60.0);
+    let ids: Vec<_> = rt.state.items.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["t", "s", "m"]);
+    let drop_mid = inner_rect_of(&rt, "lift", "s")[1];
+    assert!(
+        drop_mid > 88.5 && drop_mid < 103.5,
+        "dropped item settles on the list spring instead of snapping: y={drop_mid}"
+    );
+    for _ in 0..45 {
+        rt.frame(1.0 / 60.0);
+    }
+    let drop_rest = inner_rect_of(&rt, "lift", "s")[1];
+    assert!((drop_rest - 104.0).abs() < 0.5, "dropped item rests at new slot y=104: y={drop_rest}");
+
+    // 2. Reduce Motion: neighbour displacement and drop both land immediately in one frame.
+    let mut rm = make_rt(true);
+    rm.pointer_move(sx, sy);
+    rm.pointer_down(sx, sy);
+    rm.pointer_move(sx, 100.0);
+    rm.frame(1.0 / 60.0);
+    assert!(
+        inner_rect_of(&rm, "lift", "t")[1].abs() < 0.5,
+        "under Reduce Motion neighbour snaps immediately to y=0"
+    );
+    rm.pointer_up(sx, 100.0);
+    rm.frame(1.0 / 60.0);
+    let rm_drop = inner_rect_of(&rm, "lift", "s")[1];
+    assert!(
+        (rm_drop - 104.0).abs() < 0.5,
+        "under Reduce Motion dropped item lands immediately at y=104: y={rm_drop}"
+    );
+}
+
+#[test]
+fn runtime_auto_scroll_advances_every_120hz_frame_zero_at_dt_zero_and_event_rate_independent() {
+    let make_rt = || {
+        let app = GroupedApp {
+            groups: vec![GroupModel {
+                id: "g1".into(),
+                label: "Long".into(),
+                collapsed: false,
+                items: (0..18)
+                    .map(|i| Card {
+                        id: format!("i{i}"),
+                        label: format!("Item {i}"),
+                        height: 36.0,
+                    })
+                    .collect(),
+            }],
+            sortable: SortableState::new().auto_scroll(
+                AutoScrollConfig::new().edge_zone(40.0).max_speed(600.0).min_speed(120.0),
+            ),
+            moves: Vec::new(),
+            keyboard_mode: SortableKeyboardMode::Standard,
+            scrollable: true,
+        };
+        let mut rt = Runtime::new(app, grouped_view, (240.0, 160.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 120.0);
+        rt
+    };
+
+    // 1. 120 Hz pacing + dt == 0 zero scroll + event-rate independence.
+    let mut rt120 = make_rt();
+    let r0 = rect_of(&rt120, &item_key("board", "i0"));
+    let sx = r0[0] + 20.0;
+    let sy = r0[1] + 18.0;
+    rt120.pointer_move(sx, sy);
+    rt120.pointer_down(sx, sy);
+    rt120.pointer_move(sx, 158.0);
+    // Entry frame at dt == 0 must NOT scroll.
+    rt120.frame(0.0);
+    let y_entry = rect_of(&rt120, &item_key("board", "i0"))[1];
+    assert!((y_entry - r0[1]).abs() < 0.1, "zero scroll on dt == 0 entry frame");
+
+    // Multiple raw pointer events on the same dt == 0 frame must NOT scroll either.
+    for dx in 1..=5 {
+        rt120.pointer_move(sx + dx as f32 * 0.5, 158.0);
+    }
+    rt120.frame(0.0);
+    let y_same_frame = rect_of(&rt120, &item_key("board", "i0"))[1];
+    assert!(
+        (y_same_frame - y_entry).abs() < 0.1,
+        "high-rate pointer events at dt == 0 must not drive auto-scroll: before={y_entry}, after={y_same_frame}"
+    );
+
+    // Every single 120 Hz frame (12 consecutive frames = 0.1s) must advance the scroll!
+    let mut prev_y = y_same_frame;
+    for frame_idx in 0..12 {
+        rt120.frame(1.0 / 120.0);
+        let next_y = rect_of(&rt120, &item_key("board", "i0"))[1];
+        assert!(
+            next_y < prev_y - 1.0,
+            "120 Hz frame {frame_idx} must advance scroll smoothly: prev={prev_y}, next={next_y}"
+        );
+        prev_y = next_y;
+    }
+    let scrolled_120hz = y_same_frame - prev_y;
+
+    // 2. Compare against 60 Hz over the exact same elapsed 0.1s (6 frames at 1/60s):
+    //    distance traveled must match (proportional to elapsed dt, independent of refresh rate).
+    let mut rt60 = make_rt();
+    rt60.pointer_move(sx, sy);
+    rt60.pointer_down(sx, sy);
+    rt60.pointer_move(sx, 158.0);
+    rt60.frame(0.0);
+    let y0_60 = rect_of(&rt60, &item_key("board", "i0"))[1];
+    for _ in 0..6 {
+        rt60.frame(1.0 / 60.0);
+    }
+    let scrolled_60hz = y0_60 - rect_of(&rt60, &item_key("board", "i0"))[1];
+    assert!(
+        (scrolled_120hz - scrolled_60hz).abs() < 1.5,
+        "0.1s of 120Hz scroll ({scrolled_120hz}) must match 0.1s of 60Hz scroll ({scrolled_60hz})"
+    );
+
+    // Target updates cleanly as items scroll under the pointer, and stops cleanly on cancel.
+    assert!(
+        rt120.state.sortable.target().is_some_and(|t| t.index > 2),
+        "drop target advanced as list auto-scrolled: {:?}",
+        rt120.state.sortable.target()
+    );
+    rt120.cancel_pointer();
+    rt120.frame(1.0 / 120.0);
+    let y_cancelled = rect_of(&rt120, &item_key("board", "i0"))[1];
+    for _ in 0..10 {
+        rt120.frame(1.0 / 120.0);
+    }
+    let y_later = rect_of(&rt120, &item_key("board", "i0"))[1];
+    assert!((y_later - y_cancelled).abs() < 0.5, "auto-scroll stops cleanly on cancel");
+}
+
+#[test]
+fn runtime_horizontal_external_scroll_auto_scrolls_left_and_right_edges() {
+    struct WideApp {
+        items: Vec<Card>,
+        sortable: SortableState,
+    }
+    fn view(s: &WideApp, _: &mut Cx<WideApp>) -> El {
+        let k = Kit::neutral(true);
+        let list = SortableList::new("wide")
+            .items(s.items.iter().map(|c| {
+                SortableItem::new(&c.id, &c.label, el().w(500.0).h(c.height).child(text(&c.label)))
+            }))
+            .gap(4.0)
+            .scroll_viewport_key("wide-vp")
+            .drag_presentation(SortableDragPresentation::ghost())
+            .state(&s.sortable, |s: &mut WideApp| &mut s.sortable)
+            .build(&k);
+        let vp = watch_scroll_viewport(
+            col().key("wide-vp").size(200.0, 200.0).scroll_xy().child(
+                col().w(500.0).child(list),
+            ),
+            "wide",
+        );
+        col().size(200.0, 200.0).child(vp)
+    }
+
+    let app = WideApp {
+        items: vec![
+            Card { id: "a".into(), label: "Alpha".into(), height: 40.0 },
+            Card { id: "b".into(), label: "Beta".into(), height: 40.0 },
+        ],
+        sortable: SortableState::new().auto_scroll(
+            AutoScrollConfig::new().edge_zone(40.0).max_speed(600.0).min_speed(120.0),
+        ),
+    };
+    let mut rt = Runtime::new(app, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+
+    let x_before = rect_of(&rt, &item_key("wide", "a"))[0];
+    rt.pointer_move(40.0, 20.0);
+    rt.pointer_down(40.0, 20.0);
+    rt.pointer_move(196.0, 20.0);
+    rt.frame(0.0);
+    for _ in 0..15 {
+        rt.frame(1.0 / 120.0);
+    }
+    let x_after_right = rect_of(&rt, &item_key("wide", "a"))[0];
+    assert!(
+        x_after_right < x_before - 30.0,
+        "right edge auto-scroll scrolled horizontally: before={x_before}, after={x_after_right}"
+    );
+
+    // Drag back near left edge -> scrolls back toward x=0 and stops at 0.
+    rt.pointer_move(4.0, 20.0);
+    rt.frame(0.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 120.0);
+    }
+    let x_after_left = rect_of(&rt, &item_key("wide", "a"))[0];
+    assert!(
+        (x_after_left - x_before).abs() < 0.5,
+        "left edge auto-scroll returned cleanly to start: before={x_before}, after={x_after_left}"
+    );
+}
