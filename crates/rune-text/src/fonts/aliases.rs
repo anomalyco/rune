@@ -13,20 +13,67 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use parley::FontFamilyName;
 use parley::fontique::{Collection, FamilyId, FontInfo};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
+struct SharedAliases {
+    /// Lock-free mirror of `by_lower.len()` so the common empty case acquires no lock.
+    count: AtomicUsize,
+    by_lower: RwLock<HashMap<String, String>>,
+}
+
 /// Maps lowercase localized or alternate family names to the canonical family name registered in
 /// `fontique::Collection`.
-#[derive(Default)]
+#[derive(Clone)]
 pub(crate) struct FamilyAliases {
-    by_lower: HashMap<String, String>,
+    inner: FamilyAliasesInner,
+}
+
+#[derive(Clone)]
+enum FamilyAliasesInner {
+    Private(HashMap<String, String>),
+    Shared(Arc<SharedAliases>),
+}
+
+impl Default for FamilyAliases {
+    fn default() -> Self {
+        Self { inner: FamilyAliasesInner::Private(HashMap::new()) }
+    }
 }
 
 impl FamilyAliases {
+    /// A shared alias map backed by an `Arc<RwLock<...>>` so aliases recorded when one window
+    /// loads a system or runtime font are immediately visible to every sibling `TextSystem`
+    /// sharing the same `fontique::Collection`.
+    pub(crate) fn new_shared() -> Self {
+        Self {
+            inner: FamilyAliasesInner::Shared(Arc::new(SharedAliases {
+                count: AtomicUsize::new(0),
+                by_lower: RwLock::new(HashMap::new()),
+            })),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match &self.inner {
+            FamilyAliasesInner::Private(map) => map.is_empty(),
+            FamilyAliasesInner::Shared(shared) => shared.count.load(Ordering::Acquire) == 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (FamilyAliasesInner::Shared(a), FamilyAliasesInner::Shared(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Records every localized family name from the `name` table of each face in `registered`
     /// (returned by `Collection::register_fonts`), aliasing it to the face's canonical family name
     /// in `collection`.
@@ -107,35 +154,77 @@ impl FamilyAliases {
 
     fn insert(&mut self, alias: &str, canonical: &str, canonical_lower: &str) -> bool {
         let key = alias.to_lowercase();
-        if key.is_empty() || key == canonical_lower || self.by_lower.contains_key(&key) {
+        if key.is_empty() || key == canonical_lower {
             return false;
         }
-        self.by_lower.insert(key, canonical.to_owned());
-        true
+        match &mut self.inner {
+            FamilyAliasesInner::Private(map) => {
+                if map.contains_key(&key) {
+                    return false;
+                }
+                map.insert(key, canonical.to_owned());
+                true
+            }
+            FamilyAliasesInner::Shared(shared) => {
+                let mut map = shared.by_lower.write().unwrap_or_else(|e| e.into_inner());
+                if map.contains_key(&key) {
+                    return false;
+                }
+                map.insert(key, canonical.to_owned());
+                shared.count.store(map.len(), Ordering::Release);
+                true
+            }
+        }
     }
 
     /// Resolves `name` to a `FamilyId` in `collection`, checking direct canonical names first and
     /// falling back to registered localized/alternate aliases.
     pub(crate) fn resolve_id(&self, collection: &mut Collection, name: &str) -> Option<FamilyId> {
         collection.family_id(name).or_else(|| {
-            if self.by_lower.is_empty() {
+            if self.is_empty() {
                 return None;
             }
-            let canonical = self.by_lower.get(&name.to_lowercase())?;
-            collection.family_id(canonical)
+            let lower = name.to_lowercase();
+            match &self.inner {
+                FamilyAliasesInner::Private(map) => {
+                    let canonical = map.get(&lower)?;
+                    collection.family_id(canonical)
+                }
+                FamilyAliasesInner::Shared(shared) => {
+                    // Drop the read lock before touching `collection` to avoid any lock nesting.
+                    let canonical = shared
+                        .by_lower
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&lower)
+                        .cloned()?;
+                    collection.family_id(&canonical)
+                }
+            }
         })
     }
 
     /// Returns the canonical name registered in `collection` for `name` when `name` is an alias
     /// not directly registered in `collection`, or `name` itself otherwise.
-    pub(crate) fn resolve_name<'a>(&'a self, collection: &mut Collection, name: &'a str) -> &'a str {
-        if self.by_lower.is_empty() || collection.family_id(name).is_some() {
-            return name;
+    pub(crate) fn resolve_name<'a>(&'a self, collection: &mut Collection, name: &'a str) -> Cow<'a, str> {
+        if self.is_empty() || collection.family_id(name).is_some() {
+            return Cow::Borrowed(name);
         }
-        self.by_lower
-            .get(&name.to_lowercase())
-            .map(String::as_str)
-            .unwrap_or(name)
+        let lower = name.to_lowercase();
+        match &self.inner {
+            FamilyAliasesInner::Private(map) => map
+                .get(&lower)
+                .map(|s| Cow::Borrowed(s.as_str()))
+                .unwrap_or(Cow::Borrowed(name)),
+            FamilyAliasesInner::Shared(shared) => shared
+                .by_lower
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&lower)
+                .cloned()
+                .map(Cow::Owned)
+                .unwrap_or(Cow::Borrowed(name)),
+        }
     }
 
     /// Rewrites any aliased `FontFamilyName::Named` entries in `families` to their canonical name
@@ -145,24 +234,47 @@ impl FamilyAliases {
         collection: &mut Collection,
         families: Vec<FontFamilyName<'a>>,
     ) -> Vec<FontFamilyName<'a>> {
-        if self.by_lower.is_empty() {
+        if self.is_empty() {
             return families;
         }
-        families
-            .into_iter()
-            .map(|entry| match entry {
-                FontFamilyName::Named(name) => {
-                    if collection.family_id(&name).is_some() {
-                        FontFamilyName::Named(name)
-                    } else if let Some(canonical) = self.by_lower.get(&name.to_lowercase()) {
-                        FontFamilyName::Named(Cow::Borrowed(canonical.as_str()))
-                    } else {
-                        FontFamilyName::Named(name)
+        match &self.inner {
+            FamilyAliasesInner::Private(map) => families
+                .into_iter()
+                .map(|entry| match entry {
+                    FontFamilyName::Named(name) => {
+                        if collection.family_id(&name).is_some() {
+                            FontFamilyName::Named(name)
+                        } else if let Some(canonical) = map.get(&name.to_lowercase()) {
+                            FontFamilyName::Named(Cow::Borrowed(canonical.as_str()))
+                        } else {
+                            FontFamilyName::Named(name)
+                        }
                     }
-                }
-                generic => generic,
-            })
-            .collect()
+                    generic => generic,
+                })
+                .collect(),
+            FamilyAliasesInner::Shared(shared) => families
+                .into_iter()
+                .map(|entry| match entry {
+                    FontFamilyName::Named(name) => {
+                        if collection.family_id(&name).is_some() {
+                            FontFamilyName::Named(name)
+                        } else if let Some(canonical) = shared
+                            .by_lower
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&name.to_lowercase())
+                            .cloned()
+                        {
+                            FontFamilyName::Named(Cow::Owned(canonical))
+                        } else {
+                            FontFamilyName::Named(name)
+                        }
+                    }
+                    generic => generic,
+                })
+                .collect(),
+        }
     }
 }
 

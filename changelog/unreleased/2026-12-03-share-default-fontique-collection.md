@@ -1,0 +1,1 @@
+- `rune-text`: default `TextSystem` instances (empty `fonts` slice) now share a process-wide `fontique::Collection`, `SourceCache`, `FamilyAliases`, and `LoadedFiles` across windows and thread-local measurers instead of re-registering bundled fonts and reloading system font files per window, while keeping custom font slices and isolated test instances separate.

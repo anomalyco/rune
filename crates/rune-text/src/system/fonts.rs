@@ -24,6 +24,44 @@ impl TextSystem {
         // Windows' own word dictionaries for the scripts that need one (loaded when first asked).
         #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
+        #[cfg(not(test))]
+        if fonts.is_empty() {
+            return Self::finish_new_shared(super::shared_fonts::SharedDefaultFonts::global(), families);
+        }
+        Self::new_isolated(fonts, families)
+    }
+
+    /// Builds a [`TextSystem`] backed by an explicit [`super::shared_fonts::SharedDefaultFonts`]
+    /// store so unit tests can exercise multi-window sharing without cross-test interference.
+    #[cfg(test)]
+    pub(crate) fn new_with_shared_default(
+        shared: &super::shared_fonts::SharedDefaultFonts,
+        families: (&str, &str),
+    ) -> Self {
+        let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
+        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        crate::segmenter::install();
+        Self::finish_new_shared(shared, families)
+    }
+
+    fn finish_new_shared(
+        shared: &super::shared_fonts::SharedDefaultFonts,
+        families: (&str, &str),
+    ) -> Self {
+        let parts = shared.clone_parts();
+        Self::finish_new(
+            parts.collection,
+            parts.source_cache,
+            parts.registered,
+            parts.family_aliases,
+            parts.font_files,
+            Some(parts.state),
+            families,
+            true,
+        )
+    }
+
+    fn new_isolated(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = fonts::aliases::FamilyAliases::default();
         let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
@@ -52,19 +90,46 @@ impl TextSystem {
         // In a browser, the face the page draws what no other font has (`platform_face`).
         #[cfg(target_arch = "wasm32")]
         platform_face::register(&mut collection);
+        Self::finish_new(
+            collection,
+            SourceCache::default(),
+            registered,
+            family_aliases,
+            LoadedFiles::new(),
+            None,
+            families,
+            fonts.is_empty(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_new(
+        collection: Collection,
+        source_cache: SourceCache,
+        registered: Vec<FamilyId>,
+        family_aliases: fonts::aliases::FamilyAliases,
+        font_files: LoadedFiles,
+        shared_fonts: Option<std::sync::Arc<super::shared_fonts::SharedCollectionState>>,
+        families: (&str, &str),
+        is_default: bool,
+    ) -> Self {
         // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
         #[cfg(target_arch = "wasm32")]
-        let families = if fonts.is_empty() { ("Inter", "IBM Plex Mono") } else { families };
+        let families = if is_default { ("Inter", "IBM Plex Mono") } else { families };
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
         let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
         let mut text = TextSystem {
             script_fallbacks,
             script_fonts_epoch,
-            font_cx: FontContext { collection, source_cache: SourceCache::default() },
+            font_cx: FontContext { collection, source_cache },
             families: (families.0.to_owned(), families.1.to_owned()),
             sans,
             mono,
             slot_system_mono: [names_system_mono(families.0), names_system_mono(families.1)],
+            font_files,
+            shared_fonts,
             fallbacks: system_fonts::Fallbacks::new(&registered),
             family_aliases,
             atlas: Atlas::new(),
@@ -117,6 +182,7 @@ impl TextSystem {
             slot_system_mono: [false; 2],
             scripts: 0,
             font_files: LoadedFiles::new(),
+            shared_fonts: None,
             fallbacks: system_fonts::Fallbacks::default(),
             system_faces: Default::default(),
             family_aliases: Default::default(),
@@ -219,7 +285,7 @@ impl TextSystem {
         };
         let resolved: Vec<String> = names
             .iter()
-            .map(|name| self.family_aliases.resolve_name(&mut self.font_cx.collection, name).to_owned())
+            .map(|name| self.family_aliases.resolve_name(&mut self.font_cx.collection, name).into_owned())
             .collect();
         let mut query = self.font_cx.collection.query(&mut self.font_cx.source_cache);
         query.set_families(resolved.iter().map(|name| parley::fontique::QueryFamily::Named(name)));

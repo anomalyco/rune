@@ -4,3 +4,4 @@ mod fonts;
 mod frame;
 mod icons;
 mod pipelines;
+pub(crate) mod shared_fonts;

@@ -124,14 +124,7 @@ impl TextSystem {
             });
             return;
         }
-        super::register_script_fallbacks(
-            &mut self.font_cx.collection,
-            &mut self.family_aliases,
-            &mut self.font_files,
-            &fallback::SCRIPT_FONTS[index],
-            ch,
-            locale,
-        );
+        self.register_script_fallbacks_sync(&fallback::SCRIPT_FONTS[index], ch, locale);
         if needs_mono {
             self.mono_scripts = Some(super::load_families(
                 &mut self.font_cx.collection,
