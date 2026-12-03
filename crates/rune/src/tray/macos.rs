@@ -31,8 +31,9 @@ use objc2_app_kit::{
 use objc2_foundation::{NSObject, NSSize, NSString};
 
 use super::{
-    Handler, MacClickAction, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    classify_mac_click, macos_icon_point_size, macos_screen_rect_to_physical, premultiply_rgba,
+    Handler, MacClickAction, TrayBitmapRef, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    classify_mac_click, macos_resolved_point_size, macos_screen_rect_to_physical,
+    premultiply_rgba,
 };
 
 const DEFAULT_BAR_THICKNESS: f64 = 22.0;
@@ -315,70 +316,107 @@ fn non_empty(text: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
-fn validate_icon_layout(icon: &TrayIcon, thickness: f64) -> Result<(f64, f64, isize, isize, isize), TrayError> {
-    let Some((pt_w, pt_h)) = macos_icon_point_size(icon.width, icon.height, thickness) else {
-        return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
-    };
-    let w = isize::try_from(icon.width)
-        .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
-    let h = isize::try_from(icon.height)
-        .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
-    let row_bytes = w
-        .checked_mul(4)
-        .ok_or_else(|| TrayError::Backend("tray icon row size overflow".into()))?;
-    let expected = usize::try_from(h)
-        .ok()
-        .and_then(|rows| usize::try_from(row_bytes).ok()?.checked_mul(rows));
-    if expected != Some(icon.rgba.len()) {
-        return Err(TrayError::Backend("tray icon size doesn't match its pixels".into()));
-    }
-    Ok((pt_w, pt_h, w, h, row_bytes))
+#[derive(Clone, Copy)]
+struct BitmapLayout {
+    w: isize,
+    h: isize,
+    row_bytes: isize,
 }
 
-/// Builds a premultiplied sRGB `NSBitmapImageRep` wrapped in an `NSImage` sized in points to
-/// `thickness` high while preserving the pixel buffer's aspect ratio.
+fn validate_icon_layout(
+    icon: &TrayIcon,
+    thickness: f64,
+) -> Result<(f64, f64, Vec<BitmapLayout>), TrayError> {
+    if let Some(size) = icon.point_size {
+        let (w, h) = size.as_f64();
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err(TrayError::Backend(
+                "tray icon point size must be finite and positive".into(),
+            ));
+        }
+    }
+    let Some((pt_w, pt_h)) = macos_resolved_point_size(icon, thickness) else {
+        return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
+    };
+    let mut layouts = Vec::with_capacity(icon.bitmap_count());
+    for bitmap in icon.bitmaps() {
+        if bitmap.width == 0 || bitmap.height == 0 {
+            return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
+        }
+        let w = isize::try_from(bitmap.width)
+            .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
+        let h = isize::try_from(bitmap.height)
+            .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
+        let row_bytes = w
+            .checked_mul(4)
+            .ok_or_else(|| TrayError::Backend("tray icon row size overflow".into()))?;
+        let expected = usize::try_from(h)
+            .ok()
+            .and_then(|rows| usize::try_from(row_bytes).ok()?.checked_mul(rows));
+        if expected != Some(bitmap.rgba.len()) {
+            return Err(TrayError::Backend("tray icon size doesn't match its pixels".into()));
+        }
+        layouts.push(BitmapLayout { w, h, row_bytes });
+    }
+    Ok((pt_w, pt_h, layouts))
+}
+
+fn make_bitmap_rep(
+    bitmap: TrayBitmapRef<'_>,
+    layout: BitmapLayout,
+    point_size: NSSize,
+) -> Result<Retained<NSBitmapImageRep>, TrayError> {
+    // SAFETY: null planes asks NSBitmapImageRep to allocate its own width × height × 4 buffer;
+    // NSDeviceRGBColorSpace is an immutable AppKit constant.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            layout.w,
+            layout.h,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            NSBitmapFormat::empty(),
+            layout.row_bytes,
+            32,
+        )
+    }
+    .ok_or_else(|| TrayError::Backend("could not allocate tray bitmap".into()))?;
+    let data = rep.bitmapData();
+    let stride = rep.bytesPerRow();
+    if data.is_null() || stride < layout.row_bytes {
+        return Err(TrayError::Backend("tray bitmap has no pixel buffer".into()));
+    }
+    let src_row_bytes = bitmap.width as usize * 4;
+    for (y, row) in bitmap.rgba.chunks_exact(src_row_bytes).enumerate() {
+        // SAFETY: `rep` owns `layout.h` rows of `stride >= src_row_bytes` bytes starting at `data`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(data.offset(y as isize * stride), src_row_bytes)
+        };
+        premultiply_rgba(row, dst);
+    }
+    let rep = rep
+        .bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())
+        .unwrap_or(rep);
+    rep.setSize(point_size);
+    Ok(rep)
+}
+
+/// Builds a premultiplied sRGB `NSImage` with one `NSBitmapImageRep` per bitmap on `icon`, all
+/// sized in points to `icon.point_size` (if set) or `thickness` high preserving the primary
+/// bitmap's aspect ratio. AppKit picks the matching representation for each display's scale.
 fn make_image(icon: &TrayIcon, thickness: f64, description: &str) -> Result<Retained<NSImage>, TrayError> {
-    let (pt_w, pt_h, w, h, row_bytes) = validate_icon_layout(icon, thickness)?;
+    let (pt_w, pt_h, layouts) = validate_icon_layout(icon, thickness)?;
     objc2::rc::autoreleasepool(|_| {
-        // SAFETY: null planes asks NSBitmapImageRep to allocate its own width × height × 4 buffer;
-        // NSDeviceRGBColorSpace is an immutable AppKit constant.
-        let rep = unsafe {
-            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
-                NSBitmapImageRep::alloc(),
-                std::ptr::null_mut(),
-                w,
-                h,
-                8,
-                4,
-                true,
-                false,
-                NSDeviceRGBColorSpace,
-                NSBitmapFormat::empty(),
-                row_bytes,
-                32,
-            )
-        }
-        .ok_or_else(|| TrayError::Backend("could not allocate tray bitmap".into()))?;
-        let data = rep.bitmapData();
-        let stride = rep.bytesPerRow();
-        if data.is_null() || stride < row_bytes {
-            return Err(TrayError::Backend("tray bitmap has no pixel buffer".into()));
-        }
-        let src_row_bytes = icon.width as usize * 4;
-        for (y, row) in icon.rgba.chunks_exact(src_row_bytes).enumerate() {
-            // SAFETY: `rep` owns `h` rows of `stride >= src_row_bytes` bytes starting at `data`.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(data.offset(y as isize * stride), src_row_bytes)
-            };
-            premultiply_rgba(row, dst);
-        }
-        let rep = rep
-            .bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())
-            .unwrap_or(rep);
         let point_size = NSSize::new(pt_w, pt_h);
-        rep.setSize(point_size);
         let image = NSImage::initWithSize(NSImage::alloc(), point_size);
-        image.addRepresentation(&rep);
+        for (bitmap, layout) in icon.bitmaps().zip(layouts) {
+            let rep = make_bitmap_rep(bitmap, layout, point_size)?;
+            image.addRepresentation(&rep);
+        }
         image.setTemplate(icon.template);
         if !description.is_empty() {
             image.setAccessibilityDescription(Some(&NSString::from_str(description)));

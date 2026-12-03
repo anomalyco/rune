@@ -22,27 +22,48 @@ fn last_error(what: &str) -> TrayError {
     TrayError::Backend(format!("{what} failed: Win32 error {}", unsafe { GetLastError() }))
 }
 
-/// The icon's size as `CreateIcon` takes it, or why it can't be one.
-fn icon_size(icon: &TrayIcon) -> Result<(i32, i32), TrayError> {
-    if icon.width == 0 || icon.height == 0 {
-        return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
+/// Validates that every bitmap on `icon` has non-zero dimensions that fit `CreateIcon`.
+fn validate_icon_dimensions(icon: &TrayIcon) -> Result<(), TrayError> {
+    for bitmap in icon.bitmaps() {
+        if bitmap.width == 0 || bitmap.height == 0 {
+            return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
+        }
+        if i32::try_from(bitmap.width).is_err() || i32::try_from(bitmap.height).is_err() {
+            return Err(TrayError::Backend("tray icon dimensions overflow".into()));
+        }
     }
-    match (i32::try_from(icon.width), i32::try_from(icon.height)) {
-        (Ok(w), Ok(h)) => Ok((w, h)),
-        _ => Err(TrayError::Backend("tray icon dimensions overflow".into())),
-    }
+    Ok(())
+}
+
+fn target_icon_size() -> (u32, u32) {
+    // SAFETY: `GetSystemMetrics` reads read-only system small-icon dimensions.
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+    (u32::try_from(w).unwrap_or(16).max(1), u32::try_from(h).unwrap_or(16).max(1))
 }
 
 /// A 32-bit BGRA icon whose 1-bit AND mask marks its fully transparent pixels; Windows draws
-/// with the alpha and falls back to the mask where it can't.
-pub(super) fn create_icon(icon: &TrayIcon) -> HICON {
-    let Ok((w, h)) = icon_size(icon) else { return ptr::null_mut() };
-    let Some((mask, bgra)) = super::win32_icon_bits(icon.width, icon.height, &icon.rgba) else {
+/// with the alpha and falls back to the mask where it can't. When `icon` carries multiple
+/// bitmaps, selects the one best matching `target_w × target_h`.
+pub(super) fn create_icon_for_size(icon: &TrayIcon, target_w: u32, target_h: u32) -> HICON {
+    if super::validate_icon(icon).is_err() || validate_icon_dimensions(icon).is_err() {
+        return ptr::null_mut();
+    }
+    let bitmap = super::select_bitmap_for_size(icon, target_w, target_h);
+    let (Ok(w), Ok(h)) = (i32::try_from(bitmap.width), i32::try_from(bitmap.height)) else {
+        return ptr::null_mut();
+    };
+    let Some((mask, bgra)) = super::win32_icon_bits(bitmap.width, bitmap.height, bitmap.rgba) else {
         return ptr::null_mut();
     };
     // SAFETY: `mask` holds h WORD-aligned 1-bit rows and `bgra` h rows of w 32-bit pixels, the
     // sizes `CreateIcon` reads for these dimensions; both outlive the call, which copies them.
     unsafe { CreateIcon(ptr::null_mut(), w, h, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
+}
+
+/// Builds a Win32 `HICON` using the representation best matching `SM_CXSMICON × SM_CYSMICON`.
+pub(super) fn create_icon(icon: &TrayIcon) -> HICON {
+    let (tw, th) = target_icon_size();
+    create_icon_for_size(icon, tw, th)
 }
 
 /// Replaces `slot` with `next` when non-null and returns the previous handle so the caller can
@@ -203,7 +224,7 @@ fn create(context: &mut Context) -> Result<HWND, TrayError> {
 
 impl Native {
     pub(super) fn new(spec: TraySpec, on_event: Handler) -> Result<Self, TrayError> {
-        icon_size(&spec.icon)?;
+        validate_icon_dimensions(&spec.icon)?;
         let model = Arc::new(Mutex::new(Model {
             tooltip: spec.tooltip.clone(),
             menu: spec.menu.clone(),
@@ -256,7 +277,7 @@ impl Native {
         self.update();
     }
     pub(super) fn set_icon(&self, icon: TrayIcon) -> Result<(), TrayError> {
-        icon_size(&icon)?;
+        validate_icon_dimensions(&icon)?;
         self.model.lock().unwrap_or_else(|e| e.into_inner()).pending_icon = Some(icon);
         self.update();
         Ok(())
@@ -336,6 +357,30 @@ mod tests {
             assert_ne!(DestroyIcon(first), 0);
             assert_ne!(DestroyIcon(second), 0);
         }
+    }
+
+    #[test]
+    fn create_icon_for_size_handles_multi_scale_and_rejects_invalid_variants() {
+        let multi = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4])
+            .with_rgba(32, 32, vec![128; 32 * 32 * 4]);
+        let small = create_icon_for_size(&multi, 16, 16);
+        let large = create_icon_for_size(&multi, 32, 32);
+        assert!(!small.is_null());
+        assert!(!large.is_null());
+        // SAFETY: Both HICONs were created by `create_icon_for_size` and are owned by this test.
+        unsafe {
+            assert_ne!(DestroyIcon(small), 0);
+            assert_ne!(DestroyIcon(large), 0);
+        }
+
+        let bad_zero = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]).with_rgba(0, 32, Vec::new());
+        assert!(create_icon_for_size(&bad_zero, 16, 16).is_null());
+
+        let bad_len = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]).with_rgba(32, 32, vec![0; 8]);
+        assert!(create_icon_for_size(&bad_len, 16, 16).is_null());
+
+        let bad_pt = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]).point_size(0.0, 16.0);
+        assert!(create_icon_for_size(&bad_pt, 16, 16).is_null());
     }
 
     #[test]

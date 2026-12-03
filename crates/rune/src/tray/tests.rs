@@ -17,6 +17,109 @@ fn tray_icon_template_defaults_false_and_toggles() {
 }
 
 #[test]
+fn tray_icon_multi_scale_builders_preserve_representations_point_size_and_eq() {
+    let px_1x = vec![10; 22 * 22 * 4];
+    let px_2x = vec![20; 44 * 44 * 4];
+    let px_3x = vec![30; 66 * 66 * 4];
+
+    let via_with_rgba = TrayIcon::rgba(22, 22, px_1x.clone())
+        .with_rgba(44, 44, px_2x.clone())
+        .with_rgba(66, 66, px_3x.clone())
+        .point_size(22.0, 22.0)
+        .template(true);
+
+    let extra = TrayIcon::rgba(44, 44, px_2x.clone())
+        .with_rgba(66, 66, px_3x.clone())
+        .point_size(99.0, 99.0)
+        .template(false);
+    let via_with_rep = TrayIcon::rgba(22, 22, px_1x.clone())
+        .point_size(22.0, 22.0)
+        .template(true)
+        .with_representation(extra);
+
+    assert_eq!(via_with_rgba, via_with_rep);
+    assert_eq!(via_with_rgba.bitmap_count(), 3);
+    let dims: Vec<(u32, u32, usize)> =
+        via_with_rgba.bitmaps().map(|b| (b.width, b.height, b.rgba.len())).collect();
+    assert_eq!(dims, vec![(22, 22, 22 * 22 * 4), (44, 44, 44 * 44 * 4), (66, 66, 66 * 66 * 4)]);
+
+    // Signed zero and NaN canonicalize cleanly so Eq holds.
+    let neg_zero = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(-0.0, 18.0);
+    let pos_zero = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(0.0, 18.0);
+    assert_eq!(neg_zero, pos_zero);
+    let nan = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(f32::NAN, 18.0);
+    assert_eq!(nan, nan.clone());
+}
+
+#[test]
+fn validate_icon_checks_additional_representations_and_point_size() {
+    let valid = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4])
+        .with_rgba(36, 36, vec![255; 36 * 36 * 4])
+        .point_size(18.0, 18.0);
+    assert!(validate_icon(&valid).is_ok());
+
+    let short_variant = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).with_rgba(36, 36, vec![0; 12]);
+    assert!(matches!(validate_icon(&short_variant), Err(TrayError::Backend(_))));
+
+    let overflow_variant =
+        TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).with_rgba(u32::MAX, 2, Vec::new());
+    assert!(matches!(validate_icon(&overflow_variant), Err(TrayError::Backend(_))));
+
+    for (w, h) in [
+        (0.0, 18.0),
+        (18.0, 0.0),
+        (-18.0, 18.0),
+        (18.0, -1.0),
+        (f32::NAN, 18.0),
+        (18.0, f32::INFINITY),
+        (f32::NEG_INFINITY, 18.0),
+    ] {
+        let bad = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).point_size(w, h);
+        assert!(matches!(validate_icon(&bad), Err(TrayError::Backend(_))), "({w}, {h})");
+        let spec = TraySpec::new("t", "T", bad);
+        assert!(matches!(Tray::new(spec, |_| {}), Err(TrayError::Backend(_))), "({w}, {h})");
+    }
+}
+
+#[test]
+fn macos_resolved_point_size_uses_explicit_point_size_or_bar_thickness() {
+    let bar_sized = TrayIcon::rgba(22, 22, vec![0; 22 * 22 * 4]).with_rgba(44, 44, vec![0; 44 * 44 * 4]);
+    assert_eq!(macos_resolved_point_size(&bar_sized, 22.0), Some((22.0, 22.0)));
+
+    let wide = TrayIcon::rgba(30, 22, vec![0; 30 * 22 * 4]).with_rgba(60, 44, vec![0; 60 * 44 * 4]);
+    assert_eq!(macos_resolved_point_size(&wide, 22.0), Some((30.0, 22.0)));
+
+    let explicit = TrayIcon::rgba(18, 18, vec![0; 18 * 18 * 4])
+        .with_rgba(36, 36, vec![0; 36 * 36 * 4])
+        .point_size(18.0, 18.0);
+    assert_eq!(macos_resolved_point_size(&explicit, 22.0), Some((18.0, 18.0)));
+
+    let invalid = TrayIcon::rgba(18, 18, vec![0; 18 * 18 * 4]).point_size(0.0, 18.0);
+    assert_eq!(macos_resolved_point_size(&invalid, 22.0), None);
+}
+
+#[test]
+fn select_bitmap_for_size_picks_smallest_covering_or_largest_fallback() {
+    let icon = TrayIcon::rgba(22, 22, vec![1; 22 * 22 * 4]).with_rgba(44, 44, vec![2; 44 * 44 * 4]);
+    assert_eq!(select_bitmap_for_size(&icon, 16, 16).width, 22);
+    assert_eq!(select_bitmap_for_size(&icon, 22, 22).width, 22);
+    assert_eq!(select_bitmap_for_size(&icon, 24, 24).width, 44);
+    assert_eq!(select_bitmap_for_size(&icon, 32, 32).width, 44);
+    assert_eq!(select_bitmap_for_size(&icon, 64, 64).width, 44);
+
+    // Independent of insertion order (2x first, 1x second).
+    let reversed =
+        TrayIcon::rgba(44, 44, vec![2; 44 * 44 * 4]).with_rgba(22, 22, vec![1; 22 * 22 * 4]);
+    assert_eq!(select_bitmap_for_size(&reversed, 16, 16).width, 22);
+    assert_eq!(select_bitmap_for_size(&reversed, 32, 32).width, 44);
+
+    // Wide aspect ratio chooses 1x at 16px and 2x at 32px.
+    let wide = TrayIcon::rgba(32, 16, vec![1; 32 * 16 * 4]).with_rgba(64, 32, vec![2; 64 * 32 * 4]);
+    assert_eq!((select_bitmap_for_size(&wide, 16, 16).width, select_bitmap_for_size(&wide, 16, 16).height), (32, 16));
+    assert_eq!((select_bitmap_for_size(&wide, 32, 32).width, select_bitmap_for_size(&wide, 32, 32).height), (64, 32));
+}
+
+#[test]
 fn macos_icon_point_size_preserves_aspect_ratio_and_rejects_invalid() {
     assert_eq!(macos_icon_point_size(32, 32, 22.0), Some((22.0, 22.0)));
     assert_eq!(macos_icon_point_size(44, 44, 22.0), Some((22.0, 22.0)));
