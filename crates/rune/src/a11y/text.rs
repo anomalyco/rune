@@ -13,7 +13,7 @@ use crate::text::TextFlow;
 
 mod long_field;
 mod positioned;
-mod runs;
+pub(crate) mod runs;
 #[cfg(test)]
 mod tests;
 

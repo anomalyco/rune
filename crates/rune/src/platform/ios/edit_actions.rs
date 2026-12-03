@@ -1,17 +1,18 @@
 //! Pure mapping between UIKit standard editing responder selectors (`copy:`, `cut:`, `paste:`,
-//! `selectAll:`) and Rune's runtime [`EditAction`], plus `RuneView` responder method registration.
+//! `selectAll:`, `undo:`, `redo:`) and Rune's runtime [`EditAction`], plus `RuneView` responder
+//! method registration.
 //!
 //! Selector mapping compiles on every target so action availability
-//! (`canPerformAction:withSender:`) and copy/cut/paste/select-all dispatch are verified on host
-//! targets without an iOS device or simulator.
+//! (`canPerformAction:withSender:`) and copy/cut/paste/select-all/undo/redo dispatch are verified
+//! on host targets without an iOS device or simulator.
 
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use crate::runtime::EditAction;
 
 /// Maps an Objective-C `UIResponderStandardEditActions` selector name to a Rune [`EditAction`].
 ///
-/// Unrecognized selectors (including undo/redo handled by S4 `#3329` or system actions) return
-/// `None` so `RuneView` delegates them to `[super canPerformAction:withSender:]`.
+/// Unrecognized selectors return `None` so `RuneView` delegates them to
+/// `[super canPerformAction:withSender:]`.
 #[inline]
 #[cfg(any(target_os = "ios", test))]
 pub(crate) fn from_selector_name(name: &str) -> Option<EditAction> {
@@ -20,6 +21,8 @@ pub(crate) fn from_selector_name(name: &str) -> Option<EditAction> {
         "cut:" => Some(EditAction::Cut),
         "paste:" => Some(EditAction::Paste),
         "selectAll:" => Some(EditAction::SelectAll),
+        "undo:" => Some(EditAction::Undo),
+        "redo:" => Some(EditAction::Redo),
         _ => None,
     }
 }
@@ -33,8 +36,8 @@ mod uikit {
     use super::{EditAction, from_selector_name};
     use crate::platform::ios::view::{dispatch_edit_action, query_can_perform};
 
-    /// Registers `canPerformAction:withSender:`, `copy:`, `cut:`, `paste:`, and `selectAll:` on
-    /// `RuneView`.
+    /// Registers `canPerformAction:withSender:`, `copy:`, `cut:`, `paste:`, `selectAll:`, `undo:`,
+    /// and `redo:` on `RuneView`.
     ///
     /// # Safety
     /// Must be called once while constructing `RuneView`'s `UIView` subclass.
@@ -61,6 +64,14 @@ mod uikit {
             builder.add_method(
                 sel!(selectAll:),
                 edit_select_all as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(undo:),
+                edit_undo as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(redo:),
+                edit_redo as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
             );
         }
     }
@@ -107,6 +118,16 @@ mod uikit {
     extern "C" fn edit_select_all(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         // SAFETY: UIKit delivers `selectAll:` on the main thread to a live `RuneView`.
         unsafe { dispatch_edit_action(this, EditAction::SelectAll) };
+    }
+
+    extern "C" fn edit_undo(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+        // SAFETY: UIKit delivers `undo:` on the main thread to a live `RuneView`.
+        unsafe { dispatch_edit_action(this, EditAction::Undo) };
+    }
+
+    extern "C" fn edit_redo(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+        // SAFETY: UIKit delivers `redo:` on the main thread to a live `RuneView`.
+        unsafe { dispatch_edit_action(this, EditAction::Redo) };
     }
 }
 

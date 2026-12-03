@@ -27,6 +27,8 @@ use super::accessibility::{self, IosAccessibilityHost, PendingNotification};
 use super::display_link::{DisplayLink, WakeSlot};
 use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::{self, EditAction};
+use super::edit_menu::EditMenuState;
+use super::field_touch::FieldTouchState;
 use super::files::{self, ActivePicker, SecurityScopedGuard};
 use super::haptics::HapticEngine;
 use super::insets;
@@ -40,11 +42,19 @@ use super::presses;
 use super::text::doc::TextDoc;
 use super::text::input::{self as text_input_host, TextInputHost};
 use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManager};
+use super::text::undo::{self, UndoGestureState};
 use super::touch;
 
 mod lifecycle;
+mod selection;
 mod tint;
 mod top;
+
+pub(super) use selection::{
+    handle_edit_menu_dismissed, handle_edit_menu_pick, handle_floating_cursor_begin,
+    handle_floating_cursor_end, handle_floating_cursor_update, handle_motion_ended,
+    handle_shake_choice,
+};
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {}
@@ -69,7 +79,7 @@ unsafe impl Encode for UiEdgeInsets {
 }
 
 pub(super) struct ViewInner {
-    state: State,
+    pub(super) state: State,
     pub(super) app: Box<dyn IosApp>,
     #[cfg(feature = "accessibility")]
     pub(super) a11y: IosAccessibilityHost,
@@ -81,7 +91,10 @@ pub(super) struct ViewInner {
     scroll_top: top::ScrollToTopSentinel,
     active_picker: Option<ActivePicker>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
-    text_sessions: SessionManager,
+    pub(super) text_sessions: SessionManager,
+    pub(super) field_touch: FieldTouchState,
+    pub(super) edit_menu: EditMenuState,
+    pub(super) undo_gestures: UndoGestureState,
 }
 
 struct ViewCell {
@@ -89,6 +102,7 @@ struct ViewCell {
     pump: EventPump,
     inner: RefCell<Option<ViewInner>>,
     text_host: RefCell<TextInputHost>,
+    selection_host: RefCell<selection::SelectionUiHost>,
 }
 
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
@@ -149,6 +163,7 @@ fn rune_view_class() -> &'static AnyClass {
             );
             presses::register_methods(&mut builder);
             edit_actions::register_methods(&mut builder);
+            undo::register_motion_methods(&mut builder);
             #[cfg(feature = "accessibility")]
             accessibility::register_view_methods(&mut builder);
             builder.add_method(
@@ -390,6 +405,7 @@ unsafe fn step_view_inner(
     #[cfg(feature = "accessibility")]
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
+    let mut pending_selection_ui = selection::PendingSelectionUi::default();
     let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
     cell.pump.dispatch(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
@@ -407,17 +423,38 @@ unsafe fn step_view_inner(
                 inner,
                 next_event,
                 &mut pending_text_effects,
+                &mut pending_selection_ui,
                 &mut pending_notifications,
             )
         };
         #[cfg(not(feature = "accessibility"))]
         let pick = unsafe {
-            run_event(view, &cell.slot, inner, next_event, &mut pending_text_effects)
+            run_event(
+                view,
+                &cell.slot,
+                inner,
+                next_event,
+                &mut pending_text_effects,
+                &mut pending_selection_ui,
+            )
         };
         if let Some(pick) = pick && pending_pick.is_none() {
             pending_pick = Some(pick);
         }
     });
+    if !pending_selection_ui.is_empty() {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UIEditMenuInteraction` / alert callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            selection::flush_ui(
+                &cell.selection_host,
+                view,
+                &cell.slot,
+                pending_selection_ui,
+                cell.slot.is_alive(),
+            );
+        }
+    }
     if !pending_text_effects.is_empty() {
         // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so synchronous
         // UIKit `UITextInput` / `becomeFirstResponder` callbacks cannot double-borrow `ViewCell`.
@@ -448,14 +485,16 @@ unsafe fn run_event(
     inner: &mut ViewInner,
     initial: Event,
     text_effects: &mut Vec<SessionEffect>,
+    selection_ui: &mut selection::PendingSelectionUi,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
     let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
     let mut queue = VecDeque::from([initial]);
     while let Some(ev) = queue.pop_front() {
-        #[cfg(feature = "accessibility")]
         if matches!(ev, Event::Backgrounded) {
+            #[cfg(feature = "accessibility")]
             inner.a11y.reset_throttle();
+            selection::cancel_all(inner, selection_ui, false);
         }
         if matches!(ev, Event::Destroy) {
             // Clear the wake gate and detach observers and sentinel BEFORE running touch-cancel,
@@ -502,6 +541,7 @@ unsafe fn run_event(
                     inner.app.resize(viewport, scale);
                 }
                 Effect::DetachSurface => {
+                    selection::cancel_all(inner, selection_ui, false);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {
                         inner.app.queue_keyboard_closed(closed);
@@ -565,7 +605,12 @@ unsafe fn run_event(
                     key,
                     pressed,
                     repeat,
-                } => inner.app.key(key, pressed, repeat),
+                } => {
+                    if pressed {
+                        selection::hide_edit_menu(inner, selection_ui);
+                    }
+                    inner.app.key(key, pressed, repeat);
+                }
                 Effect::ModifiersChanged {
                     mods,
                     modifier_state,
@@ -610,6 +655,7 @@ unsafe fn run_event(
                             }
                             text_effects.extend(sync.effects);
                         }
+                        selection::sync_after_frame(inner, selection_ui);
                         if inner.active_picker.is_none()
                             && pending_pick.is_none()
                             && let Some(req) = inner.app.take_file_dialog()
@@ -630,6 +676,7 @@ unsafe fn run_event(
                 }
                 Effect::Shutdown => {
                     slot.mark_destroying();
+                    selection::cancel_all(inner, selection_ui, true);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {
                         inner.app.queue_keyboard_closed(closed);
@@ -795,17 +842,22 @@ unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
         let raw_phase: isize = unsafe { msg_send![touch_obj, phase] };
         let timestamp: f64 = unsafe { msg_send![touch_obj, timestamp] };
         let id = touch::touch_id_from_ptr(touch_obj as usize);
-        unsafe {
-            step_view_retained(
-                &view,
-                Event::Touch {
-                    id,
-                    raw_phase,
-                    x: point.x as f32,
-                    y: point.y as f32,
-                    time_secs: timestamp,
-                },
-            );
+        let x = point.x as f32;
+        let y = point.y as f32;
+        let consumed = unsafe { selection::route_touch(&view, id, raw_phase, x, y, timestamp) };
+        if !consumed {
+            unsafe {
+                step_view_retained(
+                    &view,
+                    Event::Touch {
+                        id,
+                        raw_phase,
+                        x,
+                        y,
+                        time_secs: timestamp,
+                    },
+                );
+            }
         }
     }
 }
@@ -928,6 +980,7 @@ pub(super) unsafe fn mutate_text_session(
     if cell.is_null() {
         return;
     }
+    let mut pending_ui = selection::PendingSelectionUi::default();
     let (needs_wake, reload_traits) = {
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return;
@@ -939,11 +992,25 @@ pub(super) unsafe fn mutate_text_session(
             return;
         };
         let has_edits = !outcome.edits.is_empty();
+        if has_edits {
+            selection::hide_edit_menu(inner, &mut pending_ui);
+        }
         for edit in outcome.edits {
             inner.app.queue_keyboard_edit(outcome.target.clone(), edit);
         }
         (has_edits, outcome.reload_traits)
     };
+    if !pending_ui.is_empty() {
+        unsafe {
+            selection::flush_ui(
+                &(*cell).selection_host,
+                &**view,
+                &(*cell).slot,
+                pending_ui,
+                (*cell).slot.is_alive(),
+            );
+        }
+    }
     if let Some((reload_id, traits)) = reload_traits {
         unsafe {
             text_input_host::apply_effects(
@@ -1076,8 +1143,12 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             active_picker: None,
             security_scopes: SecurityScopeTracker::default(),
             text_sessions: SessionManager::default(),
+            field_touch: FieldTouchState::default(),
+            edit_menu: EditMenuState::default(),
+            undo_gestures: UndoGestureState::default(),
         })),
         text_host: RefCell::new(TextInputHost::default()),
+        selection_host: RefCell::new(selection::SelectionUiHost::default()),
     }));
     // SAFETY: `view_ptr` is the exclusively-owned, freshly initialized `RuneView`.
     unsafe {

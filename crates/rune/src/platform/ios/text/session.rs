@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::edit::ImeText;
+use crate::runtime::selection::field_lines::FieldLine;
 use crate::runtime::{KeyboardEdit, KeyboardTarget, RuntimeCore};
 
 use super::doc::{DocKind, TextDoc};
@@ -39,6 +40,7 @@ pub(crate) struct SessionSnapshot {
     pub(crate) preedit: Option<(String, Option<(usize, usize)>)>,
     pub(crate) secure_nonempty: bool,
     pub(crate) caret_rect: [f32; 4],
+    pub(crate) lines: Vec<FieldLine>,
     pub(crate) field_tap: bool,
 }
 
@@ -87,6 +89,7 @@ pub(crate) struct ActiveSession {
     pending_traits: Option<TextTraits>,
     pub(crate) doc: TextDoc,
     pub(crate) caret_rect: [f32; 4],
+    pub(crate) lines: Vec<FieldLine>,
     dismissed: bool,
 }
 
@@ -107,6 +110,7 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
             preedit: None,
             secure_nonempty: false,
             caret_rect: [0.0; 4],
+            lines: Vec::new(),
             field_tap,
         };
     };
@@ -121,6 +125,7 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                     preedit: None,
                     secure_nonempty: false,
                     caret_rect: [0.0; 4],
+                    lines: Vec::new(),
                     field_tap,
                 };
             };
@@ -136,6 +141,11 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 .ime_area
                 .or_else(|| rt.edit.caret_rect())
                 .unwrap_or([0.0, 0.0, 2.0, 18.0]);
+            let lines = if secure {
+                Vec::new()
+            } else {
+                rt.focused_field_lines().unwrap_or_default()
+            };
             SessionSnapshot {
                 target: traits.map(|_| target),
                 traits,
@@ -143,6 +153,7 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 preedit,
                 secure_nonempty,
                 caret_rect,
+                lines,
                 field_tap,
             }
         }
@@ -160,6 +171,7 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 preedit,
                 secure_nonempty: false,
                 caret_rect,
+                lines: Vec::new(),
                 field_tap,
             }
         }
@@ -237,6 +249,7 @@ impl SessionManager {
                     pending_traits: None,
                     doc,
                     caret_rect: snapshot.caret_rect,
+                    lines: snapshot.lines,
                     dismissed: false,
                 });
                 out.effects.push(SessionEffect::OpenResponder { id, traits });
@@ -253,6 +266,7 @@ impl SessionManager {
         };
 
         cur.caret_rect = snapshot.caret_rect;
+        cur.lines = snapshot.lines;
         let preedit_ref = snapshot
             .preedit
             .as_ref()

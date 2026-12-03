@@ -77,7 +77,7 @@ impl RuntimeCore {
 
     /// Takes the next queued text menu for a host with `host.text_menus`, marking it open.
     /// Returns `None` when no text menu is waiting or one is already open.
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
     pub(crate) fn take_text_menu(&mut self) -> Option<Show> {
         if !self.host.text_menus || self.host.popups.is_open() {
             return None;

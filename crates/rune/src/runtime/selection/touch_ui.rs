@@ -5,7 +5,7 @@
 //! Each dragged handle stops short of the opposite end so a range selection never inverts or
 //! collapses to empty; holding a handle at a viewport's top or bottom edge drives the runtime's
 //! shared `edge_scroll` machine.
-#![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
 
 use super::*;
 use super::selectable::phase;

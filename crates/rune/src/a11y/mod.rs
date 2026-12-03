@@ -44,7 +44,7 @@ pub(crate) mod roles;
 mod tests;
 #[cfg(test)]
 mod tests_support;
-mod text;
+pub(crate) mod text;
 pub(crate) mod tree;
 #[cfg(test)]
 mod tree_tests;
