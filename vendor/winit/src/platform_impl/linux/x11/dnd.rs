@@ -1,4 +1,3 @@
-use std::io;
 use std::os::raw::*;
 use std::path::{Path, PathBuf};
 use std::str::Utf8Error;
@@ -11,7 +10,7 @@ use super::atoms::AtomName::None as DndNone;
 use super::atoms::*;
 use super::{util, CookieResultExt, X11Error, XConnection};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DndState {
     Accepted,
     Rejected,
@@ -23,18 +22,11 @@ pub enum DndDataParseError {
     InvalidUtf8(#[allow(dead_code)] Utf8Error),
     HostnameSpecified(#[allow(dead_code)] String),
     UnexpectedProtocol(#[allow(dead_code)] String),
-    UnresolvablePath(#[allow(dead_code)] io::Error),
 }
 
 impl From<Utf8Error> for DndDataParseError {
     fn from(e: Utf8Error) -> Self {
         DndDataParseError::InvalidUtf8(e)
-    }
-}
-
-impl From<io::Error> for DndDataParseError {
-    fn from(e: io::Error) -> Self {
-        DndDataParseError::UnresolvablePath(e)
     }
 }
 
@@ -143,32 +135,227 @@ impl Dnd {
         self.xconn.get_property(window, atoms[XdndSelection], atoms[TextUriList])
     }
 
-    pub fn parse_data(&self, data: &mut [c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
-        if !data.is_empty() {
-            let mut path_list = Vec::new();
-            let decoded = percent_decode(data).decode_utf8()?.into_owned();
-            for uri in decoded.split("\r\n").filter(|u| !u.is_empty()) {
-                // The format is specified as protocol://host/path
-                // However, it's typically simply protocol:///path
-                let path_str = if uri.starts_with("file://") {
-                    let path_str = uri.replace("file://", "");
-                    if !path_str.starts_with('/') {
-                        // A hostname is specified
-                        // Supporting this case is beyond the scope of my mental health
-                        return Err(DndDataParseError::HostnameSpecified(path_str));
-                    }
-                    path_str
-                } else {
-                    // Only the file protocol is supported
-                    return Err(DndDataParseError::UnexpectedProtocol(uri.to_owned()));
-                };
+    /// Returns the `XdndStatus` acceptance state for the current drag payload.
+    ///
+    /// Before `SelectionNotify` populates `result`, we report `Accepted` so the source can
+    /// continue the drag after we requested `text/uri-list`. Once `result` is known, we accept
+    /// only if at least one local file path was parsed.
+    pub fn status_state(result: Option<&Result<Vec<PathBuf>, DndDataParseError>>) -> DndState {
+        match result {
+            None => DndState::Accepted,
+            Some(Ok(paths)) if !paths.is_empty() => DndState::Accepted,
+            _ => DndState::Rejected,
+        }
+    }
 
-                let path = Path::new(&path_str).canonicalize()?;
-                path_list.push(path);
+    /// Returns the `XdndFinished` acceptance state for a completed drop.
+    ///
+    /// Reports `Accepted` only when at least one local file path was delivered; empty payloads,
+    /// parse errors, or drops whose selection data never arrived report `Rejected`.
+    pub fn finish_state(result: Option<&Result<Vec<PathBuf>, DndDataParseError>>) -> DndState {
+        match result {
+            Some(Ok(paths)) if !paths.is_empty() => DndState::Accepted,
+            _ => DndState::Rejected,
+        }
+    }
+
+    pub fn parse_data(data: &[c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
+        let mut trimmed = data;
+        while let Some(rest) = trimmed.strip_suffix(&[0]) {
+            trimmed = rest;
+        }
+        if trimmed.is_empty() {
+            return Err(DndDataParseError::EmptyData);
+        }
+
+        let mut path_list = Vec::new();
+        let mut first_err = None;
+        for raw_line in trimmed.split(|&b| b == b'\n') {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
             }
+
+            // The format is specified as protocol://host/path
+            // However, it's typically simply protocol:///path (or file://localhost/path).
+            let path_bytes = if line.len() >= 7 && line[..7].eq_ignore_ascii_case(b"file://") {
+                let after_scheme = &line[7..];
+                if after_scheme.starts_with(b"/") {
+                    after_scheme
+                } else if after_scheme.len() >= 10
+                    && after_scheme[..10].eq_ignore_ascii_case(b"localhost/")
+                {
+                    &after_scheme[9..]
+                } else {
+                    // A non-local hostname is specified
+                    first_err.get_or_insert_with(|| match percent_decode(after_scheme).decode_utf8()
+                    {
+                        Ok(host) => DndDataParseError::HostnameSpecified(host.into_owned()),
+                        Err(e) => DndDataParseError::InvalidUtf8(e),
+                    });
+                    continue;
+                }
+            } else {
+                // Only the file protocol is supported
+                first_err.get_or_insert_with(|| match percent_decode(line).decode_utf8() {
+                    Ok(uri) => DndDataParseError::UnexpectedProtocol(uri.into_owned()),
+                    Err(e) => DndDataParseError::InvalidUtf8(e),
+                });
+                continue;
+            };
+
+            let path_str = match percent_decode(path_bytes).decode_utf8() {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    first_err.get_or_insert(DndDataParseError::InvalidUtf8(e));
+                    continue;
+                }
+            };
+            if path_str.contains('\0') {
+                continue;
+            }
+
+            // Canonicalize when possible, but fall back to the decoded path so a missing file,
+            // broken symlink, or inaccessible entry does not discard itself or sibling paths.
+            let path = Path::new(path_str.as_ref())
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(path_str.as_ref()));
+            path_list.push(path);
+        }
+
+        if !path_list.is_empty() {
             Ok(path_list)
         } else {
-            Err(DndDataParseError::EmptyData)
+            Err(first_err.unwrap_or(DndDataParseError::EmptyData))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{Dnd, DndDataParseError, DndState};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "winit-x11-dnd-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn parse_data_keeps_existing_and_unresolvable_paths_together() {
+        let dir = unique_temp_dir("mixed");
+        let existing = dir.join("a.txt");
+        fs::write(&existing, b"hello").expect("write existing file");
+        let missing = dir.join("missing.txt");
+        let broken_link = dir.join("dangling.txt");
+        symlink(dir.join("nowhere.txt"), &broken_link).expect("create dangling symlink");
+
+        let payload = format!(
+            "file://{}\r\nfile://{}\r\nfile://{}\r\n",
+            existing.display(),
+            missing.display(),
+            broken_link.display(),
+        );
+        let parsed = Dnd::parse_data(payload.as_bytes()).expect("mixed batch must succeed");
+        let expected_existing = existing.canonicalize().expect("canonicalize existing");
+        assert_eq!(parsed, vec![expected_existing, missing, broken_link]);
+        assert_eq!(Dnd::finish_state(Some(&Ok(parsed))), DndState::Accepted);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_data_delivers_unresolvable_only_file_uri_and_accepts_finish() {
+        let missing = PathBuf::from("/nonexistent/winit-x11-dnd-only-missing/a.txt");
+        let payload = format!("file://{}\r\n", missing.display());
+        let parsed = Dnd::parse_data(payload.as_bytes()).expect("unresolvable file URI succeeds");
+        assert_eq!(parsed, vec![missing]);
+        assert_eq!(Dnd::finish_state(Some(&Ok(parsed))), DndState::Accepted);
+    }
+
+    #[test]
+    fn parse_data_supports_localhost_comments_lf_nuls_and_percent_encoding() {
+        let payload = b"# RFC 2483 comment\r\nfile://localhost/nonexistent/winit-x11-dnd/with%20space.txt\nfile:///nonexistent/winit-x11-dnd/line%0D%0Abreak.txt\r\n\0";
+        let parsed = Dnd::parse_data(payload).expect("valid URIs must parse");
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/nonexistent/winit-x11-dnd/with space.txt"),
+                PathBuf::from("/nonexistent/winit-x11-dnd/line\r\nbreak.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_data_keeps_valid_file_uri_alongside_non_file_or_foreign_host() {
+        let payload = b"https://example.com/a.txt\r\nfile://remote/b.txt\r\nfile:///nonexistent/winit-x11-dnd/valid.txt\r\n";
+        let parsed = Dnd::parse_data(payload).expect("valid file URI must survive sibling non-file URIs");
+        assert_eq!(parsed, vec![PathBuf::from("/nonexistent/winit-x11-dnd/valid.txt")]);
+    }
+
+    #[test]
+    fn parse_data_rejects_empty_non_file_foreign_host_and_invalid_utf8() {
+        assert!(matches!(Dnd::parse_data(b""), Err(DndDataParseError::EmptyData)));
+        assert!(matches!(Dnd::parse_data(b"\r\n\0"), Err(DndDataParseError::EmptyData)));
+        assert!(matches!(Dnd::parse_data(b"# only comment\r\n"), Err(DndDataParseError::EmptyData)));
+        assert!(matches!(
+            Dnd::parse_data(b"https://example.com/a.txt\r\n"),
+            Err(DndDataParseError::UnexpectedProtocol(_))
+        ));
+        assert!(matches!(
+            Dnd::parse_data(b"file://remote/a.txt\r\n"),
+            Err(DndDataParseError::HostnameSpecified(_))
+        ));
+        assert!(matches!(
+            Dnd::parse_data(&[0xff, 0xfe]),
+            Err(DndDataParseError::InvalidUtf8(_))
+        ));
+        assert!(matches!(
+            Dnd::parse_data(b"file:///tmp/%FF%FE\r\n"),
+            Err(DndDataParseError::InvalidUtf8(_))
+        ));
+    }
+
+    #[test]
+    fn finish_and_status_states_reject_empty_errors_and_missing_data() {
+        assert_eq!(Dnd::finish_state(None), DndState::Rejected);
+        assert_eq!(Dnd::finish_state(Some(&Ok(Vec::new()))), DndState::Rejected);
+        assert_eq!(
+            Dnd::finish_state(Some(&Err(DndDataParseError::EmptyData))),
+            DndState::Rejected
+        );
+        assert_eq!(
+            Dnd::finish_state(Some(&Err(DndDataParseError::UnexpectedProtocol(
+                "https://example.com".into()
+            )))),
+            DndState::Rejected
+        );
+        assert_eq!(
+            Dnd::finish_state(Some(&Ok(vec![PathBuf::from("/tmp/a.txt")]))),
+            DndState::Accepted
+        );
+
+        // Status stays Accepted while selection data is still in flight, then mirrors delivery.
+        assert_eq!(Dnd::status_state(None), DndState::Accepted);
+        assert_eq!(
+            Dnd::status_state(Some(&Ok(vec![PathBuf::from("/tmp/a.txt")]))),
+            DndState::Accepted
+        );
+        assert_eq!(Dnd::status_state(Some(&Ok(Vec::new()))), DndState::Rejected);
+        assert_eq!(
+            Dnd::status_state(Some(&Err(DndDataParseError::EmptyData))),
+            DndState::Rejected
+        );
     }
 }

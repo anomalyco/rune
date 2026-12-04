@@ -488,6 +488,7 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndEnter] as c_ulong {
+            self.dnd.reset();
             let source_window = xev.data.get_long(0) as xproto::Window;
             let flags = xev.data.get_long(1);
             let version = flags >> 24;
@@ -566,9 +567,10 @@ impl EventProcessor {
                 }
             }
 
+            let status = Dnd::status_state(self.dnd.result.as_ref());
             unsafe {
                 self.dnd
-                    .send_status(window, source_window, DndState::Accepted)
+                    .send_status(window, source_window, status)
                     .expect("Failed to send `XdndStatus` message.");
             }
             return;
@@ -576,6 +578,7 @@ impl EventProcessor {
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
             let (source_window, state) = if let Some(source_window) = self.dnd.source_window {
+                let state = Dnd::finish_state(self.dnd.result.as_ref());
                 if let Some(Ok(ref path_list)) = self.dnd.result {
                     for path in path_list {
                         let event = Event::WindowEvent {
@@ -585,7 +588,7 @@ impl EventProcessor {
                         callback(&self.target, event);
                     }
                 }
-                (source_window, DndState::Accepted)
+                (source_window, state)
             } else {
                 // `source_window` won't be part of our DND state if we already rejected the drop in
                 // our `XdndPosition` handler.
@@ -629,8 +632,8 @@ impl EventProcessor {
 
         // This is where we receive data from drag and drop
         self.dnd.result = None;
-        if let Ok(mut data) = unsafe { self.dnd.read_data(window) } {
-            let parse_result = self.dnd.parse_data(&mut data);
+        if let Ok(data) = unsafe { self.dnd.read_data(window) } {
+            let parse_result = Dnd::parse_data(&data);
             if let Ok(ref path_list) = parse_result {
                 for path in path_list {
                     let event = Event::WindowEvent {
