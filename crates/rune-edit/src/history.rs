@@ -77,7 +77,7 @@ pub(super) struct Ranged {
 /// dropped), whether its newest step ends there (so typing may join it), whether that document
 /// is empty, and whether its selection was a caret.
 #[derive(Clone, Copy)]
-struct Prior {
+pub(super) struct Prior {
     leads: bool,
     joins: bool,
     empty: bool,
@@ -87,12 +87,12 @@ struct Prior {
 /// What a document holds besides its text, either side of a [`Change`].
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Meta {
-    anchor: usize,
-    focus: usize,
-    secondary: Vec<(usize, usize)>,
-    marks: Vec<MarkRange>,
-    blocks: Vec<Block>,
-    soft_breaks: Vec<u32>,
+    pub(super) anchor: usize,
+    pub(super) focus: usize,
+    pub(super) secondary: Vec<(usize, usize)>,
+    pub(super) marks: Vec<MarkRange>,
+    pub(super) blocks: Vec<Block>,
+    pub(super) soft_breaks: Vec<u32>,
 }
 
 impl Meta {
@@ -120,19 +120,19 @@ impl Meta {
 /// shared: a field cloned for a view and edited after copies none of them.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Change {
-    at: usize,
-    removed: Arc<Wiped>,
-    inserted: Arc<Wiped>,
+    pub(super) at: usize,
+    pub(super) removed: Arc<Wiped>,
+    pub(super) inserted: Arc<Wiped>,
     /// The text's length before and after, to tell a document the app replaced from this one.
-    lens: [usize; 2],
-    before: Meta,
-    after: Meta,
+    pub(super) lens: [usize; 2],
+    pub(super) before: Meta,
+    pub(super) after: Meta,
     /// Forward raw edits when they differ from the single diff span `(at, removed, inserted)`.
-    shifts: Vec<TransformShift>,
+    pub(super) shifts: Vec<TransformShift>,
 }
 
 impl Change {
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         self.removed.len() + self.inserted.len() + self.before.bytes() + self.after.bytes()
             + self.shifts.len() * std::mem::size_of::<TransformShift>()
     }
@@ -160,7 +160,7 @@ impl Change {
 
     /// Whether `text` is this step's document after it (`after`) or before it: its length, and
     /// the bytes the step wrote there.
-    fn leads_to(&self, text: &str, after: bool) -> bool {
+    pub(super) fn leads_to(&self, text: &str, after: bool) -> bool {
         let (len, there) = if after { (self.lens[1], &self.inserted) } else { (self.lens[0], &self.removed) };
         text.len() == len
             && self.at.checked_add(there.len()).is_some_and(|end| text.get(self.at..end) == Some(there.as_str()))
@@ -168,14 +168,14 @@ impl Change {
 
     /// The bytes of the document between this step and `next` that joining them reads: those
     /// either step touched, and any between.
-    fn window(&self, next: &Change) -> (usize, usize) {
+    pub(super) fn window(&self, next: &Change) -> (usize, usize) {
         let end = |at: usize, len: usize| at.saturating_add(len);
         (self.at.min(next.at), end(self.at, self.inserted.len()).max(end(next.at, next.removed.len())))
     }
 
     /// `next`, from this step's document after, folded into this step: one step from this one's
     /// before to `next`'s after. `mid` is that document's bytes in `self.window(&next)`.
-    fn join(&mut self, mid: &str, next: Change) {
+    pub(super) fn join(&mut self, mid: &str, next: Change) {
         join_transform_shifts(
             &mut self.shifts,
             TransformShift { at: self.at, del: self.removed.len(), ins: self.inserted.len() },
@@ -197,13 +197,13 @@ impl Change {
     }
 }
 
-fn shared(s: &str) -> Arc<Wiped> {
+pub(super) fn shared(s: &str) -> Arc<Wiped> {
     Arc::new(Wiped(s.to_owned()))
 }
 
 /// An edit's undo step into history: joined to the open step when typing may join it, else a
 /// step of its own; the oldest steps go to keep the history in its bounds, never the newest.
-fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Prior, kind: EditKind, mid: impl FnOnce(usize, usize) -> String) {
+pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Prior, kind: EditKind, mid: impl FnOnce(usize, usize) -> String) {
     // A rich contenteditable creates its first text node here; a plain field just types.
     let into_empty = rich && prior.empty;
     let h = Arc::make_mut(history);
@@ -235,7 +235,7 @@ fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Pr
 
 /// Where `a` and `b` differ: the byte both share up to (a character boundary), and how many
 /// bytes of each follow before what they share at the end.
-fn diff(a: &str, b: &str) -> (usize, usize, usize) {
+pub(super) fn diff(a: &str, b: &str) -> (usize, usize, usize) {
     let (x, y) = (a.as_bytes(), b.as_bytes());
     let mut pre = rune_text::common_start(x, y);
     while !a.is_char_boundary(pre) || !b.is_char_boundary(pre) {
@@ -337,7 +337,7 @@ impl TextEdit {
 
     /// Edits record undo steps: not on a secure field, and not inside an undo group, whose
     /// edits become one step when it closes.
-    fn recording(&self) -> bool {
+    pub(super) fn recording(&self) -> bool {
         !self.secure && !self.group.is_open()
     }
 
@@ -445,7 +445,7 @@ impl TextEdit {
         push_change(&mut self.history, self.rich, change, r.prior, kind, mid);
     }
 
-    fn meta_now(&self) -> Meta {
+    pub(super) fn meta_now(&self) -> Meta {
         Meta {
             anchor: self.anchor,
             focus: self.focus,
@@ -457,7 +457,7 @@ impl TextEdit {
     }
 
     /// What the history says of the document `text` an edit starts from, before it records.
-    fn prior(&self, text: &str, collapsed: bool) -> Prior {
+    pub(super) fn prior(&self, text: &str, collapsed: bool) -> Prior {
         let h = &self.history;
         Prior {
             // Public model text may have been replaced by the app: a history that doesn't lead

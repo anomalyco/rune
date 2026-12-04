@@ -14,6 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 use rune_core::color::Color;
 use rune_text::Link;
 
+mod amend;
 mod caret_motion;
 mod direction_keys;
 mod display;
@@ -643,6 +644,7 @@ impl TextEdit {
     }
 
     /// Replace the whole draft and discard its history, preserving focus and password mode.
+    /// To shape or filter user input while keeping undo history and the caret, use [`Self::amend_text`].
     pub fn replace_text(&mut self, text: impl Into<String>) {
         let text = text.into();
         wipe(&mut self.text);
