@@ -1,0 +1,1 @@
+- Virtual lists reuse mounted row keys during streaming commits, reducing heap allocations for memoized rows. Frame profiling can now report allocation counts and requested bytes for each phase.

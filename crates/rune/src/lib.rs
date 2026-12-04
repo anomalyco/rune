@@ -251,6 +251,9 @@ pub use frame::profile::PHASES;
 pub use frame::profile::ThreadCpuMark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
+pub use frame::profile::take_frame_allocations;
+#[cfg(feature = "frame-profile")]
+#[doc(hidden)]
 pub use frame::profile::take_frame_phases;
 pub use frame::profile::thread_cpu_mark;
 #[cfg(feature = "frame-profile")]
