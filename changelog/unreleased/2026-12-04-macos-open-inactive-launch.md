@@ -1,0 +1,1 @@
+- On macOS, apps launched with `App::open_inactive()` now stay inactive at launch without taking focus from the frontmost application (while keeping their regular Dock icon and default menu bar), and vendored winit skips both `window_activation_hack` and `activateIgnoringOtherApps:` when `with_activate_ignoring_other_apps(false)` is set.

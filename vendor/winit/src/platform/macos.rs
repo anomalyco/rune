@@ -428,10 +428,11 @@ pub trait EventLoopBuilderExtMacOS {
     /// ```
     fn with_default_menu(&mut self, enable: bool) -> &mut Self;
 
-    /// Used to prevent the application from automatically activating when launched if
-    /// another application is already active.
+    /// Used to prevent the application from automatically activating when launched.
     ///
     /// The default behavior is to ignore other applications and activate when launched.
+    /// When set to `false`, `applicationDidFinishLaunching:` skips both
+    /// `window_activation_hack` and `activateIgnoringOtherApps:`.
     fn with_activate_ignoring_other_apps(&mut self, ignore: bool) -> &mut Self;
 
     /// Whether a bundled app with no activation policy of its own gets `NewEvents(Init)` and

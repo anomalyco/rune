@@ -172,9 +172,11 @@ impl ApplicationDelegate {
             }
         }
 
-        window_activation_hack(&app);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps);
+        if self.ivars().activate_ignoring_other_apps {
+            window_activation_hack(&app);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
 
         // `will_finish_launching` did the rest already.
         if !self.ivars().init_dispatched.get() {

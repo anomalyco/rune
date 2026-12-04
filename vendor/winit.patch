@@ -6303,3 +6303,40 @@ index 9a339d990..b7285c3b6 100644
 +        assert_eq!(h.events, vec!["key_down:x", "key_up:x"]);
 +    }
  }
+diff --git a/src/platform/macos.rs b/src/platform/macos.rs
+index b34708fbd..a67043572 100644
+--- a/src/platform/macos.rs
++++ b/src/platform/macos.rs
+@@ -428,10 +428,11 @@ pub trait EventLoopBuilderExtMacOS {
+     /// ```
+     fn with_default_menu(&mut self, enable: bool) -> &mut Self;
+ 
+-    /// Used to prevent the application from automatically activating when launched if
+-    /// another application is already active.
++    /// Used to prevent the application from automatically activating when launched.
+     ///
+     /// The default behavior is to ignore other applications and activate when launched.
++    /// When set to `false`, `applicationDidFinishLaunching:` skips both
++    /// `window_activation_hack` and `activateIgnoringOtherApps:`.
+     fn with_activate_ignoring_other_apps(&mut self, ignore: bool) -> &mut Self;
+ 
+     /// Whether a bundled app with no activation policy of its own gets `NewEvents(Init)` and
+diff --git a/src/platform_impl/macos/app_state.rs b/src/platform_impl/macos/app_state.rs
+index b65f38187..628959d6e 100644
+--- a/src/platform_impl/macos/app_state.rs
++++ b/src/platform_impl/macos/app_state.rs
+@@ -172,9 +172,11 @@ impl ApplicationDelegate {
+             }
+         }
+ 
+-        window_activation_hack(&app);
+-        #[allow(deprecated)]
+-        app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps);
++        if self.ivars().activate_ignoring_other_apps {
++            window_activation_hack(&app);
++            #[allow(deprecated)]
++            app.activateIgnoringOtherApps(true);
++        }
+ 
+         // `will_finish_launching` did the rest already.
+         if !self.ivars().init_dispatched.get() {
