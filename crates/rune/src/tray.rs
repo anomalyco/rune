@@ -538,13 +538,7 @@ pub(super) fn macos_resolved_point_size(icon: &TrayIcon, bar_thickness: f64) -> 
 /// Converts a row of straight RGBA pixels into premultiplied RGBA pixels.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn premultiply_rgba(straight_rgba: &[u8], out: &mut [u8]) {
-    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(straight_rgba.as_chunks::<4>().0.iter()) {
-        let a = u32::from(src[3]);
-        dst[0] = ((u32::from(src[0]) * a + 127) / 255) as u8;
-        dst[1] = ((u32::from(src[1]) * a + 127) / 255) as u8;
-        dst[2] = ((u32::from(src[2]) * a + 127) / 255) as u8;
-        dst[3] = src[3];
-    }
+    crate::pixels::premultiply(straight_rgba, out);
 }
 
 /// What a macOS status-bar click should trigger.

@@ -67,16 +67,7 @@ pub(crate) fn integer_buffer_scale(width: u32, height: u32, window_scale: f32) -
 
 /// Converts straight RGBA8 pixels to native-endian premultiplied Wayland `ARGB8888`.
 pub(crate) fn rgba_to_premultiplied_argb8888(rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba.len());
-    for px in rgba.as_chunks::<4>().0 {
-        let a = u16::from(px[3]);
-        let r = ((u16::from(px[0]) * a + 127) / 255) as u32;
-        let g = ((u16::from(px[1]) * a + 127) / 255) as u32;
-        let b = ((u16::from(px[2]) * a + 127) / 255) as u32;
-        let word = (u32::from(px[3]) << 24) | (r << 16) | (g << 8) | b;
-        out.extend_from_slice(&word.to_ne_bytes());
-    }
-    out
+    crate::pixels::to_argb8888_premul(rgba)
 }
 
 /// Decodes `image` and computes its premultiplied ARGB8888 buffer, scale, and hotspot offset.

@@ -189,23 +189,7 @@ pub(crate) fn rgba_to_rgb_on_white(rgba: &[u8]) -> Vec<u8> {
     let pixel_count = rgba.len() / 4;
     let mut rgb = Vec::with_capacity(pixel_count * 3);
     for px in rgba.as_chunks::<4>().0 {
-        let a = px[3];
-        if a == 255 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
-        } else if a == 0 {
-            rgb.extend_from_slice(&[255, 255, 255]);
-        } else {
-            let alpha = u16::from(a);
-            let inv = 255 - alpha;
-            let r = ((u16::from(px[0]) * alpha + 255 * inv + 127) / 255) as u8;
-            let g = ((u16::from(px[1]) * alpha + 255 * inv + 127) / 255) as u8;
-            let b = ((u16::from(px[2]) * alpha + 255 * inv + 127) / 255) as u8;
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
-        }
+        rgb.extend_from_slice(&crate::pixels::over_white(*px));
     }
     rgb
 }

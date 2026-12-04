@@ -145,17 +145,23 @@ define_flags! {
         value: FlagValue::Required("NAME"),
         description: "start from a named scene (--list-scenes)",
     },
-    VideoFps => {
-        name: "--video-fps",
-        value: FlagValue::Required("N"),
+    StageOnly => {
+        name: "--stage-only",
+        value: FlagValue::None,
         experimental: true,
-        description: "encoded frame rate (default --fps)",
+        description: "crop playground pixel outputs to the stage",
     },
     Seekable => {
         name: "--seekable",
         value: FlagValue::None,
         experimental: true,
         description: "encode all-intra H.264 or VP9 for frame-accurate seeking",
+    },
+    VideoFps => {
+        name: "--video-fps",
+        value: FlagValue::Required("N"),
+        experimental: true,
+        description: "encoded frame rate (default --fps)",
     },
     UntilIdle => {
         name: "--until-idle",
@@ -174,12 +180,6 @@ define_flags! {
         value: FlagValue::Required("PATH.json"),
         experimental: true,
         description: "write machine-readable clip metadata",
-    },
-    StageOnly => {
-        name: "--stage-only",
-        value: FlagValue::None,
-        experimental: true,
-        description: "crop playground pixel outputs to the stage",
     },
     Json => {
         name: "--json",
@@ -426,6 +426,51 @@ pub(crate) const fn flag_names() -> &'static [(FlagId, &'static str, Option<&'st
 
 pub(crate) const fn flags_for(dev_tooling: bool) -> &'static [FlagSpec] {
     if dev_tooling { FLAGS } else { &[] }
+}
+
+/// The tooling flags as help text, generated from the same table the parser reads, so a flag's
+/// name, value and description can't drift from it. A flag this build gates behind a Cargo
+/// feature stays out, as the hand-written help always left it out.
+///
+/// Experimental flags follow their own heading, in the order they are declared.
+pub(super) fn help_text() -> String {
+    let mut regular = String::from("usage: <app> [window]\n");
+    let mut experimental = String::from("\nExperimental flags (subject to change):\n");
+    for spec in flags_for(true) {
+        let Some(line) = help_line(spec) else { continue };
+        if spec.experimental {
+            experimental.push_str(&line);
+        } else {
+            regular.push_str(&line);
+        }
+    }
+    regular.push_str(&experimental);
+    regular.push_str("\n  other arguments are passed to the app (rune::tooling::extra_args)\n");
+    regular
+}
+
+/// One flag's help line, `  --name [VALUE]  description`, in the first column that fits; `None`
+/// for a flag gated behind a Cargo feature.
+fn help_line(spec: &FlagSpec) -> Option<String> {
+    if spec.feature.is_some() {
+        return None;
+    }
+    let mut usage = spec.name.to_owned();
+    match spec.value {
+        FlagValue::None => {}
+        FlagValue::Required(value) => {
+            usage.push(' ');
+            usage.push_str(value);
+        }
+        FlagValue::Optional(value) => {
+            usage.push_str(" [");
+            usage.push_str(value);
+            usage.push(']');
+        }
+    }
+    const COLUMN: usize = 22;
+    let pad = COLUMN.saturating_sub(usage.len()).max(1);
+    Some(format!("  {usage}{}{}\n", " ".repeat(pad), spec.description))
 }
 
 /// Static metadata for every command-line flag Rune's tooling parser accepts in this build.

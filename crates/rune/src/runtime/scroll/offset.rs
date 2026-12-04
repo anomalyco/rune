@@ -31,6 +31,55 @@ pub(crate) struct ScrollRequest {
     pub hand: bool,
 }
 
+impl ScrollRequest {
+    /// A request to move the viewport keyed `key` to `(x, y)` points in, at once and from an
+    /// app: no glide, no anchor and not by hand.
+    pub(crate) fn to(key: impl Into<String>, x: Option<f32>, y: Option<f32>) -> Self {
+        Self {
+            key: key.into(),
+            x,
+            y,
+            glide: None,
+            anchor: ScrollAnchor::None,
+            source: crate::ScrollSource::Programmatic,
+            hand: false,
+        }
+    }
+
+    /// The same request gliding on `spring` instead of jumping.
+    pub(crate) fn glide(mut self, spring: Spring) -> Self {
+        self.glide = Some(spring);
+        self
+    }
+
+    /// The same request reported as `source`.
+    pub(crate) fn source(mut self, source: crate::ScrollSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// A hand-driven request: releases the hover hold and cancels any held press in the viewport
+    /// it scrolls, as the wheel does.
+    pub(crate) fn by_hand(mut self) -> Self {
+        self.hand = true;
+        self
+    }
+
+    /// A request placing an element at `at` points below the viewport's top rather than moving
+    /// to an offset (`Tx::scroll_key_to`, `Tx::scroll_key_center_at`).
+    pub(crate) fn anchored(key: impl Into<String>, at: f32, anchor: ScrollAnchor) -> Self {
+        Self {
+            key: key.into(),
+            x: None,
+            y: Some(at),
+            glide: None,
+            anchor,
+            source: crate::ScrollSource::Programmatic,
+            hand: false,
+        }
+    }
+}
+
 impl RuntimeCore {
     /// `Tx::stop_scroll`: halts any running glide, momentum or wheel ease on both axes of the
     /// viewport keyed (or pathed) by each key, or the nearest scroll viewport containing it, and
@@ -255,15 +304,10 @@ impl RuntimeCore {
         let key = self.tree.nodes[i].path.clone();
         self.scroll_to_offsets(
             app,
-            vec![ScrollRequest {
-                key,
-                x: None,
-                y: Some(0.0),
-                glide: Some(crate::tok::motion::GLIDE),
-                anchor: ScrollAnchor::None,
-                source: crate::ScrollSource::Direct,
-                hand: true,
-            }],
+            vec![ScrollRequest::to(key, None, Some(0.0))
+                .glide(crate::tok::motion::GLIDE)
+                .source(crate::ScrollSource::Direct)
+                .by_hand()],
         );
         true
     }

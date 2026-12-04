@@ -3,9 +3,10 @@
 //!
 //! While an in-app payload drag (`El::on_drag_payload` / `El::drag_payload`) — or a held
 //! `El::on_drag` press over a viewport opted in with `DragAutoScroll::on_pointer_drag(true)` —
-//! holds the pointer inside a scroll viewport's edge zone, this state machine steps the viewport
-//! by elapsed frame time (`dt`, capped at [`MAX_STEP`]), clamping to its scroll bounds on both
-//! vertical and horizontal axes (respecting RTL flow and nested viewports).
+//! holds the pointer inside a scroll viewport's edge zone, the shared edge pump
+//! ([`crate::runtime::edge_pump`]) steps the viewport by elapsed frame time (`dt`, capped at
+//! 50 ms), clamping to its scroll bounds on both vertical and horizontal axes (respecting RTL
+//! flow and nested viewports).
 //!
 //! After each scroll step lays out and rebuilds hit geometry (`Event::Laid`), drop-target
 //! hit-testing is refreshed at the stationary pointer (`Effect::RefreshHover`) so rows scrolling
@@ -15,11 +16,9 @@
 
 use crate::el::DragAutoScroll;
 use crate::machine::{Attempt, Effects, Seq};
+use crate::runtime::edge_pump;
 
 use super::*;
-
-/// The longest elapsed step a single frame covers, so a late frame never jumps.
-const MAX_STEP: f64 = 0.05;
 
 /// Which kind of in-app drag is currently driving edge auto-scroll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,23 +58,19 @@ pub(in crate::runtime) struct Edges {
     pub(in crate::runtime) y: Option<AxisEdge>,
 }
 
-impl Edges {
-    #[inline]
-    fn any_moves(self) -> bool {
-        self.x.is_some_and(AxisEdge::moves) || self.y.is_some_and(AxisEdge::moves)
-    }
+/// A drag's two edge axes, as [`edge_pump`](crate::runtime::edge_pump) reads them.
+pub(in crate::runtime) struct DragEdges;
 
-    #[inline]
-    fn any_edge(self) -> bool {
-        self.x.is_some_and(|e| e.speed != 0.0) || self.y.is_some_and(|e| e.speed != 0.0)
+impl edge_pump::EdgeDrive<Edges> for DragEdges {
+    type Key = NodeId;
+
+    const KIND: edge_pump::Kind = edge_pump::Kind::Drag;
+
+    fn axis(target: Edges, axis: usize) -> Option<edge_pump::Target<NodeId>> {
+        let edge = if axis == 0 { target.x } else { target.y }?;
+        Some(edge_pump::Target { key: edge.id, speed: edge.speed, room: edge.room, offset: edge.offset, max: edge.max })
     }
 }
-
-/// Per-axis `(viewport_id, previous_offset, direction_sign)` used to detect an axis whose last
-/// step was undone or locked in place.
-type AxisFrom = Option<(NodeId, f64, i8)>;
-/// Per-axis `(viewport_id, max_extent)` remembered while resting at a scroll limit.
-type AxisEnd = Option<(NodeId, f64)>;
 
 /// Owned by [`ScrollTables`]: drives frame-paced drag edge auto-scroll for one window.
 #[derive(Debug, Default)]
@@ -83,6 +78,12 @@ pub(in crate::runtime) struct DragEdgeScroll {
     seq: Seq,
     state: State,
 }
+
+/// Per-axis `(viewport_id, previous_offset, direction_sign)` used to detect an axis whose last
+/// step was undone or locked in place.
+type AxisFrom = Option<(NodeId, f64, i8)>;
+/// Per-axis `(viewport_id, max_extent)` remembered while resting at a scroll limit.
+type AxisEnd = Option<(NodeId, f64)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::runtime) enum State {
@@ -111,6 +112,77 @@ pub(in crate::runtime) enum State {
     },
 }
 
+impl edge_pump::EdgeState<NodeId, 2> for State {
+    fn idle() -> Self {
+        Self::Idle
+    }
+
+    fn running(state: edge_pump::Running<NodeId, 2>) -> Self {
+        Self::Running { attempt: state.attempt, last: state.last, due: state.due, last_from: axes(state.from) }
+    }
+
+    fn laying(state: edge_pump::Laying<NodeId, 2>) -> Self {
+        Self::Laying { next: state.next, last: state.last, last_from: axes(state.from), at_end: ends(state.rest) }
+    }
+
+    fn at_end(rest: [Option<edge_pump::Rest<NodeId>>; 2]) -> Self {
+        let (x, y) = ends(rest);
+        Self::AtEnd { x, y }
+    }
+
+    fn parts(&self) -> edge_pump::Parts<NodeId, 2> {
+        match *self {
+            Self::Idle => edge_pump::Parts::Idle,
+            Self::Running { attempt, last, due, last_from } => edge_pump::Parts::Running(edge_pump::Running {
+                attempt,
+                keys: keys(last_from),
+                last,
+                due,
+                from: steps(last_from),
+            }),
+            Self::Laying { next, last, last_from, at_end } => edge_pump::Parts::Laying(edge_pump::Laying {
+                next,
+                keys: keys(last_from),
+                last,
+                from: steps(last_from),
+                rest: rests(at_end),
+            }),
+            Self::AtEnd { x, y } => edge_pump::Parts::AtEnd(rests((x, y))),
+        }
+    }
+}
+
+/// The pump's two axes as a drag's `last_from` pair.
+fn axes(from: [Option<edge_pump::StepFrom<NodeId>>; 2]) -> (AxisFrom, AxisFrom) {
+    (from[0].map(|f| (f.key, f.offset, f.dir)), from[1].map(|f| (f.key, f.offset, f.dir)))
+}
+
+/// A drag's `last_from` pair back as the pump's two axes.
+fn steps(from: (AxisFrom, AxisFrom)) -> [Option<edge_pump::StepFrom<NodeId>>; 2] {
+    [
+        from.0.map(|(key, offset, dir)| edge_pump::StepFrom { key, offset, dir }),
+        from.1.map(|(key, offset, dir)| edge_pump::StepFrom { key, offset, dir }),
+    ]
+}
+
+/// The viewports a drag's `last_from` pair names.
+fn keys(from: (AxisFrom, AxisFrom)) -> [Option<NodeId>; 2] {
+    [from.0.map(|f| f.0), from.1.map(|f| f.0)]
+}
+
+/// The pump's two resting ends as a drag's `at_end` pair.
+fn ends(rest: [Option<edge_pump::Rest<NodeId>>; 2]) -> (AxisEnd, AxisEnd) {
+    (rest[0].map(|r| (r.key, r.max)), rest[1].map(|r| (r.key, r.max)))
+}
+
+/// A drag's `at_end` pair back as the pump's two resting ends.
+fn rests(ends: (AxisEnd, AxisEnd)) -> [Option<edge_pump::Rest<NodeId>>; 2] {
+    [
+        ends.0.map(|(key, max)| edge_pump::Rest { key, max }),
+        ends.1.map(|(key, max)| edge_pump::Rest { key, max }),
+    ]
+}
+
 pub(in crate::runtime) enum Event {
     /// Pointer moved (or a drag began at the current pointer) at clock time `now`.
     Moved { now: f64, edges: Edges },
@@ -134,178 +206,25 @@ pub(in crate::runtime) enum Effect {
     WakeAt(f64),
 }
 
-#[inline]
-fn dir_sign(speed: f32) -> i8 {
-    if speed > 0.0 {
-        1
-    } else if speed < 0.0 {
-        -1
-    } else {
-        0
-    }
-}
-
-fn rest(edges: Edges) -> State {
-    if edges.any_edge() {
-        State::AtEnd {
-            x: edges.x.filter(|e| e.speed != 0.0).map(|e| (e.id, e.max)),
-            y: edges.y.filter(|e| e.speed != 0.0).map(|e| (e.id, e.max)),
-        }
-    } else {
-        State::Idle
-    }
-}
-
-enum AxisStep {
-    None,
-    AtEnd(NodeId, f64),
-    Waiting,
-    Move {
-        id: NodeId,
-        by: f64,
-        from: (NodeId, f64, i8),
-        ended: Option<(NodeId, f64)>,
-    },
-}
-
-impl AxisStep {
-    fn continues(&self) -> bool {
-        matches!(self, Self::Waiting | Self::Move { ended: None, .. })
-    }
-
-    fn from(&self) -> AxisFrom {
-        match *self {
-            Self::Move { from, .. } => Some(from),
-            _ => None,
-        }
-    }
-
-    fn at_end(&self) -> AxisEnd {
-        match *self {
-            Self::AtEnd(id, max) | Self::Move { ended: Some((id, max)), .. } => Some((id, max)),
-            _ => None,
-        }
-    }
-}
-
-fn step_axis(edge: Option<AxisEdge>, prev_from: AxisFrom, dt: f64) -> AxisStep {
-    let Some(e) = edge.filter(|e| e.speed != 0.0) else {
-        return AxisStep::None;
-    };
-    if !e.moves() {
-        return AxisStep::AtEnd(e.id, e.max);
-    }
-    let sign = dir_sign(e.speed);
-    if prev_from.is_some_and(|(id, off, s)| id == e.id && s == sign && (e.offset - off).abs() <= 1e-9) {
-        return AxisStep::AtEnd(e.id, e.max);
-    }
-    let raw_by = f64::from(e.speed) * dt;
-    if raw_by == 0.0 {
-        return AxisStep::Waiting;
-    }
-    let (by, ended) = if e.room - raw_by.abs() <= 1e-3 {
-        (e.room.copysign(f64::from(e.speed)), Some((e.id, e.max)))
-    } else {
-        (raw_by, None)
-    };
-    AxisStep::Move { id: e.id, by, from: (e.id, e.offset, sign), ended }
-}
-
+/// Steps the shared pump and reads its effects as a drag's: one scroll per axis, a hover refresh
+/// after the frame that stepped, and a wake for the next step.
 pub(in crate::runtime) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Effect> {
-    match event {
-        Event::Moved { now, edges } => {
-            if !edges.any_moves() {
-                *state = rest(edges);
-                return Effects::none();
-            }
-            match *state {
-                // Keep `last` and `attempt` so continuous mouse motion inside the edge band never
-                // starves or resets stepping; clear `last_from` so a new target or direction isn't
-                // misclassified as stuck.
-                State::Running { attempt, last, due, .. } => {
-                    *state = State::Running { attempt, last, due, last_from: (None, None) };
-                    Effects::none()
-                }
-                State::Laying { next: Some(attempt), last, at_end, .. } => {
-                    *state = State::Laying { next: Some(attempt), last, last_from: (None, None), at_end };
-                    Effects::none()
-                }
-                State::Laying { next: None, last, at_end, .. } => {
-                    let attempt = seq.next();
-                    *state = State::Laying { next: Some(attempt), last, last_from: (None, None), at_end };
-                    Effects::one(Effect::WakeAt(now))
-                }
-                State::Idle | State::AtEnd { .. } => {
-                    let attempt = seq.next();
-                    *state = State::Running { attempt, last: now, due: now, last_from: (None, None) };
-                    Effects::one(Effect::WakeAt(now))
-                }
-            }
-        }
-        Event::Due { attempt, now, edges } => match *state {
-            State::Running { attempt: armed, last, due, last_from } if armed == attempt && now >= due => {
-                let dt = (now - last).clamp(0.0, MAX_STEP);
-                let sx = step_axis(edges.x, last_from.0, dt);
-                let sy = step_axis(edges.y, last_from.1, dt);
-                let mut effects = Effects::none();
-                if let AxisStep::Move { id, by, .. } = sx {
-                    effects.push(Effect::Scroll { id, horizontal: true, by });
-                }
-                if let AxisStep::Move { id, by, .. } = sy {
-                    effects.push(Effect::Scroll { id, horizontal: false, by });
-                }
-                if effects.is_empty() {
-                    if sx.continues() || sy.continues() {
-                        let next = seq.next();
-                        *state = State::Running { attempt: next, last: now, due: now, last_from: (None, None) };
-                        return Effects::one(Effect::WakeAt(now));
-                    }
-                    *state = rest(edges);
-                    return Effects::none();
-                }
-                let continuing = sx.continues() || sy.continues();
-                let next = continuing.then(|| seq.next());
-                *state = State::Laying {
-                    next,
-                    last: now,
-                    last_from: (sx.from(), sy.from()),
-                    at_end: (sx.at_end(), sy.at_end()),
-                };
-                if continuing {
-                    effects.push(Effect::WakeAt(now));
-                }
-                effects
-            }
-            _ => Effects::none(),
-        },
-        Event::Laid => {
-            let State::Laying { next, last, last_from, at_end } = *state else {
-                return Effects::none();
-            };
-            *state = match next {
-                Some(attempt) => State::Running { attempt, last, due: last, last_from },
-                None => State::AtEnd { x: at_end.0, y: at_end.1 },
-            };
-            Effects::one(Effect::RefreshHover)
-        }
-        Event::Extent { now, edges } => {
-            let State::AtEnd { .. } = *state else {
-                return Effects::none();
-            };
-            if edges.any_moves() {
-                let attempt = seq.next();
-                *state = State::Running { attempt, last: now, due: now, last_from: (None, None) };
-                Effects::one(Effect::WakeAt(now))
-            } else {
-                *state = rest(edges);
-                Effects::none()
-            }
-        }
-        Event::Stop => {
-            *state = State::Idle;
-            Effects::none()
-        }
+    let event = match event {
+        Event::Moved { now, edges } => edge_pump::Event::Moved { now, target: edges },
+        Event::Due { attempt, now, edges } => edge_pump::Event::Due { attempt, now, target: edges },
+        Event::Laid => edge_pump::Event::Laid,
+        Event::Extent { now, edges } => edge_pump::Event::Extent { now, target: edges },
+        Event::Stop => edge_pump::Event::Stop,
+    };
+    let mut effects = Effects::none();
+    for effect in edge_pump::step::<Edges, DragEdges, State, 2>(seq, state, event) {
+        effects.push(match effect {
+            edge_pump::Effect::Scroll { axis, key: id, by } => Effect::Scroll { id, horizontal: axis == 0, by },
+            edge_pump::Effect::Follow => Effect::RefreshHover,
+            edge_pump::Effect::WakeAt(due) => Effect::WakeAt(due),
+        });
     }
+    effects
 }
 
 impl DragEdgeScroll {

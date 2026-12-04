@@ -161,14 +161,7 @@ impl Gradient {
             let (t1, c1) = w[1];
             if t <= t1 {
                 let u = if t1 <= t0 + 1e-6 { 1.0 } else { ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) };
-                let a = c0.a + (c1.a - c0.a) * u;
-                if a <= 1e-6 {
-                    return Color::TRANSPARENT;
-                }
-                let r = (c0.r * c0.a + (c1.r * c1.a - c0.r * c0.a) * u) / a;
-                let g = (c0.g * c0.a + (c1.g * c1.a - c0.g * c0.a) * u) / a;
-                let b = (c0.b * c0.a + (c1.b * c1.a - c0.b * c0.a) * u) / a;
-                return Color { r, g, b, a };
+                return c0.mix_premul(c1, u);
             }
         }
         last.1

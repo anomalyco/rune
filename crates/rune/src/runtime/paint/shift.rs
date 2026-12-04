@@ -7,6 +7,7 @@ use std::hash::Hasher;
 use crate::render::{KIND_LAYER, KIND_LAYER_END};
 
 use super::*;
+use crate::runtime::rect::{inset_edge, union};
 
 pub(super) const ANY_SEEN: u8 = 1 << 0;
 pub(super) const SHIFT_VIS: u8 = 1 << 1;
@@ -88,7 +89,7 @@ pub(super) struct ShiftPlan {
 
 #[inline(always)]
 pub(super) fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    union(a, b)
 }
 
 #[inline(always)]
@@ -186,7 +187,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
 /// softness, an effect's bleed or a turned glyph reach past that (`Instance::damage_quad_bounds`).
 pub(super) fn reach(q: &Instance) -> [f32; 4] {
     let pad = if q.params[1] == KIND_SHADOW { q.params[2] * 3.0 + 2.0 } else { 2.0 };
-    let padded = [q.rect[0] - pad, q.rect[1] - pad, q.rect[0] + q.rect[2] + pad, q.rect[1] + q.rect[3] + pad];
+    let padded = inset_edge([q.rect[0], q.rect[1], q.rect[0] + q.rect[2], q.rect[1] + q.rect[3]], [-pad; 4]);
     q.damage_quad_bounds().map_or(padded, |(x0, y0, x1, y1)| union_bounds(padded, [x0, y0, x1, y1]))
 }
 

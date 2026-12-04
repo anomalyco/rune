@@ -183,8 +183,8 @@ impl Tx {
     /// or a text flight. A `wake_after` only schedules.
     pub(crate) fn frame_work(&self) -> bool {
         self.cold().is_some_and(|cold| {
-            !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty()
-                || !cold.scroll_stops.is_empty() || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
+            cold.scrolls()
+                || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
                 || !cold.pick_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic
         })
     }
@@ -208,7 +208,7 @@ impl Tx {
     /// Whether a scroll this change asked for moves a viewport: a reveal, an end, a page or
     /// an offset (a stop or a hold doesn't).
     pub(crate) fn scroll_asked(&self) -> bool {
-        self.cold().is_some_and(|cold| !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty())
+        self.cold().is_some_and(TxCold::scroll_requested)
     }
 
     /// Forgets the live growth and unclipped flights a commit already carried, as the next

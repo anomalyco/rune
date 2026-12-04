@@ -70,6 +70,24 @@ impl Color {
         Color { r: m(self.r, other.r), g: m(self.g, other.g), b: m(self.b, other.b), a: m(self.a, other.a) }
     }
 
+    /// `t` of the way from `self` to `other`, interpolating premultiplied alpha: a fade to
+    /// [`Color::TRANSPARENT`] never darkens, as CSS's premultiplied colour transitions and Rune's
+    /// gradient shaders do. A fully transparent mix is [`Color::TRANSPARENT`].
+    pub fn mix_premul(self, other: Color, t: f32) -> Color {
+        if t <= 0.0 {
+            return self;
+        }
+        if t >= 1.0 {
+            return other;
+        }
+        let a = self.a + (other.a - self.a) * t;
+        if a <= 1e-6 {
+            return Color::TRANSPARENT;
+        }
+        let mix = |x: f32, y: f32| (x * self.a + (y * other.a - x * self.a) * t) / a;
+        Color { r: mix(self.r, other.r), g: mix(self.g, other.g), b: mix(self.b, other.b), a }
+    }
+
     pub fn to_oklab(self) -> [f32; 4] {
         let [l, a, b] = linear_to_oklab(self.r, self.g, self.b);
         [l, a, b, self.a]
@@ -198,3 +216,29 @@ impl rune_motion::Animatable for Color {
 #[cfg(test)]
 #[path = "color_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod mix_premul_tests {
+    use super::*;
+
+    #[test]
+    fn a_fade_to_transparent_keeps_its_colour_instead_of_darkening() {
+        let white = Color::WHITE;
+        let half = white.mix_premul(Color::TRANSPARENT, 0.5);
+        assert_eq!(half, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 });
+        assert_eq!(white.mix_premul(Color::TRANSPARENT, 1.0), Color::TRANSPARENT);
+        assert_eq!(white.mix_premul(Color::BLACK, 0.0), white);
+        assert_eq!(white.mix_premul(Color::BLACK, 1.0), Color::BLACK);
+    }
+
+    #[test]
+    fn mixing_between_alphas_weights_the_colour_by_its_alpha() {
+        let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 0.5 };
+        let blue = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        let half = red.mix_premul(blue, 0.5);
+        let a = 0.75;
+        assert!((half.a - a).abs() < 1e-6);
+        assert!((half.r - 0.5 * 0.5 / a).abs() < 1e-6 && (half.b - 1.0 * 0.5 / a).abs() < 1e-6);
+        assert_eq!(red.mix_premul(blue, 0.0), Color { a: 0.5, ..red }, "no transparency to collapse");
+    }
+}

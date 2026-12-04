@@ -60,11 +60,6 @@ pub(super) fn open_turned_layer(instances: &mut Vec<Instance>, layers: &mut Vec<
     (*clip, *fade, *fade_origin, *rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
 }
 
-/// The overlap of two `[x0, y0, x1, y1]` rects (inverted when they don't meet).
-pub(crate) fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
-}
-
 pub(super) fn screen_clip_of(parent: Option<usize>, inh: &[Inh], turns: &[Turn]) -> [f32; 4] {
     let Some(pi) = parent else { return NO_CLIP };
     let Some(h) = inh.get(pi) else { return NO_CLIP };

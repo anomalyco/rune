@@ -5,6 +5,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub mod convert;
+
+pub use convert::*;
 pub use crate::atlas::*;
 pub(crate) use crate::atlas::IMAGE_PAGE_START_ROWS;
 #[cfg(test)]
