@@ -109,22 +109,37 @@ pub(in crate::overlay) fn drop_window_requests(rt: &mut RuntimeCore) -> Option<(
 }
 
 impl OverlayCore {
-    /// The size this turn's requests (`size`, `fit_size`) give the overlay. Fitted axes come
-    /// from content measurement (`fit_size` or the current `canvas_size`); fixed axes come
-    /// from `OverlayHandle::resize` (`size`).
+    /// The size this turn's requests (`size`, `fit_size`) give the overlay. Compositor-sized
+    /// axes (`FullScreen`, `span_edge`) keep `self.at.size`; fitted axes come from content
+    /// measurement (`fit_size` or the current `canvas_size`); fixed client axes come from
+    /// `OverlayHandle::resize` (`size`).
+    #[cfg(test)]
     pub(in crate::overlay) fn requested_size(&self, rt: &RuntimeCore, size: Option<(f32, f32)>, fit_size: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        self.requested_size_for(rt, self.compositor_sized_axes(), size, fit_size)
+    }
+
+    pub(in crate::overlay) fn requested_size_for(
+        &self,
+        rt: &RuntimeCore,
+        stretched: wayland_layer::CompositorSizedAxes,
+        size: Option<(f32, f32)>,
+        fit_size: Option<(f32, f32)>,
+    ) -> Option<(f32, f32)> {
         let mode = rt.host.content_sizing;
-        if mode.is_fixed() { return size; }
+        let fit_size = (!mode.is_fixed()).then_some(fit_size).flatten();
         if size.is_none() && fit_size.is_none() { return None; }
-        let stretched = self.compositor_sized_axes();
         let cur_w = if stretched.width { self.at.size.0 } else { self.canvas_size.0 };
         let cur_h = if stretched.height { self.at.size.1 } else { self.canvas_size.1 };
-        let w = if mode.fits_width() {
+        let w = if stretched.width {
+            cur_w
+        } else if mode.fits_width() {
             fit_size.map_or(cur_w, |s| s.0)
         } else {
             size.map_or(cur_w, |s| s.0)
         };
-        let h = if mode.fits_height() {
+        let h = if stretched.height {
+            cur_h
+        } else if mode.fits_height() {
             fit_size.map_or(cur_h, |s| s.1)
         } else {
             size.map_or(cur_h, |s| s.1)
@@ -290,18 +305,19 @@ impl OverlayCore {
             (at.align, at.inset) = (align, inset);
         }
         let old_size = self.at.size;
-        let size = self.requested_size(app.rt(), requests.size, requests.fit_size);
+        let next_stretched = wayland_layer::CompositorSizedAxes::for_placement(
+            at.edge,
+            self.options.placement,
+            self.wayland_layer.span_edge,
+        );
+        let size = self.requested_size_for(app.rt(), next_stretched, requests.size, requests.fit_size);
         if let Some(size) = size {
-            if requests.size.is_some() {
-                self.canvas_size = size;
-            } else {
-                self.record_client_size(size);
-            }
+            if !next_stretched.width { self.canvas_size.0 = size.0; }
+            if !next_stretched.height { self.canvas_size.1 = size.1; }
         }
         at.size = size.unwrap_or(at.size);
         if at != self.at || options_changed || layer_changed || reset_position {
             self.at = at;
-            let next_stretched = self.compositor_sized_axes();
             let newly_stretched = (next_stretched.width && !prev_stretched.width)
                 || (next_stretched.height && !prev_stretched.height);
             let sizing_mode_changed = self.sync_runtime_sizing(app.rt_mut());
