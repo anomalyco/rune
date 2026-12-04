@@ -97,6 +97,21 @@ pub(crate) const MAX_ALLOC: u64 = 256 * 1024 * 1024;
 
 pub type ImageId = [u8; 32];
 
+/// Colour gamut of a decoded image's stored 8-bit pixels.
+///
+/// All variants share the sRGB transfer curve so hardware `Rgba8UnormSrgb` sampling and
+/// linear-light mip generation work without changing atlas texture format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColorGamut {
+    /// Standard sRGB gamut (untagged images, sRGB profiles, and non-P3 ICC profiles converted to
+    /// sRGB).
+    #[default]
+    Srgb,
+    /// Apple Display P3 primaries with the sRGB transfer curve (D65 white point).
+    DisplayP3,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageError(pub String);
 
@@ -119,6 +134,8 @@ pub(crate) struct Decoded {
     pub motion: Option<Box<animated::Motion>>,
     /// Intrinsic logical dimensions in CSS pixels when distinct from mip 0 (SVG documents).
     pub intrinsic: Option<[f32; 2]>,
+    /// Colour gamut of the stored 8-bit pixels (`Srgb` or `DisplayP3`).
+    pub gamut: ColorGamut,
 }
 impl Decoded {
     pub(crate) fn decoded_bytes(&self) -> usize {

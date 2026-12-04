@@ -209,6 +209,6 @@ impl BrowserAnimationBuilder {
         } else {
             Some(Box::new(Motion::eager(self.rest, self.ends, self.plays)))
         };
-        Some(Decoded { mips: first, motion, intrinsic: None })
+        Some(Decoded { mips: first, motion, intrinsic: None, gamut: crate::ColorGamut::Srgb })
     }
 }

@@ -1,9 +1,20 @@
 //! Linear-light mip chains, built whole on a cache worker or a slice at a time where the
 //! same thread also draws frames (the browser's main thread), so it can stop between slices.
-use super::{Decoded, ImageError, Mip};
+use super::{ColorGamut, Decoded, ImageError, Mip};
 
 pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded, ImageError> {
-    mip_chain_with_intrinsic(width, height, bytes, None)
+    mip_chain_with_gamut(width, height, bytes, ColorGamut::Srgb)
+}
+
+pub(super) fn mip_chain_with_gamut(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    gamut: ColorGamut,
+) -> Result<Decoded, ImageError> {
+    let mut decoded = mip_chain_with_intrinsic(width, height, bytes, None)?;
+    decoded.gamut = gamut;
+    Ok(decoded)
 }
 
 pub(super) fn mip_chain_with_intrinsic(
@@ -334,7 +345,9 @@ impl<'a> MipSteps<'a> {
         }
     }
 
-    pub(super) fn finish(self) -> Decoded { Decoded { mips: self.mips, motion: None, intrinsic: None } }
+    pub(super) fn finish(self) -> Decoded {
+        Decoded { mips: self.mips, motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
+    }
 }
 
 /// Pure-integer `u16` linear-light 2×2 box halving for straight-alpha sRGB RGBA8 (`mip 0 → mip 1`),
@@ -488,22 +501,71 @@ fn downsample_rows_odd(
     }}
 }
 /// Mip 0's linear-premultiplied bytes back to straight-alpha sRGB RGBA8, undoing
-/// [`MipSteps::new`]: opaque pixels are unchanged, and a translucent one keeps the colour its
-/// premultiplied bytes still hold.
-pub(super) fn straight_rgba(pixels: &[u8]) -> Vec<u8> {
+/// [`MipSteps::new`]: opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear
+/// light, and [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.
+pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u8> {
     let srgb = &*SRGB;
     let mut out = pixels.to_vec();
-    for p in out.as_chunks_mut::<4>().0 {
-        match p[3] {
-            255 => {}
-            0 => *p = [0; 4],
-            alpha => {
-                let a = alpha as f32 / 255.0;
-                for c in &mut p[..3] { *c = srgb.encode(srgb.decode[*c as usize] / a, 255); }
+    match gamut {
+        ColorGamut::Srgb => {
+            for p in out.as_chunks_mut::<4>().0 {
+                match p[3] {
+                    255 => {}
+                    0 => *p = [0; 4],
+                    alpha => {
+                        let a = alpha as f32 / 255.0;
+                        for c in &mut p[..3] { *c = srgb.encode(srgb.decode[*c as usize] / a, 255); }
+                    }
+                }
+            }
+        }
+        ColorGamut::DisplayP3 => {
+            for p in out.as_chunks_mut::<4>().0 {
+                match p[3] {
+                    0 => *p = [0; 4],
+                    alpha => {
+                        let lin = if alpha == 255 {
+                            [
+                                srgb.decode[p[0] as usize],
+                                srgb.decode[p[1] as usize],
+                                srgb.decode[p[2] as usize],
+                            ]
+                        } else {
+                            let inv_a = 255.0 / alpha as f32;
+                            [
+                                srgb.decode[p[0] as usize] * inv_a,
+                                srgb.decode[p[1] as usize] * inv_a,
+                                srgb.decode[p[2] as usize] * inv_a,
+                            ]
+                        };
+                        let [sr, sg, sb] = rune_core::color::linear_p3_to_srgb(lin);
+                        p[0] = srgb.encode(sr, 255);
+                        p[1] = srgb.encode(sg, 255);
+                        p[2] = srgb.encode(sb, 255);
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
+/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs).
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
+    let srgb = &*SRGB;
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let lin = [
+            srgb.decode[p[0] as usize],
+            srgb.decode[p[1] as usize],
+            srgb.decode[p[2] as usize],
+        ];
+        let [sr, sg, sb] = rune_core::color::linear_p3_to_srgb(lin);
+        p[0] = srgb.encode(sr, 255);
+        p[1] = srgb.encode(sg, 255);
+        p[2] = srgb.encode(sb, 255);
+    }
 }
 
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }

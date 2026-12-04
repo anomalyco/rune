@@ -471,6 +471,16 @@ impl Pixels {
         (frame.width, frame.height)
     }
 
+    /// Colour gamut of the stored pixels (`ColorGamut::DisplayP3` for decoded Display P3 images,
+    /// `ColorGamut::Srgb` for sRGB images, raw caller-supplied buffers, or empty handles).
+    pub fn gamut(&self) -> crate::ColorGamut {
+        let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+        match &frame.data {
+            FrameData::Mips(decoded) => decoded.gamut,
+            FrameData::Empty | FrameData::Rgba(_) | FrameData::SharedRgba(_) => crate::ColorGamut::Srgb,
+        }
+    }
+
     #[doc(hidden)]
     pub fn signature(&self) -> (u64, u64) {
         let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());

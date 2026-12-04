@@ -104,6 +104,15 @@ impl Image {
     pub fn is_animated(&self) -> bool {
         self.decoded().and_then(Result::ok).is_some_and(|d| d.motion.is_some())
     }
+    /// Colour gamut of the decoded image's stored pixels.
+    ///
+    /// Returns [`ColorGamut::DisplayP3`](crate::ColorGamut::DisplayP3) for decoded Display P3
+    /// images (embedded Display P3 ICC profile or PNG3 `cICP`) and
+    /// [`ColorGamut::Srgb`](crate::ColorGamut::Srgb) otherwise (including while pending or on
+    /// decode error).
+    pub fn gamut(&self) -> crate::ColorGamut {
+        self.decoded().and_then(Result::ok).map_or(crate::ColorGamut::Srgb, |d| d.gamut)
+    }
     pub fn is_ready(&self) -> bool { self.0.decoded.get().is_some() }
     pub fn error(&self) -> Option<&ImageError> { self.0.decoded.get()?.as_ref().err().map(|f| &f.error) }
     /// Returns `true` when this image finished resolving and failed specifically because the

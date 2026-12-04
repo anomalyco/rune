@@ -35,6 +35,15 @@ fn display_p3_primaries_preserve_extended_linear_srgb_channels() {
     assert!(p3_blue.r.abs() < 1e-6);
     assert!(p3_blue.g.abs() < 1e-6);
     assert!((p3_blue.b - 1.098_273_6).abs() < 1e-5, "p3 blue b={}", p3_blue.b);
+
+    // linear_p3_to_srgb matches Color::p3 on linear primaries and is linear in scaling.
+    assert_eq!(linear_p3_to_srgb([1.0, 0.0, 0.0]), [p3_red.r, p3_red.g, p3_red.b]);
+    let half = linear_p3_to_srgb([0.5, 0.0, 0.0]);
+    assert!((half[0] - p3_red.r * 0.5).abs() < 1e-6);
+    assert!((half[1] - p3_red.g * 0.5).abs() < 1e-6);
+    assert!((half[2] - p3_red.b * 0.5).abs() < 1e-6);
+    let white = linear_p3_to_srgb([1.0, 1.0, 1.0]);
+    assert!((white[0] - 1.0).abs() < 1e-5 && (white[1] - 1.0).abs() < 1e-5 && (white[2] - 1.0).abs() < 1e-5);
 }
 
 #[test]

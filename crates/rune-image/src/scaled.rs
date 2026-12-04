@@ -16,14 +16,16 @@ use crate::mips::{ColSpan, byte, col_spans, srgb_decode_f64, srgb_encode_f64};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use crate::MAX_SIDE;
 use crate::mips::scaled_dimensions;
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+use crate::ColorGamut;
 use crate::{ImageError, ImageLimits};
 
 /// Outcome of a codec-specific bounded scaled decode attempt.
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub(crate) enum ScaledDecodeOutcome {
-    /// Decoded and downscaled to straight-alpha sRGB RGBA8, or failed with a definitive error
-    /// (such as exceeding `ImageLimits` or corrupt codec data).
-    Decoded(Result<(u32, u32, Vec<u8>), ImageError>),
+    /// Decoded and downscaled to straight-alpha RGBA8 with its preserved [`ColorGamut`], or failed
+    /// with a definitive error (such as exceeding `ImageLimits` or corrupt codec data).
+    Decoded(Result<(u32, u32, Vec<u8>, ColorGamut), ImageError>),
     /// Caller dropped the image handle mid-decode.
     Cancelled,
     /// Codec-specific fast path does not apply (e.g. interlaced PNG, 1:1 JPEG, CMYK/Lossless);
@@ -270,15 +272,19 @@ pub(crate) fn decode_png_scaled(
     }
 
     let opaque = matches!(color_type, png::ColorType::Rgb | png::ColorType::Grayscale);
-    let rgb_icc = if opaque {
-        reader.info().icc_profile.as_deref().and_then(icc::RgbTransform::to_srgb)
+    let cicp = reader.info().coding_independent_code_points.and_then(|c| {
+        icc::cicp_gamut(c.color_primaries, c.transfer_function, c.matrix_coefficients, c.is_video_full_range_image)
+    });
+    let (gamut, rgb_icc, rgba_icc) = if opaque {
+        match icc::classify_rgb(reader.info().icc_profile.as_deref(), cicp) {
+            icc::RgbColorAction::Keep(gamut) => (gamut, None, None),
+            icc::RgbColorAction::Convert(t) => (ColorGamut::Srgb, Some(t), None),
+        }
     } else {
-        None
-    };
-    let rgba_icc = if !opaque {
-        reader.info().icc_profile.as_deref().and_then(icc::Transform::to_srgb)
-    } else {
-        None
+        match icc::classify_rgba(reader.info().icc_profile.as_deref(), cicp) {
+            icc::RgbaColorAction::Keep(gamut) => (gamut, None, None),
+            icc::RgbaColorAction::Convert(t) => (ColorGamut::Srgb, None, Some(t)),
+        }
     };
 
     let mut downsampler = match RowDownsampler::new(dw, dh, target_w, target_h, opaque) {
@@ -385,7 +391,7 @@ pub(crate) fn decode_png_scaled(
     if !budget.fits(w, h, 4) {
         return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
     }
-    ScaledDecodeOutcome::Decoded(Ok((w, h, rgba)))
+    ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -466,9 +472,9 @@ pub(crate) fn decode_jpeg_scaled(
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let icc = decoder.icc_profile();
 
-    let (w, h, rgba) = match info.pixel_format {
+    let (w, h, rgba, gamut) = match info.pixel_format {
         jpeg_decoder::PixelFormat::RGB24 => {
-            icc::convert_rgb_to_srgb(icc.as_deref(), &mut raw);
+            let gamut = icc::apply_rgb(icc.as_deref(), None, &mut raw);
             match crate::mips::downsample_rgb_to_rgba_with_max_source(
                 dw,
                 dh,
@@ -477,7 +483,7 @@ pub(crate) fn decode_jpeg_scaled(
                 target_h,
                 budget.max_source_side(),
             ) {
-                Ok(v) => v,
+                Ok((rw, rh, rgba)) => (rw, rh, rgba, gamut),
                 Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
             }
         }
@@ -493,7 +499,7 @@ pub(crate) fn decode_jpeg_scaled(
                 rgb.extend_from_slice(&[g, g, g]);
             }
             drop(raw);
-            icc::convert_rgb_to_srgb(icc.as_deref(), &mut rgb);
+            let gamut = icc::apply_rgb(icc.as_deref(), None, &mut rgb);
             match crate::mips::downsample_rgb_to_rgba_with_max_source(
                 dw,
                 dh,
@@ -502,7 +508,7 @@ pub(crate) fn decode_jpeg_scaled(
                 target_h,
                 budget.max_source_side(),
             ) {
-                Ok(v) => v,
+                Ok((rw, rh, rgba)) => (rw, rh, rgba, gamut),
                 Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
             }
         }
@@ -516,7 +522,7 @@ pub(crate) fn decode_jpeg_scaled(
     if !budget.fits(w, h, 4) {
         return ScaledDecodeOutcome::Decoded(Err(ImageError("image exceeds pixel budget".into())));
     }
-    ScaledDecodeOutcome::Decoded(Ok((w, h, rgba)))
+    ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }
 
 /// Computes the exact upright `createImageBitmap` resize target `(resize_w, resize_h)` for web
