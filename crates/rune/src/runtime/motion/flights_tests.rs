@@ -10,7 +10,6 @@ fn flight(id: NodeId) -> Launched {
         target: "body".into(),
         shift: [0.0; 2],
         drawn: None,
-        drift: [0.0; 2],
         folded: [0.0; 2],
         folded_at: [0.0; 2],
         from_clip: None,
@@ -200,6 +199,35 @@ fn slot_clip_unrolls_hidden_top_across_x_travel_when_y_already_landed() {
     let clip = launches.slot_clip(&scene, id, 200.0, 200.0, 1.0).unwrap();
     // 200 + 300 * (1 - 0.25) = 425, NOT 200 (unclipped).
     assert!((clip[1] - 425.0).abs() < 0.5, "hidden_top should still clip at 425 while x travels: {clip:?}");
+}
+
+#[test]
+fn a_launch_rides_offsets_that_move_between_frames_and_blends_away_a_commits_jump() {
+    let mut launches = Launches::default();
+    launches.wait(NodeId(1), "u-1/bubble".into(), [0.0, 500.0], None, [0.0; 4], None, false);
+    let asked = mounts(&mut launches);
+    let id = NodeId(10);
+    let mut f = flight(id);
+    f.shift = [0.0, -100.0];
+    launches.take_off(asked[0].0, f);
+    let mut scene = Scene::default();
+    scene.insert(id, rune_motion::NodeSpec::new(MRect::new(0.0, 400.0, 200.0, 40.0)), rune_motion::Mount::Initial);
+    let mut fix = |travel: f32, offset_y: f32, commit: u64| {
+        scene.set(id, prop::TRAVEL, rune_motion::Vec2::new(travel, travel));
+        scene.present();
+        launches.offset_fix(&scene, id, [0.0, offset_y], commit)[1]
+    };
+    // Its takeoff frame: the timeline's scroll hasn't moved yet, so it adds nothing.
+    assert_eq!(fix(0.0, -100.0, 1), 0.0);
+    // The scroll glides 20 pt up with no commit: the message rides all of it, as the rows
+    // around its destination do, rather than a quarter of it (the 15 pt it used to hold back).
+    assert_eq!(fix(0.25, -120.0, 1), 0.0, "rides the glide");
+    // A commit jumps the scroll 40 pt: that jump is blended away over the rest of its travel.
+    assert_eq!(fix(0.5, -160.0, 2), 20.0, "(-120 + 160) * (1 - 0.5)");
+    // The glide goes on 10 pt: ridden, with what's left of the jump still letting go.
+    assert_eq!(fix(0.75, -170.0, 2), 10.0, "(-130 + 170) * (1 - 0.75)");
+    // Landed, it is drawn exactly where its destination is.
+    assert_eq!(fix(1.0, -175.0, 2), 0.0);
 }
 
 #[test]
