@@ -197,7 +197,14 @@ fn gpu_limits_child() {
                 limits.max_immediate_size = u32::MAX;
             });
             let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-            assert_eq!(gpu.device.limits().max_immediate_size, 0, "IMMEDIATES was not requested");
+            if crate::gpu::backend::native(&gpu.device) {
+                assert!(
+                    gpu.device.features().contains(wgpu::Features::IMMEDIATES),
+                    "free on the native backend, so always present",
+                );
+            } else {
+                assert_eq!(gpu.device.limits().max_immediate_size, 0, "IMMEDIATES was not requested");
+            }
             assert_eq!(
                 gpu.device.limits().max_texture_array_layers,
                 gpu.adapter.limits().max_texture_array_layers,
