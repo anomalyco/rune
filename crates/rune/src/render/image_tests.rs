@@ -968,3 +968,27 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
     let img3 = rt_m.instances.iter().find(|i| i.params[1] == KIND_IMAGE).unwrap();
     assert_eq!((img3.params[3] as u32, img3.border), (sc::IMAGE_WRAP_EXTEND, [6.0, 4.0, 12.0, 8.0]));
 }
+
+#[test]
+fn load_keyed_and_with_limits_render_via_rune_reexports() {
+    let mut png = Vec::new();
+    let mut enc = png::Encoder::new(&mut png, 8, 4);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&[10, 200, 40, 255].repeat(8 * 4)).unwrap();
+
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let key: crate::ImageId = [0x5A; 32];
+    let img = cache.load_keyed(key, png.clone());
+    assert_eq!(img.wait(), Ok([8, 4]));
+    let hit = cache.load_keyed_with_limits(key, Vec::new(), crate::ImageLimits::default());
+    assert_eq!(img.id(), hit.id());
+    assert!(cache.load_keyed_with_limits(key, png, crate::ImageLimits::new().with_max_side(4)).wait().is_err());
+
+    fn view(p: &crate::Pixels, _: &mut crate::Cx<crate::Pixels>) -> crate::El {
+        crate::el().size(8.0, 4.0).pixels(p)
+    }
+    let mut rt = crate::Runtime::new(hit.pixels().clone(), view, (16.0, 16.0), crate::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.instances.iter().any(|i| i.params[1] == crate::render::KIND_IMAGE));
+}

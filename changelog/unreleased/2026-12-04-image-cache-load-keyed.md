@@ -1,0 +1,1 @@
+- `rune-image`: add `ImageCache::load_keyed` and `ImageCache::load_keyed_with_limits` for O(1) pre-keyed image admission without re-hashing or converting `bytes` on cache hits, domain-separated from `load`/`load_with_limits` and sharing entries when `ImageLimits::default()` is passed (native and `wasm32`).
