@@ -1,22 +1,22 @@
-//! Dependencies discovered after a region returns, while its virtual rows are mounted.
+//! Late dependencies belong to live rows, not to every row ever visited.
 //!
-//! Ancestors share this record rather than copying an empty list during view construction.
-//! It belongs to the row source, so detached trees and different windows never alias it.
+//! A region and its ancestors share the row source's record. Removing a row removes its
+//! layout, tracked and nested-list dependencies together, without sorting a list-wide union.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::reads::{Reads, Replayed, Seen, dedup_states, note_reads};
+use super::reads::{Reads, Replayed, Seen};
 use super::SCOPES;
 
 #[derive(Clone, Default)]
-pub(crate) struct Deferred(Rc<RefCell<Reads>>);
+pub(crate) struct Deferred(Rc<RefCell<crate::runtime::HashMap<usize, Reads>>>);
 
 impl Deferred {
-    /// Share with the active memo frame; ancestors inherit this same handle on reuse.
     pub(crate) fn capture() -> Option<Self> {
         SCOPES.with_borrow_mut(|scopes| {
-            let frame = scopes.last_mut()?.reads.last_mut()?;
+            let s = scopes.last_mut().filter(|s| !s.verifying)?;
+            let frame = s.reads.last_mut()?;
             let deferred = Self::default();
             frame.deferred.push(deferred.clone());
             Some(deferred)
@@ -25,17 +25,29 @@ impl Deferred {
 
     pub(super) fn same(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
 
-    pub(super) fn holds(&self, seen: Option<&Seen>) -> bool { self.0.borrow().holds(seen) }
-
-    pub(super) fn replay_cx(&self, replayed: &mut Replayed) { self.0.borrow().replay_cx(replayed); }
-
-    pub(crate) fn replace(&self, reads: &Reads) {
-        self.0.borrow_mut().clone_from(reads);
+    pub(super) fn holds(&self, seen: Option<&Seen>) -> bool {
+        self.0.borrow().values().all(|r| r.holds(seen))
     }
 
-    pub(crate) fn extend(&self, reads: Reads) {
-        let mut own = self.0.borrow_mut();
-        note_reads(std::slice::from_mut(&mut *own), &reads.cx, &reads.states, &reads.deferred);
-        dedup_states(&mut own.states);
+    pub(super) fn replay_cx(&self, replayed: &mut Replayed) {
+        for read in self.0.borrow().values() { read.replay_cx(replayed); }
     }
+
+    pub(crate) fn insert(&self, index: usize, reads: Reads) {
+        self.0.borrow_mut().insert(index, reads);
+    }
+
+    pub(crate) fn retain(&self, mut live: impl FnMut(usize) -> bool) {
+        let mut rows = self.0.borrow_mut();
+        rows.retain(|&index, _| live(index));
+        let capacity = (rows.len() * 4).max(64);
+        if rows.capacity() > capacity { rows.shrink_to(capacity); }
+    }
+
+    pub(crate) fn reads(&self) -> Reads {
+        Reads { deferred: vec![self.clone()], ..Reads::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize { self.0.borrow().len() }
 }

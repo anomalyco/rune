@@ -567,7 +567,7 @@ impl Measurement<'_> {
                 let mut build = |i: usize| {
                     let key = &keys[i];
                     let tag = crate::memo::virtual_row_tag(path, key);
-                    let mut row = crate::memo::in_virtual_row(tag, || (rows.build)(state, i));
+                    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
                     // Memo rows already carry their key. Keep that allocation when it agrees
                     // with the source; the source still wins over any different builder key.
                     if row.key.as_deref() != Some(key) { row.set_key(key.clone()); }

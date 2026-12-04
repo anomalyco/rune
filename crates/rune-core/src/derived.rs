@@ -59,19 +59,24 @@ impl<T> Derived<T> {
     /// The key is hashed, as with `rune::region_with`. Include any untracked input the
     /// closure uses. A panicking computation leaves the previous entry intact and restores
     /// the enclosing read recorder; the next call can retry.
+    /// Re-entering this cache during computation panics, including mutual recursion.
+    #[expect(clippy::expect_used, reason = "re-entrancy is a programming error and must unwind rather than overflow")]
     pub fn get_or_compute(&self, key: impl Hash, compute: impl FnOnce() -> T) -> Rc<T> {
         let mut hasher = rustc_hash::FxHasher::default();
         key.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some(entry) = self.entry.borrow().as_ref()
+        if let Some(entry) = self.entry.try_borrow().expect("Derived re-entered while computing").as_ref()
             && entry.key == key && !entry.reads.changed()
         {
             entry.reads.read();
             return entry.value.clone();
         }
+        let mut slot = self.entry.try_borrow_mut().expect("Derived re-entered while computing");
         let (value, reads) = tracked_reads(compute);
         let value = Rc::new(value);
-        *self.entry.borrow_mut() = Some(Entry { key, reads, value: value.clone() });
+        let prev = slot.replace(Entry { key, reads, value: value.clone() });
+        drop(slot);
+        drop(prev);
         value
     }
 }

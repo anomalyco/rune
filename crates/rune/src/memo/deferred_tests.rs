@@ -149,8 +149,8 @@ fn virtual_list_full_rebuild_replaces_obsolete_dependencies() {
     let mut tree = region("replace-row-deps", rows);
     tree.expand_memo();
     let source = tree.cold.virtual_rows.as_ref().unwrap();
-    source.record(|| (source.build)(crate::states::StatesRef::one(&first), 0));
-    source.record(|| (source.build)(crate::states::StatesRef::one(&second), 0));
+    source.record(|| source.build_row(crate::states::StatesRef::one(&first), 0));
+    source.record(|| source.build_row(crate::states::StatesRef::one(&second), 0));
     let cache = guard.finish().0;
     *first = 30.0;
     assert!(cache.entries["replace-row-deps"].reads.hold());

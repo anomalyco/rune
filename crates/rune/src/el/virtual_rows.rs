@@ -615,7 +615,8 @@ pub(crate) struct RowSource {
     pub(crate) count: usize,
     pub(crate) key: Box<KeyFn>,
     pub(crate) build: Box<BuildFn>,
-    deps: Option<crate::memo::deferred::Deferred>,
+    pub(crate) deps: Option<crate::memo::deferred::Deferred>,
+    tracked: bool,
 }
 
 fn key_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>>(f: F) -> F {
@@ -627,21 +628,28 @@ fn state<S: 'static>(s: crate::states::StatesRef<'_>) -> &S {
 }
 
 impl RowSource {
-    /// A full mounted window replaces the previous reads. Reuse the list's existing recorder,
-    /// rather than opening a second recording scope and allocating for every visible row.
+    /// A full mounted window replaces the live row set. Outside a memo, retain the existing
+    /// whole-list recorder; memo-owned sources record each row so remounts can evict its reads.
     pub(crate) fn record<R>(&self, build: impl FnOnce() -> R) -> (R, crate::memo::Reads) {
-        let (out, reads) = crate::memo::recording(build);
-        if let Some(deps) = &self.deps { deps.replace(&reads); }
-        (out, reads)
+        let Some(deps) = &self.deps else { return crate::memo::recording(build) };
+        deps.retain(|_| false);
+        let out = build();
+        (out, deps.reads())
     }
 
-    /// A scroll-only remount or selection builds just one row. Keep earlier rows' reads too,
-    /// since their mounted elements still depend on them.
+    pub(crate) fn record_row<R>(&self, index: usize, build: impl FnOnce() -> R) -> R {
+        let Some(deps) = &self.deps else { return build() };
+        let (out, reads) = crate::memo::recording_with(self.tracked, build);
+        deps.insert(index, reads);
+        out
+    }
+
     pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
-        let Some(deps) = &self.deps else { return (self.build)(state, index) };
-        let (el, reads) = crate::memo::recording(|| (self.build)(state, index));
-        deps.extend(reads);
-        el
+        self.record_row(index, || (self.build)(state, index))
+    }
+
+    pub(crate) fn retain_rows(&self, live: impl FnMut(usize) -> bool) {
+        if let Some(deps) = &self.deps { deps.retain(live); }
     }
 
     pub(crate) fn new<S: 'static>(
@@ -659,6 +667,18 @@ impl RowSource {
             key: Box::new(key_fn(move |s, i| key(state::<S>(s), i))),
             build: Box::new(move |s, i| build(state::<S>(s), i)),
             deps: crate::memo::deferred::Deferred::capture(),
+            tracked: crate::tracked::is_recording(),
+        }
+    }
+}
+
+impl crate::el::virtual_list::VirtualList {
+    /// Selection changes can unpin a row without a layout pass.
+    pub(crate) fn retain_row_reads(&self) {
+        if let Some(rows) = self.selection.pins.source().and_then(|s| s.rebuild()) {
+            rows.retain_rows(|i| self.is_mounted(i) || self.keys.get(i).is_some_and(|key| {
+                self.focused_row.as_ref() == Some(key) || self.selection.pins.rows().contains(key)
+            }));
         }
     }
 }

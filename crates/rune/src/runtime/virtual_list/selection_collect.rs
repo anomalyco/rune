@@ -60,7 +60,7 @@ impl RuntimeCore {
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
                 let state = app.states_ref();
-                let mut row = rows.build_row(state, r).key(key.clone());
+                let mut row = (rows.build)(state, r).key(key.clone());
                 if !crate::input::key_diagnostics::clean(&row) {
                     let _ = crate::input::key_diagnostics::repair_at(&mut row, &format!("{list_path}/{key}"));
                 }
@@ -87,7 +87,11 @@ impl RuntimeCore {
         let already = v.selection.pins.has_text_row(&row_key);
         let (mut texts, mut providers) = (Vec::new(), Vec::new());
         if !already {
-            self.build_unmounted_row(app, list_path, r, &mut texts, &mut providers);
+            let mut build = || self.build_unmounted_row(app, list_path, r, &mut texts, &mut providers);
+            match v.selection.pins.source().and_then(|s| s.rebuild()) {
+                Some(rows) => rows.record_row(r, build),
+                None => build(),
+            }
         }
         if let Some(v) = self.commit.virtuals.get_mut(list_path) {
             v.selection.pins.sync(PinsEvent::Pin { key: row_key, texts, providers });

@@ -238,6 +238,26 @@ pub fn all_hold(reads: &[(u32, u64)]) -> bool {
         .unwrap_or_else(|_| reads.iter().all(|&(_, version)| version == 0))
 }
 
+/// Whether raw tracked reads currently contribute to a recording scope.
+#[doc(hidden)]
+pub fn is_recording() -> bool { RECORDING.get() > 0 }
+
+/// Temporarily suppress raw reads, while allowing nested regions to record their own.
+#[doc(hidden)]
+pub struct Paused(u32);
+
+impl Paused {
+    pub fn new() -> Self { Self(pause()) }
+}
+
+impl Default for Paused {
+    fn default() -> Self { Self::new() }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) { resume(self.0); }
+}
+
 /// A region starts building: its reads go to a frame of their own.
 #[doc(hidden)]
 pub fn begin() {

@@ -123,3 +123,46 @@ fn derived_replays_into_plain_region_after_poll_warmup() {
     region("derived-poll", || el().w(*derived.get(|| *input) as f32));
     assert_eq!(guard.finish().0.builds, 2);
 }
+
+#[test]
+fn derived_direct_and_mutual_reentry_unwind_and_restore_recording() {
+    let a = Derived::<u32>::new();
+    let b = Derived::<u32>::new();
+    let mut input = Tracked::new(4);
+    let (_, reads) = tracked_reads(|| {
+        let panic = catch_unwind(AssertUnwindSafe(|| a.get(|| *a.get(|| 0))));
+        assert!(panic.is_err(), "direct recursion must unwind, not overflow");
+        let panic = catch_unwind(AssertUnwindSafe(|| a.get(|| *b.get(|| *a.get(|| 0)))));
+        assert!(panic.is_err(), "mutual recursion must unwind");
+        a.get(|| *input);
+    });
+    *input += 1;
+    assert!(reads.changed(), "the parent recorder survives both failures");
+    assert_eq!(*a.get(|| *input), 5);
+    assert_eq!(*b.get(|| 8), 8);
+
+    // Re-entry must fail even if the old entry would otherwise be a hit.
+    assert!(catch_unwind(AssertUnwindSafe(|| a.get_or_compute(9, || *a.get(|| 0)))).is_err());
+    assert_eq!(*a.get(|| panic!("previous entry remains valid")), 5);
+}
+
+#[test]
+fn derived_replacement_drops_old_value_after_releasing_borrow() {
+    struct Value(Option<Box<dyn Fn()>>);
+    impl Drop for Value {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() { f(); }
+        }
+    }
+    let cache = Rc::new(Derived::new());
+    let weak = Rc::downgrade(&cache);
+    let dropped = Rc::new(Cell::new(false));
+    let flag = dropped.clone();
+    drop(cache.get_or_compute(0, || Value(Some(Box::new(move || {
+        let cache = weak.upgrade().unwrap();
+        cache.get_or_compute(1, || panic!("replacement should already be installed"));
+        flag.set(true);
+    })))));
+    cache.get_or_compute(1, || Value(None));
+    assert!(dropped.get());
+}

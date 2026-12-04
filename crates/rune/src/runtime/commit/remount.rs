@@ -154,6 +154,8 @@ impl Measurement<'_> {
                 .filter(|&i| !v.is_mounted(i))
                 .collect();
 
+            rows.retain_rows(|i| v.is_mounted(i) || focused == Some(i) || pinned_rows.contains(&i));
+
             let unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v))
                 && focused.is_none()
                 && pinned_rows.is_empty();
