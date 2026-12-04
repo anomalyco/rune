@@ -260,7 +260,7 @@ impl TextSystem {
         } else {
             SpanMap::empty()
         };
-        self.load_fallbacks(text, style, &mono_spans, &flat_styles, &routes, language);
+        self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &routes, language);
         // `trak` tracking at the point size (see `trak.rs`), on top of `style.tracking`. An
         // explicit optical size `o` picks the entry instead, as Core Text tracks `o`-point text
         // scaled to the set size; spans scale the lookup with their size. Each style range gets

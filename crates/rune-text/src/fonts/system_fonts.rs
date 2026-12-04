@@ -36,6 +36,8 @@ mod installed;
 mod loaded_files;
 mod switch;
 mod warm;
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+mod windows_fast_path;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 #[cfg(target_os = "android")]
@@ -377,6 +379,9 @@ pub(crate) struct Fallbacks {
     /// Segoe UI Symbol is loaded, for symbols with a text form (Windows).
     #[cfg_attr(not(windows), allow(dead_code))]
     text_symbols: bool,
+    /// Direct-path Windows CJK (`msyh.ttc`) and UI symbol (`segoeui.ttf`) fast-path state.
+    #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+    windows_fast: windows_fast_path::WindowsFastPathState,
     /// Cached colour-table check (`COLR`, `CBDT` or `sbix`) per registered `FamilyId`.
     color_families: HashMap<FamilyId, bool>,
     /// Off-thread fallback loading state (live windows only; disabled in headless/test runs).
@@ -619,7 +624,7 @@ impl TextSystem {
     pub(crate) fn load_symbol_fonts(&mut self) {
         let text = "\u{2318}\u{2713}\u{FE0F}\u{1F600}";
         let routes = fallback::routes(text);
-        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &crate::layout::span_map::SpanMap::empty(), &[], &routes, None);
+        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &[], &crate::layout::span_map::SpanMap::empty(), &[], &routes, None);
     }
 }
 
