@@ -1,0 +1,374 @@
+//! `TextEdit::amend_text`: shaping or filtering edited text without losing undo history,
+//! coalesced typing runs, active IME composition, marks/blocks, or caret positions.
+
+use super::*;
+
+fn typed(e: &mut TextEdit, s: &str) {
+    e.key(&KeyEvent { key: Key::Text(s.into()), mods: Mods::default() }, None);
+}
+
+fn turkish_upper(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == 'i' {
+            out.push('İ');
+        } else {
+            out.extend(c.to_uppercase());
+        }
+    }
+    out
+}
+
+fn digits_and_dot(s: &str) -> String {
+    let mut seen_dot = false;
+    s.chars()
+        .filter(|&c| {
+            if c.is_ascii_digit() {
+                true
+            } else if c == '.' && !seen_dot {
+                seen_dot = true;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn typing_run_uppercased_coalesces_into_one_undo_step_without_lowercase_intermediates() {
+    let mut e = TextEdit::new("");
+    for s in ["a", "b", "c"] {
+        typed(&mut e, s);
+        let up = e.text.to_uppercase();
+        e.amend_text(up);
+    }
+    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("ABC", 3, 3));
+    assert_eq!(e.history_len(), (1, 0), "typing run stays one undo step");
+
+    let mut seen = vec![e.text.clone()];
+    while e.history_len().0 > 0 {
+        e.undo();
+        seen.push(e.text.clone());
+    }
+    assert_eq!(seen, ["ABC", ""], "undo never exposes unshaped lowercase intermediates");
+    assert_eq!((e.anchor, e.focus), (0, 0));
+
+    e.redo();
+    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("ABC", 3, 3));
+}
+
+#[test]
+fn typing_in_middle_and_multibyte_turkish_expansion_keep_caret_after_typed_char() {
+    let mut e = TextEdit::new("");
+    for s in ["a", "c"] {
+        typed(&mut e, s);
+        let up = turkish_upper(&e.text);
+        e.amend_text(up);
+    }
+    e.set_caret(1);
+    e.break_history_group();
+    typed(&mut e, "i");
+    let up = turkish_upper(&e.text);
+    e.amend_text(up);
+
+    // 'A' (1 byte) + 'İ' (2 bytes) + 'C' (1 byte) = 4 bytes; caret sits right after 'İ' at byte 3.
+    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("AİC", 3, 3));
+    assert_eq!(e.history_len(), (2, 0));
+
+    // Continue typing in the same run right after 'İ'.
+    typed(&mut e, "b");
+    let up = turkish_upper(&e.text);
+    e.amend_text(up);
+    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("AİBC", 4, 4));
+    assert_eq!(e.history_len(), (2, 0), "subsequent keystroke still coalesces into the run");
+
+    e.undo();
+    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("AC", 1, 1));
+    e.redo();
+    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("AİBC", 4, 4));
+
+    // German 'ß' -> "SS" (1 char / 2 bytes -> 2 chars / 2 bytes).
+    let mut g = TextEdit::new("A");
+    typed(&mut g, "ß");
+    let up = g.text.to_uppercase();
+    g.amend_text(up);
+    assert_eq!((g.text.as_str(), g.anchor, g.focus), ("ASS", 3, 3));
+    g.undo();
+    assert_eq!((g.text.as_str(), g.focus), ("A", 1));
+}
+
+#[test]
+fn rejected_keystroke_removes_noop_step_and_closes_run() {
+    // Rejecting the very first keystroke removes the step completely.
+    let mut e = TextEdit::new("12");
+    e.set_caret(1);
+    typed(&mut e, "x");
+    let filtered = digits_and_dot(&e.text);
+    e.amend_text(filtered);
+    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("12", 1, 1));
+    assert_eq!(e.history_len(), (0, 0), "rejected keystroke leaves no phantom undo step");
+
+    // Rejecting a keystroke after an earlier committed step does not merge the next valid key
+    // into the earlier step.
+    let mut e = TextEdit::new("");
+    typed(&mut e, "1");
+    e.amend_text(digits_and_dot(&e.text));
+    e.break_history_group();
+    typed(&mut e, "x");
+    e.amend_text(digits_and_dot(&e.text));
+    assert_eq!((e.text.as_str(), e.focus, e.history_len()), ("1", 1, (1, 0)));
+    typed(&mut e, "2");
+    e.amend_text(digits_and_dot(&e.text));
+    assert_eq!((e.text.as_str(), e.focus, e.history_len()), ("12", 2, (2, 0)));
+    e.undo();
+    assert_eq!(e.text, "1");
+    e.undo();
+    assert_eq!(e.text, "");
+}
+
+#[test]
+fn rejected_keystroke_mid_typing_run_keeps_run_alive() {
+    let mut e = TextEdit::new("");
+    for s in ["1", "2", "a", ".", "b", "5"] {
+        typed(&mut e, s);
+        let filtered = digits_and_dot(&e.text);
+        e.amend_text(filtered);
+    }
+    assert_eq!((e.text.as_str(), e.focus), ("12.5", 4));
+    assert_eq!(e.history_len(), (1, 0), "valid keys around rejected keys coalesce into one step");
+    e.undo();
+    assert_eq!(e.text, "");
+    e.redo();
+    assert_eq!((e.text.as_str(), e.focus), ("12.5", 4));
+}
+
+#[test]
+fn replacing_selection_with_char_that_shapes_back_leaves_no_noop_step() {
+    let mut e = TextEdit::new("AXC");
+    e.set_selection(1, 2);
+    typed(&mut e, "x");
+    let up = e.text.to_uppercase();
+    e.amend_text(up);
+    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("AXC", 2, 2));
+    assert_eq!(e.history_len(), (0, 0), "net unchanged document pops the empty undo step");
+}
+
+#[test]
+fn backspace_then_retype_shaped_back_collapses_noop_step() {
+    let mut e = TextEdit::new("A");
+    e.key(&KeyEvent { key: Key::Backspace, mods: Mods::default() }, None);
+    typed(&mut e, "a");
+    let up = e.text.to_uppercase();
+    e.amend_text(up);
+    assert_eq!((e.text.as_str(), e.focus), ("A", 1));
+    assert_eq!(e.history_len(), (0, 0));
+}
+
+#[test]
+fn noop_amend_does_not_clear_redo_or_alter_state() {
+    let mut e = TextEdit::new("");
+    typed(&mut e, "a");
+    e.amend_text("A");
+    e.undo();
+    assert_eq!((e.text.as_str(), e.history_len()), ("", (0, 1)));
+    // Calling amend_text with identical text must leave redo intact.
+    e.amend_text("");
+    assert_eq!(e.history_len(), (0, 1));
+    e.redo();
+    assert_eq!(e.text, "A");
+}
+
+#[test]
+fn amend_after_undo_or_empty_history_or_direct_mutation_records_own_step() {
+    // 1. Empty history: records a step of its own.
+    let mut e = TextEdit::new("abc");
+    e.amend_text("ABC");
+    assert_eq!((e.text.as_str(), e.history_len()), ("ABC", (1, 0)));
+    e.undo();
+    assert_eq!(e.text, "abc");
+    e.redo();
+    assert_eq!(e.text, "ABC");
+
+    // 2. Right after undo (redo non-empty): never mutates an older undo step; pushes new step
+    // and clears redo.
+    let mut e = TextEdit::new("a");
+    typed(&mut e, "b");
+    e.break_history_group();
+    typed(&mut e, "c");
+    assert_eq!(e.history_len(), (2, 0));
+    e.undo();
+    assert_eq!((e.text.as_str(), e.history_len()), ("ab", (1, 1)));
+    e.amend_text("AB");
+    assert_eq!((e.text.as_str(), e.history_len()), ("AB", (2, 0)));
+    e.undo();
+    assert_eq!(e.text, "ab");
+    e.undo();
+    assert_eq!(e.text, "a");
+
+    // 3. Direct mutation of public `text` invalidating history: drops stale history and records
+    // the amend cleanly.
+    let mut e = TextEdit::new("one");
+    typed(&mut e, "!");
+    e.text = "direct".into();
+    e.focus = 6;
+    e.anchor = 6;
+    e.amend_text("DIRECT");
+    assert_eq!((e.text.as_str(), e.history_len()), ("DIRECT", (1, 0)));
+    e.undo();
+    assert_eq!(e.text, "direct");
+}
+
+#[test]
+fn caret_inside_before_and_after_diff_span_and_extra_carets_map_accurately() {
+    // Caret strictly inside a multi-character diff span maps by character count from span start.
+    let mut e = TextEdit::new("aiö");
+    e.set_caret(2); // after "ai" (2 chars)
+    e.amend_text("AİÖ");
+    assert_eq!(e.focus, "Aİ".len(), "2 chars from span start lands right after 'İ'");
+
+    // Caret strictly inside a shrinking span clamps to the new span's end.
+    let mut e = TextEdit::new("abcdef");
+    e.set_caret(5);
+    e.amend_text("aXf");
+    assert_eq!(e.focus, 2, "clamped to end of shrunk differing span before 'f'");
+
+    // Caret before span stays unchanged; caret after span shifts by byte delta.
+    let mut e = TextEdit::new("aib");
+    e.set_caret(0);
+    assert!(e.add_caret(3));
+    e.amend_text("aİb");
+    assert_eq!(e.carets(), vec![Caret::caret(0), Caret::caret(4)]);
+
+    // Multi-caret typing with Turkish 'i' -> 'İ' keeps all carets aligned and undoes in one step.
+    let mut e = TextEdit::new("AB\nCD");
+    e.set_caret(1);
+    assert!(e.add_caret(4));
+    typed(&mut e, "i");
+    let up = turkish_upper(&e.text);
+    e.amend_text(up);
+    assert_eq!(e.text, "AİB\nCİD");
+    assert_eq!(e.carets(), vec![Caret::caret("Aİ".len()), Caret::caret("AİB\nCİ".len())]);
+    assert_eq!(e.history_len(), (1, 0));
+    e.undo();
+    assert_eq!(e.text, "AB\nCD");
+    assert_eq!(e.carets(), vec![Caret::caret(1), Caret::caret(4)]);
+    e.redo();
+    assert_eq!(e.text, "AİB\nCİD");
+    assert_eq!(e.carets(), vec![Caret::caret("Aİ".len()), Caret::caret("AİB\nCİ".len())]);
+}
+
+#[test]
+fn keeps_ime_composition_pristine_flag_and_secure_invariants() {
+    // 1. Active IME composition survives amend_text intact.
+    let mut e = TextEdit::new("a");
+    e.ime(&Ime::Preedit("かん".into(), Some((0, 6)), vec![Clause::new(0..6).target()]));
+    assert!(e.is_composing());
+    e.amend_text("A");
+    assert_eq!(e.text, "A");
+    assert!(e.is_composing(), "composition keeps running across amend_text");
+    assert_eq!(e.preedit(), Some(("かん", Some((0, 6)))));
+    assert_eq!(e.preedit_clauses(), vec![Clause::new(0..6).target()]);
+
+    // Committing IME text and shaping via amend_text folds into the commit's undo step.
+    e.ime(&Ime::Commit("bi".into()));
+    let up = turkish_upper(&e.text);
+    e.amend_text(up);
+    assert_eq!((e.text.as_str(), e.focus), ("ABİ", 4));
+    assert!(!e.is_composing());
+    e.undo();
+    assert_eq!(e.text, "A");
+
+    // 2. Pristine state is preserved (unlike replace_text which resets it).
+    let mut p = TextEdit::new("abc");
+    assert!(p.is_pristine());
+    p.amend_text("ABC");
+    assert!(p.is_pristine(), "amend_text preserves pristine when already pristine");
+    p.mark_edited();
+    assert!(!p.is_pristine());
+    p.amend_text("ABCD");
+    assert!(!p.is_pristine(), "amend_text preserves edited state when already edited");
+
+    // 3. Secure field: maps caret, records no history, preserves secure/revealed/pristine.
+    let mut sec = TextEdit::new("a").secure().revealed(true);
+    sec.set_caret(1);
+    typed(&mut sec, "i");
+    let up = turkish_upper(&sec.text);
+    sec.amend_text(up);
+    assert_eq!((sec.text.as_str(), sec.focus), ("Aİ", 3));
+    assert_eq!(sec.history_len(), (0, 0), "secure field records no history");
+    assert!(sec.is_secure() && sec.is_revealed());
+}
+
+#[test]
+fn remaps_inline_marks_pills_blocks_soft_breaks_and_display_transforms() {
+    // Inline marks expand cleanly with multi-byte shaping; pills outside the span shift and
+    // pills modified inside drop.
+    let mut e = TextEdit::from_parts(
+        "ai @bot c",
+        vec![
+            MarkRange { start: 0, end: 2, mark: Mark::Bold },
+            MarkRange { start: 3, end: 7, mark: Mark::Pill("bot:1".into()) },
+            MarkRange { start: 8, end: 9, mark: Mark::Italic },
+        ],
+        vec![Block::Paragraph],
+    );
+    e.amend_text("Aİ @bot c");
+    assert_eq!(
+        e.marks(),
+        &[
+            MarkRange { start: 0, end: 3, mark: Mark::Bold },
+            MarkRange { start: 4, end: 8, mark: Mark::Pill("bot:1".into()) },
+            MarkRange { start: 9, end: 10, mark: Mark::Italic },
+        ]
+    );
+
+    // Stripping a newline splices blocks and shifts soft_breaks cleanly.
+    let mut multi = TextEdit::from_parts(
+        "one\ntwo\nthree",
+        vec![],
+        vec![Block::Heading(1), Block::Paragraph, Block::Quote],
+    )
+    .with_soft_breaks(vec![2]);
+    multi.amend_text("one two\nthree");
+    assert_eq!(multi.blocks(), &[Block::Heading(1), Block::Quote]);
+    assert_eq!(multi.soft_breaks(), &[1]);
+
+    // Concealed ranges outside a disjoint amend survive undo/redo accurately.
+    let hidden = 3..11;
+    let mut d = TextEdit::new("ab [hidden] c").with_concealed(std::iter::once(hidden.clone()));
+    d.set_caret(13);
+    typed(&mut d, "d");
+    // Disjoint amend: uppercase leading "ab" while keeping [hidden] untouched.
+    d.amend_text("AB [hidden] cd");
+    assert_eq!(d.concealed(), std::slice::from_ref(&hidden));
+    d.undo();
+    assert_eq!(d.text, "ab [hidden] c");
+    assert_eq!(d.concealed(), std::slice::from_ref(&hidden));
+    d.redo();
+    assert_eq!(d.text, "AB [hidden] cd");
+    assert_eq!(d.concealed(), std::slice::from_ref(&hidden));
+}
+
+#[test]
+fn undo_group_and_history_json_round_trip_after_amend() {
+    let mut e = TextEdit::new("ab");
+    e.undo_group(|e| {
+        e.insert("i");
+        let up = turkish_upper(&e.text);
+        e.amend_text(up);
+        e.insert("c");
+        let up = turkish_upper(&e.text);
+        e.amend_text(up);
+    });
+    assert_eq!((e.text.as_str(), e.focus, e.history_len()), ("ABİC", 5, (1, 0)));
+
+    let json = e.history_json(16, 1 << 20).expect("history json");
+    let mut restored = TextEdit::new("ABİC");
+    restored.set_caret(5);
+    assert!(restored.restore_history_json(&json), "amended history passes chain validation");
+    restored.undo();
+    assert_eq!(restored.text, "ab");
+    restored.redo();
+    assert_eq!((restored.text.as_str(), restored.focus), ("ABİC", 5));
+}

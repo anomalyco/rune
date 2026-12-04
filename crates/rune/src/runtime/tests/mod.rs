@@ -2,6 +2,7 @@ use super::*;
 use crate::PointerPress;
 use crate::el::{col, el};
 
+mod amend_text;
 mod app_ime;
 mod context_menu_key;
 mod disabled_builder_order;
