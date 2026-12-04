@@ -792,3 +792,69 @@ fn segmented_control_tabs_icons_descriptions_and_controls() {
     press_key(&mut rt, Key::Left);
     assert_eq!(rt.state.picked, Some(1), "RTL tablist moves forward on Left arrow");
 }
+
+#[test]
+fn segmented_control_icons_only_names_tooltips_and_roving_arrows() {
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = kit();
+        let sel = s.picked.unwrap_or(0);
+        col()
+            .gap(8.0)
+            .child(
+                SegmentedControl::icons_only(&[("Preview", k.glyph.eye), ("Code", k.glyph.copy)], Some(sel))
+                    .label("View mode")
+                    .segment_size(27.0, 28.0)
+                    .shortcut(0, "cmd+1")
+                    .help(1, "Source code view")
+                    .on_pick(|s: &mut App, i, _| s.picked = Some(i))
+                    .build(&k)
+                    .key("switcher"),
+            )
+            .child(
+                SegmentedControl::new(&["List", "Grid"], Some(sel))
+                    .icons(&[Some(k.glyph.search), Some(k.glyph.lock)])
+                    .icon_only(true)
+                    .as_tabs()
+                    .label("Layout")
+                    .on_pick(|s: &mut App, i, _| s.picked = Some(i))
+                    .build(&k)
+                    .key("icon-tabs"),
+            )
+    }
+
+    let mut rt = mount(App { picked: Some(0), ..App::default() }, view);
+    let tree = rt.accessibility_json();
+
+    let sw = node(&tree, "switcher");
+    assert_eq!(said(sw), ("radio-group", "View mode"));
+    let s0 = node(sw, "segment0");
+    assert_eq!(said(s0), ("radio-button", "Preview"));
+    assert!(has(s0, "checked"));
+    assert!(s0["description"].is_null(), "default icon-only tooltip does not echo as description: {s0}");
+    let cmd1 = if cfg!(target_os = "macos") { "⌘1" } else { "Super+1" };
+    assert_eq!(s0["shortcut"], cmd1);
+
+    let s1 = node(sw, "segment1");
+    assert_eq!(said(s1), ("radio-button", "Code"));
+    assert!(has(s1, "unchecked"));
+    assert_eq!(s1["description"], "Source code view", "distinct help becomes accessible description");
+
+    let tabs = node(&tree, "icon-tabs");
+    assert_eq!(said(tabs), ("tab-list", "Layout"));
+    let t0 = node(tabs, "segment0");
+    assert_eq!(said(t0), ("tab", "List"));
+    assert!(has(t0, "selected"));
+    assert!(t0["description"].is_null());
+
+    assert!(with_role(&tree, "image").is_empty(), "decorative icons stay out of the tree");
+    no_echo(&tree);
+
+    // Roving arrows switch selection inside icon-only radiogroup.
+    rt.update(|_, tx| tx.focus("switcher", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.picked, Some(1));
+    assert!(has(node(node(&rt.accessibility_json(), "switcher"), "segment1"), "checked"));
+    press_key(&mut rt, Key::Left);
+    assert_eq!(rt.state.picked, Some(0));
+}

@@ -379,3 +379,267 @@ fn by_default_segments_stay_equal_and_a_long_label_is_cut() {
     let widths: Vec<f32> = (0..3).map(|i| rect(&rt, &format!("segment{i}"))[2]).collect();
     assert!(widths.iter().all(|w| (w - widths[0]).abs() < 0.01), "equal segments: {widths:?}");
 }
+
+#[test]
+fn icons_only_supports_explicit_segment_size_and_compact_defaults() {
+    use rune::{Direction, Key, KeyEvent, el};
+    use rune_kit::glyphs;
+
+    fn view(selected: &usize, _: &mut Cx<usize>) -> El {
+        let k = Kit::neutral(true);
+        rune::col()
+            .gap(8.0)
+            .items_start()
+            .child(
+                SegmentedControl::icons_only(&[("Preview", &glyphs::EYE), ("Code", &glyphs::STAR)], Some(*selected))
+                    .label("View mode")
+                    .segment_size(27.0, 28.0)
+                    .shortcut(0, "cmd+1")
+                    .on_pick(|s: &mut usize, i, _| *s = i)
+                    .build(&k)
+                    .key("exact"),
+            )
+            .child(
+                SegmentedControl::new(&["Preview", "Code"], Some(*selected))
+                    .icons(&[Some(&glyphs::EYE), Some(&glyphs::STAR)])
+                    .icon_only(true)
+                    .help(0, "Rendered preview")
+                    .help(1, "")
+                    .build(&k)
+                    .key("default-square"),
+            )
+            .child(
+                SegmentedControl::new(&["A", "Very long hidden label"], Some(0))
+                    .icons(&[Some(&glyphs::EYE), Some(&glyphs::STAR)])
+                    .icon_only(true)
+                    .width(Some(54.0))
+                    .icon_size(16.0)
+                    .build(&fitting())
+                    .key("fixed-width"),
+            )
+            .child(
+                SegmentedControl::icons_only(&[("Preview", &glyphs::EYE), ("Code", &glyphs::STAR)], Some(0))
+                    .fit()
+                    .build(&k)
+                    .key("fit-icons"),
+            )
+            .child(
+                SegmentedControl::icons_only(&[("Preview", &glyphs::EYE), ("Code", &glyphs::STAR)], Some(0))
+                    .trailing(0, el().key("dot").size(6.0, 6.0).fill(k.c.danger.fg))
+                    .build(&k)
+                    .key("with-trailing"),
+            )
+            .child(
+                rune::row().w(120.0).child(
+                    SegmentedControl::icons_only(&[("Preview", &glyphs::EYE), ("Code", &glyphs::STAR)], Some(0))
+                        .width(None)
+                        .build(&k)
+                        .key("fill"),
+                ),
+            )
+            .child(
+                rune::row().dir(Direction::Rtl).child(
+                    SegmentedControl::icons_only(&[("Preview", &glyphs::EYE), ("Code", &glyphs::STAR)], Some(*selected))
+                        .segment_size(27.0, 28.0)
+                        .build(&k)
+                        .key("rtl"),
+                ),
+            )
+            .child(
+                rune::row().dir(Direction::Rtl).child(
+                    SegmentedControl::icons_only(&[("Preview", &glyphs::EYE), ("Code", &glyphs::STAR)], Some(*selected))
+                        .width(Some(54.0))
+                        .build(&k)
+                        .key("rtl-width"),
+                ),
+            )
+            .child(
+                SegmentedControl::new(&["Text", "Default"], Some(0))
+                    .build(&k)
+                    .key("text-default"),
+            )
+    }
+
+    let mut rt = Runtime::new(0usize, view, (640.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let find = |suffix: &str| els.iter().find(|e| e.path.ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix}"));
+    let has = |suffix: &str| els.iter().any(|e| e.path.ends_with(suffix));
+
+    // Explicit segment_size(27, 28) yields an exact 54×28 pill with 27×28 segments and centred 14pt icons.
+    let exact = find("/exact").rect;
+    assert_eq!((exact[2], exact[3]), (54.0, 28.0), "exact pill size: {exact:?}");
+    let s0 = find("/exact/segment0").rect;
+    let s1 = find("/exact/segment1").rect;
+    assert_eq!((s0[2], s0[3]), (27.0, 28.0), "segment0: {s0:?}");
+    assert_eq!((s1[2], s1[3]), (27.0, 28.0), "segment1: {s1:?}");
+    assert!(!has("/exact/segment0/label") && !has("/exact/segment1/label"), "no text label rendered");
+    let ic0 = find("/exact/segment0/icon").rect;
+    assert_eq!((ic0[2], ic0[3]), (14.0, 14.0));
+    assert!(((ic0[0] + ic0[2] * 0.5) - (s0[0] + s0[2] * 0.5)).abs() < 0.05, "icon0 centred horizontally: {ic0:?} in {s0:?}");
+    assert!(((ic0[1] + ic0[3] * 0.5) - (s0[1] + s0[3] * 0.5)).abs() < 0.05, "icon0 centred vertically: {ic0:?} in {s0:?}");
+
+    // Default tooltips come from labels (with optional shortcut); explicit help overrides or suppresses.
+    let cmd1 = if cfg!(target_os = "macos") { "⌘1" } else { "Super+1" };
+    assert_eq!(find("/exact/segment0").help.as_deref(), Some(format!("Preview  {cmd1}").as_str()));
+    assert_eq!(find("/exact/segment1").help.as_deref(), Some("Code"));
+    assert_eq!(find("/default-square/segment0").help.as_deref(), Some("Rendered preview"));
+    assert_eq!(find("/default-square/segment1").help, None);
+
+    // Default width in icon-only mode is compact square segments (28×28 -> 56×28), not 232pt.
+    let sq = find("/default-square").rect;
+    assert_eq!((sq[2], sq[3]), (56.0, 28.0), "default square icon-only pill: {sq:?}");
+    assert_eq!(find("/default-square/segment0").rect[2], 28.0);
+    assert_eq!(find("/default-square/segment1").rect[2], 28.0);
+
+    // Fixed width with segments_fit_labels enabled stays equal in icon-only mode, centred, with custom icon_size.
+    let fw = find("/fixed-width").rect;
+    assert_eq!((fw[2], fw[3]), (54.0, 28.0));
+    let fw0 = find("/fixed-width/segment0").rect;
+    let fw1 = find("/fixed-width/segment1").rect;
+    assert!((fw0[2] - 27.0).abs() < 0.01 && (fw1[2] - 27.0).abs() < 0.01, "hidden labels do not skew icon widths: {fw0:?} {fw1:?}");
+    let fw_ic = find("/fixed-width/segment0/icon").rect;
+    assert_eq!((fw_ic[2], fw_ic[3]), (16.0, 16.0));
+    assert!(((fw_ic[0] + fw_ic[2] * 0.5) - (fw0[0] + fw0[2] * 0.5)).abs() < 0.05, "16pt icon centred in 27pt segment: {fw_ic:?} in {fw0:?}");
+    assert!(
+        SegmentedControl::new(&["A", "Very long hidden label"], Some(0))
+            .icons(&[Some(&glyphs::EYE), Some(&glyphs::STAR)])
+            .icon_only(true)
+            .width(Some(54.0))
+            .labels_fit(&fitting()),
+        "icon_only reports labels_fit == true"
+    );
+
+    // Fit mode on icon-only segments produces compact squares without 12pt text padding.
+    assert_eq!((find("/fit-icons").rect[2], find("/fit-icons").rect[3]), (56.0, 28.0));
+    assert_eq!(find("/fit-icons/segment0").rect[2], 28.0);
+
+    // Trailing element inside default icon-only control fits icon + gap + trailing cleanly.
+    let wt0 = find("/with-trailing/segment0").rect;
+    let wt_ic = find("/with-trailing/segment0/icon").rect;
+    let wt_dot = find("/with-trailing/segment0/dot").rect;
+    assert!(wt0[2] >= wt_ic[2] + 6.0 + wt_dot[2], "trailing element fits: {wt0:?}");
+
+    // Fill mode stretches to parent and centres icons.
+    assert_eq!(find("/fill").rect[2], 120.0);
+    assert_eq!(find("/fill/segment0").rect[2], 60.0);
+    assert_eq!(find("/fill/segment1").rect[2], 60.0);
+
+    // Default text SegmentedControl stays unchanged (232×28).
+    let td = find("/text-default").rect;
+    assert_eq!((td[2], td[3]), (232.0, 28.0));
+
+    // Clicking or pressing Right arrow moves selection and slides the raised indicator onto segment1 (both LTR and RTL).
+    let (x, y) = (s0[0] + s0[2] * 0.5, s0[1] + s0[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Right));
+    for _ in 0..120 { rt.frame(1.0 / 60.0); }
+    assert_eq!(rt.state, 1, "Right arrow selects segment1");
+    let els = rt.elements();
+    let find = |suffix: &str| els.iter().find(|e| e.path.ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix}"));
+    let pill = find("/exact/indicator").rect;
+    let target = find("/exact/segment1").rect;
+    assert!((0..4).all(|i| (pill[i] - target[i]).abs() < 0.05), "LTR indicator {pill:?} vs segment1 {target:?}");
+    let rtl_pill = find("/rtl/indicator").rect;
+    let rtl_target = find("/rtl/segment1").rect;
+    assert!((0..4).all(|i| (rtl_pill[i] - rtl_target[i]).abs() < 0.05), "RTL indicator {rtl_pill:?} vs segment1 {rtl_target:?}");
+    let rtl_w_pill = find("/rtl-width/indicator").rect;
+    let rtl_w_target = find("/rtl-width/segment1").rect;
+    assert!((0..4).all(|i| (rtl_w_pill[i] - rtl_w_target[i]).abs() < 0.05), "RTL fixed-width indicator {rtl_w_pill:?} vs segment1 {rtl_w_target:?}");
+}
+
+#[test]
+fn segment_size_metrics_grooves_fallback_and_edge_cases_work_cleanly() {
+    use rune_kit::{SegmentedMetrics, glyphs};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let base = Kit::neutral(true);
+        let mut compact = base.clone();
+        compact.metrics.segmented = Some(SegmentedMetrics { height: 24.0, radius: 5.0, ..SegmentedMetrics::kit(&base) });
+        let mut grooved = base.clone();
+        grooved.metrics.segmented = Some(SegmentedMetrics { inset: 2.0, gap: 2.0, ..SegmentedMetrics::kit(&base) });
+
+        rune::col()
+            .gap(6.0)
+            .items_start()
+            .child(
+                SegmentedControl::icons_only(&[("A", &glyphs::EYE), ("B", &glyphs::STAR)], Some(0))
+                    .build(&compact)
+                    .key("metrics-square"),
+            )
+            .child(
+                SegmentedControl::icons_only(&[("Preview", &glyphs::EYE), ("Code", &glyphs::STAR)], Some(0))
+                    .segment_size(24.0, 22.0)
+                    .icon_size(12.0)
+                    .build(&compact)
+                    .key("compact-explicit"),
+            )
+            .child(
+                SegmentedControl::icons_only(&[("Preview", &glyphs::EYE), ("Code", &glyphs::STAR)], Some(1))
+                    .segment_size(25.0, 28.0)
+                    .build(&grooved)
+                    .key("grooved-seg"),
+            )
+            .child(
+                SegmentedControl::new(&["Preview", "Fallback"], Some(0))
+                    .icon(0, &glyphs::EYE)
+                    .icon_only(true)
+                    .build(&base)
+                    .key("missing-icon-fallback"),
+            )
+            .child(
+                SegmentedControl::icons_only::<&str>(&[], Some(0))
+                    .segment_size(27.0, 28.0)
+                    .build(&base)
+                    .key("empty-icons"),
+            )
+            .child(
+                SegmentedControl::icons_only(&[("A", &glyphs::EYE)], Some(5))
+                    .segment_size(f32::NAN, -10.0)
+                    .icon_size(f32::INFINITY)
+                    .build(&base)
+                    .key("sanitized"),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let find = |suffix: &str| els.iter().find(|e| e.path.ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix}"));
+    let has = |suffix: &str| els.iter().any(|e| e.path.ends_with(suffix));
+
+    // Default icon-only sizing follows Kit::metrics.segmented (24pt height -> 24×24 squares, 5pt radius).
+    let ms = find("/metrics-square");
+    assert_eq!((ms.rect[2], ms.rect[3], ms.radius), (48.0, 24.0, 5.0));
+    assert_eq!((find("/metrics-square/segment0").rect[2], find("/metrics-square/segment0").rect[3]), (24.0, 24.0));
+
+    // Explicit segment_size overrides width/height while keeping theme radius; icon_size scales the glyph.
+    let ce = find("/compact-explicit");
+    assert_eq!((ce.rect[2], ce.rect[3], ce.radius), (48.0, 22.0, 5.0));
+    let ce_ic = find("/compact-explicit/segment0/icon").rect;
+    assert_eq!((ce_ic[2], ce_ic[3]), (12.0, 12.0));
+
+    // Grooved segment_size(25, 28) with inset=2, gap=2 -> width = 2*25 + 4 + 2 = 56, height = 28, inner_h = 24.
+    let g_root = find("/grooved-seg").rect;
+    let g_s1 = find("/grooved-seg/segment1").rect;
+    let g_pill = find("/grooved-seg/indicator").rect;
+    assert_eq!((g_root[2], g_root[3]), (56.0, 28.0));
+    assert_eq!((g_s1[2], g_s1[3]), (25.0, 24.0));
+    assert!((0..4).all(|i| (g_pill[i] - g_s1[i]).abs() < 0.05), "grooved pill {g_pill:?} vs {g_s1:?}");
+
+    // In icon_only(true), segments with an icon hide text and default their tooltip, while a
+    // segment missing an icon falls back to rendering its text label so it is never blank.
+    assert!(!has("/missing-icon-fallback/segment0/label"));
+    assert_eq!(find("/missing-icon-fallback/segment0").help.as_deref(), Some("Preview"));
+    assert_eq!(find("/missing-icon-fallback/segment1/label").text.as_deref(), Some("Fallback"));
+    assert_eq!(find("/missing-icon-fallback/segment1").help, None);
+
+    // Empty and sanitized inputs build cleanly with finite rects and no out-of-range indicator.
+    assert_eq!(find("/empty-icons").rect[3], 28.0);
+    assert!(!has("/empty-icons/indicator"));
+    let san = find("/sanitized").rect;
+    assert!(san.iter().all(|v| v.is_finite()) && san[2] >= 1.0 && san[3] >= 1.0, "sanitized: {san:?}");
+    assert!(!has("/sanitized/indicator"), "out-of-range selection omits grid indicator");
+}

@@ -9,11 +9,39 @@ use crate::{Kit, State};
 /// How wide the control is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Width {
+    /// Default width: 232 pt for text segments, or compact square segments when
+    /// [`SegmentedControl::icon_only`] is enabled.
+    Default,
+    /// Fixed total width in points.
     Points(f32),
+    /// Fixed width per segment in points (total width includes groove inset and gaps).
+    Segment(f32),
     /// The parent's width.
     Fill,
     /// Equal segments, each as wide as the widest segment needs.
     Fit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ResolvedWidth {
+    Points(f32),
+    Segment(f32),
+    Fill,
+    Fit,
+}
+
+struct Resolved {
+    height: f32,
+    padding_x: f32,
+    radius: f32,
+    inset: f32,
+    gap: f32,
+    icon_size: f32,
+    font: TextStyle,
+}
+
+fn sanitize_dim(points: f32) -> f32 {
+    if points.is_finite() { points.max(1.0) } else { 1.0 }
 }
 
 #[derive(Default)]
@@ -56,6 +84,9 @@ pub struct SegmentedControl {
     labels: Vec<String>,
     selected: Option<usize>,
     width: Width,
+    height: Option<f32>,
+    icon_size: Option<f32>,
+    icon_only: bool,
     states: Vec<State>,
     segments: Vec<Segment>,
     as_tabs: bool,
@@ -68,9 +99,56 @@ impl SegmentedControl {
         SegmentedControl {
             labels: labels.iter().map(|l| l.as_ref().to_owned()).collect(),
             selected,
-            width: Width::Points(232.0),
+            width: Width::Default,
+            height: None,
+            icon_size: None,
+            icon_only: false,
             states: Vec::new(),
             segments: Vec::new(),
+            as_tabs: false,
+            pick: None,
+            label: None,
+        }
+    }
+
+    /// An icon-only segmented control where each `(label, icon)` pair renders only its centred
+    /// `Icon` while using `label` as its accessible name (`El::label`) and default hover tooltip
+    /// (`El::help`).
+    ///
+    /// Unless [`Self::width`], [`Self::segment_size`], or [`Self::fit`] is called, segments size
+    /// as compact squares matching the inner pill height from
+    /// [`Kit::metrics`](crate::Kit::metrics) (`segmented`, 28 pt tall by default, giving two
+    /// 28 × 28 segments in a 56 × 28 pill).
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, SegmentedControl};
+    /// # use rune_theme_opencode::icons;
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// SegmentedControl::icons_only(&[("List", &icons::BULLET_LIST), ("Code", &icons::CODE)], Some(0))
+    ///     .label("View mode")
+    ///     .segment_size(27.0, 28.0)
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn icons_only<S: AsRef<str>>(
+        items: &[(S, &'static Icon)],
+        selected: Option<usize>,
+    ) -> SegmentedControl {
+        let labels = items.iter().map(|(l, _)| l.as_ref().to_owned()).collect();
+        let segments = items
+            .iter()
+            .map(|&(_, ic)| Segment { icon: Some(ic), ..Segment::default() })
+            .collect();
+        SegmentedControl {
+            labels,
+            selected,
+            width: Width::Default,
+            height: None,
+            icon_size: None,
+            icon_only: true,
+            states: Vec::new(),
+            segments,
             as_tabs: false,
             pick: None,
             label: None,
@@ -92,9 +170,64 @@ impl SegmentedControl {
         self.label = Some(l.into());
         self
     }
-    /// Width in points (default 232); `None` fills the parent. The segments share a width in
-    /// points equally. With the kit's [`Kit::segments_fit_labels`] on, when a share would cut a
-    /// label that the width still holds, each segment is as wide as its label needs, plus an equal
+    /// Render only each segment's centred icon visually, keeping each segment's label as its
+    /// accessible name (`El::label`) and default hover tooltip (`El::help`) unless overridden via
+    /// [`Self::help`]. Any segment without an icon falls back to showing its text label so it is
+    /// never blank.
+    ///
+    /// Icon-only segments drop text-label horizontal padding so narrow toolbar footprints (such as
+    /// 27 × 28 segments inside a 54 × 28 pill) centre their icons without overflow. When no width
+    /// is set explicitly and every segment has an icon, segments default to compact squares
+    /// matching the inner pill height.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, SegmentedControl};
+    /// # use rune_theme_opencode::icons;
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// SegmentedControl::new(&["List", "Code"], Some(0))
+    ///     .icons(&[Some(&icons::BULLET_LIST), Some(&icons::CODE)])
+    ///     .icon_only(true)
+    ///     .width(Some(54.0))
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn icon_only(mut self, on: bool) -> Self {
+        self.icon_only = on;
+        self
+    }
+    /// Explicit per-segment width and control height in points (each clamped to at least `1.0`),
+    /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `segmented.height` while preserving its
+    /// corner radius, groove `inset`, and `gap`.
+    ///
+    /// Total control width is `n * width + 2 * inset + (n - 1) * gap`, so two `segment_size(27.0,
+    /// 28.0)` segments with default zero inset/gap produce an exact 54 × 28 pt pill with 27 × 28
+    /// pt segments.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, SegmentedControl};
+    /// # use rune_theme_opencode::icons;
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// SegmentedControl::icons_only(&[("List", &icons::BULLET_LIST), ("Code", &icons::CODE)], Some(0))
+    ///     .segment_size(27.0, 28.0)
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn segment_size(mut self, width: f32, height: f32) -> Self {
+        self.width = Width::Segment(sanitize_dim(width));
+        self.height = Some(sanitize_dim(height));
+        self
+    }
+    /// Explicit glyph size in points for segment icons (default 14, clamped to at least `1.0`).
+    pub fn icon_size(mut self, points: f32) -> Self {
+        self.icon_size = Some(sanitize_dim(points));
+        self
+    }
+    /// Width in points (default 232 for text segments, or compact squares for
+    /// [`Self::icon_only`]); `None` fills the parent. The segments share a width in points
+    /// equally. With the kit's [`Kit::segments_fit_labels`] on, when a share would cut a label
+    /// that the width still holds, each segment is as wide as its label needs, plus an equal
     /// share of what is left (a long translation beside short ones). Whether the labels read whole
     /// is [`Self::labels_fit`].
     pub fn width(mut self, w: Option<f32>) -> Self {
@@ -286,57 +419,99 @@ impl SegmentedControl {
         self
     }
 
+    /// Resolves effective control metrics from [`Kit::metrics`](crate::Kit::metrics),
+    /// [`Self::segment_size`], and [`Self::icon_size`].
+    fn resolve(&self, k: &Kit) -> Resolved {
+        let m = k.segmented_metrics();
+        let height = self.height.unwrap_or(m.height);
+        let icon_size = self.icon_size.unwrap_or(14.0);
+        let inset = m.inset.min(height / 2.0);
+        Resolved { height, padding_x: m.padding_x, radius: m.radius, inset, gap: m.gap, icon_size, font: label_font(k) }
+    }
+
+    fn has_icon(&self, i: usize) -> bool {
+        self.segments.get(i).is_some_and(|s| s.icon.is_some())
+    }
+
+    fn resolve_width(&self, r: &Resolved) -> ResolvedWidth {
+        let inner_h = (r.height - 2.0 * r.inset).max(0.0);
+        match self.width {
+            Width::Default if self.icon_only => {
+                let has_text_fallback = self.labels.iter().enumerate().any(|(i, l)| !self.has_icon(i) && !l.is_empty());
+                if has_text_fallback || self.segments.iter().any(|s| s.trailing.is_some()) {
+                    ResolvedWidth::Fit
+                } else {
+                    ResolvedWidth::Segment(inner_h)
+                }
+            }
+            Width::Default => ResolvedWidth::Points(232.0),
+            Width::Points(w) => ResolvedWidth::Points(w),
+            Width::Segment(w) => ResolvedWidth::Segment(w),
+            Width::Fill => ResolvedWidth::Fill,
+            Width::Fit => ResolvedWidth::Fit,
+        }
+    }
+
     /// Whether every label reads whole at this width, in equal or label-sized segments
     /// ([`Self::width`]); when not, the labels are cut short with an ellipsis, so a caller can
-    /// show icons instead ([`Self::icon`], [`Self::help`]). Always true for [`Self::fit`], for
-    /// a width that fills the parent, and when a segment has a trailing element (its width isn't
-    /// known before layout).
+    /// show icons instead ([`Self::icon`], [`Self::icon_only`], [`Self::help`]). Always true when
+    /// every label is hidden in [`Self::icon_only`] mode, for [`Self::fit`], for a width that
+    /// fills the parent, and when a segment has a trailing element (its width isn't known before
+    /// layout).
     pub fn labels_fit(&self, k: &Kit) -> bool {
-        match self.width {
-            Width::Points(w) => self.needs(k).is_none_or(|need| {
-                let room = self.room(k, w);
-                if k.segments_fit_labels {
+        if self.icon_only && self.labels.iter().enumerate().all(|(i, l)| l.is_empty() || self.has_icon(i)) {
+            return true;
+        }
+        let r = self.resolve(k);
+        match self.resolve_width(&r) {
+            ResolvedWidth::Points(w) => self.needs(&r).is_none_or(|need| {
+                let room = self.room(&r, w);
+                if k.segments_fit_labels && !self.icon_only {
                     need.iter().sum::<f32>() <= room + 0.01
                 } else {
                     let share = room / self.labels.len().max(1) as f32;
                     need.iter().all(|&x| x <= share + 0.01)
                 }
             }),
-            Width::Fill | Width::Fit => true,
+            ResolvedWidth::Segment(seg_w) => {
+                self.needs(&r).is_none_or(|need| need.iter().all(|&x| x <= seg_w + 0.01))
+            }
+            ResolvedWidth::Fill | ResolvedWidth::Fit => true,
         }
     }
 
     /// The room a width in points leaves the segments, inside the groove and between the gaps.
-    fn room(&self, k: &Kit, w: f32) -> f32 {
-        let m = k.segmented_metrics();
-        (w - 2.0 * m.inset - m.gap * (self.labels.len().max(1) - 1) as f32).max(0.0)
+    fn room(&self, r: &Resolved, w: f32) -> f32 {
+        (w - 2.0 * r.inset - r.gap * (self.labels.len().max(1) - 1) as f32).max(0.0)
     }
 
     /// The width each segment needs for its icon and label, or `None` when one has a trailing
     /// element (its width is unknown until layout).
-    fn needs(&self, k: &Kit) -> Option<Vec<f32>> {
+    fn needs(&self, r: &Resolved) -> Option<Vec<f32>> {
         if self.segments.iter().any(|s| s.trailing.is_some()) {
             return None;
         }
-        let m = k.segmented_metrics();
-        let font = label_font(k);
         Some(self.labels.iter().enumerate().map(|(i, l)| {
-            let glyph = self.segments.get(i).is_some_and(|s| s.icon.is_some());
-            let label = if l.is_empty() { 0.0 } else { rune::text::measure(l, &[], font, None).0 };
-            2.0 * m.padding_x + if glyph { 14.0 } else { 0.0 } + if glyph && !l.is_empty() { 6.0 } else { 0.0 } + label
+            let glyph = self.has_icon(i);
+            if self.icon_only && glyph {
+                r.icon_size
+            } else {
+                let label = if l.is_empty() { 0.0 } else { rune::text::measure(l, &[], r.font, None).0 };
+                2.0 * r.padding_x + if glyph { r.icon_size } else { 0.0 } + if glyph && !l.is_empty() { 6.0 } else { 0.0 } + label
+            }
         }).collect())
     }
 
     /// Label-sized segments for a width in points, when the kit sizes them so
     /// ([`Kit::segments_fit_labels`]), an equal share would cut a label and the labels together
     /// still fit; `None` for equal segments.
-    fn sized(&self, k: &Kit, w: f32) -> Option<Vec<f32>> {
-        if !k.segments_fit_labels {
+    fn sized(&self, k: &Kit, r: &Resolved, w: f32) -> Option<Vec<f32>> {
+        if !k.segments_fit_labels || self.icon_only {
             return None;
         }
-        let room = self.room(k, w);
+        let room = self.room(r, w);
         let n = self.labels.len().max(1) as f32;
-        let need = self.needs(k)?;
+        let need = self.needs(r)?;
         let total: f32 = need.iter().sum();
         if need.iter().all(|&x| x <= room / n) || total > room + 0.01 {
             return None;
@@ -345,18 +520,20 @@ impl SegmentedControl {
     }
 
     pub fn build(self, k: &Kit) -> El {
-        let sized = match self.width {
-            Width::Points(w) => self.sized(k, w),
+        let r = self.resolve(k);
+        let rw = self.resolve_width(&r);
+        let sized = match rw {
+            ResolvedWidth::Points(w) => self.sized(k, &r, w),
             _ => None,
         };
         let c = &k.c;
-        let m = k.segmented_metrics();
-        let (height, radius, padding_x) = (m.height, m.radius, m.padding_x);
-        // Segments and the pill sit inside the groove `m.inset` leaves around them.
-        let (inset, gap) = (m.inset, m.gap);
-        let (inner_h, inner_r) = (height - 2.0 * inset, (radius - inset).max(0.0));
-        let n = self.labels.len().max(1);
-        let font = label_font(k);
+        let (height, radius) = (r.height, r.radius);
+        // Segments and the pill sit inside the groove `r.inset` leaves around them.
+        let (inset, gap) = (r.inset, r.gap);
+        let (inner_h, inner_r) = ((height - 2.0 * inset).max(0.0), (radius - inset).max(0.0));
+        let count = self.labels.len();
+        let n = count.max(1);
+        let font = r.font;
         let mut root = row()
             .role(if self.as_tabs { "tablist" } else { "radiogroup" })
             .focus_group()
@@ -377,10 +554,23 @@ impl SegmentedControl {
         if let Some(l) = self.label {
             root = root.label(l);
         }
-        root = match self.width {
-            Width::Points(w) => root.w(w),
-            Width::Fill => root.w_full(),
-            Width::Fit => root.equal_columns(n),
+        // Keep the existing flex-row + absolute-indicator path for non-icon-only fixed-point
+        // controls so default `SegmentedControl::new` behaviour stays unchanged.
+        let uses_grid = matches!(rw, ResolvedWidth::Fit | ResolvedWidth::Segment(_))
+            || (matches!(rw, ResolvedWidth::Points(_)) && self.icon_only);
+        root = match rw {
+            ResolvedWidth::Points(w) if uses_grid => root.w(w).equal_columns(n),
+            ResolvedWidth::Points(w) => root.w(w),
+            ResolvedWidth::Segment(seg_w) => {
+                let total_w = if count == 0 {
+                    2.0 * inset
+                } else {
+                    count as f32 * seg_w + 2.0 * inset + (count - 1) as f32 * gap
+                };
+                root.w(total_w).equal_columns(n)
+            }
+            ResolvedWidth::Fill => root.w_full(),
+            ResolvedWidth::Fit => root.equal_columns(n),
         };
         let indicator = || {
             el().key("indicator")
@@ -391,8 +581,8 @@ impl SegmentedControl {
                 .token_motion(k.motion.control)
                 .a11y_hidden()
         };
-        match (self.selected, self.width) {
-            (Some(sel), Width::Points(w)) => {
+        match (self.selected, rw) {
+            (Some(sel), ResolvedWidth::Points(w)) if !uses_grid => {
                 let (x, seg) = match &sized {
                     Some(ws) if sel < ws.len() => (inset + ws[..sel].iter().sum::<f32>() + gap * sel as f32, ws[sel]),
                     _ => {
@@ -403,7 +593,9 @@ impl SegmentedControl {
                 root = root.child(indicator().w(seg).absolute(x, inset));
             }
             // The indicator shares the selected segment's cell and slides between cells.
-            (Some(sel), Width::Fit) => root = root.child(indicator().grid_cell(sel)),
+            (Some(sel), _) if uses_grid && sel < count => {
+                root = root.child(indicator().grid_cell(sel));
+            }
             _ => {}
         }
         let seg_role = if self.as_tabs { "tab" } else { "radio" };
@@ -417,11 +609,31 @@ impl SegmentedControl {
             // leaves (the runtime's default hover motion); the selected one already reads raised.
             let hovers = st == State::Rest && !on && self.pick.is_some();
             let has_label = !l.trim().is_empty();
+            // Hide text only when the segment actually has an icon, so icon_only(true) never
+            // produces blank segments if an icon is missing.
+            let hide_label = self.icon_only && extra.icon.is_some();
             let help_text = extra.help.as_deref().filter(|h| !h.is_empty());
+            // In icon-only mode, each item's label doubles as its default hover tooltip unless
+            // the caller explicitly set `.help(i, ...)` (including `""` to suppress it).
+            let effective_help = if hide_label && extra.help.is_none() && has_label {
+                Some(l.as_str())
+            } else {
+                help_text
+            };
             let shortcut_raw = extra.shortcut.as_deref().filter(|s| !s.trim().is_empty());
-            let tip = compose_help(help_text, has_label.then_some(l.as_str()), shortcut_raw);
+            let tip = compose_help(effective_help, has_label.then_some(l.as_str()), shortcut_raw);
             let a11y_name = if has_label { Some(l.as_str()) } else { help_text };
             let formatted_shortcut = shortcut_raw.map(format_shortcut).filter(|s| !s.is_empty());
+            let seg_pad_x = if hide_label {
+                match rw {
+                    ResolvedWidth::Fit if extra.trailing.is_some() => {
+                        ((inner_h - r.icon_size) * 0.5).max(4.0)
+                    }
+                    _ => 0.0,
+                }
+            } else {
+                r.padding_x
+            };
 
             let mut seg = row()
                 .key(format!("segment{i}"))
@@ -432,13 +644,15 @@ impl SegmentedControl {
                 .position_in_set(i + 1, n)
                 .shrink()
                 .h(inner_h)
-                .px(padding_x)
+                .px(seg_pad_x)
                 .gap(6.0)
                 .center()
                 .radius(inner_r);
-            seg = match &sized {
-                Some(ws) => seg.w(ws[i]),
-                None => seg.grow(1.0),
+            seg = match (&sized, rw) {
+                (Some(ws), _) => seg.w(ws[i]),
+                (None, ResolvedWidth::Segment(seg_w)) => seg.w(seg_w),
+                (None, ResolvedWidth::Fit) if hide_label => seg.min_w(inner_h).grow(1.0),
+                _ => seg.grow(1.0),
             };
             if let Some(name) = a11y_name {
                 seg = seg.label(name);
@@ -448,7 +662,7 @@ impl SegmentedControl {
             }
             if let Some(desc) = extra.description {
                 seg = seg.description(desc);
-            } else if let Some(h) = help_text {
+            } else if let Some(h) = effective_help {
                 if has_label && h.trim() != l.trim() {
                     seg = seg.description(h);
                 } else {
@@ -467,13 +681,13 @@ impl SegmentedControl {
                 seg = seg.controls(ctrl);
             }
             if let Some(ic) = extra.icon {
-                let mut glyph = icon(ic, 14.0).key("icon").color(ink).a11y_hidden();
+                let mut glyph = icon(ic, r.icon_size).key("icon").color(ink).a11y_hidden();
                 if hovers {
                     glyph = glyph.group_color(c.text_base);
                 }
                 seg = seg.child(glyph);
             }
-            if !l.is_empty() {
+            if !hide_label && !l.is_empty() {
                 let mut label = text(l).key("label").font(font).color(ink).truncate().a11y_hidden();
                 if hovers {
                     label = label.group_color(c.text_base);
@@ -484,10 +698,10 @@ impl SegmentedControl {
                 seg = seg.child(trailing);
             }
             let mut seg = k.focus_ring_state(seg, 2.0, -2.0, st == State::Focus);
-            if self.width == Width::Fit {
+            if uses_grid {
                 seg = seg.grid_cell(i);
             }
-            if self.width == Width::Fill && on {
+            if rw == ResolvedWidth::Fill && on {
                 seg = seg.fill(c.bg_base).box_shadow(rune::Shadow {
                     spread: 0.5,
                     color: c.border_strong,
