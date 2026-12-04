@@ -66,9 +66,9 @@ pub(crate) enum FocusEvent {
     Pointed,
     /// A press on content that takes no focus: Tab goes on from there.
     StartAt(String),
-    /// `Tx::blur` or a modal returning focus to nowhere: focus was dropped explicitly, so nothing
-    /// hands the keyboard on when the element it left goes too, unlike Escape or a press that
-    /// blurred a non-modal field.
+    /// `Tx::blur`, `Cx::no_focus_rescue`, or a modal returning focus to nowhere: focus was
+    /// dropped without rescue, so nothing hands the keyboard on when the element it left goes
+    /// too, unlike Escape or a press that blurred a non-modal field under default focus rescue.
     Dropped,
     /// A commit settled with no press held, or `Tx::blur`: a blur it carried is final.
     Settled,

@@ -389,6 +389,9 @@ fn count_ancestor_walks<R>(f: impl FnOnce() -> R) -> (R, usize) {
 mod disabled_request_tests;
 
 #[cfg(test)]
+mod no_rescue_tests;
+
+#[cfg(test)]
 mod ring_tests;
 
 #[cfg(test)]

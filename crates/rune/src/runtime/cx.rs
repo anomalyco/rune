@@ -38,6 +38,8 @@ pub(crate) struct ViewDefaults {
     pub(crate) focus_into_popovers: bool,
     /// [`Cx::option_tab`].
     pub(crate) option_tab: bool,
+    /// [`Cx::no_focus_rescue`].
+    pub(crate) no_focus_rescue: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -213,6 +215,7 @@ impl CxCore {
     pub(crate) fn tab_into_view(&mut self) { self.defaults.tab_into_view = true; }
     pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
     pub(crate) fn option_tab(&mut self) { self.defaults.option_tab = true; }
+    pub(crate) fn no_focus_rescue(&mut self) { self.defaults.no_focus_rescue = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -431,6 +434,38 @@ impl<S> Cx<S> {
     /// window switcher either way. Set it on every run of the view.
     #[inline(always)]
     pub fn option_tab(&mut self) { self.core.option_tab(); }
+    /// End keyboard focus when the element holding it leaves the tree or can no longer hold focus
+    /// (removed, disabled, hidden or inert), instead of rescuing focus onto a surviving neighbour.
+    /// Useful for canvas- or viewport-centred windows whose unfocused `on_key` owns the keyboard
+    /// while no control has focus. Also suppresses the hand-off from a text field blurred by
+    /// Escape when that field later leaves.
+    ///
+    /// Closing a modal still returns focus to what held it before the modal opened, explicit
+    /// [`El::focus_return`](crate::El::focus_return) still returns focus to its live trigger, and
+    /// Tab, [`Tx::focus`](crate::Tx::focus) and pointer clicks behave as before. Off by default.
+    /// Set it on every run of the view.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, col, el};
+    ///
+    /// struct App { panel: bool }
+    /// fn button(key: &str) -> El {
+    ///     el().key(key).size(80.0, 30.0).role("button").focusable(true)
+    /// }
+    /// fn view(s: &App, cx: &mut Cx<App>) -> El {
+    ///     cx.no_focus_rescue();
+    ///     col().children(s.panel.then(|| button("apply"))).child(button("status"))
+    /// }
+    /// let mut rt = Runtime::new(App { panel: true }, view, (120.0, 80.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.focus("apply", true));
+    /// rt.frame(0.0);
+    /// rt.update(|s, tx| { tx.instant(); s.panel = false; });
+    /// rt.frame(0.0);
+    /// assert!(!rt.has_focus());
+    /// ```
+    #[inline(always)]
+    pub fn no_focus_rescue(&mut self) { self.core.no_focus_rescue(); }
     /// Safe-area insets in logical points, in `[top, right, bottom, left]` order: the host
     /// override from [`Runtime::set_safe_area`](crate::Runtime::set_safe_area), else browser
     /// insets on the web, else `[0.0; 4]`. Apply these inside a full-canvas root so backgrounds
