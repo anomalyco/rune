@@ -1,7 +1,9 @@
-//! macOS login-item backend via `SMAppService.mainAppService` (`ServiceManagement.framework`,
-//! macOS 13+).
+//! macOS login-item backend via `SMAppService.mainAppService` and
+//! `SMAppService.agentServiceWithPlistName:` (`ServiceManagement.framework`, macOS 13+).
 
-use super::{LoginItemError, LoginItemStatus};
+use std::path::{Path, PathBuf};
+
+use super::{LoginItemError, LoginItemOptions, LoginItemStatus};
 
 /// `SMAppServiceStatusNotRegistered`.
 pub(super) const SM_STATUS_NOT_REGISTERED: isize = 0;
@@ -14,6 +16,49 @@ pub(super) const SM_STATUS_NOT_FOUND: isize = 3;
 
 /// `EPERM` / `kSMErrorLaunchDeniedByUser` error code reported by `SMAppService`.
 pub(super) const SM_ERROR_OPERATION_NOT_PERMITTED: isize = 1;
+
+/// Relative path inside a macOS `.app` bundle where `SMAppService.agentServiceWithPlistName:`
+/// expects LaunchAgent property list files to live.
+pub(super) const LAUNCH_AGENTS_REL_DIR: &str = "Contents/Library/LaunchAgents";
+
+/// Which `SMAppService` entry a macOS login-item operation targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MacosServiceTarget<'a> {
+    /// `SMAppService.mainAppService` for the running `.app` bundle.
+    MainApp,
+    /// `SMAppService.agentServiceWithPlistName:` for `Contents/Library/LaunchAgents/<plist>`.
+    AgentPlist(&'a str),
+}
+
+impl<'a> MacosServiceTarget<'a> {
+    pub(super) fn from_options(options: &'a LoginItemOptions) -> Self {
+        match options.macos_agent_plist_name() {
+            Some(plist) => Self::AgentPlist(plist),
+            None => Self::MainApp,
+        }
+    }
+}
+
+/// Returns the expected bundle path for a macOS LaunchAgent property list:
+/// `<bundle>/Contents/Library/LaunchAgents/<plist_name>`.
+pub(super) fn agent_plist_path(bundle_path: &Path, plist_name: &str) -> PathBuf {
+    bundle_path
+        .join("Contents")
+        .join("Library")
+        .join("LaunchAgents")
+        .join(plist_name)
+}
+
+/// Resolves the running `.app` bundle path when `NSBundle.mainBundle` reports both a non-empty
+/// bundle identifier and a `.app` bundle path.
+pub(super) fn app_bundle_path(bundle_id: Option<&str>, bundle_path: Option<&str>) -> Option<PathBuf> {
+    let id = bundle_id?;
+    let path = bundle_path?;
+    if id.is_empty() || !path.ends_with(".app") {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
 
 /// Maps an `SMAppServiceStatus` raw `NSInteger` value into [`LoginItemStatus`].
 pub(super) fn map_sm_status(raw: isize) -> LoginItemStatus {
@@ -59,126 +104,246 @@ pub(super) fn classify_unregister_error(
     Err(LoginItemError::Failed(description))
 }
 
+/// Error payload extracted from an `NSError` returned by `SMAppService`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SmError {
+    pub(super) code: isize,
+    pub(super) description: String,
+}
+
+/// Seam separating macOS `SMAppService` dispatch logic from live Objective-C calls so target
+/// selection, missing-plist errors, and status/error mapping are unit-tested on all platforms.
+pub(super) trait SmBackend {
+    type Service;
+
+    fn supports_target(&self, target: MacosServiceTarget<'_>) -> bool;
+    fn main_bundle_path(&self) -> Option<PathBuf>;
+    fn plist_exists(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+    fn open_service(&self, target: MacosServiceTarget<'_>) -> Option<Self::Service>;
+    fn service_status(&self, service: &Self::Service) -> LoginItemStatus;
+    fn register(&self, service: &Self::Service) -> Result<(), SmError>;
+    fn unregister(&self, service: &Self::Service) -> Result<(), SmError>;
+}
+
+fn missing_plist_error(plist_name: &str) -> LoginItemError {
+    LoginItemError::Failed(format!(
+        "bundled macOS LaunchAgent plist \"{plist_name}\" was not found at {LAUNCH_AGENTS_REL_DIR}/{plist_name}"
+    ))
+}
+
+fn nil_service_error(target: MacosServiceTarget<'_>) -> LoginItemError {
+    match target {
+        MacosServiceTarget::MainApp => {
+            LoginItemError::Failed("SMAppService.mainAppService returned nil".into())
+        }
+        MacosServiceTarget::AgentPlist(plist_name) => LoginItemError::Failed(format!(
+            "SMAppService.agentServiceWithPlistName: returned nil for \"{plist_name}\""
+        )),
+    }
+}
+
+pub(super) fn dispatch_status<B: SmBackend>(
+    backend: &B,
+    options: &LoginItemOptions,
+) -> LoginItemStatus {
+    let target = MacosServiceTarget::from_options(options);
+    if !backend.supports_target(target) {
+        return LoginItemStatus::Unsupported;
+    }
+    let Some(bundle_path) = backend.main_bundle_path() else {
+        return LoginItemStatus::NotFound;
+    };
+    if let MacosServiceTarget::AgentPlist(plist_name) = target
+        && !backend.plist_exists(&agent_plist_path(&bundle_path, plist_name))
+    {
+        return LoginItemStatus::NotFound;
+    }
+    let Some(service) = backend.open_service(target) else {
+        return LoginItemStatus::NotFound;
+    };
+    backend.service_status(&service)
+}
+
+pub(super) fn dispatch_enable<B: SmBackend>(
+    backend: &B,
+    options: &LoginItemOptions,
+) -> Result<LoginItemStatus, LoginItemError> {
+    let target = MacosServiceTarget::from_options(options);
+    if !backend.supports_target(target) {
+        return Err(LoginItemError::Unsupported("login items require macOS 13 or later".into()));
+    }
+    let Some(bundle_path) = backend.main_bundle_path() else {
+        return Err(LoginItemError::Unsupported(
+            "the app isn't running from an .app bundle with a bundle identifier".into(),
+        ));
+    };
+    if let MacosServiceTarget::AgentPlist(plist_name) = target
+        && !backend.plist_exists(&agent_plist_path(&bundle_path, plist_name))
+    {
+        return Err(missing_plist_error(plist_name));
+    }
+    let Some(service) = backend.open_service(target) else {
+        return Err(nil_service_error(target));
+    };
+    let res = backend.register(&service);
+    let after = backend.service_status(&service);
+    match res {
+        Ok(()) => Ok(after),
+        Err(err) => classify_register_error(after, err.code, err.description),
+    }
+}
+
+pub(super) fn dispatch_disable<B: SmBackend>(
+    backend: &B,
+    options: &LoginItemOptions,
+) -> Result<LoginItemStatus, LoginItemError> {
+    let target = MacosServiceTarget::from_options(options);
+    if !backend.supports_target(target) {
+        return Err(LoginItemError::Unsupported("login items require macOS 13 or later".into()));
+    }
+    let Some(bundle_path) = backend.main_bundle_path() else {
+        return Err(LoginItemError::Unsupported(
+            "the app isn't running from an .app bundle with a bundle identifier".into(),
+        ));
+    };
+    if let MacosServiceTarget::AgentPlist(plist_name) = target
+        && !backend.plist_exists(&agent_plist_path(&bundle_path, plist_name))
+    {
+        return Err(missing_plist_error(plist_name));
+    }
+    let Some(service) = backend.open_service(target) else {
+        return Err(nil_service_error(target));
+    };
+    let res = backend.unregister(&service);
+    let after = backend.service_status(&service);
+    match res {
+        Ok(()) => Ok(after),
+        Err(err) => classify_unregister_error(after, err.description),
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(super) mod live {
+    use std::path::PathBuf;
+
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{msg_send, sel};
     use objc2_foundation::{NSError, NSString};
 
-    use super::{classify_register_error, classify_unregister_error, map_sm_status};
+    use super::{
+        MacosServiceTarget, SmBackend, SmError, app_bundle_path, dispatch_disable,
+        dispatch_enable, dispatch_status, map_sm_status,
+    };
     use crate::login_item::{LoginItemError, LoginItemOptions, LoginItemStatus};
 
     #[link(name = "ServiceManagement", kind = "framework")]
     unsafe extern "C" {}
 
-    fn is_bundled() -> bool {
-        // SAFETY: `NSBundle.mainBundle`, `bundleIdentifier`, and `bundlePath` are thread-safe
-        // Foundation getters; callers invoke this inside an `autoreleasepool`.
-        unsafe {
-            let Some(ns_bundle) = AnyClass::get(c"NSBundle") else { return false };
-            let bundle: *mut AnyObject = msg_send![ns_bundle, mainBundle];
-            if bundle.is_null() {
+    struct LiveSmBackend;
+
+    impl SmBackend for LiveSmBackend {
+        type Service = Retained<AnyObject>;
+
+        fn supports_target(&self, target: MacosServiceTarget<'_>) -> bool {
+            let Some(cls) = AnyClass::get(c"SMAppService") else {
                 return false;
-            }
-            let id: Option<Retained<NSString>> = msg_send![bundle, bundleIdentifier];
-            let path: Option<Retained<NSString>> = msg_send![bundle, bundlePath];
-            id.is_some() && path.is_some_and(|p| p.to_string().ends_with(".app"))
-        }
-    }
-
-    fn main_app_service() -> Option<*mut AnyObject> {
-        let cls = AnyClass::get(c"SMAppService")?;
-        // SAFETY: `cls` is the `SMAppService` class object from `ServiceManagement.framework`;
-        // `respondsToSelector:` guards the macOS 13+ `mainAppService` class getter before calling
-        // it inside the caller's `autoreleasepool`.
-        unsafe {
-            let responds: Bool = msg_send![cls, respondsToSelector: sel!(mainAppService)];
-            if !responds.as_bool() {
-                return None;
-            }
-            let service: *mut AnyObject = msg_send![cls, mainAppService];
-            (!service.is_null()).then_some(service)
-        }
-    }
-
-    fn read_status(service: *mut AnyObject) -> LoginItemStatus {
-        // SAFETY: `service` is a non-null `SMAppService` instance obtained from
-        // `+[SMAppService mainAppService]`; `status` returns `SMAppServiceStatus` (`NSInteger`).
-        let raw: isize = unsafe { msg_send![service, status] };
-        map_sm_status(raw)
-    }
-
-    pub(in super::super) fn status(_options: &LoginItemOptions) -> LoginItemStatus {
-        autoreleasepool(|_| {
-            let Some(service) = main_app_service() else {
-                return LoginItemStatus::Unsupported;
             };
-            if !is_bundled() {
-                return LoginItemStatus::NotFound;
-            }
-            read_status(service)
-        })
-    }
-
-    pub(in super::super) fn enable(
-        _options: &LoginItemOptions,
-    ) -> Result<LoginItemStatus, LoginItemError> {
-        autoreleasepool(|_| {
-            let Some(service) = main_app_service() else {
-                return Err(LoginItemError::Unsupported(
-                    "login items require macOS 13 or later".into(),
-                ));
+            let selector = match target {
+                MacosServiceTarget::MainApp => sel!(mainAppService),
+                MacosServiceTarget::AgentPlist(_) => sel!(agentServiceWithPlistName:),
             };
-            if !is_bundled() {
-                return Err(LoginItemError::Unsupported(
-                    "the app isn't running from an .app bundle with a bundle identifier".into(),
-                ));
+            // SAFETY: `cls` is the `SMAppService` class object from `ServiceManagement.framework`;
+            // `respondsToSelector:` is a standard `NSObject` class method invoked inside the
+            // caller's `autoreleasepool`.
+            let responds: Bool = unsafe { msg_send![cls, respondsToSelector: selector] };
+            responds.as_bool()
+        }
+
+        fn main_bundle_path(&self) -> Option<PathBuf> {
+            // SAFETY: `NSBundle.mainBundle`, `bundleIdentifier`, and `bundlePath` are thread-safe
+            // Foundation getters; callers invoke this inside an `autoreleasepool`.
+            unsafe {
+                let ns_bundle = AnyClass::get(c"NSBundle")?;
+                let bundle: *mut AnyObject = msg_send![ns_bundle, mainBundle];
+                if bundle.is_null() {
+                    return None;
+                }
+                let id: Option<Retained<NSString>> = msg_send![bundle, bundleIdentifier];
+                let path: Option<Retained<NSString>> = msg_send![bundle, bundlePath];
+                let id_str = id.map(|s| s.to_string());
+                let path_str = path.map(|s| s.to_string());
+                app_bundle_path(id_str.as_deref(), path_str.as_deref())
             }
-            // SAFETY: `service` is the non-null `SMAppService.mainAppService` singleton;
+        }
+
+        fn open_service(&self, target: MacosServiceTarget<'_>) -> Option<Self::Service> {
+            let cls = AnyClass::get(c"SMAppService")?;
+            match target {
+                MacosServiceTarget::MainApp => {
+                    // SAFETY: `supports_target` already checked `+[SMAppService mainAppService]`;
+                    // callers run inside an `autoreleasepool` and `objc2` retains a non-nil result.
+                    unsafe { msg_send![cls, mainAppService] }
+                }
+                MacosServiceTarget::AgentPlist(plist_name) => {
+                    let ns_name = NSString::from_str(plist_name);
+                    // SAFETY: `supports_target` already checked
+                    // `+[SMAppService agentServiceWithPlistName:]`; `&*ns_name` is a valid
+                    // `NSString` for the call inside the caller's `autoreleasepool`, and `objc2`
+                    // retains a non-nil `SMAppService` result.
+                    unsafe { msg_send![cls, agentServiceWithPlistName: &*ns_name] }
+                }
+            }
+        }
+
+        fn service_status(&self, service: &Self::Service) -> LoginItemStatus {
+            // SAFETY: `service` is a valid retained `SMAppService` instance; `status` returns
+            // `SMAppServiceStatus` (`NSInteger`).
+            let raw: isize = unsafe { msg_send![&**service, status] };
+            map_sm_status(raw)
+        }
+
+        fn register(&self, service: &Self::Service) -> Result<(), SmError> {
+            // SAFETY: `service` is a valid retained `SMAppService` instance;
             // `registerAndReturnError:` returns `BOOL` and writes an autoreleased `NSError*` on
             // failure, which `objc2` translates into `Result<(), Retained<NSError>>`.
             let res: Result<(), Retained<NSError>> =
-                unsafe { msg_send![service, registerAndReturnError: _] };
-            let after = read_status(service);
-            match res {
-                Ok(()) => Ok(after),
-                Err(err) => classify_register_error(
-                    after,
-                    err.code(),
-                    err.localizedDescription().to_string(),
-                ),
-            }
-        })
-    }
+                unsafe { msg_send![&**service, registerAndReturnError: _] };
+            res.map_err(|err| SmError {
+                code: err.code(),
+                description: err.localizedDescription().to_string(),
+            })
+        }
 
-    pub(in super::super) fn disable(
-        _options: &LoginItemOptions,
-    ) -> Result<LoginItemStatus, LoginItemError> {
-        autoreleasepool(|_| {
-            let Some(service) = main_app_service() else {
-                return Err(LoginItemError::Unsupported(
-                    "login items require macOS 13 or later".into(),
-                ));
-            };
-            if !is_bundled() {
-                return Err(LoginItemError::Unsupported(
-                    "the app isn't running from an .app bundle with a bundle identifier".into(),
-                ));
-            }
-            // SAFETY: `service` is the non-null `SMAppService.mainAppService` singleton;
+        fn unregister(&self, service: &Self::Service) -> Result<(), SmError> {
+            // SAFETY: `service` is a valid retained `SMAppService` instance;
             // `unregisterAndReturnError:` returns `BOOL` and writes an autoreleased `NSError*`
             // on failure, which `objc2` translates into `Result<(), Retained<NSError>>`.
             let res: Result<(), Retained<NSError>> =
-                unsafe { msg_send![service, unregisterAndReturnError: _] };
-            let after = read_status(service);
-            match res {
-                Ok(()) => Ok(after),
-                Err(err) => {
-                    classify_unregister_error(after, err.localizedDescription().to_string())
-                }
-            }
-        })
+                unsafe { msg_send![&**service, unregisterAndReturnError: _] };
+            res.map_err(|err| SmError {
+                code: err.code(),
+                description: err.localizedDescription().to_string(),
+            })
+        }
+    }
+
+    pub(in super::super) fn status(options: &LoginItemOptions) -> LoginItemStatus {
+        autoreleasepool(|_| dispatch_status(&LiveSmBackend, options))
+    }
+
+    pub(in super::super) fn enable(
+        options: &LoginItemOptions,
+    ) -> Result<LoginItemStatus, LoginItemError> {
+        autoreleasepool(|_| dispatch_enable(&LiveSmBackend, options))
+    }
+
+    pub(in super::super) fn disable(
+        options: &LoginItemOptions,
+    ) -> Result<LoginItemStatus, LoginItemError> {
+        autoreleasepool(|_| dispatch_disable(&LiveSmBackend, options))
     }
 }
