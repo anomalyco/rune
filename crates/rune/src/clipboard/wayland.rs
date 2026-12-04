@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 mod wire;
 
+use super::native::SelectionOwnership;
 use super::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_TEXT_UTF8, SelectionKind, assemble_offered_content,
     decode_primary_text,
@@ -30,6 +31,7 @@ struct Worker {
     tx: mpsc::Sender<Cmd>,
     wake: Arc<StopSignal>,
     done: DoneFlag,
+    ownership: Arc<SelectionOwnership>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -49,18 +51,33 @@ impl DataControlBoard {
         rx.recv_timeout(READ_TIMEOUT).ok()
     }
 
-    pub(super) fn open() -> Option<Self> {
-        std::env::var_os("WAYLAND_DISPLAY")?;
+    fn open_with<F>(connect: F) -> Option<Self>
+    where
+        F: FnOnce(
+                Arc<SelectionOwnership>,
+                Arc<StopSignal>,
+            ) -> Option<(
+                wayland_client::Connection,
+                wayland_client::globals::GlobalList,
+                wayland_client::EventQueue<wire::WlState>,
+                wire::WlState,
+            )> + Send
+            + 'static,
+    {
         let wake = Arc::new(StopSignal::new()?);
+        let ownership = Arc::new(SelectionOwnership::default());
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (done_wait, done_signal) = DoneFlag::new();
         let wake_bg = Arc::clone(&wake);
+        let ownership_bg = Arc::clone(&ownership);
         let thread = std::thread::Builder::new()
             .name("rune-wl-clip".into())
             .spawn(move || {
                 let _signal = SignalOnDrop(done_signal);
-                let Some((conn, globals, queue, state)) = connect_data_control() else {
+                let Some((conn, globals, queue, state)) =
+                    connect(ownership_bg, Arc::clone(&wake_bg))
+                else {
                     ready_tx.send(false).ok();
                     return;
                 };
@@ -72,7 +89,19 @@ impl DataControlBoard {
             let _ = join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
             return None;
         }
-        Some(Self { worker: Some(Worker { tx, wake, done: done_wait, thread: Some(thread) }) })
+        Some(Self {
+            worker: Some(Worker { tx, wake, done: done_wait, ownership, thread: Some(thread) }),
+        })
+    }
+
+    pub(super) fn open() -> Option<Self> {
+        std::env::var_os("WAYLAND_DISPLAY")?;
+        Self::open_with(connect_data_control)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_with_connection(conn: wayland_client::Connection) -> Option<Self> {
+        Self::open_with(move |ownership, wake| wire::connect_data_control_on(conn, ownership, wake))
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -196,6 +225,20 @@ impl Backend for DataControlBoard {
 
     fn handles_own_lost_notice(&self) -> bool {
         true
+    }
+
+    fn holds_selection(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.ownership.is_active())
+    }
+
+    fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(worker) = &self.worker {
+            worker.ownership.set_wake(wake);
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.worker.as_ref().is_none_or(|w| !w.done.is_done())
     }
 }
 

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use super::protocol::{READ_TIMEOUT, X11State};
 use crate::clipboard::html;
+use crate::clipboard::native::SelectionOwnership;
 use crate::clipboard::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT_UTF8, SelectionKind,
     assemble_offered_content, decode_primary_text,
@@ -30,18 +31,26 @@ enum Cmd {
     Shutdown,
 }
 
-fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>) {
+fn run_loop(
+    mut state: X11State,
+    rx: mpsc::Receiver<Cmd>,
+    wake: Arc<StopSignal>,
+    ownership: Arc<SelectionOwnership>,
+) {
     let xfd = state.conn.stream().as_raw_fd();
     let wfd = wake.poll_fd();
     loop {
         while let Ok(Some(ev)) = state.conn.poll_for_event() {
             state.handle_event(ev);
         }
+        ownership.set_active(state.has_active_work());
         let mut should_exit = false;
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 Cmd::WriteOffer { offer, secret, reply } => {
-                    reply.send(state.write_offer(offer, secret)).ok();
+                    let res = state.write_offer(offer, secret);
+                    ownership.set_active(state.has_active_work());
+                    reply.send(res).ok();
                 }
                 Cmd::AvailableFormats { reply } => {
                     reply.send(state.available_formats_for(state.atoms.clipboard)).ok();
@@ -53,7 +62,9 @@ fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>)
                     reply.send(state.read_target_for(&target, max_bytes)).ok();
                 }
                 Cmd::Clear { reply } => {
-                    reply.send(state.clear()).ok();
+                    let res = state.clear();
+                    ownership.set_active(state.has_active_work());
+                    reply.send(res).ok();
                 }
                 Cmd::Shutdown => {
                     should_exit = true;
@@ -65,6 +76,7 @@ fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>)
             break;
         }
         state.prune_stale_incrs();
+        ownership.set_active(state.has_active_work());
         state.conn.flush().ok();
         let mut pfds = [
             libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
@@ -86,6 +98,7 @@ fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>)
         }
     }
     state.save_targets_on_exit();
+    ownership.set_active(false);
     state.conn.destroy_window(state.window).ok();
     state.conn.flush().ok();
 }
@@ -96,16 +109,19 @@ pub(in crate::clipboard) struct X11Board {
     tx: mpsc::Sender<Cmd>,
     wake: Arc<StopSignal>,
     done: DoneFlag,
+    ownership: Arc<SelectionOwnership>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl X11Board {
     pub(in crate::clipboard) fn open() -> Option<Self> {
         let wake = Arc::new(StopSignal::new()?);
+        let ownership = Arc::new(SelectionOwnership::default());
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (done_wait, done_signal) = DoneFlag::new();
         let wake_bg = Arc::clone(&wake);
+        let ownership_bg = Arc::clone(&ownership);
         let thread = std::thread::Builder::new()
             .name("rune-x11-clip".into())
             .spawn(move || {
@@ -115,14 +131,14 @@ impl X11Board {
                     return;
                 };
                 ready_tx.send(true).ok();
-                run_loop(state, rx, wake_bg);
+                run_loop(state, rx, wake_bg, ownership_bg);
             })
             .ok()?;
         if ready_rx.recv_timeout(Duration::from_secs(2)).ok() != Some(true) {
             let _ = join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
             return None;
         }
-        Some(Self { tx, wake, done: done_wait, thread: Some(thread) })
+        Some(Self { tx, wake, done: done_wait, ownership, thread: Some(thread) })
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -234,5 +250,17 @@ impl Backend for X11Board {
 
     fn handles_own_lost_notice(&self) -> bool {
         true
+    }
+
+    fn holds_selection(&self) -> bool {
+        self.ownership.is_active()
+    }
+
+    fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.ownership.set_wake(wake);
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.done.is_done()
     }
 }

@@ -562,3 +562,25 @@ fn task_pool_keep_threads_defaults_to_two_and_updates_pool() {
     let _app = App::new(spec()).task_pool_keep_threads(4);
     assert_eq!(crate::task::keep_threads(), 4);
 }
+
+#[test]
+fn clipboard_keep_alive_defaults_to_none_and_updates_worker() {
+    use std::time::Duration;
+
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::clipboard::set_keep_alive(self.0);
+        }
+    }
+
+    let initial = crate::clipboard::keep_alive();
+    let _restore = Restore(initial);
+    assert_eq!(initial, None);
+
+    let _app = App::new(spec()).clipboard_keep_alive(Some(Duration::from_secs(10)));
+    assert_eq!(crate::clipboard::keep_alive(), Some(Duration::from_secs(10)));
+
+    let _app = App::new(spec()).clipboard_keep_alive(None);
+    assert_eq!(crate::clipboard::keep_alive(), None);
+}

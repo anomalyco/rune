@@ -243,6 +243,10 @@ pub fn clipboard_read_primary() -> Option<String> { None }
 /// The web has no Linux-style primary selection; returns `None`.
 pub fn clipboard_read_primary_format(_mime: &str) -> Option<Vec<u8>> { None }
 
+/// Process-wide idle keep-alive is ignored on the web.
+#[doc(hidden)]
+pub fn set_keep_alive(_keep_alive: Option<Duration>) {}
+
 /// A `Uint8Array` of PNG bytes from the browser.
 fn web_png(value: Option<wasm_bindgen::JsValue>) -> Option<ClipboardImage> {
     use wasm_bindgen::JsCast;

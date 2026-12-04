@@ -391,6 +391,32 @@ impl<S: 'static> App<S> {
         window
     }
 
+    /// Sets how long Rune's shared native clipboard worker (and on Linux, its Wayland
+    /// data-control or X11 selection thread and connection) stays alive after its last request
+    /// while Rune owns no selection and holds no pending secret clear.
+    ///
+    /// `None` (the default) keeps the clipboard worker alive for the life of the process once
+    /// started. `Some(duration)` closes the idle backend connection and exits the clipboard
+    /// threads `duration` after the last request or after an owned selection is lost
+    /// (`cancelled` on Wayland, `SelectionClear` on X11); the next copy or paste restarts them
+    /// on demand.
+    ///
+    /// Applies process-wide from here on, including to an idle clipboard worker already
+    /// running. Ignored on the web.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Launcher", (640.0, 480.0), || (), |_, _| el()))
+    ///     .clipboard_keep_alive(Some(Duration::from_secs(10)))
+    ///     .run();
+    /// ```
+    pub fn clipboard_keep_alive(self, keep_alive: Option<std::time::Duration>) -> Self {
+        crate::clipboard::set_keep_alive(keep_alive);
+        self
+    }
+
     /// A handle for other threads; requests made before `run` apply once it starts.
     pub fn handle(&self) -> AppHandle<S> {
         AppHandle {
