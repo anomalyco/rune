@@ -1,0 +1,1 @@
+- iOS: enable `host.file_dialogs` in `RuneView` (`BoxedApp::attach_layer`) so `embed_frame::flush_requests_with` leaves pending file dialogs open for `UIDocumentPickerViewController` instead of refusing `Tx::open_file`, `open_files`, `open_folder`, `save_file`, `pick_file`, `pick_files`, and `pick_save_file` before presentation.
