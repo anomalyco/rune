@@ -608,3 +608,48 @@ fn a_scrolled_cached_card_of_strokes_and_fills_keeps_its_signature() {
     let (a, b) = scrolled_card_signatures(strokes);
     assert_eq!(a, b, "a stroke's ends and a fill's corners move with the card");
 }
+
+#[test]
+fn cached_material_clipped_out_with_shadow_is_not_listed_on_paint_or_elide_and_reappears_in_view() {
+    let view = |off: &crate::Live<[f32; 2]>, _: &mut Cx<crate::Live<[f32; 2]>>| {
+        crate::el().size(200.0, 120.0).child(
+            crate::el().absolute(0.0, 60.0).size(200.0, 60.0).clip_rounded(0.0).child(
+                crate::el().key("mover").size(200.0, 60.0).live_offset(off).child(
+                    crate::el().key("mat-cache").absolute(30.0, -70.0).size(120.0, 60.0).cache()
+                        .radius(18.0)
+                        .shadow(8.0, 24.0, Color::BLACK.alpha(0.4))
+                        .system_material(crate::SystemMaterial::Popover),
+                ),
+            ),
+        )
+    };
+    let off = crate::Live::new([0.0, 0.0]);
+    let mut rt = Runtime::new(off.clone(), view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
+    rt.paint.set_native_materials(false);
+
+    // Frame 1 (RasterPass::Paint): card is wholly above the clip while its shadow reaches in.
+    rt.frame(0.0);
+    assert!(rt.system_materials().is_empty(), "paint pass must not list clipped-out cached material");
+    assert!(rt.paint.windows_material_draws().is_empty(), "paint pass must not list clipped-out cached Windows draw");
+    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let sig = rt.paint.node_caches.get(&cache_id).expect("cached").signature;
+    rt.text.atlas.resident_caches.insert(cache_id.0, sig);
+
+    // Frame 2 (RasterPass::Elide): still above the clip with shadow reaching in.
+    off.set([0.0, 2.0]);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.system_materials().is_empty(), "elide pass must not list clipped-out cached material");
+
+    // Frame 3 (RasterPass::Elide): translate into the clip -> material reappears at its live rect.
+    off.set([0.0, 80.0]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.system_materials().len(), 1, "elide pass must list cached material once it enters the clip");
+    assert_eq!(rt.system_materials()[0].rect, [60.0, 140.0, 240.0, 120.0]);
+    assert_eq!(rt.paint.windows_material_draws().len(), 1);
+
+    // Frame 4 (RasterPass::Elide): translate back above the clip -> unlisted again.
+    off.set([0.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.system_materials().is_empty(), "elide pass must drop cached material once it leaves the clip");
+    assert!(rt.paint.windows_material_draws().is_empty());
+}
