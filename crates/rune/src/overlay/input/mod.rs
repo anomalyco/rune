@@ -176,8 +176,14 @@ impl OverlayCore {
         self.shared.request(|q| q.fit_size = Some(resolved));
     }
 
-    /// Applies requests from other threads: updates, edge, show and hide.
-    pub(in crate::overlay) fn sync(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) {
+    /// Applies requests from other threads: updates, edge, show and hide. Uses `staged` when
+    /// requests were already snapshotted before polling the session lock.
+    pub(in crate::overlay) fn sync_with_requests(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        event_loop: &ActiveEventLoop,
+        staged: Option<super::requests::Requests>,
+    ) {
         if self.shared.is_closed() {
             self.close_host(app);
             return;
@@ -200,7 +206,9 @@ impl OverlayCore {
             self.release_frame_hold();
         }
         self.drag_ends_due(app);
-        let mut requests = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shared.requests));
+        let mut requests = staged.unwrap_or_else(|| {
+            std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shared.requests))
+        });
         let new_after_hidden = app.take_after_hidden();
         self.start_tokens(requests.tokens.take(), crate::time::now());
         if let Some(input) = requests.input { self.pending_input = Some(input); }

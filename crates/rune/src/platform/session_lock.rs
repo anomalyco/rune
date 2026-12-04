@@ -632,4 +632,4 @@ impl Drop for SessionLockWire {
 
 #[cfg(test)]
 #[path = "session_lock_tests.rs"]
-mod tests;
+pub(crate) mod tests;

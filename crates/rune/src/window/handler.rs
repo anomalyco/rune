@@ -183,6 +183,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
             if matches!(event, WakeEvent::Focus(_)) {
                 this.focus_order.promote(slot);
             }
+            if matches!(event, WakeEvent::App(_))
+                && let Some(Some(host)) = this.hosts.get_mut(slot)
+                && host.prepare_session_lock_app_wake()
+            {
+                this.session_lock.poll(event_loop);
+            }
             if let Some(Some(host)) = this.hosts.get_mut(slot) {
                 host.user_event(event_loop, event);
             }

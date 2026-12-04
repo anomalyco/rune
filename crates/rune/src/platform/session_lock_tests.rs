@@ -14,7 +14,7 @@ use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push
 use crate::{OverlayOptions, SessionLockEvent};
 
 #[derive(Debug, PartialEq, Eq)]
-enum ServerEvent {
+pub(crate) enum ServerEvent {
     ManagerBound { manager_id: u32 },
     LockRequested { lock_id: u32 },
     LockDestroy { lock_id: u32 },
@@ -26,14 +26,14 @@ enum ServerEvent {
     SyncRequested { callback_id: u32 },
 }
 
-struct MockLockCompositor {
+pub(crate) struct MockLockCompositor {
     server_tx: UnixStream,
     rx: mpsc::Receiver<ServerEvent>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MockLockCompositor {
-    fn spawn(advertise_manager: bool, outputs: Vec<u32>, auto_reply_sync: bool) -> std::io::Result<(Connection, RawDisplayHandle, WaylandDisplayHandle, Self)> {
+    pub(crate) fn spawn(advertise_manager: bool, outputs: Vec<u32>, auto_reply_sync: bool) -> std::io::Result<(Connection, RawDisplayHandle, WaylandDisplayHandle, Self)> {
         let (client, mut server) = UnixStream::pair()?;
         let server_tx = server.try_clone()?;
         let (tx, rx) = mpsc::channel();
@@ -178,7 +178,7 @@ impl MockLockCompositor {
         self.server_tx.shutdown(std::net::Shutdown::Both)
     }
 
-    fn next_event(&self) -> ServerEvent {
+    pub(crate) fn next_event(&self) -> ServerEvent {
         self.rx.recv_timeout(Duration::from_secs(2)).expect("expected wire event from client")
     }
 
@@ -186,7 +186,7 @@ impl MockLockCompositor {
         self.rx.recv_timeout(wait).ok()
     }
 
-    fn finish(mut self, conn: Connection) {
+    pub(crate) fn finish(mut self, conn: Connection) {
         drop(conn);
         drop(self.server_tx);
         if let Some(handle) = self.handle.take() {

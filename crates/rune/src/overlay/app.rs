@@ -357,6 +357,9 @@ pub(crate) struct OverlayHost {
     pub(super) core: OverlayCore,
     pub(super) app: Box<dyn OverlayApp>,
     inherited: InheritedOverlaySettings,
+    /// Requests snapshotted before polling the session lock for a `WaylandSurface::SessionLock`
+    /// overlay so a concurrent `lock_session` + `show` cannot race across the two queues.
+    pub(super) staged_requests: Option<super::requests::Requests>,
 }
 
 impl Drop for OverlayHost {
@@ -468,7 +471,7 @@ impl OverlayHost {
         shared: Arc<Shared<T>>,
     ) -> Self {
         let (core, typed, inherited) = build_parts(configured, state, defaults, shared);
-        OverlayHost { core, app: Box::new(typed), inherited }
+        OverlayHost { core, app: Box::new(typed), inherited, staged_requests: None }
     }
 
     pub(super) fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing) {
@@ -507,6 +510,14 @@ impl OverlayHost {
 
     pub(crate) fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>) {
         self.core.terminal_loss.set_latch(latch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_staged_show(&self) -> bool {
+        matches!(
+            self.staged_requests.as_ref().and_then(|r| r.visibility),
+            Some(super::requests::Visibility::Show(_))
+        )
     }
 }
 
