@@ -21,6 +21,8 @@ struct LaunchConfig {
     open_inactive: bool,
     single_instance_dbus: bool,
     prewarm: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    cpu_first: crate::CpuFirst,
 }
 
 impl LaunchConfig {
@@ -32,6 +34,7 @@ impl LaunchConfig {
             open_inactive: app.open_inactive,
             single_instance_dbus: app.single_instance_dbus,
             prewarm: app.gpu.is_none(),
+            cpu_first: app.cpu_first,
         }
     }
 
@@ -42,6 +45,7 @@ impl LaunchConfig {
             open_inactive: false,
             single_instance_dbus: true,
             prewarm: true,
+            cpu_first: crate::CpuFirst::Auto,
         }
     }
 }
@@ -179,8 +183,13 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     #[cfg(target_os = "macos")]
     let beside = crate::platform::macos::launch::begin(activation.takes_activation())
         .inspect_err(|_| crate::render::discard_prewarm())?;
-    // While AppKit starts up (skip when the app already supplied its own GPU).
-    if config.prewarm {
+    // While AppKit starts up (skip when the app already supplied its own GPU, or on macOS when
+    // no Metal device exists / `CpuFirst::Only` opens on the CPU renderer).
+    #[cfg(target_os = "macos")]
+    let prewarm = config.prewarm && !super::macos::skip_prewarm(config.cpu_first);
+    #[cfg(not(target_os = "macos"))]
+    let prewarm = config.prewarm;
+    if prewarm {
         crate::render::prewarm_gpu();
     }
     #[allow(unused_mut)]

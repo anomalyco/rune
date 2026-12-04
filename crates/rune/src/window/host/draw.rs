@@ -199,6 +199,9 @@ impl Host {
         // Linux: so does one there (`linux::cpu_frame`).
         #[cfg(target_os = "linux")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
+        // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
+        #[cfg(target_os = "macos")]
+        if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
         let seq = self.frame_reports.next_seq();
         let _stage_scope = self.observability.scope_stages(seq);
         let mut frame = WindowFrame {

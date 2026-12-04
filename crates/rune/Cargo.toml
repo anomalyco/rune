@@ -213,7 +213,7 @@ web-sys = { workspace = true, features = ["Window", "Document", "Element", "Html
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
 objc2-foundation = { workspace = true, features = ["std", "NSString"] }
 objc2-metal = { workspace = true, features = ["std", "MTLDrawable", "block2", "objc2-core-foundation"] }
 # wgpu's Metal backend on Apple targets alone: off Apple, wgpu compiles neither `wgpu-hal/metal`
@@ -231,7 +231,8 @@ rustc-demangle = "0.1"
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
 objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "NSAlert", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWindowRestoration", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
-objc2-core-graphics = { workspace = true, features = ["std", "CGColorSpace"] }
+objc2-core-graphics = { workspace = true, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }
+objc2-metal = { workspace = true, features = ["MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 raw-window-handle = "0.6"

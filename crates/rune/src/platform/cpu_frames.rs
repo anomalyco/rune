@@ -1,27 +1,32 @@
-//! Linux: where a window's CPU-drawn frames (`render::cpu_boot`) go before any GPU exists, and
-//! how they reach the screen: `wl_shm` buffers attached to winit's `wl_surface` on Wayland
-//! (`wayland`), an image put to the window on X11 (`x11`). The window's Vulkan swap chain takes
-//! the same surface or window over later (`window::linux::handover`).
+//! Linux and macOS: where a window's CPU-drawn frames (`render::cpu_boot`) go and how they reach
+//! the screen: `wl_shm` buffers attached to winit's `wl_surface` on Wayland (`wayland`), an image
+//! put to the window on X11 (`x11`), or a `CGImage` assigned to a dedicated `CALayer` sublayer on
+//! macOS (`macos`).
 //!
-//! One side at a time sends a window's pixels to the display: these frames until the window goes
-//! to the GPU, the driver's swap chain after. The switch is `Frames::retire`, made before the
-//! window's Vulkan surface exists: it takes the frames and gives back a `Retired`, which keeps
-//! their buffers alive (the display shows the last one until the GPU's first frame) and can send
-//! nothing. That order is a rule of the display's on Wayland, not a preference: a compositor with
-//! explicit synchronization (`wp_linux_drm_syncobj_manager_v1`: GNOME 47, KDE 6.1) ends a client
-//! that commits a `wl_shm` buffer to a surface while a driver's synchronization object for it
-//! exists (`unsupported_buffer`), and Mesa makes that object with the surface's first swap chain,
-//! not with its first present (`wsi_common_wayland.c`: `wsi_wl_surface_init` in 24.1 to 25.2,
-//! kept until the Vulkan surface is destroyed; `wsi_wl_surface_create_swapchain` in 26, kept
-//! until the swap chain is).
+//! On Linux, one side at a time sends a window's pixels to the display: these frames until the
+//! window goes to the GPU, the driver's swap chain after. The switch is `Frames::retire`, made
+//! before the window's Vulkan surface exists: it takes the frames and gives back a `Retired`,
+//! which keeps their buffers alive (the display shows the last one until the GPU's first frame)
+//! and can send nothing. That order is a rule of the display's on Wayland, not a preference: a
+//! compositor with explicit synchronization (`wp_linux_drm_syncobj_manager_v1`: GNOME 47, KDE 6.1)
+//! ends a client that commits a `wl_shm` buffer to a surface while a driver's synchronization
+//! object for it exists (`unsupported_buffer`), and Mesa makes that object with the surface's
+//! first swap chain, not with its first present (`wsi_common_wayland.c`: `wsi_wl_surface_init` in
+//! 24.1 to 25.2, kept until the Vulkan surface is destroyed; `wsi_wl_surface_create_swapchain` in
+//! 26, kept until the swap chain is).
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+#[cfg(target_os = "linux")]
+use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use winit::window::Window;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod fake;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos;
+#[cfg(target_os = "linux")]
 mod wayland;
-#[cfg(x11)]
+#[cfg(all(target_os = "linux", x11))]
 mod x11;
 
 /// The buffer a frame is painted into: B, G, R, A bytes, `stride` from one row to the next,
@@ -45,20 +50,26 @@ pub(crate) enum Put<'a> {
 /// A window's CPU frames on their way to the screen.
 // Without the `x11` feature a test build's only other variant is the small `Fake`; one `Frames`
 // per window, so the size difference costs nothing worth a box.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(all(test, wayland_only), allow(clippy::large_enum_variant))]
 pub(crate) enum Frames {
+    #[cfg(target_os = "linux")]
     Wayland(wayland::Frames),
-    #[cfg(x11)]
+    #[cfg(all(target_os = "linux", x11))]
     X11(x11::Frames),
+    #[cfg(target_os = "macos")]
+    MacOs(macos::Frames),
     /// Frames that go nowhere and count what a display would have had.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     Fake(fake::Frames),
 }
 
 /// A window's CPU frames after the window went to the GPU (`Frames::retire`): their buffers
 /// live on, and nothing here can send the display a frame.
+#[cfg(target_os = "linux")]
 pub(crate) struct Retired(Frames);
 
+#[cfg(target_os = "linux")]
 impl Retired {
     /// The frame the window showed last, as `Frames::last`.
     pub(crate) fn last(&self) -> Option<(Vec<u8>, (u32, u32))> { self.0.last() }
@@ -76,12 +87,14 @@ impl Retired {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Frames {
-    /// For `window`, whose frames are `size` device pixels at first. `alpha`: request buffers
-    /// that composite premultiplied alpha (`wl_shm::Format::Argb8888` on Wayland; 32-bit ARGB
-    /// TrueColor visual on X11, falling back to 24-bit opaque if the server gave no 32-bit
+    /// Linux: for `window`, whose frames are `size` device pixels at first. `alpha`: request
+    /// buffers that composite premultiplied alpha (`wl_shm::Format::Argb8888` on Wayland; 32-bit
+    /// ARGB TrueColor visual on X11, falling back to 24-bit opaque if the server gave no 32-bit
     /// visual). Check [`Frames::has_alpha`] to see whether the created buffers actually carry
     /// alpha. Returns `None` when the display has no matching CPU buffer path.
+    #[cfg(target_os = "linux")]
     pub(crate) fn new(window: &Window, size: (u32, u32), alpha: bool) -> Option<Frames> {
         match (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw()) {
             (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) => {
@@ -97,14 +110,47 @@ impl Frames {
         }
     }
 
+    /// macOS: attaches a dedicated `CALayer` sublayer to `window`'s content view for presenting
+    /// BGRA8 `CGImage` frames at `scale` with `color_space` and `anchor`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new_macos(
+        window: &Window,
+        alpha: bool,
+        scale: f64,
+        color_space: crate::MacColorSpace,
+        anchor: crate::ResizeAnchor,
+    ) -> Option<Frames> {
+        macos::Frames::new(window, alpha, scale, color_space, anchor).map(Frames::MacOs)
+    }
+
+    /// Updates `CALayer.contentsScale` on macOS CPU frames.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_scale(&mut self, scale: f64) {
+        if let Frames::MacOs(frames) = self {
+            frames.set_scale(scale);
+        }
+    }
+
+    /// Updates `CALayer.contentsGravity` on macOS CPU frames.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_anchor(&mut self, anchor: crate::ResizeAnchor) {
+        if let Frames::MacOs(frames) = self {
+            frames.set_anchor(anchor);
+        }
+    }
+
     /// Whether these buffers composite premultiplied alpha (`wl_shm::Format::Argb8888` on
-    /// Wayland; a 32-bit ARGB TrueColor visual on X11). False means opaque presentation.
+    /// Wayland; a 32-bit ARGB TrueColor visual on X11; premultiplied-first `CGImage` on macOS).
+    /// False means opaque presentation.
     pub(crate) fn has_alpha(&self) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.has_alpha(),
-            #[cfg(x11)]
+            #[cfg(all(target_os = "linux", x11))]
             Frames::X11(frames) => frames.has_alpha(),
-            #[cfg(test)]
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.has_alpha(),
+            #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.alpha,
         }
     }
@@ -113,10 +159,13 @@ impl Frames {
     /// compositor still holds every buffer; no memory): the frame is tried again later.
     pub(crate) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {
         match self {
+            #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.begin(size),
-            #[cfg(x11)]
+            #[cfg(all(target_os = "linux", x11))]
             Frames::X11(frames) => frames.begin(size),
-            #[cfg(test)]
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.begin(size),
+            #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.begin(size),
         }
     }
@@ -124,10 +173,13 @@ impl Frames {
     /// Sends what `put` says of the frame `begin`'s buffer now holds. True when something went.
     pub(crate) fn present(&mut self, put: Put<'_>) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.present(put),
-            #[cfg(x11)]
+            #[cfg(all(target_os = "linux", x11))]
             Frames::X11(frames) => frames.present(put),
-            #[cfg(test)]
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.present(put),
+            #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.present(put),
         }
     }
@@ -135,6 +187,7 @@ impl Frames {
     /// Whether the display asked for the window's pixels again since the last call (X11: an
     /// Expose; the server keeps nothing of a window that was covered or not yet mapped).
     /// `wait`: every request the display has had so far is answered first (a round trip).
+    #[cfg(target_os = "linux")]
     #[cfg_attr(not(x11), allow(unused_variables))]
     pub(crate) fn exposed(&mut self, wait: bool) -> bool {
         match self {
@@ -148,6 +201,7 @@ impl Frames {
 
     /// Commits pending double-buffered surface state (such as `xdg_toplevel` size limits)
     /// without attaching a new buffer (Wayland); no-op elsewhere.
+    #[cfg(target_os = "linux")]
     pub(crate) fn commit(&self) {
         match self {
             Frames::Wayland(frames) => frames.commit(),
@@ -159,12 +213,16 @@ impl Frames {
     }
 
     /// The buffers' pixels no longer count as any frame's: the next `begin` isn't `kept`.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn forget(&mut self) {
         match self {
+            #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.forget(),
-            #[cfg(x11)]
+            #[cfg(all(target_os = "linux", x11))]
             Frames::X11(frames) => frames.forget(),
-            #[cfg(test)]
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.forget(),
+            #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.forget(),
         }
     }
@@ -173,6 +231,7 @@ impl Frames {
     /// module's rule). Called before the window's Vulkan surface is made. X11: returns once the
     /// server has every frame sent so far, so what the driver's connection draws lands after
     /// them. Wayland: one connection, nothing to wait for.
+    #[cfg(target_os = "linux")]
     #[cfg_attr(not(x11), allow(unused_mut))]
     pub(crate) fn retire(mut self) -> Retired {
         #[cfg(x11)]
@@ -182,34 +241,40 @@ impl Frames {
 
     /// Whether the display ends a client that sends it a CPU frame while a GPU driver's
     /// synchronization object for the window exists (`Retired::revive`).
+    #[cfg(target_os = "linux")]
     fn explicit_sync(&self) -> bool {
         match self {
             Frames::Wayland(frames) => frames.explicit_sync(),
             #[cfg(x11)]
             Frames::X11(_) => false,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.explicit_sync,
         }
     }
 
     /// Whether the compositor paces frames itself (a Wayland frame callback, through winit's
     /// `pre_present_notify`); otherwise the window does, by the clock.
+    #[cfg(target_os = "linux")]
     pub(crate) fn paced(&self) -> bool { matches!(self, Frames::Wayland(_)) }
 
     /// The frame the window shows, tightly packed B, G, R, A rows, for comparing with the GPU's.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn last(&self) -> Option<(Vec<u8>, (u32, u32))> {
         match self {
+            #[cfg(target_os = "linux")]
             Frames::Wayland(frames) => frames.last(),
-            #[cfg(x11)]
+            #[cfg(all(target_os = "linux", x11))]
             Frames::X11(frames) => frames.last(),
-            #[cfg(test)]
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.last(),
+            #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.last(),
         }
     }
 }
 
 /// The smallest rectangle around `rects`, cut to `size`; None when it's empty.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, x11, target_os = "macos")), allow(dead_code))]
 fn bounds(rects: &[[u32; 4]], size: (u32, u32)) -> Option<[u32; 4]> {
     let all = rects.iter().fold([u32::MAX, u32::MAX, 0, 0], |u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]);
     let cut = [all[0].min(size.0), all[1].min(size.1), all[2].min(size.0), all[3].min(size.1)];

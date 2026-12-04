@@ -1,5 +1,8 @@
+#[cfg(target_os = "linux")]
 use super::wayland::{Fill, Slots};
-use super::{Put, bounds};
+#[cfg(target_os = "linux")]
+use super::Put;
+use super::bounds;
 
 const A: [u32; 4] = [0, 0, 64, 32];
 const B: [u32; 4] = [64, 32, 128, 64];
@@ -10,6 +13,10 @@ fn bounds_is_the_rectangle_around_all_cut_to_the_frame() {
     assert_eq!(bounds(&[A, B], (100, 100)), Some([0, 0, 100, 64]));
     assert_eq!(bounds(&[[120, 0, 160, 10]], (100, 100)), None);
 }
+
+#[cfg(target_os = "linux")]
+mod linux {
+use super::*;
 
 #[test]
 fn first_frame_paints_every_pixel_of_a_new_slot() {
@@ -119,13 +126,13 @@ fn buffer_that_missed_too_many_rectangles_takes_the_whole_frame() {
 #[test]
 fn wayland_shm_format_selects_argb8888_for_alpha_and_xrgb8888_for_opaque() {
     use wayland_client::protocol::wl_shm::Format;
-    assert_eq!(super::wayland::shm_format(true), Format::Argb8888);
-    assert_eq!(super::wayland::shm_format(false), Format::Xrgb8888);
+    assert_eq!(super::super::wayland::shm_format(true), Format::Argb8888);
+    assert_eq!(super::super::wayland::shm_format(false), Format::Xrgb8888);
 }
 
 #[test]
 fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
-    use super::wayland::{PoolLayout, pool_layout};
+    use super::super::wayland::{PoolLayout, pool_layout};
 
     // Zero dimensions clamp to 1x1 (stride = 4, 3 slots = 12 bytes).
     assert_eq!(
@@ -150,7 +157,7 @@ fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
 #[cfg(x11)]
 #[test]
 fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
-    use super::x11::{PixmapFormat, VisualFormat, VisualInfo, match_visual};
+    use super::super::x11::{PixmapFormat, VisualFormat, VisualInfo, match_visual};
 
     let formats = [
         PixmapFormat { depth: 24, bits_per_pixel: 32 },
@@ -194,7 +201,7 @@ fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
 #[cfg(x11)]
 #[test]
 fn x11_frame_buffer_length_is_checked_and_capped() {
-    use super::x11::{MAX_FRAME_BYTES, frame_len};
+    use super::super::x11::{MAX_FRAME_BYTES, frame_len};
 
     // B, G, R, X a pixel: width times four times height.
     assert_eq!(frame_len((1, 1)), Some(4));
@@ -207,4 +214,6 @@ fn x11_frame_buffer_length_is_checked_and_capped() {
     assert_eq!(frame_len((u32::from(u16::MAX), u32::from(u16::MAX))), None);
     assert_eq!(frame_len((u32::MAX, u32::MAX)), None);
     assert_eq!(frame_len((u32::MAX, 1)), None);
+}
+
 }

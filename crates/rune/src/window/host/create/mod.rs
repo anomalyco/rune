@@ -90,7 +90,8 @@ impl Host {
         };
         #[cfg(not(target_os = "windows"))]
         let created = event_loop.create_window(attrs);
-        let window = Arc::new(created.map_err(|e| e.to_string())?);
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut window = Arc::new(created.map_err(|e| e.to_string())?);
         crate::window::displays::track(&window);
         self.applied_theme = effective_theme;
         crate::marks::mark("window.native");
@@ -174,7 +175,7 @@ impl Host {
             mac_opts.restorable_state = initial_restorable_state;
         }
         #[cfg(target_os = "macos")]
-        let panel = if mac_opts.nonactivating_panel {
+        let mut panel = if mac_opts.nonactivating_panel {
             Some(crate::platform::macos::Panel::adopt_window(&window, size, &mac_opts, self.wide_color).ok_or("could not create nonactivating panel")?)
         } else { None };
         #[cfg(target_os = "macos")]
@@ -213,7 +214,7 @@ impl Host {
             rt.host.document_edited.mark_applied();
         }
         #[cfg(target_os = "macos")]
-        let drop_target = crate::platform::macos::drop::install(&window);
+        let mut drop_target = crate::platform::macos::drop::install(&window);
         if self.options.click_through {
             if let Err(error) = window.set_cursor_hittest(false) {
                 eprintln!("click-through unavailable for {}: {error}", self.native_handle.key());
@@ -297,6 +298,25 @@ impl Host {
             }
             if open_as.maximizes() && !maximize_first {
                 window.set_maximized(true);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if !self.is_terminal_gpu_policy() && crate::window::macos::opens_on_cpu(self) {
+            match self.open_on_cpu(
+                event_loop,
+                window,
+                a11y,
+                panel,
+                drop_target,
+                crate::window::macos::OpenStage { built, visible, launcher, focus },
+            ) {
+                Ok(()) => return Ok(()),
+                Err((w, a, p, d)) => {
+                    window = w;
+                    a11y = a;
+                    panel = p;
+                    drop_target = d;
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -401,6 +421,7 @@ impl Host {
             prime,
             launch_drawables,
             hidden_drawable: crate::window::HiddenDrawable::Full,
+            mode: crate::window::macos::SurfaceMode::Gpu,
             _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
             _drop: drop_target,
         };

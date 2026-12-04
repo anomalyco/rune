@@ -1,5 +1,5 @@
 //! CPU-first startup and handover policy ([`CpuFirst`]) for platforms with a live CPU renderer
-//! (Windows, Linux, and full-window web pages).
+//! (Windows, Linux, macOS, and full-window web pages).
 
 /// Controls whether a window opens on Rune's live CPU renderer (`CpuPainter`) before handing over
 /// to the GPU, stays on the CPU renderer, or skips CPU-first startup altogether.
@@ -9,7 +9,7 @@
 ///
 /// # Environment override
 ///
-/// `RUNE_CPU_FIRST` (on Windows and Linux) and `globalThis.RUNE_CPU_FIRST` (on web) override the
+/// `RUNE_CPU_FIRST` (on Windows, Linux, and macOS) and `globalThis.RUNE_CPU_FIRST` (on web) override the
 /// configured builder value without a rebuild, matching `RUNE_GPU_BACKEND`:
 ///
 /// - `"0"` or `"off"` selects [`CpuFirst::Off`].
@@ -54,7 +54,15 @@
 ///   are rejected before creating a device so the page stays on the 2D CPU canvas (opt into
 ///   software GPU rendering with [`CpuFirst::Off`] or `globalThis.RUNE_CPU_FIRST = "0"`). Under
 ///   [`CpuFirst::Only`], the page stays on the 2D CPU canvas and never requests WebGPU or WebGL2.
-/// - **macOS, iOS, and headless**: ignored (windows open on the GPU as before).
+/// - **macOS**: Macs with a Metal device keep their current GPU path under [`CpuFirst::Auto`].
+///   When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
+///   and `WGPU_ADAPTER_NAME` is unset, or whenever [`CpuFirst::Only`] / `RUNE_CPU_FIRST=only` is
+///   configured, windows open on `CpuPainter` (presenting BGRA frames through a `CALayer`
+///   `CGImage` sublayer at the backing scale) and stay there without GPU handover, pacing
+///   animated frames by timer backoff and painting degradable `NeedsGpu` features without their
+///   GPU-only modifier. [`CpuFirst::Off`] (or `RUNE_CPU_FIRST=0` / `off`) skips the CPU renderer
+///   and returns the GPU startup error if no Metal device exists.
+/// - **iOS and headless**: ignored (windows open on the GPU as before).
 ///
 /// ```no_run
 /// use rune::{App, AppSpec, CpuFirst, el};
@@ -112,7 +120,7 @@ impl CpuFirst {
     }
 
     /// Effective mode on desktop, resolving `RUNE_CPU_FIRST` over `self`.
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn effective(self) -> Self {
         self.resolve(crate::env::var("RUNE_CPU_FIRST").as_deref())
     }
@@ -207,6 +215,39 @@ impl CpuFirst {
         gpu_failed && reason.is_degradable()
     }
 
+    /// Whether a macOS window opens on `CpuPainter` and stays there with no GPU handover.
+    ///
+    /// - Already owns a GPU (or an explicit `initial_gpu` was passed): `false`.
+    /// - `CpuFirst::Off`: `false` (explicit GPU-only opt-out).
+    /// - `CpuFirst::Only`: `true` (even on a Mac with a Metal device).
+    /// - `CpuFirst::Auto`: `true` only when no Metal device exists (`!has_metal_device`) and
+    ///   adapter selection is `Policy::Automatic` (`WGPU_ADAPTER_NAME` unset). Macs with a Metal
+    ///   device keep their GPU path unchanged.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn macos_opens_on_cpu(
+        self,
+        policy: crate::gpu::fallback::Policy,
+        has_gpu: bool,
+        has_metal_device: bool,
+    ) -> bool {
+        if has_gpu {
+            return false;
+        }
+        match self {
+            Self::Auto => !has_metal_device && matches!(policy, crate::gpu::fallback::Policy::Automatic),
+            Self::Only => true,
+            Self::Off => false,
+        }
+    }
+
+    /// Whether a macOS CPU-only window should paint a degradable `NeedsGpu` frame without its
+    /// GPU-only modifier instead of aborting forever (there is no GPU handover on macOS).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn macos_degraded_paint(reason: crate::render::cpu_boot::NeedsGpu) -> bool {
+        reason.is_degradable()
+    }
+
     /// Resolves how a web page's frames start from this effective mode and page layout flags.
     ///
     /// Document and inline embedded canvases always start on the GPU; full-window apps follow
@@ -238,7 +279,7 @@ pub(crate) enum WebStart {
 /// Threads the CPU renderer paints on: the UI thread and up to five workers that park between
 /// frames.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
 pub(in crate::window) fn painter_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 6)
 }
