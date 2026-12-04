@@ -59,7 +59,7 @@ impl RuntimeCore {
             self.refresh_hover(x, y);
         }
         let Some(held) = self.pointer.press.held() else { return };
-        let (path, d, at, button, is_drag, is_touch) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch);
+        let (path, d, at, button, is_drag, is_touch, activation) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch, held.activation);
         let past_slop = if is_touch {
             (x - at.0).hypot(y - at.1) > touch_machine::TOUCH_SLOP
         } else {
@@ -97,7 +97,7 @@ impl RuntimeCore {
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
             let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), ..d };
-            self.frame.queue.push(Action::Drag(path, d, button));
+            self.frame.queue.push_press(Action::Drag(path, d, button), activation);
         }
     }
 

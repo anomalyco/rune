@@ -610,7 +610,13 @@ impl RuntimeCore {
     /// gesture, in reverse tree order (topmost live, allowed, non-exiting observer first), ahead
     /// of that press's normal target actions. Windows without an observer pay one cached boolean
     /// check.
-    pub(in crate::runtime) fn queue_any_press(&mut self, button: PointerButton, x: f32, y: f32) {
+    pub(in crate::runtime) fn queue_any_press(
+        &mut self,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        activation: Option<crate::PressActivation>,
+    ) {
         if !self.tree.has_any_press { return; }
         for i in (0..self.tree.nodes.len()).rev() {
             if self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_any_press.is_some())
@@ -620,7 +626,7 @@ impl RuntimeCore {
             {
                 let point = self.pointer_event(i, x, y);
                 let path = self.tree.nodes[i].path.clone();
-                self.frame.queue.push(Action::AnyPress(path, button, point));
+                self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
             }
         }
     }
@@ -643,8 +649,9 @@ impl RuntimeCore {
         self.pointer.note_button_down(button);
         if self.pointer.autoscroll_press(button) { self.pointer.pos = Some((x, y)); return; }
         if self.pointer.press.is_held() { return; }
+        let activation = Some(self.classify_mouse_press());
         self.pointer.pos = Some((x, y));
-        if starts_gesture { self.queue_any_press(button, x, y); }
+        if starts_gesture { self.queue_any_press(button, x, y, activation); }
         if button == PointerButton::Middle { self.tint_down(x, y, button); }
         // On Linux a middle click in a text field pastes the primary selection there.
         #[cfg(any(target_os = "linux", test))]
@@ -667,7 +674,7 @@ impl RuntimeCore {
         let Some((i, link)) = target else {
             let chain = self.gesture_chain(x, y, |g| g.button.is_some());
             if !chain.is_empty() {
-                self.frame.queue.push(Action::Gesture(chain, Gesture::Button { button, x, y, released: None }));
+                self.frame.queue.push_press(Action::Gesture(chain, Gesture::Button { button, x, y, released: None }), activation);
             } else if middle {
                 self.autoscroll_down(x, y);
             }
@@ -677,10 +684,10 @@ impl RuntimeCore {
         let d = self.down_drag(i, x, y, 1);
         let path = n.path.clone();
         let drag_handler = self.drags_with(i, button).then(|| n.handlers.on_drag.clone()).flatten();
-        if drag_handler.is_some() { self.frame.queue.push(Action::Drag(path.clone(), d, button)); }
+        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.clone(), d, button), activation); }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler));
+        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation));
     }
 
     /// Element `i` opted in to `button` ([`El::pointer_buttons`]); every element takes the

@@ -31,6 +31,7 @@ pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use focus::{FocusAsk, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
+pub use press::PressActivation;
 pub(crate) use window::FullScreenRequest;
 pub use window::Shell;
 
@@ -108,6 +109,8 @@ pub struct Tx {
     /// Whether any mouse button was held down anywhere in the window ([`Tx::pressing`]).
     pub(crate) pressing: bool,
     pub(crate) touch_tap: bool,
+    /// [`Tx::press_activation`].
+    pub(crate) press_activation: Option<PressActivation>,
     /// `Tx::press_point`.
     pub(crate) press_point: Option<PointerEvent>,
     /// Modifier keys held as the handler runs.

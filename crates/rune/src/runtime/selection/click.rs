@@ -333,17 +333,18 @@ impl RuntimeCore {
     /// A mouse press at (x, y) on text field `ji`, down at `down_at`; `second` when it's the
     /// second of a double press; `link` when the press landed on a link in `ji`'s own text;
     /// `direct` when the press landed directly on `ji` rather than an outer `role="textbox"` wrapper.
-    pub(in crate::runtime) fn input_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn input_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool, activation: Option<crate::PressActivation>) {
         let shift = self.kbd.held_mods.shift;
         let clicks = self.queue_input_focus_step(ji, (x, y), direct, false);
         let link = link.filter(|_| !shift && clicks == 1);
-        self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false);
+        self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false, activation);
     }
 
     /// Touch down on text field `ji`: holds the press for active feedback and link tracking
     /// without moving focus, caret or selection until the finger lifts as a tap.
     pub(in crate::runtime) fn input_touch_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>) {
-        self.hold_input_press(ji, (x, y), down_at, second, link, 1, true);
+        self.hold_input_press(ji, (x, y), down_at, second, link, 1, true, None);
     }
 
     /// Touch tap-up on text field `ji`: focuses it and places its caret or word/line selection.
@@ -375,13 +376,13 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
+    fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool, activation: Option<crate::PressActivation>) {
         // Its text drew scaled or rotated with its box: `down_drag` maps the press back to the
         // rest layout.
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
         let d = self.down_drag(ji, x, y, clicks);
-        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link);
+        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation);
         held.touch = touch;
         self.pointer.hold_press(held);
     }

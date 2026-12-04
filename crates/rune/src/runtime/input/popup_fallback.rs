@@ -442,7 +442,7 @@ impl RuntimeCore {
                     self.frame.queue.push_queued(queued);
                     continue;
                 }
-                let res = self.run_action(app, queued.action, &mut post_tx);
+                let res = self.run_action(app, queued.action, queued.press_activation, &mut post_tx);
                 if res.ran {
                     self.commit.dirty = true;
                 }

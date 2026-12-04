@@ -89,6 +89,8 @@ pub(crate) struct Held {
     pub(crate) drag_handler: Option<crate::el::DragFn>,
     /// Ancestor `El::claims_drag_axis` decision state for this press.
     pub(crate) claim: super::pointer::claim::DragClaim,
+    /// Whether the mouse press that started this gesture activated the window (`None` for touch).
+    pub(crate) activation: Option<crate::PressActivation>,
 }
 
 impl std::fmt::Debug for Held {
@@ -108,6 +110,7 @@ impl std::fmt::Debug for Held {
             .field("touch", &self.touch)
             .field("drag_handler", &self.drag_handler.is_some())
             .field("claim", &self.claim)
+            .field("activation", &self.activation)
             .finish()
     }
 }
@@ -115,7 +118,7 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default() }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default(), activation: None }
     }
 
     pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }
@@ -128,6 +131,9 @@ impl Held {
 
     /// Started an `on_drag` gesture on `drag_handler`.
     pub(crate) fn drag_handler(self, drag_handler: Option<crate::el::DragFn>) -> Self { Self { drag_handler, ..self } }
+
+    /// Records whether the mouse press that started this gesture activated the window.
+    pub(crate) fn activation(self, activation: Option<crate::PressActivation>) -> Self { Self { activation, ..self } }
 }
 
 #[derive(Clone, Debug)]
@@ -210,7 +216,7 @@ pub(crate) enum SecondaryLink {
 pub(crate) enum Secondary {
     #[default]
     Up,
-    Held { path: String, link: Option<SecondaryLink>, left: bool },
+    Held { path: String, link: Option<SecondaryLink>, left: bool, activation: Option<crate::PressActivation> },
     /// An outside secondary press dismissed (or was swallowed by) an active modal; release does
     /// nothing, and on web `secondary_claim()` returns `"app"` so the browser's own context menu
     /// stays closed.
@@ -218,7 +224,7 @@ pub(crate) enum Secondary {
     /// An outside secondary press dismissed a `click_outside` modal (a Windows menu by default,
     /// or any modal with `El::modal_secondary_repost(true)`) and will repost to what lies under
     /// it once the dismissal commits and rebuilds hit-testing.
-    DismissRepost { modal: String, outer: Option<String>, down: (f32, f32), left: bool },
+    DismissRepost { modal: String, outer: Option<String>, down: (f32, f32), left: bool, activation: Option<crate::PressActivation> },
 }
 
 /// The middle or secondary button held where the primary isn't: the element it shows pressed

@@ -460,7 +460,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::CommitHold { origin: (x, y) } => {
                     if !self.cancel_drag() { self.drop_press(); }
-                    self.secondary_down(x, y);
+                    self.secondary_down_touch(x, y);
                     self.secondary_up(app, x, y);
                 }
                 TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase } => {

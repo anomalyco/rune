@@ -554,10 +554,10 @@ impl RuntimeCore {
 
     /// Pointer up on text `path` of a press with `button` that began on its link `k`: ending on
     /// the same link activates it.
-    pub(in crate::runtime) fn link_up(&mut self, path: &str, k: usize, x: f32, y: f32, button: crate::PointerButton) {
+    pub(in crate::runtime) fn link_up(&mut self, path: &str, k: usize, x: f32, y: f32, button: crate::PointerButton, activation: Option<crate::PressActivation>) {
         let Some(i) = self.tree.find_path(path, |_| true) else { return };
         if self.link_at(i, x, y) == Some(k) {
-            self.frame.queue.push(Action::Link(path.to_owned(), k, button));
+            self.frame.queue.push_press(Action::Link(path.to_owned(), k, button), activation);
         }
     }
 

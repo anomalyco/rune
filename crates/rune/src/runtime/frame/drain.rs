@@ -125,7 +125,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
         let mut iter = queue.into_iter();
-        while let Some(Queued { action, at, input }) = iter.next() {
+        while let Some(Queued { action, at, input, press_activation }) = iter.next() {
             if *drag_cancelled {
                 match &action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
@@ -209,7 +209,7 @@ impl RuntimeCore {
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
-                *ran_layout |= self.run_action(app, action, tx).ran;
+                *ran_layout |= self.run_action(app, action, press_activation, tx).ran;
             } else {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
@@ -217,7 +217,7 @@ impl RuntimeCore {
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
                     self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
                 }
-                let res = self.run_action(app, action, tx);
+                let res = self.run_action(app, action, press_activation, tx);
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]

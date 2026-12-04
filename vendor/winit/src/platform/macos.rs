@@ -575,3 +575,10 @@ pub fn take_ime_clauses(preedit: &str) -> Vec<(std::ops::Range<usize>, bool)> {
 pub fn take_ime_replacement() -> Option<std::ops::Range<usize>> {
     crate::platform_impl::ime_text::REPLACEMENT.with_borrow_mut(|r| r.take())
 }
+
+/// Rune: whether AppKit's current `NSEvent` is the mouse-down event it just asked
+/// `WinitView::acceptsFirstMouse:` about (i.e. a click that brought an inactive window forward).
+/// Returns `false` off the main thread or for any other event.
+pub fn current_event_is_first_mouse() -> bool {
+    crate::platform_impl::current_event_is_first_mouse()
+}

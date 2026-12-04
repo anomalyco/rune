@@ -7767,3 +7767,94 @@ index 79da0d1fa..0866c2ab3 100644
      /// Get the underlying XCB connection.
      #[inline]
      pub fn xcb_connection(&self) -> &XCBConnection {
+diff --git a/src/platform/macos.rs b/src/platform/macos.rs
+index a67043572..eeb0c7e55 100644
+--- a/src/platform/macos.rs
++++ b/src/platform/macos.rs
+@@ -575,3 +575,10 @@ pub fn take_ime_clauses(preedit: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+ pub fn take_ime_replacement() -> Option<std::ops::Range<usize>> {
+     crate::platform_impl::ime_text::REPLACEMENT.with_borrow_mut(|r| r.take())
+ }
++
++/// Rune: whether AppKit's current `NSEvent` is the mouse-down event it just asked
++/// `WinitView::acceptsFirstMouse:` about (i.e. a click that brought an inactive window forward).
++/// Returns `false` off the main thread or for any other event.
++pub fn current_event_is_first_mouse() -> bool {
++    crate::platform_impl::current_event_is_first_mouse()
++}
+diff --git a/src/platform_impl/macos/mod.rs b/src/platform_impl/macos/mod.rs
+index a3316e67e..40584499b 100644
+--- a/src/platform_impl/macos/mod.rs
++++ b/src/platform_impl/macos/mod.rs
+@@ -25,6 +25,7 @@ pub(crate) use self::event_loop::{
+     PlatformSpecificEventLoopAttributes,
+ };
+ pub(crate) use self::monitor::{MonitorHandle, VideoModeHandle};
++pub(crate) use self::view::current_event_is_first_mouse;
+ pub(crate) use self::window::WindowId;
+ pub(crate) use self::window_delegate::PlatformSpecificWindowAttributes;
+ use crate::event::DeviceId as RootDeviceId;
+diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+index 82e71773a..180e3682b 100644
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -7,7 +7,7 @@ use objc2::rc::{Retained, WeakId};
+ use objc2::runtime::{AnyObject, Sel};
+ use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+ use objc2_app_kit::{
+-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
++    NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventType, NSResponder, NSTextInputClient,
+     NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+ };
+ use objc2_foundation::{
+@@ -840,13 +840,48 @@ declare_class!(
+         }
+ 
+         #[method(acceptsFirstMouse:)]
+-        fn accepts_first_mouse(&self, _event: &NSEvent) -> bool {
++        fn accepts_first_mouse(&self, event: Option<&NSEvent>) -> bool {
+             trace_scope!("acceptsFirstMouse:");
+-            self.ivars().accepts_first_mouse
++            let accepts = self.ivars().accepts_first_mouse;
++            FIRST_MOUSE.set(if accepts { event.and_then(first_mouse_key) } else { None });
++            accepts
+         }
+     }
+ );
+ 
++thread_local! {
++    /// Rune: the mouse-down `NSEvent` AppKit asked `acceptsFirstMouse:` about and this view
++    /// accepted, so `winit::platform::macos::current_event_is_first_mouse` can distinguish a click
++    /// that brought an inactive window forward from an ordinary click after Cmd+Tab.
++    static FIRST_MOUSE: Cell<Option<(NSEventType, isize, u64)>> = const { Cell::new(None) };
++}
++
++fn first_mouse_key(event: &NSEvent) -> Option<(NSEventType, isize, u64)> {
++    // SAFETY: `event` is a live `NSEvent` on the main thread.
++    let ty = unsafe { event.r#type() };
++    matches!(
++        ty,
++        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
++    )
++    .then(|| {
++        // SAFETY: `windowNumber` and `timestamp` are valid on every `NSEvent`.
++        unsafe { (ty, event.windowNumber(), event.timestamp().to_bits()) }
++    })
++}
++
++pub(crate) fn current_event_is_first_mouse() -> bool {
++    let Some(mtm) = MainThreadMarker::new() else {
++        return false;
++    };
++    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
++        return false;
++    };
++    let Some(key) = first_mouse_key(&event) else {
++        return false;
++    };
++    FIRST_MOUSE.get() == Some(key)
++}
++
+ impl WinitView {
+     pub(super) fn new(
+         app_delegate: &ApplicationDelegate,

@@ -7,7 +7,7 @@ use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
+    NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventType, NSResponder, NSTextInputClient,
     NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
@@ -840,12 +840,47 @@ declare_class!(
         }
 
         #[method(acceptsFirstMouse:)]
-        fn accepts_first_mouse(&self, _event: &NSEvent) -> bool {
+        fn accepts_first_mouse(&self, event: Option<&NSEvent>) -> bool {
             trace_scope!("acceptsFirstMouse:");
-            self.ivars().accepts_first_mouse
+            let accepts = self.ivars().accepts_first_mouse;
+            FIRST_MOUSE.set(if accepts { event.and_then(first_mouse_key) } else { None });
+            accepts
         }
     }
 );
+
+thread_local! {
+    /// Rune: the mouse-down `NSEvent` AppKit asked `acceptsFirstMouse:` about and this view
+    /// accepted, so `winit::platform::macos::current_event_is_first_mouse` can distinguish a click
+    /// that brought an inactive window forward from an ordinary click after Cmd+Tab.
+    static FIRST_MOUSE: Cell<Option<(NSEventType, isize, u64)>> = const { Cell::new(None) };
+}
+
+fn first_mouse_key(event: &NSEvent) -> Option<(NSEventType, isize, u64)> {
+    // SAFETY: `event` is a live `NSEvent` on the main thread.
+    let ty = unsafe { event.r#type() };
+    matches!(
+        ty,
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    )
+    .then(|| {
+        // SAFETY: `windowNumber` and `timestamp` are valid on every `NSEvent`.
+        unsafe { (ty, event.windowNumber(), event.timestamp().to_bits()) }
+    })
+}
+
+pub(crate) fn current_event_is_first_mouse() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
+        return false;
+    };
+    let Some(key) = first_mouse_key(&event) else {
+        return false;
+    };
+    FIRST_MOUSE.get() == Some(key)
+}
 
 impl WinitView {
     pub(super) fn new(

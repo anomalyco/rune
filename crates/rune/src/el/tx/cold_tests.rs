@@ -40,6 +40,7 @@ fn hot_requests_and_reads_box_nothing() {
     assert_eq!(tx.activation_token(), None);
     assert!(tx.text_selection().is_none());
     assert_eq!(tx.link_rect(), None);
+    assert_eq!(tx.press_activation(), None);
     assert!(tx.active_app_drag().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
     assert!(tx.take_cold(|cold| &mut cold.scroll_to).is_empty());

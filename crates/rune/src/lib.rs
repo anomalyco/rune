@@ -191,6 +191,7 @@ pub use el::Phase;
 pub use el::PillStyle;
 pub use el::PointerEvent;
 pub use el::PointerPress;
+pub use el::PressActivation;
 pub use el::RadialRadius;
 pub use el::ScrollFade;
 pub use el::ScrollSpec;

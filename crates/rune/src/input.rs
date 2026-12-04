@@ -16,6 +16,7 @@ pub(crate) mod physical_input;
 pub(crate) mod pointer_input;
 #[cfg(any(test, target_os = "windows", x11))]
 pub(crate) mod pointer_observer;
+pub(crate) mod press_activation;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod secure_input;
 pub(crate) mod time;
