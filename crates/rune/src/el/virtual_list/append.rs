@@ -105,10 +105,12 @@ impl VirtualList {
         } else {
             added
         };
+        let track_known = !self.known.is_empty();
         let track_no_anchor = !self.row_no_anchor.is_empty();
         self.places.reserve(added);
         self.keys.reserve(added);
         self.measured.reserve(added_rows);
+        if track_known { self.known.reserve(added_rows); }
         if track_no_anchor { self.row_no_anchor.reserve(added); }
         self.born.reserve(added);
         self.row_heights.reserve(added_rows);
@@ -132,6 +134,7 @@ impl VirtualList {
         }
         for _ in 0..added_rows {
             self.measured.push(None);
+            if track_known { self.known.push(None); }
             self.row_heights.push(self.estimate);
         }
         self.keys_fresh = true;

@@ -318,7 +318,7 @@ impl super::VirtualList {
     #[inline]
     pub(crate) fn item_extent(&self, item: usize) -> f32 {
         let r = self.row_of_item(item);
-        self.measured.get(r).copied().flatten().unwrap_or(self.estimate)
+        self.row_heights.get(r).copied().unwrap_or(self.estimate)
     }
 
     #[inline]
@@ -333,6 +333,7 @@ impl super::VirtualList {
         self.grid_cols = cols;
         let rows = self.row_count();
         self.measured = vec![None; rows];
+        self.known.clear();
         self.row_heights = vec![self.estimate; rows];
         self.sums_stale.set(true);
         self.reported_visible = None;
