@@ -688,6 +688,7 @@ impl Running {
                 activate = crate::input::host_events::web_mouse_activate(action);
                 match action {
                     crate::input::host_events::ButtonAction::PrimaryDown => {
+                        if self.input.is_mac && mods.ctrl { sync_secondary(&self.input.handle, "primary"); }
                         // A press into a text field: the field takes focus now (a key may follow
                         // before the next frame, and a phone's keyboard opens only inside the
                         // press); the frame waits for the display's.

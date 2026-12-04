@@ -71,6 +71,8 @@ pub(crate) struct Handlers {
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::press_on_down`.
     pub press_on_down: bool,
+    /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
+    pub control_click_presses: bool,
     pub on_drag_start: Option<PressFn>,
     pub on_drag_end: Option<DragEndFn>,
     pub drop: Option<Box<DropSpec>>,
@@ -173,6 +175,7 @@ impl Handlers {
             || self.drag_out.is_some()
             || self.app_drag.is_some()
             || self.modal.is_some()
+            || self.control_click_presses
             || self.gestures.as_ref().is_some_and(|g| g.takes_gestures())
     }
 }
@@ -211,6 +214,7 @@ impl Empty for Handlers {
         claims_drag_axis: None,
         edge_drags: None,
         press_on_down: false,
+        control_click_presses: false,
         on_drag_start: None,
         on_drag_end: None,
         drop: None,

@@ -203,6 +203,23 @@ impl El {
         self.handlers.press_on_down = true;
         self
     }
+    /// On macOS (native and web), keep `Ctrl` + primary click over this element or anything
+    /// inside it as a primary press with [`Mods::ctrl`](crate::Mods::ctrl) set instead of
+    /// translating it into a secondary (context-menu) press. A real secondary button still
+    /// reaches [`El::on_secondary_press`]; off macOS, `Ctrl` + primary is a primary press
+    /// already, so this changes nothing there.
+    ///
+    /// ```no_run
+    /// # use rune::{Drag, El, el};
+    /// # struct Canvas { panning: bool }
+    /// let _: El = el()
+    ///     .control_click_presses()
+    ///     .on_drag(|c: &mut Canvas, _d: &mut Drag, tx| c.panning = tx.mods().ctrl);
+    /// ```
+    pub fn control_click_presses(mut self) -> Self {
+        self.handlers.control_click_presses = true;
+        self
+    }
     /// How far (points) the pointer travels from the press before this element's
     /// [`El::drag_out`] starts (straight-line) or its [`El::claims_drag_axis`] takes over a
     /// descendant's press under a mouse (along or across the claimed axis), instead of

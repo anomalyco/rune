@@ -4040,6 +4040,20 @@ test('macOS right-click armMenu flushes layout synchronously and does not suppre
         prevented = false;
         doc.dispatchEvent({ type: 'contextmenu', target: canvas, button: 2, preventDefault() { prevented = true; } });
         assert.equal(prevented, true, 'un-armed canvas contextmenu remains prevented');
+
+        // 6. El::control_click_presses (secondary === 'primary') suppresses browser menu on macOS
+        //    Ctrl+click without sending secondary_browser, even when Shift is held.
+        for (const shiftKey of [false, true]) {
+            events.length = 0;
+            bridge.syncSecondary(h, 'primary');
+            canvas.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'mouse', button: 0, ctrlKey: true, clientX: 50, clientY: 20, shiftKey, preventDefault() {} });
+            assert.equal(h.menu, 'rune');
+            assert.deepEqual(events.filter(e => e.kind !== 'mods'), []);
+            prevented = false;
+            doc.dispatchEvent({ type: 'contextmenu', target: canvas, button: 0, ctrlKey: true, shiftKey, preventDefault() { prevented = true; } });
+            assert.equal(prevented, true, `control_click_presses must suppress browser contextmenu (shiftKey=${shiftKey})`);
+            assert.equal(h.menu, '');
+        }
     } finally {
         bridge.destroy(h);
     }
