@@ -274,6 +274,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
+            picker::enable_host_file_dialogs(rt.core_mut());
             rt.set_live_visible(true);
             rt.window_focus(true);
         }

@@ -42,6 +42,13 @@ pub(crate) struct IosPickRequest {
     pub(crate) directory: Option<PathBuf>,
 }
 
+/// Enables native iOS document-picker handling on `rt` so `embed_frame::flush_requests_with`
+/// leaves pending file dialogs open for `RuneView` to claim via [`take_pick`] instead of refusing
+/// them as unsupported.
+pub(crate) fn enable_host_file_dialogs(rt: &mut RuntimeCore) {
+    rt.host.file_dialogs = true;
+}
+
 /// Claims the next pending file dialog from `rt`, if any, and translates its options into an
 /// [`IosPickRequest`].
 pub(crate) fn take_pick(rt: &mut RuntimeCore) -> Option<IosPickRequest> {

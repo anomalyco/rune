@@ -230,3 +230,115 @@ fn security_scope_tracker_deduplicates_evicts_fifo_and_releases_on_clear() {
     assert_eq!(tracker.len(), 0);
     assert_eq!(drops.load(Ordering::SeqCst), 4);
 }
+
+#[test]
+fn embed_frame_keeps_file_dialogs_for_ios_rune_view_and_refuses_without_opt_in() {
+    use crate::frame::clock::FrameClock;
+    use crate::platform::embed_frame::{missed_step, step_and_flush};
+
+    #[derive(Default)]
+    struct S {
+        single: Vec<Result<Option<PathBuf>, String>>,
+        many: Vec<Result<Option<Vec<PathBuf>>, String>>,
+        handle_names: Vec<Result<Option<String>, String>>,
+        handles_counts: Vec<Result<Option<usize>, String>>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el()
+    }
+
+    let start = crate::time::now();
+    let step = std::time::Duration::from_millis(16);
+
+    // Without RuneView's opt-in, a raw embedded LayerHost still refuses file dialogs.
+    let mut raw_rt = Runtime::new(S::default(), view, (390.0, 844.0), Env::new(true, 3.0));
+    raw_rt.wall_start = Some(start);
+    let mut raw_clock = FrameClock::new(start);
+    raw_rt.update(|_: &mut S, tx: &mut Tx| {
+        tx.open_file(FileDialogOptions::default(), |s: &mut S, res, _| {
+            s.single.push(res.map_err(|e| e.0));
+        });
+    });
+    {
+        let (core, mut app) = raw_rt.split_mut();
+        step_and_flush(&mut raw_clock, core, &mut app, start, false);
+    }
+    assert!(take_pick(raw_rt.core_mut()).is_none(), "raw LayerHost must refuse file dialogs");
+    raw_rt.frame(1.0 / 60.0);
+    assert_eq!(
+        raw_rt.state.single,
+        vec![Err("native file dialogs are unsupported in embedded views".to_owned())],
+    );
+
+    // With iOS RuneView's opt-in, embed_frame leaves every file dialog variant pending for take_pick.
+    let mut rt = Runtime::new(S::default(), view, (390.0, 844.0), Env::new(true, 3.0));
+    rt.wall_start = Some(start);
+    enable_host_file_dialogs(rt.core_mut());
+    let mut clock = FrameClock::new(start);
+
+    // Path and handle dialogs: open_file, open_files, open_folder, save_file, pick_file, pick_files, pick_save_file.
+    let mut tick = start;
+    for (i, expected) in [
+        (FileDialogKind::Open, false, false),
+        (FileDialogKind::Open, true, false),
+        (FileDialogKind::Folder, false, false),
+        (FileDialogKind::Save, false, false),
+        (FileDialogKind::Open, false, true),
+        (FileDialogKind::Open, true, true),
+        (FileDialogKind::Save, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt.update(|_: &mut S, tx: &mut Tx| match i {
+            0 => tx.open_file(FileDialogOptions::default(), |s: &mut S, res, _| {
+                s.single.push(res.map_err(|e| e.0));
+            }),
+            1 => tx.open_files(FileDialogOptions::default(), |s: &mut S, res, _| {
+                s.many.push(res.map_err(|e| e.0));
+            }),
+            2 => tx.open_folder(FileDialogOptions::default(), |s: &mut S, res, _| {
+                s.single.push(res.map_err(|e| e.0));
+            }),
+            3 => tx.save_file(FileDialogOptions::default(), |s: &mut S, res, _| {
+                s.single.push(res.map_err(|e| e.0));
+            }),
+            4 => tx.pick_file(FileDialogOptions::default(), |s: &mut S, res, _| {
+                s.handle_names.push(res.map(|h| h.map(|f| f.name().to_owned())).map_err(|e| e.0));
+            }),
+            5 => tx.pick_files(FileDialogOptions::default(), |s: &mut S, res, _| {
+                s.handles_counts.push(res.map(|hs| hs.map(|v| v.len())).map_err(|e| e.0));
+            }),
+            _ => tx.pick_save_file(FileDialogOptions::default(), |s: &mut S, res, _| {
+                s.handle_names.push(res.map(|h| h.map(|f| f.name().to_owned())).map_err(|e| e.0));
+            }),
+        });
+        {
+            let (core, mut app) = rt.split_mut();
+            step_and_flush(&mut clock, core, &mut app, tick, false);
+        }
+        tick += step;
+        let req = take_pick(rt.core_mut())
+            .unwrap_or_else(|| panic!("case {i} ({expected:?}) must stay pending after step_and_flush"));
+        assert_eq!((req.kind, req.multiple, req.handles), expected);
+        rt.core_mut().answer_file_dialog(req.id, paths_outcome(req.multiple, None));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.single, vec![Ok(None), Ok(None), Ok(None)]);
+    assert_eq!(rt.state.many, vec![Ok(None)]);
+    assert_eq!(rt.state.handle_names, vec![Ok(None), Ok(None)]);
+    assert_eq!(rt.state.handles_counts, vec![Ok(None)]);
+
+    // Missed-frame path (`embed_frame::missed_step`) also keeps the pending dialog for take_pick.
+    rt.update(|_: &mut S, tx: &mut Tx| {
+        tx.open_file(FileDialogOptions::default(), |s: &mut S, res, _| {
+            s.single.push(res.map_err(|e| e.0));
+        });
+    });
+    {
+        let (core, mut app) = rt.split_mut();
+        let _ = missed_step(core, &mut app, tick, false, false);
+    }
+    let req = take_pick(rt.core_mut()).expect("missed_step must keep pending file dialog for iOS picker");
+    assert_eq!(req.kind, FileDialogKind::Open);
+}
