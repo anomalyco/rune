@@ -229,11 +229,14 @@ impl<S: 'static> App<S> {
     /// software/fallback adapter under [`crate::CpuFirst::Auto`], async shader rejection,
     /// hand-over timeout, or exhausted WebGPU device-loss recovery).
     ///
-    /// Rune also dispatches a bubbling `runegpufallback` DOM `CustomEvent` on
+    /// Rune also dispatches a bubbling, cancelable `runegpufallback` DOM `CustomEvent` on
     /// `canvas[data-rune-canvas]` with `detail: { stage, reason }` so split-bundle web hosts can
     /// unmount the WebGPU build (`AppHandle::quit`) and mount a WebGL2 build on a fresh
-    /// `<canvas>` from JS without custom glue. Ignored on native and under
-    /// [`crate::CpuFirst::Only`].
+    /// `<canvas>` from JS without custom glue. Calling `event.preventDefault()` on
+    /// `runegpufallback`, removing or hiding a previously visible canvas (or its container)
+    /// during dispatch, or calling [`AppHandle::quit`] / [`IslandHandle::unmount`] suppresses
+    /// Rune's default `<pre data-rune-error>` overlay on fatal GPU failures while keeping
+    /// `console.error`. Ignored on native and under [`crate::CpuFirst::Only`].
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, GpuFallback, el};

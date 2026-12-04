@@ -299,3 +299,56 @@ fn a_latched_page_polls_once_and_stays_latched() {
     assert!(latch.step(WebTerminalEvent::AppWake).is_empty(), "the poll runs once");
     assert!(latch.failed() && latch == WebTerminal::Latched);
 }
+
+#[test]
+fn error_overlay_shows_by_default_and_skips_when_host_owns_fallback() {
+    let base = ErrorOverlayContext {
+        document: false,
+        has_static_html: false,
+        fallback_prevented: false,
+        canvas_hidden_before: false,
+        canvas_hidden_after: false,
+        quitting: false,
+    };
+    assert!(should_show_error_overlay(base), "unhandled visible canvas still shows <pre data-rune-error>");
+    assert!(
+        should_show_error_overlay(ErrorOverlayContext { has_static_html: true, ..base }),
+        "non-document page is unaffected by [data-rune-static] alone",
+    );
+    assert!(
+        should_show_error_overlay(ErrorOverlayContext {
+            canvas_hidden_before: true,
+            canvas_hidden_after: true,
+            ..base
+        }),
+        "canvas already hidden before and after dispatch (e.g. inactive tab or closed <details>) still shows overlay",
+    );
+    assert!(
+        should_show_error_overlay(ErrorOverlayContext {
+            canvas_hidden_before: true,
+            canvas_hidden_after: false,
+            ..base
+        }),
+        "canvas revealed during dispatch still shows overlay",
+    );
+    assert!(
+        !should_show_error_overlay(ErrorOverlayContext { document: true, has_static_html: true, ..base }),
+        "web_document with [data-rune-static] skips overlay",
+    );
+    assert!(
+        !should_show_error_overlay(ErrorOverlayContext { fallback_prevented: true, ..base }),
+        "runegpufallback event.preventDefault() suppresses overlay",
+    );
+    assert!(
+        !should_show_error_overlay(ErrorOverlayContext {
+            canvas_hidden_before: false,
+            canvas_hidden_after: true,
+            ..base
+        }),
+        "canvas hidden or detached during fallback dispatch suppresses overlay",
+    );
+    assert!(
+        !should_show_error_overlay(ErrorOverlayContext { quitting: true, ..base }),
+        "app or island that called quit/unmount inside fallback hook skips overlay",
+    );
+}

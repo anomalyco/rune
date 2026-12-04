@@ -161,8 +161,12 @@ WebGPU device loss triggers bounded re-acquisition (3 losses per 5-minute window
 `CpuFirst::Off`, `App::web_document`, and inline `App::canvas_id` pages pause in place until
 restored or exhausted. When a page permanently falls back off the GPU or exhausts recovery (initial
 async failure, shader rejection, hand-over timeout, or exhausted device-loss recovery), Rune calls
-`App::on_gpu_fallback` and dispatches a bubbling `runegpufallback` `CustomEvent`
-(`detail: { stage, reason }`) on `canvas[data-rune-canvas]`.
+`App::on_gpu_fallback` and dispatches a bubbling, cancelable `runegpufallback` `CustomEvent`
+(`detail: { stage, reason }`) on `canvas[data-rune-canvas]`. On fatal GPU failures Rune also logs
+to `console.error` and mounts a `<pre data-rune-error>` overlay unless the host handled the
+fallback (`event.preventDefault()`, removing or hiding a previously visible canvas or its
+container during `runegpufallback` / `on_gpu_fallback`, calling `AppHandle::quit()` /
+`IslandHandle::unmount()`, or shipping `--html` `[data-rune-static]` on a `web_document`).
 `CpuFirst::Off`, `GpuLossPolicy::Terminal` (which never falls back to the CPU),
 `App::web_document` and inline `App::canvas_id` pages start without one.
 Both attributes are a stable hook: select the app's canvas with `canvas[data-rune-canvas]`
