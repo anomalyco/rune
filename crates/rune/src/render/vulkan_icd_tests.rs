@@ -39,13 +39,14 @@ fn decide_table_covers_every_fallback_condition_and_direct_happy_path() {
         debug_or_validation: false,
         previously_failed: false,
         env_override: false,
+        app_power_preference: false,
         hal_hook_available: true,
         loader_extension_supported: true,
         compositor_driver: Some("i915"),
         candidate_libraries: &libs,
     };
 
-    let cases: [(&str, DirectDriverInput<'_>, DirectDriverPlan<'_>); 10] = [
+    let cases: [(&str, DirectDriverInput<'_>, DirectDriverPlan<'_>); 11] = [
         (
             "happy path: Intel i915 with candidate lib",
             base.clone(),
@@ -75,6 +76,11 @@ fn decide_table_covers_every_fallback_condition_and_direct_happy_path() {
             "user override env var set",
             DirectDriverInput { env_override: true, ..base.clone() },
             DirectDriverPlan::Default(FallbackReason::EnvOverride),
+        ),
+        (
+            "app power preference set",
+            DirectDriverInput { app_power_preference: true, ..base.clone() },
+            DirectDriverPlan::Default(FallbackReason::AppPowerPreference),
         ),
         (
             "unpatched wgpu-hal workspace",
