@@ -11,6 +11,7 @@ members = [
     "crates/rune-spell",
     "crates/rune-text",
     "crates/rune-ref",
+    "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-i18n",
     "crates/rune-staging",
@@ -84,6 +85,7 @@ default-members = [
     "crates/rune-media",
     "crates/rune-spell",
     "crates/rune-text",
+    "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
     "crates/rune-kit",
@@ -222,6 +224,7 @@ rune-light = { path = "crates/rune-light" }
 rune-psychoscript = { path = "crates/rune-psychoscript" }
 rune-media = { path = "crates/rune-media", default-features = false }
 rune-mermaid = { path = "crates/rune-mermaid" }
+rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
 rune-notify = { path = "crates/rune-notify" }
 rune-ref = { path = "crates/rune-ref" }

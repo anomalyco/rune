@@ -4360,6 +4360,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-justify"
+version = "0.1.0"
+
+[[package]]
 name = "rune-kit"
 version = "0.0.1"
 dependencies = [
@@ -4575,6 +4579,7 @@ dependencies = [
  "parley_engine",
  "rune-core",
  "rune-image",
+ "rune-justify",
  "rune-motion",
  "rune-tiny-skia-path",
  "rustc-hash 2.1.3",

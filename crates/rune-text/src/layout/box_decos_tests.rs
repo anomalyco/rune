@@ -34,6 +34,7 @@ fn layout_with_boxes(
         shape_key: None,
         wrap_anywhere: false,
         pretty: false,
+        total_fit: false,
         redacted: false,
         by_line: false,
         by_paragraph: false,

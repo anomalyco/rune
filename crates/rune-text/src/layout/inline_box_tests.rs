@@ -337,6 +337,7 @@ fn measure_inline_matches_layout_to_the_bit() {
             shape_key: None,
             wrap_anywhere: false,
             pretty: false,
+            total_fit: false,
             redacted: false,
             by_line: false,
             by_paragraph: false,

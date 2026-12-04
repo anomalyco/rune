@@ -46,7 +46,30 @@ fn pad_size(font: TextStyle, pad: f32) -> f32 {
     size
 }
 
+/// What a justified paragraph keeps whole: each inline code span with its padding, and each
+/// link's label.
+pub(in crate::markdown) fn atoms(inl: &Inline) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<(usize, usize)> = inl.spans.iter().filter(|s| matches!(s.2, Style::Code | Style::CodePad | Style::Link)).map(|s| (s.0, s.1)).collect();
+    ranges.sort_unstable();
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.end => last.end = last.end.max(b),
+            _ => out.push(a..b),
+        }
+    }
+    out
+}
+
 impl Renderer {
+    /// `e`, the document's last paragraph, showing only its first `lines` lines
+    /// ([`Markdown::reveal_lines`]).
+    pub(in crate::markdown) fn revealing(&self, e: El, lines: f32) -> El {
+        let line = self.s.body.line_px();
+        let fade = if lines.fract() > 0.0 { line * 0.75 } else { 0.0 };
+        col().w_full().max_h(lines * line).clip_fade(0.0, 0.0, 0.0, fade).child(e)
+    }
+
     pub(in crate::markdown) fn spans(&self, inl: &Inline, font: TextStyle) -> Vec<Span> {
         let inl = &*self.with_code_links(inl);
         let s = &self.s;
@@ -251,12 +274,18 @@ impl Renderer {
         }
     }
 
-    pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color) -> El {
+    pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: bool) -> El {
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item.
         // Greedy wrapping matches browser prose layout and guarantees a streamed reply never
         // re-breaks lines or changes height on the frame streaming ends.
-        let mut e = rich(inl.text.clone(), self.spans(inl, style)).font(style).color(color).exact_lines().wrap_greedy();
+        let mut e = rich(inl.text.clone(), self.spans(inl, style)).font(style).color(color).exact_lines();
+        let code = inl.spans.iter().any(|s| matches!(s.2, Style::Code));
+        e = if justify && inl.text.contains(' ') && !(code && self.flow.get().quoted) {
+            e.justify_total_fit().no_wrap_ranges(atoms(inl))
+        } else {
+            e.wrap_greedy()
+        };
         if self.wrap_anywhere {
             e = e.wrap_anywhere();
         }

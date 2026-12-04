@@ -36,6 +36,7 @@ parley = { workspace = true, features = ["std"] }
 parley_engine = { workspace = true }
 rune-core = { workspace = true }
 rune-image = { workspace = true }
+rune-justify = { workspace = true }
 rune-motion = { workspace = true }
 rustc-hash = { workspace = true }
 skrifa = { workspace = true }
