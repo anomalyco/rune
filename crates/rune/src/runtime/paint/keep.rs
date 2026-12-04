@@ -49,6 +49,7 @@ pub(in crate::runtime) struct PaintRec {
     help: [u32; 2],
     drop: [u32; 2],
     pages: [u32; 2],
+    images: [u32; 2],
     glyphs: [u32; 2],
     /// What its own fields say (`static_ok`), kept while its epoch is.
     fits: bool,
@@ -57,7 +58,7 @@ pub(in crate::runtime) struct PaintRec {
 
 impl Default for PaintRec {
     fn default() -> Self {
-        PaintRec { id: NodeId(u64::MAX), epoch: 0, up: 0, own: 0, inh: 0, end: 0, inst: [0; 2], hits: [0; 2], wheel: [0; 2], overlay: [0; 2], help: [0; 2], drop: [0; 2], pages: [0; 2], glyphs: [0; 2], fits: false, keep: false }
+        PaintRec { id: NodeId(u64::MAX), epoch: 0, up: 0, own: 0, inh: 0, end: 0, inst: [0; 2], hits: [0; 2], wheel: [0; 2], overlay: [0; 2], help: [0; 2], drop: [0; 2], pages: [0; 2], images: [0; 2], glyphs: [0; 2], fits: false, keep: false }
     }
 }
 
@@ -85,6 +86,8 @@ pub(in crate::runtime) struct PaintKeep {
     sticky_frame: Vec<[f32; 8]>,
     pages: Vec<(u16, u32)>,
     prev_pages: Vec<(u16, u32)>,
+    images: Vec<crate::pixels::Held>,
+    prev_images: Vec<crate::pixels::Held>,
     /// Nodes presented again since the last paint.
     pub(in crate::runtime) moved: Vec<NodeId>,
     moved_at: Vec<bool>,
@@ -269,6 +272,7 @@ impl RuntimeCore {
         std::mem::swap(&mut k.recs, &mut k.prev);
         std::mem::swap(&mut k.shift, &mut k.prev_shift);
         std::mem::swap(&mut k.pages, &mut k.prev_pages);
+        std::mem::swap(&mut k.images, &mut k.prev_images);
         // The other pairs too, as the instances above: a paint that grows one buffer doesn't
         // leave the frame after it to grow the other.
         twin(&mut self.marks, &k.marks);
@@ -281,6 +285,8 @@ impl RuntimeCore {
         twin(&mut self.paint.inh_cold, &k.inh_cold);
         twin(&mut k.pages, &k.prev_pages);
         k.pages.clear();
+        twin(&mut k.images, &k.prev_images);
+        k.images.clear();
         k.recs.clear();
         k.recs.resize(self.tree.nodes.len(), PaintRec::default());
         k.shift.clear();
@@ -428,6 +434,7 @@ impl RuntimeCore {
             help: [self.hit.help_hits.len() as u32; 2],
             drop: [self.hit.drop_hits.len() as u32; 2],
             pages: [self.paint.keep.pages.len() as u32; 2],
+            images: [self.paint.keep.images.len() as u32; 2],
             glyphs: [glyphs as u32; 2],
             fits: self.paint.keep.fits[i],
             keep,
@@ -458,8 +465,10 @@ impl RuntimeCore {
         let force_copy = k.force_copy;
         #[cfg(not(test))]
         let force_copy = false;
+        let imgs = r.images[0] as usize..r.images[1] as usize;
         if r.inh == inh {
             if cfg!(debug_assertions) && !force_copy {
+                if !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) { return None; }
                 // Checked as one: what it holds paints as it does, inside it.
                 let (a, b) = self.paint.keep.verify_span;
                 if !(a..b).contains(&i) {
@@ -470,6 +479,7 @@ impl RuntimeCore {
                 }
                 return None;
             }
+            if !self.images.hold_all(&self.paint.keep.prev_images[imgs]) { return None; }
             self.keep_copy(i, o, end, glyph_count);
             self.paint.keep.hi = self.paint.keep.hi.max(end);
             return Some(end - i);
@@ -477,6 +487,9 @@ impl RuntimeCore {
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let plan = shift::plan(self, i, o, pinh, pcold, inh, inh_base)?;
         if cfg!(debug_assertions) && !force_copy {
+            if plan.mode == shift::ShiftMode::Visible && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
+                return None;
+            }
             let (a, b) = self.paint.keep.verify_span;
             if !(a..b).contains(&i) {
                 self.paint.keep.verify[i] = o as u32;
@@ -484,6 +497,9 @@ impl RuntimeCore {
                 self.paint.keep.verify_span = (i, end);
                 self.paint.keep.kept += end - i;
             }
+            return None;
+        }
+        if plan.mode == shift::ShiftMode::Visible && !self.images.hold_all(&self.paint.keep.prev_images[imgs]) {
             return None;
         }
         shift::copy_shifted(self, i, o, end, plan, glyph_count);
@@ -496,7 +512,7 @@ impl RuntimeCore {
         k.open.pop();
         let r = k.prev[o];
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        let at = [self.instances.len(), self.hit.hits.len(), self.hit.overlay_hits.len(), k.pages.len()];
+        let at = [self.instances.len(), self.hit.hits.len(), self.hit.overlay_hits.len(), k.pages.len(), k.images.len()];
         self.instances.extend_from_slice(&k.instances[range(r.inst)]);
         let mut copied_mark = false;
         if self.track_marks {
@@ -523,6 +539,7 @@ impl RuntimeCore {
         for &(page, texels) in &k.prev_pages[pages] {
             self.text.touch_quad(page, texels);
         }
+        k.images.extend_from_slice(&k.prev_images[range(r.images)]);
         *glyph_count += (r.glyphs[1] - r.glyphs[0]) as usize;
         let len = end - i;
         self.paint.drawn[i..end].copy_from_slice(&k.drawn[o..o + len]);
@@ -571,6 +588,7 @@ impl RuntimeCore {
                 help: shift(p.help, r.help[0], at_help),
                 drop: shift(p.drop, r.drop[0], at_drop),
                 pages: shift(p.pages, r.pages[0], at[3]),
+                images: shift(p.images, r.images[0], at[4]),
                 glyphs: shift(p.glyphs, r.glyphs[0], glyphs as usize),
                 ..p
             };
@@ -588,16 +606,19 @@ impl RuntimeCore {
     /// Node `i` painted itself (not yet its children): what it emitted, and what painting it
     /// found, say whether it can be copied.
     pub(in crate::runtime) fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
+        let node_image = std::mem::take(&mut self.paint.node_image);
         if !self.paint.keep.recording { return; }
         if let Some(info) = shift_node {
             shift::note_painted(self, i, info);
         }
         let k = &mut self.paint.keep;
         let start = k.recs[i].inst[0] as usize;
-        let mut ok = painted_ok;
+        let (mut ok, mut img_insts) = (painted_ok, 0usize);
         for q in &self.instances[start..] {
             let kind = q.params[1];
-            if kind == KIND_IMAGE || kind == KIND_EFFECT || kind == crate::render::KIND_BACKDROP_BLUR || (kind == KIND_GLYPH && q.radii[3] > 0.0) {
+            if kind == KIND_IMAGE {
+                img_insts += 1;
+            } else if kind == KIND_EFFECT || kind == crate::render::KIND_BACKDROP_BLUR || (kind == KIND_GLYPH && q.radii[3] > 0.0) {
                 ok = false;
             } else if kind == KIND_GLYPH {
                 let (page, texels) = (q.params[2] as u16, (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32);
@@ -607,6 +628,11 @@ impl RuntimeCore {
                     None => k.pages.push((page, texels)),
                 }
             }
+        }
+        match node_image {
+            NodeImage::Held(held) if img_insts == 1 => k.images.push(held),
+            NodeImage::None if img_insts == 0 => {}
+            _ => ok = false,
         }
         k.recs[i].keep &= ok;
     }
@@ -656,6 +682,7 @@ impl RuntimeCore {
             rec.wheel[1] = self.hit.wheel_hits.len() as u32;
             rec.overlay[1] = self.hit.overlay_hits.len() as u32;
             rec.pages[1] = k.pages.len() as u32;
+            rec.images[1] = k.images.len() as u32;
             rec.glyphs[1] = *glyph_count as u32;
             let closed = *rec;
             if let Some(p) = self.tree.nodes[r].parent {
@@ -732,6 +759,7 @@ impl RuntimeCore {
         if self.hit.overlay_hits[range(now.overlay)] != k.overlay[range(was.overlay)] { differ.push("overlay hits"); }
         if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }
         if k.pages[range(now.pages)] != k.prev_pages[range(was.pages)] { differ.push("atlas pages"); }
+        if k.images[range(now.images)] != k.prev_images[range(was.images)] { differ.push("held images"); }
         if !differ.is_empty() {
             let path = self.tree.nodes[r].path.as_str();
             self.paint.keep.record_mismatch(false, path, &differ);
@@ -747,6 +775,7 @@ mod scan;
 mod shift;
 #[path = "slide.rs"]
 mod slide;
+pub(in crate::runtime::paint) use scan::NodeImage;
 pub(in crate::runtime) use shift::ShiftNode;
 
 impl PaintKeep {
@@ -759,10 +788,12 @@ impl PaintKeep {
         shrink_vec(&mut self.recs, nf);
         shrink_vec(&mut self.shift, nf);
         shrink_vec(&mut self.pages, 64);
+        shrink_vec(&mut self.images, 64);
         shrink_vec(&mut self.moved, 64);
         shrink_clear(&mut self.prev, nf);
         shrink_clear(&mut self.prev_shift, nf);
         shrink_clear(&mut self.prev_pages, 64);
+        shrink_clear(&mut self.prev_images, 64);
         shrink_clear(&mut self.instances, inf);
         shrink_clear(&mut self.marks, inf);
         shrink_clear(&mut self.hits, nf);
@@ -807,3 +838,6 @@ mod tests;
 #[cfg(test)]
 #[path = "keep_modal_tests.rs"]
 mod modal_tests;
+#[cfg(test)]
+#[path = "keep_pixels_tests.rs"]
+mod pixels_tests;

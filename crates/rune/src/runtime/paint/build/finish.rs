@@ -131,6 +131,7 @@ impl RuntimeCore {
         self.paint.animated_icons = false;
         self.paint.animated_icons_shown = false;
         self.paint.node_animated_icon = false;
+        self.paint.node_image = paint_keep::NodeImage::None;
         self.paint.caret_blink_seen = false;
         self.paint.icon_anim_wake = None;
         if self.caret_blink_eligible() {

@@ -737,6 +737,7 @@ impl RuntimeCore {
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
             self.paint.node_animated_icon = false;
+            self.paint.node_image = paint_keep::NodeImage::None;
             let un_snapped_offset = n.vis.offset != [0.0; 2] && !own_offset_snapped;
             let shape_origin = if off_d_rest == [0.0; 2] {
                 [rect_pt[0], rect_pt[1]]

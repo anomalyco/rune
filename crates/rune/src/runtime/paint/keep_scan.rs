@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
+#[derive(Clone, Copy, Default)]
+pub(in crate::runtime::paint) enum NodeImage {
+    #[default]
+    None,
+    Held(crate::pixels::Held),
+    Unkeepable,
+}
+
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct InhBaseKey {
@@ -254,7 +263,6 @@ pub(super) fn static_ok(n: &Node) -> bool {
         vc.backdrop_blur <= 0.0
             && vc.effect.is_none()
             && vc.shader.is_none()
-            && vc.pixels.is_none()
             && vc.web_image.is_none()
     });
     let text_cold_ok = n.text.as_ref().and_then(|t| t.cold.get()).is_none_or(|tc| {
