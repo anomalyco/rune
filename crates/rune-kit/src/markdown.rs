@@ -102,7 +102,7 @@ pub use task::TaskActiveMark;
 use crate::budget::Budget;
 use crate::syntax::{Highlighter, SyntaxTheme};
 pub use crate::syntax::Syntax;
-use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkWire};
+use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
 pub use cache::parse_cached;
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};
@@ -298,6 +298,7 @@ pub struct Markdown {
     on_task: Option<TaskWire>,
     tasks_read_only: bool,
     link_ring: Option<LinkRing>,
+    link_targets: Option<LinkTargets>,
     code_link: Option<CodeLink>,
     selectable: bool,
     copy_source: bool,
@@ -334,7 +335,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), autolink: true, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, code_link: None,
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), autolink: true, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, hard_breaks: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -712,6 +713,7 @@ impl Markdown {
             && self.link_look.is_none()
             && self.link_help.is_none()
             && self.link_ring.is_none()
+            && self.link_targets.is_none()
             && self.code_link.is_none()
             && self.on_task.is_none()
             && !(self.selectable && self.copy_source)

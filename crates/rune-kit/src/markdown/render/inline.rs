@@ -70,8 +70,12 @@ impl Renderer<'_> {
         col().w_full().max_h(lines * line).clip_fade(0.0, 0.0, 0.0, fade).child(e)
     }
 
+    #[cfg(test)]
     pub(in crate::markdown) fn spans(&self, inl: &Inline, font: TextStyle) -> Vec<Span> {
-        let inl = &*self.with_code_links(inl);
+        self.spans_resolved(&self.resolve_links(inl), font)
+    }
+
+    pub(in crate::markdown) fn spans_resolved(&self, inl: &Inline, font: TextStyle) -> Vec<Span> {
         let s = &self.s;
         let base = font.size;
         let code_ranges = self.code_link_ranges(inl);
@@ -226,16 +230,16 @@ impl Renderer<'_> {
         if self.selectable { e.selectable(true).selection_color(self.s.selection) } else { e }
     }
 
-    /// `e`, the text of `inl`, with its strikethroughs, highlights, links and selectable, copying
-    /// without inline code's padding.
-    pub(in crate::markdown) fn select_inline(&self, mut e: El, inl: &Inline, map: Option<&SpanMap>) -> El {
+    /// `e`, the text of `inl` (already resolved via [`Self::resolve_links`]), with its
+    /// strikethroughs, highlights, links and selectable, copying without inline code's padding.
+    pub(in crate::markdown) fn select_inline_resolved(&self, mut e: El, inl: &Inline, map: Option<&SpanMap>) -> El {
         for &(a, b, st) in &inl.spans {
             if matches!(st, Style::Strike) {
                 e = e.strike(a, b, None);
             }
         }
         e = e.text_highlights(self.text_highlights_for(&inl.text, map));
-        let e = self.select(self.wire_link(self.link_icons(e, inl), inl));
+        let e = self.select(self.wire_link_resolved(self.link_icons(e, inl), inl));
         if !self.selectable { return e; }
         inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0..s.1))
     }
@@ -275,14 +279,15 @@ impl Renderer<'_> {
     }
 
     pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: bool) -> El {
+        let resolved = self.resolve_links(inl);
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item.
         // Greedy wrapping matches browser prose layout and guarantees a streamed reply never
         // re-breaks lines or changes height on the frame streaming ends.
-        let mut e = rich(inl.text.clone(), self.spans(inl, style)).font(style).color(color).exact_lines();
+        let mut e = rich(inl.text.clone(), self.spans_resolved(&resolved, style)).font(style).color(color).exact_lines();
         let code = inl.spans.iter().any(|s| matches!(s.2, Style::Code));
         e = if justify && inl.text.contains(' ') && !(code && self.flow.get().quoted) {
-            e.justify_total_fit().no_wrap_ranges(atoms(inl))
+            e.justify_total_fit().no_wrap_ranges(atoms(&resolved))
         } else {
             e.wrap_greedy()
         };
@@ -297,6 +302,6 @@ impl Renderer<'_> {
             Some((cols, lead, before)) => e.copy_prefix(format!("{}{}", " ".repeat(cols), lead.marker())).copy_breaks(before, 1),
             None => e.copy_breaks(2, 2),
         };
-        self.select_inline(e, inl, map)
+        self.select_inline_resolved(e, &resolved, map)
     }
 }
