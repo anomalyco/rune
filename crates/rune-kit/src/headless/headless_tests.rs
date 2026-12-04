@@ -370,11 +370,11 @@ fn headless_listbox_keyboard_roving_disabled_skip_typeahead_and_aria() {
     assert_eq!(list["role"], "list-box");
     assert_eq!(list["orientation"], "vertical");
     assert!(has_state(list, "multiselectable"));
-    assert_eq!(list["activeDescendant"], "fruits-item-0");
-    assert_eq!(find_a11y(&tree, "fruits-item-0").unwrap()["role"], "list-box-option");
-    assert!(has_state(find_a11y(&tree, "fruits-item-1").unwrap(), "disabled"));
+    assert_eq!(list["activeDescendant"], "fruits-item-apple");
+    assert_eq!(find_a11y(&tree, "fruits-item-apple").unwrap()["role"], "list-box-option");
+    assert!(has_state(find_a11y(&tree, "fruits-item-apricot").unwrap(), "disabled"));
 
-    rt.update(|_, tx| tx.focus("fruits-item-0", true));
+    rt.update(|_, tx| tx.focus("fruits-item-apple", true));
     rt.frame(0.0);
 
     // ArrowDown from 0 skips disabled 1 -> 2 ("Banana").
@@ -578,10 +578,10 @@ fn headless_menu_anchored_and_vertical_tabs_parts() {
 
     let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "act-content").unwrap()["role"], "menu");
-    assert_eq!(find_a11y(&tree, "act-content-item-0").unwrap()["role"], "menu-item");
+    assert_eq!(find_a11y(&tree, "act-content-item-edit").unwrap()["role"], "menu-item");
 
     // Focus first item, Down skips disabled "delete" -> "share", Enter chooses & closes.
-    rt.update(|_, tx| tx.focus("act-content-item-0", true));
+    rt.update(|_, tx| tx.focus("act-content-item-edit", true));
     rt.frame(0.0);
     press_key(&mut rt, Key::Down);
     press_key(&mut rt, Key::Enter);

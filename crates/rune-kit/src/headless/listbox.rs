@@ -2,6 +2,8 @@
 //! roving keyboard navigation, type-ahead, and render-prop / slot-based custom visuals.
 
 use std::any::Any;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rune::{El, HasPopup, KeyEvent, Orientation, Tx, col, el, row};
@@ -13,11 +15,85 @@ use crate::{Placement, nonblank};
 
 type AnyState = dyn Any + 'static;
 type ActiveCb = Rc<dyn Fn(&mut AnyState, usize, &mut Tx)>;
+type ActiveIdCb = Rc<dyn Fn(&mut AnyState, &str, &mut Tx)>;
 type ChooseCb = Rc<dyn Fn(&mut AnyState, usize, &str, &mut Tx)>;
 type EscapeCb = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
 type BindKey = Box<dyn FnOnce(El, Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>) -> El>;
 type BindPress = Rc<dyn Fn(El, Rc<dyn Fn(&mut AnyState, &mut Tx)>) -> El>;
 type RenderItem = Box<dyn Fn(ListboxItemState<'_>) -> El>;
+
+enum ActiveSelection {
+    None,
+    Index(usize),
+    Id(String),
+}
+
+struct NavItem {
+    id: String,
+    label: String,
+    key: String,
+    disabled: bool,
+}
+
+/// Derives a unique `El::key` per item under `list_key`:
+/// - Non-blank unique ids map to `"{list_key}-item-{id}"`.
+/// - Duplicate non-blank ids map to an unused `"{list_key}-item-{id}#{n}"` (`n >= 2`).
+/// - Blank/empty ids fall back to an unused positional `"{list_key}-item-{index}"`.
+///
+/// Fallbacks never claim a suffix that belongs to a later item's real id.
+fn resolve_item_keys(list_key: &str, items: &[ListboxItem]) -> Vec<String> {
+    let mut remaining: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+    for item in items {
+        let id = item.id.as_str();
+        if !id.trim().is_empty() {
+            *remaining.entry(id).or_insert(0) += 1;
+        }
+    }
+
+    let mut used: HashSet<Cow<'_, str>> = HashSet::with_capacity(items.len());
+    let mut dup_next: HashMap<&str, usize> = HashMap::new();
+    let mut blank_next = 0usize;
+    let mut keys = Vec::with_capacity(items.len());
+
+    for (i, item) in items.iter().enumerate() {
+        let id = item.id.as_str();
+        if !id.trim().is_empty() {
+            if let Some(rem) = remaining.get_mut(id) {
+                *rem -= 1;
+            }
+            if used.insert(Cow::Borrowed(id)) {
+                keys.push(Listbox::item_key(list_key, id));
+                continue;
+            }
+            let next = dup_next.entry(id).or_insert(2);
+            loop {
+                let cand = format!("{id}#{next}");
+                *next += 1;
+                if !used.contains(cand.as_str())
+                    && remaining.get(cand.as_str()).copied().unwrap_or(0) == 0
+                {
+                    let key = Listbox::item_key(list_key, &cand);
+                    used.insert(Cow::Owned(cand));
+                    keys.push(key);
+                    break;
+                }
+            }
+        } else {
+            let mut cand = i.to_string();
+            while used.contains(cand.as_str())
+                || remaining.get(cand.as_str()).copied().unwrap_or(0) > 0
+            {
+                cand = blank_next.to_string();
+                blank_next += 1;
+            }
+            let key = Listbox::item_key(list_key, &cand);
+            used.insert(Cow::Owned(cand));
+            keys.push(key);
+        }
+    }
+
+    keys
+}
 
 /// State passed to a [`Listbox::render_item`] or [`Menu::render_item`] render callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,11 +185,12 @@ pub struct Listbox {
     multiselectable: bool,
     wrap: bool,
     space_activates: bool,
-    active: Option<usize>,
+    active: ActiveSelection,
     items: Vec<ListboxItem>,
     container: Option<El>,
     render_item: Option<RenderItem>,
     on_active: Option<ActiveCb>,
+    on_active_id: Option<ActiveIdCb>,
     on_choose: Option<ChooseCb>,
     on_escape: Option<EscapeCb>,
     bind_key: Option<BindKey>,
@@ -132,16 +209,23 @@ impl Listbox {
             multiselectable: false,
             wrap: true,
             space_activates: true,
-            active: None,
+            active: ActiveSelection::None,
             items: Vec::new(),
             container: None,
             render_item: None,
             on_active: None,
+            on_active_id: None,
             on_choose: None,
             on_escape: None,
             bind_key: None,
             bind_press: None,
         }
+    }
+
+    /// Returns the element key assigned to an option with a unique non-blank `item_id` inside a
+    /// [`Listbox`] keyed `list_key` (`"{list_key}-item-{item_id}"`).
+    pub fn item_key(list_key: &str, item_id: &str) -> String {
+        format!("{list_key}-item-{item_id}")
     }
 
     /// Switches ARIA roles from `listbox`/`option` to `menu`/`menuitem`.
@@ -181,9 +265,20 @@ impl Listbox {
         self
     }
 
-    /// Sets the currently active (highlighted / focused) item index.
+    /// Sets the currently active (highlighted / focused) item by zero-based index.
+    ///
+    /// Prefer [`Self::active_id`] when items can filter, insert, or reorder.
     pub fn active(mut self, index: Option<usize>) -> Self {
-        self.active = index;
+        self.active = index.map_or(ActiveSelection::None, ActiveSelection::Index);
+        self
+    }
+
+    /// Sets the currently active (highlighted / focused) item by its stable [`ListboxItem::id`].
+    ///
+    /// If `id` is `None`, missing from the current items, or matches only disabled items, the
+    /// active stop falls back to the first selected enabled item or the first enabled item.
+    pub fn active_id(mut self, id: Option<&str>) -> Self {
+        self.active = id.map_or(ActiveSelection::None, |id| ActiveSelection::Id(id.to_owned()));
         self
     }
 
@@ -223,6 +318,26 @@ impl Listbox {
         self.on_active = Some(Rc::new(move |s: &mut AnyState, i: usize, tx: &mut Tx| {
             if let Some(s) = s.downcast_mut::<S>() {
                 f(s, i, tx);
+            }
+        }));
+        self
+    }
+
+    /// Called when keyboard roving navigation moves the active item, passing its stable
+    /// [`ListboxItem::id`].
+    pub fn on_active_id<S: 'static>(self, f: impl Fn(&mut S, &str) + 'static) -> Self {
+        self.on_active_id_tx(move |s: &mut S, id, _: &mut Tx| f(s, id))
+    }
+
+    /// [`Self::on_active_id`] with [`Tx`].
+    pub fn on_active_id_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &str, &mut Tx) + 'static,
+    ) -> Self {
+        self.ensure_state_binders::<S>();
+        self.on_active_id = Some(Rc::new(move |s: &mut AnyState, id: &str, tx: &mut Tx| {
+            if let Some(s) = s.downcast_mut::<S>() {
+                f(s, id, tx);
             }
         }));
         self
@@ -271,9 +386,13 @@ impl Listbox {
     /// Builds the headless listbox or menu element.
     pub fn build(self) -> El {
         let count = self.items.len();
-        let active_idx = self
-            .active
-            .filter(|&i| i < count && !self.items[i].disabled)
+        let item_keys = resolve_item_keys(&self.key, &self.items);
+        let controlled_active = match &self.active {
+            ActiveSelection::None => None,
+            ActiveSelection::Index(i) => (*i < count && !self.items[*i].disabled).then_some(*i),
+            ActiveSelection::Id(id) => self.items.iter().position(|it| it.id == *id && !it.disabled),
+        };
+        let active_idx = controlled_active
             .or_else(|| self.items.iter().position(|it| it.selected && !it.disabled))
             .or_else(|| self.items.iter().position(|it| !it.disabled));
 
@@ -293,34 +412,37 @@ impl Listbox {
             root = root.label(label);
         }
         if let Some(idx) = active_idx {
-            root = root.active_descendant(format!("{}-item-{idx}", self.key));
+            root = root.active_descendant(item_keys[idx].clone());
         }
 
-        let nav_meta: Rc<[(String, String, bool)]> = self
+        let nav_meta: Rc<[NavItem]> = self
             .items
             .iter()
-            .map(|it| (it.id.clone(), it.label.clone(), it.disabled))
+            .zip(item_keys.iter())
+            .map(|(it, key)| NavItem {
+                id: it.id.clone(),
+                label: it.label.clone(),
+                key: key.clone(),
+                disabled: it.disabled,
+            })
             .collect();
 
         if let Some(bind_key) = self.bind_key {
-            let key_prefix = self.key.clone();
             let axis = match self.orientation {
                 Orientation::Horizontal => RovingAxis::Horizontal,
                 Orientation::Vertical => RovingAxis::Vertical,
             };
             let wrap = self.wrap;
             let space_activates = self.space_activates;
-            let controlled_active = self.active;
             let on_active = self.on_active.clone();
+            let on_active_id = self.on_active_id.clone();
             let on_choose = self.on_choose.clone();
             let on_escape = self.on_escape.clone();
 
             let handler = Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| -> bool {
                 let current = controlled_active.or_else(|| {
-                    let prefix = format!("{key_prefix}-item-");
                     tx.focused()
-                        .and_then(|k| k.strip_prefix(&prefix))
-                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|focused| nav_meta.iter().position(|item| item.key == focused))
                 });
                 let mut roving = RovingFocus::new()
                     .axis(axis)
@@ -332,21 +454,24 @@ impl Listbox {
                     tx.key_direction(),
                     tx.clock(),
                     nav_meta.len(),
-                    |i| nav_meta[i].1.as_str(),
-                    |i| nav_meta[i].2,
+                    |i| nav_meta[i].label.as_str(),
+                    |i| nav_meta[i].disabled,
                 ) {
                     RovingOutcome::Moved(idx) => {
-                        let item_key = format!("{key_prefix}-item-{idx}");
+                        let item_key = nav_meta[idx].key.clone();
                         tx.focus(item_key.clone(), true);
                         tx.scroll_into_view(item_key);
                         if let Some(cb) = &on_active {
                             cb(s, idx, tx);
                         }
+                        if let Some(cb) = &on_active_id {
+                            cb(s, &nav_meta[idx].id, tx);
+                        }
                         true
                     }
                     RovingOutcome::Activate(idx) => {
                         if let Some(cb) = &on_choose {
-                            cb(s, idx, &nav_meta[idx].0, tx);
+                            cb(s, idx, &nav_meta[idx].id, tx);
                             true
                         } else {
                             false
@@ -367,7 +492,7 @@ impl Listbox {
         }
 
         let is_option = self.item_role == "option";
-        for (i, item) in self.items.into_iter().enumerate() {
+        for (i, (item, item_key)) in self.items.into_iter().zip(item_keys).enumerate() {
             let is_active = active_idx == Some(i);
             let visual = if let Some(render) = &self.render_item {
                 render(ListboxItemState {
@@ -383,7 +508,7 @@ impl Listbox {
             };
 
             let mut row_el = visual
-                .key(format!("{}-item-{i}", self.key))
+                .key(item_key)
                 .role(self.item_role)
                 .label(item.label)
                 .position_in_set(i + 1, count)
@@ -451,9 +576,17 @@ impl Menu {
         self
     }
 
-    /// Sets the active menu item index.
+    /// Sets the active menu item by zero-based index.
+    ///
+    /// Prefer [`Self::active_id`] when items can filter, insert, or reorder.
     pub fn active(mut self, index: Option<usize>) -> Self {
         self.listbox = self.listbox.active(index);
+        self
+    }
+
+    /// Sets the active menu item by its stable [`MenuItem::id`].
+    pub fn active_id(mut self, id: Option<&str>) -> Self {
+        self.listbox = self.listbox.active_id(id);
         self
     }
 
@@ -511,6 +644,27 @@ impl Menu {
         self
     }
 
+    /// [`Self::on_active`] with [`Tx`].
+    pub fn on_active_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
+        self.listbox = self.listbox.on_active_tx(f);
+        self
+    }
+
+    /// Called when keyboard roving moves the active menu item, passing its stable [`MenuItem::id`].
+    pub fn on_active_id<S: 'static>(mut self, f: impl Fn(&mut S, &str) + 'static) -> Self {
+        self.listbox = self.listbox.on_active_id(f);
+        self
+    }
+
+    /// [`Self::on_active_id`] with [`Tx`].
+    pub fn on_active_id_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &str, &mut Tx) + 'static,
+    ) -> Self {
+        self.listbox = self.listbox.on_active_id_tx(f);
+        self
+    }
+
     /// Called when an enabled menu item is chosen.
     pub fn on_choose<S: 'static>(mut self, f: impl Fn(&mut S, usize, &str) + 'static) -> Self {
         self.listbox = self.listbox.on_choose(f);
@@ -536,12 +690,16 @@ impl Menu {
     }
 
     /// Builds a standalone inline headless menu without a popover wrapper.
+    ///
+    /// Each item's element key defaults to `"{key}-menu-item-{id}"`.
     pub fn build(self) -> El {
         self.listbox.build()
     }
 
     /// Builds the trigger in place and mounts the menu as an anchored modal overlay in `layer`
     /// while `open` is true.
+    ///
+    /// Each item's element key defaults to `"{key}-content-item-{id}"`.
     pub fn build_anchored(mut self, layer: &mut Vec<El>) -> El {
         self.listbox.key = crate::overlays::overlay::content_key(&self.key);
         let mut pop = Popover::new(self.key)
@@ -562,3 +720,7 @@ impl Menu {
         pop.build(layer)
     }
 }
+
+#[cfg(test)]
+#[path = "listbox_tests.rs"]
+mod tests;
