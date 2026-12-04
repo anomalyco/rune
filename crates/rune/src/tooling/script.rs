@@ -313,7 +313,8 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 let repeat = e["repeat"].as_bool().unwrap_or(false);
                 // `"code"` names a press's physical key (`"7"` for `⌘⇧7`), with a `Tx::key_base`; it comes back up straight after.
                 if let Some(code) = e["code"].as_str() {
-                    let code = code.parse::<crate::Shortcut>().unwrap_or_else(|e| die(&e.to_string())).physical_key();
+                    let code = crate::input::key_table::physical_key_from_dom(code)
+                        .unwrap_or_else(|| code.parse::<crate::Shortcut>().unwrap_or_else(|e| die(&e.to_string())).physical_key());
                     let base = script_key_base(&e, name, mods);
                     let press = |pressed| crate::PhysicalInput::Key { key: code, mods, pressed, repeat: repeat && pressed, text: None, consumed_mods: Default::default() };
                     if ty == "key-up" {

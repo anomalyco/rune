@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use winit::keyboard::NamedKey;
 
 use super::chord::{ChordKey, ChordMod, KeyPlatform};
+use crate::PhysicalKeyCode;
 use crate::edit::{Key, MediaKey, Mods};
 
 /// One modifier's parse aliases (canonical first) and keycap labels per platform.
@@ -280,6 +281,103 @@ pub fn key_from_dom(name: &str) -> Option<Key> {
     (name.chars().count() == 1).then(|| Key::Text(name.to_owned()))
 }
 
+// ── Physical Key Codes (W3C UI Events `KeyboardEvent.code`) ──────────────────
+
+macro_rules! dom_code_table {
+    ($($variant:ident => $name:literal),* $(,)?) => {
+        /// The W3C UI Events `KeyboardEvent.code` name of `key` (`"KeyA"`, `"ShiftLeft"`,
+        /// `"Numpad0"`, `"IntlBackslash"`, `"MetaLeft"` for [`PhysicalKeyCode::SuperLeft`]),
+        /// or `None` for keys without a W3C `code` value (such as [`PhysicalKeyCode::Meta`]).
+        ///
+        /// ```
+        /// use rune::{PhysicalKeyCode, dom_code};
+        ///
+        /// assert_eq!(dom_code(PhysicalKeyCode::KeyA), Some("KeyA"));
+        /// assert_eq!(dom_code(PhysicalKeyCode::SuperLeft), Some("MetaLeft"));
+        /// assert_eq!(dom_code(PhysicalKeyCode::IntlBackslash), Some("IntlBackslash"));
+        /// assert_eq!(dom_code(PhysicalKeyCode::Meta), None);
+        /// ```
+        pub const fn dom_code(key: PhysicalKeyCode) -> Option<&'static str> {
+            match key {
+                $(PhysicalKeyCode::$variant => Some($name),)*
+                _ => None,
+            }
+        }
+
+        /// The [`PhysicalKeyCode`] for a W3C UI Events `KeyboardEvent.code` name (`"KeyA"`,
+        /// `"MetaLeft"`, `"Numpad0"`, `"IntlBackslash"`). Case-sensitive; `None` for unknown
+        /// or unmapped names.
+        ///
+        /// ```
+        /// use rune::{PhysicalKeyCode, physical_key_from_dom};
+        ///
+        /// assert_eq!(physical_key_from_dom("KeyA"), Some(PhysicalKeyCode::KeyA));
+        /// assert_eq!(physical_key_from_dom("MetaLeft"), Some(PhysicalKeyCode::SuperLeft));
+        /// assert_eq!(physical_key_from_dom("SuperLeft"), None);
+        /// ```
+        pub fn physical_key_from_dom(code: &str) -> Option<PhysicalKeyCode> {
+            match code {
+                $($name => Some(PhysicalKeyCode::$variant),)*
+                _ => None,
+            }
+        }
+
+        #[cfg(test)]
+        const DOM_CODES: &[(PhysicalKeyCode, &str)] = &[
+            $((PhysicalKeyCode::$variant, $name),)*
+        ];
+    };
+}
+
+dom_code_table! {
+    // Writing system keys
+    Backquote => "Backquote", Backslash => "Backslash", BracketLeft => "BracketLeft", BracketRight => "BracketRight", Comma => "Comma",
+    Digit0 => "Digit0", Digit1 => "Digit1", Digit2 => "Digit2", Digit3 => "Digit3", Digit4 => "Digit4",
+    Digit5 => "Digit5", Digit6 => "Digit6", Digit7 => "Digit7", Digit8 => "Digit8", Digit9 => "Digit9",
+    Equal => "Equal", IntlBackslash => "IntlBackslash", IntlRo => "IntlRo", IntlYen => "IntlYen",
+    KeyA => "KeyA", KeyB => "KeyB", KeyC => "KeyC", KeyD => "KeyD", KeyE => "KeyE", KeyF => "KeyF", KeyG => "KeyG",
+    KeyH => "KeyH", KeyI => "KeyI", KeyJ => "KeyJ", KeyK => "KeyK", KeyL => "KeyL", KeyM => "KeyM", KeyN => "KeyN",
+    KeyO => "KeyO", KeyP => "KeyP", KeyQ => "KeyQ", KeyR => "KeyR", KeyS => "KeyS", KeyT => "KeyT", KeyU => "KeyU",
+    KeyV => "KeyV", KeyW => "KeyW", KeyX => "KeyX", KeyY => "KeyY", KeyZ => "KeyZ",
+    Minus => "Minus", Period => "Period", Quote => "Quote", Semicolon => "Semicolon", Slash => "Slash",
+    // Functional keys
+    AltLeft => "AltLeft", AltRight => "AltRight", Backspace => "Backspace", CapsLock => "CapsLock", ContextMenu => "ContextMenu",
+    ControlLeft => "ControlLeft", ControlRight => "ControlRight", Enter => "Enter",
+    SuperLeft => "MetaLeft", SuperRight => "MetaRight", ShiftLeft => "ShiftLeft", ShiftRight => "ShiftRight",
+    Space => "Space", Tab => "Tab",
+    Convert => "Convert", KanaMode => "KanaMode", Lang1 => "Lang1", Lang2 => "Lang2", Lang3 => "Lang3", Lang4 => "Lang4", Lang5 => "Lang5", NonConvert => "NonConvert",
+    // Control pad & arrow pad
+    Delete => "Delete", End => "End", Help => "Help", Home => "Home", Insert => "Insert", PageDown => "PageDown", PageUp => "PageUp",
+    ArrowDown => "ArrowDown", ArrowLeft => "ArrowLeft", ArrowRight => "ArrowRight", ArrowUp => "ArrowUp",
+    // Numpad
+    NumLock => "NumLock",
+    Numpad0 => "Numpad0", Numpad1 => "Numpad1", Numpad2 => "Numpad2", Numpad3 => "Numpad3", Numpad4 => "Numpad4",
+    Numpad5 => "Numpad5", Numpad6 => "Numpad6", Numpad7 => "Numpad7", Numpad8 => "Numpad8", Numpad9 => "Numpad9",
+    NumpadAdd => "NumpadAdd", NumpadBackspace => "NumpadBackspace", NumpadClear => "NumpadClear", NumpadClearEntry => "NumpadClearEntry",
+    NumpadComma => "NumpadComma", NumpadDecimal => "NumpadDecimal", NumpadDivide => "NumpadDivide", NumpadEnter => "NumpadEnter",
+    NumpadEqual => "NumpadEqual", NumpadHash => "NumpadHash",
+    NumpadMemoryAdd => "NumpadMemoryAdd", NumpadMemoryClear => "NumpadMemoryClear", NumpadMemoryRecall => "NumpadMemoryRecall",
+    NumpadMemoryStore => "NumpadMemoryStore", NumpadMemorySubtract => "NumpadMemorySubtract",
+    NumpadMultiply => "NumpadMultiply", NumpadParenLeft => "NumpadParenLeft", NumpadParenRight => "NumpadParenRight",
+    NumpadStar => "NumpadStar", NumpadSubtract => "NumpadSubtract",
+    // Function section
+    Escape => "Escape", Fn => "Fn", FnLock => "FnLock", PrintScreen => "PrintScreen", ScrollLock => "ScrollLock", Pause => "Pause",
+    F1 => "F1", F2 => "F2", F3 => "F3", F4 => "F4", F5 => "F5", F6 => "F6", F7 => "F7", F8 => "F8", F9 => "F9", F10 => "F10",
+    F11 => "F11", F12 => "F12", F13 => "F13", F14 => "F14", F15 => "F15", F16 => "F16", F17 => "F17", F18 => "F18", F19 => "F19", F20 => "F20",
+    F21 => "F21", F22 => "F22", F23 => "F23", F24 => "F24", F25 => "F25", F26 => "F26", F27 => "F27", F28 => "F28", F29 => "F29", F30 => "F30",
+    F31 => "F31", F32 => "F32", F33 => "F33", F34 => "F34", F35 => "F35",
+    // Media keys
+    BrowserBack => "BrowserBack", BrowserFavorites => "BrowserFavorites", BrowserForward => "BrowserForward", BrowserHome => "BrowserHome",
+    BrowserRefresh => "BrowserRefresh", BrowserSearch => "BrowserSearch", BrowserStop => "BrowserStop",
+    Eject => "Eject", LaunchApp1 => "LaunchApp1", LaunchApp2 => "LaunchApp2", LaunchMail => "LaunchMail",
+    MediaPlayPause => "MediaPlayPause", MediaSelect => "MediaSelect", MediaStop => "MediaStop", MediaTrackNext => "MediaTrackNext", MediaTrackPrevious => "MediaTrackPrevious",
+    Power => "Power", Sleep => "Sleep", AudioVolumeDown => "AudioVolumeDown", AudioVolumeMute => "AudioVolumeMute", AudioVolumeUp => "AudioVolumeUp", WakeUp => "WakeUp",
+    // Legacy, non-standard and special keys
+    Hyper => "Hyper", Turbo => "Turbo", Abort => "Abort", Resume => "Resume", Suspend => "Suspend",
+    Again => "Again", Copy => "Copy", Cut => "Cut", Find => "Find", Open => "Open", Paste => "Paste", Props => "Props", Select => "Select", Undo => "Undo",
+    Hiragana => "Hiragana", Katakana => "Katakana",
+}
+
 fn named_by_alias(alias: &str) -> Option<&'static NamedKeySpec> {
     NAMED_KEYS.iter().find(|k| k.aliases.contains(&alias))
 }
@@ -493,5 +591,50 @@ mod tests {
         assert_eq!(title_case("capslock"), "Capslock");
         assert_eq!(title_case("SPACE"), "Space");
         assert_eq!(title_case(""), "");
+    }
+
+    #[test]
+    fn dom_code_roundtrips_every_mapped_physical_key_and_matches_w3c_names() {
+        assert_eq!(DOM_CODES.len(), 193);
+        let mut keys = HashSet::new();
+        let mut names = HashSet::new();
+        for &(key, name) in DOM_CODES {
+            assert!(keys.insert(key), "duplicate PhysicalKeyCode: {key:?}");
+            assert!(names.insert(name), "duplicate DOM code name: {name}");
+            assert_eq!(dom_code(key), Some(name));
+            assert_eq!(physical_key_from_dom(name), Some(key));
+        }
+
+        // Spot-check keys absent from shortcuts/keys.rs and W3C naming divergences from winit.
+        for (key, expected) in [
+            (PhysicalKeyCode::KeyA, "KeyA"),
+            (PhysicalKeyCode::ShiftLeft, "ShiftLeft"),
+            (PhysicalKeyCode::ShiftRight, "ShiftRight"),
+            (PhysicalKeyCode::ControlLeft, "ControlLeft"),
+            (PhysicalKeyCode::AltRight, "AltRight"),
+            (PhysicalKeyCode::SuperLeft, "MetaLeft"),
+            (PhysicalKeyCode::SuperRight, "MetaRight"),
+            (PhysicalKeyCode::Numpad0, "Numpad0"),
+            (PhysicalKeyCode::NumpadEnter, "NumpadEnter"),
+            (PhysicalKeyCode::IntlBackslash, "IntlBackslash"),
+            (PhysicalKeyCode::IntlRo, "IntlRo"),
+            (PhysicalKeyCode::IntlYen, "IntlYen"),
+            (PhysicalKeyCode::CapsLock, "CapsLock"),
+            (PhysicalKeyCode::NumLock, "NumLock"),
+            (PhysicalKeyCode::Fn, "Fn"),
+            (PhysicalKeyCode::PrintScreen, "PrintScreen"),
+            (PhysicalKeyCode::F24, "F24"),
+            (PhysicalKeyCode::F35, "F35"),
+            (PhysicalKeyCode::MediaPlayPause, "MediaPlayPause"),
+            (PhysicalKeyCode::BrowserBack, "BrowserBack"),
+        ] {
+            assert_eq!(dom_code(key), Some(expected));
+            assert_eq!(physical_key_from_dom(expected), Some(key));
+        }
+
+        assert_eq!(dom_code(PhysicalKeyCode::Meta), None);
+        for bad in ["", "keya", "shiftleft", "SuperLeft", "SuperRight", "Meta", "Super", "Unidentified", "KeyA+KeyB", "0"] {
+            assert_eq!(physical_key_from_dom(bad), None, "should reject {bad:?}");
+        }
     }
 }
