@@ -608,10 +608,10 @@ impl RuntimeCore {
             let t = self.tree.nodes[i].text.as_ref()?;
             Some((i, t.cold.on_link.clone()?, t.cold.links.get(k)?.id.clone()))
         }) else { return false };
-        let prev = std::mem::replace(&mut tx.link_rect, self.link_first_rect(i, k));
+        let prev = tx.replace_link_rect(self.link_first_rect(i, k));
         log_event!(self, "link {path} {id}");
         (f.0)(app.states(), &id, tx);
-        tx.link_rect = prev;
+        tx.replace_link_rect(prev);
         true
     }
 

@@ -95,7 +95,16 @@ impl Tx {
     /// # let r = rect.unwrap();
     /// # assert!(r[2] > 0.0 && r[3] > 0.0);
     /// ```
-    pub fn link_rect(&self) -> Option<[f32; 4]> { self.link_rect }
+    pub fn link_rect(&self) -> Option<[f32; 4]> { self.cold().and_then(|cold| cold.link_rect) }
+
+    /// Replaces the active link's drawn rect without boxing `TxCold` when clearing an absent rect.
+    pub(crate) fn replace_link_rect(&mut self, rect: Option<[f32; 4]>) -> Option<[f32; 4]> {
+        match (self.cold.as_deref_mut(), rect) {
+            (None, None) => None,
+            (Some(cold), rect) => std::mem::replace(&mut cold.link_rect, rect),
+            (None, Some(rect)) => self.cold_mut().link_rect.replace(rect),
+        }
+    }
 
     /// From a drag handler: while this press stays held, send the handler the pointer again as
     /// a [`Phase::Move`](crate::Phase::Move) after `delay`, moved or not. [`Tx::drag_repeat`]
@@ -114,7 +123,7 @@ impl Tx {
     /// })
     /// # ;
     /// ```
-    pub fn drag_repeat_after(&mut self, delay: Duration) { self.drag_repeat_after = Some(delay); }
+    pub fn drag_repeat_after(&mut self, delay: Duration) { self.cold_mut().drag_repeat_after = Some(delay); }
 
     /// Whether the drag handler is hearing the repeat it asked for with
     /// [`Tx::drag_repeat_after`]; false for the hand's moves and outside drag handlers.

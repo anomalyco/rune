@@ -80,6 +80,12 @@ pub(crate) struct TxCold {
     pub(crate) drop_desc_set: Option<Option<crate::el::DropDescription>>,
     /// `Tx::finish_drop`: pending `(FileDragId, Option<DragOperation>)` resolutions for `Ask` drops.
     pub(crate) drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
+    /// `Tx::drag_repeat_after`.
+    pub(crate) drag_repeat_after: Option<std::time::Duration>,
+    /// `Tx::link_rect`.
+    pub(crate) link_rect: Option<[f32; 4]>,
+    /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
+    pub(crate) app_drag_pointer: Option<[f32; 2]>,
     pub(crate) shortcut_activation_token: Option<String>,
     pub(crate) copy: Option<crate::ClipboardWrite>,
     pub(crate) copy_image_callback: Option<CopyImageCallback>,

@@ -129,7 +129,7 @@ fn wayland_output_removal_re_entry_and_multi_output_transitions() {
 }
 
 /// Structural seam guard: every native window open path (GPU creation/recreation, Linux
-/// CPU-first, Windows CPU-first, and any future open path) must announce creation through
+/// CPU-first, macOS CPU, Windows CPU-first, and any future open path) must announce creation through
 /// `Host::announce_created`, which runs `on_created`, `on_window`, and `creation_geometry`
 /// before the first focus and frame. Fails immediately if an open path forgets it.
 #[test]
@@ -181,8 +181,8 @@ fn every_window_open_path_announces_creation_and_samples_geometry() {
     open_paths.sort();
     assert_eq!(
         open_paths,
-        vec!["host/create/mod.rs", "linux/cpu_frame.rs", "win32/cpu_frame.rs"],
-        "expected every native window open path (GPU, Linux CPU-first, Windows CPU-first) to be covered",
+        vec!["host/create/mod.rs", "linux/cpu_frame.rs", "macos.rs", "win32/cpu_frame.rs"],
+        "expected every native window open path (GPU, Linux CPU-first, macOS CPU, Windows CPU-first) to be covered",
     );
     assert!(
         bypasses.is_empty(),

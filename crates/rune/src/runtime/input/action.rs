@@ -398,7 +398,7 @@ impl RuntimeCore {
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.drag_data() };
                 f(app.states(), &mut d, one);
                 self.pointer.set_drag_data(d.data);
-                if let Some(after) = one.drag_repeat_after.take() {
+                if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
                     self.arm_press_repeat(&path, after);
                 }
                 if d.phase != Phase::Move {
