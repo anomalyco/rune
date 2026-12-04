@@ -290,6 +290,19 @@ impl OverlayCore {
         if self.options.input.resolved(self.interactive) != OverlayInput::None { self.left_button(app, pressed, point); }
     }
 
+    /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to Wayland layer-shell.
+    pub(in crate::overlay) fn sync_drop_feedback(&mut self, rt: &mut RuntimeCore) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
+            layer.set_drop_feedback(rt.drop_feedback());
+            for (_, op) in rt.take_drop_finishes() {
+                layer.finish_drop(op);
+            }
+            return;
+        }
+        let _ = rt.take_drop_finishes();
+    }
+
     /// True when a layer surface's input region changed and waits for a commit.
     pub(in crate::overlay) fn publish_regions(&mut self, rt: &RuntimeCore) -> bool {
         // An X11 window's input shape applies at once, with no commit to wait for.

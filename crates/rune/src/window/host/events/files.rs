@@ -35,6 +35,21 @@ impl Host {
         let zoom = rt.zoom();
         // Native drop targets (AppKit, Win32 OLE, Wayland) report each step in window points;
         // winit's fallback events omit the position, so the host samples the pointer for them.
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let native = {
+            let live_mods = crate::window::map_mods(self.mods);
+            let mut steps = native;
+            if live_mods != crate::Mods::default() {
+                for step in &mut steps {
+                    match step {
+                        FileStep::EnterWith { mods, .. } | FileStep::MoveWith { mods, .. } | FileStep::DropWith { mods, .. }
+                            if *mods == crate::Mods::default() => { *mods = live_mods; }
+                        _ => {}
+                    }
+                }
+            }
+            steps
+        };
         let steps: Vec<_> = native.into_iter().chain(std::mem::take(&mut f.steps)).collect();
         let mut queued = f.dispatch_steps(
             rt,

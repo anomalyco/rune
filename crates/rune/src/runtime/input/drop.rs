@@ -14,16 +14,22 @@ mod hold;
 use handles::DragPayload;
 use hold::{FileHold, HoldEffect, HoldEvent, step_hold};
 
-/// Modifier keys and source-allowed operations accompanying a file drag step.
+/// Modifier keys, source-allowed operations, and optional compositor-selected action
+/// accompanying a file drag step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DragMeta {
     pub mods: crate::Mods,
     pub allowed: DragOperations,
+    pub selected: Option<DragOperation>,
 }
 
 impl DragMeta {
-    fn copy_default() -> Self { Self { mods: crate::Mods::default(), allowed: DragOperations::COPY } }
+    fn copy_default() -> Self {
+        Self { mods: crate::Mods::default(), allowed: DragOperations::COPY, selected: None }
+    }
 }
+
+use handles::reported_hover_op;
 
 /// One step of a file drag over the window, queued for the next frame.
 pub(crate) enum FileEvent {
@@ -77,6 +83,10 @@ pub(crate) struct FileDrag {
     hold: FileHold,
     /// Whether the most recent file drop was claimed by a Rune drop target.
     last_drop_claimed: bool,
+    /// Pending `Ask` drop awaiting `Tx::finish_drop(id, action)` on Wayland v3+.
+    pending_ask_id: Option<FileDragId>,
+    /// Resolved `(id, action)` pairs queued for the host to commit on `wl_data_offer`.
+    pending_drop_finishes: Vec<(FileDragId, Option<DragOperation>)>,
 }
 
 impl FileDrag {
@@ -213,7 +223,18 @@ impl RuntimeCore {
         mods: crate::Mods,
         allowed: DragOperations,
     ) {
-        self.drag_payload_with(DragPayload::Paths(paths.into()), at, mods, allowed);
+        self.drag_files_with_selected(paths, at, mods, allowed, None);
+    }
+
+    pub(crate) fn drag_files_with_selected(
+        &mut self,
+        paths: Vec<PathBuf>,
+        at: Option<(f32, f32)>,
+        mods: crate::Mods,
+        allowed: DragOperations,
+        selected: Option<DragOperation>,
+    ) {
+        self.drag_payload_with(DragPayload::Paths(paths.into()), at, mods, allowed, selected);
     }
 
     fn drag_payload_with(
@@ -222,8 +243,12 @@ impl RuntimeCore {
         at: Option<(f32, f32)>,
         mods: crate::Mods,
         allowed: DragOperations,
+        selected: Option<DragOperation>,
     ) {
-        let meta = DragMeta { mods, allowed };
+        if let Some(old_ask) = self.pointer.file_drag.pending_ask_id.take() {
+            self.pointer.file_drag.pending_drop_finishes.push((old_ask, None));
+        }
+        let meta = DragMeta { mods, allowed, selected };
         let chain = self.drop_hit_chain(at);
         let stateful = self.chain_is_stateful(&chain, &payload);
         let aimed = if stateful {
@@ -267,9 +292,20 @@ impl RuntimeCore {
         mods: crate::Mods,
         allowed: DragOperations,
     ) -> bool {
+        let selected = self.pointer.file_drag.over.as_ref().and_then(|o| o.meta.selected);
+        self.drag_files_to_with_selected(at, mods, allowed, selected)
+    }
+
+    pub(crate) fn drag_files_to_with_selected(
+        &mut self,
+        at: Option<(f32, f32)>,
+        mods: crate::Mods,
+        allowed: DragOperations,
+        selected: Option<DragOperation>,
+    ) -> bool {
         let Some(over) = &self.pointer.file_drag.over else { return false };
         let id = over.id;
-        let meta = DragMeta { mods, allowed };
+        let meta = DragMeta { mods, allowed, selected };
         let moved = over.at != at;
         let meta_changed = over.meta != meta;
         let payload = over.payload.clone();
@@ -352,7 +388,7 @@ impl RuntimeCore {
             id,
             paths: paths.into(),
             at,
-            meta: DragMeta { mods, allowed },
+            meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
         }));
@@ -507,34 +543,7 @@ impl RuntimeCore {
         DropFeedback::new(op)
     }
 
-    fn notify_file_drag_enter(&mut self, app: &mut dyn AppDriver, id: FileDragId, payload: &DragPayload, meta: DragMeta, tx: &mut Tx) -> bool {
-        if self.pointer.file_drag.notified_id == Some(id) { return false; }
-        let mut ran = false;
-        if self.pointer.file_drag.notified_id.replace(id).is_some() && app.has_on_file_drag() {
-            self.trace_event("file-drag:false");
-            clear_tx_drag(tx);
-            app.on_file_drag(false, tx);
-            clear_tx_drag(tx);
-            ran = true;
-        }
-        if app.has_on_file_drag() {
-            self.trace_event("file-drag:true");
-            set_tx_drag(tx, Some(id), None, payload.tx_paths(), meta, None);
-            app.on_file_drag(true, tx);
-            clear_tx_drag(tx);
-            ran = true;
-        }
-        ran
-    }
 
-    fn notify_file_drag_leave(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
-        if self.pointer.file_drag.notified_id.take().is_none() || !app.has_on_file_drag() { return false; }
-        self.trace_event("file-drag:false");
-        clear_tx_drag(tx);
-        app.on_file_drag(false, tx);
-        clear_tx_drag(tx);
-        true
-    }
 
     #[allow(clippy::too_many_arguments)]
     fn hover_files(&mut self, app: &mut dyn AppDriver, id: FileDragId, payload: &DragPayload, at: Option<(f32, f32)>, meta: DragMeta, force_move: bool, tx: &mut Tx) -> bool {
@@ -570,7 +579,7 @@ impl RuntimeCore {
             }
         }
 
-        let ctx = HoverCtx { id, payload, at, meta, op: base_feedback.operation() };
+        let ctx = HoverCtx { id, payload, at, meta, op: reported_hover_op(&base_feedback, meta) };
         let (hover_ran, hover_op_set, hover_desc_set) = self.set_drop_hover(app, target.clone(), Some(ctx), tx);
         ran |= hover_ran;
         if let Some(over) = &mut self.pointer.file_drag.over {
@@ -585,14 +594,15 @@ impl RuntimeCore {
         let mut feedback = base_feedback;
         if let Some(over) = &self.pointer.file_drag.over {
             if let Some(op) = over.tx_op_override {
-                feedback = feedback.with_operation(op).constrain(meta.allowed);
+                feedback = feedback.with_operation(op).with_accepted(None).constrain(meta.allowed);
             }
             if let Some(desc) = &over.tx_desc_override {
                 feedback = feedback.with_description(desc.clone());
             }
         }
 
-        ran |= self.set_drop_hover_within(app, within, Some(HoverCtx { op: feedback.operation(), ..ctx }), tx);
+        let hover_op = reported_hover_op(&feedback, meta);
+        ran |= self.set_drop_hover_within(app, within, Some(HoverCtx { op: hover_op, ..ctx }), tx);
 
         if let Some(aim) = target
             && (moved || meta_changed || target_changed)
@@ -600,13 +610,13 @@ impl RuntimeCore {
             && let Some(p) = self.drop_point(&aim.0, at)
         {
             self.trace_event(format_args!("drop-move:{}", aim.0));
-            set_tx_drag(tx, Some(id), Some(p), payload.tx_paths(), meta, feedback.operation());
+            set_tx_drag(tx, Some(id), Some(p), payload.tx_paths(), meta, hover_op);
             f(app.states(), p, tx);
             let (op_set, desc_set) = (tx.take_cold(|cold| &mut cold.drop_op_set), tx.take_cold(|cold| &mut cold.drop_desc_set));
             clear_tx_drag(tx);
             if let Some(op) = op_set {
                 let clamped = op.filter(|&o| meta.allowed.contains(o));
-                feedback = feedback.with_operation(clamped);
+                feedback = feedback.with_operation(clamped).with_accepted(None);
                 if let Some(over) = &mut self.pointer.file_drag.over { over.tx_op_override = Some(clamped); }
             }
             if let Some(desc) = desc_set {
@@ -616,6 +626,7 @@ impl RuntimeCore {
             ran = true;
         }
 
+        let move_op = reported_hover_op(&feedback, meta);
         if (moved || meta_changed) && !payload.is_empty() && at.is_some() {
             let move_within: Vec<(String, DropMoveFn)> = chain.iter().copied()
                 .filter_map(|i| Some((self.tree.nodes[i].path.clone(), self.tree.nodes[i].handlers.drop.as_ref()?.on_move_within.clone()?)))
@@ -623,7 +634,7 @@ impl RuntimeCore {
             for (path, f) in move_within {
                 let Some(p) = self.drop_point(&path, at) else { continue };
                 self.trace_event(format_args!("drop-move-within:{path}"));
-                set_tx_drag(tx, Some(id), Some(p), payload.tx_paths(), meta, feedback.operation());
+                set_tx_drag(tx, Some(id), Some(p), payload.tx_paths(), meta, move_op);
                 f(app.states(), p, tx);
                 clear_tx_drag(tx);
                 ran = true;
@@ -713,6 +724,7 @@ impl RuntimeCore {
                 self.run_drop_handles(app, id, handles, at, meta, operation, prev_override, tx)
             }
             FileEvent::Drop { id, paths, at, meta, operation, prev_override } => {
+                self.cancel_pending_ask();
                 let chain = self.drop_hit_chain(at);
                 let payload = DragPayload::Paths(paths.clone());
                 let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &payload);
@@ -720,17 +732,22 @@ impl RuntimeCore {
                 let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);
                 ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
                 let mut claimed = false;
+                let mut ask_armed = false;
                 if let Some(Target { i, files, rejected, .. }) = target
                     && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
                 {
                     let path = self.tree.nodes[i].path.clone();
-                    let mut resolved_op = operation.or_else(|| base_feedback.operation());
+                    let mut resolved_op = operation.or_else(|| base_feedback.resolved_operation(meta.mods));
                     let mut had_override = drop.feedback.is_some();
                     if operation.is_none() && let Some((over_path, over_op)) = prev_override && over_path == path {
                         resolved_op = over_op.filter(|&o| meta.allowed.contains(o));
                         had_override = true;
                     }
                     let refused_by_feedback = operation.is_none() && had_override && resolved_op.is_none();
+                    if resolved_op == Some(DragOperation::Ask) && !files.is_empty() && !refused_by_feedback {
+                        self.pointer.file_drag.pending_ask_id = Some(id);
+                        ask_armed = true;
+                    }
                     set_tx_drag(tx, Some(id), self.drop_point(&path, at), Some(paths), meta, resolved_op);
                     if !files.is_empty() && !refused_by_feedback {
                         if let Some(f) = &drop.on_drop {
@@ -766,6 +783,10 @@ impl RuntimeCore {
                         }
                     }
                     clear_tx_drag(tx);
+                }
+                if (!claimed || !ask_armed) && operation == Some(DragOperation::Ask) {
+                    self.pointer.file_drag.pending_ask_id = None;
+                    self.pointer.file_drag.pending_drop_finishes.push((id, None));
                 }
                 self.pointer.file_drag.last_drop_claimed = claimed;
                 ran |= self.notify_file_drag_leave(app, tx);

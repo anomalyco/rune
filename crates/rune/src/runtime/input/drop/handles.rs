@@ -9,6 +9,14 @@ use crate::el::{DropFeedback, DropInfo, FileDragId};
 use crate::runtime::{Action, AppDriver};
 use crate::{FileHandle, Tx};
 
+pub(super) fn reported_hover_op(feedback: &DropFeedback, meta: DragMeta) -> Option<DragOperation> {
+    let accepted = feedback.accepted_operations();
+    if accepted.is_empty() { return None; }
+    meta.selected
+        .filter(|&op| accepted.contains(op))
+        .or_else(|| feedback.resolved_operation(meta.mods))
+}
+
 /// Payload carried by an active file drag while hovering over a window.
 #[derive(Clone)]
 pub(crate) enum DragPayload {
@@ -68,7 +76,7 @@ impl RuntimeCore {
         mods: crate::Mods,
         allowed: DragOperations,
     ) {
-        self.drag_payload_with(DragPayload::OpaqueHandles, at, mods, allowed);
+        self.drag_payload_with(DragPayload::OpaqueHandles, at, mods, allowed, None);
     }
 
     /// Cross-target `handles` dropped at `at` (points, or `None` when the platform doesn't say).
@@ -97,7 +105,7 @@ impl RuntimeCore {
             id,
             handles: handles.into(),
             at,
-            meta: DragMeta { mods, allowed },
+            meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
         }));
@@ -109,6 +117,84 @@ impl RuntimeCore {
     #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     pub(crate) fn take_last_drop_claimed(&mut self) -> bool {
         std::mem::take(&mut self.pointer.file_drag.last_drop_claimed)
+    }
+
+    pub(super) fn notify_file_drag_enter(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: FileDragId,
+        payload: &DragPayload,
+        meta: DragMeta,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.pointer.file_drag.notified_id == Some(id) { return false; }
+        let mut ran = false;
+        if self.pointer.file_drag.notified_id.replace(id).is_some() && app.has_on_file_drag() {
+            self.trace_event("file-drag:false");
+            clear_tx_drag(tx);
+            app.on_file_drag(false, tx);
+            clear_tx_drag(tx);
+            ran = true;
+        }
+        if app.has_on_file_drag() {
+            self.trace_event("file-drag:true");
+            set_tx_drag(tx, Some(id), None, payload.tx_paths(), meta, None);
+            app.on_file_drag(true, tx);
+            clear_tx_drag(tx);
+            ran = true;
+        }
+        ran
+    }
+
+    pub(super) fn notify_file_drag_leave(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        if self.pointer.file_drag.notified_id.take().is_none() || !app.has_on_file_drag() { return false; }
+        self.trace_event("file-drag:false");
+        clear_tx_drag(tx);
+        app.on_file_drag(false, tx);
+        clear_tx_drag(tx);
+        true
+    }
+
+    pub(super) fn cancel_pending_ask(&mut self) {
+        if let Some(old_ask) = self.pointer.file_drag.pending_ask_id.take() {
+            self.pointer.file_drag.pending_drop_finishes.push((old_ask, None));
+        }
+    }
+
+    /// Updates modifier keys on an active hovering file drag (used on Wayland when
+    /// `WindowEvent::ModifiersChanged` fires mid-drag).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn update_drag_mods(&mut self, mods: crate::Mods) -> bool {
+        let Some((at, allowed, selected, prev_mods)) = self.pointer.file_drag.over.as_ref().map(|o| (o.at, o.meta.allowed, o.meta.selected, o.meta.mods)) else {
+            return false;
+        };
+        if prev_mods == mods { return false; }
+        self.drag_files_to_with_selected(at, mods, allowed, selected)
+    }
+
+    /// Latches `Tx::finish_drop(id, operation)` requests against any pending `Ask` drop.
+    pub(in crate::runtime) fn latch_drop_finishes(&mut self, tx: &mut Tx) {
+        let finishes = tx.take_cold(|cold| &mut cold.drop_finishes);
+        for (id, action) in finishes {
+            if self.pointer.file_drag.pending_ask_id == Some(id) {
+                self.pointer.file_drag.pending_ask_id = None;
+                self.pointer.file_drag.pending_drop_finishes.push((id, action));
+            }
+        }
+    }
+
+    /// Whether an `Ask` drop is waiting for `Tx::finish_drop` or has a resolved finish ready for
+    /// the host to forward to the OS offer.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn has_pending_drop_finish(&self) -> bool {
+        self.pointer.file_drag.pending_ask_id.is_some()
+            || !self.pointer.file_drag.pending_drop_finishes.is_empty()
+    }
+
+    /// Drains resolved `Tx::finish_drop` requests for the host to forward to Wayland `wl_data_offer`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_drop_finishes(&mut self) -> Vec<(FileDragId, Option<DragOperation>)> {
+        std::mem::take(&mut self.pointer.file_drag.pending_drop_finishes)
     }
 
     fn drop_handle_target_in_chain(
@@ -159,6 +245,7 @@ impl RuntimeCore {
         prev_override: Option<(String, Option<DragOperation>)>,
         tx: &mut Tx,
     ) -> bool {
+        self.cancel_pending_ask();
         let chain = self.drop_hit_chain(at);
         let target = self.drop_handle_target_in_chain(&chain, &handles);
         let base_feedback = self.evaluate_handle_feedback(app.states_ref(), target.as_ref(), id, at, meta);
@@ -169,7 +256,7 @@ impl RuntimeCore {
             && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
         {
             let path = self.tree.nodes[i].path.clone();
-            let mut resolved_op = operation.or_else(|| base_feedback.operation());
+            let mut resolved_op = operation.or_else(|| base_feedback.resolved_operation(meta.mods));
             let mut had_override = drop.feedback.is_some();
             if operation.is_none()
                 && let Some((over_path, over_op)) = prev_override

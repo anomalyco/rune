@@ -424,3 +424,163 @@ fn on_file_drag_never_duplicates_works_without_targets_and_supports_window_spec_
     assert!(rt.state.transitions[2].0 && !rt.state.transitions[3].0);
     assert_eq!(*captured.borrow(), [true, false, true, false]);
 }
+
+#[test]
+fn drop_feedback_ask_accepts_constrains_for_dolphin_and_wayland_compositor_selected_action() {
+    #[derive(Default)]
+    struct Seen {
+        hover_ops: Vec<(Option<DragOperation>, DragOperations, Mods)>,
+        drop_seen: Vec<(Option<FileDragId>, Option<DragOperation>, DragOperations, Mods)>,
+    }
+
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().key("folder")
+            .size(120.0, 80.0)
+            .on_drop_files(|s: &mut Seen, _, tx| {
+                s.drop_seen.push((tx.drag_id(), tx.drop_operation(), tx.drag_operations(), tx.drag_mods()));
+            })
+            .on_drop_move(|s: &mut Seen, _, tx| {
+                s.hover_ops.push((tx.drop_operation(), tx.drag_operations(), tx.drag_mods()));
+            })
+            .drop_feedback(|_: &Seen, _| {
+                DropFeedback::ask().accepts(DragOperations::COPY | DragOperations::MOVE | DragOperations::ASK)
+            })
+    }
+
+    let mut rt = Runtime::new(Seen::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Dolphin source (offers Copy | Move, no Ask): DropFeedback constrains accepted to Copy | Move
+    // and clears preferred Ask to None, while drop is NOT refused.
+    let dolphin = DragOperations::COPY | DragOperations::MOVE;
+    rt.core_mut().drag_files_with_selected(
+        vec![PathBuf::from("/tmp/f.txt")],
+        Some((40.0, 40.0)),
+        Mods::default(),
+        dolphin,
+        Some(DragOperation::Copy),
+    );
+    rt.frame(0.016);
+    let fb = rt.drop_feedback().expect("feedback");
+    assert_eq!(fb.accepted_operations(), dolphin);
+    assert_eq!(fb.operation(), None);
+    assert_eq!(rt.state.hover_ops.last(), Some(&(Some(DragOperation::Copy), dolphin, Mods::default())));
+
+    // Compositor switches selected action to Move (Shift held) + live modifiers update.
+    let shift = Mods { shift: true, ..Mods::default() };
+    assert!(rt.core_mut().drag_files_to_with_selected(
+        Some((40.0, 40.0)),
+        Mods::default(),
+        dolphin,
+        Some(DragOperation::Move),
+    ));
+    rt.frame(0.016);
+    assert_eq!(rt.state.hover_ops.last(), Some(&(Some(DragOperation::Move), dolphin, Mods::default())));
+    assert!(rt.core_mut().update_drag_mods(shift));
+    rt.frame(0.016);
+    assert_eq!(rt.state.hover_ops.last(), Some(&(Some(DragOperation::Move), dolphin, shift)));
+
+    // Drop commits Move and reports source operations + mods.
+    rt.drop_files_with(vec![PathBuf::from("/tmp/f.txt")], Some((40.0, 40.0)), shift, dolphin, Some(DragOperation::Move));
+    rt.frame(0.016);
+    assert_eq!(rt.state.drop_seen.len(), 1);
+    assert_eq!(rt.state.drop_seen[0].1, Some(DragOperation::Move));
+    assert_eq!(rt.state.drop_seen[0].2, dolphin);
+    assert_eq!(rt.state.drop_seen[0].3, shift);
+    assert!(!rt.core().has_pending_drop_finish());
+}
+
+#[test]
+fn tx_finish_drop_resolves_ask_drop_ignores_stale_and_auto_cancels_unclaimed_or_superseded() {
+    #[derive(Default)]
+    struct App {
+        pending_menu: Option<FileDragId>,
+        sync_finish: Option<Option<DragOperation>>,
+        drops: Vec<(FileDragId, Option<DragOperation>)>,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        el().key("root").size(200.0, 200.0).child(
+            el().key("folder")
+                .size(100.0, 100.0)
+                .on_drop_files(|s: &mut App, _, tx| {
+                    let id = tx.drag_id().expect("drag id");
+                    let op = tx.drop_operation();
+                    s.drops.push((id, op));
+                    if op == Some(DragOperation::Ask) {
+                        if let Some(choice) = s.sync_finish {
+                            tx.finish_drop(id, choice);
+                        } else {
+                            s.pending_menu = Some(id);
+                        }
+                    }
+                })
+                .drop_feedback(|_: &App, _| {
+                    DropFeedback::ask().accepts(DragOperations::COPY | DragOperations::MOVE | DragOperations::ASK)
+                }),
+        )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let all = DragOperations::COPY | DragOperations::MOVE | DragOperations::ASK;
+
+    // 1. Deferred in-window Ask menu: offer stays pending until a later Tx::finish_drop call.
+    rt.core_mut().drag_files_with_selected(
+        vec![PathBuf::from("/tmp/a.txt")],
+        Some((40.0, 40.0)),
+        Mods::default(),
+        all,
+        Some(DragOperation::Ask),
+    );
+    rt.frame(0.016);
+    assert_eq!(rt.drop_feedback().and_then(DropFeedback::operation), Some(DragOperation::Ask));
+    assert_eq!(rt.drop_feedback().map(DropFeedback::accepted_operations), Some(all));
+
+    rt.drop_files_with(vec![PathBuf::from("/tmp/a.txt")], Some((40.0, 40.0)), Mods::default(), all, Some(DragOperation::Ask));
+    rt.frame(0.016);
+    let ask_id = rt.state.pending_menu.take().expect("menu opened for Ask drop");
+    assert!(rt.core().has_pending_drop_finish(), "Ask drop must remain pending across frames");
+    assert!(rt.core_mut().take_drop_finishes().is_empty());
+
+    // User clicks "Move here" on a later turn.
+    rt.update(|_, tx| tx.finish_drop(ask_id, Some(DragOperation::Move)));
+    rt.frame(0.016);
+    assert_eq!(rt.core_mut().take_drop_finishes(), vec![(ask_id, Some(DragOperation::Move))]);
+    assert!(!rt.core().has_pending_drop_finish());
+
+    // Duplicate / stale finish_drop is a no-op.
+    rt.update(|_, tx| tx.finish_drop(ask_id, Some(DragOperation::Copy)));
+    rt.frame(0.016);
+    assert!(rt.core_mut().take_drop_finishes().is_empty());
+
+    // 2. Synchronous Tx::finish_drop inside on_drop_files latches immediately.
+    rt.state.sync_finish = Some(Some(DragOperation::Copy));
+    rt.drop_files_with(vec![PathBuf::from("/tmp/b.txt")], Some((40.0, 40.0)), Mods::default(), all, Some(DragOperation::Ask));
+    rt.frame(0.016);
+    let sync_id = rt.state.drops.last().unwrap().0;
+    assert_eq!(rt.core_mut().take_drop_finishes(), vec![(sync_id, Some(DragOperation::Copy))]);
+    assert!(!rt.core().has_pending_drop_finish());
+    rt.state.sync_finish = None;
+
+    // 3. Unclaimed Ask drop (empty space outside folder) auto-cancels immediately.
+    rt.drop_files_with(vec![PathBuf::from("/tmp/c.txt")], Some((180.0, 180.0)), Mods::default(), all, Some(DragOperation::Ask));
+    rt.frame(0.016);
+    let finishes = rt.core_mut().take_drop_finishes();
+    assert_eq!(finishes.len(), 1);
+    assert_eq!(finishes[0].1, None);
+    assert!(!rt.core().has_pending_drop_finish());
+
+    // 4. Next drag entering while an Ask menu is still open auto-cancels the old Ask id.
+    rt.drop_files_with(vec![PathBuf::from("/tmp/d.txt")], Some((40.0, 40.0)), Mods::default(), all, Some(DragOperation::Ask));
+    rt.frame(0.016);
+    let old_id = rt.state.pending_menu.take().expect("second menu");
+    assert!(rt.core().has_pending_drop_finish());
+    rt.drag_files_with(vec![PathBuf::from("/tmp/e.txt")], Some((40.0, 40.0)), Mods::default(), all);
+    rt.frame(0.016);
+    assert_eq!(rt.core_mut().take_drop_finishes(), vec![(old_id, None)]);
+    // Late finish_drop for old_id must be ignored.
+    rt.update(|_, tx| tx.finish_drop(old_id, Some(DragOperation::Move)));
+    rt.frame(0.016);
+    assert!(rt.core_mut().take_drop_finishes().is_empty());
+}

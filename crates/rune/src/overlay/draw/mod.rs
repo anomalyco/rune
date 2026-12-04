@@ -190,13 +190,21 @@ impl OverlayCore {
                 return;
             }
             Input::Physical(event, fallback, logical_modifier) => {
+                let drag_mods = match event {
+                    crate::PhysicalInput::Modifiers(mods) if app.rt().dragging_files() => Some(mods),
+                    _ => None,
+                };
                 let keep = matches!(event, crate::PhysicalInput::Key { pressed: true, .. }) || app.rt().wants_key_up();
                 let media_keys = app.rt().media_keys();
-                if app.physical_with_modifier(
+                let mut queued = app.physical_with_modifier(
                     event,
                     fallback.filter(|ev| keep && (media_keys || !matches!(ev.key, crate::Key::Media(_)))),
                     logical_modifier,
-                ) {
+                );
+                if let Some(mods) = drag_mods {
+                    queued |= app.rt_mut().update_drag_mods(mods);
+                }
+                if queued {
                     self.dirty = true;
                     if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
                 }
@@ -307,6 +315,7 @@ impl OverlayCore {
         if missed == crate::window::Missed::Unconfigured {
             if built {
                 self.take_window_requests(app.rt_mut());
+                self.sync_drop_feedback(app.rt_mut());
                 self.clipboard.flush_core(app.rt_mut());
             }
             crate::haptics::flush_live(app.rt_mut(), false);
@@ -323,6 +332,7 @@ impl OverlayCore {
     /// A timer frame that would draw what's on screen: what a drawn frame does besides drawing.
     fn unchanged_frame(&mut self, app: &mut dyn OverlayApp) -> bool {
         self.take_window_requests(app.rt_mut());
+        self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         crate::haptics::flush_live(app.rt_mut(), true);
         let ime_queued = self.sync_ime(app);

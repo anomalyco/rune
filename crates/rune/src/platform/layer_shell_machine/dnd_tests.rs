@@ -107,7 +107,7 @@ fn layer_shell_drop_filters_non_uri_offers_and_parses_local_file_uris() {
     }).into_iter().collect();
     assert!(matches!(state, DropState::Rejected { offer: 1 }));
     assert!(effects.iter().any(|e| matches!(e, DropEffect::AcceptOffer { offer: 1, mime: None, .. })));
-    assert!(effects.iter().any(|e| matches!(e, DropEffect::SetActions { offer: 1, copy: false })));
+    assert!(effects.iter().any(|e| matches!(e, DropEffect::SetActions { offer: 1, actions: 0, preferred: 0 })));
 
     // Offer 2 carries text/uri-list -> accepted, read, hovered, moved, and dropped.
     offers.insert(2, 3);
@@ -143,7 +143,7 @@ fn layer_shell_drop_filters_non_uri_offers_and_parses_local_file_uris() {
         DropEffect::EnqueueStep {
             surface: 10,
             token: 1,
-            step: FileStep::Enter(paths, Some((x, y))),
+            step: FileStep::EnterWith { paths, at: (x, y), .. },
         } if *paths == vec![PathBuf::from("/tmp/hello world.png"), PathBuf::from("/tmp/doc.txt")]
             && (*x, *y) == (20.0, 30.0)
     )));
@@ -153,7 +153,7 @@ fn layer_shell_drop_filters_non_uri_offers_and_parses_local_file_uris() {
         .collect();
     assert!(effects.iter().any(|e| matches!(
         e,
-        DropEffect::EnqueueStep { surface: 10, token: 1, step: FileStep::Move((x, y)) }
+        DropEffect::EnqueueStep { surface: 10, token: 1, step: FileStep::MoveWith { at: (x, y), .. } }
             if (*x, *y) == (45.0, 55.0)
     )));
 
@@ -165,7 +165,7 @@ fn layer_shell_drop_filters_non_uri_offers_and_parses_local_file_uris() {
         DropEffect::EnqueueStep {
             surface: 10,
             token: 1,
-            step: FileStep::Drop(paths, Some((x, y))),
+            step: FileStep::DropWith { paths, at: (x, y), operation: Some(crate::DragOperation::Copy), .. },
         } if paths.len() == 2 && (*x, *y) == (45.0, 55.0)
     )));
     assert!(effects.iter().any(|e| matches!(e, DropEffect::FinishOffer(2))));

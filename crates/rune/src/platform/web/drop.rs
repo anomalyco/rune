@@ -108,7 +108,7 @@ impl Running {
                 if changed {
                     self.commit_drop_frame(window);
                 }
-                let effect = format_drop_effect(self.app.rt().drop_feedback().and_then(|f| f.operation()));
+                let effect = format_drop_effect(self.app.rt().drop_feedback().and_then(|f| f.resolved_operation(mods)));
                 sync_drop(&self.input.handle, effect);
                 changed
             }

@@ -154,6 +154,7 @@ pub(in crate::overlay) fn sync_after_step(overlay: &mut OverlayFrame<'_>, info: 
         overlay.core.sync_window_backdrop(overlay.app.rt_mut(), false);
     }
     overlay.core.take_window_requests(overlay.app.rt_mut());
+    overlay.core.sync_drop_feedback(overlay.app.rt_mut());
     overlay.core.clipboard.flush_core(overlay.app.rt_mut());
     overlay.core.sync_ime(overlay.app);
     // Publish the geometry just rendered, never a layout cached from the preceding frame.

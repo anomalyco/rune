@@ -519,7 +519,7 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
         let changes = layer.dispatch();
         if changes.input.iter().any(|i| matches!(
             i,
-            Input::FileDrop(FileStep::Enter(paths, Some((x, y))))
+            Input::FileDrop(FileStep::EnterWith { paths, at: (x, y), .. })
                 if *paths == vec![PathBuf::from("/tmp/photo.png")] && (*x, *y) == (30.0, 40.0)
         )) {
             got_enter = true;
@@ -540,7 +540,7 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
     let changes = layer.dispatch();
     assert!(changes.input.iter().any(|i| matches!(
         i,
-        Input::FileDrop(FileStep::Drop(paths, Some((x, y))))
+        Input::FileDrop(FileStep::DropWith { paths, at: (x, y), operation: Some(crate::DragOperation::Copy), .. })
             if *paths == vec![PathBuf::from("/tmp/photo.png")] && (*x, *y) == (55.0, 65.0)
     )));
     log.wait_for(|s| {
@@ -735,6 +735,105 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
     drop(layer);
     assert_eq!(*outcomes.lock().unwrap(), vec![DragOutcome::Cancelled]);
 
+    drop(conn);
+    drop(tx);
+    handle.join().ok();
+}
+
+#[test]
+fn layer_shell_drop_negotiates_source_actions_feedback_and_deferred_ask_finish() {
+    let (client, server) = UnixStream::pair().expect("socketpair");
+    let (log, mut tx, handle) = spawn_dnd_compositor(server, 3, Some(b"file:///tmp/ask.txt\r\n".to_vec()));
+    let conn = Connection::from_socket(client).expect("wayland conn");
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
+    ));
+    let opts = OverlayOptions { input: OverlayInput::All, ..Default::default() };
+    let mut layer = LayerSurface::new(display, "dnd-ask", placement(), true, &opts, None, false).unwrap();
+
+    log.wait_for(|s| s.data_device_id != 0 && s.surface_id != 0);
+    let (dev_id, surface_id) = {
+        let s = log.shared.lock().unwrap();
+        (s.data_device_id, s.surface_id)
+    };
+
+    let offer = 0xff00_0010u32;
+    let all_bits = 1u32 | 2u32 | 4u32; // Copy | Move | Ask
+    send_msg(&mut tx, dev_id, 0, &offer.to_ne_bytes()).unwrap(); // data_offer
+    let mut p = Vec::new();
+    push_str(&mut p, "text/uri-list");
+    send_msg(&mut tx, offer, 0, &p).unwrap(); // offer
+    send_msg(&mut tx, offer, 1, &all_bits.to_ne_bytes()).unwrap(); // source_actions(Copy|Move|Ask)
+    send_msg(&mut tx, offer, 2, &1u32.to_ne_bytes()).unwrap(); // action(Copy)
+    let mut enter = Vec::new();
+    push_u32(&mut enter, 30);
+    push_u32(&mut enter, surface_id);
+    push_u32(&mut enter, fixed_u32(12.0));
+    push_u32(&mut enter, fixed_u32(18.0));
+    push_u32(&mut enter, offer);
+    send_msg(&mut tx, dev_id, 1, &enter).unwrap(); // enter
+    host_read_once(&conn);
+    let _ = layer.dispatch();
+
+    log.wait_for(|s| s.events.iter().any(|e| matches!(e, DndWire::OfferReceive { offer_id, .. } if *offer_id == offer)));
+    let mut got_enter = false;
+    for _ in 0..40 {
+        let changes = layer.dispatch();
+        if changes.input.iter().any(|i| matches!(
+            i,
+            Input::FileDrop(FileStep::EnterWith { paths, allowed, operation: Some(crate::DragOperation::Copy), .. })
+                if *paths == vec![PathBuf::from("/tmp/ask.txt")]
+                    && *allowed == (crate::DragOperations::COPY | crate::DragOperations::MOVE | crate::DragOperations::ASK)
+        )) {
+            got_enter = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_enter, "layer surface must forward source_actions and initial action in EnterWith");
+
+    // App declares DropFeedback::ask().accepts(COPY | MOVE | ASK) -> sends set_actions(7, 4).
+    let fb = crate::DropFeedback::ask().accepts(
+        crate::DragOperations::COPY | crate::DragOperations::MOVE | crate::DragOperations::ASK,
+    );
+    layer.set_drop_feedback(Some(&fb));
+    log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(
+            e,
+            DndWire::OfferSetActions { offer_id, actions: 7, preferred: 4 } if *offer_id == offer
+        ))
+    });
+
+    // Compositor selects Ask, user drops, and compositor sends immediate post-drop Leave.
+    send_msg(&mut tx, offer, 2, &4u32.to_ne_bytes()).unwrap(); // action(Ask)
+    send_msg(&mut tx, dev_id, 4, &[]).unwrap(); // drop
+    send_msg(&mut tx, dev_id, 2, &[]).unwrap(); // leave
+    host_read_once(&conn);
+    let changes = layer.dispatch();
+    assert!(changes.input.iter().any(|i| matches!(
+        i,
+        Input::FileDrop(FileStep::DropWith { paths, operation: Some(crate::DragOperation::Ask), .. })
+            if *paths == vec![PathBuf::from("/tmp/ask.txt")]
+    )));
+    // Offer must stay alive (no finish/destroy yet).
+    {
+        let s = log.shared.lock().unwrap();
+        assert!(!s.events.iter().any(|e| matches!(e, DndWire::OfferFinish { offer_id } if *offer_id == offer)));
+        assert!(!s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == offer)));
+    }
+
+    // User picks Move in the in-window menu -> set_actions(2, 2), finish, destroy.
+    layer.finish_drop(Some(crate::DragOperation::Move));
+    let events = log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(e, DndWire::OfferFinish { offer_id } if *offer_id == offer))
+            && s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == offer))
+    });
+    assert!(events.iter().any(|e| matches!(
+        e,
+        DndWire::OfferSetActions { offer_id, actions: 2, preferred: 2 } if *offer_id == offer
+    )));
+
+    drop(layer);
     drop(conn);
     drop(tx);
     handle.join().ok();

@@ -103,6 +103,7 @@ impl RuntimeCore {
         if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
             self.latch_popup_menu_resolution(app, picked, tx);
         }
+        self.latch_drop_finishes(tx);
         self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
         self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
         self.host.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);

@@ -153,6 +153,7 @@ impl RuntimeCore {
                 if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
                     self.latch_popup_menu_resolution(app, picked, tx);
                 }
+                self.latch_drop_finishes(tx);
             }
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
