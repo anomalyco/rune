@@ -67,6 +67,6 @@ fn with_runtime_temporarily_does_not_reset_the_headless_recorder_clock() {
     crate::recorder::headless_frame(5.0);
     let elapsed = rec.elapsed();
     rec.cancel();
-    let _ = std::fs::remove_file(&path);
+    std::fs::remove_file(&path).ok();
     assert!((elapsed - 1.0).abs() < 1e-6, "the lend reset the recording clock: {elapsed}");
 }
