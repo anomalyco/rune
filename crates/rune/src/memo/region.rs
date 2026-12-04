@@ -56,7 +56,11 @@ fn region_inner(key: String, version: u64, build: &mut dyn FnMut() -> El) -> El 
         });
         // Reused: debug builds build it again to show it was right to.
         if !called {
-            let fresh = build();
+            // memo_inner keys the cached root; compare the fresh tree with that same key.
+            let fresh = {
+                let _verify = Verification::enter();
+                build().key(check.clone())
+            };
             let (mut a, mut b) = (Vec::new(), Vec::new());
             print_el(&el, "", &mut a);
             print_el(&fresh, "", &mut b);
@@ -101,5 +105,32 @@ fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
     out.push(format!("{path} {} {:?} {:?} {:?}", el.role_name(), el.style, el.vis, text));
     for child in el.all_children() {
         print_el(child, &path, out);
+    }
+}
+
+#[cfg(debug_assertions)]
+struct Verification {
+    previous: Option<bool>,
+    _paused: crate::tracked::Paused,
+}
+
+#[cfg(debug_assertions)]
+impl Verification {
+    fn enter() -> Self {
+        let previous = super::SCOPES.with_borrow_mut(|scopes| {
+            scopes.last_mut().map(|s| std::mem::replace(&mut s.verifying, true))
+        });
+        Self { previous, _paused: crate::tracked::Paused::new() }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Verification {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous {
+            super::SCOPES.with_borrow_mut(|scopes| {
+                if let Some(s) = scopes.last_mut() { s.verifying = previous; }
+            });
+        }
     }
 }

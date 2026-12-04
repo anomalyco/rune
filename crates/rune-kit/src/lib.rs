@@ -120,6 +120,7 @@ pub use controls::time_field::Weekday;
 pub use feedback::Loader;
 pub use feedback::Progress;
 pub use feedback::ProgressCircle;
+pub use feedback::Skeleton;
 pub use feedback::Spinner;
 pub use grip::Grip;
 pub use headless::DisclosureEffect;

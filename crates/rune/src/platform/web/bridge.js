@@ -1532,7 +1532,8 @@ export function syncCopy(h, text) {
 }
 
 // What the right-click Rune just heard is on: 'app' (an element's menu, which Rune draws),
-// 'field', 'text' or '' (`Runtime::secondary_claim`).
+// 'primary' (macOS Ctrl+click kept primary by `El::control_click_presses`), 'field', 'text' or ''
+// (`Runtime::secondary_claim`).
 export function syncSecondary(h, claim) {
     h.secondary = claim;
 }
@@ -2209,6 +2210,7 @@ function syncHoverLink(h) {
 // the browser's will open.
 function armMenu(h, x, y, browser) {
     disarmMenu(h);
+    if (h.secondary === 'primary') { h.secondary = ''; h.menu = 'rune'; return false; }
     const claim = h.secondary === 'app' && browser ? 'text' : h.secondary;
     h.secondary = '';
     if (claim === 'app') { h.menu = 'rune'; return false; }

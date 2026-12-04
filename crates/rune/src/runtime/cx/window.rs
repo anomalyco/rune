@@ -343,11 +343,13 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn titlebar_height(&mut self, points: f32) { self.core.titlebar_height(points); }
     /// The titlebar the app draws (`App::titlebar`), in place of the app's while the view keeps
-    /// setting it: its height and, on macOS, where the traffic lights sit
-    /// (`Titlebar::traffic_lights`), for a switch between layouts whose titlebars differ. The
-    /// window moves the traffic lights and resizes the Windows caption buttons to it, and
-    /// [`Self::chrome_insets`] and [`Self::titlebar_inset`] report the new controls from the
-    /// next frame on. A window without `App::titlebar` keeps its native frame.
+    /// setting it: its height, caption controls visibility (`Titlebar::controls`), and, on macOS,
+    /// where the traffic lights sit (`Titlebar::traffic_lights`), for a switch between layouts
+    /// whose titlebars differ. The window moves the traffic lights and resizes the caption buttons
+    /// to it, and [`Self::chrome_insets`] and [`Self::titlebar_inset`] report the new controls
+    /// from the next frame on. A window without `App::titlebar` keeps its native frame. On Linux,
+    /// decorations are chosen when the window is created, so `set_titlebar` does not move an open
+    /// window between native and Rune-drawn frames (`Titlebar::own_frame` is ignored here).
     #[inline(always)]
     pub fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.core.set_titlebar(titlebar); }
     /// The user's accent colour (System Settings › Appearance on macOS) for this window's

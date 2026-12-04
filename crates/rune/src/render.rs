@@ -73,6 +73,8 @@ mod backdrop_tests;
 #[cfg(test)]
 mod external_gpu_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_p3_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
@@ -97,6 +99,8 @@ use pass::{ActivePass, Backdrop};
 pub(crate) use damaged::KeptDraw;
 pub(crate) use damaged::MAX_RECTS;
 pub(crate) use damaged::supports_clear;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use pipelines::cache::without_cache as without_pipeline_cache;
 pub(crate) use shader_check::ShaderError;
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]

@@ -518,6 +518,8 @@ impl El {
         self
     }
     /// Called after a focused field's text changes, with the updated model available.
+    /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
+    /// edited text while keeping the field's undo history, active IME composition, and caret.
     pub fn on_input_change<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.change = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));

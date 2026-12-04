@@ -87,10 +87,15 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
 }
 
 /// Appends `cx` and `states` reads to the innermost building memo/region frame, if any.
-pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)]) {
+pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)], deferred: &[super::deferred::Deferred]) {
     let Some(frame) = frames.last_mut() else { return };
     if !states.is_empty() {
         frame.states.extend_from_slice(states);
+    }
+    for read in deferred {
+        if !frame.deferred.iter().any(|r| r.same(read)) {
+            frame.deferred.push(read.clone());
+        }
     }
     for read in cx {
         if !frame.cx.contains(read) {
@@ -219,9 +224,10 @@ pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
     SCOPES.with_borrow_mut(|scopes| {
         let s = scopes.last_mut()?;
         let placement = seen_placement(&s.seen.layout, key);
+        if s.verifying { return placement; }
         note_read(&mut s.replayed.layout, &anchor_key(key), None);
         if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[]);
+            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[]);
         }
         placement
     })
@@ -235,10 +241,11 @@ fn read_outside_cx(key: &str, read: impl FnOnce(Option<[f32; 4]>) -> Read) -> Op
         let s = scopes.last_mut()?;
         let rect = seen_rect(&s.seen.layout, key);
         let made = read(rect);
+        if s.verifying { return Some(rect); }
         let same = match &made { Read::LayoutWith(_, same, _) => Some(same.clone()), _ => None };
         note_read(&mut s.replayed.layout, key, same);
         if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[made], &[]);
+            note_reads(&mut s.reads, &[made], &[], &[]);
         }
         Some(rect)
     })
@@ -246,10 +253,10 @@ fn read_outside_cx(key: &str, read: impl FnOnce(Option<[f32; 4]>) -> Read) -> Op
 
 fn record(read: impl FnOnce() -> Read) {
     SCOPES.with_borrow_mut(|scopes| {
-        if let Some(s) = scopes.last_mut()
+        if let Some(s) = scopes.last_mut().filter(|s| !s.verifying)
             && !s.reads.is_empty()
         {
-            note_reads(&mut s.reads, &[read()], &[]);
+            note_reads(&mut s.reads, &[read()], &[], &[]);
         }
     });
 }
@@ -260,6 +267,7 @@ fn record(read: impl FnOnce() -> Read) {
 pub(crate) struct Reads {
     pub(super) cx: Vec<Read>,
     pub(super) states: Vec<(u32, u64)>,
+    pub(super) deferred: Vec<super::deferred::Deferred>,
 }
 
 impl std::fmt::Debug for Reads {
@@ -271,41 +279,74 @@ impl std::fmt::Debug for Reads {
 impl Reads {
     /// Whether everything read still reads the same.
     pub(crate) fn hold(&self) -> bool {
+        SCOPES.with_borrow(|scopes| self.holds(scopes.last().map(|s| &s.seen)))
+    }
+
+    pub(super) fn holds(&self, seen: Option<&Seen>) -> bool {
         crate::tracked::all_hold(&self.states)
-            && (self.cx.is_empty()
-                || SCOPES.with_borrow(|scopes| scopes.last().is_none_or(|s| self.cx.iter().all(|r| s.seen.holds(r)))))
+            && seen.is_none_or(|s| self.cx.iter().all(|r| s.holds(r)))
+            && self.deferred.iter().all(|r| r.holds(seen))
+    }
+
+    pub(super) fn replay_cx(&self, replayed: &mut Replayed) {
+        replay_cx(&self.cx, replayed);
+        for read in &self.deferred { read.replay_cx(replayed); }
     }
 
     /// Counts the reads as made again, as a reused memo's are: what was built from them is
     /// used again without being built.
     pub(crate) fn replay(&self) {
         SCOPES.with_borrow_mut(|scopes| {
-            let Some(s) = scopes.last_mut() else { return };
-            replay_cx(&self.cx, &mut s.replayed);
-            note_reads(&mut s.reads, &self.cx, &self.states);
+            let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return };
+            self.replay_cx(&mut s.replayed);
+            note_reads(&mut s.reads, &self.cx, &self.states, &self.deferred);
         });
     }
 }
 
 fn begin_recording() -> bool {
-    let framed = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().map(|s| s.reads.push(Reads::default())).is_some());
-    crate::tracked::begin();
-    framed
+    SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|s| !s.verifying).map(|s| s.reads.push(Reads::default())).is_some())
 }
 
-fn end_recording(framed: bool) -> Reads {
-    let states = crate::tracked::end();
+fn end_recording(framed: bool, states: Vec<(u32, u64)>) -> Reads {
     let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
     reads.states.extend(states);
     dedup_states(&mut reads.states);
-    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut() { note_reads(&mut s.reads, &reads.cx, &reads.states) });
+    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) { note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred) });
     reads
 }
 
 /// Runs `f` recording what it reads, for a caller that reuses what `f` built while the reads hold.
 #[inline]
 pub(crate) fn recording<R>(f: impl FnOnce() -> R) -> (R, Reads) {
-    let framed = begin_recording();
+    recording_with(true, f)
+}
+
+/// Plain memos pause raw state reads, but still collect Cx and nested-region dependencies.
+pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Reads) {
+    let scope = Recording(begin_recording());
+    let tracked_scope = tracked.then(crate::tracked::ReadScope::new);
+    let paused = (!tracked).then(crate::tracked::Paused::new);
     let out = f();
-    (out, end_recording(framed))
+    let states = tracked_scope.map(|s| s.finish()).unwrap_or_default();
+    drop(paused);
+    (out, scope.finish(states))
+}
+
+struct Recording(bool);
+
+impl Recording {
+    fn finish(mut self, states: Vec<(u32, u64)>) -> Reads {
+        end_recording(std::mem::take(&mut self.0), states)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if self.0 {
+            SCOPES.with_borrow_mut(|scopes| {
+                if let Some(s) = scopes.last_mut() { s.reads.pop(); }
+            });
+        }
+    }
 }

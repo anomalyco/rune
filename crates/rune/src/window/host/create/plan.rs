@@ -19,6 +19,8 @@ pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) defer_show: bool,
     #[cfg(x11)]
     pub(in crate::window::host) x11_defer_show: bool,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window::host) own_frame: bool,
     pub(in crate::window::host) center_on_create: bool,
 }
 
@@ -135,11 +137,13 @@ impl Host {
                 attrs = winit::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token(attrs, token);
             }
         }
-        // Where the Wayland compositor draws no frame, a titlebar's window opens without winit's
-        // own, so its grey bar never shows above the app's: Rune draws the caption buttons and
-        // the resize edges (`titlebar::linux`).
+        // Decide per window whether Rune draws the whole Linux window frame (caption buttons and
+        // interior resize edges): GNOME Wayland by default, or any Wayland compositor / X11 when
+        // `Titlebar::own_frame(true)` or `RUNE_LINUX_FRAME=1` asks for it (`titlebar::linux`).
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.titlebar.is_some() && crate::titlebar::linux::choose(event_loop) { attrs = attrs.with_decorations(false); }
+        let own_frame = crate::titlebar::linux::choose(event_loop, self.titlebar);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if own_frame { attrs = attrs.with_decorations(false); }
         let chrome = frame_chrome(self.chrome, self.titlebar, self.app.rt().titlebar_set());
         #[cfg(target_os = "macos")]
         let attrs = self.macos_window.apply_attributes(attrs, self.options.borderless, chrome.full_size_content);
@@ -164,6 +168,8 @@ impl Host {
             defer_show,
             #[cfg(x11)]
             x11_defer_show,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            own_frame,
             center_on_create,
         }
     }

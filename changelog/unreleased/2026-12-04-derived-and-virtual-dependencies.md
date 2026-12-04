@@ -1,0 +1,1 @@
+- Add `Derived<T>`, an owned cache for data computed from tracked state, with dependency replay on hits, panic-safe recording and re-entrancy checks. Virtual row builders propagate live mounted and pinned rows' reads to enclosing regions, including rows first mounted by scrolling, while preserving plain memo tracking rules and isolating debug verification.

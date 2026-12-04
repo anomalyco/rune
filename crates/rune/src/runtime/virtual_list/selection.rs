@@ -376,6 +376,7 @@ impl RuntimeCore {
             self.edit.selectable.mounted_between.clear();
             for v in self.commit.virtuals.values_mut() {
                 v.selection.pins.sync(PinsEvent::Clear);
+                v.retain_row_reads();
             }
             return;
         };
@@ -395,6 +396,7 @@ impl RuntimeCore {
             let anchor = a_end.as_ref().filter(|a| &a.list_path == list_path).map(|a| a.row_key.as_str());
             let focus = f_end.as_ref().filter(|f| &f.list_path == list_path).map(|f| f.row_key.as_str());
             v.selection.pins.sync(PinsEvent::Select { anchor, focus });
+            v.retain_row_reads();
         }
     }
 
@@ -670,3 +672,7 @@ impl RuntimeCore {
         self.select_step(phase::Event::Select(sel));
     }
 }
+
+#[cfg(test)]
+#[path = "dependency_tests.rs"]
+mod dependency_tests;

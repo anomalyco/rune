@@ -466,7 +466,12 @@ impl AnyHost for OverlayHost {
                     .flatten()
                     .map(crate::input::press_activation::scope);
                 if pressed {
-                    core.control_click = cfg!(target_os = "macos") && core.mods.control_key();
+                    core.control_click = host_events::is_control_click(
+                        app.rt(),
+                        app.rt().pointer(),
+                        core.mods.control_key(),
+                        cfg!(target_os = "macos"),
+                    );
                 }
                 if core.control_click {
                     if !pressed { core.control_click = false; }

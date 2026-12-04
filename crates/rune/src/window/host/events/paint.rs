@@ -85,19 +85,23 @@ impl Host {
         // press changes.
         #[cfg(target_os = "windows")]
         if let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
-        // A Linux frame of Rune's own takes the desktop's button layout, which the settings
-        // portal asks for this paint to show, and whether the window is maximized. Wayland
-        // windows also refresh server-decoration state (decoration mode, full screen, maximize)
-        // from winit's cached configure state with no IPC.
+        // Wayland windows refresh chrome, desktop button layout, and configure state (decoration
+        // mode, tiled edges, allowed actions, full screen, maximize) from winit's cached state
+        // with no IPC.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if (crate::titlebar::linux::chosen() || self.wayland) && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
+        if self.wayland && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
         // X11 `PropertyNotify` on EWMH/GTK WM-state atoms sets a per-window flag and asks for
-        // `RedrawRequested`; sync chrome only when that flag fired (zero IPC on ordinary redraws).
+        // `RedrawRequested`; sync chrome only when that flag fired, or refresh the caption without
+        // an X11 round trip when the desktop's button layout changed (zero IPC on ordinary redraws).
         #[cfg(x11)]
-        if !self.wayland && let Some(l) = &self.win
-            && winit::platform::x11::WindowExtX11::take_wm_state_changed(&*l.window)
-        {
-            sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
+        if !self.wayland && let Some(l) = &self.win {
+            if winit::platform::x11::WindowExtX11::take_wm_state_changed(&*l.window) {
+                sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
+            } else if l.native.own_frame
+                && l.native.desktop_layout_gen.get() != crate::titlebar::linux::desktop_layout_generation()
+            {
+                chrome::sync_chrome_without_wm_query(self.app.rt_mut(), l, self.chrome, self.titlebar);
+            }
         }
         self.redraw();
         self.shell(event_loop);

@@ -595,7 +595,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        self.sync_os_languages_with(crate::platform::languages::current)
+        self.sync_os_languages_with(crate::platform::languages::system_languages)
     }
 
     #[cfg(any(test, target_os = "windows"))]

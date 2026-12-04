@@ -286,6 +286,7 @@ pub use growth::edge;
 pub use haptics::Haptic;
 pub use haptics::HapticOutcome;
 pub use haptics::ImpactStrength;
+pub use image::ColorGamut;
 pub use image::Image;
 pub use image::ImageCache;
 pub use image::ImageError;
@@ -305,8 +306,10 @@ pub use input::chord::ChordKey;
 pub use input::chord::ChordMod;
 pub use input::chord::KeyPlatform;
 pub use input::chord::Keybind;
+pub use input::key_table::dom_code;
 pub use input::key_table::dom_key;
 pub use input::key_table::key_from_dom;
+pub use input::key_table::physical_key_from_dom;
 pub use input::physical_input::PhysicalInput;
 pub use input::pointer_input::PointerButtonEvent;
 pub use input::pointer_input::PointerGrab;
@@ -390,6 +393,7 @@ pub use platform::desktop_settings::desktop_setting;
 pub use platform::embed;
 #[cfg(target_os = "ios")]
 pub use platform::ios;
+pub use platform::languages::system_languages;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use platform::macos::appearance as macos_appearance;
@@ -477,7 +481,9 @@ pub use render::shutdown_gpu;
 pub use render::warm_gpu;
 pub use render::warm_gpu_cache;
 pub use render::warm_gpu_with;
+pub use rune_core::Derived;
 pub use rune_core::color;
+pub use rune_core::derived;
 pub use rune_core::dirs;
 pub use rune_core::env;
 pub use rune_core::gradient;

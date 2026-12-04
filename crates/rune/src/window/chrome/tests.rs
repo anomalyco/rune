@@ -185,3 +185,94 @@ fn gpu_window_create_prepares_renderer_backdrop_placement_and_panel_before_annou
     assert!(panel_show_idx < announce_idx);
     assert!(announce_idx < first_frame_idx);
 }
+
+#[test]
+fn linux_caption_follows_x11_ewmh_actions_tiled_edges_and_controls() {
+    use super::linux_caption;
+    use crate::platform::x11::wm_state::{
+        ActionAtoms, GTK_EDGE_BOTTOM_TILED, GTK_EDGE_LEFT_TILED, GTK_EDGE_TOP_TILED, RawX11WmState, decode_wm_state,
+    };
+    use crate::titlebar::CaptionButton::{Close, Maximize, Minimize};
+    use crate::titlebar::linux::{ButtonLayout, Sides};
+    use crate::{DecorationMode, Titlebar, WindowManagerState};
+
+    let atoms = ActionAtoms {
+        gtk_show_window_menu: 101,
+        minimize: 102,
+        maximize_horz: 103,
+        maximize_vert: 104,
+        fullscreen: 105,
+        close: 106,
+        state_maximized_horz: 107,
+        state_maximized_vert: 108,
+        state_fullscreen: 109,
+    };
+    let edge_atom = 200;
+    let supported = [atoms.gtk_show_window_menu, edge_atom];
+    // X11 own-frame window tiled to the left half under a WM that allows maximize + close only.
+    let left_half_mask = [GTK_EDGE_TOP_TILED | GTK_EDGE_BOTTOM_TILED | GTK_EDGE_LEFT_TILED];
+    let allowed = [atoms.maximize_horz, atoms.maximize_vert, atoms.close];
+    let wm = decode_wm_state(RawX11WmState {
+        frame_extents: Some(&[0, 0, 0, 0]),
+        client_edge_constraints: Some(&left_half_mask),
+        allowed_actions: Some(&allowed),
+        net_supported: Some(&supported),
+        gtk_edge_constraints_atom: edge_atom,
+        action_atoms: atoms,
+        requested_decorations: false,
+        ..Default::default()
+    });
+    assert_eq!(wm.decoration_mode, DecorationMode::Client);
+
+    let tb = Titlebar::new(42.0).own_frame(true);
+    let cap = linux_caption(tb, ButtonLayout::default(), false, false, true, wm);
+    assert_eq!(cap.buttons().to_vec(), [Maximize, Close], "disallowed minimize is hidden");
+    assert_eq!(cap.edges, Sides { right: true, ..Sides::NONE }, "only the untiled right side has a resize edge");
+
+    // Non-resizable X11 window without _NET_WM_ALLOWED_ACTIONS still hides Maximize and resize edges.
+    let fixed = linux_caption(tb, ButtonLayout::default(), false, false, false, WindowManagerState::default());
+    assert_eq!(fixed.buttons().to_vec(), [Minimize, Close]);
+    assert_eq!(fixed.edges, Sides::NONE);
+
+    // controls(false) hides caption buttons while keeping floating resize edges.
+    let no_controls = linux_caption(tb.controls(false), ButtonLayout::default(), false, false, true, WindowManagerState::default());
+    assert!(no_controls.buttons().is_empty());
+    assert_eq!(no_controls.width(1.0), 0.0);
+    assert_eq!(no_controls.edges, Sides::ALL);
+
+    // Full screen hides buttons and suppresses resize edges.
+    let full = linux_caption(tb, ButtonLayout::default(), false, true, true, WindowManagerState::default());
+    assert!(full.buttons().is_empty());
+    assert_eq!(full.edges, Sides::NONE);
+}
+
+#[test]
+fn sync_chrome_core_reads_wm_state_before_caption_and_x11_paint_skips_unconditional_sync() {
+    let chrome_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/window/chrome.rs"
+    ))
+    .expect("read src/window/chrome.rs");
+    let sync_start = chrome_src.find("pub(in crate::window) fn sync_chrome_core(").expect("sync_chrome_core");
+    let sync_body = &chrome_src[sync_start..sync_start + 350];
+    let wm_idx = sync_body.find("sync_wm_state_core(").expect("sync_wm_state_core in sync_chrome_core");
+    let inner_idx = sync_body.find("sync_chrome_with_wm_state(").expect("sync_chrome_with_wm_state in sync_chrome_core");
+    assert!(wm_idx < inner_idx, "sync_wm_state_core must run before building caption");
+
+    let caption_start = chrome_src.find("fn caption(").expect("fn caption");
+    let caption_end = chrome_src[caption_start..].find("fn server_resize_edges(").expect("fn server_resize_edges");
+    assert!(
+        !chrome_src[caption_start..caption_start + caption_end].contains("read_wayland"),
+        "caption must read the synced WindowManagerState rather than querying Wayland directly",
+    );
+
+    let paint_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/window/host/events/paint.rs"
+    ))
+    .expect("read src/window/host/events/paint.rs");
+    assert!(
+        !paint_src.contains("titlebar::linux::chosen"),
+        "paint.rs must not use process-wide titlebar::linux::chosen() (X11 follows PropertyNotify instead)",
+    );
+}

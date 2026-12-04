@@ -6,7 +6,7 @@
 use super::*;
 
 /// What a press on an element and its descendants leaves as it is.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OnPress {
     /// The focused field ([`El::preserve_focus_on_press`]).
     pub(crate) focus: bool,

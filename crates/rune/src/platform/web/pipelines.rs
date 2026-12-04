@@ -37,8 +37,14 @@ pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> 
     let js: &JsValue = device.as_webgpu()?.as_ref();
     if !can_divert(js) { return None; }
     let diverted = divert(js);
-    let renderer = Renderer::try_new(device, format).ok()?;
-    let pipelines = wasm_bindgen_futures::JsFuture::from(settle(&diverted)).await.ok()?;
+    // `divert` returns a throwaway unlabeled `rgba8unorm` stand-in pipeline for every
+    // `createRenderPipeline` call; bypass the per-device pipeline cache so those stand-ins
+    // cannot poison the real renderer (or shared-device web islands) built after `settle`.
+    let built = crate::render::without_pipeline_cache(|| Renderer::try_new(device, format));
+    // Always settle synchronously so `device.createRenderPipeline` is deleted even if `try_new` failed.
+    let settled = settle(&diverted);
+    let renderer = built.ok()?;
+    let pipelines = wasm_bindgen_futures::JsFuture::from(settled).await.ok()?;
     Some(Warmed { _renderer: renderer, _pipelines: pipelines })
 }
 

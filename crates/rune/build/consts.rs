@@ -245,6 +245,11 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> ParsedShaderConsts {
         "IMAGE_FLAG_NEAREST",
         capture_once(shader_path, "image nearest bit", &fs, "let nearest = (flags & {}) != 0u;")[0],
     );
+    let image_flag_display_p3 = parse_u32(
+        shader_path,
+        "IMAGE_FLAG_DISPLAY_P3",
+        capture_once(shader_path, "image display p3 bit", &fs, "let display_p3 = (flags & {}) != 0u;")[0],
+    );
     let wrap_fn = wgsl_block(shader_path, &shader_code, "fn", "wrap_texel");
     let image_wrap_extend = parse_u32(
         shader_path,
@@ -465,6 +470,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> ParsedShaderConsts {
     writeln!(out, "pub const IMAGE_FLAG_PREMULTIPLIED: u32 = {image_flag_premul};").unwrap();
     writeln!(out, "pub const IMAGE_FLAG_TINT: u32 = {image_flag_tint};").unwrap();
     writeln!(out, "pub const IMAGE_FLAG_NEAREST: u32 = {image_flag_nearest};").unwrap();
+    writeln!(out, "pub const IMAGE_FLAG_DISPLAY_P3: u32 = {image_flag_display_p3};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_EXTEND: u32 = {image_wrap_extend};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_REPEAT: u32 = {image_wrap_repeat};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_MIRROR: u32 = {image_wrap_mirror};").unwrap();

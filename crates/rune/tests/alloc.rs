@@ -500,3 +500,26 @@ fn image_cache_rgba_into_wakes_runtime_and_downscales_with_mips() {
     assert!(placed.premultiplied);
     assert_eq!((placed.rect[2], placed.rect[3]), (64, 64));
 }
+
+#[test]
+fn derived_warm_hits_allocate_nothing() {
+    let input = rune::Tracked::new(7u64);
+    let cache = rune::Derived::new();
+    let first = cache.get(|| *input * 2);
+    let before = allocs();
+    for _ in 0..1_000 {
+        let hit = cache.get(|| panic!("warm hit recomputed"));
+        assert!(std::rc::Rc::ptr_eq(&first, &hit));
+    }
+    assert_eq!(allocs() - before, 0, "cache hit outside a recording scope");
+
+    rune::tracked_reads(|| {
+        // Reserve the enclosing recorder's storage with real reads, then count only hits.
+        // Replaying has the same recorder cost as reading Tracked directly.
+        let _ = *input;
+        let before = allocs();
+        let hit = cache.get(|| panic!("warm hit in a parent recorder"));
+        assert!(std::rc::Rc::ptr_eq(&first, &hit));
+        assert_eq!(allocs() - before, 0, "cache hit with an enclosing recorder");
+    });
+}

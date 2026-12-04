@@ -1,0 +1,1 @@
+- **Exposed `rune::system_languages()`.** Apps can now read the OS's normalized BCP 47 preferred-language list before a window or `Cx` exists (and from background threads) via top-level `rune::system_languages() -> Vec<String>`, backed by the same cross-platform `platform::languages` sources as `Cx::system_languages()` (matching `rune_i18n::system_languages()`).

@@ -89,6 +89,13 @@ impl RetiredCpu {
 
 pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
 
+/// Creation flags forwarded from `Host::try_create` / `Host::create_gpu` into Linux CPU open.
+#[derive(Clone, Copy)]
+pub(in crate::window) struct CpuOpen {
+    pub(in crate::window) built: bool,
+    pub(in crate::window) own_frame: bool,
+}
+
 type HandoverRejected = (
     Arc<Window>,
     Option<crate::a11y::Adapter>,
@@ -108,9 +115,9 @@ impl Host {
         window: Arc<Window>,
         a11y: Option<crate::a11y::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
-        built: bool,
+        open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Waiting { tries: 0, retry_at: None })
+        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, open, GpuJob::Waiting { tries: 0, retry_at: None })
     }
 
     /// Fallback for a transparent window whose pre-swapchain GPU startup failed: opens on the CPU
@@ -124,9 +131,9 @@ impl Host {
         window: Arc<Window>,
         a11y: Option<crate::a11y::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
-        built: bool,
+        open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Failed)
+        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, open, GpuJob::Failed)
     }
 
     #[allow(clippy::result_large_err)]
@@ -136,9 +143,10 @@ impl Host {
         window: Arc<Window>,
         a11y: Option<crate::a11y::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
-        built: bool,
+        open: CpuOpen,
         job: GpuJob,
     ) -> Result<(), HandoverRejected> {
+        let CpuOpen { built, own_frame } = open;
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -194,6 +202,7 @@ impl Host {
                 wayland_present_probed: self.frame_presented.wanted(),
                 wayland_transient,
                 float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
+                own_frame,
                 ..Default::default()
             },
             first_frame: FirstFrame::opened(crate::time::now()),

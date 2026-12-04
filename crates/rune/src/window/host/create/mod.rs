@@ -81,6 +81,8 @@ impl Host {
         let mac_defer_show = plan.defer_show;
         #[cfg(x11)]
         let x11_defer_show = plan.x11_defer_show;
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let own_frame = plan.own_frame;
         let center_on_create = plan.center_on_create;
         #[cfg(target_os = "windows")]
         let created = if effective_theme.is_none() {
@@ -321,14 +323,14 @@ impl Host {
         }
         #[cfg(target_os = "linux")]
         let (window, mut a11y, mut wayland_transient) = if visible && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
-            match self.open_on_cpu(event_loop, window, a11y, wayland_transient, built) {
+            match self.open_on_cpu(event_loop, window, a11y, wayland_transient, crate::window::linux::cpu_frame::CpuOpen { built, own_frame }) {
                 Ok(()) => return Ok(()),
                 Err(back) => back,
             }
         } else { (window, a11y, wayland_transient) };
         let srgb_blend = self.app.rt().srgb_blend();
         #[cfg(target_os = "linux")]
-        let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
+        let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher, own_frame }, srgb_blend)?;
         #[cfg(not(target_os = "linux"))]
         let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
         let Some(parts) = gpu_parts else { return Ok(()) };
@@ -464,6 +466,7 @@ impl Host {
                 .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
                 .flatten(),
             float_on_open: float_on_open::State::new(self.float_on_open),
+            own_frame,
             ..Default::default()
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]

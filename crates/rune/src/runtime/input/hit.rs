@@ -370,6 +370,22 @@ impl RuntimeCore {
         self.top_hit_where(x, y, |_| true)
     }
 
+    /// Whether a `Ctrl` + primary press at view point `(x, y)` stays a primary press on macOS
+    /// ([`crate::El::control_click_presses`]): true when the topmost live, allowed hit target at
+    /// `(x, y)` or an ancestor up to an enclosing modal opted in.
+    pub(crate) fn control_click_presses_at(&self, x: f32, y: f32) -> bool {
+        let (x, y) = self.locked_point(x, y);
+        let Some(mut index) = self.top_hit(x, y) else { return false };
+        loop {
+            let n = &self.tree.nodes[index];
+            if self.subtree_exiting(index) || !self.allowed(index) { return false; }
+            if n.handlers.control_click_presses { return true; }
+            if n.handlers.modal.is_some() { return false; }
+            let Some(p) = n.parent else { return false };
+            index = p;
+        }
+    }
+
     /// [`Self::top_hit`] for hover: a layer that hover passes through (`El::hover_passes_below`)
     /// doesn't count, so what lies under it hovers as with no layer there.
     #[inline]

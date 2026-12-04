@@ -237,30 +237,6 @@ impl Pixels {
         let _ = self.replace(width, height, rgba);
     }
 
-    /// Replaces the image like [`Pixels::set`] and returns the buffer the previous frame held,
-    /// so a streaming producer can refill and reuse it without allocating a new buffer every
-    /// frame.
-    ///
-    /// Returns an empty `Vec` on the first frame, when replacing decoded mipmaps, or while an
-    /// in-flight render copy or [`Pixels::with_rgba`] borrow still holds the previous buffer
-    /// (that buffer is freed once the reader finishes). No spare buffer is retained inside
-    /// `Pixels` when idle.
-    ///
-    /// A buffer whose length is not `width * height * 4` is dropped without publishing a
-    /// frame, so a malformed frame from a codec never panics the caller and never displaces a
-    /// good one.
-    ///
-    /// # Example
-    /// ```
-    /// use rune_image::Pixels;
-    ///
-    /// let pixels = Pixels::new();
-    /// let mut spare = pixels.replace(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
-    /// assert!(spare.is_empty());
-    /// spare.resize(8, 0);
-    /// let recycled = pixels.replace(2, 1, spare);
-    /// assert_eq!(recycled.len(), 8);
-    /// ```
     /// Replaces the image with a shared straight-alpha sRGB RGBA8 buffer (`width * height * 4`
     /// bytes, rows top first) without copying the bytes or allocating another backing buffer.
     ///
@@ -286,6 +262,30 @@ impl Pixels {
         self.source.notify();
     }
 
+    /// Replaces the image like [`Pixels::set`] and returns the buffer the previous frame held,
+    /// so a streaming producer can refill and reuse it without allocating a new buffer every
+    /// frame.
+    ///
+    /// Returns an empty `Vec` on the first frame, when replacing decoded mipmaps or a shared
+    /// buffer, or while an in-flight render copy or [`Pixels::with_rgba`] borrow still holds
+    /// the previous buffer (that buffer is freed once the reader finishes). No spare buffer is
+    /// retained inside `Pixels` when idle.
+    ///
+    /// A buffer whose length is not `width * height * 4` is dropped without publishing a
+    /// frame, so a malformed frame from a codec never panics the caller and never displaces a
+    /// good one.
+    ///
+    /// # Example
+    /// ```
+    /// use rune_image::Pixels;
+    ///
+    /// let pixels = Pixels::new();
+    /// let mut spare = pixels.replace(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+    /// assert!(spare.is_empty());
+    /// spare.resize(8, 0);
+    /// let recycled = pixels.replace(2, 1, spare);
+    /// assert_eq!(recycled.len(), 8);
+    /// ```
     pub fn replace(&self, width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
         if Some(rgba.len()) != rgba_byte_len(width, height) {
             return Vec::new();
@@ -469,6 +469,16 @@ impl Pixels {
     pub fn size(&self) -> (u32, u32) {
         let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
         (frame.width, frame.height)
+    }
+
+    /// Colour gamut of the stored pixels (`ColorGamut::DisplayP3` for decoded Display P3 images,
+    /// `ColorGamut::Srgb` for sRGB images, raw caller-supplied buffers, or empty handles).
+    pub fn gamut(&self) -> crate::ColorGamut {
+        let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+        match &frame.data {
+            FrameData::Mips(decoded) => decoded.gamut,
+            FrameData::Empty | FrameData::Rgba(_) | FrameData::SharedRgba(_) => crate::ColorGamut::Srgb,
+        }
     }
 
     #[doc(hidden)]

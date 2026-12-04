@@ -148,6 +148,33 @@ fn web_key_forwards_dom_code_for_digits_letters_and_punctuation() {
 }
 
 #[test]
+fn web_key_forwards_dom_code_for_numpad_intl_and_lock_keys() {
+    type Seen = Vec<(crate::Key, Option<crate::PhysicalKeyCode>)>;
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El { crate::el() }
+    let mut rt = Runtime::new(Seen::new(), view, (100.0, 100.0), Env::default());
+    rt.on_key = Some(|s, ev, tx| { s.push((ev.key.clone(), tx.physical_key())); true });
+    rt.frame(0.0);
+    for (key, code) in [
+        ("Enter", "NumpadEnter"),
+        ("0", "Numpad0"),
+        ("<", "IntlBackslash"),
+        ("CapsLock", "CapsLock"),
+        ("BrowserBack", "BrowserBack"),
+    ] {
+        rt.web_key(&json!({"kind":"key", "key":key, "code":code}));
+        rt.frame(0.0);
+    }
+    use crate::PhysicalKeyCode::*;
+    assert_eq!(rt.state, [
+        (crate::Key::Enter, Some(NumpadEnter)),
+        (crate::Key::Text("0".into()), Some(Numpad0)),
+        (crate::Key::Text("<".into()), Some(IntlBackslash)),
+        (crate::Key::CapsLock, Some(CapsLock)),
+        (crate::Key::BrowserBack, Some(BrowserBack)),
+    ]);
+}
+
+#[test]
 fn web_key_forwards_function_keys_f1_through_f24() {
     type Seen = Vec<(crate::Key, Option<crate::PhysicalKeyCode>)>;
     fn view(_: &Seen, _: &mut Cx<Seen>) -> El { crate::el() }

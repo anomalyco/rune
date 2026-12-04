@@ -1,0 +1,257 @@
+//! In-place text shaping (`TextEdit::amend_text`): rewrite `self.text` after an edit without
+//! discarding undo history, breaking a typing run, cancelling an active IME composition, or
+//! losing caret/selection and mark positions.
+
+use super::*;
+use crate::display_map::{TransformShift, push_transform_shift};
+use crate::history::{Change, HISTORY_BYTES, HISTORY_STEPS, Run, diff, push_change, shared};
+
+/// Maps byte offset `pos` in `old` across the differing span `pre..pre + old_mid` ->
+/// `pre..pre + new_mid` in `new`: unchanged at or before `pre`, shifted by `new_mid - old_mid` at
+/// or after `pre + old_mid`, and at the same character count from `pre` strictly inside the span.
+fn map_offset(old: &str, new: &str, pre: usize, old_mid: usize, new_mid: usize, pos: usize) -> usize {
+    let pos = old.floor_char_boundary(pos);
+    let old_end = pre + old_mid;
+    if pos <= pre {
+        pos
+    } else if pos >= old_end {
+        pos - old_mid + new_mid
+    } else {
+        let chars = old[pre..pos].chars().count();
+        let slice = &new[pre..pre + new_mid];
+        slice.char_indices().nth(chars).map_or(pre + new_mid, |(i, _)| pre + i)
+    }
+}
+
+impl TextEdit {
+    /// Replace `self.text` as part of the edit just made, for shaping or filtering user input
+    /// inside `on_input_change` (such as locale-aware upper-casing or stripping disallowed
+    /// characters). No-op when `text == self.text`.
+    ///
+    /// Unlike [`Self::replace_text`], this keeps undo history, active IME composition, and the
+    /// pristine state:
+    /// - **Undo.** When the newest undo step leads to the current text and nothing has been undone
+    ///   since, that step is rebuilt from where it started straight to `text`, keeping any open
+    ///   typing run alive so the next keystroke still coalesces. If `text` equals the document
+    ///   before that step (for instance, a filter refusing a keystroke), the step is removed and
+    ///   the run closes. Otherwise the amend is recorded as its own undo step.
+    /// - **Carets and marks.** Primary and secondary carets and inline marks are remapped across
+    ///   the differing span: unchanged before it, shifted by the byte-length delta after it, and
+    ///   kept at the same character offset from its start inside it (so expansions such as Turkish
+    ///   `i` → `İ` keep the caret after the same character).
+    /// - **Secure fields.** Wipes the old buffer and records no undo history.
+    ///
+    /// ```
+    /// # use rune_edit::{Key, KeyEvent, Mods, TextEdit};
+    /// let mut e = TextEdit::new("");
+    /// for s in ["a", "b", "c"] {
+    ///     e.key(&KeyEvent { key: Key::Text(s.into()), mods: Mods::default() }, None);
+    ///     let up = e.text.to_uppercase();
+    ///     e.amend_text(up);
+    /// }
+    /// assert_eq!((e.text.as_str(), e.focus, e.history_len()), ("ABC", 3, (1, 0)));
+    /// e.undo();
+    /// assert_eq!(e.text, "");
+    /// ```
+    pub fn amend_text(&mut self, text: impl Into<String>) {
+        let mut next = text.into();
+        if next == self.text {
+            if self.secure {
+                wipe(&mut next);
+            }
+            return;
+        }
+        self.sync_invariants();
+        let (pre, old_mid, new_mid) = diff(&self.text, &next);
+        let old_end = pre + old_mid;
+
+        if self.secure {
+            self.anchor = map_offset(&self.text, &next, pre, old_mid, new_mid, self.anchor);
+            self.focus = map_offset(&self.text, &next, pre, old_mid, new_mid, self.focus);
+            let mut old = std::mem::replace(&mut self.text, next);
+            wipe(&mut old);
+            self.column = Column::Free;
+            self.affinity = parley::Affinity::Downstream;
+            self.sync_invariants();
+            return;
+        }
+
+        let all_collapsed =
+            self.anchor == self.focus && self.secondary.iter().all(|c| c.anchor == c.focus);
+        let recorded = self.recording().then(|| (self.meta_now(), self.prior(&self.text, all_collapsed)));
+
+        let old = std::mem::replace(&mut self.text, next);
+
+        // Remap primary and secondary carets.
+        self.anchor = map_offset(&old, &self.text, pre, old_mid, new_mid, self.anchor);
+        self.focus = map_offset(&old, &self.text, pre, old_mid, new_mid, self.focus);
+        for c in &mut self.secondary {
+            c.anchor = map_offset(&old, &self.text, pre, old_mid, new_mid, c.anchor);
+            c.focus = map_offset(&old, &self.text, pre, old_mid, new_mid, c.focus);
+            c.column = Column::Free;
+            c.affinity = parley::Affinity::Downstream;
+        }
+
+        // Remap inline marks; drop any pill whose own bytes were modified.
+        if !self.marks.is_empty() {
+            let mut updated = Vec::with_capacity(self.marks.len());
+            for m in self.marks.drain(..) {
+                if m.end <= pre {
+                    updated.push(m);
+                } else if m.start >= old_end {
+                    updated.push(MarkRange {
+                        start: m.start - old_mid + new_mid,
+                        end: m.end - old_mid + new_mid,
+                        mark: m.mark,
+                    });
+                } else if m.mark.is_pill() {
+                    // Bytes inside the pill changed: leave its text as plain text.
+                } else {
+                    let start = map_offset(&old, &self.text, pre, old_mid, new_mid, m.start);
+                    let end = map_offset(&old, &self.text, pre, old_mid, new_mid, m.end);
+                    if start < end {
+                        updated.push(MarkRange { start, end, mark: m.mark });
+                    }
+                }
+            }
+            self.marks = updated;
+        }
+
+        // Splice per-line blocks and soft breaks when the amended span adds or removes newlines.
+        let removed_lines = count_newlines(&old.as_bytes()[pre..old_end]);
+        let added_lines = count_newlines(&self.text.as_bytes()[pre..pre + new_mid]);
+        if removed_lines > 0 || added_lines > 0 {
+            let line_a = count_newlines(&old.as_bytes()[..pre]);
+            let line_b = line_a + removed_lines;
+            let line_a_start = old[..pre].rfind('\n').map_or(0, |i| i + 1);
+            let line_b_start = old[..old_end].rfind('\n').map_or(0, |i| i + 1);
+            let takes_line_b = line_a < line_b
+                && pre == line_a_start
+                && old_end == line_b_start
+                && old.as_bytes().get(line_a_start) == Some(&b'\n');
+            let merged_block = if takes_line_b {
+                self.blocks.get(line_b).copied().unwrap_or(Block::Paragraph)
+            } else {
+                self.blocks.get(line_a).copied().unwrap_or(Block::Paragraph)
+            };
+            let merged_soft = if takes_line_b {
+                self.soft_breaks.binary_search(&(line_b as u32)).is_ok() && line_a > 0
+            } else {
+                self.soft_breaks.binary_search(&(line_a as u32)).is_ok()
+            };
+            let next_line_blk = match merged_block {
+                Block::Code => Block::Code,
+                _ => Block::Paragraph,
+            };
+            if removed_lines > 0 && line_a + 1 < self.blocks.len() {
+                let end = (line_b + 1).min(self.blocks.len());
+                self.blocks.drain(line_a + 1..end);
+            }
+            if let Some(slot) = self.blocks.get_mut(line_a) {
+                *slot = merged_block;
+            }
+            if added_lines > 0 {
+                let insert_pos = (line_a + 1).min(self.blocks.len());
+                self.blocks.splice(
+                    insert_pos..insert_pos,
+                    std::iter::repeat_n(next_line_blk, added_lines),
+                );
+            }
+            let mut next_soft = Vec::with_capacity(self.soft_breaks.len());
+            for &sb in &self.soft_breaks {
+                let idx = sb as usize;
+                if idx < line_a {
+                    next_soft.push(sb);
+                } else if idx > line_b {
+                    let shifted = idx - removed_lines + added_lines;
+                    if shifted > 0 {
+                        next_soft.push(shifted as u32);
+                    }
+                }
+            }
+            if merged_soft && line_a > 0 {
+                next_soft.push(line_a as u32);
+            }
+            self.soft_breaks = next_soft;
+        }
+
+        self.shift_display_transforms_for_replace(pre, old_end, new_mid);
+        self.record_group_shift(pre, old_mid, new_mid);
+        self.column = Column::Free;
+        self.affinity = parley::Affinity::Downstream;
+        self.sync_invariants();
+
+        if let Some((before_meta, prior)) = recorded {
+            let after_meta = self.meta_now();
+            let amend = Change {
+                at: pre,
+                removed: shared(&old[pre..old_end]),
+                inserted: shared(&self.text[pre..pre + new_mid]),
+                lens: [old.len(), self.text.len()],
+                before: before_meta,
+                after: after_meta,
+                shifts: Vec::new(),
+            };
+            if self.history.redo.is_empty()
+                && self.history.undo.back().is_some_and(|last| last.leads_to(&old, true))
+            {
+                let h = Arc::make_mut(&mut self.history);
+                if let Some(last) = h.undo.back_mut() {
+                    h.bytes -= last.bytes();
+                    let last_end = last.at + last.inserted.len();
+                    let amend_end = amend.at + amend.removed.len();
+                    if last.shifts.is_empty() && (last_end < amend.at || amend_end < last.at) {
+                        push_transform_shift(
+                            &mut last.shifts,
+                            TransformShift {
+                                at: last.at,
+                                del: last.removed.len(),
+                                ins: last.inserted.len(),
+                            },
+                        );
+                    }
+                    let (s, e) = last.window(&amend);
+                    last.join(&old[s..e], amend);
+                    let (p, rem_len, ins_len) = diff(last.removed.as_str(), last.inserted.as_str());
+                    if p > 0 || rem_len < last.removed.len() || ins_len < last.inserted.len() {
+                        let trimmed_removed = shared(&last.removed[p..p + rem_len]);
+                        let trimmed_inserted = shared(&last.inserted[p..p + ins_len]);
+                        last.at += p;
+                        last.removed = trimmed_removed;
+                        last.inserted = trimmed_inserted;
+                    }
+                    let unchanged = last.removed.is_empty()
+                        && last.inserted.is_empty()
+                        && last.before.marks == last.after.marks
+                        && last.before.blocks == last.after.blocks
+                        && last.before.soft_breaks == last.after.soft_breaks;
+                    if unchanged {
+                        h.undo.pop_back();
+                        h.run = Run::Closed;
+                    } else {
+                        h.bytes += last.bytes();
+                        while h.undo.len() > 1
+                            && (h.undo.len() > HISTORY_STEPS || h.bytes > HISTORY_BYTES)
+                            && let Some(evicted) = h.undo.pop_front()
+                        {
+                            h.bytes -= evicted.bytes();
+                        }
+                    }
+                }
+            } else {
+                push_change(
+                    &mut self.history,
+                    self.rich,
+                    amend,
+                    prior,
+                    EditKind::Other,
+                    |s, e| old[s..e].to_owned(),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "amend_tests.rs"]
+mod tests;

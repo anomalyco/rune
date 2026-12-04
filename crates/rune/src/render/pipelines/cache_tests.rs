@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 
-use super::{BoundedList, DeviceId, MAX_PIPELINES_PER_FAMILY, for_device, is_registered};
+use super::{BoundedList, DeviceId, MAX_PIPELINES_PER_FAMILY, for_device, is_registered, without_cache};
 use crate::render::{
     Blend, Gpu, Instance, KIND_BACKDROP_BLUR, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
     OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, backdrop_blur, layer_blur, layers,
@@ -315,4 +315,48 @@ fn live_surface_gpu_reuses_active_gpu_and_clears_on_loss_or_drop() {
     assert!(crate::render::live_surface_gpu().is_some_and(|g| Arc::ptr_eq(&g, &gpu2)));
     drop(gpu2);
     assert!(crate::render::live_surface_gpu().is_none(), "dropped GPU must not stay alive in LIVE");
+}
+
+#[test]
+fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let cache = for_device(&gpu.device).expect("registered cache");
+    assert_eq!(cache.total_entries(), 0);
+
+    // Simulates web `pipelines::warm`, whose diverted `createRenderPipeline` returns a throwaway
+    // `rgba8unorm` stand-in pipeline that must never enter the shared device cache.
+    let warm = without_cache(|| {
+        assert!(for_device(&gpu.device).is_none(), "for_device must return None inside without_cache");
+        Renderer::new(&gpu.device, format)
+    });
+    assert_eq!(cache.total_entries(), 0, "throwaway renderer must not populate the device cache");
+    assert_eq!(cache.uber_pipeline_count(), 0, "throwaway uber pipeline must not be cached");
+
+    // The real renderer built afterwards builds real pipelines and populates the cache.
+    let real1 = Renderer::new(&gpu.device, format);
+    assert_ne!(real1.pipeline, warm.pipeline, "real renderer must not adopt the bypassed warm pipeline");
+    assert_ne!(real1.shader.vertex, warm.shader.vertex, "real renderer must not adopt the bypassed shader");
+    assert!(cache.total_entries() > 0, "real renderer must populate the device cache");
+
+    // Subsequent real renderers (e.g. shared-device web islands) reuse the real cached pipeline.
+    let real2 = Renderer::new(&gpu.device, format);
+    assert_eq!(real2.pipeline, real1.pipeline, "subsequent real renderers share the cached real pipeline");
+
+    // `without_cache` also bypasses reads when the cache is already populated.
+    let warm2 = without_cache(|| Renderer::new(&gpu.device, format));
+    assert_ne!(warm2.pipeline, real1.pipeline, "without_cache must bypass reads from populated cache");
+
+    // Nested scopes and panics must restore cache access cleanly.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        without_cache(|| {
+            without_cache(|| {
+                assert!(for_device(&gpu.device).is_none());
+            });
+            assert!(for_device(&gpu.device).is_none(), "outer without_cache must stay active");
+            panic!("simulated unwind");
+        });
+    }));
+    assert!(unwound.is_err(), "simulated panic must unwind");
+    assert!(for_device(&gpu.device).is_some(), "without_cache must restore cache access after unwind");
 }

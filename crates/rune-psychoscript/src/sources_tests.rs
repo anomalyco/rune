@@ -1,0 +1,449 @@
+//! Tests for build-time `.psbc` module precompilation ([`precompile_module`]) and runtime
+//! `.psbc` loading on [`Sources`] / [`Compiled`].
+
+use rune::{Cx, Env, Runtime};
+
+use crate::{Data, ErrorKind, Script, ScriptOptions, Sources, precompile_module};
+
+#[test]
+fn psbc_roundtrip_cjs_esm_ts_jsx_tsx_and_multifile_require() {
+    let math_ts = r#"
+export interface Pair {
+    readonly a: number;
+    readonly b: number;
+}
+
+export function addPair(p: Pair): number {
+    return (p.a as number) + (p.b satisfies number);
+}
+"#;
+    let label_jsx = r#"
+export default function Label({ text }) {
+    return <row key="lbl" w={160} h={32}><text key="lbl-text">{text}</text></row>;
+}
+"#;
+    let badge_tsx = r#"
+import Label from "./label.jsx";
+import { addPair, type Pair } from "../lib/math.ts";
+
+interface BadgeProps {
+    pair: Pair;
+}
+
+export function Badge({ pair }: BadgeProps) {
+    const total: number = addPair(pair);
+    return (
+        <col w={200} h={60}>
+            <Label text={`total=${total}`} />
+        </col>
+    );
+}
+"#;
+    let init_js = r#"
+const { Badge } = require("./views/badge");
+const cfg = require("./cfg.json");
+
+function describe(x) {
+    return `val:${x}`;
+}
+
+module.exports = {
+    render() {
+        return Badge({ pair: { a: cfg.a, b: cfg.b } });
+    },
+    sum() {
+        const { addPair } = require("@self/lib/math");
+        return addPair({ a: cfg.a, b: cfg.b });
+    },
+    fnSource() {
+        return describe.toString();
+    },
+};
+"#;
+
+    // Precompile with mixed relative/Windows path separators to verify normalization parity.
+    let psbc_math = precompile_module(".\\lib\\math.ts", math_ts).expect("precompile math.ts");
+    let psbc_label =
+        precompile_module("./views/label.jsx", label_jsx).expect("precompile label.jsx");
+    let psbc_badge = precompile_module("views/badge.tsx", badge_tsx).expect("precompile badge.tsx");
+    let psbc_init = precompile_module("init.js", init_js).expect("precompile init.js");
+
+    let source_only = Sources::new()
+        .with("lib/math.ts", math_ts)
+        .with("views/label.jsx", label_jsx)
+        .with("views/badge.tsx", badge_tsx)
+        .with("init.js", init_js)
+        .with("cfg.json", r#"{"a": 19, "b": 23}"#);
+
+    let with_psbc = source_only
+        .clone()
+        .with_psbc("lib/math.ts", psbc_math)
+        .with_psbc("views/label.jsx", psbc_label)
+        .with_psbc("views/badge.tsx", psbc_badge)
+        .with_psbc("init.js", psbc_init);
+
+    assert!(with_psbc.psbc("init.js").is_some());
+    assert!(with_psbc.psbc("cfg.json").is_none());
+
+    let compiled_src = source_only.compile().expect("compile source");
+    let compiled_psbc = with_psbc.compile().expect("compile psbc");
+    assert_eq!(compiled_psbc.compiled_module_count(), 4);
+    assert!(compiled_psbc.has_source("views/badge.tsx"));
+    assert_eq!(
+        compiled_psbc.source_text("views/badge.tsx"),
+        Some(badge_tsx)
+    );
+
+    let script_src =
+        Script::with_compiled("rt_src", source_only, compiled_src, ScriptOptions::new());
+    let script_psbc =
+        Script::with_compiled("rt_psbc", with_psbc, compiled_psbc, ScriptOptions::new());
+    assert!(
+        script_src.error().is_none(),
+        "src: {:?}",
+        script_src.error()
+    );
+    assert!(
+        script_psbc.error().is_none(),
+        "psbc: {:?}",
+        script_psbc.error()
+    );
+
+    assert_eq!(script_psbc.query("sum", []).expect("sum"), Data::from(42));
+    assert_eq!(
+        script_psbc.query("fnSource", []).expect("fnSource psbc"),
+        script_src.query("fnSource", []).expect("fnSource src"),
+        "Function.prototype.toString must match source compilation identically"
+    );
+
+    // Render the JSX/TSX tree inside a headless Rune runtime.
+    let mut rt = Runtime::new(
+        script_psbc,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("lbl").is_some(),
+        "TSX/JSX rendered row must lay out"
+    );
+    assert!(
+        rt.state.error().is_none(),
+        "render error: {:?}",
+        rt.state.error()
+    );
+}
+
+#[test]
+fn psbc_stack_traces_match_source_compilation_line_and_column() {
+    let helper_ts = r#"export interface Config {
+    readonly factor: number;
+}
+
+export function boom(cfg: Config): number {
+    const scaled: number = cfg.factor * 2;
+    if (scaled > 0) {
+        throw new Error("ts-boom");
+    }
+    return scaled;
+}
+"#;
+    let init_tsx = r#"import { boom } from "./lib/helper.ts";
+
+function trigger(): number {
+    return boom({ factor: 7 });
+}
+
+export default {
+    run(): string {
+        try {
+            trigger();
+            return "no-error";
+        } catch (e: unknown) {
+            return String((e as Error).stack || e);
+        }
+    },
+    throwDirect(): number {
+        return trigger();
+    },
+};
+"#;
+
+    let psbc_helper = precompile_module("lib/helper.ts", helper_ts).expect("precompile helper.ts");
+    let psbc_init = precompile_module("init.tsx", init_tsx).expect("precompile init.tsx");
+
+    let src_only = Sources::new()
+        .with("lib/helper.ts", helper_ts)
+        .with("init.tsx", init_tsx);
+    let psbc_sources = src_only
+        .clone()
+        .with_psbc("lib/helper.ts", psbc_helper)
+        .with_psbc("init.tsx", psbc_init);
+
+    let s_src = Script::new("stack_src", src_only);
+    let s_psbc = Script::new("stack_psbc", psbc_sources);
+
+    let stack_src = s_src.query("run", []).expect("stack src");
+    let stack_psbc = s_psbc.query("run", []).expect("stack psbc");
+    assert_eq!(
+        stack_psbc, stack_src,
+        "caught Error.stack must match 100% identically between source and .psbc"
+    );
+    let stack_str = stack_psbc.as_str().expect("stack string");
+    assert!(
+        stack_str.contains("lib/helper.ts:8:"),
+        "expected lib/helper.ts:8 in stack trace, got: {stack_str}"
+    );
+    assert!(
+        stack_str.contains("init.tsx:4:"),
+        "expected init.tsx:4 in stack trace, got: {stack_str}"
+    );
+
+    let err_src = s_src.query("throwDirect", []).expect_err("throwDirect src");
+    let err_psbc = s_psbc
+        .query("throwDirect", [])
+        .expect_err("throwDirect psbc");
+    assert_eq!(
+        err_psbc, err_src,
+        "uncaught ScriptError must match 100% identically between source and .psbc"
+    );
+}
+
+#[test]
+fn psbc_two_half_with_entry_compile_lazy_and_compile_parallel() {
+    let app_js = r#"
+const shared = require("./shared");
+module.exports = { who() { return shared.id + ":app"; } };
+"#;
+    let init_js = r#"
+const shared = require("./shared");
+const ui = require("./ui_helper");
+module.exports = { who() { return shared.id + ":" + ui.part; } };
+"#;
+    let shared_js = r#"module.exports = { id: "psbc" };"#;
+    let ui_helper_js = r#"module.exports = { part: "win" };"#;
+    let unused_js = r#"module.exports = { untouched: true };"#;
+
+    let mut sources = Sources::new()
+        .with("app.js", app_js)
+        .with("init.js", init_js)
+        .with("shared.js", shared_js)
+        .with("ui_helper.js", ui_helper_js)
+        .with("unused.js", unused_js)
+        .with_psbc("app.js", precompile_module("app.js", app_js).expect("app"))
+        .with_psbc(
+            "init.js",
+            precompile_module("init.js", init_js).expect("init"),
+        )
+        .with_psbc(
+            "shared.js",
+            precompile_module("shared.js", shared_js).expect("shared"),
+        )
+        .with_psbc(
+            "ui_helper.js",
+            precompile_module("ui_helper.js", ui_helper_js).expect("ui_helper"),
+        )
+        .with_psbc(
+            "unused.js",
+            precompile_module("unused.js", unused_js).expect("unused"),
+        );
+
+    for i in 0..10 {
+        let name = format!("extra_{i:02}.js");
+        let code = format!("module.exports = {{ n: {i} }};");
+        let bytes = precompile_module(&name, &code).expect("precompile extra");
+        sources.insert(&name, code);
+        sources.insert_psbc(&name, bytes);
+    }
+
+    // 1. Lazy decode + two-half sharing via Compiled::with_entry.
+    let lazy_app = sources
+        .clone()
+        .entry("app.js")
+        .compile_lazy()
+        .expect("compile_lazy");
+    assert_eq!(lazy_app.compiled_module_count(), 1);
+
+    let app_script = Script::with_compiled(
+        "psbc_half@app",
+        sources.clone(),
+        lazy_app.clone(),
+        ScriptOptions::new().with_ui(false),
+    );
+    assert_eq!(
+        app_script.query("who", []).expect("app who"),
+        Data::from("psbc:app")
+    );
+    // Only app.js and shared.js were decoded!
+    assert_eq!(lazy_app.compiled_module_count(), 2);
+
+    let lazy_win = lazy_app.with_entry("init.js").expect("with_entry init.js");
+    assert_eq!(lazy_app.compiled_module_count(), 3);
+
+    let win_script = Script::with_compiled(
+        "psbc_half",
+        sources.clone(),
+        lazy_win,
+        ScriptOptions::new().with_ui(false),
+    );
+    assert_eq!(
+        win_script.query("who", []).expect("win who"),
+        Data::from("psbc:win")
+    );
+    // Still only 4 modules decoded (app, shared, init, ui_helper); unused + extra_* untouched!
+    assert_eq!(lazy_app.compiled_module_count(), 4);
+
+    // 2. Parallel decode across all 15 modules.
+    let par = sources.compile_parallel().expect("compile_parallel");
+    assert_eq!(par.compiled_module_count(), 15);
+    let par_app = par.with_entry("app.js").expect("par with_entry");
+    let par_script = Script::with_compiled(
+        "psbc_par@app",
+        sources.clone(),
+        par_app,
+        ScriptOptions::new().with_ui(false),
+    );
+    assert_eq!(
+        par_script.query("who", []).expect("par who"),
+        Data::from("psbc:app")
+    );
+
+    // 3. Incremental compile_from / compile_parallel_from reuses unchanged `.psbc` slots and
+    //    invalidates overwritten files cleanly (clearing stale `.psbc` when `.with()` replaces source).
+    let edited = sources.with("shared.js", r#"module.exports = { id: "edited" };"#);
+    assert!(
+        edited.psbc("shared.js").is_none(),
+        "replacing source via Sources::with must clear stale .psbc bytes"
+    );
+    let inc = edited
+        .compile_parallel_from(&par)
+        .expect("compile_parallel_from");
+    let inc_script =
+        Script::with_compiled("psbc_inc", edited, inc, ScriptOptions::new().with_ui(false));
+    assert_eq!(
+        inc_script.query("who", []).expect("inc who"),
+        Data::from("edited:win")
+    );
+}
+
+#[test]
+fn psbc_corrupted_wrong_version_and_wrong_path_fall_back_to_source() {
+    let init_src = r#"
+const helper = require("./helper");
+const other = require("./other");
+module.exports = { total() { return helper.n + other.n; } };
+"#;
+    let helper_src = r#"module.exports = { n: 10 };"#;
+    let other_src = r#"module.exports = { n: 32 };"#;
+
+    let valid_init = precompile_module("init.js", init_src).expect("precompile init");
+    let valid_helper = precompile_module("helper.js", helper_src).expect("precompile helper");
+
+    // 1. Wrong version in header (bytes 4..8 hold u32 LE format version).
+    let mut wrong_version = valid_init.clone();
+    wrong_version[4] = wrong_version[4].wrapping_add(1);
+
+    // 2. Bit-flipped payload checksum mismatch.
+    let mut bit_flipped = valid_helper.clone();
+    if let Some(last) = bit_flipped.last_mut() {
+        *last ^= 0x55;
+    }
+
+    // 3. Valid `.psbc` compiled for a DIFFERENT module path ("wrong_name.js" attached to "other.js").
+    let wrong_path_psbc =
+        precompile_module("wrong_name.js", r#"module.exports = { n: 999 };"#).expect("wrong path");
+
+    // Static &'static [u8] garbage bytes also fall back cleanly.
+    const GARBAGE: &[u8] = b"not-valid-psbc";
+
+    let sources = Sources::new()
+        .with("init.js", init_src)
+        .with("helper.js", helper_src)
+        .with("other.js", other_src)
+        .with_psbc("init.js", wrong_version)
+        .with_psbc("helper.js", bit_flipped)
+        .with_psbc("other.js", wrong_path_psbc);
+
+    // Works across eager compile, parallel compile, and lazy compile!
+    for compiled in [
+        sources.compile().expect("eager fallback"),
+        sources.compile_parallel().expect("parallel fallback"),
+        sources.compile_lazy().expect("lazy fallback"),
+    ] {
+        let script = Script::with_compiled(
+            "fallback",
+            sources.clone(),
+            compiled,
+            ScriptOptions::new().with_ui(false),
+        );
+        assert!(script.error().is_none(), "error: {:?}", script.error());
+        assert_eq!(script.query("total", []).expect("total"), Data::from(42));
+    }
+
+    // Static slice garbage bytes alongside valid source also fall back cleanly.
+    let static_fallback = Sources::new()
+        .with("init.js", r#"module.exports = { ok() { return true; } };"#)
+        .with_psbc("init.js", GARBAGE);
+    let s = Script::new("static_fallback", static_fallback);
+    assert!(s.error().is_none(), "static fallback: {:?}", s.error());
+    assert_eq!(s.query("ok", []).expect("ok"), Data::from(true));
+}
+
+#[test]
+fn psbc_only_modules_without_source_text_work_and_report_invalid_bytes() {
+    let init_ts = r#"
+import { answer } from "./dep.ts";
+export function get(): number { return answer(); }
+"#;
+    let dep_ts = r#"export function answer(): number { return 77; }"#;
+
+    let init_psbc = precompile_module("init.ts", init_ts).expect("precompile init.ts");
+    let dep_psbc = precompile_module("dep.ts", dep_ts).expect("precompile dep.ts");
+
+    let sources = Sources::new()
+        .with_psbc("init.ts", init_psbc)
+        .with_psbc("dep.ts", dep_psbc);
+
+    assert_eq!(sources.entry_path(), "init.ts");
+    let paths: Vec<&str> = sources.paths().collect();
+    assert_eq!(paths, vec!["dep.ts", "init.ts"]);
+
+    let compiled = sources.compile().expect("compile psbc-only");
+    assert!(!compiled.has_source("init.ts"));
+    assert_eq!(compiled.source_text("init.ts"), None);
+
+    let script = Script::with_compiled(
+        "psbc_only",
+        sources,
+        compiled,
+        ScriptOptions::new().with_ui(false),
+    );
+    assert!(script.error().is_none(), "psbc-only: {:?}", script.error());
+    assert_eq!(script.query("get", []).expect("get"), Data::from(77));
+
+    // Corrupted `.psbc`-only module (no source fallback) returns a clean Syntax error.
+    let broken = Sources::new().with_psbc("init.js", b"corrupt".as_slice());
+    let err = broken.compile().expect_err("corrupted psbc-only must fail");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+    assert!(
+        err.message.contains("init.js"),
+        "expected path in error: {}",
+        err.message
+    );
+
+    // Mismatched-path `.psbc`-only module (no source fallback) returns a clean Syntax error.
+    let wrong = Sources::new().with_psbc(
+        "init.js",
+        precompile_module("other.js", "module.exports = {};").expect("other"),
+    );
+    let err = wrong
+        .compile()
+        .expect_err("mismatched path psbc-only must fail");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+    assert!(
+        err.message.contains("init.js"),
+        "expected path in error: {}",
+        err.message
+    );
+}

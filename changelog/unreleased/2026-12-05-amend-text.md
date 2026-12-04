@@ -1,0 +1,1 @@
+- **`TextEdit::amend_text` (`rune-edit`, `rune`)**: add `TextEdit::amend_text(text)` so apps can shape or filter edited text inside `El::on_input_change` (such as locale-aware case mapping or character filters) without losing undo history, coalesced typing runs, active IME composition, pristine state, or caret, extra-caret, and mark positions.

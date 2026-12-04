@@ -250,3 +250,54 @@ fn wrap_scroll_area_preserves_anchored_in_boundary() {
     // Card flips Left to x = 320 - 160 - 4 = 156 because wrap_scroll_area carried above_boundary.
     assert_eq!(rt.presented("card-scroll-scroll-area").unwrap().0, [156.0, 60.0, 160.0, 60.0]);
 }
+
+#[test]
+fn span_y_of_tracks_descendant_across_relayout_and_clip_in_scroll_stays_stationary() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let head = crate::text("Header words that wrap onto more lines when the window narrows")
+            .key("head")
+            .wrap()
+            .w_full();
+        let body = col()
+            .key("body")
+            .w(600.0)
+            .clip_rounded(4.0)
+            .clip_in_scroll()
+            .child(el().key("row0").w(600.0).h(32.0).fill(crate::Color::WHITE));
+        col()
+            .key("decor")
+            .w_full()
+            .padding(2.0)
+            .child(el().key("bg").pin(Some(2.0), Some(0.0), Some(2.0), None).span_y_of("body"))
+            .child(head)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .scroll_x()
+                    .clip_corners([4.0; 4])
+                    .child(body),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (460.0, 300.0), Env::new(true, 1.5));
+    rt.frame(0.0);
+    let bg0 = rt.presented("bg").unwrap().0;
+    let body0 = rt.presented("body").unwrap().0;
+    assert!((bg0[1] - body0[1]).abs() < 0.05 && (bg0[3] - body0[3]).abs() < 0.05);
+
+    // Viewport resize triggers CommitKind::Relayout without re-running `view`; `head` wraps taller.
+    rt.set_viewport((140.0, 300.0), 1.5);
+    rt.frame(0.0);
+    let bg1 = rt.presented("bg").unwrap().0;
+    let body1 = rt.presented("body").unwrap().0;
+    assert!(body1[1] > body0[1] + 8.0, "wrapped header pushed body down: {body0:?} -> {body1:?}");
+    assert!((bg1[1] - body1[1]).abs() < 0.05 && (bg1[3] - body1[3]).abs() < 0.05);
+
+    // Sideways scroll shifts `row0`, while `clip_in_scroll` keeps `row0`'s rounded clip on `bg1`.
+    rt.wheel_xy(60.0, body1[1] + 8.0, -160.0, 0.0);
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let inst = rt.instances.iter().find(|i| i.params[1] == crate::render::KIND_RECT).unwrap();
+    assert!((inst.clip[0] - bg1[0] * 1.5).abs() < 1.0 && (inst.clip[2] - (bg1[0] + bg1[2]) * 1.5).abs() < 1.0);
+}

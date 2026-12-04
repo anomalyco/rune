@@ -678,11 +678,10 @@ mod dbus {
                 if let Ok(v) = &blink_res { store_cursor_blink(v); }
                 let blink_time_res = read_setting(&portal, GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY).await;
                 if let Ok(v) = &blink_time_res { store_cursor_blink_time(v); }
-                // Only a Wayland session's windows can have Rune's own frame, whose caption
-                // buttons this lays out: an X11 session doesn't ask.
-                if crate::env::var_os("WAYLAND_DISPLAY").is_some()
-                    && let Ok(v) = read_setting(&portal, WM_NAMESPACE, BUTTON_LAYOUT_KEY).await
-                {
+                // Both Wayland and X11 windows can draw Rune's own frame (`Titlebar::own_frame`,
+                // GNOME Wayland, or `RUNE_LINUX_FRAME=1`), so read the desktop's button layout
+                // whenever the settings portal exposes it.
+                if let Ok(v) = read_setting(&portal, WM_NAMESPACE, BUTTON_LAYOUT_KEY).await {
                     store_button_layout(&v);
                 }
                 let read_ok = scheme_res.is_ok() || contrast_res.is_ok() || reduced_res.is_ok() || anim_res.is_ok() || dbl_res.is_ok() || text_scale_res.is_ok() || blink_res.is_ok() || blink_time_res.is_ok();

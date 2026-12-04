@@ -56,6 +56,13 @@ use crate::runtime::HashMap;
 use crate::runtime::layout_read::LayoutRects;
 
 mod built;
+pub(crate) mod deferred;
+#[cfg(test)]
+mod deferred_tests;
+#[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
+mod derived_tests;
 mod reads;
 mod region;
 pub(crate) mod snapshot;
@@ -78,7 +85,8 @@ pub(crate) use reads::read_layout_with;
 pub(crate) use reads::read_selection;
 pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
-use reads::{Read, Seen, dedup_states, note_reads, replay_cx};
+pub(crate) use reads::recording_with;
+use reads::{Read, Seen, dedup_states, note_reads};
 
 pub use reads::anchor_placement;
 pub use reads::layout;
@@ -231,6 +239,8 @@ impl crate::runtime::RuntimeCore {
 }
 
 struct Scope {
+    /// Debug comparison can query the environment but never changes cache or dependency state.
+    verifying: bool,
     cache: MemoCache,
     env: u64,
     scale: f32,
@@ -275,6 +285,7 @@ pub(crate) fn enter(
     let icons = crate::text::icon::swap_state();
     let env = hash_of(&(env.system_dark, scale.to_bits(), reduced_motion, reduced_transparency, languages_gen, accent, crate::platform::scroll_bars::scoped(), srgb_blend, chrome, icons));
     let scope = Scope {
+        verifying: false,
         cache,
         env,
         scale,
@@ -392,7 +403,7 @@ fn keyed(el: El, key: String) -> El {
 
 fn bump_pass() {
     SCOPES.with_borrow_mut(|s| {
-        if let Some(s) = s.last_mut() {
+        if let Some(s) = s.last_mut().filter(|s| !s.verifying) {
             s.cache.pass += 1;
         }
     });
@@ -464,7 +475,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         Plain,
     }
     let step = SCOPES.with_borrow_mut(|scopes| {
-        let Some(s) = scopes.last_mut() else { return Step::Plain };
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return Step::Plain };
         let version = hash_of(&(version, s.env));
         let name: &str = if let Some(p) = s.path.last() {
             s.cache.id_scratch.clear();
@@ -485,13 +496,12 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
             } else {
                 report_miss(&key, e.version == version, &e.reads, &s.seen);
                 let hit = e.version == version
-                    && crate::tracked::all_hold(&e.reads.states)
-                    && e.reads.cx.iter().all(|r| s.seen.holds(r));
+                    && e.reads.holds(Some(&s.seen));
                 if hit {
                     e.pass = pass;
                     e.virtual_row = s.virtual_row;
-                    replay_cx(&e.reads.cx, &mut s.replayed);
-                    note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
+                    e.reads.replay_cx(&mut s.replayed);
+                    note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
                     if let Some(parent) = s.nested.last_mut() {
                         parent.push(e.id.clone());
                     }
@@ -531,13 +541,12 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
     // A region's `Tracked` reads join its reads; a memo's closure records none of its own (a
     // region inside it still does, and they reach it as any nested read does).
     let (el, states) = if region {
-        crate::tracked::begin();
+        let scope = crate::tracked::ReadScope::new();
         let el = keyed(build(), key);
-        (el, crate::tracked::end())
+        (el, scope.finish())
     } else {
-        let paused = crate::tracked::pause();
+        let _paused = crate::tracked::Paused::new();
         let el = keyed(build(), key);
-        crate::tracked::resume(paused);
         (el, Vec::new())
     };
     SCOPES.with_borrow_mut(|scopes| {
@@ -547,7 +556,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         let mut reads = s.reads.pop().unwrap_or_default();
         reads.states.extend(states);
         dedup_states(&mut reads.states);
-        note_reads(&mut s.reads, &reads.cx, &reads.states);
+        note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred);
         #[cfg(test)]
         {
             s.cache.builds += 1;
@@ -654,7 +663,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         Plain,
     }
     let step = SCOPES.with_borrow_mut(|scopes| {
-        let Some(s) = scopes.last_mut() else { return Step::Plain };
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return Step::Plain };
         let occ = *s
             .cache
             .pure_counts
@@ -676,13 +685,12 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         if let Some(e) = s.cache.entries.get_mut(s.cache.id_scratch.as_str())
             && e.pass != pass
             && e.version == version
-            && crate::tracked::all_hold(&e.reads.states)
-            && e.reads.cx.iter().all(|r| s.seen.holds(r))
+            && e.reads.holds(Some(&s.seen))
         {
             e.pass = pass;
             e.virtual_row = s.virtual_row;
-            replay_cx(&e.reads.cx, &mut s.replayed);
-            note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
+            e.reads.replay_cx(&mut s.replayed);
+            note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
             if let Some(parent) = s.nested.last_mut() {
                 parent.push(e.id.clone());
             }
@@ -713,14 +721,14 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         Step::Plain => return build(),
         Step::Build { id, version } => (id, version),
     };
-    let el = build();
+    let el = { let _paused = crate::tracked::Paused::new(); build() };
     SCOPES.with_borrow_mut(|scopes| {
         let Some(s) = scopes.last_mut() else { return el };
         s.path.pop();
         let nested = s.nested.pop().unwrap_or_default();
         let mut reads = s.reads.pop().unwrap_or_default();
         dedup_states(&mut reads.states);
-        note_reads(&mut s.reads, &reads.cx, &reads.states);
+        note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred);
         #[cfg(test)]
         {
             s.cache.builds += 1;

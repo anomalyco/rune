@@ -42,6 +42,17 @@ fn extended_srgb_encode(c: f32) -> f32 {
     if c < 0.0 { -srgb_encode(-c) } else { srgb_encode(c) }
 }
 
+/// CSS Color 4 linear Display P3 to extended-range linear sRGB (D65 white point; shared blue
+/// primary). Out-of-sRGB-gamut P3 colours produce channels outside `[0, 1]`.
+#[inline]
+pub fn linear_p3_to_srgb([r, g, b]: [f32; 3]) -> [f32; 3] {
+    [
+        1.224_940_2 * r - 0.224_940_18 * g,
+        -0.042_056_955 * r + 1.042_057 * g,
+        -0.019_637_555 * r - 0.078_636_05 * g + 1.098_273_6 * b,
+    ]
+}
+
 /// An `f32`'s bits for hashing a type that compares its floats with `==`: `-0.0` hashes as
 /// `0.0`, which it equals, and every NaN alike.
 pub(crate) fn hash_bits(x: f32) -> u32 {
@@ -105,16 +116,12 @@ impl Color {
     /// Display P3 (sRGB transfer curve, D65 white point) with straight alpha to extended-range
     /// linear sRGB.
     pub fn p3a(r: f32, g: f32, b: f32, a: f32) -> Color {
-        let lr = extended_srgb_decode(r);
-        let lg = extended_srgb_decode(g);
-        let lb = extended_srgb_decode(b);
-        // CSS Color 4 linear Display P3 -> linear sRGB (D65; shared blue primary).
-        Color {
-            r: 1.224_940_2 * lr - 0.224_940_18 * lg,
-            g: -0.042_056_955 * lr + 1.042_057 * lg,
-            b: -0.019_637_555 * lr - 0.078_636_05 * lg + 1.098_273_6 * lb,
-            a: a.clamp(0.0, 1.0),
-        }
+        let [sr, sg, sb] = linear_p3_to_srgb([
+            extended_srgb_decode(r),
+            extended_srgb_decode(g),
+            extended_srgb_decode(b),
+        ]);
+        Color { r: sr, g: sg, b: sb, a: a.clamp(0.0, 1.0) }
     }
 
     /// Converts this linear sRGB colour into Display P3 components `[r, g, b, a]` using the sRGB
