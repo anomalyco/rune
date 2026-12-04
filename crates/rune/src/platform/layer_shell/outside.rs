@@ -191,10 +191,10 @@ impl LayerSurface {
     }
 
     /// Sets or clears the active outside-press catcher area. Updating holes on a mapped catcher
-    /// commits only the catcher surface; `None` destroys it.
+    /// commits only the catcher surface and preserves an in-flight press outside the new holes;
+    /// `None` destroys the catcher.
     pub fn set_outside(&mut self, area: Option<OutsideArea>) {
         self.state.catcher.desired = area;
-        self.state.step_catcher_gesture(outside_machine::GestureEvent::Invalidate);
         self.reconcile_catcher();
     }
 
@@ -353,6 +353,7 @@ impl LayerSurface {
                             self.state.catcher.grown_holes =
                                 outside_machine::normalize_holes(size, holes);
                         }
+                        self.state.step_catcher_gesture(outside_machine::GestureEvent::Invalidate);
                         sent = true;
                     }
                 }

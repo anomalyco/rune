@@ -1,0 +1,1 @@
+- **Wayland outside-press catcher preserves in-flight presses across hole updates**: `OverlayHandle::set_outside` and catcher resizes now keep an armed pointer or touch press alive as long as its position remains outside the new holes and bounds, cancelling it only when updated holes or bounds cover the press point (or when `set_outside(None)` removes the catcher).

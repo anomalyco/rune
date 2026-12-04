@@ -320,11 +320,12 @@ fn gesture_fires_on_clean_pointer_release_and_cancels_on_interference_or_drag_in
     assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Secondary, pressed: false }, bounds, &holes).is_empty());
     assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes).is_empty());
 
-    // Invalidate (e.g. set_outside) cancels an in-flight press while preserving hover for the next press.
+    // Invalidate covering the press point cancels the in-flight press while preserving hover.
+    let covering_holes = normalize_holes(bounds, &[[0.0, 0.0, 100.0, 100.0]]);
     assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
-    assert!(step_gesture(&mut g, GestureEvent::Invalidate, bounds, &holes).is_empty());
-    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes).is_empty());
-    // Next clean press without moving mouse still fires.
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, bounds, &covering_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &covering_holes).is_empty());
+    // Next clean press without moving mouse still fires once the point is outside holes again.
     assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
     assert_eq!(
         step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes)
@@ -379,4 +380,86 @@ fn gesture_handles_single_touch_tap_multi_touch_cancel_and_drag_into_hole() {
     assert!(step_gesture(&mut g, GestureEvent::TouchCancel, bounds, &holes).is_empty());
     assert!(!g.owns_touch(5));
     assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 5 }, bounds, &holes).is_empty());
+}
+
+#[test]
+fn gesture_invalidate_preserves_or_cancels_pointer_press_based_on_new_holes() {
+    let bounds = (1000, 800);
+    let initial_holes = normalize_holes(bounds, &[[200.0, 200.0, 300.0, 200.0]]);
+    let grown_elsewhere = normalize_holes(bounds, &[[200.0, 200.0, 300.0, 350.0]]);
+    let covering_press = normalize_holes(bounds, &[[0.0, 0.0, 100.0, 100.0]]);
+    let mut g = GestureState::default();
+
+    // 1. Press outside, Invalidate with holes that still leave the press point outside, release -> fires.
+    assert!(step_gesture(&mut g, GestureEvent::PointerEnter { x: 50.0, y: 50.0 }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, bounds, &grown_elsewhere).is_empty());
+    assert_eq!(
+        step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &grown_elsewhere)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![GestureEffect::Press(PointerButton::Primary)]
+    );
+
+    // 2. Press outside, Invalidate with a hole covering the press point -> cancelled (even if dragged back out).
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, bounds, &covering_press).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerMotion { x: 150.0, y: 150.0 }, bounds, &covering_press).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &covering_press).is_empty());
+
+    // 3. Press outside, holes grow under the pointer, release inside the new hole -> fires nothing.
+    assert!(step_gesture(&mut g, GestureEvent::PointerMotion { x: 50.0, y: 50.0 }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &covering_press).is_empty());
+
+    // 4. Catcher resize: stays armed if press stays inside new bounds and outside holes; cancels if clipped.
+    let resized_keep = (600, 500);
+    let resized_holes = normalize_holes(resized_keep, &[[200.0, 200.0, 200.0, 200.0]]);
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Secondary, pressed: true }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, resized_keep, &resized_holes).is_empty());
+    assert_eq!(
+        step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Secondary, pressed: false }, resized_keep, &resized_holes)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![GestureEffect::Press(PointerButton::Secondary)]
+    );
+
+    let resized_clip = (40, 40);
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, resized_clip, &[]).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, resized_clip, &[]).is_empty());
+}
+
+#[test]
+fn gesture_invalidate_preserves_or_cancels_touch_press_based_on_new_holes() {
+    let bounds = (1000, 800);
+    let initial_holes = normalize_holes(bounds, &[[200.0, 200.0, 300.0, 200.0]]);
+    let grown_elsewhere = normalize_holes(bounds, &[[200.0, 200.0, 300.0, 350.0]]);
+    let covering_press = normalize_holes(bounds, &[[0.0, 0.0, 100.0, 100.0]]);
+    let mut g = GestureState::default();
+
+    // 1. Touch down outside, Invalidate with holes still leaving touch outside, lift -> fires Primary.
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 1, x: 50.0, y: 50.0 }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, bounds, &grown_elsewhere).is_empty());
+    assert!(g.owns_touch(1));
+    assert_eq!(
+        step_gesture(&mut g, GestureEvent::TouchUp { id: 1 }, bounds, &grown_elsewhere)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![GestureEffect::Press(PointerButton::Primary)]
+    );
+    assert!(!g.owns_touch(1));
+
+    // 2. Touch down outside, Invalidate with a hole covering the touch point -> cancelled even after dragging out.
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 2, x: 50.0, y: 50.0 }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, bounds, &covering_press).is_empty());
+    assert!(g.owns_touch(2));
+    assert!(step_gesture(&mut g, GestureEvent::TouchMotion { id: 2, x: 150.0, y: 150.0 }, bounds, &covering_press).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 2 }, bounds, &covering_press).is_empty());
+    assert!(!g.owns_touch(2));
+
+    // 3. Touch down outside, holes grow under the touch, lift inside the new hole -> fires nothing.
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 3, x: 50.0, y: 50.0 }, bounds, &initial_holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 3 }, bounds, &covering_press).is_empty());
+    assert!(!g.owns_touch(3));
 }

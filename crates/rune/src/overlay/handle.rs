@@ -348,7 +348,8 @@ impl<T: 'static> OverlayHandle<T> {
     /// [`ConfiguredOverlay::outside`](crate::ConfiguredOverlay::outside)). The area is retained
     /// across hide/show until the next call, and the latest call in one event-loop turn wins.
     /// On Wayland layer-shell, updating holes commits only the catcher surface with no overlay
-    /// redraw, and `None` destroys the catcher; elsewhere this does nothing.
+    /// redraw and does not affect an in-flight press outside the new holes; `None` destroys the
+    /// catcher. Elsewhere this does nothing.
     #[inline(always)]
     pub fn set_outside(&self, area: Option<crate::OutsideArea>) { self.shared.core.set_outside(area); }
     /// Changes the Wayland `zwlr_layer_shell_v1` layer (`ConfiguredOverlay::wayland_layer`),
