@@ -203,7 +203,7 @@ impl<'a> HostCtx<'a> {
     ///
     /// Returns `false` for primitives, non-empty typed arrays, namespaces, or fatal VMs.
     #[inline]
-    pub fn obj_freeze(&self, v: Val) -> bool {
+    pub fn obj_freeze(&mut self, v: Val) -> bool {
         if !v.is_obj_ref() {
             return false;
         }
