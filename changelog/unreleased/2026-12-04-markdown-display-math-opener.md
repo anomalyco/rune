@@ -1,0 +1,1 @@
+- Require an opening `$$` delimiter (and clamp scans to the slice end) in `rune-kit` Markdown's single-line display-math classifier so paragraphs ending in `$$` without an opening `$$` stay prose instead of misclassifying ASCII or panicking on multibyte UTF-8 boundaries (#3508).
