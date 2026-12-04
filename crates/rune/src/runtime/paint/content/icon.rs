@@ -40,6 +40,7 @@ impl RuntimeCore {
             still_exact,
             moving_to_one,
             gliding,
+            pos_gliding,
             ..
         } = *b;
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
@@ -109,7 +110,7 @@ impl RuntimeCore {
         // A monochrome icon inside a transient scale animation settling to 1.0 rasterizes at its
         // resting `(canvas, rest_side)` and eases continuously onto `icon_on_grid` so neither
         // `|sc - 1| <= 1e-5` nor `ScaleMotion::Moving -> Still` shifts or re-rasterizes it.
-        let settling_mono = (snaps && cover.is_none() && moving_to_one && turn == 0.0 && !rotating)
+        let settling_mono = (snaps && cover.is_none() && moving_to_one && !pos_gliding && turn == 0.0 && !rotating)
             .then_some(still_exact)
             .flatten()
             .and_then(|se| {

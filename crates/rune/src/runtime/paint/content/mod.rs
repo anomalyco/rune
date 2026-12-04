@@ -54,6 +54,8 @@ pub(in crate::runtime) struct LeafBox {
     /// True while a `ScaleMotion::Moving` animation settles back to scale `1.0`.
     pub moving_to_one: bool,
     pub gliding: bool,
+    /// True while position/size tracks are gliding (excluding pure `!unscaled` scale motion).
+    pub pos_gliding: bool,
     /// Refused for rotation slot recording because the icon isolates itself or sits in a cached/turned layer.
     pub rot_in_layer: bool,
     /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.

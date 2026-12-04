@@ -324,7 +324,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin] {
             hash_f32s(&mut h, &a);
         }
-        h.write_u8(u8::from(c.group_hidden));
+        h.write_u8(u8::from(c.group_hidden) | (u8::from(c.scale_lands_at_one) << 1));
         hash_f32s(&mut h, &c.anchor);
         hash_f32s(&mut h, &c.anchor_to);
         hash_f32s(&mut h, &c.cover);

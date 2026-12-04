@@ -46,6 +46,8 @@ pub(super) struct NodePaint<'a> {
     pub(super) skip_paint: bool,
     pub(super) loop_vis: bool,
     pub(super) gliding: bool,
+    pub(super) pos_gliding: bool,
+    pub(super) unscaled: bool,
     pub(super) un_snapped_offset: bool,
     pub(super) turn_index: u32,
     pub(super) direct_shape_turn: Option<(f32, [f32; 2])>,
@@ -94,7 +96,7 @@ impl RuntimeCore {
             radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
-            loop_vis, gliding, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
+            loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
             video_signature, glyph_count,
         } = node;
         let turned = turn_index != 0;
@@ -600,11 +602,10 @@ impl RuntimeCore {
             None
         };
         let effective_unsnapped_offset = un_snapped_offset && own_off_will_snap.is_none();
-        let unscaled_here = (sc - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
         let exact_off = if pinh.snap_shifted() || effective_unsnapped_offset {
             [0.0; 2]
         } else {
-            match snap_rest.filter(|_| unscaled_here) {
+            match snap_rest.filter(|_| unscaled) {
                 Some(p) => {
                     let o = p.exact_off(pcold.snap_steady.map(|v| v * s));
                     [o[0] + contain_shift[0], o[1] + contain_shift[1]]
@@ -665,7 +666,7 @@ impl RuntimeCore {
             }
         });
         let still_r = still_exact.filter(|_| n.text.is_some()).map(|still_exact| {
-            let still_snapped = if unscaled_here && snap_rest.is_some() && still_exact == r_exact {
+            let still_snapped = if unscaled && snap_rest.is_some() && still_exact == r_exact {
                 r
             } else if snaps && !snap_disabled {
                 pixel_snap::snap(still_exact, [0.0; 4], rigid, pcold.snap_parent.map(|p| p.rest()), |_, c| c).0
@@ -721,6 +722,7 @@ impl RuntimeCore {
                 still_r,
                 moving_to_one,
                 gliding,
+                pos_gliding,
                 rot_in_layer,
                 rot_eligible,
                 caret,

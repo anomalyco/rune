@@ -552,6 +552,14 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
         let rest = &frames.last().unwrap().2;
         for (fi, (sc, moving, items)) in frames.iter().enumerate() {
             assert_eq!(items.len(), rest.len(), "scale={scale} f={fi}: icon/glyph count changed");
+            if fi > 0 {
+                let prev = &frames[fi - 1].2;
+                for (ii, (&cur, &p)) in items.iter().zip(prev.iter()).enumerate() {
+                    // Growing down and left from top-right anchor (1.0, 0.0): x never reverses right, y never reverses up.
+                    assert!(cur[0] <= p[0] + 0.05, "scale={scale} f={fi} item={ii} reversed right: {} -> {}", p[0], cur[0]);
+                    assert!(cur[1] >= p[1] - 0.05, "scale={scale} f={fi} item={ii} reversed up: {} -> {}", p[1], cur[1]);
+                }
+            }
             if (sc - 1.0).abs() <= 1e-5 {
                 for (ii, (&cur, &r)) in items.iter().zip(rest.iter()).enumerate() {
                     assert!(

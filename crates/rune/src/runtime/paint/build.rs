@@ -253,14 +253,10 @@ impl RuntimeCore {
             let prop_scale_anim = store.is_animating(n.id, prop::SCALE);
             let scale_animating = prop_scale_anim || presence_scales || own_scale_anim;
             let own_scale_moving = presence_scales || own_scale_anim;
-            let own_scale_lands_at_one = !own_loop_scaling
-                && !scale_settling
-                && (!press_scale_anim || (store.target(n.id, P_PRESS_SCALE).unwrap_or(press_k) - 1.0).abs() <= 1e-5)
-                && (!p_scale_anim || (p_scale_target.unwrap_or(static_k) - 1.0).abs() <= 1e-5)
-                && (!presence_scales || !matches!(p.phase, rune_motion::Phase::Exiting { .. }))
-                && (!prop_scale_anim || (store.target(n.id, prop::SCALE).unwrap_or(p.transform.scale.x) - 1.0).abs() <= 1e-5)
-                && (scale_animating || (own_sc - 1.0).abs() <= 1e-5);
-            let scale_lands_at_one = pcold.scale_lands_at_one && own_scale_lands_at_one;
+            let scale_lands_at_one = pcold.scale_lands_at_one && pose::own_scale_lands_at_one(
+                store, n.id, p.phase, own_loop_scaling, scale_settling, press_scale_anim, press_k,
+                p_scale_target.unwrap_or(static_k), loop_scale, presence_scales, prop_scale_anim, p.transform.scale.x,
+            );
             let scale_motion = pinh.scale_motion.max(
                 if !has_live_scale && (scale_animating || scale_settling) {
                     ScaleMotion::Moving
@@ -383,7 +379,8 @@ impl RuntimeCore {
             let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let frac_rest_edges = if snaps && !steps { pose::frac_rest_edges(&self.scene, n, base_edges, raw_edges, size_frac) } else { None };
-            let gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some() || !unscaled);
+            let pos_gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some());
+            let gliding = pos_gliding || (snaps && !unscaled);
             let mut self_origin_state = if n.above.is_some() || is_flight || self.paint.self_origin_delta.is_empty() {
                 ([0.0; 2], [0.0; 2])
             } else {
@@ -758,7 +755,7 @@ impl RuntimeCore {
                     effect_emitted, cover, scale_motion, scale_lands_at_one,
                     snap_rest: snap_rest.as_ref(),
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
-                    loop_vis, gliding, un_snapped_offset, turn_index, direct_shape_turn,
+                    loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn,
                     // An inactive window's field keeps its focus and its IME area but draws no
                     // caret, as a native field and a browser's: keys go to another window.
                     caret: input_caret.map(|(caret, _)| caret).filter(|_| self.caret_window_focused()),
