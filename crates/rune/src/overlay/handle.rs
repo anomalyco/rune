@@ -23,6 +23,10 @@ pub(in crate::overlay) struct SharedCore {
     /// Latest requested `inhibit_idle` state (`OverlayOptions::inhibit_idle` or the most recent
     /// `OverlayHandle::set_inhibit_idle`), readable immediately before the event loop applies it.
     pub(in crate::overlay) inhibit_idle: AtomicBool,
+    /// Latest requested `inhibit_shortcuts` state (`OverlayOptions::inhibit_shortcuts` or the most
+    /// recent `OverlayHandle::set_inhibit_shortcuts`), readable immediately before the event loop
+    /// applies it.
+    pub(in crate::overlay) inhibit_shortcuts: AtomicBool,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
     pub(in crate::overlay) closed: AtomicBool,
 }
@@ -107,6 +111,18 @@ impl SharedCore {
         self.wake();
     }
     fn inhibits_idle(&self) -> bool { self.inhibit_idle.load(Ordering::Acquire) }
+    fn set_inhibit_shortcuts(&self, inhibit: bool) {
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            q.inhibit_shortcuts = Some(inhibit);
+            self.inhibit_shortcuts.store(inhibit, Ordering::Release);
+        }
+        self.wake();
+    }
+    fn inhibits_shortcuts(&self) -> bool { self.inhibit_shortcuts.load(Ordering::Acquire) }
     fn set_outside(&self, area: Option<crate::OutsideArea>) { self.request(|q| q.outside = Some(area)); }
     fn set_wayland_layer(&self, layer: crate::WaylandLayer) { self.request(|q| q.wayland_layer = Some(layer)); }
     fn set_exclusive_zone(&self, zone: crate::ExclusiveZone) { self.request(|q| q.exclusive_zone = Some(zone)); }
@@ -344,6 +360,26 @@ impl<T: 'static> OverlayHandle<T> {
     /// the latest `OverlayHandle::set_inhibit_idle` call, before the event loop has applied it.
     #[inline(always)]
     pub fn inhibits_idle(&self) -> bool { self.shared.core.inhibits_idle() }
+    /// Changes `OverlayOptions::inhibit_shortcuts`, shown or not; the latest call in one
+    /// event-loop turn wins. On Wayland layer-shell for a key-taking overlay, a shown surface
+    /// creates or destroys its `zwp_keyboard_shortcuts_inhibitor_v1` at once without a frame or
+    /// commit and refreshes `OverlayCapabilities::shortcuts_inhibit`; a call before the overlay's
+    /// first surface is kept for it. Where `OverlayCapabilities::shortcuts_inhibit` is
+    /// `Unsupported`, nothing is sent.
+    ///
+    /// ```no_run
+    /// # fn grab_shortcuts(overlay: &rune::OverlayHandle<()>) {
+    /// overlay.set_inhibit_shortcuts(true);
+    /// assert!(overlay.inhibits_shortcuts());
+    /// # }
+    /// ```
+    #[inline(always)]
+    pub fn set_inhibit_shortcuts(&self, inhibit: bool) { self.shared.core.set_inhibit_shortcuts(inhibit); }
+    /// Whether compositor keyboard shortcut inhibition is currently requested:
+    /// `OverlayOptions::inhibit_shortcuts` as built, or the latest
+    /// `OverlayHandle::set_inhibit_shortcuts` call, before the event loop has applied it.
+    #[inline(always)]
+    pub fn inhibits_shortcuts(&self) -> bool { self.shared.core.inhibits_shortcuts() }
     /// Sets or clears the active outside-press catcher area (requires
     /// [`ConfiguredOverlay::outside`](crate::ConfiguredOverlay::outside)). The area is retained
     /// across hide/show until the next call, and the latest call in one event-loop turn wins.

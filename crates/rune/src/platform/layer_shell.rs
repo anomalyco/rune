@@ -40,6 +40,7 @@ mod globals;
 mod keymap;
 mod outside;
 mod role;
+mod shortcuts_inhibit;
 mod surface;
 mod sync;
 mod text_input;
@@ -159,6 +160,7 @@ pub(in crate::platform) struct State {
     text_input_state: text_input_machine::State,
     idle_inhibit: idle_inhibit_machine::State,
     idle_inhibitor: Option<ZwpIdleInhibitorV1>,
+    shortcuts_inhibit: Arc<std::sync::Mutex<shortcuts_inhibit::ShortcutsInhibitorSlot>>,
     scale: scale_machine::State,
     fractional_scale: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
@@ -205,6 +207,7 @@ impl State {
         }
         if self.readiness.closing() || self.readiness.closed() {
             self.end_idle_inhibit();
+            self.end_shortcuts_inhibit();
             frame_callback::step(&mut self.frame, frame_callback::Event::Reset);
             if let Some((_, cb)) = self.frame_callback.take() {
                 conn.backend().destroy_object(&cb.id()).ok();
@@ -663,6 +666,10 @@ mod outside_tests;
 #[cfg(test)]
 #[path = "layer_shell/scale_tests.rs"]
 mod scale_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/shortcuts_inhibit_tests.rs"]
+mod shortcuts_inhibit_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/pinch_tests.rs"]

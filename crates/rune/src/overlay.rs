@@ -479,6 +479,9 @@ impl OverlayCore {
             if q.inhibit_idle.is_none() {
                 shared.inhibit_idle.store(options.inhibit_idle, Ordering::Release);
             }
+            if q.inhibit_shortcuts.is_none() {
+                shared.inhibit_shortcuts.store(options.inhibit_shortcuts, Ordering::Release);
+            }
         }
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);

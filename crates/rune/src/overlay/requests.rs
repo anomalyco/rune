@@ -269,6 +269,7 @@ pub(super) struct Requests {
     pub exclude_from_capture: Option<bool>,
     pub xwayland_input: Option<bool>,
     pub inhibit_idle: Option<bool>,
+    pub inhibit_shortcuts: Option<bool>,
     pub outside: Option<Option<crate::OutsideArea>>,
     pub wayland_layer: Option<crate::WaylandLayer>,
     pub exclusive_zone: Option<crate::ExclusiveZone>,

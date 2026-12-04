@@ -7,7 +7,8 @@
 //!
 //! `SharedGlobals` creates one foreign `Connection`, one `wl_registry`, and one bound proxy per
 //! singleton global (`wl_compositor`, `zwlr_layer_shell_v1`, `wp_cursor_shape_manager_v1`,
-//! `zwp_idle_inhibit_manager_v1`, `zwp_text_input_manager_v3`, `xdg_activation_v1`,
+//! `zwp_idle_inhibit_manager_v1`, `zwp_keyboard_shortcuts_inhibit_manager_v1`,
+//! `zwp_text_input_manager_v3`, `xdg_activation_v1`,
 //! `ext_background_effect_manager_v1` or `org_kde_kwin_blur_manager`) and per requested
 //! `wl_output` for each `wl_display`, sharing them across all `LayerSurface`, `SurfaceBlur`,
 //! `PendingActivationToken`, and overlay holders on that display and tearing them down cleanly
@@ -492,6 +493,9 @@ impl Drop for SharedGlobals {
             release_shm(&self.conn, shm);
         }
         if let Some((_, mgr)) = inner.state.idle_inhibit_manager.take() {
+            mgr.destroy();
+        }
+        if let Some((_, mgr)) = inner.state.shortcuts_inhibit_manager.take() {
             mgr.destroy();
         }
         if let Some((_, act)) = inner.state.activation.take() {
