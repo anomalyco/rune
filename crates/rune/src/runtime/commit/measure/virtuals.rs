@@ -568,7 +568,10 @@ impl Measurement<'_> {
                 let mut build = |i: usize| {
                     let key = &keys[i];
                     let tag = crate::memo::virtual_row_tag(path, key);
-                    let mut row = crate::memo::in_virtual_row(tag, || (rows.build)(state, i)).key(key.clone());
+                    let mut row = crate::memo::in_virtual_row(tag, || (rows.build)(state, i));
+                    // Memo rows already carry their key. Keep that allocation when it agrees
+                    // with the source; the source still wins over any different builder key.
+                    if row.key.as_deref() != Some(key) { row.set_key(key.clone()); }
                     // The view's key repair ran before these rows existed.
                     if crate::input::key_diagnostics::clean(&row) { return row; }
                     let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));

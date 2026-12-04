@@ -62,8 +62,7 @@ impl RuntimeCore {
             });
         }
         for v in self.commit.virtuals.values_mut() {
-            v.shown = v.mounted_indices().map(|i| v.keys[i].clone()).collect();
-            v.mounted = v.indexed.then(|| crate::el::virtual_list::Mounted::of(v));
+            v.commit_mounted();
         }
         self.commit.virtual_items.commit_staged();
         // A row scrolled into view mounts settled with its subtree. Content added later under a
