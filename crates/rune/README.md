@@ -269,6 +269,21 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
   `show`), use `scripts/mac-app` with [`rune-mac`](../rune-mac/README.md) to swap rebuilt macOS
   bundles in place, and strip `__COMPAT_LAYER` (`Command::env_remove("__COMPAT_LAYER")`) when
   launching a Windows app from a `*-setup.exe` installer so `apphelp.dll` shims don't slow `main`.
+- **Launch marks (`rune::marks::marks` + `rune::process_age`):** separate framework/OS launch cost
+  from app cost:
+  - *Framework / OS (not movable by the app, overlap GPU work via `prewarm_gpu()`):* `loop.built`
+    (`EventLoop::build`, macOS `NSApplication.shared`), `loop.run` → `loop.resumed` (macOS
+    `-[NSApplication finishLaunching]` up to `applicationDidFinishLaunching:` by default),
+    `window.create` → `window.native` (`event_loop.create_window`), `window.frame_installed`,
+    `window.framed`, `window.a11y`, and `gpu.*` / `renderer.*`.
+  - *App-controlled (move slow work to `App::on_ready`):* time in `main` before `App::run`,
+    `loop.resumed` → `text.begin` (`AppSpec::init`), `text.begin` → `text.fonts` (`AppSpec::fonts`),
+    `app.setup` → `app.setup.done` (`AppSpec::setup`), `window.created` (`App::on_window` /
+    `WindowSpec::on_created`), and `frame.first.build` (first `view` build and layout).
+  - *First-frame completion:* `frame.first.encoded`, `frame.first.presented` (or
+    `frame.first.cpu` on CPU-first), `frame.first.gpu_done`, `frame.first.on_display` (real
+    presentation timestamp on Metal / Wayland), `text.complete`, and `window.uncovered` /
+    `window.shown`. See `rune::marks` for the full list.
 
 ## Agent tooling
 

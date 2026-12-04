@@ -8,7 +8,7 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
-    NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
@@ -32,6 +32,7 @@ use crate::event::{
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 use crate::platform::macos::OptionAsAlt;
 use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};
+use crate::platform_impl::macos_ime::{InputContextAction, LazyInputContext};
 
 #[derive(Debug)]
 struct CursorState {
@@ -110,6 +111,7 @@ pub struct ViewState {
     ///
     /// Can be set using `set_ime_allowed`
     ime_allowed: Cell<bool>,
+    input_context: Cell<LazyInputContext>,
 
     marked_text: RefCell<Retained<NSMutableAttributedString>>,
     accepts_first_mouse: bool,
@@ -195,6 +197,25 @@ declare_class!(
         fn accepts_first_responder(&self) -> bool {
             trace_scope!("acceptsFirstResponder");
             true
+        }
+
+        // Rune: return `nil` until IME is allowed (or marked text is active) so AppKit does not
+        // eagerly instantiate `NSTextInputContext` / Writing Tools during window creation before
+        // any text field has focus.
+        #[method_id(inputContext)]
+        fn input_context(&self) -> Option<Retained<NSTextInputContext>> {
+            trace_scope!("inputContext");
+            let has_marked_text = self.ivars().marked_text.borrow().length() > 0;
+            if self
+                .ivars()
+                .input_context
+                .get()
+                .should_expose(self.ivars().ime_allowed.get(), has_marked_text)
+            {
+                self.super_input_context()
+            } else {
+                None
+            }
         }
 
         // This is necessary to prevent a beefy terminal error on MacBook Pros:
@@ -334,8 +355,9 @@ declare_class!(
             trace_scope!("unmarkText");
             *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
 
-            let input_context = self.inputContext().expect("input context");
-            input_context.discardMarkedText();
+            if let Some(input_context) = self.existing_input_context() {
+                input_context.discardMarkedText();
+            }
 
             self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
             if !self.with_ime(MacosIme::unmark_text) {
@@ -455,10 +477,10 @@ declare_class!(
         #[method(keyDown:)]
         fn key_down(&self, event: &NSEvent) {
             trace_scope!("keyDown:");
-            {
+            if self.is_ime_enabled() {
                 let mut prev_input_source = self.ivars().input_source.borrow_mut();
                 let current_input_source = self.current_input_source();
-                if *prev_input_source != current_input_source && self.is_ime_enabled() {
+                if *prev_input_source != current_input_source {
                     // Rune: keep active marked text enabled through `interpretKeyEvents:` so a
                     // conversion commit is not dropped when the input source changes mid-preedit.
                     let has_marked_text = unsafe { self.hasMarkedText() };
@@ -844,6 +866,7 @@ impl WinitView {
             ime: Default::default(),
             input_source: Default::default(),
             ime_allowed: Default::default(),
+            input_context: Default::default(),
             marked_text: Default::default(),
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
@@ -898,10 +921,42 @@ impl WinitView {
         self.ivars().ime.get().is_enabled()
     }
 
+    fn super_input_context(&self) -> Option<Retained<NSTextInputContext>> {
+        // SAFETY: `WinitView` inherits from `NSView`; calling `-[NSView inputContext]` on the
+        // main thread lazily creates and returns AppKit's `NSTextInputContext` (or `nil`).
+        let context: Option<Retained<NSTextInputContext>> =
+            unsafe { msg_send_id![super(self), inputContext] };
+        if context.is_some() {
+            let mut gate = self.ivars().input_context.get();
+            gate.mark_created();
+            self.ivars().input_context.set(gate);
+        }
+        context
+    }
+
+    fn existing_input_context(&self) -> Option<Retained<NSTextInputContext>> {
+        if !self.ivars().input_context.get().is_created() {
+            return None;
+        }
+        // SAFETY: `super_input_context` already created `NSView`'s cached `NSTextInputContext`.
+        unsafe { msg_send_id![super(self), inputContext] }
+    }
+
+    fn is_active_first_responder(&self) -> bool {
+        // Use the live hosting `NSWindow` (`NSView::window`) rather than `_ns_window` so both
+        // ordinary windows and adopted `NSPanel` overlays/launchers activate their context.
+        let Some(window) = NSView::window(self) else {
+            return false;
+        };
+        if !window.isKeyWindow() {
+            return false;
+        }
+        window.firstResponder().is_some_and(|responder| *responder == ***self)
+    }
+
     fn current_input_source(&self) -> String {
         self.inputContext()
-            .expect("input context")
-            .selectedKeyboardInputSource()
+            .and_then(|input_context| input_context.selectedKeyboardInputSource())
             .map(|input_source| input_source.to_string())
             .unwrap_or_default()
     }
@@ -933,7 +988,20 @@ impl WinitView {
             return;
         }
         self.ivars().ime_allowed.set(ime_allowed);
-        if self.ivars().ime_allowed.get() {
+        let action = self
+            .ivars()
+            .input_context
+            .get()
+            .on_ime_allowed_changed(ime_allowed, self.is_active_first_responder());
+        if ime_allowed {
+            if action == InputContextAction::Activate {
+                if let Some(input_context) = self.super_input_context() {
+                    // SAFETY: main thread (`WinitView` is `MainThreadOnly`); `self` is the key
+                    // window's active first responder, so activating its newly exposed context
+                    // installs it as `NSTextInputContext.currentInputContext`.
+                    unsafe { input_context.activate() };
+                }
+            }
             return;
         }
 
@@ -943,13 +1011,26 @@ impl WinitView {
         if self.with_ime(MacosIme::disable) {
             self.queue_event(WindowEvent::Ime(Ime::Disabled));
         }
+
+        if action == InputContextAction::DeactivateIfCurrent {
+            if let Some(input_context) = self.existing_input_context() {
+                let mtm = MainThreadMarker::from(self);
+                let is_current = unsafe { NSTextInputContext::currentInputContext(mtm) }
+                    .is_some_and(|current| current == input_context);
+                if is_current {
+                    // SAFETY: main thread; `input_context` is active and IME was disallowed.
+                    unsafe { input_context.deactivate() };
+                }
+            }
+        }
     }
 
     pub(super) fn set_ime_cursor_area(&self, position: NSPoint, size: NSSize) {
         self.ivars().ime_position.set(position);
         self.ivars().ime_size.set(size);
-        let input_context = self.inputContext().expect("input context");
-        input_context.invalidateCharacterCoordinates();
+        if let Some(input_context) = self.existing_input_context() {
+            input_context.invalidateCharacterCoordinates();
+        }
     }
 
     /// Reset modifiers and emit a synthetic ModifiersChanged event if deemed necessary.

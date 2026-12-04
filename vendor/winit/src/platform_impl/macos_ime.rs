@@ -48,6 +48,71 @@ pub(crate) enum InsertTextAction {
     None,
 }
 
+/// Lifecycle state of `WinitView`'s lazy `NSTextInputContext`.
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+pub(crate) enum InputContextState {
+    /// `-[NSView inputContext]` (`super`) has not been called on this view yet.
+    #[default]
+    Uncreated,
+    /// `-[NSView inputContext]` (`super`) has instantiated and cached an `NSTextInputContext`.
+    Created,
+}
+
+/// Side effect for `WinitView::set_ime_allowed` to perform on its `NSTextInputContext`.
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum InputContextAction {
+    /// Do not create, activate, or deactivate `NSTextInputContext`.
+    None,
+    /// Fetch `[super inputContext]` (creating it lazily if needed) and call `activate`.
+    Activate,
+    /// Fetch the already-created `[super inputContext]` and call `deactivate` if it is currently
+    /// `NSTextInputContext.currentInputContext`.
+    DeactivateIfCurrent,
+}
+
+/// Tracks whether `WinitView` has created AppKit's `NSTextInputContext` and decides when
+/// `-[WinitView inputContext]` exposes it and when `set_ime_allowed` activates or deactivates it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LazyInputContext {
+    state: InputContextState,
+}
+
+impl LazyInputContext {
+    pub(crate) fn is_created(&self) -> bool {
+        self.state == InputContextState::Created
+    }
+
+    pub(crate) fn mark_created(&mut self) {
+        self.state = InputContextState::Created;
+    }
+
+    /// Whether `-[WinitView inputContext]` should call `[super inputContext]` rather than
+    /// returning `nil` (matching Apple's `-[NSView inputContext]` contract and Chromium's
+    /// `BridgedContentView`).
+    pub(crate) fn should_expose(&self, ime_allowed: bool, has_marked_text: bool) -> bool {
+        ime_allowed || has_marked_text
+    }
+
+    /// Decides the `NSTextInputContext` transition when `ime_allowed` changes.
+    pub(crate) fn on_ime_allowed_changed(
+        &self,
+        ime_allowed: bool,
+        is_active_first_responder: bool,
+    ) -> InputContextAction {
+        if ime_allowed {
+            if is_active_first_responder {
+                InputContextAction::Activate
+            } else {
+                InputContextAction::None
+            }
+        } else if self.is_created() {
+            InputContextAction::DeactivateIfCurrent
+        } else {
+            InputContextAction::None
+        }
+    }
+}
+
 /// Tracks macOS `WinitView` IME state across `setMarkedText:`, `unmarkText`,
 /// `insertText:replacementRange:`, `doCommandBySelector:`, `keyDown:`, and `keyUp:`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -215,7 +280,10 @@ impl MacosIme {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImeState, InsertTextAction, MacosIme};
+    use super::{
+        ImeState, InputContextAction, InputContextState, InsertTextAction, LazyInputContext,
+        MacosIme,
+    };
 
     #[derive(Debug, Default)]
     struct Harness {
@@ -743,5 +811,50 @@ mod tests {
         h.key_down("x", |h| h.insert_text("x"));
         h.key_up("x");
         assert_eq!(h.events, vec!["key_down:x", "key_up:x"]);
+    }
+
+    #[test]
+    fn lazy_input_context_stays_uncreated_until_ime_is_allowed_and_active() {
+        let mut ctx = LazyInputContext::default();
+        assert!(!ctx.is_created());
+        assert_eq!(ctx.state, InputContextState::Uncreated);
+
+        // At window creation (`makeKeyAndOrderFront:`), IME is disallowed and nothing is marked:
+        // `-[WinitView inputContext]` returns `nil` so AppKit does not start text input /
+        // Writing Tools before any text field has focus.
+        assert!(!ctx.should_expose(false, false));
+        // Disabling IME while uncreated does not materialize the context.
+        assert_eq!(ctx.on_ime_allowed_changed(false, true), InputContextAction::None);
+        assert_eq!(ctx.on_ime_allowed_changed(false, false), InputContextAction::None);
+
+        // Enabling IME on an unfocused or inactive window exposes `inputContext` when AppKit asks
+        // on activation, without eagerly creating or activating it while unfocused.
+        assert!(ctx.should_expose(true, false));
+        assert_eq!(ctx.on_ime_allowed_changed(true, false), InputContextAction::None);
+        assert!(!ctx.is_created());
+
+        // Enabling IME while this view is the key window's active first responder lazily creates
+        // and activates the context.
+        assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
+        ctx.mark_created();
+        assert!(ctx.is_created());
+
+        // Active marked text keeps `inputContext` exposed even if `ime_allowed` is cleared first,
+        // so `discardMarkedText` can still clean up composition.
+        assert!(ctx.should_expose(false, true));
+        assert!(!ctx.should_expose(false, false));
+
+        // Disabling IME after creation deactivates the context if it is still current.
+        assert_eq!(
+            ctx.on_ime_allowed_changed(false, true),
+            InputContextAction::DeactivateIfCurrent
+        );
+        assert_eq!(
+            ctx.on_ime_allowed_changed(false, false),
+            InputContextAction::DeactivateIfCurrent
+        );
+
+        // Re-enabling IME while active reuses the cached context and activates it again.
+        assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
     }
 }
