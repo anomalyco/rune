@@ -124,7 +124,7 @@ pub(in crate::window) struct Host {
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
     pub(in crate::window) _incoming: crate::open_url::incoming::Listeners,
     pub(in crate::window) release_gpu: bool,
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(in crate::window) cpu_first: crate::CpuFirst,
     pub(in crate::window) keyboard_dispatch: crate::KeyboardDispatch,
     pub(in crate::window) pointer_dispatch: crate::PointerDispatch,
@@ -253,7 +253,7 @@ impl Host {
 
     /// Effective CPU-first policy for this window, with `RUNE_CPU_FIRST` taking precedence over
     /// `App::cpu_first` / `WindowSpec::cpu_first`.
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(in crate::window) fn effective_cpu_first(&self) -> crate::CpuFirst {
         self.cpu_first.effective()
     }

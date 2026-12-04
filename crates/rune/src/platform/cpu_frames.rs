@@ -126,17 +126,15 @@ impl Frames {
     /// Updates `CALayer.contentsScale` on macOS CPU frames.
     #[cfg(target_os = "macos")]
     pub(crate) fn set_scale(&mut self, scale: f64) {
-        if let Frames::MacOs(frames) = self {
-            frames.set_scale(scale);
-        }
+        let Frames::MacOs(frames) = self;
+        frames.set_scale(scale);
     }
 
     /// Updates `CALayer.contentsGravity` on macOS CPU frames.
     #[cfg(target_os = "macos")]
     pub(crate) fn set_anchor(&mut self, anchor: crate::ResizeAnchor) {
-        if let Frames::MacOs(frames) = self {
-            frames.set_anchor(anchor);
-        }
+        let Frames::MacOs(frames) = self;
+        frames.set_anchor(anchor);
     }
 
     /// Whether these buffers composite premultiplied alpha (`wl_shm::Format::Argb8888` on

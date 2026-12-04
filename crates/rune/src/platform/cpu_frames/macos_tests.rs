@@ -312,6 +312,7 @@ fn macos_core_animation_sink_presents_cgimage_resizes_and_cleans_up_without_meta
     }
 
     // Update bounds, scale, and anchor; verify sublayer follows.
+    // SAFETY: `root` is a live CALayer owned by this test.
     unsafe {
         let _: () = msg_send![&*root, setBounds: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(40.0, 20.0))];
     }
@@ -321,7 +322,9 @@ fn macos_core_animation_sink_presents_cgimage_resizes_and_cleans_up_without_meta
     canvas.bytes.fill(0x80);
     assert!(frames.present(Put::All));
 
+    // SAFETY: `frames.sink().layer()` is a live CALayer; retaining keeps it readable after `drop(frames)`.
     let sublayer_ptr: Retained<AnyObject> = unsafe { Retained::retain(frames.sink().layer() as *const AnyObject as *mut AnyObject).unwrap() };
+    // SAFETY: `sublayer_ptr` is a live retained CALayer.
     unsafe {
         let frame: CGRect = msg_send![&*sublayer_ptr, frame];
         assert_eq!(frame.size, CGSize::new(40.0, 20.0));
@@ -333,6 +336,7 @@ fn macos_core_animation_sink_presents_cgimage_resizes_and_cleans_up_without_meta
 
     // Dropping clears contents and detaches from superlayer.
     drop(frames);
+    // SAFETY: `sublayer_ptr` is still retained by this test after `frames` dropped.
     unsafe {
         let contents: *const AnyObject = msg_send![&*sublayer_ptr, contents];
         assert!(contents.is_null(), "Drop clears CALayer.contents");

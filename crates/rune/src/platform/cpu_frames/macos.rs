@@ -231,8 +231,11 @@ mod core_animation {
             let layer: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, new] };
             let layer = layer?;
             let color_space = match color_space {
-                crate::MacColorSpace::Srgb => CGColorSpace::with_name(Some(kCGColorSpaceSRGB))
-                    .or_else(CGColorSpace::new_device_rgb),
+                crate::MacColorSpace::Srgb => {
+                    // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics static color space name constant.
+                    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+                        .or_else(CGColorSpace::new_device_rgb)
+                }
                 crate::MacColorSpace::Unmanaged => CGColorSpace::new_device_rgb(),
             }?;
             let scale = sanitize_scale(scale).unwrap_or(1.0);
