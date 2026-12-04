@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod convert;
+mod dirty;
 
 pub use convert::*;
+pub(crate) use dirty::{DirtyHistory, clip_rects, copy_subrects, extract_subrect, rect_contains};
 pub use crate::atlas::*;
 pub(crate) use crate::atlas::IMAGE_PAGE_START_ROWS;
 #[cfg(test)]
@@ -53,6 +55,15 @@ pub(crate) struct Frame {
     pub(crate) height: u32,
     pub(crate) generation: u64,
     pub(crate) data: FrameData,
+    pub(crate) dirty: DirtyHistory,
+}
+
+impl Frame {
+    fn bump_full(&mut self, mirror: &AtomicU64) {
+        self.generation += 1;
+        self.dirty.reset_full(self.generation);
+        mirror.store(self.generation, Ordering::Release);
+    }
 }
 
 pub(crate) struct FrameInner {
@@ -111,8 +122,7 @@ fn store_mips_if_current_inner(
         }
         frame.width = width;
         frame.height = height;
-        frame.generation += 1;
-        inner.generation.store(frame.generation, Ordering::Release);
+        frame.bump_full(&inner.generation);
         std::mem::replace(&mut frame.data, FrameData::Mips(mips))
     };
     drop(replaced);
@@ -173,7 +183,7 @@ impl Pixels {
     }
 
     pub fn new() -> Pixels {
-        Self::with_frame(Frame { width: 0, height: 0, generation: 0, data: FrameData::Empty })
+        Self::with_frame(Frame { width: 0, height: 0, generation: 0, data: FrameData::Empty, dirty: DirtyHistory::full(0) })
     }
 
     /// Creates a handle owning straight-alpha sRGB RGBA8 bytes (`width * height * 4` bytes,
@@ -185,7 +195,7 @@ impl Pixels {
         if Some(rgba.len()) != rgba_byte_len(width, height) || rgba.is_empty() {
             return Self::new();
         }
-        Self::with_frame(Frame { width, height, generation: 1, data: FrameData::Rgba(Arc::new(rgba)) })
+        Self::with_frame(Frame { width, height, generation: 1, data: FrameData::Rgba(Arc::new(rgba)), dirty: DirtyHistory::full(1) })
     }
 
     /// Creates a handle sharing straight-alpha sRGB RGBA8 bytes (`width * height * 4` bytes,
@@ -198,7 +208,7 @@ impl Pixels {
         if Some(rgba.len()) != rgba_byte_len(width, height) || rgba.is_empty() {
             return Self::new();
         }
-        Self::with_frame(Frame { width, height, generation: 1, data: FrameData::SharedRgba(rgba) })
+        Self::with_frame(Frame { width, height, generation: 1, data: FrameData::SharedRgba(rgba), dirty: DirtyHistory::full(1) })
     }
 
     pub(crate) fn from_url(url: Option<Arc<str>>, srcset: Option<Arc<str>>) -> Pixels {
@@ -254,8 +264,7 @@ impl Pixels {
             self.advance_ticket();
             frame.width = width;
             frame.height = height;
-            frame.generation += 1;
-            self.inner.generation.store(frame.generation, Ordering::Release);
+            frame.bump_full(&self.inner.generation);
             std::mem::replace(&mut frame.data, data)
         };
         drop(replaced);
@@ -296,8 +305,7 @@ impl Pixels {
                 self.advance_ticket();
                 frame.width = width;
                 frame.height = height;
-                frame.generation += 1;
-                self.inner.generation.store(frame.generation, Ordering::Release);
+                frame.bump_full(&self.inner.generation);
                 std::mem::replace(&mut frame.data, FrameData::Empty)
             };
             let old = reclaim_rgba(replaced);
@@ -315,8 +323,7 @@ impl Pixels {
                 let old = std::mem::replace(slot, rgba);
                 frame.width = width;
                 frame.height = height;
-                frame.generation += 1;
-                self.inner.generation.store(frame.generation, Ordering::Release);
+                frame.bump_full(&self.inner.generation);
                 (None, Some(old))
             } else {
                 (Some(rgba), None)
@@ -335,13 +342,90 @@ impl Pixels {
             self.advance_ticket();
             frame.width = width;
             frame.height = height;
-            frame.generation += 1;
-            self.inner.generation.store(frame.generation, Ordering::Release);
+            frame.bump_full(&self.inner.generation);
             std::mem::replace(&mut frame.data, data)
         };
         let old = reclaim_rgba(replaced);
         self.source.notify();
         old
+    }
+
+    /// Copies only the listed `rects` (`[x, y, width, height]` in texels) from a full
+    /// straight-alpha sRGB RGBA8 framebuffer `src` (`width * height * 4` bytes, rows top first)
+    /// and uploads only those dirty regions on the next frame.
+    ///
+    /// Falls back to a full frame replace on the initial frame, on resize, when replacing decoded
+    /// mipmaps, or when clearing to an empty size (`width == 0 || height == 0`). Rectangles
+    /// extending past `(width, height)` are clipped to the frame bounds; empty or out-of-bounds
+    /// rectangles are ignored. On a same-size RGBA frame, if no clipped rectangle is non-empty,
+    /// nothing is copied and no window is woken.
+    ///
+    /// As with [`Pixels::set`], a `src` slice whose length is not `width * height * 4` is dropped
+    /// without publishing a frame or displacing the previous one.
+    pub fn update_rects(&self, width: u32, height: u32, src: &[u8], rects: &[[u32; 4]]) {
+        let Some(need) = rgba_byte_len(width, height) else {
+            return;
+        };
+        if src.len() != need {
+            return;
+        }
+        if need == 0 {
+            self.set(width, height, Vec::new());
+            return;
+        }
+        let clipped = clip_rects(width, height, rects);
+        loop {
+            let cow_snapshot = {
+                let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+                let same_size = frame.width == width && frame.height == height;
+                if !same_size || matches!(frame.data, FrameData::Empty | FrameData::Mips(_)) {
+                    drop(frame);
+                    self.set(width, height, src.to_vec());
+                    return;
+                }
+                if clipped.is_empty() {
+                    return;
+                }
+                if let FrameData::Rgba(arc) = &mut frame.data
+                    && let Some(dst) = Arc::get_mut(arc)
+                {
+                    copy_subrects(dst, src, width, &clipped);
+                    self.advance_ticket();
+                    frame.generation += 1;
+                    let generation = frame.generation;
+                    frame.dirty.record(generation, &clipped, width, height);
+                    self.inner.generation.store(generation, Ordering::Release);
+                    drop(frame);
+                    self.source.notify();
+                    return;
+                }
+                (frame.generation, frame.data.clone())
+            };
+            // Copy-on-write path when a reader holds the current Arc or previous data was SharedRgba:
+            // clone and patch outside the lock, then swap in if the generation has not moved.
+            let mut next_buf = match &cow_snapshot.1 {
+                FrameData::Rgba(rgba) => (**rgba).clone(),
+                FrameData::SharedRgba(rgba) => rgba.to_vec(),
+                FrameData::Empty | FrameData::Mips(_) => continue,
+            };
+            copy_subrects(&mut next_buf, src, width, &clipped);
+            let next_data = FrameData::Rgba(Arc::new(next_buf));
+            let replaced = {
+                let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+                if frame.generation != cow_snapshot.0 {
+                    continue;
+                }
+                self.advance_ticket();
+                frame.generation += 1;
+                let generation = frame.generation;
+                frame.dirty.record(generation, &clipped, width, height);
+                self.inner.generation.store(generation, Ordering::Release);
+                std::mem::replace(&mut frame.data, next_data)
+            };
+            drop(replaced);
+            self.source.notify();
+            return;
+        }
     }
 
     /// Runs `f` with the current straight-alpha sRGB RGBA frame: `(width, height, bytes)`, rows
@@ -459,8 +543,7 @@ impl Pixels {
             self.advance_ticket();
             frame.width = width;
             frame.height = height;
-            frame.generation += 1;
-            self.inner.generation.store(frame.generation, Ordering::Release);
+            frame.bump_full(&self.inner.generation);
             std::mem::replace(&mut frame.data, FrameData::Mips(mips))
         };
         drop(replaced);
@@ -605,3 +688,6 @@ fn window(span: f32, share: f32) -> (f32, f32) {
 #[cfg(test)]
 #[path = "pixels_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "pixels/update_rects_tests.rs"]
+mod update_rects_tests;
