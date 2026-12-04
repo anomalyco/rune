@@ -9,6 +9,7 @@ mod dialog_select;
 mod diff;
 mod diff_code_font;
 mod diff_custom;
+mod diff_file_toggle;
 mod diff_labels;
 mod diff_scroll_bar;
 mod diff_split_unwrap;

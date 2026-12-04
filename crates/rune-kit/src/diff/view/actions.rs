@@ -64,11 +64,16 @@ pub(super) fn expand_ends(st: &mut DiffState, f: usize, gap: usize, first: bool,
     }
 }
 
-pub(super) fn toggle_file(st: &mut DiffState, f: usize, sticky: bool, tx: &mut Tx) {
-    st.set_collapsed(f, !st.collapsed(f));
+pub(super) fn toggle_file(st: &mut DiffState, f: usize, sticky: bool, tx: &mut Tx) -> Option<bool> {
+    if f >= st.files().len() {
+        return None;
+    }
+    let expanded = st.collapsed(f);
+    st.set_collapsed(f, !expanded);
     if sticky {
         st.scroll_to_file(f, tx);
     }
+    Some(expanded)
 }
 
 /// An annotation's widget, keyed by its id so it keeps its state as rows come and go.
