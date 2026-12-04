@@ -74,7 +74,14 @@ impl RuntimeCore {
             let pl_h = crate::text::spec_height(&pl, pl_style, s, spec.exact_lines) * tk;
             let pl_vgap = if pl_code { (code_layout.margin_y_px(s) + code_layout.layout_pad_y_px(s)) * tk } else { 0.0 };
             let pl_origin = [pl_x, text_y(spec, y0 - off[1], y1 - off[1], pl_h) + pl_vgap];
-            let pl_r_origin = if scale_motion == ScaleMotion::Still { pl_origin } else { [0.0, 0.0] };
+            let pl_r_origin = match (scale_motion, leaf.still_origin) {
+                (ScaleMotion::Still, _) => pl_origin,
+                (ScaleMotion::Moving, Some(so)) if tk > 1e-4 => [
+                    so[0] + (pl_origin[0] - rest_origin[0]) * (raster / tk),
+                    so[1] + (pl_origin[1] - rest_origin[1]) * (raster / tk),
+                ],
+                _ => [0.0, 0.0],
+            };
             self.paint.glyph_scratch.clear();
             self.text.set_glyph_inks(inp.placeholder_color, &[]);
             self.text.set_glide(glide);

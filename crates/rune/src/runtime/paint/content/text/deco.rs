@@ -25,7 +25,7 @@ fn inline_image_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: boo
 impl RuntimeCore {
     pub(super) fn paint_block_and_line_fills(&mut self, leaf: &TextLeaf) {
         let &TextLeaf {
-            i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, glide, clip, fade, ..
+            i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, still_origin, glide, clip, fade, ..
         } = leaf;
         let (Some(spec), Some(laid)) = (&self.tree.nodes[i].text, &self.tree.nodes[i].text_layout) else { return };
         let flow = laid.view();
@@ -35,7 +35,7 @@ impl RuntimeCore {
             return;
         }
         let text_paint = TextPaint {
-            spec, layout: flow, origin: rest_origin, x: (x0 - glide[0], x1 - glide[0]), s, tk, raster,
+            spec, layout: flow, origin: rest_origin, still_origin, x: (x0 - glide[0], x1 - glide[0]), s, tk, raster,
             scale_motion, glide, color, o, srgb, clip, fade,
         };
         if blocks {
@@ -54,7 +54,15 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return };
         let flow = laid.view();
-        let base_d_origin = if scale_motion == ScaleMotion::Still && tk == 1.0 { base_rest } else { [0.0, 0.0] };
+        // Decorations at `raster != 1.0` (inside a still zoomed ancestor) scale from `[0, 0]`
+        // as before; at `raster == 1.0`, `still_origin` matches `Still && tk == 1.0` on landing.
+        let base_d_origin = if scale_motion == ScaleMotion::Still && tk == 1.0 {
+            base_rest
+        } else if let Some(so) = leaf.still_origin && scale_motion == ScaleMotion::Moving && (raster - 1.0).abs() <= 1e-5 {
+            so
+        } else {
+            [0.0, 0.0]
+        };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let drawn_len = n.elided.map_or(spec.content.len(), |e| e.drawn_len(spec.content.len()));
         self.paint.deco_scratch.clear();

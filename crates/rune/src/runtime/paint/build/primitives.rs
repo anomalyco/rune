@@ -35,6 +35,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) effect_emitted: bool,
     pub(super) cover: Option<(f32, [f32; 2])>,
     pub(super) scale_motion: ScaleMotion,
+    pub(super) scale_lands_at_one: bool,
     pub(super) snap_rest: Option<&'a pixel_snap::Parent>,
     pub(super) next: Option<usize>,
     pub(super) default_ring: Option<usize>,
@@ -45,6 +46,8 @@ pub(super) struct NodePaint<'a> {
     pub(super) skip_paint: bool,
     pub(super) loop_vis: bool,
     pub(super) gliding: bool,
+    pub(super) pos_gliding: bool,
+    pub(super) unscaled: bool,
     pub(super) un_snapped_offset: bool,
     pub(super) turn_index: u32,
     pub(super) direct_shape_turn: Option<(f32, [f32; 2])>,
@@ -91,9 +94,9 @@ impl RuntimeCore {
         let NodePaint {
             i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
             radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
-            vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion,
+            vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
-            loop_vis, gliding, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
+            loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
             video_signature, glyph_count,
         } = node;
         let turned = turn_index != 0;
@@ -568,6 +571,123 @@ impl RuntimeCore {
             && cover.is_none()
             && n.handlers.get().is_none() && n.focus.get().is_none()
             && !n.vis_flags.hit() && n.help.is_none();
+        let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
+        let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
+        let moving_to_one = scale_motion == ScaleMotion::Moving && scale_lands_at_one && (pcold.still.0 - 1.0).abs() <= 1e-5;
+        let contain_px = pcold.snap_contain.map(|v| v * s);
+        let contain_shift = [(contain_px[0] + 0.5).floor() - contain_px[0], (contain_px[1] + 0.5).floor() - contain_px[1]];
+        let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
+            let rg = rigid[a];
+            let st = pcold.snap_steady[a] * s;
+            ((rg + 0.5).floor() - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
+        });
+        // A node's own `El::offset` stays unsnapped only while its ancestor scale differs from 1;
+        // once `sc -> 1.0` lands, `build` snaps it by `offset_delta_px(target)` and clears
+        // `un_snapped_offset`. Carry that delta through the transient `moving_to_one` window.
+        let own_off_will_snap = if moving_to_one
+            && un_snapped_offset
+            && snaps
+            && !snap_disabled
+            && n.above.is_none()
+            && n.looping.is_none()
+            && let Some(off_now) = self.scene.get(n.id, prop::OFFSET)
+        {
+            let off_target = if self.scene.store().is_animating(n.id, prop::OFFSET) {
+                self.scene.store().target(n.id, prop::OFFSET).unwrap_or(off_now)
+            } else {
+                off_now
+            };
+            Some([pixel_snap::offset_delta_px(off_target.x, s), pixel_snap::offset_delta_px(off_target.y, s)])
+        } else {
+            None
+        };
+        let effective_unsnapped_offset = un_snapped_offset && own_off_will_snap.is_none();
+        let exact_off = if pinh.snap_shifted() || effective_unsnapped_offset {
+            [0.0; 2]
+        } else {
+            match snap_rest.filter(|_| unscaled) {
+                Some(p) => {
+                    let o = p.exact_off(pcold.snap_steady.map(|v| v * s));
+                    [o[0] + contain_shift[0], o[1] + contain_shift[1]]
+                }
+                // Inside a transient scale animation settling to 1.0 whose `l.near` / `l.to`
+                // snaps `r` toward the grid before `|sc - 1| <= 1e-5`, keep text on the same
+                // 1/64-quantised exact origin that `at_rest` + `exact_off` produces once unscaled.
+                None if snaps && moving_to_one => {
+                    let off_d = own_off_will_snap.unwrap_or([0.0; 2]);
+                    core::array::from_fn(|a| {
+                        let q = pixel_snap::quantize_px(r_exact[a] + off_d[a] - rigid[a]) + rigid[a];
+                        q - r[a] + rigid_shift[a]
+                    })
+                }
+                None => contain_shift,
+            }
+        };
+        let has_leaf = n.text.is_some() || n.vis.icon.is_some() || n.vis.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some());
+        let still_exact = (moving_to_one && cover.is_none() && has_leaf).then(|| {
+            let (_, sa, sat) = pcold.still;
+            if (sc - 1.0).abs() <= 1e-5 && pcold.anchor == sa && pcold.anchor_to == sat && own_off_will_snap.is_none() {
+                return r_exact;
+            }
+            let mut sr_pt = if sa != sat {
+                [
+                    sat[0] + (raw_edges[0] - sa[0]),
+                    sat[1] + (raw_edges[1] - sa[1]),
+                    sat[0] + (raw_edges[2] - sa[0]),
+                    sat[1] + (raw_edges[3] - sa[1]),
+                ]
+            } else {
+                raw_edges
+            };
+            if !snap_disabled {
+                for (axis, target) in [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]].into_iter().enumerate() {
+                    let target = grid(target, s);
+                    if ((sr_pt[axis + 2] - sr_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
+                        sr_pt[axis + 2] = sr_pt[axis] + target;
+                    }
+                }
+            }
+            if snap_disabled {
+                sr_pt.map(|v| v * s)
+            } else {
+                let mut sx = sr_pt.map(|v| grid(v, s) * s);
+                let mut od = if n.above.is_none() { pcold.snap_offset } else { [0.0; 2] };
+                if let Some(own) = own_off_will_snap {
+                    od[0] += own[0];
+                    od[1] += own[1];
+                }
+                if od != [0.0; 2] {
+                    sx[0] += od[0];
+                    sx[1] += od[1];
+                    sx[2] += od[0];
+                    sx[3] += od[1];
+                }
+                sx
+            }
+        });
+        let still_r = still_exact.filter(|_| n.text.is_some()).map(|still_exact| {
+            let still_snapped = if unscaled && snap_rest.is_some() && still_exact == r_exact {
+                r
+            } else if snaps && !snap_disabled {
+                pixel_snap::snap(still_exact, [0.0; 4], rigid, pcold.snap_parent.map(|p| p.rest()), |_, c| c).0
+            } else {
+                still_exact
+            };
+            if n.input.is_some() || pinh.snap_shifted() || effective_unsnapped_offset {
+                still_snapped
+            } else if !snaps || snap_disabled {
+                [
+                    still_exact[0] + contain_shift[0],
+                    still_exact[1] + contain_shift[1],
+                    still_exact[2] + contain_shift[0],
+                    still_exact[3] + contain_shift[1],
+                ]
+            } else {
+                let x0 = pixel_snap::quantize_px(still_exact[0] - rigid[0]) + rigid[0] + rigid_shift[0];
+                let y0 = pixel_snap::quantize_px(still_exact[1] - rigid[1]) + rigid[1] + rigid_shift[1];
+                [x0, y0, x0 + (still_snapped[2] - still_snapped[0]), y0 + (still_snapped[3] - still_snapped[1])]
+            }
+        });
         let text_start = self.paint_content(
             i,
             paint_content::LeafBox {
@@ -578,16 +698,12 @@ impl RuntimeCore {
                 // Under an un-snapped offset (press offset, or offset in a scaled/rotated/opted-out
                 // subtree), zero `exact_off` so text moves with its box. Unscaled pixel-snapped
                 // `El::offset` targets sit on whole device pixels, keeping `exact_off` invariant.
-                exact_off: if pinh.snap_shifted() || un_snapped_offset { [0.0; 2] } else {
-                    let o = snap_rest.map_or([0.0; 2], |p| p.exact_off(pcold.snap_steady.map(|v| v * s)));
-                    let c = pcold.snap_contain.map(|v| v * s);
-                    [o[0] + (c[0] + 0.5).floor() - c[0], o[1] + (c[1] + 0.5).floor() - c[1]]
-                },
+                exact_off,
                 raw_size: [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
                 origin_pt,
                 shape_size,
                 direct_turn: direct_shape_turn,
-                rigid: [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase],
+                rigid,
                 snaps,
                 radii,
                 sc,
@@ -602,7 +718,11 @@ impl RuntimeCore {
                 cover,
                 scale_motion,
                 rest: pcold.still.0,
+                still_exact,
+                still_r,
+                moving_to_one,
                 gliding,
+                pos_gliding,
                 rot_in_layer,
                 rot_eligible,
                 caret,

@@ -8,6 +8,7 @@ pub(in crate::runtime) struct TextPaint<'a> {
     pub(in crate::runtime) spec: &'a TextSpec,
     pub(in crate::runtime) layout: TextFlow<'a>,
     pub(in crate::runtime) origin: [f32; 2],
+    pub(in crate::runtime) still_origin: Option<[f32; 2]>,
     pub(in crate::runtime) x: (f32, f32),
     pub(in crate::runtime) s: f32,
     pub(in crate::runtime) tk: f32,
@@ -30,7 +31,7 @@ pub(in crate::runtime) fn emit_block_decorations(
     paint: &TextPaint<'_>,
 ) {
     let &TextPaint {
-        spec, layout, origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
+        spec, layout, origin, still_origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
     } = paint;
     use crate::edit::{Block, MAX_LIST_LEVEL};
     let line_h_default = spec.style.line_px() * s * tk;
@@ -240,7 +241,15 @@ pub(in crate::runtime) fn emit_block_decorations(
                 let nx = origin[0] + (geom.number_right_x - nw) * tk;
                 let ny = baseline_y - n_base * tk;
                 let n_origin = if tk == 1.0 { [nx.round(), ny.round()] } else { [nx, ny] };
-                let n_r_origin = if scale_motion == ScaleMotion::Still { n_origin } else { [0.0, 0.0] };
+                let n_r_origin = match (scale_motion, still_origin) {
+                    (ScaleMotion::Still, _) => n_origin,
+                    (ScaleMotion::Moving, Some(so)) if tk > 1e-4 => {
+                        let sx = so[0] + (geom.number_right_x - nw) * raster;
+                        let sy = so[1] + (baseline_y - origin[1]) * (raster / tk) - n_base * raster;
+                        if (raster - 1.0).abs() <= 1e-5 { [sx.round(), sy.round()] } else { [sx, sy] }
+                    }
+                    _ => [0.0, 0.0],
+                };
                 glyph_scratch.clear();
                 text_sys.set_glyph_inks(num_color, &[]);
                 text_sys.set_glide(glide);
@@ -278,7 +287,15 @@ pub(in crate::runtime) fn emit_block_decorations(
                     let mx = origin[0] + (indent_px - (5.0 * s).round() - mw) * tk;
                     let my = baseline_y - m_base * tk;
                     let m_origin = if tk == 1.0 { [mx.round(), my.round()] } else { [mx, my] };
-                    let m_r_origin = if scale_motion == ScaleMotion::Still { m_origin } else { [0.0, 0.0] };
+                    let m_r_origin = match (scale_motion, still_origin) {
+                        (ScaleMotion::Still, _) => m_origin,
+                        (ScaleMotion::Moving, Some(so)) if tk > 1e-4 => {
+                            let sx = so[0] + (indent_px - (5.0 * s).round() - mw) * raster;
+                            let sy = so[1] + (baseline_y - origin[1]) * (raster / tk) - m_base * raster;
+                            if (raster - 1.0).abs() <= 1e-5 { [sx.round(), sy.round()] } else { [sx, sy] }
+                        }
+                        _ => [0.0, 0.0],
+                    };
                     glyph_scratch.clear();
                     text_sys.set_glyph_inks(marker_color, &[]);
                     text_sys.set_glide(glide);

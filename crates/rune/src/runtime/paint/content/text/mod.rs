@@ -34,6 +34,7 @@ pub(super) struct TextLeaf {
     pub(super) y1: f32,
     pub(super) origin: [f32; 2],
     pub(super) rest_origin: [f32; 2],
+    pub(super) still_origin: Option<[f32; 2]>,
     pub(super) glide: [f32; 2],
     pub(super) off: [f32; 2],
     pub(super) clip: [f32; 4],
@@ -64,7 +65,7 @@ impl RuntimeCore {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
             r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
-            cover, scale_motion, rest, gliding, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
+            cover, scale_motion, rest, still_r, moving_to_one, gliding, pos_gliding, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
         let (node_id, color, tk, raster, zk, zr) = {
@@ -94,7 +95,7 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
         let direct = self.text.emit() == crate::text::outline::Emit::Outline;
-        let (ins, x0, x1, y0, y1, mut origin, glide, off) = {
+        let (ins, x0, x1, y0, y1, mut origin, mut still_origin, glide, off) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else {
                 self.text.set_emit(crate::text::outline::Emit::Atlas);
@@ -102,7 +103,7 @@ impl RuntimeCore {
             };
             let flow = laid.view();
             let ins = n.inset.map(|v| v * zk * s);
-            let zr = if cover.is_none() && (sc - 1.0).abs() <= 1e-5 && n.input.is_none() {
+            let zr = if cover.is_none() && n.input.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
                 [zr[0] + exact_off[0], zr[1] + exact_off[1], zr[2] + exact_off[0], zr[3] + exact_off[1]]
             } else {
                 zr
@@ -113,12 +114,21 @@ impl RuntimeCore {
                 text_x(spec, x0, x1, text_width(flow.full_width() * tk), flow.flow()),
                 text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
             ];
+            let still_origin = still_r.map(|sr| {
+                let sins = n.inset.map(|v| v * raster * s);
+                let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
+                let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
+                [
+                    text_x(spec, sx0, sx1, text_width(flow.full_width() * raster), flow.flow()),
+                    text_y(spec, sy0, sy1, text_height(spec, flow, s) * raster),
+                ]
+            });
             let (glide, off) = if gliding && cover.is_none() && scale_motion == ScaleMotion::Still {
                 ([pixel_snap::text_glide(r[0]), pixel_snap::text_glide(r[1])], [r[0] - r[0].round(), r[1] - r[1].round()])
             } else {
                 ([0.0; 2], [0.0; 2])
             };
-            (ins, x0, x1, y0, y1, origin, glide, off)
+            (ins, x0, x1, y0, y1, origin, still_origin, glide, off)
         };
         let (mut clip, mut shown, mut shown_x, mut text_fades) = (outer_clip, outer_shown, outer_shown_x, false);
         let single_scroll = {
@@ -126,14 +136,17 @@ impl RuntimeCore {
             if let (Some(spec), Some(laid), Some(inp)) = (&n.text, &n.text_layout, n.input.as_ref().filter(|inp| inp.single_line))
                 && let Some(layout) = laid.single()
             {
-                let scroll = single_line_scroll(&mut self.edit.input_scroll, &n.path, inp, &spec.content, layout, s, (x1 - x0) / tk.max(1e-4)) * tk;
-                Some((scroll, layout.full_width() * tk > x1 - x0))
+                let raw_scroll = single_line_scroll(&mut self.edit.input_scroll, &n.path, inp, &spec.content, layout, s, (x1 - x0) / tk.max(1e-4));
+                Some((raw_scroll, layout.full_width() * tk > x1 - x0))
             } else {
                 None
             }
         };
-        if let Some((scroll, overflows)) = single_scroll {
-            origin[0] -= scroll;
+        if let Some((raw_scroll, overflows)) = single_scroll {
+            origin[0] -= raw_scroll * tk;
+            if let Some(so) = &mut still_origin {
+                so[0] -= raw_scroll * raster;
+            }
             if overflows {
                 clip = [clip[0].max(x0), clip[1], clip[2].min(x1), clip[3]];
                 if clip[2] <= clip[0] || clip[3] <= clip[1] {
@@ -159,10 +172,10 @@ impl RuntimeCore {
             text_fades = self.tree.nodes[i].text.as_ref().is_some_and(|sp| sp.truncate_fade) && overflows;
         }
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
-        let resting_image = snaps && cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && (tk - 1.0).abs() < 1e-5;
+        let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
         let mut leaf = TextLeaf {
             i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, resting_image, place_masks, direct,
-            ins, x0, x1, y0, y1, origin, rest_origin, glide, off, clip, fade, shown, shown_x, text_fades,
+            ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades,
             input_caret, caret: None, selected_ink: None, rows: 0.0..0.0, inline_image_wake: None,
         };
         self.paint_block_and_line_fills(&leaf);
@@ -218,7 +231,11 @@ impl RuntimeCore {
             self.text.set_glyph_inks(color, spans);
             let origin = [rest_origin[0], rest_origin[1] + piece.y * tk];
             self.text.set_glide(glide);
-            let r_origin = if scale_motion == ScaleMotion::Still { origin } else { [0.0, 0.0] };
+            let r_origin = match (scale_motion, leaf.still_origin) {
+                (ScaleMotion::Still, _) => origin,
+                (ScaleMotion::Moving, Some(so)) => [so[0], so[1] + piece.y * raster],
+                _ => [0.0, 0.0],
+            };
             let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
             let mut copied = false;
             let mut quads = None;

@@ -37,7 +37,10 @@ impl RuntimeCore {
             cover,
             scale_motion,
             rest,
+            still_exact,
+            moving_to_one,
             gliding,
+            pos_gliding,
             ..
         } = *b;
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
@@ -104,12 +107,35 @@ impl RuntimeCore {
         // the sub-pixel path below.
         let resting = snaps && cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && turn == 0.0 && !rotating && (sc - 1.0).abs() < 1e-5;
         let exact = w_exact.min(h_exact);
+        // A monochrome icon inside a transient scale animation settling to 1.0 rasterizes at its
+        // resting `(canvas, rest_side)` and eases continuously onto `icon_on_grid` so neither
+        // `|sc - 1| <= 1e-5` nor `ScaleMotion::Moving -> Still` shifts or re-rasterizes it.
+        let settling_mono = (snaps && cover.is_none() && moving_to_one && !pos_gliding && turn == 0.0 && !rotating)
+            .then_some(still_exact)
+            .flatten()
+            .and_then(|se| {
+                let (sw, sh) = ((se[2] - se[0]).max(0.0), (se[3] - se[1]).max(0.0));
+                let side = sw.min(sh);
+                (side > 1e-4).then(|| {
+                    let canvas = (side - 1.0 / 64.0).ceil().max(1.0) as u32;
+                    let rest_at = [icon_on_grid(se[0], sw, side, rigid[0]), icon_on_grid(se[1], sh, side, rigid[1])];
+                    let dx = rest_at[0] - (se[0] + (sw - side) * 0.5);
+                    let dy = rest_at[1] - (se[1] + (sh - side) * 0.5);
+                    let at = [
+                        r_exact[0] + (w_exact - exact) * 0.5 + dx * sc,
+                        r_exact[1] + (h_exact - exact) * 0.5 + dy * sc,
+                    ];
+                    (canvas, side, at, canvas as f32 * sc)
+                })
+            });
         let kind = self.text.icon_kind(ic);
         if kind == crate::text::IconKind::AnimatedMono && (!self.reduced_motion || !icon_playback.is_auto()) && drawn > 1e-4 {
             let (canvas, scale_side, at, draw_side) = if resting && exact > 1e-4 {
                 let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
                 let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1])];
                 (canvas, exact, at, canvas as f32)
+            } else if let Some(sm) = settling_mono {
+                sm
             } else {
                 (px, px as f32, pos, drawn)
             };
@@ -137,6 +163,10 @@ impl RuntimeCore {
             let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1])];
             if let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, exact), at, facing, stroke_scale) {
                 self.push_icon(icon_inst(&q, at, canvas as f32, 0.0, premul(color, o, srgb), clip, fade));
+            }
+        } else if let Some((canvas, side, at, draw_side)) = settling_mono && kind != crate::text::IconKind::Color {
+            if let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, side), at, facing, stroke_scale) {
+                self.push_icon(icon_inst(&q, at, draw_side, 0.0, premul(color, o, srgb), clip, fade));
             }
         // An icon that paints its own colours draws as its image (or its silhouette in
         // `color`, `El::icon_one_color`), upright, faded only by the

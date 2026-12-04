@@ -293,6 +293,288 @@ fn a_press_scale_release_does_not_flash_text_on_the_settle_frame() {
     assert!(!findings.iter().any(|f| f.element.ends_with("(pixels)")), "unexpected pixel findings: {findings:#?}");
 }
 
+#[test]
+fn a_scale_anchor_popover_open_never_jitters_text_across_settle() {
+    // An anchored popover opening with `Transition::scale_anchor(0.96, (0.0, 1.0))` grows smoothly
+    // up and right from its bottom-left anchor to scale 1.0. Previously:
+    // 1. Over the last pixel of scale (`|sc - 1| > 1e-5`, `l.near` ramping 0 -> 1), pixel
+    //    snapping pulled `r` toward the grid while `exact_off` stayed zero, reversing the text's
+    //    direction and then snapping back when `|sc - 1| <= 1e-5` enabled `exact_off`.
+    // 2. While `presence` stayed animating after `|sc - 1| <= 1e-5`, `ScaleMotion::Moving` kept
+    //    `r_origin = [0, 0]` (rounding baselines and glyph phases relative to 0 rather than the
+    //    resting origin), jumping up to ±1 px when `ScaleMotion::Still` switched `r_origin` back.
+    use crate::render::KIND_GLYPH;
+    use crate::{SpringPair, TextStyle, Transition, Vec2, row, text};
+
+    fn popover_view(open: &bool, _: &mut Cx<bool>) -> El {
+        let ui = TextStyle::new(13.0, 400.0).lh(16.0);
+        let ui_med = TextStyle::new(13.0, 500.0).lh(16.0);
+        let elapsed = TextStyle::new(11.0, 440.0).lh(16.0);
+        let chip = row().key("chip").absolute(40.4, 240.6).h(32.0).px(10.0).center_y()
+            .radius(8.0).fill(oklch(0.24, 0.01, 260.0))
+            .child(text("2 subagents").font(ui).color(Color::WHITE));
+        let mut root = col().w_full().h_full().fill(oklch(0.14, 0.01, 260.0)).child(chip);
+        if *open {
+            let panel = col().key("panel").above("chip", 8.0).w(360.0).padding(4.0).radius(10.0)
+                .fill(oklch(0.20, 0.01, 260.0))
+                .transition(
+                    Transition::asymmetric(
+                        Transition::scale_anchor(0.96, Vec2::new(0.0, 1.0)),
+                        Transition::identity(),
+                    )
+                    .springs(SpringPair::new(Spring::new(0.12, 0.0), Spring::NONE)),
+                )
+                .child(
+                    row().key("r0").w_full().h(28.0).px(4.0).gap(6.0).center_y().hover(oklch(0.26, 0.01, 260.0))
+                        .child(text("General").font(ui_med).color(Color::WHITE).w(51.34))
+                        .child(text("Opus 5.5 High: red-team release").font(ui).color(oklch(0.75, 0.01, 260.0)).truncate_fade().grow(1.0).shrink().min_w(0.0))
+                        .child(row().w(52.3).justify_end().center_y().child(text("12m 22s").font(elapsed).color(oklch(0.70, 0.01, 260.0)))),
+                )
+                .child(
+                    row().key("r1").w_full().h(28.0).px(4.0).gap(6.0).center_y().hover(oklch(0.26, 0.01, 260.0))
+                        .child(text("Explore").font(ui_med).color(Color::WHITE).w(51.34))
+                        .child(text("Find every caller of reconnect()").font(ui).color(oklch(0.75, 0.01, 260.0)).truncate_fade().grow(1.0).shrink().min_w(0.0))
+                        .child(row().w(52.3).justify_end().center_y().child(text("9m 55s").font(elapsed).color(oklch(0.70, 0.01, 260.0)))),
+                );
+            root = root.child(panel);
+        }
+        root
+    }
+
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        let mut rt = Runtime::new(false, popover_view, (460.0, 320.0), Env::new(true, scale));
+        rt.set_srgb_blend(true);
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.1);
+        run.step();
+        // Record the baseline chip glyphs so we track only the popover's glyphs.
+        let chip_glyphs = run.rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        run.act("open", |rt| rt.update(|open, tx| { tx.color_motion(Spring::NONE); *open = true; }));
+
+        let mut traces: Vec<(f32, bool, Vec<[f32; 2]>)> = Vec::new();
+        let mut saw_near_one_moving = false;
+        let mut saw_still = false;
+        for _ in 0..30 {
+            run.step();
+            let panel = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("panel")).unwrap();
+            if (panel.scale - 1.0).abs() <= 1e-5 && panel.moving {
+                saw_near_one_moving = true;
+            }
+            if !panel.moving {
+                saw_still = true;
+            }
+            let glyphs: Vec<[f32; 2]> = run.rt.instances.iter()
+                .filter(|i| i.params[1] == KIND_GLYPH)
+                .skip(chip_glyphs)
+                .map(|i| [i.rect[0], i.rect[1]])
+                .collect();
+            assert!(!glyphs.is_empty(), "scale={scale}: popover must draw glyphs");
+            traces.push((panel.scale, panel.moving, glyphs));
+        }
+        assert!(saw_near_one_moving && saw_still, "scale={scale}: must exercise both |sc-1|<=1e-5 moving and settled frames");
+
+        let rest = &traces.last().unwrap().2;
+        for (fi, (sc, moving, gs)) in traces.iter().enumerate() {
+            assert_eq!(gs.len(), rest.len(), "scale={scale} f={fi}: glyph count changed");
+            // Monotonic growth from bottom-left (0.0, 1.0): x never moves left, y never moves down.
+            if fi > 0 {
+                let prev = &traces[fi - 1].2;
+                for (gi, (&cur, &p)) in gs.iter().zip(prev.iter()).enumerate() {
+                    assert!(
+                        cur[0] >= p[0] - 0.02,
+                        "scale={scale} f={fi} glyph={gi} (sc={sc}, moving={moving}) reversed left: {} -> {}",
+                        p[0], cur[0],
+                    );
+                    assert!(
+                        cur[1] <= p[1] + 0.02,
+                        "scale={scale} f={fi} glyph={gi} (sc={sc}, moving={moving}) reversed down: {} -> {}",
+                        p[1], cur[1],
+                    );
+                }
+            }
+            // Once within 1e-5 of scale 1.0 (both while `presence` is still animating and after
+            // `ScaleMotion::Still`), every glyph must sit on its exact resting position (< 0.02 px);
+            // within 1e-4, only the continuous geometric scale offset `width * |1 - sc|` may remain.
+            if (sc - 1.0).abs() < 1e-4 {
+                let tol = if (sc - 1.0).abs() <= 1e-5 { 0.02 } else { 0.02 + 400.0 * scale * (1.0 - sc).abs() };
+                for (gi, (&cur, &r)) in gs.iter().zip(rest.iter()).enumerate() {
+                    assert!(
+                        (cur[0] - r[0]).abs() < tol && (cur[1] - r[1]).abs() < tol,
+                        "scale={scale} f={fi} glyph={gi} (sc={sc}, moving={moving}) jumped near settle (tol={tol}): cur={cur:?} rest={r:?}",
+                    );
+                }
+            }
+        }
+        let findings = run.finish();
+        assert!(!findings.iter().any(|f| f.element.ends_with("(pixels)")), "scale={scale}: unexpected pixel findings: {findings:#?}");
+    }
+}
+
+#[test]
+fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_locked() {
+    use crate::render::{KIND_GLYPH, KIND_RECT};
+    use crate::{Align, ScrollSpec, SpringPair, TextStyle, Transition, Vec2, row, text};
+
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let style = TextStyle::new(13.0, 500.0).lh(15.0);
+        let mut root = col().w_full().h_full().fill(oklch(0.14, 0.01, 260.0));
+        if *open {
+            root = root.child(
+                row().key("card").absolute(60.4, 80.5).size(120.0, 34.0).center().radius(8.0)
+                    .fill(oklch(0.24, 0.01, 260.0))
+                    .transition(
+                        Transition::scale_anchor(0.96, Vec2::new(0.5, 1.0))
+                            .springs(SpringPair::new(Spring::new(0.12, 0.0), Spring::NONE)),
+                    )
+                    .child(text("Centered").key("centered-label").font(style).align(Align::Center).color(Color::WHITE)),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(false, view, (260.0, 220.0), Env::new(true, 1.5));
+    rt.set_srgb_blend(true);
+    let mut run = Run::new(rt, 60.0);
+    run.idle(0.1);
+    run.step();
+    run.act("open", |rt| rt.update(|open, tx| { tx.color_motion(Spring::NONE); *open = true; }));
+
+    let mut card_pos = Vec::new();
+    for _ in 0..30 {
+        run.step();
+        let card = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
+        let g = run.rt.instances.iter()
+            .find(|i| i.params[1] == KIND_GLYPH)
+            .expect("centered label draws glyphs");
+        card_pos.push((card.scale, card.moving, [g.rect[0], g.rect[1]]));
+    }
+    let rest_p = card_pos.last().unwrap().2;
+    for &(sc, moving, p) in card_pos.iter().filter(|&&(sc, _, _)| (sc - 1.0).abs() <= 1e-5) {
+        assert!(
+            (p[0] - rest_p[0]).abs() < 0.02 && (p[1] - rest_p[1]).abs() < 0.02,
+            "centered label jumped near settle (sc={sc}, moving={moving}): {p:?} vs rest {rest_p:?}",
+        );
+    }
+    let findings = run.finish();
+    assert!(!findings.iter().any(|f| f.element.ends_with("(pixels)")), "unexpected pixel findings: {findings:#?}");
+
+    // Static El::scale(1.5) with a scrolled list keeps glyph-to-row offset constant.
+    fn scaled_scroll(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(13.0, 400.0).lh(16.0);
+        let mut list = col().w_full();
+        for k in 0..20 {
+            list = list.child(
+                row().key(format!("r{k}")).w_full().h(28.0).px(8.0).center_y().fill(oklch(0.22, 0.01, 260.0))
+                    .child(text(format!("Row {k}")).font(style).color(Color::WHITE)),
+            );
+        }
+        col().w_full().h_full().fill(oklch(0.14, 0.01, 260.0)).child(
+            col().key("zoomed").absolute(20.0, 20.0).size(180.0, 140.0).scale(1.5)
+                .child(col().key("sc").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list)),
+        )
+    }
+
+    let mut rt = Runtime::new((), scaled_scroll, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut offsets = Vec::new();
+    for step in 0..8 {
+        rt.wheel(100.0, 100.0, -3.7);
+        rt.frame((step + 1) as f64 * (1.0 / 60.0));
+        let row_y = rt.instances.iter()
+            .find(|i| i.params[1] == KIND_RECT && i.rect[2] > 100.0 && i.rect[3] > 35.0 && i.rect[3] < 50.0 && i.rect[1] > 40.0)
+            .expect("visible scaled row rect")
+            .rect[1];
+        let glyph_y = rt.instances.iter()
+            .find(|i| i.params[1] == KIND_GLYPH && i.rect[1] >= row_y && i.rect[1] < row_y + 42.0)
+            .expect("visible scaled row glyph")
+            .rect[1];
+        offsets.push(glyph_y - row_y);
+    }
+    let min = offsets.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = offsets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(max - min <= 1.01, "static scaled scroll drifted glyph against row: {offsets:?}");
+
+    // Dropdown popover with monochrome icons, checkmarks, dividers, shapes and text labels
+    // (like Settings > Preferences) must keep every icon, shape and glyph locked across settle.
+    static MENU_ICON: crate::Icon = crate::Icon { name: "menu-item", view: 16.0, body: r#"<path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-width="1.5"/>"# };
+    static CHECK_ICON: crate::Icon = crate::Icon { name: "menu-check", view: 16.0, body: r#"<path d="M3 8l3 3 7-7" stroke="currentColor" stroke-width="1.5" fill="none"/>"# };
+    fn menu_view(open: &bool, _: &mut Cx<bool>) -> El {
+        let ui = TextStyle::new(13.0, 500.0).lh(16.0);
+        let trigger = row().key("trigger").absolute(140.3, 20.6).size(110.0, 28.0).center_y().px(10.0)
+            .fill(oklch(0.22, 0.01, 260.0)).child(text("Preferences").font(ui).color(Color::WHITE));
+        let mut root = col().w_full().h_full().fill(oklch(0.14, 0.01, 260.0)).child(trigger);
+        if *open {
+            let mut menu = col().key("menu").anchored("trigger", crate::Side::Bottom, Align::End, 6.0).w(200.0).padding(4.0).radius(10.0)
+                .fill(oklch(0.20, 0.01, 260.0))
+                .transition(
+                    Transition::asymmetric(
+                        Transition::scale_anchor(0.96, Vec2::new(1.0, 0.0)),
+                        Transition::identity(),
+                    )
+                    .springs(SpringPair::new(Spring::new(0.12, 0.0), Spring::NONE)),
+                );
+            for (k, name) in ["Preferences", "Appearance", "Notifications", "Providers", "Models"].iter().enumerate() {
+                if k == 3 {
+                    menu = menu.child(el().w_full().h(1.0).hairline().fill(oklch(0.35, 0.01, 260.0)));
+                }
+                let mut r = row().key(format!("m{k}")).w_full().h(28.0).px(8.0).gap(8.0).center_y()
+                    .hover(oklch(0.26, 0.01, 260.0))
+                    .child(crate::icon(&MENU_ICON, 15.0).color(Color::WHITE))
+                    .child(text(*name).font(ui).color(Color::WHITE).grow(1.0));
+                if k == 0 {
+                    r = r.child(crate::icon(&CHECK_ICON, 14.0).color(Color::WHITE));
+                }
+                menu = menu.child(r);
+            }
+            root = root.child(menu);
+        }
+        root
+    }
+    for scale in [1.0f32, 1.5, 2.0] {
+        let mut rt = Runtime::new(false, menu_view, (300.0, 260.0), Env::new(true, scale));
+        rt.set_srgb_blend(true);
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.1);
+        run.step();
+        let base_glyphs = run.rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        run.act("open menu", |rt| rt.update(|open, tx| { tx.color_motion(Spring::NONE); *open = true; }));
+        let mut frames = Vec::new();
+        for _ in 0..30 {
+            run.step();
+            let menu = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("menu")).unwrap();
+            let items: Vec<[f32; 4]> = run.rt.instances.iter()
+                .filter(|i| i.params[1] == KIND_GLYPH)
+                .skip(base_glyphs)
+                .map(|i| i.rect)
+                .collect();
+            frames.push((menu.scale, menu.moving, items));
+        }
+        let rest = &frames.last().unwrap().2;
+        for (fi, (sc, moving, items)) in frames.iter().enumerate() {
+            assert_eq!(items.len(), rest.len(), "scale={scale} f={fi}: icon/glyph count changed");
+            if fi > 0 {
+                let prev = &frames[fi - 1].2;
+                for (ii, (&cur, &p)) in items.iter().zip(prev.iter()).enumerate() {
+                    // Growing down and left from top-right anchor (1.0, 0.0): x never reverses right, y never reverses up.
+                    assert!(cur[0] <= p[0] + 0.05, "scale={scale} f={fi} item={ii} reversed right: {} -> {}", p[0], cur[0]);
+                    assert!(cur[1] >= p[1] - 0.05, "scale={scale} f={fi} item={ii} reversed up: {} -> {}", p[1], cur[1]);
+                }
+            }
+            if (sc - 1.0).abs() <= 1e-5 {
+                for (ii, (&cur, &r)) in items.iter().zip(rest.iter()).enumerate() {
+                    assert!(
+                        (cur[0] - r[0]).abs() < 0.02 && (cur[1] - r[1]).abs() < 0.02
+                            && (cur[2] - r[2]).abs() < 0.02 && (cur[3] - r[3]).abs() < 0.02,
+                        "scale={scale} f={fi} item={ii} (sc={sc}, moving={moving}) jumped at settle: cur={cur:?} rest={r:?}",
+                    );
+                }
+            }
+        }
+        let findings = run.finish();
+        assert!(!findings.iter().any(|f| f.element.ends_with("(pixels)")), "scale={scale}: menu pixel findings: {findings:#?}");
+    }
+}
+
 impl Run<S> {
     fn play_and_check(&mut self) -> Vec<Finding> {
         self.play(1.0);

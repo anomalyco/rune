@@ -192,6 +192,12 @@ pub(in crate::runtime) struct Parent {
 }
 
 impl Parent {
+    /// Resting exact and snapped edges for child centre-snapping.
+    #[inline]
+    pub(in crate::runtime) fn rest(&self) -> Rest {
+        self.rest
+    }
+
     /// How far its exact resting top-left sits from where it rests snapped (device px), `rigid`
     /// as it was snapped with: where a text inside lays out from, at rest and through a glide alike.
     pub(in crate::runtime) fn exact_off(&self, rigid: [f32; 2]) -> [f32; 2] {
@@ -451,23 +457,27 @@ impl Glides {
         let weight = if layer == 0 { ((1.0 - far(r, unscaled)) / (1.0 - 1.0 / 16.0)).clamp(0.0, 1.0) } else { l.near };
         let mut out = r;
         let plain = layer == 0 && weight >= 1.0;
-        let parent = parent.filter(|_| plain);
+        // Once a scaled layer enters the last pixel of scale toward 1.0 (`weight > 0`), blend
+        // every box toward its exact parent-centred resting grid and hold it there once
+        // `weight >= 1.0` so neither `l.to` nor the `|sc - 1| <= 1e-5` handoff jumps children.
+        let near_unscaled = weight > 0.0;
+        let parent = parent.filter(|_| plain || near_unscaled);
         let mut rest = None;
-        if weight > 0.0 && l.to < 1.0 {
+        if weight > 0.0 {
             let (snapped, at) = match motion {
                 None => self.at_rest(id, unscaled, rigid, parent),
-                Some(m) if l.to == 0.0 => {
+                Some(m) if l.to == 0.0 || weight >= 1.0 => {
                     let (out, at) = self.glide(id, m, unscaled, snap_ctx, parent);
                     (out, Some(at))
                 }
                 Some(m) => (snap(unscaled, m.by, rigid, None, |_, c| c).0, None),
             };
-            rest = at.filter(|_| plain);
+            rest = at.filter(|_| plain || near_unscaled);
             for k in 0..4 {
-                out[k] += (snapped[k] - r[k]) * weight * (1.0 - l.to);
+                out[k] += (snapped[k] - r[k]) * weight;
             }
         }
-        if layer == 0 {
+        if layer == 0 || weight >= 1.0 {
             return (out, rest);
         }
         // Translations inside the layer are scaled with it.
@@ -497,15 +507,16 @@ impl Glides {
             // Moving: where holding still would take it, to know if it has anywhere to go.
             _ => snap(r, [0.0; 4], rigid, None, |_, c| c).0,
         };
-        if l.to == 1.0 {
+        if l.to == 1.0 && weight == 0.0 {
             return (at, None);
         }
+        let to_w = l.to * (1.0 - weight);
         for k in 0..4 {
-            out[k] += (at[k] - r[k]) * l.to;
-            left = left.max((at[k] - r[k]).abs() * (1.0 - l.to));
+            out[k] += (at[k] - r[k]) * to_w;
+            left = left.max((at[k] - r[k]).abs() * (1.0 - l.to) * (1.0 - weight));
         }
         self.easing |= left > 1.0 / 128.0;
-        (out, None)
+        (out, rest)
     }
 
     fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], snap_ctx: RigidSnap, parent: Option<Parent>) -> ([f32; 4], Parent) {

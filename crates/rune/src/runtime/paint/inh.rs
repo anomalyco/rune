@@ -183,6 +183,8 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) held: (f32, [f32; 2], [f32; 2]),
     /// Composed resting target scale when a `P_SCALE` track drives this subtree (no live scale).
     pub(in crate::runtime) scale_target: f32,
+    /// True while every active scale animation on this subtree settles back to scale `1.0`.
+    pub(in crate::runtime) scale_lands_at_one: bool,
     /// Accumulated `(current - target)` residual of any animating `El::press_offset` here or above.
     pub(in crate::runtime) press_off_by: [f32; 2],
     /// Paint containments' origins alone (overlays start it again at zero).
@@ -225,6 +227,7 @@ impl InhCold {
         still: (1.0, [0.0; 2], [0.0; 2]),
         held: (1.0, [0.0; 2], [0.0; 2]),
         scale_target: 1.0,
+        scale_lands_at_one: true,
         press_off_by: [0.0; 2],
         snap_steady: [0.0; 2],
         snap_contain: [0.0; 2],
@@ -321,7 +324,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin] {
             hash_f32s(&mut h, &a);
         }
-        h.write_u8(u8::from(c.group_hidden));
+        h.write_u8(u8::from(c.group_hidden) | (u8::from(c.scale_lands_at_one) << 1));
         hash_f32s(&mut h, &c.anchor);
         hash_f32s(&mut h, &c.anchor_to);
         hash_f32s(&mut h, &c.cover);

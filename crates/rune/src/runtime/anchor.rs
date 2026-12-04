@@ -682,6 +682,7 @@ impl RuntimeCore {
             pcold.held = (1.0, [0.0; 2], [0.0; 2]);
             pinh.set_held_moving(false);
             pcold.scale_target = 1.0;
+            pcold.scale_lands_at_one = true;
             pinh.set_scale_tracked(false);
             return;
         }
@@ -694,6 +695,7 @@ impl RuntimeCore {
         pcold.held = if pinh.scale_motion != ScaleMotion::Moving { (k, pivot, pivot) } else { (1.0, [0.0; 2], [0.0; 2]) };
         pinh.set_held_moving(pinh.scale_motion == ScaleMotion::Moving);
         pcold.scale_target = k;
+        pcold.scale_lands_at_one = false;
         pinh.set_scale_tracked(false);
     }
 }

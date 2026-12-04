@@ -397,6 +397,7 @@ impl crate::runtime::tracks::MotionState {
         pcold.cover = [0.0; 2];
         pcold.outer = None;
         pcold.scale_target = scale;
+        pcold.scale_lands_at_one = (scale - 1.0).abs() <= 1e-5;
         pcold.press_off_by = [0.0; 2];
         pcold.snap_layer = 0;
         pcold.snap_parent = None;
@@ -568,4 +569,37 @@ impl crate::runtime::tracks::MotionState {
             }
         }
     }
+}
+
+/// Whether this node's composed resting scale lands at `1.0` (excluding looping/settling scales
+/// and exiting presence scales), so transient `ScaleMotion::Moving` animations settling to `1.0`
+/// can hold resting grid alignment without jumping on `|sc - 1| <= 1e-5` or `Moving -> Still`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn own_scale_lands_at_one(
+    store: &rune_motion::AnimationStore,
+    id: NodeId,
+    phase: rune_motion::Phase,
+    own_loop_scaling: bool,
+    scale_settling: bool,
+    press_scale_anim: bool,
+    press_k: f32,
+    static_target: f32,
+    loop_scale: Option<f32>,
+    presence_scales: bool,
+    prop_scale_anim: bool,
+    presented_scale: f32,
+) -> bool {
+    if own_loop_scaling || scale_settling || (presence_scales && matches!(phase, rune_motion::Phase::Exiting { .. })) {
+        return false;
+    }
+    let press_end = if press_scale_anim { store.target(id, P_PRESS_SCALE).unwrap_or(press_k) } else { press_k };
+    let prop_end = if prop_scale_anim {
+        store.target(id, prop::SCALE).unwrap_or(presented_scale)
+    } else if presence_scales {
+        store.target(id, prop::SCALE).unwrap_or(1.0)
+    } else {
+        presented_scale
+    };
+    let rest_k = static_target * press_end * prop_end * loop_scale.unwrap_or(1.0);
+    (rest_k - 1.0).abs() <= 1e-5
 }
