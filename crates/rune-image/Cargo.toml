@@ -12,7 +12,7 @@ default = ["png", "svg"]
 # PNG and ICNS bytes to the browser's `createImageBitmap` decoder (which applies ICC colour
 # conversion natively) and omits `image`, `png`, `fdeflate`/`flate2`/`miniz_oxide` and `moxcms`.
 # No effect on native targets, which always link the Rust raster decoders and ICC conversion.
-png = ["dep:image", "dep:moxcms"]
+png = ["dep:image", "dep:moxcms", "dep:png"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes),
 # and scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
 svg = ["dep:resvg"]
@@ -35,7 +35,9 @@ rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "
 yuv = { version = "0.8", optional = true }
 # Native raster decoders and embedded ICC conversion; always linked on native targets.
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+jpeg-decoder = { workspace = true }
 moxcms = { workspace = true }
+png = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }
@@ -53,6 +55,7 @@ js-sys = { workspace = true }
 # through the browser's `createImageBitmap` instead.
 image = { workspace = true, features = ["png"], optional = true }
 moxcms = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 

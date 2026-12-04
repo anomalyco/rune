@@ -272,3 +272,57 @@ test('decodeImage still path continues to decode via createImageBitmap', async (
         assert.equal(bitmapClosed, 1);
     });
 });
+
+test('decodeImage passes resizeWidth/resizeHeight to createImageBitmap when provided and falls back to canvas scaling for maxSourceSide', async () => {
+    const { FakeOffscreenCanvas, drawCalls } = makeFakeCanvasEnv();
+    const seenOpts = [];
+    let closed = 0;
+
+    // 1. Direct createImageBitmap resize path (resizeWidth/resizeHeight provided).
+    await withGlobals({
+        OffscreenCanvas: FakeOffscreenCanvas,
+        createImageBitmap: async (_blob, opts) => {
+            seenOpts.push(opts);
+            return {
+                width: opts.resizeWidth,
+                height: opts.resizeHeight,
+                rgba: new Uint8Array(opts.resizeWidth * opts.resizeHeight * 4).fill(99),
+                tag: 'resized',
+                close() { closed += 1; },
+            };
+        },
+    }, async () => {
+        const [w, h, out] = await decodeImage(new Uint8Array([1, 2, 3]), 'image/jpeg', 8192, 16384, 1600, 4, 2);
+        assert.equal(w, 4);
+        assert.equal(h, 2);
+        assert.equal(out.length, 4 * 2 * 4);
+        assert.equal(seenOpts[0].resizeWidth, 4);
+        assert.equal(seenOpts[0].resizeHeight, 2);
+        assert.equal(seenOpts[0].resizeQuality, 'high');
+        assert.equal(closed, 1);
+    });
+
+    // 2. Fallback path (no resizeWidth/resizeHeight, source > maxSide but <= maxSourceSide, scaled onto canvas).
+    await withGlobals({
+        OffscreenCanvas: FakeOffscreenCanvas,
+        createImageBitmap: async (_blob, opts) => {
+            seenOpts.push(opts);
+            return {
+                width: 10000,
+                height: 5000,
+                rgba: new Uint8Array(4 * 2 * 4).fill(77),
+                tag: 'fallback-scaled',
+                close() { closed += 1; },
+            };
+        },
+    }, async () => {
+        const [w, h] = await decodeImage(new Uint8Array([1, 2, 3]), 'image/avif', 8192, 16384, 4, 0, 0);
+        assert.equal(w, 4);
+        assert.equal(h, 2);
+        assert.equal(seenOpts[1].resizeWidth, undefined);
+        const lastDraw = drawCalls[drawCalls.length - 1];
+        assert.equal(lastDraw.w, 4);
+        assert.equal(lastDraw.h, 2);
+        assert.equal(closed, 2);
+    });
+});

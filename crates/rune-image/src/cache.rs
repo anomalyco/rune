@@ -211,6 +211,67 @@ impl ImageCache {
         self.request(*hash.finalize().as_bytes(), input)
     }
 
+    /// Like [`ImageCache::file`], but also downsamples raster files to fit `size_pt` points square
+    /// at `scale` device pixels per point (pass the window's `Env::scale`), keeping the aspect
+    /// ratio and decoding only the first frame of animations, before building mipmaps.
+    ///
+    /// Rasters whose longest side is already at or below the target device pixel size are never
+    /// upscaled. `.svg` and `.svgz` files (or SVG content) rasterize directly to the target pixel
+    /// size (up to 4096 px) while preserving [`Image::intrinsic_size`]. Handles are shared by path
+    /// and target pixel size `max_px = (size_pt * scale).ceil().clamp(1, 8192)`, so an edited file
+    /// needs a new handle once the old ones drop. On web the path is fetched relative to the page
+    /// like [`ImageCache::url`] and scaled to fit.
+    ///
+    /// Use [`ImageCache::file_scaled_with_limits`] to opt in to source dimensions over 8192 px a
+    /// side (via [`ImageLimits::with_max_source_side`] / [`ImageLimits::with_max_source_pixels`]).
+    pub fn file_scaled(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
+        let path = path.as_ref().to_path_buf();
+        let max_px = scaled_pixels(size_pt, scale);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-file-scaled\0");
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(&[0]);
+        hash.update(&max_px.to_le_bytes());
+        #[cfg(target_arch = "wasm32")]
+        let input = Input::UrlScaled(path.to_string_lossy().into_owned(), max_px, ImageLimits::new());
+        #[cfg(not(target_arch = "wasm32"))]
+        let input = Input::FileScaled(path, max_px, ImageLimits::new());
+        self.request(*hash.finalize().as_bytes(), input)
+    }
+
+    /// Like [`ImageCache::file_scaled`], but enforces caller-supplied per-load [`ImageLimits`]
+    /// before decoding the source file and downsampling to `size_pt` at `scale`.
+    ///
+    /// Pass [`ImageLimits::with_max_source_side`], [`ImageLimits::with_max_source_pixels`], or
+    /// [`ImageLimits::with_max_source_alloc`] to decode large trusted rasters (panoramas, 50–200 MP
+    /// photos, scans) directly into a bounded display-sized texture. Default limits share cache
+    /// entries with [`ImageCache::file_scaled`]; custom limits use distinct cache keys so a
+    /// rejected load never poisons a load with raised source limits.
+    pub fn file_scaled_with_limits(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        size_pt: f32,
+        scale: f32,
+        limits: ImageLimits,
+    ) -> Image {
+        if limits.is_default() {
+            return self.file_scaled(path, size_pt, scale);
+        }
+        let path = path.as_ref().to_path_buf();
+        let max_px = scaled_pixels(size_pt, scale);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-file-scaled-limited\0");
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(&[0]);
+        hash.update(&max_px.to_le_bytes());
+        hash_limits(&mut hash, limits);
+        #[cfg(target_arch = "wasm32")]
+        let input = Input::UrlScaled(path.to_string_lossy().into_owned(), max_px, limits);
+        #[cfg(not(target_arch = "wasm32"))]
+        let input = Input::FileScaled(path, max_px, limits);
+        self.request(*hash.finalize().as_bytes(), input)
+    }
+
     /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
     pub fn rgba(&self, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Image {
         let bytes = bytes.into();
@@ -389,8 +450,10 @@ impl ImageCache {
         entries.retain(|_, value| value.strong_count() > 0);
         let url: Option<Arc<str>> = match &input {
             Input::Url(url, _) => Some(url.as_str().into()),
+            #[cfg(target_arch = "wasm32")]
+            Input::UrlScaled(url, _, _) => Some(url.as_str().into()),
             #[cfg(not(target_arch = "wasm32"))]
-            Input::File(path, _) => Some(path.to_string_lossy().into()),
+            Input::File(path, _) | Input::FileScaled(path, _, _) => Some(path.to_string_lossy().into()),
             _ => None,
         };
         let image = Image::new(Arc::new(State { id, pixels: Pixels::from_url(url, srcset), decoded: OnceLock::new() }));
@@ -415,6 +478,12 @@ impl ImageCache {
                         Some(res) => res.map_err(DecodeFailure::from),
                         None => return,
                     },
+                    Input::UrlScaled(url, max_px, limits) => {
+                        match from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
+                    }
                     Input::Encoded(bytes) if browser_decodes(&bytes) => {
                         match decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),

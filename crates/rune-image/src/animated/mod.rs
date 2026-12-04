@@ -31,7 +31,7 @@ use super::{Decoded, ImageError, ImageLimits, Mip};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use super::{icc, scaled_dimensions};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-use crate::mips::{maybe_downsample_rgba, mip_chain};
+use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use stream::StreamMotion;
 
@@ -264,11 +264,13 @@ fn sniff(bytes: &[u8]) -> Option<Kind> {
 pub(super) type CodecFrames = image::Frames<'static>;
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-fn decoder_limits(budget: ImageLimits) -> image::Limits {
+fn decoder_limits(budget: ImageLimits, scaled: bool) -> image::Limits {
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(budget.max_side());
-    limits.max_image_height = Some(budget.max_side());
-    limits.max_alloc = Some(budget.max_alloc());
+    let side = if scaled { budget.max_source_side() } else { budget.max_side() };
+    let alloc = if scaled { budget.max_source_alloc() } else { budget.max_alloc() };
+    limits.max_image_width = Some(side);
+    limits.max_image_height = Some(side);
+    limits.max_alloc = Some(alloc);
     limits
 }
 
@@ -279,9 +281,10 @@ pub(super) fn open_frames(
     kind: Kind,
     bytes: Arc<[u8]>,
     limits: ImageLimits,
+    scaled: bool,
 ) -> Result<(CodecFrames, (u32, u32)), ImageError> {
     let error = |e: image::ImageError| ImageError(e.to_string());
-    let img_limits = decoder_limits(limits);
+    let img_limits = decoder_limits(limits, scaled);
     let cursor = Cursor::new(bytes);
     match kind {
         Kind::Gif => {
@@ -312,12 +315,14 @@ pub(super) fn decode_frame_mips(
     mut buffer: image::RgbaImage,
     transform: Option<&icc::Transform>,
     max_px: Option<u32>,
+    limits: ImageLimits,
 ) -> Result<Vec<Mip>, ImageError> {
     if let Some(transform) = transform {
         transform.apply_rgba(&mut buffer);
     }
     let (w, h) = (buffer.width(), buffer.height());
-    let (w, h, raw) = maybe_downsample_rgba(w, h, buffer.into_raw(), max_px)?;
+    let max_source_side = if max_px.is_some() { limits.max_source_side() } else { limits.max_side() };
+    let (w, h, raw) = maybe_downsample_rgba_with_max_source(w, h, buffer.into_raw(), max_px, max_source_side)?;
     Ok(mip_chain(w, h, &raw)?.mips)
 }
 
@@ -334,7 +339,7 @@ pub(super) fn decode_with_limits(
     if !alive() { return AnimatedDecode::Cancelled; }
     let Some(kind) = sniff(bytes) else { return AnimatedDecode::NotAnimated; };
     let error = |e: image::ImageError| ImageError(e.to_string());
-    let img_limits = decoder_limits(limits);
+    let img_limits = decoder_limits(limits, max_px.is_some());
     let cursor = Cursor::new(Arc::clone(bytes));
     // Each format's own loop count: a GIF's says how often it repeats after its first play, a
     // WebP's and an APNG's how often it plays (as browsers count them).
@@ -377,14 +382,25 @@ pub(super) fn decode_with_limits(
         }
     };
     let (w, h) = size;
-    if !limits.fits(w, h, 4) {
-        return AnimatedDecode::Done(Err(ImageError("animation is too large".into())));
-    }
-    let transform = icc_profile.as_deref().and_then(icc::Transform::to_srgb);
     let (out_w, out_h) = match max_px {
-        Some(m) => scaled_dimensions(w, h, m),
-        None => (w, h),
+        Some(m) => {
+            if !limits.source_fits_alloc(w, h, 4) {
+                return AnimatedDecode::Done(Err(ImageError("animation is too large".into())));
+            }
+            let (ow, oh) = scaled_dimensions(w, h, m);
+            if !limits.fits(ow, oh, 4) {
+                return AnimatedDecode::Done(Err(ImageError("animation is too large".into())));
+            }
+            (ow, oh)
+        }
+        None => {
+            if !limits.fits(w, h, 4) {
+                return AnimatedDecode::Done(Err(ImageError("animation is too large".into())));
+            }
+            (w, h)
+        }
     };
+    let transform = icc_profile.as_deref().and_then(icc::Transform::to_srgb);
     let per_frame = eager_frame_bytes(out_w, out_h);
     let cap = BUDGET.min(limits.max_alloc());
     let stream_threshold = limits.stream_animations_over().map(|t| t.min(cap));
@@ -407,7 +423,7 @@ pub(super) fn decode_with_limits(
             let first = match frames.next() {
                 Some(Ok(frame)) => {
                     if !alive() { return AnimatedDecode::Cancelled; }
-                    match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px) {
+                    match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px, limits) {
                         Ok(mips) => mips,
                         Err(e) => return AnimatedDecode::Done(Err(e)),
                     }
@@ -466,7 +482,7 @@ pub(super) fn decode_with_limits(
         let (numer, denom) = frame.delay().numer_denom_ms();
         let ms = f64::from(numer) / f64::from(denom.max(1));
         elapsed += scan::frame_duration_secs(ms);
-        match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px) {
+        match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px, limits) {
             Ok(mips) => chains.push(mips),
             Err(e) => return AnimatedDecode::Done(Err(e)),
         }

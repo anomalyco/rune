@@ -12,8 +12,10 @@ use crate::mips::maybe_downsample_rgba;
 use crate::mips::mip_chain;
 #[cfg(all(test, any(feature = "svg", target_arch = "wasm32")))]
 use crate::mips::mip_chain_with_intrinsic;
-#[cfg(any(target_arch = "wasm32", all(test, feature = "svg")))]
+#[cfg(all(test, feature = "svg"))]
 use crate::svg::svg_rgba_with_size;
+#[cfg(target_arch = "wasm32")]
+use crate::svg::svg_rgba_with_size_and_limits;
 #[cfg(test)]
 use super::MAX_SIDE;
 #[cfg(target_arch = "wasm32")]
@@ -28,7 +30,15 @@ extern "C" {
     /// Resolves to `[width, height, Uint8Array]`, straight sRGB RGBA the browser decoded from
     /// encoded image bytes (PNG, JPEG, GIF's first frame, WebP, BMP, ICO, AVIF, JPEG XL).
     #[wasm_bindgen(js_name = decodeImage)]
-    fn decode_image(bytes: &[u8], mime: &str, max_side: u32) -> js_sys::Promise;
+    fn decode_image(
+        bytes: &[u8],
+        mime: &str,
+        max_side: u32,
+        max_source_side: u32,
+        max_raster_px: u32,
+        resize_width: u32,
+        resize_height: u32,
+    ) -> js_sys::Promise;
     /// Resolves to `[session, frameCount, repetitionCount]` via WebCodecs `ImageDecoder`, or
     /// `null` when unavailable, unsupported, or single-frame.
     #[wasm_bindgen(js_name = openAnimatedDecoder)]
@@ -133,6 +143,7 @@ pub(super) async fn land_in_slices(
     fetched: Fetched,
     px: u32,
     max_raster_px: Option<u32>,
+    limits: ImageLimits,
     keep_going: impl Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     /// About a few milliseconds of mip work on a phone.
@@ -150,7 +161,7 @@ pub(super) async fn land_in_slices(
             (w, h, None, bytes)
         }
         Fetched::Svg(bytes) => {
-            let (w, h, intrinsic, bytes) = match svg_rgba_with_size(&bytes, px) {
+            let (w, h, intrinsic, bytes) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(named(e))),
             };
@@ -210,6 +221,31 @@ pub(super) async fn fetch_and_land_in_slices(
     px: u32,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
+    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, keep_going).await
+}
+
+/// Fetches `url` and decodes it scaled to `max_px` under `limits` (`ImageCache::file_scaled` /
+/// `file_scaled_with_limits` on web).
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn fetch_and_land_scaled_in_slices(
+    url: &str,
+    max_px: u32,
+    limits: ImageLimits,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    let allow_anim = limits.stream_animations_over().is_some();
+    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, keep_going).await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_and_land_in_slices_with_limits(
+    url: &str,
+    svg_px: u32,
+    max_raster_px: Option<u32>,
+    limits: ImageLimits,
+    allow_animation: bool,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
     use wasm_bindgen::JsCast;
     let reply: js_sys::Array = match js_await(url, fetch_bytes(url)).await {
         Ok(v) => v.unchecked_into(),
@@ -223,9 +259,9 @@ pub(super) async fn fetch_and_land_in_slices(
     let bytes = reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec();
     if is_svg {
         wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
-        return land_in_slices(url, Fetched::Svg(bytes), px, None, keep_going).await;
+        return land_in_slices(url, Fetched::Svg(bytes), svg_px, None, limits, keep_going).await;
     }
-    decode_and_land_in_browser(url, &bytes, &mime, ImageLimits::new(), None, true, keep_going).await
+    decode_and_land_in_browser(url, &bytes, &mime, limits, max_raster_px, allow_animation, keep_going).await
 }
 
 /// Encoded image bytes decoded by the browser's own codecs, off the main thread, so a web build
@@ -246,9 +282,22 @@ pub(super) async fn decode_and_land_in_browser(
     if !keep_going() {
         return None;
     }
-    if let Err(e) = header::check_with_limits(bytes, limits) {
+    let preflight_limits = if max_raster_px.is_some() {
+        limits.for_web_scaled_preflight()
+    } else {
+        limits
+    };
+    if let Err(e) = header::check_with_limits(bytes, preflight_limits) {
         return Some(Err(ImageError(format!("{label}: {e}"))));
     }
+    let resize_target = if let Some(max_px) = max_raster_px {
+        match crate::scaled::web_resize_target(bytes, max_px, limits) {
+            Ok(target) => target,
+            Err(e) => return Some(Err(ImageError(format!("{label}: {e}")))),
+        }
+    } else {
+        None
+    };
     if allow_animation && let Some(anim_mime) = animated::web::animated_mime(bytes) {
         match decode_animated_in_browser(label, bytes, anim_mime, limits, max_raster_px, keep_going).await {
             AnimatedBrowserOutcome::Decoded(res) => return Some(res),
@@ -259,7 +308,14 @@ pub(super) async fn decode_and_land_in_browser(
     if !keep_going() {
         return None;
     }
-    let fetched = match browser_reply(label, decode_image(bytes, mime, limits.max_side())).await {
+    let max_source_side = if max_raster_px.is_some() { limits.max_source_side() } else { limits.max_side() };
+    let (rw, rh) = resize_target.unwrap_or((0, 0));
+    let fetched = match browser_reply(
+        label,
+        decode_image(bytes, mime, limits.max_side(), max_source_side, max_raster_px.unwrap_or(0), rw, rh),
+    )
+    .await
+    {
         Ok(fetched) => fetched,
         Err(e) => return Some(Err(e)),
     };
@@ -269,7 +325,7 @@ pub(super) async fn decode_and_land_in_browser(
     if let Fetched::Rgba(w, h, _) = &fetched && !limits.fits(*w, *h, 4) {
         return Some(Err(ImageError(format!("{label}: exceeds pixel budget"))));
     }
-    land_in_slices(label, fetched, 0, max_raster_px, keep_going).await
+    land_in_slices(label, fetched, 0, max_raster_px, limits, keep_going).await
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -332,8 +388,9 @@ async fn decode_animated_in_browser(
         if !keep_going() {
             return AnimatedBrowserOutcome::Cancelled;
         }
+        let frame_max_side = if max_raster_px.is_some() { limits.max_source_side() } else { limits.max_side() };
         let (w, h, duration_us, rgba) =
-            match decode_one_animated_frame(label, &session.0, i as u32, limits.max_side()).await {
+            match decode_one_animated_frame(label, &session.0, i as u32, frame_max_side).await {
                 Ok(v) => v,
                 Err(FrameDecodeError::Limit(e)) => return AnimatedBrowserOutcome::Decoded(Err(e)),
                 Err(FrameDecodeError::Decode) if i == 0 => return AnimatedBrowserOutcome::FallbackToStill,
@@ -348,7 +405,13 @@ async fn decode_animated_in_browser(
             Ok(BrowserFrameStep::Stop) | Ok(BrowserFrameStep::FallBackToStill) => break,
             Err(e) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
         }
-        let (fw, fh, rgba) = match maybe_downsample_rgba(w, h, rgba, max_raster_px) {
+        let (fw, fh, rgba) = match crate::mips::maybe_downsample_rgba_with_max_source(
+            w,
+            h,
+            rgba,
+            max_raster_px,
+            frame_max_side,
+        ) {
             Ok(v) => v,
             Err(e) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
         };

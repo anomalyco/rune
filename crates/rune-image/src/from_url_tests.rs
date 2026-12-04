@@ -96,8 +96,8 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must enable png by default"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms"]"#),
-        "rune-image png feature must gate optional wasm32 image and moxcms dependencies"
+        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms", "dep:png"]"#),
+        "rune-image png feature must gate optional wasm32 image, moxcms, and png dependencies"
     );
     assert!(
         image_manifest.contains(r#"image = { workspace = true, features = ["png"], optional = true }"#),
@@ -106,6 +106,10 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     assert!(
         image_manifest.contains(r#"moxcms = { workspace = true, optional = true }"#),
         "rune-image wasm32 moxcms dependency must be optional"
+    );
+    assert!(
+        image_manifest.contains(r#"png = { workspace = true, optional = true }"#),
+        "rune-image wasm32 png dependency must be optional"
     );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
