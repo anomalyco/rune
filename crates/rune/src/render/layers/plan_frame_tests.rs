@@ -391,3 +391,44 @@ fn spec_isolates_cached_hit_shader_search_and_dependent_formats_stay_in_lockstep
     assert_eq!(renderer.layers.plan[1].shader, Some(1));
 }
 
+/// High-layer-count headroom regression test: a 1,280-layer burst (25% above the 1,024-layer
+/// burst, ~12,800 non-sampler descriptors on Windfoil across `base` + `composite` bind groups)
+/// prepares, draws, and submits cleanly without descriptor-heap exhaustion or device loss under
+/// the `16_384` `MAX_VIEWS` cap (especially on Windows D3D12's static shader-visible heap).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn high_layer_count_burst_fits_within_16384_descriptor_limit_with_headroom() {
+    const LAYERS: usize = 1_280;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let limit = gpu.device.limits().max_non_sampler_bindings;
+    assert!(
+        limit <= super::super::device::MAX_VIEWS,
+        "device must enforce MAX_VIEWS (16_384), got {limit}",
+    );
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let target = Offscreen::new(&gpu.device, 320, 256);
+    let scene: Vec<Instance> = (0..LAYERS)
+        .flat_map(|index| {
+            let x = (index % 40) as f32 * 8.0;
+            let y = (index / 40) as f32 * 8.0;
+            group([x, y, 8.0, 8.0], 0.0)
+        })
+        .collect();
+
+    let (poll_res, errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, (320, 256));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+        renderer.submit(&gpu.queue, encoder);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())
+    });
+    assert!(poll_res.is_ok(), "device poll failed after 1,280-layer burst: {poll_res:?}");
+
+    assert_eq!(renderer.layer_stats().targets, LAYERS);
+    assert!(errors.validation.is_none(), "unexpected validation error: {:?}", errors.validation);
+    assert!(errors.memory.is_none(), "unexpected OOM error: {:?}", errors.memory);
+    assert!(errors.internal.is_none(), "unexpected internal error: {:?}", errors.internal);
+    assert!(!gpu.is_lost(), "high-layer-count burst must not trigger D3D12 device loss");
+}
+

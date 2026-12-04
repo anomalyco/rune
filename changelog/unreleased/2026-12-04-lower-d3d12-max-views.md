@@ -1,0 +1,1 @@
+- **Lower default D3D12 shader-visible descriptor heap limit (`max_non_sampler_bindings`) from `65_536` to `16_384`**: cuts static Windows D3D12 descriptor-heap working set commitment by ~75% while preserving headroom for 1,024+ isolated layer bursts on Windfoil (~8–10 non-sampler descriptors per layer target across `base` and `composite` bind groups).
