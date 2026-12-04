@@ -462,3 +462,94 @@ fn streaming_unicode_prefixes_around_display_math_never_panic() {
     assert_eq!(maths("公式：$$x^2 + y^2$$"), ["$$x^2 + y^2$$"]);
     assert_eq!(para("公式：$$x^2 + y^2$$").text, "公式：$$x^2 + y^2$$");
 }
+
+#[test]
+fn inline_dollar_math_before_cjk_text_and_punctuation() {
+    // Settled paragraphs: Chinese text, full-width punctuation, and other non-ASCII neighbors.
+    for (src, expected) in [
+        ("若$x$成立", vec!["$x$"]),
+        ("令 $x^2$，再求导", vec!["$x^2$"]),
+        ("结果为 $x^2$。", vec!["$x^2$"]),
+        ("因此$x^2$是正数", vec!["$x^2$"]),
+        ("若 $x$ 成立", vec!["$x$"]),
+        ("若$x$和$y$满足$x^2+y^2=1$，则成立。", vec!["$x$", "$y$", "$x^2+y^2=1$"]),
+        ("（$x$）与「$y$」—$z$—说明", vec!["$x$", "$y$", "$z$"]),
+        ("値は$a+b$です", vec!["$a+b$"]),
+    ] {
+        assert_eq!(maths(src), expected, "{src:?}");
+        assert_eq!(para(src).text, src, "{src:?}");
+        assert!(display(src).is_empty(), "{src:?}");
+    }
+
+    // Also inside headings, lists, quotes, tables, emphasis, and links.
+    assert_eq!(maths("# 若$x$成立"), ["$x$"]);
+    assert_eq!(maths("- 令 $x^2$，再求导\n"), ["$x^2$"]);
+    assert_eq!(maths("> 结果为 $x^2$。\n"), ["$x^2$"]);
+    assert_eq!(maths("| 若$x$成立 |\n|---|\n| $x^2$。 |\n"), ["$x$", "$x^2$"]);
+    assert_eq!(maths("**若$x$成立**"), ["$x$"]);
+    assert_eq!(maths("[若$x$成立](https://example.com)"), ["$x$"]);
+
+    // Preserves exact source byte positions in SpanMap.
+    for (src, needle) in [
+        ("若$x$成立", "$x$"),
+        ("令 $x^2$，再求导", "$x^2$"),
+        ("结果为 $x^2$。", "$x^2$"),
+    ] {
+        let (blocks, _, _, _, _, maps) = parse_doc(src, true);
+        let Block::Para(inl) = &blocks[0] else { panic!("{blocks:?}") };
+        let BlockMap::Inline(map) = &maps[0] else { panic!("{maps:?}") };
+        let start = src.find(needle).unwrap();
+        let end = start + needle.len();
+        assert_eq!(inl.text, src);
+        assert!(inl.spans.contains(&(start, end, Style::Math)), "{src:?}: {:?}", inl.spans);
+        assert!(
+            map.0.iter().any(|(s, o)| s.start <= start && end <= s.end && o.start <= start && end <= o.end),
+            "{src:?}: {map:?}",
+        );
+    }
+
+    // Existing ASCII boundary, price, shell-variable, escaping, whitespace, code-span, and unclosed rules stay intact.
+    for literal in [
+        "$x$y",
+        "$x$1",
+        "$x$_",
+        "$x$A",
+        "若$x$y",
+        "a$x$成立",
+        "1$x$。",
+        "价格从$5到$10元",
+        "花费 $5 和 $6。",
+        r"若\$x$成立",
+        r"若$x\$成立",
+        "若$ x$成立",
+        "若$x $成立",
+        "若`$x$`成立",
+        "若$x成立",
+    ] {
+        assert!(maths(literal).is_empty(), "{literal:?}: {:?}", maths(literal));
+    }
+
+    // `inline_at` respects `end` on its right boundary check too.
+    assert_eq!(inline_at(b"$x$y", 0, 3), Some(3));
+    assert_eq!(inline_at(b"$x$y", 0, 4), None);
+}
+
+#[test]
+fn streaming_inline_dollar_math_before_cjk_stays_recognized() {
+    for (full, needle) in [
+        ("若$x$成立", "$x$"),
+        ("令 $x^2$，再求导", "$x^2$"),
+        ("结果为 $x^2$。", "$x^2$"),
+        ("因此$x^2$是正数", "$x^2$"),
+        ("前文\n\n若$x$成立", "$x$"),
+    ] {
+        let close_end = full.find(needle).unwrap() + needle.len();
+        for (i, _) in full.char_indices().skip(1).chain(std::iter::once((full.len(), '\0'))) {
+            let prefix = &full[..i];
+            let expected: Vec<String> = if i >= close_end { vec![needle.to_owned()] } else { Vec::new() };
+            assert_eq!(streamed(prefix), expected, "parse_streaming({prefix:?})");
+            let cached_blocks = crate::markdown::cache::stream_cached(prefix).0;
+            assert_eq!(maths_in(&cached_blocks), expected, "stream_cached({prefix:?})");
+        }
+    }
+}

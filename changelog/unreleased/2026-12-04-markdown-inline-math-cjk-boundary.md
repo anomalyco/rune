@@ -1,0 +1,1 @@
+- Restrict the single-dollar inline math closing boundary in `rune-kit` Markdown to ASCII word characters (`[A-Za-z0-9_]`), matching `anomalyco/opencode`, so `$…$` followed by CJK text or non-ASCII punctuation (`若$x$成立`, `令 $x^2$，再求导`, `结果为 $x^2$。`) renders as inline math (#3513).
