@@ -621,3 +621,24 @@ fn html_export_writes_grid_columns_and_places() {
     assert!(decls("wide").contains(&("grid-row", "2 / span 3".into())), "{:?}", decls("wide"));
     assert!(decls("cols").contains(&("grid-template-columns", "1fr 1fr 1fr".into())), "{:?}", decls("cols"));
 }
+
+#[test]
+fn html_export_writes_shrink_by_factors_including_small_positive_weights() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::row().key("root").w(300.0).role("main")
+            .child(crate::el().key("default_one").w(100.0).h(10.0).shrink())
+            .child(crate::el().key("slow").w(100.0).h(10.0).shrink_by(0.05))
+            .child(crate::el().key("tiny").w(100.0).h(10.0).shrink_by(0.001))
+            .child(crate::el().key("fast").w(100.0).h(10.0).shrink_by(3.0))
+            .child(crate::el().key("none").w(100.0).h(10.0).shrink_by(0.0))
+    }
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(!decls("default_one").iter().any(|(k, _)| *k == "flex-shrink"), "{:?}", decls("default_one"));
+    assert!(decls("slow").contains(&("flex-shrink", "0.05".into())), "{:?}", decls("slow"));
+    assert!(decls("tiny").contains(&("flex-shrink", "0.001".into())), "{:?}", decls("tiny"));
+    assert!(decls("fast").contains(&("flex-shrink", "3".into())), "{:?}", decls("fast"));
+    assert!(decls("none").contains(&("flex-shrink", "0".into())), "{:?}", decls("none"));
+}

@@ -419,3 +419,165 @@ fn single_line_truncation_preserves_explicit_min_w_in_either_order() {
         }
     }
 }
+
+#[test]
+fn shrink_by_distributes_overflow_by_weighted_factor() {
+    use crate::{el, row};
+
+    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 64, "CompactStyle keeps its 64-byte size");
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col().size(400.0, 200.0)
+                // 1.0 vs 3.0 on equal 200 pt children in a 200 pt row (200 pt overflow -> 50 vs 150 pt loss).
+                .child(
+                    row().w(200.0)
+                        .child(el().key("ratio_1").w(200.0).h(20.0).shrink())
+                        .child(el().key("ratio_3").w(200.0).h(20.0).shrink_by(3.0)),
+                )
+                // In-place `set_shrink_by` matches `shrink_by`.
+                .child(
+                    row().w(200.0)
+                        .child(el().key("inplace_1").w(200.0).h(20.0).shrink_by(1.0))
+                        .child({
+                            let mut e = el().key("inplace_3").w(200.0).h(20.0);
+                            e.set_shrink_by(3.0);
+                            e
+                        }),
+                )
+                // Non-bf16 small factor (cold CompactStyle path): 1.0 vs 0.05 on equal 200 pt children
+                // in a 295 pt row (105 pt overflow -> 200:10 weights -> 100 pt vs 5 pt loss).
+                .child(
+                    row().w(295.0)
+                        .child(el().key("crumb_early").w(200.0).h(20.0).shrink())
+                        .child(el().key("crumb_last").w(200.0).h(20.0).shrink_by(0.05)),
+                )
+        },
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let w = |k: &str| rt.presented(k).expect(k).0[2];
+
+    assert!((w("ratio_1") - 150.0).abs() < 0.5, "1:3 ratio steady child: got {}", w("ratio_1"));
+    assert!((w("ratio_3") - 50.0).abs() < 0.5, "1:3 ratio yielding child: got {}", w("ratio_3"));
+    assert!((w("inplace_1") - 150.0).abs() < 0.5, "in-place 1:3 steady child: got {}", w("inplace_1"));
+    assert!((w("inplace_3") - 50.0).abs() < 0.5, "in-place 1:3 yielding child: got {}", w("inplace_3"));
+    assert!((w("crumb_early") - 100.0).abs() < 0.5, "1.0 vs 0.05 earlier crumb: got {}", w("crumb_early"));
+    assert!((w("crumb_last") - 195.0).abs() < 0.5, "1.0 vs 0.05 last crumb: got {}", w("crumb_last"));
+}
+
+#[test]
+fn shrink_by_zero_negative_and_non_finite_clamp_to_zero_without_shrinking() {
+    use crate::{el, row};
+
+    // Fresh `shrink_by(0.0)` and invalid inputs clamp to `0.0` and leave `min-width` automatic.
+    for bad in [0.0_f32, -0.0, -3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let e = el().w(200.0).shrink_by(bad);
+        assert_eq!(e.style.flex_shrink(), 0.0, "input {bad:?} must clamp flex_shrink to 0.0");
+        assert!(e.style.min_size().width.is_auto(), "input {bad:?} must leave auto min_w untouched");
+    }
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col().size(400.0, 300.0)
+                .child(row().w(100.0).child(el().key("zero").w(200.0).h(20.0).shrink_by(0.0)))
+                .child(row().w(100.0).child(el().key("neg").w(200.0).h(20.0).shrink_by(-2.5)))
+                .child(row().w(100.0).child(el().key("nan").w(200.0).h(20.0).shrink_by(f32::NAN)))
+                .child(row().w(100.0).child(el().key("pos_inf").w(200.0).h(20.0).shrink_by(f32::INFINITY)))
+                .child(row().w(100.0).child(el().key("neg_inf").w(200.0).h(20.0).shrink_by(f32::NEG_INFINITY)))
+                // Disabling shrinking after `.shrink()` restores non-shrinking layout.
+                .child(row().w(100.0).child(el().key("disable").w(200.0).h(20.0).shrink().shrink_by(0.0)))
+                // Paired with a shrinking sibling: only the positive sibling yields space.
+                .child(
+                    row().w(250.0)
+                        .child(el().key("fixed_bad").w(200.0).h(20.0).shrink_by(f32::NAN))
+                        .child(el().key("sibling").w(200.0).h(20.0).shrink()),
+                )
+        },
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    for key in ["zero", "neg", "nan", "pos_inf", "neg_inf", "disable"] {
+        let rect = rt.presented(key).expect(key).0;
+        assert!(rect.iter().all(|v| v.is_finite()), "{key}: rect must stay finite: {rect:?}");
+        assert_eq!(rect[2], 200.0, "{key}: clamped shrink_by must not shrink");
+    }
+    assert_eq!(rt.presented("fixed_bad").unwrap().0[2], 200.0, "NaN shrink_by keeps full width");
+    assert_eq!(rt.presented("sibling").unwrap().0[2], 50.0, "shrinking sibling absorbs all overflow");
+}
+
+#[test]
+fn shrink_by_preserves_min_w_leaves_min_h_and_composes_with_truncate_in_either_order() {
+    use crate::{el, row};
+
+    const CRUMB_A: &str = "workspace-root-directory-name";
+    const CRUMB_B: &str = "currently-opened-folder-name";
+
+    // Single-line truncation variants must preserve an earlier positive `shrink_by` factor.
+    assert_eq!(crate::text(CRUMB_B).shrink_by(0.05).truncate().style.flex_shrink(), 0.05);
+    assert_eq!(crate::text(CRUMB_B).shrink_by(0.05).truncate_middle().style.flex_shrink(), 0.05);
+    assert_eq!(crate::text(CRUMB_B).shrink_by(0.05).truncate_head().style.flex_shrink(), 0.05);
+    assert_eq!(crate::text(CRUMB_B).shrink_by(0.05).truncate_fade().style.flex_shrink(), 0.05);
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col().size(400.0, 320.0)
+                // Explicit min_w preserved in either order with shrink_by; auto min_w lowered to 0.
+                .child(row().w(100.0).child(el().key("min_first").w(300.0).h(20.0).min_w(160.0).shrink_by(2.0)))
+                .child(row().w(100.0).child(el().key("shrink_first").w(300.0).h(20.0).shrink_by(2.0).min_w(160.0)))
+                .child(row().w(100.0).child(el().key("auto_min").h(20.0).shrink_by(2.0).child(el().w(300.0).h(20.0))))
+                // CSS Flexbox §9.7: when the sum of flex-shrink factors is < 1.0, only that
+                // fraction of the overflow is absorbed (300 - 0.5 * 200 = 200).
+                .child(row().w(100.0).child(el().key("sub_unit").w(300.0).h(20.0).shrink_by(0.5)))
+                // min_h left untouched in a column, matching shrink().
+                .child(col().w(100.0).h(100.0).child(col().key("no_min_h").shrink_by(2.0).child(el().w(40.0).h(300.0))))
+                // Breadcrumb row: truncate().shrink_by(0.05) and shrink_by(0.05).truncate() match.
+                .child(
+                    row().w(240.0)
+                        .child(crate::text(CRUMB_A).key("t_first_a").font(style()).truncate())
+                        .child(crate::text(CRUMB_B).key("t_first_b").font(style()).truncate().shrink_by(0.05)),
+                )
+                .child(
+                    row().w(240.0)
+                        .child(crate::text(CRUMB_A).key("s_first_a").font(style()).truncate())
+                        .child(crate::text(CRUMB_B).key("s_first_b").font(style()).shrink_by(0.05).truncate()),
+                )
+                // Even narrower than the last crumb alone: giving earlier crumbs a higher factor
+                // (20.0 vs 1.0) keeps sum(unfrozen) >= 1.0 after earlier crumbs hit 0, so the last
+                // crumb shrinks all the way to fit 90 pt with ellipsis.
+                .child(
+                    row().w(90.0)
+                        .child(crate::text(CRUMB_A).key("narrow_a").font(style()).shrink_by(20.0).truncate())
+                        .child(crate::text(CRUMB_B).key("narrow_b").font(style()).truncate()),
+                )
+        },
+        (400.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let w = |k: &str| rt.presented(k).expect(k).0[2];
+
+    assert_eq!(w("min_first"), 160.0);
+    assert_eq!(w("shrink_first"), 160.0);
+    assert_eq!(w("auto_min"), 100.0);
+    assert_eq!(w("sub_unit"), 200.0, "sub-unit flex-shrink absorbs its fraction of overflow");
+    assert_eq!(rt.presented("no_min_h").unwrap().0[3], 300.0, "shrink_by leaves auto min_h alone");
+
+    // In both call orders, the 0.05 last crumb stays much wider than the 1.0 earlier crumb.
+    assert!(w("t_first_b") > w("t_first_a") * 2.0, "truncate().shrink_by(0.05): a={} b={}", w("t_first_a"), w("t_first_b"));
+    assert_eq!(w("s_first_a"), w("t_first_a"), "shrink_by().truncate() matches truncate().shrink_by() (earlier)");
+    assert_eq!(w("s_first_b"), w("t_first_b"), "shrink_by().truncate() matches truncate().shrink_by() (last)");
+
+    // When the row is narrower than the last crumb itself, both fit within 90 pt without clipping off the edge.
+    assert!(
+        w("narrow_a") + w("narrow_b") <= 90.5 && w("narrow_b") <= 90.5 && w("narrow_b") > w("narrow_a"),
+        "narrow breadcrumb shrinks last crumb inside 90 pt row: a={} b={}",
+        w("narrow_a"),
+        w("narrow_b"),
+    );
+}
