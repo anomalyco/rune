@@ -227,6 +227,80 @@ fn pending_overlay_preserves_pre_build_set_inhibit_idle_override() {
 }
 
 #[test]
+fn inhibit_shortcuts_handle_reflects_option_coalesces_requests_and_respects_close() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
+    let app = AppSpec {
+        title: "shortcuts inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
+    };
+
+    let default_spec = OverlaySpec::new("default", app.size, view).options(OverlayOptions::default());
+    let (_default_overlay, default_handle) = Overlay::new(default_spec, (), &app);
+    assert!(!default_handle.inhibits_shortcuts());
+    assert_eq!(default_handle.capabilities().shortcuts_inhibit, OverlaySupport::Unknown);
+
+    let spec = OverlaySpec::new("grab", app.size, view)
+        .options(OverlayOptions { keys: KeyPolicy::Exclusive, inhibit_shortcuts: true, ..Default::default() });
+    let (overlay, handle) = Overlay::new(spec, (), &app);
+    assert!(handle.inhibits_shortcuts());
+    assert_eq!(handle.capabilities().shortcuts_inhibit, OverlaySupport::Unknown);
+
+    // Latest call in one turn wins and is immediately observable.
+    handle.set_inhibit_shortcuts(false);
+    assert!(!handle.inhibits_shortcuts());
+    handle.set_inhibit_shortcuts(true);
+    assert!(handle.inhibits_shortcuts());
+    handle.set_inhibit_shortcuts(false);
+    assert!(!handle.inhibits_shortcuts());
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.inhibit_shortcuts, Some(false));
+
+    // After close, further calls neither queue nor mutate inhibits_shortcuts().
+    handle.close();
+    handle.set_inhibit_shortcuts(true);
+    assert!(!handle.inhibits_shortcuts());
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.inhibit_shortcuts, None);
+}
+
+#[test]
+fn pending_overlay_preserves_pre_build_set_inhibit_shortcuts_override() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
+    let app = AppSpec {
+        title: "pending shortcuts inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
+    };
+    let defaults = app::OverlayDefaults::from_spec(
+        &app,
+        app::AppOverlayDefaults::default(),
+        None,
+        crate::PrewarmEffects::NONE,
+        None,
+    );
+
+    // Pre-build call overrides the option built later.
+    let (builder, handle) = make_pending_overlay(move || {
+        let spec = OverlaySpec::new("pending", (100.0, 100.0), view)
+            .options(OverlayOptions { keys: KeyPolicy::Exclusive, inhibit_shortcuts: true, ..Default::default() });
+        (spec, ())
+    });
+    handle.set_inhibit_shortcuts(false);
+    assert!(!handle.inhibits_shortcuts());
+    let _host = builder(&defaults).expect("built overlay host");
+    assert!(!handle.inhibits_shortcuts(), "deferred builder must not clobber pre-build set_inhibit_shortcuts");
+
+    // Without a pre-build call, the deferred builder seeds inhibits_shortcuts() from options.
+    let (builder2, handle2) = make_pending_overlay(move || {
+        let spec = OverlaySpec::new("pending-2", (100.0, 100.0), view)
+            .options(OverlayOptions { keys: KeyPolicy::Exclusive, inhibit_shortcuts: true, ..Default::default() });
+        (spec, ())
+    });
+    assert!(!handle2.inhibits_shortcuts());
+    let _host2 = builder2(&defaults).expect("built overlay host 2");
+    assert!(handle2.inhibits_shortcuts());
+}
+
+#[test]
 fn outside_handle_coalesces_latest_area_respects_close_and_delivers_press_callback() {
     #[derive(Default)]
     struct State {

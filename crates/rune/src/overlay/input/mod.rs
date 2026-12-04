@@ -193,6 +193,7 @@ impl OverlayCore {
         if let Some(exclude) = requests.exclude_from_capture { self.set_capture_exclusion(exclude); }
         if let Some(allow) = requests.xwayland_input { self.options.xwayland_input = allow; }
         if let Some(inhibit) = requests.inhibit_idle { self.options.inhibit_idle = inhibit; }
+        if let Some(inhibit) = requests.inhibit_shortcuts { self.options.inhibit_shortcuts = inhibit; }
         if let Some(area) = requests.outside.clone() { self.outside_area = area; }
         if let Some(follow) = requests.follow_pointer {
             self.options.follow_pointer = follow;
@@ -420,6 +421,21 @@ impl OverlayCore {
             if let Some(layer) = layer {
                 let supported = layer.set_inhibit_idle(inhibit);
                 crate::sync::lock_unpoisoned(&self.shared.native).1.idle_inhibit = if supported {
+                    OverlaySupport::Supported
+                } else {
+                    OverlaySupport::Unsupported
+                };
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(inhibit) = requests.inhibit_shortcuts && had_live_layer && !recreate_layer {
+            let layer = match self.surface.live_mut() {
+                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_mut()),
+                _ => self.pending_layer.layer_mut(),
+            };
+            if let Some(layer) = layer {
+                let supported = layer.set_inhibit_shortcuts(inhibit);
+                crate::sync::lock_unpoisoned(&self.shared.native).1.shortcuts_inhibit = if supported {
                     OverlaySupport::Supported
                 } else {
                     OverlaySupport::Unsupported

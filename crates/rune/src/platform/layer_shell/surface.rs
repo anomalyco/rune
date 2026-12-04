@@ -106,6 +106,17 @@ impl LayerSurface {
                 }
             }
         }
+        let shortcuts_inhibit = Arc::new(std::sync::Mutex::new(
+            shortcuts_inhibit::ShortcutsInhibitorSlot::default(),
+        ));
+        if options.inhibit_shortcuts
+            && keyboard::supports_keys(options.keys, layer.version(), seat.is_some())
+            && let Some(seat_ref) = seat.as_ref()
+            && let Some(manager) = globals.shortcuts_inhibit_manager()
+        {
+            crate::sync::lock_unpoisoned(&shortcuts_inhibit)
+                .create_if_requested(&manager, &surface, seat_ref, &qh);
+        }
         let (scale, current_scale, fractional_scale, viewport) =
             if let Some((frac_mgr, viewporter)) = globals.fractional_scale_globals() {
                 (
@@ -134,6 +145,7 @@ impl LayerSurface {
             text_input,
             idle_inhibit,
             idle_inhibitor,
+            shortcuts_inhibit,
             scale,
             fractional_scale,
             viewport,
@@ -208,7 +220,9 @@ impl LayerSurface {
             };
             let conn = self.globals.conn().clone();
             let surface = self.surface.clone();
+            let shortcuts_inhibit = Arc::clone(&self.state.shortcuts_inhibit);
             self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
+                crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
                 layer.set_keyboard_interactivity(KeyboardInteractivity::None);
                 surface.commit();
                 conn.flush().ok();
@@ -364,6 +378,7 @@ impl LayerSurface {
                 None => send(),
             }
         }
+        self.restore_shortcuts_inhibit_on_key_request();
         self.queue.flush().ok();
         let effects = keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Requested);
         effects.into_iter().any(|keyboard::FocusEffect::Focus(focused)| focused)
@@ -722,6 +737,7 @@ impl LayerSurface {
         self.teardown_dnd(false);
         self.end_catcher();
         self.state.end_idle_inhibit();
+        self.state.end_shortcuts_inhibit();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_text_input_gone();
         self.state.input.clear();
@@ -769,6 +785,7 @@ impl Drop for LayerSurface {
         self.teardown_dnd(true);
         self.end_catcher();
         self.state.end_idle_inhibit();
+        self.state.end_shortcuts_inhibit();
         if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
         if let Some(vp) = self.state.viewport.take() { vp.destroy(); }
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }

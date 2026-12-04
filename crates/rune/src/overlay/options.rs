@@ -185,6 +185,11 @@ pub struct OverlayOptions {
     /// Wayland layer-shell: ask the compositor not to idle while shown (`zwp_idle_inhibit_manager_v1`).
     /// Off by default; `OverlayHandle::set_inhibit_idle` changes it later.
     pub inhibit_idle: bool,
+    /// Wayland layer-shell: ask the compositor to forward its own keyboard shortcuts to this
+    /// overlay while it holds keyboard focus (`zwp_keyboard_shortcuts_inhibit_manager_v1`).
+    /// Requires a key-taking [`KeyPolicy`]; off by default. `OverlayHandle::set_inhibit_shortcuts`
+    /// changes it later.
+    pub inhibit_shortcuts: bool,
 }
 
 /// Wayland surface role requested by an overlay (`ConfiguredOverlay::wayland`).
@@ -287,6 +292,10 @@ pub struct OverlayCapabilities {
     /// Whether the overlay can inhibit idle while shown (`zwp_idle_inhibit_manager_v1` on Wayland
     /// layer-shell). `Unknown` until a surface exists; reading it binds nothing.
     pub idle_inhibit: OverlaySupport,
+    /// Whether the overlay can inhibit compositor keyboard shortcuts while it holds keyboard focus
+    /// (`zwp_keyboard_shortcuts_inhibit_manager_v1` on Wayland layer-shell for a key-taking
+    /// [`KeyPolicy`]). `Unknown` until a surface exists; reading it binds nothing.
+    pub shortcuts_inhibit: OverlaySupport,
     /// Whether this overlay can host a Wayland layer-shell outside-press catcher
     /// (`ConfiguredOverlay::outside` + `OverlayHandle::set_outside`). `Supported` only for a
     /// Wayland layer-shell overlay built with `outside` when the compositor advertises
@@ -301,7 +310,7 @@ impl OverlayCapabilities {
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) const fn placed(capture_exclusion: OverlaySupport, nonactivating_keys: OverlaySupport, global_pointer: OverlaySupport) -> Self {
         let s = OverlaySupport::Supported;
-        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s, idle_inhibit: OverlaySupport::Unsupported, outside: OverlaySupport::Unsupported }
+        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s, idle_inhibit: OverlaySupport::Unsupported, shortcuts_inhibit: OverlaySupport::Unsupported, outside: OverlaySupport::Unsupported }
     }
 }
 

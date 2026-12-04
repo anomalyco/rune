@@ -313,6 +313,11 @@ impl OverlayCore {
         } else {
             OverlaySupport::Unsupported
         };
+        caps.shortcuts_inhibit = if layer.supports_shortcuts_inhibit() {
+            OverlaySupport::Supported
+        } else {
+            OverlaySupport::Unsupported
+        };
         caps.outside = if self.outside_namespace.is_some() && layer.supports_outside() {
             OverlaySupport::Supported
         } else {
