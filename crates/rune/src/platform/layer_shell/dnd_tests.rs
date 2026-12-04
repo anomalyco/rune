@@ -743,7 +743,7 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
 #[test]
 fn layer_shell_drop_negotiates_source_actions_feedback_and_deferred_ask_finish() {
     let (client, server) = UnixStream::pair().expect("socketpair");
-    let (log, mut tx, handle) = spawn_dnd_compositor(server, 3, Some(b"file:///tmp/ask.txt\r\n"));
+    let (log, mut tx, handle) = spawn_dnd_compositor(server, 3, Some(b"file:///tmp/ask.txt\r\n".to_vec()));
     let conn = Connection::from_socket(client).expect("wayland conn");
     let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
         NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
