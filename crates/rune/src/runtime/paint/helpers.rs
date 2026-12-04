@@ -574,6 +574,17 @@ pub(in crate::runtime) fn rect_inst(rect: [f32; 4], fill: [f32; 4], radius: f32,
     }
 }
 
+/// Whether the box `r` (`[x0, y0, x1, y1]` in physical pixels) has positive area and strictly
+/// overlaps the intersection of `clip` and `vp`.
+#[inline]
+pub(in crate::runtime) fn box_reaches_clip(r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> bool {
+    let x0 = clip[0].max(vp[0]);
+    let y0 = clip[1].max(vp[1]);
+    let x1 = clip[2].min(vp[2]);
+    let y1 = clip[3].min(vp[3]);
+    r[2] > r[0] && r[3] > r[1] && x1 > x0 && y1 > y0 && r[2] > x0 && r[0] < x1 && r[3] > y0 && r[1] < y1
+}
+
 /// A misspelled word's marker: Chromium's red, on macOS a row of dots and elsewhere a wavy line.
 /// (Linear light: #FF3B30 on macOS, #FF0000 elsewhere.)
 pub(in crate::runtime) const SPELLING: Color = if cfg!(target_os = "macos") { Color { r: 1.0, g: 0.0437, b: 0.0296, a: 1.0 } } else { Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } };

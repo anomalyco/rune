@@ -624,7 +624,7 @@ impl RuntimeCore {
                     o: o * hairline_alpha,
                     effective_opacity, base_opacity,
                     draw: p.draw,
-                    m, clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                    m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion,
                     snap_rest: None,
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,

@@ -60,7 +60,7 @@ fn runtime(view: fn(&u8, &mut Cx<u8>) -> El, native: bool) -> Runtime<u8> {
     rt
 }
 
-fn kind(rt: &Runtime<u8>, kind: f32) -> Vec<Instance> {
+fn kind<S: 'static>(rt: &Runtime<S>, kind: f32) -> Vec<Instance> {
     rt.instances.iter().filter(|q| q.params[1] == kind).copied().collect()
 }
 
@@ -758,9 +758,133 @@ fn material_params_clamp_sanitize_and_flow_through_draws_and_cache() {
     assert_eq!(rt.system_materials().len(), 1);
     assert_eq!(rt.system_materials()[0].params(), initial);
 
-    // Updating MaterialParams invalidates commit/cache and reflects the new params immediately.
+// Updating MaterialParams invalidates commit/cache and reflects the new params immediately.
     rt.update(|p, _| *p = updated);
     rt.frame(0.0);
     assert_eq!(rt.system_materials().len(), 1);
     assert_eq!(rt.system_materials()[0].params(), updated);
+}
+
+#[test]
+fn clipped_out_material_with_shadow_reaching_into_clip_is_not_listed() {
+    #[derive(Clone, Copy)]
+    struct Case {
+        card_y: f32,
+        clip_h: f32,
+        faded_parent: bool,
+        faded_self: bool,
+        rotated: bool,
+    }
+    let view = |c: &Case, _: &mut Cx<Case>| {
+        let mut card = el()
+            .key("card")
+            .absolute(30.0, c.card_y)
+            .size(120.0, 60.0)
+            .radius(18.0)
+            .shadow(8.0, 24.0, SHADOW)
+            .system_material(SystemMaterial::Popover);
+        if c.faded_self {
+            // Opacity with a child isolates the card and clears its paint clip to NO_CLIP.
+            card = card.opacity(0.8).child(el().size(10.0, 10.0).fill(Color::WHITE));
+        }
+        if c.rotated {
+            card = card.rotate(0.05);
+        }
+        let inner = if c.faded_parent {
+            el().size(200.0, 60.0).opacity(0.8).child(card)
+        } else {
+            card
+        };
+        el().size(200.0, 120.0).child(
+            el().absolute(0.0, 60.0)
+                .size(200.0, c.clip_h)
+                .clip_rounded(0.0)
+                .child(inner),
+        )
+    };
+
+    // 1. Exact repro (#3432): box lies wholly above clip (y = -70..=-10 in clip coords),
+    //    while its shadow reaches into [0, 60]..[200, 120]. Tested across native, Wayland,
+    //    Windows Acrylic, and fallback modes.
+    let hidden = Case { card_y: -70.0, clip_h: 60.0, faded_parent: false, faded_self: false, rotated: false };
+    for mode in 0..4 {
+        let mut rt = Runtime::new(hidden, view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
+        match mode {
+            0 => {}
+            1 => { rt.paint.set_native_materials(true); }
+            2 => { rt.paint.set_wayland_blur_materials(true); }
+            _ => { rt.paint.set_windows_acrylic_materials(true); }
+        }
+        rt.frame(0.0);
+        assert!(rt.system_materials().is_empty(), "mode={mode}: clipped-out card must not be listed");
+        assert!(rt.paint.wayland_material_blurs().is_empty(), "mode={mode}: clipped-out card must emit no Wayland blur");
+        assert!(rt.paint.windows_material_draws().is_empty(), "mode={mode}: clipped-out card must emit no Windows Acrylic draw");
+        assert!(rt.paint.has_materials(), "mode={mode}: has_materials stays true for mounted material");
+        assert!(!kind(&rt, KIND_SHADOW).is_empty(), "mode={mode}: outer shadow reaching into clip still draws");
+        let card_info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
+        assert!(!card_info.material_fallback, "mode={mode}: clipped-out card must not report fallback");
+    }
+
+    // 2. Touching the clip edge with zero overlap (y = -60, h = 60 -> bottom == 0) is still hidden;
+    //    overlapping by 1 pt (y = -59) lists the material.
+    let mut rt = Runtime::new(
+        Case { card_y: -60.0, ..hidden },
+        view,
+        (200.0, 120.0),
+        Env { scale: 2.0, system_dark: true },
+    );
+    rt.frame(0.0);
+    assert!(rt.system_materials().is_empty(), "zero-overlap edge touch must not be listed");
+    rt.update(|c, tx| { c.card_y = -59.0; tx.instant(); });
+    rt.frame(0.0);
+    assert_eq!(rt.system_materials().len(), 1, "1 pt overlap inside clip must be listed");
+
+    // 3. Zero-height clip straddled by the card must not list it.
+    let mut rt = Runtime::new(
+        Case { card_y: -20.0, clip_h: 0.0, ..hidden },
+        view,
+        (200.0, 120.0),
+        Env { scale: 2.0, system_dark: true },
+    );
+    rt.frame(0.0);
+    assert!(rt.system_materials().is_empty(), "zero-area clip must not list straddling material");
+
+    // 4. Isolated opacity layer on self or ancestor (which clears paint_clip to NO_CLIP) and
+    //    rotated material clipped wholly above the clip still stay unlisted.
+    for (label, case) in [
+        ("faded_self", Case { faded_self: true, ..hidden }),
+        ("faded_parent", Case { faded_parent: true, ..hidden }),
+        ("rotated", Case { card_y: -75.0, rotated: true, ..hidden }),
+    ] {
+        let mut rt = Runtime::new(case, view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
+        rt.paint.set_native_materials(true);
+        rt.frame(0.0);
+        assert!(rt.system_materials().is_empty(), "{label}: clipped-out card must not be listed");
+    }
+}
+
+#[test]
+fn offscreen_material_with_shadow_in_viewport_is_not_listed_and_does_not_spend_a_slot() {
+    let view = |_: &u8, _: &mut Cx<u8>| {
+        el().size(200.0, 120.0)
+            .child(
+                el().key("offscreen")
+                    .absolute(30.0, -70.0)
+                    .size(120.0, 60.0)
+                    .radius(18.0)
+                    .shadow(8.0, 24.0, SHADOW)
+                    .system_material(SystemMaterial::Popover),
+            )
+            .children((0..MAX_NATIVE_MATERIALS).map(|k| {
+                el().key(format!("vis-{k}"))
+                    .absolute(k as f32 * 30.0, 20.0)
+                    .size(20.0, 20.0)
+                    .system_material(SystemMaterial::Glass)
+            }))
+    };
+    let rt = runtime(view, true);
+    assert_eq!(rt.system_materials().len(), MAX_NATIVE_MATERIALS);
+    assert!(rt.elements().iter().all(|e| !e.material_fallback), "offscreen card must not consume a native material slot");
+    assert!(!rt.paint.material_fallback_warned());
+    assert!(!kind(&rt, KIND_SHADOW).is_empty(), "offscreen card's shadow reaching into viewport still draws");
 }

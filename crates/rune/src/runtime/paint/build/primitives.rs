@@ -24,6 +24,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) draw: f32,
     pub(super) m: f32,
     pub(super) clip: [f32; 4],
+    pub(super) hit_clip: [f32; 4],
     pub(super) fade: [f32; 4],
     pub(super) fade_origin: [f32; 4],
     pub(super) vp: [f32; 4],
@@ -56,11 +57,40 @@ pub(super) struct NodePaint<'a> {
 }
 
 impl RuntimeCore {
+    /// Whether a `system_material` element's own box (ignoring outer box-shadow bleed) reaches
+    /// into its effective clip and viewport. Inside `El::cache()`, only clips inside the cache
+    /// cull here; `close_cached_layer` applies the cache's outer clip and viewport on both paint
+    /// and elision so cached materials reappear if the cache later translates back into view.
+    #[inline]
+    fn material_box_in_view(
+        &self,
+        r: [f32; 4],
+        clip: [f32; 4],
+        hit_clip: [f32; 4],
+        vp: [f32; 4],
+        turn_index: u32,
+        in_cache: bool,
+    ) -> bool {
+        if in_cache {
+            if let Some(&turn) = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)) {
+                helpers::box_reaches_clip(turn.bbox(r), turn.outer_clip, NO_CLIP)
+                    && helpers::box_reaches_clip(r, clip, NO_CLIP)
+            } else {
+                helpers::box_reaches_clip(r, clip, NO_CLIP)
+            }
+        } else if let Some(&turn) = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)) {
+            helpers::box_reaches_clip(turn.bbox(r), turn.outer_clip, vp)
+                && helpers::box_reaches_clip(r, hit_clip, NO_CLIP)
+        } else {
+            helpers::box_reaches_clip(r, hit_clip, vp)
+        }
+    }
+
     #[inline(always)]
     pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
         let NodePaint {
             i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
-            radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, fade, fade_origin,
+            radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
             loop_vis, gliding, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
@@ -77,10 +107,14 @@ impl RuntimeCore {
         let blur = 0.0;
         let k_px = sc * s;
         let (native_material, wayland_candidate, material_draw) = match n.material {
-            // A dimmed-out element takes no native view: its fallback draws nothing and does not
-            // count as a cap fallback.
-            Some((material, params)) if effective_opacity * n.vis.paint_alpha > 0.001 => {
-                if self.paint.materials.len() < self.paint.max_native_materials {
+            // A dimmed-out element, or one whose own box lies wholly outside its clip/viewport
+            // (painted only because its box-shadow reaches into view), takes no native view and
+            // does not count as a cap fallback.
+            Some((material, params))
+                if effective_opacity * n.vis.paint_alpha > 0.001
+                    && self.material_box_in_view(r, clip, hit_clip, vp, turn_index, in_cache) =>
+            {
+                if in_cache || self.paint.materials.len() < self.paint.max_native_materials {
                     let radius = crate::system_material::clamp_radius(radii, w, h);
                     let continuous = n.vis_flags.continuous_corners();
                     let material_opacity = effective_opacity * n.vis.paint_alpha;

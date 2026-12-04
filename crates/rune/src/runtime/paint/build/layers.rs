@@ -535,12 +535,16 @@ impl RuntimeCore {
                     instance_start: start_idx,
                     origin: [r[0], r[1]],
                     size: [w, h],
+                    outer_clip: hit_clip,
+                    vp,
+                    outer_turn: node_turn.copied(),
                     cur_scale: eff_scale,
                     scale,
                     env_scale: s,
                     effective_opacity,
                     material_start: self.paint.materials.len(),
-                    fallback_start: self.paint.material_fallbacks.len(),
+                    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+                    windows_material_start: self.paint.windows_material_draws.len(),
                     paint_hash,
                     pass,
                 });
