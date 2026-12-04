@@ -413,6 +413,12 @@ impl Host {
             Some(native_handle.key()),
         );
         app.rt_mut().set_subtree_capture_hosted(true);
+        app.rt_mut().host.set_color_scheme(color_scheme);
+        app.rt_mut().host.set_theme_override(match args.theme.as_deref() {
+            Some("light") => Some(crate::ColorScheme::Light),
+            Some("dark") => Some(crate::ColorScheme::Dark),
+            _ => None,
+        });
         app.rt_mut().host.set_resize_anchor(resize_anchor);
         app.rt_mut().host.keep_awake = keep_awake;
         native_handle.seed_keep_awake(keep_awake);

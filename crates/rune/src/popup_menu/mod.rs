@@ -660,8 +660,8 @@ impl Presenter {
             let Some(show) = rt.take_popup() else { return redraw };
             redraw = true;
             if let (Some(show), Some(window)) = (show, window) {
-                // As dark as what the window draws, which may not be the system's appearance.
-                let dark = rt.backdrop_dark().unwrap_or(rt.env.system_dark);
+                // Match an opaque root fill when present; otherwise honor the window's effective ColorScheme.
+                let dark = rt.surface_dark();
                 let session = Rc::new(Session::default());
                 if host::show(window, show, dark, session.clone(), self.wake.clone()) {
                     self.session = Some(session);

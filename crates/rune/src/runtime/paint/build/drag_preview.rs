@@ -267,8 +267,13 @@ impl RuntimeCore {
     }
 
     /// Builds a compact system-styled pill `PreparedDragPreview` for `El::drag_preview_label`.
+    #[cfg(test)]
+    pub(crate) fn label_drag_preview_fill(&mut self, label: &str) -> Color {
+        self.build_label_drag_preview(label, None).nodes[0].vis.fill
+    }
+
     pub(in crate::runtime) fn build_label_drag_preview(&mut self, label: &str, opacity: Option<f32>) -> PreparedDragPreview {
-        let dark = self.backdrop_dark().unwrap_or(self.env.system_dark);
+        let dark = self.surface_dark();
         let look = super::super::HelpLook::system(dark);
         let border_color = look.ring.map_or(Color::TRANSPARENT, |(_, c)| c);
         let shadow_alpha = if dark { 0.36 } else { 0.16 };

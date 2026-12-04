@@ -348,6 +348,36 @@ impl RuntimeCore {
         }
     }
 
+    /// Effective [`ColorScheme`](crate::ColorScheme) for this window given an app-wide `app`
+    /// scheme: a CLI `--theme` override wins, otherwise an explicit per-window `Light`/`Dark`
+    /// overrides `app`, and `System` inherits `app`.
+    #[inline]
+    pub(crate) fn effective_color_scheme_with_app(&self, app: crate::ColorScheme) -> crate::ColorScheme {
+        self.host.theme_override.unwrap_or_else(|| self.host.color_scheme.effective_for_window(app))
+    }
+
+    /// Effective [`ColorScheme`](crate::ColorScheme) for this window against the process-wide
+    /// app scheme (`AppHandle::set_color_scheme`).
+    #[inline]
+    pub(crate) fn effective_color_scheme(&self) -> crate::ColorScheme {
+        self.effective_color_scheme_with_app(crate::window::app_color_scheme())
+    }
+
+    /// Whether native pop-up menus, system tooltips, and system-styled drag labels should draw
+    /// dark for this window given an app-wide `app` scheme: matches an opaque root fill
+    /// (`backdrop_dark`) when present, otherwise honors the window's effective
+    /// [`ColorScheme`](crate::ColorScheme) before falling back to `env.system_dark`.
+    #[inline]
+    pub(crate) fn surface_dark_with_app(&self, app: crate::ColorScheme) -> bool {
+        self.effective_color_scheme_with_app(app).surface_dark(self.backdrop_dark(), self.env.system_dark)
+    }
+
+    /// Like [`Self::surface_dark_with_app`], reading the process-wide app scheme.
+    #[inline]
+    pub(crate) fn surface_dark(&self) -> bool {
+        self.surface_dark_with_app(crate::window::app_color_scheme())
+    }
+
     /// What [`Cx::titlebar_inset`] reports. Native macOS windows set it from AppKit's buttons on
     /// every resize, full screen included; a change re-runs the view.
     #[inline]

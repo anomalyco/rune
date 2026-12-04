@@ -187,6 +187,7 @@ impl<S: 'static> BoxedApp<S> {
         crate::platform::accent::set_ios_accent(self.accent);
         if let Some(host) = &mut self.host {
             let rt = host.runtime_mut();
+            rt.core_mut().host.set_color_scheme(self.color_scheme);
             rt.set_system_dark(dark);
             rt.set_system_accent(self.accent);
             rt.set_system_reduced_motion(self.reduced_motion);

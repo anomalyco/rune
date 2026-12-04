@@ -478,6 +478,7 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
 ) -> (StartedWebRuntime<S>, Option<crate::app::DevState<S>>) {
     let dev_state = app.dev_state.take();
     let transparent = app.window_options.transparent;
+    let color_scheme = app.color_scheme;
     let compositor = app.compositor.take();
     let on_frame_drawn = app.on_frame_drawn.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -488,6 +489,7 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     }
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;
+    rt.core_mut().host.set_color_scheme(color_scheme);
     // Live values wake on their own lane so a value already drawn in the frame that published
     // it does not trigger Wake::App's invalidate and redundant redraw.
     rt.set_live_waker(live_wake);
@@ -514,6 +516,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
     #[cfg(not(debug_assertions))]
     {
         let transparent = app.window_options.transparent;
+        let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
         let on_frame_drawn = app.on_frame_drawn.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -521,6 +524,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         let (spec, state, shared, runtime) = app.into_parts(None);
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
         rt.core_mut().transparent = transparent;
+        rt.core_mut().host.set_color_scheme(color_scheme);
         // Live values wake on their own lane so a value already drawn in the frame that published
         // it does not trigger Wake::App's invalidate and redundant redraw.
         rt.set_live_waker(live_wake);

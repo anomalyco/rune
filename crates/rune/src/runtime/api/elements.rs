@@ -155,4 +155,8 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn backdrop_dark(&self) -> Option<bool> { self.core().backdrop_dark() }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn surface_dark(&self) -> bool { self.core().surface_dark() }
 }

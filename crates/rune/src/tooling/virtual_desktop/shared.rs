@@ -69,6 +69,7 @@ impl Window {
                 titlebar: spec.titlebar,
                 fit_height: spec.fit_content_height,
                 centered: spec.placement.centered,
+                color_scheme: spec.color_scheme,
                 resize_anchor: spec.resize_anchor,
                 aspect_ratio: spec.aspect_ratio,
                 keep_awake: false,
