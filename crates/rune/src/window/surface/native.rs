@@ -35,6 +35,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
+    /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
+    pub(in crate::window) mode: crate::window::macos::SurfaceMode,
     /// Forgets the window's traffic-light spot.
     pub(in crate::window) _spot: crate::platform::macos::traffic_lights::Spot,
     /// Forgets the window's drag-destination state.

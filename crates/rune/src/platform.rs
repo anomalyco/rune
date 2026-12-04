@@ -3,7 +3,7 @@ pub(crate) mod accent;
 pub(crate) mod activation;
 pub(crate) mod app_icon;
 pub(crate) mod caret_blink;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, not(target_arch = "wasm32"))))]
 pub(crate) mod cpu_frames;
 pub(crate) mod desktop_settings;
 #[cfg(target_os = "macos")]

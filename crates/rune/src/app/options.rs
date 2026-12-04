@@ -478,7 +478,8 @@ impl<S: 'static> App<S> {
     /// on Windows and whenever a GPU surface can be made on Linux; on Linux under `Auto` or `Only`
     /// (with automatic adapter selection), a visible transparent window whose pre-swapchain GPU
     /// startup fails falls back to `CpuPainter` with alpha buffers (or 24-bit opaque if X11 gives
-    /// no 32-bit visual). Ignored on macOS, iOS, headless runs, and inline/document web pages.
+    /// no 32-bit visual). On macOS, opens on `CpuPainter` when no Metal device exists or under
+    /// `CpuFirst::Only`. Ignored on iOS, headless runs, and inline/document web pages.
     ///
     /// `RUNE_CPU_FIRST` (or `globalThis.RUNE_CPU_FIRST` on web) overrides this setting without a
     /// rebuild (`0`/`off`, `only`, `auto`), matching `RUNE_GPU_BACKEND`.

@@ -192,3 +192,56 @@ fn web_start_decision_matrix() {
     assert_eq!(CpuFirst::Only.web_start(false, false), WebStart::CpuOnly);
     assert_eq!(CpuFirst::Off.web_start(false, false), WebStart::GpuFirst);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_opens_on_cpu_decision_matrix() {
+    use crate::gpu::fallback::Policy;
+    use crate::render::cpu_boot::NeedsGpu;
+
+    // Already holding a GPU (or explicit initial_gpu) never opens on CPU.
+    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+        for policy in [Policy::Automatic, Policy::Pinned] {
+            for has_metal in [false, true] {
+                assert!(!mode.macos_opens_on_cpu(policy, true, has_metal), "{mode:?} {policy:?} metal={has_metal}");
+            }
+        }
+    }
+
+    // Macs with a Metal device keep their GPU path unchanged under Auto.
+    assert!(!CpuFirst::Auto.macos_opens_on_cpu(Policy::Automatic, false, true));
+    assert!(!CpuFirst::Auto.macos_opens_on_cpu(Policy::Pinned, false, true));
+
+    // Macs without a Metal device open on CPU under Auto + Automatic, not when adapter is pinned.
+    assert!(CpuFirst::Auto.macos_opens_on_cpu(Policy::Automatic, false, false));
+    assert!(!CpuFirst::Auto.macos_opens_on_cpu(Policy::Pinned, false, false));
+
+    // CpuFirst::Only / RUNE_CPU_FIRST=only always opens on CPU when no GPU is held.
+    for policy in [Policy::Automatic, Policy::Pinned] {
+        for has_metal in [false, true] {
+            assert!(CpuFirst::Only.macos_opens_on_cpu(policy, false, has_metal), "Only {policy:?} metal={has_metal}");
+        }
+    }
+
+    // CpuFirst::Off explicitly opts out of CPU rendering even without Metal.
+    for policy in [Policy::Automatic, Policy::Pinned] {
+        for has_metal in [false, true] {
+            assert!(!CpuFirst::Off.macos_opens_on_cpu(policy, false, has_metal), "Off {policy:?} metal={has_metal}");
+        }
+    }
+
+    // Degradable NeedsGpu reasons paint degraded on macOS CPU windows; non-degradable do not.
+    for reason in [
+        NeedsGpu::LayerBlur,
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::BackdropBlur,
+        NeedsGpu::Effect,
+        NeedsGpu::NativeSurface,
+        NeedsGpu::LinearBlend,
+    ] {
+        assert!(CpuFirst::macos_degraded_paint(reason), "{reason:?}");
+    }
+    for reason in [NeedsGpu::SlugText, NeedsGpu::OutlineGlyph, NeedsGpu::UnknownKind, NeedsGpu::Target] {
+        assert!(!CpuFirst::macos_degraded_paint(reason), "{reason:?}");
+    }
+}

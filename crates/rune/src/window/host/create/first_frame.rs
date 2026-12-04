@@ -5,14 +5,15 @@ use super::*;
 
 impl Host {
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    pub(in crate::window::host) fn first_frame_after_create(&mut self, event_loop: &ActiveEventLoop, visible: bool, launcher: bool) {
-        if let (Some(w), Some((gpu, ..))) = (self.win.as_mut(), self.gpu.as_ref()) {
+    pub(in crate::window) fn first_frame_after_create(&mut self, event_loop: &ActiveEventLoop, visible: bool, launcher: bool) {
+        if let Some(w) = self.win.as_mut() {
+            let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
             #[cfg(target_os = "macos")]
             if let Some(pacing) = &mut w.native.pacing { pacing.update_display(&w.window); }
             let size = w.window.inner_size();
             let scale = w.window.scale_factor() as f32;
             if size.width > 0 && size.height > 0 {
-                w.resize_surface(Some(&**gpu), size);
+                w.resize_surface(gpu, size);
                 self.app.rt_mut().set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(self.app.rt_mut(), &w.window);
@@ -82,7 +83,7 @@ impl Host {
             if crate::native_menu::bar_ready() && visible && let Some(w) = &self.win { crate::native_menu::list_window(&w.window); }
             self.menus.drain();
             // The display link that waited for the first frame, or for a window not drawn here.
-            if let Some(w) = self.win.as_mut() && w.native.pacing.is_none() {
+            if let Some(w) = self.win.as_mut() && w.native.pacing.is_none() && !w.native.mode.cpu_draws() {
                 w.native.pacing = crate::platform::display_link::DisplayLink::new(&w.window, self.frame_wake.clone())
                     .map(|p| self.pacing_config.apply(p));
             }

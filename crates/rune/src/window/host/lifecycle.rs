@@ -231,8 +231,12 @@ impl Host {
         self.resize_anchor = anchor;
         self.app.rt_mut().host.set_resize_anchor(anchor);
         #[cfg(target_os = "macos")]
-        if let Some(surface) = self.win.as_ref().and_then(|w| w.surface.as_ref()) {
-            crate::platform::macos::set_contents_gravity(surface, anchor);
+        if let Some(w) = self.win.as_mut() {
+            if let Some(surface) = w.surface.as_ref() {
+                crate::platform::macos::set_contents_gravity(surface, anchor);
+            } else if let Some(cpu) = w.native.mode.cpu() {
+                cpu.frames.set_anchor(anchor);
+            }
         }
     }
 
@@ -697,7 +701,7 @@ impl Host {
         sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
         // A window opened while the displays slept has no display link yet.
         #[cfg(target_os = "macos")]
-        if l.native.pacing.is_none() {
+        if l.native.pacing.is_none() && !l.native.mode.cpu_draws() {
             l.native.pacing = crate::platform::display_link::DisplayLink::new(&l.window, self.frame_wake.clone())
                 .map(|p| self.pacing_config.apply(p));
         }
