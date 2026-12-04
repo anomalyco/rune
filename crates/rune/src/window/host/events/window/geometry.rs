@@ -43,6 +43,9 @@ impl Host {
         let scale_changed = (scale - app.rt().window_scale()).abs() > f32::EPSILON;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if !self.wayland && !scale_changed && chrome::sync_wm_state_core(app.rt_mut(), l) {
+            if l.native.own_frame {
+                chrome::sync_chrome_without_wm_query(app.rt_mut(), l, chrome, titlebar);
+            }
             l.request_redraw();
         }
         // winit queues `ScaleFactorChanged` in `kCFRunLoopDefaultMode`, which waits

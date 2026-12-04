@@ -655,7 +655,7 @@ impl RuntimeCore {
     /// falling back to release when a Windows caption is installed directly (e.g. headless tests).
     fn window_menu_trigger(&self) -> WindowMenuTrigger {
         match self.host.titlebar.window_menu_trigger {
-            WindowMenuTrigger::None if self.host.titlebar.caption.is_some() => WindowMenuTrigger::OnRelease,
+            WindowMenuTrigger::None if self.host.titlebar.caption.is_some_and(|c| c.layout.is_none()) => WindowMenuTrigger::OnRelease,
             trigger => trigger,
         }
     }

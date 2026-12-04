@@ -1,16 +1,20 @@
-//! A Linux window's own frame for `App::titlebar`, where the Wayland compositor draws none.
+//! A Linux window's own frame for `App::titlebar`, where the Wayland compositor draws none or
+//! where the app opts in with `Titlebar::own_frame(true)`.
 //!
 //! GNOME offers no server-side decorations (`xdg-decoration`), so winit would draw its own grey
 //! bar above the app's titlebar. Rune takes that bar away instead (the window opens without
 //! decorations), draws the caption buttons the desktop's button layout asks for
 //! (`org.gnome.desktop.wm.preferences` `button-layout`, through the settings portal) over the
-//! app's titlebar, and resizes the window from a band inside its edges (`caption::edges`). A
-//! compositor that draws the frame itself (KDE, Sway, Hyprland) keeps it, as X11 does.
+//! app's titlebar, and resizes the window from a band inside its edges (`caption::edges`). By
+//! default a compositor that draws the frame itself (KDE, Sway, Hyprland, niri) keeps it, as X11
+//! does; setting `Titlebar::own_frame(true)` suppresses native decorations and draws Rune's own
+//! frame there too.
 //!
 //! The parts that decide nothing about a live window are plain data, built on every platform so
 //! the tests run on all of them.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::CaptionButton;
 
@@ -102,6 +106,9 @@ pub(crate) struct WindowState {
 
 /// The desktop's button layout, once the settings portal answered with one.
 static DESKTOP: Mutex<Option<ButtonLayout>> = Mutex::new(None);
+/// Incremented each time `set_desktop_layout` stores a different layout so X11 own-frame windows
+/// can refresh their caption on paint without polling X11 properties.
+static DESKTOP_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Notes the desktop's `button-layout`, as the settings portal read or signalled it. Returns
 /// whether it is another layout than before: the windows then draw again.
@@ -109,18 +116,30 @@ static DESKTOP: Mutex<Option<ButtonLayout>> = Mutex::new(None);
 pub(crate) fn set_desktop_layout(layout: &str) -> bool {
     let layout = Some(ButtonLayout::parse(layout));
     let mut desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::replace(&mut *desktop, layout) != layout
+    let changed = std::mem::replace(&mut *desktop, layout) != layout;
+    if changed {
+        DESKTOP_GENERATION.fetch_add(1, Ordering::Release);
+    }
+    changed
 }
 
-/// The layout the desktop asks for, or [`ButtonLayout::default`] where none says (no settings
-/// portal, or one without GNOME's key).
-pub(crate) fn desktop_layout() -> ButtonLayout {
-    let desktop = *DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
-    desktop.unwrap_or_default()
+/// The current desktop button layout paired with its generation counter, read atomically under
+/// the layout lock so callers never observe a newer generation with an older layout.
+pub(crate) fn desktop_layout_with_generation() -> (ButtonLayout, u64) {
+    let desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = DESKTOP_GENERATION.load(Ordering::Acquire);
+    (desktop.unwrap_or_default(), generation)
 }
 
-/// What `RUNE_LINUX_FRAME` asks for: `0` keeps winit's frame, `1` draws Rune's under any
-/// Wayland compositor; anything else leaves it to what the compositor offers.
+/// Monotonic generation bumped whenever `set_desktop_layout` changes the stored layout.
+#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+pub(crate) fn desktop_layout_generation() -> u64 {
+    DESKTOP_GENERATION.load(Ordering::Acquire)
+}
+
+/// What `RUNE_LINUX_FRAME` asks for: `0` keeps the native/winit frame whatever the app asks,
+/// `1` draws Rune's own frame under any Wayland compositor or X11; anything else leaves it to
+/// `Titlebar::own_frame` and what the Wayland compositor offers.
 pub(crate) fn forced(value: Option<&str>) -> Option<bool> {
     match value {
         Some("0") => Some(false),
@@ -129,23 +148,33 @@ pub(crate) fn forced(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Whether this process's windows with `App::titlebar` get Rune's own frame (`choose`).
-static CHOSEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// Whether windows with `App::titlebar` have Rune's own frame, as the first of them found
-/// (`choose`); false before any opened.
-pub(crate) fn chosen() -> bool {
-    CHOSEN.get().copied().unwrap_or(false)
+/// Decides per window whether a Linux window with `titlebar` draws Rune's own frame instead of
+/// the native one. Calls `probe_wayland_needs_frame` only when its answer can change the result
+/// (`titlebar` is `Some`, `forced` is `None`, `titlebar.has_own_frame()` is `false`, and the
+/// display is Wayland).
+pub(crate) fn decide_own_frame(
+    titlebar: Option<crate::Titlebar>,
+    forced: Option<bool>,
+    is_wayland: bool,
+    probe_wayland_needs_frame: impl FnOnce() -> bool,
+) -> bool {
+    let Some(titlebar) = titlebar else { return false };
+    if let Some(forced) = forced {
+        return forced;
+    }
+    if titlebar.has_own_frame() {
+        return true;
+    }
+    if !is_wayland {
+        return false;
+    }
+    probe_wayland_needs_frame()
 }
 
-/// Whether a window with `App::titlebar` on this display gets Rune's own frame: on Wayland,
-/// where the compositor has no `xdg-decoration` to draw one with. Asked once, on winit's own
-/// connection, before the first such window is made. X11 and a display that doesn't answer keep
-/// the native frame.
+/// Probes once per process whether the Wayland compositor lacks `zxdg_decoration_manager_v1`.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[allow(unsafe_code)]
-pub(crate) fn choose(event_loop: &winit::event_loop::ActiveEventLoop) -> bool {
-    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+fn wayland_needs_own_frame(display: raw_window_handle::WaylandDisplayHandle) -> bool {
     use wayland_backend::client::Backend;
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -156,14 +185,41 @@ pub(crate) fn choose(event_loop: &winit::event_loop::ActiveEventLoop) -> bool {
         fn event(_: &mut Self, _: &WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
     }
 
-    *CHOSEN.get_or_init(|| {
-        let Ok(RawDisplayHandle::Wayland(display)) = event_loop.display_handle().map(|d| d.as_raw()) else { return false };
-        if let Some(forced) = forced(crate::env::var("RUNE_LINUX_FRAME").as_deref()) { return forced; }
+    static WAYLAND_NEEDS_OWN_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WAYLAND_NEEDS_OWN_FRAME.get_or_init(|| {
         // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
         // outlives every window; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
         let Ok((globals, _queue)) = registry_queue_init::<Probe>(&Connection::from_backend(backend)) else { return false };
         !globals.contents().with_list(|list| list.iter().any(|global| global.interface == "zxdg_decoration_manager_v1"))
+    })
+}
+
+/// Whether a Linux window created with `titlebar` on `event_loop`'s display gets Rune's own frame:
+/// - `RUNE_LINUX_FRAME=0` keeps the native/winit frame whatever the app asks.
+/// - `RUNE_LINUX_FRAME=1` draws Rune's own frame on both Wayland and X11.
+/// - `Titlebar::own_frame(true)` draws Rune's own frame on both Wayland and X11.
+/// - Otherwise Wayland probes `zxdg_decoration_manager_v1` once per process (true when absent,
+///   as on GNOME) and X11 keeps the native frame.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn choose(
+    event_loop: &winit::event_loop::ActiveEventLoop,
+    titlebar: Option<crate::Titlebar>,
+) -> bool {
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+    let display = event_loop.display_handle().ok().map(|d| d.as_raw());
+    let (supported_display, wayland_display) = match display {
+        Some(RawDisplayHandle::Wayland(w)) => (true, Some(w)),
+        Some(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)) => (true, None),
+        _ => (false, None),
+    };
+    if !supported_display {
+        return false;
+    }
+    let forced = forced(crate::env::var("RUNE_LINUX_FRAME").as_deref());
+    decide_own_frame(titlebar, forced, wayland_display.is_some(), || {
+        wayland_display.is_some_and(wayland_needs_own_frame)
     })
 }
 

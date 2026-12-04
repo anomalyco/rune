@@ -117,6 +117,11 @@ pub(in crate::window) struct Native {
     /// `App::float_on_open`: holds fixed size limits until the first paint after the first
     /// frame's compositor callback (`chrome::float_on_open`).
     pub(in crate::window) float_on_open: crate::window::chrome::float_on_open::State,
+    /// Whether this window opened without native decorations so Rune draws its caption buttons
+    /// and interior resize bands (`titlebar::linux::choose`), decided once at window creation.
+    pub(in crate::window) own_frame: bool,
+    /// Last `titlebar::linux::desktop_layout_generation()` synced into this window's caption.
+    pub(in crate::window) desktop_layout_gen: std::cell::Cell<u64>,
 }
 
 #[cfg(target_os = "windows")]
