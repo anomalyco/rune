@@ -1,0 +1,1 @@
+- WebGPU async pipeline warming (`platform::web::pipelines::warm`) now bypasses the per-device built-in pipeline cache while `createRenderPipeline` is diverted and always restores `settle`, preventing throwaway unlabeled `rgba8unorm` stand-in pipelines from poisoning the real renderer on `BGRA8Unorm` canvases (such as macOS Chromium WebGPU).
