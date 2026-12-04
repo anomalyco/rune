@@ -421,11 +421,12 @@ mod uikit {
     use std::sync::OnceLock;
 
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
     use objc2::{msg_send, sel};
     use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 
     use super::SelectionRect;
+    use crate::platform::ios::host::objc::rune_subclass;
 
     const RECT_IVAR: &CStr = c"_runeRect";
     const RTL_IVAR: &CStr = c"_runeRtl";
@@ -437,13 +438,7 @@ mod uikit {
 
     fn selection_rect_class() -> &'static AnyClass {
         static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-        CLASS.get_or_init(|| {
-            let Some(superclass) = AnyClass::get(c"UITextSelectionRect") else {
-                panic!("rune: UIKit UITextSelectionRect class unavailable on iOS");
-            };
-            let Some(mut builder) = ClassBuilder::new(c"RuneTextSelectionRect", superclass) else {
-                return AnyClass::get(c"RuneTextSelectionRect").unwrap_or(superclass);
-            };
+        rune_subclass(&CLASS, c"RuneTextSelectionRect", c"UITextSelectionRect", |builder| {
             builder.add_ivar::<CGRect>(RECT_IVAR);
             builder.add_ivar::<u8>(RTL_IVAR);
             builder.add_ivar::<u8>(START_IVAR);
@@ -471,7 +466,6 @@ mod uikit {
                     sr_is_vertical as extern "C" fn(*mut AnyObject, Sel) -> Bool,
                 );
             }
-            builder.register()
         })
     }
 

@@ -326,8 +326,10 @@ mod native {
     use super::{ActionAtoms, PixelRect, RawX11WmState, decode_wm_state, resolve_work_area};
     use crate::platform::x11::window_ids;
     use crate::window::wm_state::{DecorationMode, WindowManagerState};
+    use x11rb::cookie::Cookie;
     use x11rb::errors::ReplyError;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, GetPropertyReply};
+    use x11rb::rust_connection::RustConnection;
 
     fn property_u32s(reply: &GetPropertyReply, expected_type: AtomEnum, reject_truncated: bool) -> Option<Vec<u32>> {
         if reply.type_ != u32::from(expected_type) || reply.format != 32 {
@@ -339,8 +341,56 @@ mod native {
         Some(reply.value32()?.collect())
     }
 
+    /// Decodes one `GetProperty` cookie into the u32 list it carries. A request that was never made
+    /// (an atom the root does not advertise) reads as `None`, as does a reply of another type.
+    fn reply_u32s(
+        cookie: Option<Cookie<'_, RustConnection, GetPropertyReply>>,
+        expected_type: AtomEnum,
+        reject_truncated: bool,
+    ) -> Result<Option<Vec<u32>>, ReplyError> {
+        match cookie {
+            Some(cookie) => Ok(property_u32s(&cookie.reply()?, expected_type, reject_truncated)),
+            None => Ok(None),
+        }
+    }
+
+    /// The root `_NET_WORKAREA` / `_NET_CURRENT_DESKTOP` property requests, submitted together so
+    /// a state query reads them in the same round trip as its other properties.
+    struct WorkareaQuery<'a> {
+        workarea: Option<Cookie<'a, RustConnection, GetPropertyReply>>,
+        desktop: Option<Cookie<'a, RustConnection, GetPropertyReply>>,
+    }
+
+    impl WorkareaQuery<'_> {
+        /// The work area `monitor` sees, intersected with the current desktop's entry.
+        fn resolve(self, monitor: Option<PixelRect>) -> Result<Option<PixelRect>, ReplyError> {
+            let net_workarea = reply_u32s(self.workarea, AtomEnum::CARDINAL, false)?;
+            let current_desktop = reply_u32s(self.desktop, AtomEnum::CARDINAL, true)?
+                .and_then(|v| (v.len() == 1).then_some(v[0]));
+            Ok(resolve_work_area(net_workarea.as_deref(), current_desktop, monitor))
+        }
+    }
+
+    /// Submits the root `_NET_WORKAREA` and `_NET_CURRENT_DESKTOP` reads without awaiting either,
+    /// so a caller pipelines them with the rest of its requests. `workarea_atom == 0` means the
+    /// root does not advertise `_NET_WORKAREA`, so nothing is requested.
+    fn read_net_workarea<'a>(
+        conn: &'a RustConnection,
+        root: u32,
+        workarea_atom: u32,
+        desktop_atom: u32,
+    ) -> Result<WorkareaQuery<'a>, ReplyError> {
+        let workarea = (workarea_atom != 0)
+            .then(|| conn.get_property(false, root, workarea_atom, AtomEnum::CARDINAL, 0, 256))
+            .transpose()?;
+        let desktop = (desktop_atom != 0)
+            .then(|| conn.get_property(false, root, desktop_atom, AtomEnum::CARDINAL, 0, 4))
+            .transpose()?;
+        Ok(WorkareaQuery { workarea, desktop })
+    }
+
     fn query_state(
-        conn: &x11rb::rust_connection::RustConnection,
+        conn: &RustConnection,
         root: u32,
         xwindow: u32,
         requested_decorations: bool,
@@ -403,45 +453,17 @@ mod native {
         let p_wm_state = (a_wm_state != 0)
             .then(|| conn.get_property(false, xwindow, a_wm_state, AtomEnum::ATOM, 0, 64))
             .transpose()?;
-        let p_workarea = (a_workarea != 0)
-            .then(|| conn.get_property(false, root, a_workarea, AtomEnum::CARDINAL, 0, 256))
-            .transpose()?;
-        let p_desktop = (a_desktop != 0)
-            .then(|| conn.get_property(false, root, a_desktop, AtomEnum::CARDINAL, 0, 4))
-            .transpose()?;
+        let workarea = read_net_workarea(conn, root, a_workarea, a_desktop)?;
         let q_tree = conn.query_tree(xwindow)?;
         let q_geom = conn.get_geometry(xwindow)?;
         let q_pos = conn.translate_coordinates(xwindow, root, 0, 0)?;
 
-        let net_supported = match p_supported {
-            Some(c) => property_u32s(&c.reply()?, AtomEnum::ATOM, false),
-            None => None,
-        };
-        let frame_extents = match p_extents {
-            Some(c) => property_u32s(&c.reply()?, AtomEnum::CARDINAL, true),
-            None => None,
-        };
-        let client_edge_constraints = match p_edges {
-            Some(c) => property_u32s(&c.reply()?, AtomEnum::CARDINAL, true),
-            None => None,
-        };
-        let allowed_actions = match p_allowed {
-            Some(c) => property_u32s(&c.reply()?, AtomEnum::ATOM, false),
-            None => None,
-        };
-        let wm_state = match p_wm_state {
-            Some(c) => property_u32s(&c.reply()?, AtomEnum::ATOM, false),
-            None => None,
-        };
-        let net_workarea = match p_workarea {
-            Some(c) => property_u32s(&c.reply()?, AtomEnum::CARDINAL, false),
-            None => None,
-        };
-        let current_desktop = match p_desktop {
-            Some(c) => property_u32s(&c.reply()?, AtomEnum::CARDINAL, true)
-                .and_then(|v| (v.len() == 1).then_some(v[0])),
-            None => None,
-        };
+        let net_supported = reply_u32s(p_supported, AtomEnum::ATOM, false)?;
+        let frame_extents = reply_u32s(p_extents, AtomEnum::CARDINAL, true)?;
+        let client_edge_constraints = reply_u32s(p_edges, AtomEnum::CARDINAL, true)?;
+        let allowed_actions = reply_u32s(p_allowed, AtomEnum::ATOM, false)?;
+        let wm_state = reply_u32s(p_wm_state, AtomEnum::ATOM, false)?;
+        let work_area = workarea.resolve(monitor)?;
         let parent = q_tree.reply()?.parent;
         let has_wm_frame = parent != 0 && parent != root;
         let geom = q_geom.reply()?;
@@ -467,8 +489,6 @@ mod native {
             u32::from(geom.width).saturating_add(el).saturating_add(er),
             u32::from(geom.height).saturating_add(et).saturating_add(eb),
         ));
-        let work_area = resolve_work_area(net_workarea.as_deref(), current_desktop, monitor);
-
         Ok(Some(decode_wm_state(RawX11WmState {
             frame_extents: frame_extents.as_deref(),
             client_edge_constraints: client_edge_constraints.as_deref(),
@@ -533,28 +553,29 @@ mod native {
                 if a_workarea == 0 {
                     return Ok(None);
                 }
-                let p_workarea = q.connection.get_property(
-                    false,
-                    q.root,
-                    a_workarea,
-                    AtomEnum::CARDINAL,
-                    0,
-                    256,
-                )?;
-                let p_desktop = (a_desktop != 0)
-                    .then(|| q.connection.get_property(false, q.root, a_desktop, AtomEnum::CARDINAL, 0, 4))
-                    .transpose()?;
-                let net_workarea = property_u32s(&p_workarea.reply()?, AtomEnum::CARDINAL, false);
-                let current_desktop = match p_desktop {
-                    Some(c) => property_u32s(&c.reply()?, AtomEnum::CARDINAL, true)
-                        .and_then(|v| (v.len() == 1).then_some(v[0])),
-                    None => None,
-                };
-                Ok(resolve_work_area(net_workarea.as_deref(), current_desktop, Some(monitor)))
+                read_net_workarea(&q.connection, q.root, a_workarea, a_desktop)?
+                    .resolve(Some(monitor))
             })();
             super::super::query::classify_reply(res)
         })
         .map(|r| ((r.x, r.y), (r.width, r.height)))
+    }
+
+    #[cfg(test)]
+    mod helper_tests {
+        use super::*;
+
+        #[test]
+        fn reply_u32s_of_an_unrequested_property_is_none() {
+            assert_eq!(reply_u32s(None, AtomEnum::CARDINAL, false).unwrap(), None);
+        }
+
+        #[test]
+        fn a_missing_workarea_reads_as_the_monitor() {
+            let monitor = PixelRect::new(0, 0, 1920, 1080);
+            let query = WorkareaQuery { workarea: None, desktop: None };
+            assert_eq!(query.resolve(Some(monitor)).unwrap(), Some(monitor));
+        }
     }
 }
 

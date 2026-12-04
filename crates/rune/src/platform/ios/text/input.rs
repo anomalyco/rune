@@ -11,11 +11,12 @@ use std::sync::{Arc, OnceLock};
 
 use objc2::msg_send;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder};
+use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
 use crate::platform::ios::display_link::WakeSlot;
+use crate::platform::ios::host::objc::rune_subclass;
 use crate::platform::ios::presses;
 
 use super::session::{SessionEffect, SessionId};
@@ -55,13 +56,7 @@ impl TextInputBridge {
 
 fn rune_text_input_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let Some(superclass) = AnyClass::get(c"UIView") else {
-            panic!("rune: UIKit UIView class unavailable on iOS");
-        };
-        let Some(mut builder) = ClassBuilder::new(c"RuneTextInput", superclass) else {
-            return AnyClass::get(c"RuneTextInput").unwrap_or(superclass);
-        };
+    rune_subclass(&CLASS, c"RuneTextInput", c"UIView", |builder| {
         builder.add_ivar::<*mut c_void>(INPUT_BRIDGE_IVAR);
         if let Some(proto) = AnyProtocol::get(c"UITextInputTraits") {
             let _ = builder.add_protocol(proto);
@@ -75,10 +70,9 @@ fn rune_text_input_class() -> &'static AnyClass {
         // SAFETY: all method encodings and signatures match UIKit's `UIView`, `UIResponder`,
         // `UITextInputTraits`, `UIKeyInput`, and `UITextInput` ABI contracts.
         unsafe {
-            editing::register_methods(&mut builder);
-            navigation::register_methods(&mut builder);
+            editing::register_methods(builder);
+            navigation::register_methods(builder);
         }
-        builder.register()
     })
 }
 

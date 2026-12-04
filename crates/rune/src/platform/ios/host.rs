@@ -3,6 +3,12 @@
 
 use std::sync::Mutex;
 
+/// Objective-C subclass registration shared by Rune's UIKit classes (declared here so the classes
+/// registered from `view` and `text` reach one helper inside `platform::ios`).
+#[cfg(target_os = "ios")]
+#[path = "objc.rs"]
+pub(super) mod objc;
+
 /// Action `RuneIosAppDelegate::application:didFinishLaunchingWithOptions:` takes for `PENDING_APP`
 /// based on whether the app's `Info.plist` declares `UIApplicationSceneManifest`.
 #[derive(Debug, PartialEq, Eq)]

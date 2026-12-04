@@ -8,9 +8,10 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{msg_send, sel};
 
+use crate::platform::ios::host::objc::rune_subclass;
 use crate::platform::ios::text::session::SessionId;
 
 // ── RuneTextPosition (`UITextPosition` subclass) ────────────────────────────────────────────
@@ -20,13 +21,7 @@ const POS_OFFSET_IVAR: &CStr = c"_runeOffset";
 
 fn rune_text_position_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let Some(superclass) = AnyClass::get(c"UITextPosition") else {
-            panic!("rune: UIKit UITextPosition class unavailable on iOS");
-        };
-        let Some(mut builder) = ClassBuilder::new(c"RuneTextPosition", superclass) else {
-            return AnyClass::get(c"RuneTextPosition").unwrap_or(superclass);
-        };
+    rune_subclass(&CLASS, c"RuneTextPosition", c"UITextPosition", |builder| {
         builder.add_ivar::<u64>(POS_SESSION_IVAR);
         builder.add_ivar::<usize>(POS_OFFSET_IVAR);
         // SAFETY: method signatures match `NSObject` (`isEqual:`, `hash`).
@@ -37,7 +32,6 @@ fn rune_text_position_class() -> &'static AnyClass {
             );
             builder.add_method(sel!(hash), pos_hash as extern "C" fn(*mut AnyObject, Sel) -> usize);
         }
-        builder.register()
     })
 }
 
@@ -112,13 +106,7 @@ const RANGE_END_IVAR: &CStr = c"_runeEnd";
 
 fn rune_text_range_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let Some(superclass) = AnyClass::get(c"UITextRange") else {
-            panic!("rune: UIKit UITextRange class unavailable on iOS");
-        };
-        let Some(mut builder) = ClassBuilder::new(c"RuneTextRange", superclass) else {
-            return AnyClass::get(c"RuneTextRange").unwrap_or(superclass);
-        };
+    rune_subclass(&CLASS, c"RuneTextRange", c"UITextRange", |builder| {
         builder.add_ivar::<u64>(RANGE_SESSION_IVAR);
         builder.add_ivar::<usize>(RANGE_START_IVAR);
         builder.add_ivar::<usize>(RANGE_END_IVAR);
@@ -145,7 +133,6 @@ fn rune_text_range_class() -> &'static AnyClass {
                 range_hash as extern "C" fn(*mut AnyObject, Sel) -> usize,
             );
         }
-        builder.register()
     })
 }
 

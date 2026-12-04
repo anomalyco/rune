@@ -14,8 +14,7 @@ use std::sync::{Mutex, OnceLock};
 
 use jni_sys::{
     JNI_EDETACHED, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JNINativeMethod, JavaVM,
-    jbyte, jbyteArray, jclass, jint, jintArray, jlong, jmethodID, jobject, jobjectArray, jsize,
-    jstring, jvalue,
+    jbyte, jbyteArray, jclass, jint, jintArray, jlong, jmethodID, jobject, jsize, jstring, jvalue,
 };
 
 static JAVA_VM: AtomicPtr<JavaVM> = AtomicPtr::new(ptr::null_mut());
@@ -197,6 +196,12 @@ impl LocalRef {
         }
     }
 
+    /// Takes ownership of `obj`, a local ref this call just made, so every early return drops
+    /// it with the guard; a null `obj` is a no-op when the guard drops.
+    pub(super) unsafe fn adopt(env: *mut JNIEnv, obj: jobject) -> Self {
+        Self { env, obj }
+    }
+
     pub(super) fn obj(&self) -> jobject {
         self.obj
     }
@@ -231,16 +236,15 @@ pub(super) unsafe fn register_natives(
     unsafe {
         let Some(find_class) = (**env).FindClass else { return false };
         let Some(register) = (**env).RegisterNatives else { return false };
-        let cls: jclass = find_class(env, class_name.as_ptr());
-        if cls.is_null() {
+        let cls = LocalRef::adopt(env, find_class(env, class_name.as_ptr()));
+        if cls.obj().is_null() {
             jni_clear_exception(env);
             return false;
         }
-        let ok = register(env, cls, methods.as_ptr(), methods.len() as jint) == JNI_OK;
+        let ok = register(env, cls.obj(), methods.as_ptr(), methods.len() as jint) == JNI_OK;
         if !ok {
             jni_clear_exception(env);
         }
-        jni_delete_local_ref(env, cls);
         ok
     }
 }
@@ -353,6 +357,16 @@ pub(super) unsafe fn to_jstring(env: *mut JNIEnv, s: &str) -> Option<jstring> {
     }
 }
 
+/// Encodes `s` into a Java `String` owned by a [`LocalRef`], deleted when it drops.
+pub(super) unsafe fn to_jstring_ref(env: *mut JNIEnv, s: &str) -> Option<LocalRef> {
+    // SAFETY: `env` is valid on this thread; `to_jstring` returns a live local ref, which the
+    // guard now owns.
+    unsafe {
+        let jstr = to_jstring(env, s)?;
+        Some(LocalRef::adopt(env, jstr))
+    }
+}
+
 /// Decodes a Java `String` into a Rust `String` via UTF-16 (`GetStringChars`).
 pub(super) unsafe fn from_jstring(env: *mut JNIEnv, jstr: jstring) -> Option<String> {
     if jstr.is_null() {
@@ -401,22 +415,18 @@ pub(super) unsafe fn to_jint_array(env: *mut JNIEnv, values: &[jint]) -> Option<
     }
 }
 
-unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<jbyteArray> {
+unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
     let len = jsize::try_from(bytes.len()).ok()?;
     // SAFETY: `env` is valid; `SetByteArrayRegion` copies `len` bytes when non-empty.
     unsafe {
-        let arr = (**env).NewByteArray?(env, len);
-        if jni_clear_exception(env) || arr.is_null() {
+        let arr = LocalRef::adopt(env, (**env).NewByteArray?(env, len));
+        if jni_clear_exception(env) || arr.obj().is_null() {
             return None;
         }
         if !bytes.is_empty() {
-            let Some(set_region) = (**env).SetByteArrayRegion else {
-                jni_delete_local_ref(env, arr);
-                return None;
-            };
-            set_region(env, arr, 0, len, bytes.as_ptr().cast::<jbyte>());
+            let set_region = (**env).SetByteArrayRegion?;
+            set_region(env, arr.obj(), 0, len, bytes.as_ptr().cast::<jbyte>());
             if jni_clear_exception(env) {
-                jni_delete_local_ref(env, arr);
                 return None;
             }
         }
@@ -424,6 +434,7 @@ unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<jbyteArray> {
     }
 }
 
+/// Decodes a Java `byte[]` into its bytes, or `None` when the array is null or unreadable.
 unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>> {
     if arr.is_null() {
         return None;
@@ -470,15 +481,14 @@ pub(super) unsafe fn register_clipboard_natives(env: *mut JNIEnv) {
         let (Some(find_class), Some(register)) = ((**env).FindClass, (**env).RegisterNatives) else {
             return;
         };
-        let cls: jclass = find_class(env, c"dev/rune/RuneClipboard".as_ptr());
-        if cls.is_null() {
+        let cls = LocalRef::adopt(env, find_class(env, c"dev/rune/RuneClipboard".as_ptr()));
+        if cls.obj().is_null() {
             jni_clear_exception(env);
             return;
         }
-        if register(env, cls, methods.as_ptr(), methods.len() as jint) != JNI_OK {
+        if register(env, cls.obj(), methods.as_ptr(), methods.len() as jint) != JNI_OK {
             jni_clear_exception(env);
         }
-        jni_delete_local_ref(env, cls);
     }
 }
 
@@ -532,29 +542,27 @@ pub(super) unsafe fn init_clipboard(env: *mut JNIEnv, view: jobject, get_clipboa
         ) else {
             return;
         };
-        let cb_local = call_obj(env, view, get_clipboard, ptr::null());
-        if jni_clear_exception(env) || cb_local.is_null() {
+        let cb_local = LocalRef::adopt(env, call_obj(env, view, get_clipboard, ptr::null()));
+        if jni_clear_exception(env) || cb_local.obj().is_null() {
             return;
         }
-        let cls = get_class(env, cb_local);
-        if jni_clear_exception(env) || cls.is_null() {
-            jni_delete_local_ref(env, cb_local);
+        let cls = LocalRef::adopt(env, get_class(env, cb_local.obj()));
+        if jni_clear_exception(env) || cls.obj().is_null() {
             return;
         }
-        let revision_m = method_id(env, cls, c"revision", c"()J");
-        let read_text = method_id(env, cls, c"readText", c"()Ljava/lang/String;");
-        let read_content = method_id(env, cls, c"readContent", c"(Z)[Ljava/lang/Object;");
+        let revision_m = method_id(env, cls.obj(), c"revision", c"()J");
+        let read_text = method_id(env, cls.obj(), c"readText", c"()Ljava/lang/String;");
+        let read_content = method_id(env, cls.obj(), c"readContent", c"(Z)[Ljava/lang/Object;");
         let write_text =
-            method_id(env, cls, c"writeText", c"(Ljava/lang/String;Z)Ljava/lang/String;");
+            method_id(env, cls.obj(), c"writeText", c"(Ljava/lang/String;Z)Ljava/lang/String;");
         let write_html = method_id(
             env,
-            cls,
+            cls.obj(),
             c"writeHtml",
             c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
         );
-        let write_image = method_id(env, cls, c"writeImage", c"([B)Ljava/lang/String;");
-        let clear = method_id(env, cls, c"clear", c"()Ljava/lang/String;");
-        jni_delete_local_ref(env, cls);
+        let write_image = method_id(env, cls.obj(), c"writeImage", c"([B)Ljava/lang/String;");
+        let clear = method_id(env, cls.obj(), c"clear", c"()Ljava/lang/String;");
 
         if revision_m.is_null()
             || read_text.is_null()
@@ -564,17 +572,15 @@ pub(super) unsafe fn init_clipboard(env: *mut JNIEnv, view: jobject, get_clipboa
             || write_image.is_null()
             || clear.is_null()
         {
-            jni_delete_local_ref(env, cb_local);
             return;
         }
 
-        let initial_rev = call_long(env, cb_local, revision_m, ptr::null());
+        let initial_rev = call_long(env, cb_local.obj(), revision_m, ptr::null());
         if !jni_clear_exception(env) && initial_rev > 0 {
             CLIPBOARD_REVISION.store(initial_rev as u64, Ordering::Release);
         }
 
-        let global = new_global(env, cb_local);
-        jni_delete_local_ref(env, cb_local);
+        let global = new_global(env, cb_local.obj());
         if jni_clear_exception(env) || global.is_null() {
             return;
         }
@@ -604,35 +610,29 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
                 let Some(target) = guard.as_ref() else {
                     return Err("no active Android view".into());
                 };
-                let Some(new_local) = (**env).NewLocalRef else {
-                    return Err("JNI NewLocalRef unavailable".into());
-                };
-                let local = new_local(env, target.obj);
-                if jni_clear_exception(env) || local.is_null() {
+                let Some(local) = LocalRef::promote(env, target.obj) else {
                     return Err("no active Android view".into());
-                }
+                };
                 (local, target.open_url)
             };
-            let Some(url_jstr) = to_jstring(env, url) else {
-                jni_delete_local_ref(env, view_local);
+            let Some(url_jstr) = to_jstring_ref(env, url) else {
                 return Err("failed to encode link for Android".into());
             };
-            let arg = jvalue { l: url_jstr };
-            let ret = (**env)
-                .CallObjectMethodA
-                .map(|call| call(env, view_local, method, &arg))
-                .unwrap_or(ptr::null_mut());
-            jni_delete_local_ref(env, url_jstr);
-            jni_delete_local_ref(env, view_local);
+            let arg = jvalue { l: url_jstr.obj() };
+            let ret = LocalRef::adopt(
+                env,
+                (**env)
+                    .CallObjectMethodA
+                    .map(|call| call(env, view_local.obj(), method, &arg))
+                    .unwrap_or(ptr::null_mut()),
+            );
             if jni_clear_exception(env) {
                 return Err("Android link launch threw an exception".into());
             }
-            if ret.is_null() {
+            if ret.obj().is_null() {
                 return Ok(());
             }
-            let msg = from_jstring(env, ret).unwrap_or_else(|| "couldn't open link".into());
-            jni_delete_local_ref(env, ret);
-            Err(msg)
+            Err(from_jstring(env, ret.obj()).unwrap_or_else(|| "couldn't open link".into()))
         }
     })
     .unwrap_or_else(|| Err("Android JNI unavailable".into()))
@@ -658,16 +658,14 @@ unsafe fn call_string_result(
         let Some(call) = (**env).CallObjectMethodA else {
             return Err("JNI CallObjectMethodA unavailable".into());
         };
-        let ret = call(env, obj, method, args);
+        let ret = LocalRef::adopt(env, call(env, obj, method, args));
         if jni_clear_exception(env) {
             return Err("Android clipboard call threw an exception".into());
         }
-        if ret.is_null() {
+        if ret.obj().is_null() {
             return Ok(());
         }
-        let msg = from_jstring(env, ret).unwrap_or_else(|| "Android clipboard failed".into());
-        jni_delete_local_ref(env, ret);
-        Err(msg)
+        Err(from_jstring(env, ret.obj()).unwrap_or_else(|| "Android clipboard failed".into()))
     }
 }
 
@@ -676,11 +674,9 @@ pub(crate) fn clipboard_write_text(text: &str, sensitive: bool) -> Result<(), St
     with_jni_env(|env| {
         // SAFETY: `env` is attached on this thread and `cb` holds process-wide global handles.
         unsafe {
-            let Some(jtext) = to_jstring(env, text) else { return Err("failed to encode clipboard text".into()) };
-            let args = [jvalue { l: jtext }, jvalue { z: if sensitive { JNI_TRUE } else { JNI_FALSE } }];
-            let res = call_string_result(env, cb.obj, cb.write_text, args.as_ptr());
-            jni_delete_local_ref(env, jtext);
-            res
+            let Some(jtext) = to_jstring_ref(env, text) else { return Err("failed to encode clipboard text".into()) };
+            let args = [jvalue { l: jtext.obj() }, jvalue { z: if sensitive { JNI_TRUE } else { JNI_FALSE } }];
+            call_string_result(env, cb.obj, cb.write_text, args.as_ptr())
         }
     })
     .unwrap_or_else(|| Err("Android JNI unavailable".into()))
@@ -691,16 +687,12 @@ pub(crate) fn clipboard_write_html(text: &str, html: &str) -> Result<(), String>
     with_jni_env(|env| {
         // SAFETY: `env` is attached on this thread and `cb` holds process-wide global handles.
         unsafe {
-            let Some(jtext) = to_jstring(env, text) else { return Err("failed to encode clipboard text".into()) };
-            let Some(jhtml) = to_jstring(env, html) else {
-                jni_delete_local_ref(env, jtext);
+            let Some(jtext) = to_jstring_ref(env, text) else { return Err("failed to encode clipboard text".into()) };
+            let Some(jhtml) = to_jstring_ref(env, html) else {
                 return Err("failed to encode clipboard HTML".into());
             };
-            let args = [jvalue { l: jtext }, jvalue { l: jhtml }];
-            let res = call_string_result(env, cb.obj, cb.write_html, args.as_ptr());
-            jni_delete_local_ref(env, jhtml);
-            jni_delete_local_ref(env, jtext);
-            res
+            let args = [jvalue { l: jtext.obj() }, jvalue { l: jhtml.obj() }];
+            call_string_result(env, cb.obj, cb.write_html, args.as_ptr())
         }
     })
     .unwrap_or_else(|| Err("Android JNI unavailable".into()))
@@ -712,10 +704,8 @@ pub(crate) fn clipboard_write_image(png: &[u8]) -> Result<(), String> {
         // SAFETY: `env` is attached on this thread and `cb` holds process-wide global handles.
         unsafe {
             let Some(jbytes) = to_jbyte_array(env, png) else { return Err("failed to allocate clipboard image buffer".into()) };
-            let arg = jvalue { l: jbytes };
-            let res = call_string_result(env, cb.obj, cb.write_image, &arg);
-            jni_delete_local_ref(env, jbytes);
-            res
+            let arg = jvalue { l: jbytes.obj() };
+            call_string_result(env, cb.obj, cb.write_image, &arg)
         }
     })
     .unwrap_or_else(|| Err("Android JNI unavailable".into()))
@@ -736,13 +726,11 @@ pub(crate) fn clipboard_read_text() -> Option<String> {
         // SAFETY: `env` is attached on this thread and `cb` holds process-wide global handles.
         unsafe {
             let call = (**env).CallObjectMethodA?;
-            let ret = call(env, cb.obj, cb.read_text, ptr::null());
-            if jni_clear_exception(env) || ret.is_null() {
+            let ret = LocalRef::adopt(env, call(env, cb.obj, cb.read_text, ptr::null()));
+            if jni_clear_exception(env) || ret.obj().is_null() {
                 return None;
             }
-            let text = from_jstring(env, ret);
-            jni_delete_local_ref(env, ret);
-            text
+            from_jstring(env, ret.obj())
         }
     })
     .flatten()
@@ -759,38 +747,36 @@ pub(crate) fn clipboard_read_content(
             let get_len = (**env).GetArrayLength?;
             let get_elem = (**env).GetObjectArrayElement?;
             let arg = jvalue { z: if include_image { JNI_TRUE } else { JNI_FALSE } };
-            let arr: jobjectArray = call(env, cb.obj, cb.read_content, &arg);
-            if jni_clear_exception(env) || arr.is_null() {
+            let arr = LocalRef::adopt(env, call(env, cb.obj, cb.read_content, &arg));
+            if jni_clear_exception(env) || arr.obj().is_null() {
                 return None;
             }
-            let len = get_len(env, arr);
+            let len = get_len(env, arr.obj());
             if jni_clear_exception(env) || len < 3 {
-                jni_delete_local_ref(env, arr);
                 return None;
             }
             // Check after each read: the next JNI call must not run with an exception pending.
             let mut elems: [jobject; 3] = [ptr::null_mut(); 3];
             let mut failed = false;
             for (index, elem) in (0..).zip(elems.iter_mut()) {
-                *elem = get_elem(env, arr, index);
+                *elem = get_elem(env, arr.obj(), index);
                 if jni_clear_exception(env) {
                     failed = true;
                     break;
                 }
             }
             let [text_obj, html_obj, png_obj] = elems;
-            let text = if failed { None } else { from_jstring(env, text_obj) };
-            let html = if failed { None } else { from_jstring(env, html_obj) };
-            let png = if failed { None } else { from_jbyte_array(env, png_obj) };
-            jni_delete_local_ref(env, text_obj);
-            jni_delete_local_ref(env, html_obj);
-            jni_delete_local_ref(env, png_obj);
-            jni_delete_local_ref(env, arr);
+            let text_obj = LocalRef::adopt(env, text_obj);
+            let html_obj = LocalRef::adopt(env, html_obj);
+            let png_obj = LocalRef::adopt(env, png_obj);
             if failed {
-                None
-            } else {
-                Some((text, html, png))
+                return None;
             }
+            Some((
+                from_jstring(env, text_obj.obj()),
+                from_jstring(env, html_obj.obj()),
+                from_jbyte_array(env, png_obj.obj()),
+            ))
         }
     })
     .flatten()

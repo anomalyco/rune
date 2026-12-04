@@ -9,13 +9,14 @@ use std::sync::OnceLock;
 
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 
 #[cfg(feature = "accessibility")]
 use crate::platform::ios::accessibility;
 use crate::platform::ios::edit_actions;
+use crate::platform::ios::host::objc::rune_subclass;
 use crate::platform::ios::insets;
 use crate::platform::ios::links;
 use crate::platform::ios::machine::Event;
@@ -49,13 +50,7 @@ unsafe impl Encode for UiEdgeInsets {
 
 pub(super) fn rune_view_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let Some(superclass) = AnyClass::get(c"UIView") else {
-            panic!("rune: UIKit UIView class unavailable on iOS");
-        };
-        let Some(mut builder) = ClassBuilder::new(c"RuneView", superclass) else {
-            return AnyClass::get(c"RuneView").unwrap_or(superclass);
-        };
+    rune_subclass(&CLASS, c"RuneView", c"UIView", |builder| {
         builder.add_ivar::<*mut c_void>(STATE_IVAR);
         // SAFETY: all method encodings and signatures match UIKit's `UIView` / `UIResponder`
         // Objective-C ABI contracts.
@@ -101,18 +96,17 @@ pub(super) fn rune_view_class() -> &'static AnyClass {
                 touches_cancelled
                     as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
             );
-            presses::register_methods(&mut builder);
-            edit_actions::register_methods(&mut builder);
-            undo::register_motion_methods(&mut builder);
+            presses::register_methods(builder);
+            edit_actions::register_methods(builder);
+            undo::register_motion_methods(builder);
             #[cfg(feature = "accessibility")]
-            accessibility::register_view_methods(&mut builder);
+            accessibility::register_view_methods(builder);
             builder.add_method(
                 sel!(handleOpenURL:),
                 handle_open_url as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
             );
             builder.add_method(sel!(dealloc), dealloc_view as extern "C" fn(*mut AnyObject, Sel));
         }
-        builder.register()
     })
 }
 

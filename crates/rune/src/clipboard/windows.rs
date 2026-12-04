@@ -193,8 +193,8 @@ pub(super) mod win32 {
     use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-        GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatW, SetClipboardData,
+        GetClipboardFormatNameW, IsClipboardFormatAvailable,
+        OpenClipboard as Win32OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -219,12 +219,81 @@ pub(super) mod win32 {
     fn open_clipboard_retry() -> bool {
         for _ in 0..5 {
             // SAFETY: null HWND opens the clipboard for the current task.
-            if unsafe { OpenClipboard(core::ptr::null_mut()) } != 0 {
+            if unsafe { Win32OpenClipboard(core::ptr::null_mut()) } != 0 {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    /// The clipboard, opened for this task and closed when dropped, so every early return below
+    /// releases it instead of repeating `CloseClipboard`.
+    struct OpenClipboard;
+
+    impl OpenClipboard {
+        /// Opens the clipboard, retrying while another process holds it.
+        fn acquire() -> Option<Self> {
+            open_clipboard_retry().then_some(Self)
+        }
+    }
+
+    impl Drop for OpenClipboard {
+        fn drop(&mut self) {
+            // SAFETY: this guard only exists when its own `acquire` opened the clipboard on this
+            // thread, and it closes it exactly once.
+            unsafe { let _ = CloseClipboard(); }
+        }
+    }
+
+    /// Global-memory handles allocated for one clipboard write: whatever is still here when the
+    /// guard drops was never accepted by Windows, so it is freed then.
+    struct Handles(Vec<(u32, HGLOBAL)>);
+
+    impl Handles {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        /// Allocates `bytes` for clipboard format `fmt`, freeing earlier handles if it fails.
+        fn push(&mut self, fmt: u32, bytes: &[u8]) -> Result<(), String> {
+            let handle = alloc_global(bytes)?;
+            self.0.push((fmt, handle));
+            Ok(())
+        }
+
+        /// Hands every handle to `SetClipboardData`, which owns the ones it accepts, and frees
+        /// the rejected ones. Returns how many formats Windows took.
+        ///
+        /// Format `0` (a name Windows refused to register) is never offered.
+        fn hand_over(mut self) -> usize {
+            let mut accepted = 0;
+            for (fmt, handle) in self.0.drain(..) {
+                if fmt == 0 {
+                    // SAFETY: `handle` was allocated by `alloc_global` and never handed to Windows.
+                    unsafe { let _ = GlobalFree(handle); }
+                    continue;
+                }
+                // SAFETY: the clipboard is open and `handle` was allocated by `alloc_global`;
+                // `SetClipboardData` owns it when it returns non-null.
+                if unsafe { SetClipboardData(fmt, handle) }.is_null() {
+                    // SAFETY: Windows did not take the handle, so it is still ours to free.
+                    unsafe { let _ = GlobalFree(handle); }
+                } else {
+                    accepted += 1;
+                }
+            }
+            accepted
+        }
+    }
+
+    impl Drop for Handles {
+        fn drop(&mut self) {
+            for (_, handle) in self.0.drain(..) {
+                // SAFETY: a handle still held here was never handed to Windows.
+                unsafe { let _ = GlobalFree(handle); }
+            }
+        }
     }
 
     fn alloc_global(bytes: &[u8]) -> Result<HGLOBAL, String> {
@@ -356,46 +425,22 @@ pub(super) mod win32 {
             }
         }
 
-        let mut handles: Vec<(u32, HGLOBAL)> = Vec::with_capacity(prepared.len());
+        let mut handles = Handles::new();
         for (fmt, bytes) in prepared {
-            match alloc_global(&bytes) {
-                Ok(h) => handles.push((fmt, h)),
-                Err(e) => {
-                    for (_, h) in handles {
-                        // SAFETY: handles have not been handed to Windows yet.
-                        unsafe { let _ = GlobalFree(h); }
-                    }
-                    return Err(e);
-                }
-            }
+            handles.push(fmt, &bytes)?;
         }
 
-        if !open_clipboard_retry() {
-            for (_, h) in handles {
-                // SAFETY: clipboard could not be opened; handles belong to us.
-                unsafe { let _ = GlobalFree(h); }
-            }
+        let Some(_clipboard) = OpenClipboard::acquire() else {
             return Err("OpenClipboard failed".into());
-        }
+        };
 
-        // SAFETY: clipboard is open; `EmptyClipboard` clears it, every handle handed to
-        // `SetClipboardData` becomes owned by Windows on non-null return and is freed here on null.
+        // SAFETY: clipboard is open; `EmptyClipboard` clears it and `hand_over` gives each handle
+        // to `SetClipboardData`, which owns the ones it accepts.
         let written = unsafe {
             if EmptyClipboard() == 0 {
-                let _ = CloseClipboard();
-                for (_, h) in handles { let _ = GlobalFree(h); }
                 return Err("EmptyClipboard failed".into());
             }
-            let mut ok_count = 0usize;
-            for (fmt, h) in handles {
-                if SetClipboardData(fmt, h).is_null() {
-                    let _ = GlobalFree(h);
-                } else {
-                    ok_count += 1;
-                }
-            }
-            let _ = CloseClipboard();
-            ok_count
+            handles.hand_over()
         };
         if written > 0 {
             Ok(())
@@ -406,9 +451,9 @@ pub(super) mod win32 {
 
     /// Enumerates all clipboard formats currently offered on Windows, mapped to MIME names.
     pub(in crate::clipboard) fn available_formats() -> Vec<String> {
-        if !open_clipboard_retry() {
+        let Some(_clipboard) = OpenClipboard::acquire() else {
             return Vec::new();
-        }
+        };
         let mut raw = Vec::new();
         let mut fmt = 0u32;
         let mut name_buf = [0u16; 256];
@@ -431,7 +476,6 @@ pub(super) mod win32 {
                     }
                 }
             }
-            let _ = CloseClipboard();
         }
         normalize_offered_types(raw)
     }
@@ -439,10 +483,10 @@ pub(super) mod win32 {
     /// Reads raw bytes for `mime` from the Windows clipboard, supporting standard and custom
     /// `RegisterClipboardFormatW` formats.
     pub(in crate::clipboard) fn read_format(mime: &str) -> Option<Vec<u8>> {
-        if !open_clipboard_retry() {
+        let Some(_clipboard) = OpenClipboard::acquire() else {
             return None;
-        }
-        let result = match mime_to_win_format(mime) {
+        };
+        match mime_to_win_format(mime) {
             WinFormatKind::UnicodeText => read_format_bytes(CF_UNICODETEXT, MAX_FORMAT_BYTES)
                 .and_then(|b| decode_utf16_nul(&b))
                 .map(String::into_bytes)
@@ -459,10 +503,7 @@ pub(super) mod win32 {
                 read_format_bytes(CF_HDROP, MAX_FORMAT_BYTES).map(|b| uri_list_from_paths(&unpack_hdrop(&b)))
             }),
             WinFormatKind::Registered(name) => read_format_bytes(register_format(name), MAX_FORMAT_BYTES),
-        };
-        // SAFETY: clipboard was opened above.
-        unsafe { let _ = CloseClipboard(); }
-        result
+        }
     }
 
     /// Writes registered `"PNG"` first and `CF_DIBV5` second in one clipboard transaction,
@@ -476,51 +517,26 @@ pub(super) mod win32 {
     ) -> Result<(), String> {
         let dib = pack_dibv5(width, height, rgba)
             .ok_or_else(|| "clipboard image exceeds DIB size limits".to_string())?;
-        let png_h = alloc_global(png)?;
-        let dib_h = match alloc_global(&dib) {
-            Ok(h) => h,
-            Err(e) => {
-                // SAFETY: `png_h` was allocated by `alloc_global` and has not been handed to Windows.
-                unsafe { let _ = GlobalFree(png_h); }
-                return Err(e);
-            }
-        };
         let png_fmt = register_format("PNG");
-        if !open_clipboard_retry() {
-            // SAFETY: clipboard could not be opened; both handles belong to us.
-            unsafe {
-                let _ = GlobalFree(png_h);
-                let _ = GlobalFree(dib_h);
-            }
+        let mut handles = Handles::new();
+        handles.push(png_fmt, png)?;
+        handles.push(CF_DIBV5, &dib)?;
+
+        let Some(_clipboard) = OpenClipboard::acquire() else {
             return Err("OpenClipboard failed".into());
-        }
-        // SAFETY: clipboard is held open; handles transferred to `SetClipboardData` are owned by
-        // Windows on success and freed here on failure.
-        unsafe {
+        };
+        // SAFETY: clipboard is open; `EmptyClipboard` clears it and `hand_over` gives each handle
+        // to `SetClipboardData`, which owns the ones it accepts.
+        let written = unsafe {
             if EmptyClipboard() == 0 {
-                let _ = CloseClipboard();
-                let _ = GlobalFree(png_h);
-                let _ = GlobalFree(dib_h);
                 return Err("EmptyClipboard failed".into());
             }
-            let png_ok = if png_fmt != 0 && !SetClipboardData(png_fmt, png_h).is_null() {
-                true
-            } else {
-                let _ = GlobalFree(png_h);
-                false
-            };
-            let dib_ok = if !SetClipboardData(CF_DIBV5, dib_h).is_null() {
-                true
-            } else {
-                let _ = GlobalFree(dib_h);
-                false
-            };
-            let _ = CloseClipboard();
-            if png_ok || dib_ok {
-                Ok(())
-            } else {
-                Err("SetClipboardData failed for clipboard image".into())
-            }
+            handles.hand_over()
+        };
+        if written > 0 {
+            Ok(())
+        } else {
+            Err("SetClipboardData failed for clipboard image".into())
         }
     }
 
@@ -533,27 +549,24 @@ pub(super) mod win32 {
         if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
             return None;
         }
-        if !open_clipboard_retry() {
+        let Some(_clipboard) = OpenClipboard::acquire() else {
             return None;
-        }
-        // SAFETY: clipboard is held open around `GetClipboardData` and closed before returning,
-        // and `ptr` is non-null and locked via `GlobalLock` for `size` bytes.
+        };
+        // SAFETY: the clipboard is held open by the guard, and `ptr` is non-null and locked via
+        // `GlobalLock` for `size` bytes.
         unsafe {
             let handle = GetClipboardData(format);
-            let out = if !handle.is_null() {
-                let size = GlobalSize(handle);
-                let ptr = GlobalLock(handle) as *const u8;
-                let res = (!ptr.is_null() && size > 0 && size <= html::MAX_RICH_BYTES * 2)
-                    .then(|| html::unpack_cf_html(core::slice::from_raw_parts(ptr, size)))
-                    .flatten();
-                if !ptr.is_null() {
-                    let _ = GlobalUnlock(handle);
-                }
-                res
-            } else {
-                None
-            };
-            let _ = CloseClipboard();
+            if handle.is_null() {
+                return None;
+            }
+            let size = GlobalSize(handle);
+            let ptr = GlobalLock(handle) as *const u8;
+            let out = (!ptr.is_null() && size > 0 && size <= html::MAX_RICH_BYTES * 2)
+                .then(|| html::unpack_cf_html(core::slice::from_raw_parts(ptr, size)))
+                .flatten();
+            if !ptr.is_null() {
+                let _ = GlobalUnlock(handle);
+            }
             out
         }
     }

@@ -170,23 +170,12 @@ pub(super) fn step<H: PartialEq, R, U>(
                             }
                             effects.push(Effect::ReplyRegister { reply: batch.reply, results });
                         }
-                        if bound.is_empty() || committed.is_empty() {
-                            effects.push(Effect::CloseSession(outcome.session));
-                            *state = State::Idle { committed };
-                        } else {
-                            *state = State::Bound { session: outcome.session, committed, active: Vec::new() };
-                        }
+                        commit_bind(state, outcome, committed, &mut effects);
                     }
                     Err(err) => {
-                        for batch in batches {
-                            let results = batch.entries.into_iter().map(|entry| match entry {
-                                Ok(_) => Err(err.clone()),
-                                Err(local) => Err(local),
-                            }).collect();
-                            effects.push(Effect::ReplyRegister { reply: batch.reply, results });
-                        }
                         should_restore = !committed.is_empty();
                         *state = State::Idle { committed };
+                        fail_in_flight(InFlight::Register { batches }, err, &mut effects);
                     }
                 },
                 InFlight::Unregister { target, replies } => match result {
@@ -194,29 +183,15 @@ pub(super) fn step<H: PartialEq, R, U>(
                         for reply in replies {
                             effects.push(Effect::ReplyUnregister { reply, result: Ok(()) });
                         }
-                        if outcome.bound_portal_ids.is_empty() || target.is_empty() {
-                            effects.push(Effect::CloseSession(outcome.session));
-                            *state = State::Idle { committed: target };
-                        } else {
-                            *state = State::Bound { session: outcome.session, committed: target, active: Vec::new() };
-                        }
+                        commit_bind(state, outcome, target, &mut effects);
                     }
                     Err(err) => {
-                        for reply in replies {
-                            effects.push(Effect::ReplyUnregister { reply, result: Err(err.clone()) });
-                        }
                         *state = State::Idle { committed };
+                        fail_in_flight(InFlight::Unregister { target, replies }, err, &mut effects);
                     }
                 },
                 InFlight::Restore => match result {
-                    Ok(outcome) => {
-                        if outcome.bound_portal_ids.is_empty() || committed.is_empty() {
-                            effects.push(Effect::CloseSession(outcome.session));
-                            *state = State::Idle { committed };
-                        } else {
-                            *state = State::Bound { session: outcome.session, committed, active: Vec::new() };
-                        }
-                    }
+                    Ok(outcome) => commit_bind(state, outcome, committed, &mut effects),
                     Err(_) => {
                         *state = State::Idle { committed };
                     }
@@ -265,7 +240,7 @@ pub(super) fn step<H: PartialEq, R, U>(
             State::Bound { session, .. } => effects.push(Effect::CloseSession(session)),
             State::Binding { attempt, in_flight, queued, .. } => {
                 effects.push(Effect::CancelBind(attempt));
-                fail_in_flight(in_flight, &mut effects);
+                fail_in_flight(in_flight, ShortcutError::NotRunning, &mut effects);
                 for op in queued {
                     match op {
                         QueuedOp::Register { items, reply } => {
@@ -283,12 +258,34 @@ pub(super) fn step<H: PartialEq, R, U>(
     effects
 }
 
-fn fail_in_flight<H, R, U>(in_flight: InFlight<R, U>, effects: &mut Effects<Effect<H, R, U>>) {
+/// Settles a successful bind: keeps `outcome.session` bound to `committed`, or closes it and
+/// stays `Idle` when the portal bound nothing the session could hold.
+fn commit_bind<H, R, U>(
+    state: &mut State<H, R, U>,
+    outcome: BindOutcome<H>,
+    committed: Vec<PortalShortcut>,
+    effects: &mut Effects<Effect<H, R, U>>,
+) {
+    if outcome.bound_portal_ids.is_empty() || committed.is_empty() {
+        effects.push(Effect::CloseSession(outcome.session));
+        *state = State::Idle { committed };
+    } else {
+        *state = State::Bound { session: outcome.session, committed, active: Vec::new() };
+    }
+}
+
+/// Fails every caller waiting on `in_flight` with `error`, keeping the local `Conflict`s and
+/// `InvalidAccelerator`s a register batch had already rejected before contacting the portal.
+fn fail_in_flight<H, R, U>(
+    in_flight: InFlight<R, U>,
+    error: ShortcutError,
+    effects: &mut Effects<Effect<H, R, U>>,
+) {
     match in_flight {
         InFlight::Register { batches } => {
             for batch in batches {
                 let results = batch.entries.into_iter().map(|entry| match entry {
-                    Ok(_) => Err(ShortcutError::NotRunning),
+                    Ok(_) => Err(error.clone()),
                     Err(local) => Err(local),
                 }).collect();
                 effects.push(Effect::ReplyRegister { reply: batch.reply, results });
@@ -296,7 +293,7 @@ fn fail_in_flight<H, R, U>(in_flight: InFlight<R, U>, effects: &mut Effects<Effe
         }
         InFlight::Unregister { replies, .. } => {
             for reply in replies {
-                effects.push(Effect::ReplyUnregister { reply, result: Err(ShortcutError::NotRunning) });
+                effects.push(Effect::ReplyUnregister { reply, result: Err(error.clone()) });
             }
         }
         InFlight::Restore => {}
@@ -473,3 +470,89 @@ fn start_unregisters<H, R, U>(
 #[cfg(test)]
 #[path = "wayland_session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    fn shortcut(id: u32) -> PortalShortcut {
+        PortalShortcut {
+            id: ShortcutId(id),
+            portal_id: format!("shortcut-{id}"),
+            description: format!("Shortcut {id}"),
+            preferred_trigger: "CTRL+ALT+c".into(),
+        }
+    }
+
+    #[test]
+    fn commit_bind_keeps_a_session_that_bound_its_shortcuts() {
+        let mut state: State<&'static str, u32, u32> = State::Idle { committed: Vec::new() };
+        let mut effects = Effects::none();
+        commit_bind(
+            &mut state,
+            BindOutcome { session: "s1", bound_portal_ids: vec!["shortcut-1".into()] },
+            vec![shortcut(1)],
+            &mut effects,
+        );
+        assert!(matches!(state, State::Bound { session: "s1", .. }));
+        assert!(effects.into_iter().next().is_none(), "keeping a session asks for no effect");
+    }
+
+    #[test]
+    fn commit_bind_closes_a_session_that_bound_nothing() {
+        let mut state: State<&'static str, u32, u32> = State::Idle { committed: Vec::new() };
+        let mut effects = Effects::none();
+        commit_bind(
+            &mut state,
+            BindOutcome { session: "s1", bound_portal_ids: Vec::new() },
+            vec![shortcut(1)],
+            &mut effects,
+        );
+        assert!(matches!(state, State::Idle { committed } if committed.len() == 1));
+        assert_eq!(effects.into_iter().collect::<Vec<_>>(), vec![Effect::CloseSession("s1")]);
+    }
+
+    #[test]
+    fn fail_in_flight_keeps_local_register_errors_and_fails_accepted_ones() {
+        let mut effects = Effects::none();
+        fail_in_flight::<&'static str, u32, u32>(
+            InFlight::Register {
+                batches: vec![PendingRegister {
+                    entries: vec![Ok(shortcut(1)), Err(ShortcutError::Conflict)],
+                    reply: 7,
+                }],
+            },
+            ShortcutError::NotRunning,
+            &mut effects,
+        );
+        let effects: Vec<_> = effects.into_iter().collect();
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            Effect::ReplyRegister { reply, results } => {
+                assert_eq!(*reply, 7);
+                assert_eq!(
+                    results,
+                    &vec![Err(ShortcutError::NotRunning), Err(ShortcutError::Conflict)],
+                );
+            }
+            other => panic!("unexpected effect: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fail_in_flight_replies_to_every_unregister_caller() {
+        let mut effects = Effects::none();
+        fail_in_flight::<&'static str, u32, u32>(
+            InFlight::Unregister { target: vec![shortcut(1)], replies: vec![3, 4] },
+            ShortcutError::NotRunning,
+            &mut effects,
+        );
+        assert_eq!(
+            effects.into_iter().collect::<Vec<_>>(),
+            vec![
+                Effect::ReplyUnregister { reply: 3, result: Err(ShortcutError::NotRunning) },
+                Effect::ReplyUnregister { reply: 4, result: Err(ShortcutError::NotRunning) },
+            ]
+        );
+    }
+}

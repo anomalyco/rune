@@ -374,6 +374,32 @@ pub(super) struct PlatformHandle {
     ctx: SendCtx,
 }
 
+/// The queue and context of a stream that is still opening: disposed unless
+/// [`Opening::disarm`] hands them to the live [`PlatformHandle`], so every failed step of
+/// `open_stream` tears the queue down without its own `dispose_queue` call.
+struct Opening(Option<(SendQueue, SendCtx)>);
+
+impl Opening {
+    /// Takes ownership of the queue `AudioQueueNewInput` made and the boxed callback context.
+    fn new(queue: *mut c_void, ctx: *mut CallbackContext) -> Self {
+        Self(Some((SendQueue(queue), SendCtx(ctx))))
+    }
+
+    /// The live handle. The queue stays running and the context stays owned by it.
+    fn disarm(mut self) -> PlatformHandle {
+        let (queue, ctx) = self.0.take().expect("an opening is armed until it is disarmed");
+        PlatformHandle { queue, ctx }
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some((queue, ctx)) = self.0.take() {
+            dispose_queue(queue, ctx);
+        }
+    }
+}
+
 impl PlatformHandle {
     pub(super) fn stop(self) {
         // SAFETY: `ctx.0` remains alive until after `AudioQueueDispose` finishes.
@@ -497,6 +523,8 @@ pub(super) fn open_stream(
         unsafe { drop(Box::from_raw(ctx_ptr)) };
         return Err(AudioInputError::OpenFailed(format!("AudioQueueNewInput failed (OSStatus {status})")));
     }
+    // From here on every failure disposes the queue and its callback context through this guard.
+    let opening = Opening::new(queue, ctx_ptr);
 
     if let Some(uid) = device_id {
         // SAFETY: Creates a temporary UTF-8 `CFStringRef` and assigns it as the queue's device.
@@ -510,7 +538,6 @@ pub(super) fn open_stream(
             )
         };
         if cf_uid.is_null() {
-            dispose_queue(SendQueue(queue), SendCtx(ctx_ptr));
             return Err(AudioInputError::OpenFailed("couldn't allocate CoreFoundation device UID".to_owned()));
         }
         // SAFETY: Sets `kAudioQueueProperty_CurrentDevice` using a pointer to the `CFStringRef`.
@@ -525,7 +552,6 @@ pub(super) fn open_stream(
         // SAFETY: Releases the temporary `CFStringRef`.
         unsafe { CFRelease(cf_uid) };
         if prop_status != 0 {
-            dispose_queue(SendQueue(queue), SendCtx(ctx_ptr));
             return Err(AudioInputError::DeviceNotFound(format!(
                 "couldn't bind audio queue to device '{uid}' (OSStatus {prop_status})"
             )));
@@ -538,7 +564,6 @@ pub(super) fn open_stream(
         // SAFETY: Allocates and enqueues capture buffers owned by `queue`.
         let alloc_status = unsafe { AudioQueueAllocateBuffer(queue, buffer_bytes, &mut buf) };
         if alloc_status != 0 || buf.is_null() {
-            dispose_queue(SendQueue(queue), SendCtx(ctx_ptr));
             return Err(AudioInputError::OpenFailed(format!(
                 "AudioQueueAllocateBuffer failed (OSStatus {alloc_status})"
             )));
@@ -546,7 +571,6 @@ pub(super) fn open_stream(
         // SAFETY: Enqueues the newly allocated buffer.
         let enq_status = unsafe { AudioQueueEnqueueBuffer(queue, buf, 0, std::ptr::null()) };
         if enq_status != 0 {
-            dispose_queue(SendQueue(queue), SendCtx(ctx_ptr));
             return Err(AudioInputError::OpenFailed(format!(
                 "AudioQueueEnqueueBuffer failed (OSStatus {enq_status})"
             )));
@@ -556,12 +580,11 @@ pub(super) fn open_stream(
     // SAFETY: Starts the configured input queue.
     let start_status = unsafe { AudioQueueStart(queue, std::ptr::null()) };
     if start_status != 0 {
-        dispose_queue(SendQueue(queue), SendCtx(ctx_ptr));
         return Err(AudioInputError::OpenFailed(format!("AudioQueueStart failed (OSStatus {start_status})")));
     }
 
     shared.set_resolved_device_id(resolved_uid);
-    Ok(PlatformHandle { queue: SendQueue(queue), ctx: SendCtx(ctx_ptr) })
+    Ok(opening.disarm())
 }
 
 #[cfg(test)]

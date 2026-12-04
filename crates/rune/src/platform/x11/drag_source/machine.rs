@@ -307,37 +307,92 @@ fn session_data_mut(state: &mut State) -> Option<&mut SessionData> {
     }
 }
 
+/// Ends the drag `drag_id` with `outcome`, leaving `state` idle. `flush` also flushes the
+/// connection, as every live-session exit does.
+fn cancel_to(state: &mut State, drag_id: DragId, outcome: DragOutcome, flush: bool, out: &mut Vec<Effect>) {
+    *state = State::Idle;
+    out.push(Effect::Complete { drag_id, outcome });
+    if flush {
+        out.push(Effect::Flush);
+    }
+}
+
+/// Cancels whatever drag `state` holds, releasing the grab and saying goodbye to the hovered
+/// target first when the session was still live.
 fn cancel_active(state: &mut State, flush: bool, out: &mut Vec<Effect>) {
-    match std::mem::take(state) {
-        State::Idle => {}
+    let (drag_id, leave, ungrab) = match std::mem::take(state) {
+        State::Idle => return,
         State::Dragging(s) => {
-            if flush {
-                out.push(Effect::UngrabAndHideIcon);
-                if let Some(h) = s.hover {
-                    out.push(Effect::SendLeave { target: h.target, source_window: s.data.source_window });
-                }
-            }
-            out.push(Effect::Complete { drag_id: s.data.drag_id, outcome: DragOutcome::Cancelled });
-            if flush {
-                out.push(Effect::Flush);
-            }
+            let source_window = s.data.source_window;
+            let leave = s.hover.map(|hover| (hover.target, source_window));
+            (s.data.drag_id, leave, true)
         }
-        State::WaitingStatusOnDrop(s) => {
-            if flush {
-                out.push(Effect::SendLeave { target: s.target, source_window: s.data.source_window });
-            }
-            out.push(Effect::Complete { drag_id: s.data.drag_id, outcome: DragOutcome::Cancelled });
-            if flush {
-                out.push(Effect::Flush);
-            }
+        State::WaitingStatusOnDrop(s) => (s.data.drag_id, Some((s.target, s.data.source_window)), false),
+        State::Dropped(s) => (s.data.drag_id, None, false),
+    };
+    if flush {
+        if ungrab {
+            out.push(Effect::UngrabAndHideIcon);
         }
-        State::Dropped(s) => {
-            out.push(Effect::Complete { drag_id: s.data.drag_id, outcome: DragOutcome::Cancelled });
-            if flush {
-                out.push(Effect::Flush);
-            }
+        if let Some((target, source_window)) = leave {
+            out.push(Effect::SendLeave { target, source_window });
         }
     }
+    cancel_to(state, drag_id, DragOutcome::Cancelled, flush, out);
+}
+
+/// Sends `XdndPosition` for `hover`, or holds the move as its `pending_move` while a status is
+/// outstanding. A move that repeats the last sent action inside the target's suppression
+/// rectangle is dropped.
+fn try_send_position(
+    hover: &mut TargetHover,
+    source_window: u32,
+    root_x: i16,
+    root_y: i16,
+    timestamp: u32,
+    action: XdndAction,
+    out: &mut Vec<Effect>,
+) {
+    if hover.waiting_status {
+        hover.pending_move = Some(PendingMove { root_x, root_y, timestamp, action });
+        return;
+    }
+    let suppressed = action == hover.last_sent_action
+        && hover.suppress_rect.is_some_and(|rect| point_in_rect(i32::from(root_x), i32::from(root_y), rect));
+    if suppressed {
+        return;
+    }
+    hover.waiting_status = true;
+    hover.last_sent_action = action;
+    out.push(Effect::SendPosition {
+        target: hover.target,
+        source_window,
+        root_x,
+        root_y,
+        timestamp,
+        action,
+    });
+    out.push(Effect::Flush);
+}
+
+/// Sends `XdndDrop` for `data` and `target`, schedules the wait for `XdndFinished` that
+/// `status_action` implies, and enters [`State::Dropped`].
+fn enter_dropped(
+    state: &mut State,
+    data: SessionData,
+    target: TargetInfo,
+    status_action: XdndAction,
+    drop_timestamp: u32,
+    out: &mut Vec<Effect>,
+) {
+    out.push(Effect::SendDrop {
+        target,
+        source_window: data.source_window,
+        timestamp: drop_timestamp,
+    });
+    out.push(Effect::ScheduleTimeout(finish_timeout(status_action, data.offered_ops)));
+    out.push(Effect::Flush);
+    *state = State::Dropped(DroppedSession { data, target, status_action });
 }
 
 /// Advances `state` by `event` and returns the ordered side effects to perform.
@@ -358,7 +413,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                 cancel_active(state, true, &mut out);
             }
             if offers.is_empty() {
-                out.push(Effect::Complete { drag_id, outcome: DragOutcome::Cancelled });
+                cancel_to(state, drag_id, DragOutcome::Cancelled, false, &mut out);
                 return out;
             }
             *state = State::Dragging(DraggingSession {
@@ -420,25 +475,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                 }
                 out.push(Effect::Flush);
             } else if let Some(h) = s.hover.as_mut() {
-                if h.waiting_status {
-                    h.pending_move = Some(PendingMove { root_x, root_y, timestamp, action });
-                } else {
-                    let suppressed = action == h.last_sent_action
-                        && h.suppress_rect.is_some_and(|r| point_in_rect(i32::from(root_x), i32::from(root_y), r));
-                    if !suppressed {
-                        h.waiting_status = true;
-                        h.last_sent_action = action;
-                        out.push(Effect::SendPosition {
-                            target: h.target,
-                            source_window: s.data.source_window,
-                            root_x,
-                            root_y,
-                            timestamp,
-                            action,
-                        });
-                        out.push(Effect::Flush);
-                    }
-                }
+                try_send_position(h, s.data.source_window, root_x, root_y, timestamp, action, &mut out);
             } else {
                 out.push(Effect::Flush);
             }
@@ -450,21 +487,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
             if action == h.last_sent_action {
                 return out;
             }
-            if h.waiting_status {
-                h.pending_move = Some(PendingMove { root_x, root_y, timestamp, action });
-            } else {
-                h.waiting_status = true;
-                h.last_sent_action = action;
-                out.push(Effect::SendPosition {
-                    target: h.target,
-                    source_window: s.data.source_window,
-                    root_x,
-                    root_y,
-                    timestamp,
-                    action,
-                });
-                out.push(Effect::Flush);
-            }
+            try_send_position(h, s.data.source_window, root_x, root_y, timestamp, action, &mut out);
         }
         Event::XdndStatus { target, accepted, want_position, suppress_rect, action } => {
             match state {
@@ -478,23 +501,15 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                     h.accepted_action = if accepted { action } else { XdndAction::None };
                     h.suppress_rect = if accepted && !want_position { suppress_rect } else { None };
                     if let Some(pm) = h.pending_move.take() {
-                        let suppressed = pm.action == h.last_sent_action
-                            && h.suppress_rect.is_some_and(|r| {
-                                point_in_rect(i32::from(pm.root_x), i32::from(pm.root_y), r)
-                            });
-                        if !suppressed {
-                            h.waiting_status = true;
-                            h.last_sent_action = pm.action;
-                            out.push(Effect::SendPosition {
-                                target: h.target,
-                                source_window: s.data.source_window,
-                                root_x: pm.root_x,
-                                root_y: pm.root_y,
-                                timestamp: pm.timestamp,
-                                action: pm.action,
-                            });
-                            out.push(Effect::Flush);
-                        }
+                        try_send_position(
+                            h,
+                            s.data.source_window,
+                            pm.root_x,
+                            pm.root_y,
+                            pm.timestamp,
+                            pm.action,
+                            &mut out,
+                        );
                     }
                 }
                 State::WaitingStatusOnDrop(wd) => {
@@ -503,29 +518,13 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                     }
                     let State::WaitingStatusOnDrop(wd) = std::mem::take(state) else { unreachable!() };
                     if accepted {
-                        let timeout = finish_timeout(action, wd.data.offered_ops);
-                        out.push(Effect::SendDrop {
-                            target: wd.target,
-                            source_window: wd.data.source_window,
-                            timestamp: wd.drop_timestamp,
-                        });
-                        out.push(Effect::ScheduleTimeout(timeout));
-                        out.push(Effect::Flush);
-                        *state = State::Dropped(DroppedSession {
-                            data: wd.data,
-                            target: wd.target,
-                            status_action: action,
-                        });
+                        enter_dropped(state, wd.data, wd.target, action, wd.drop_timestamp, &mut out);
                     } else {
                         out.push(Effect::SendLeave {
                             target: wd.target,
                             source_window: wd.data.source_window,
                         });
-                        out.push(Effect::Complete {
-                            drag_id: wd.data.drag_id,
-                            outcome: DragOutcome::Cancelled,
-                        });
-                        out.push(Effect::Flush);
+                        cancel_to(state, wd.data.drag_id, DragOutcome::Cancelled, true, &mut out);
                     }
                 }
                 State::Idle | State::Dropped(_) => {}
@@ -537,19 +536,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
             out.push(Effect::UngrabAndHideIcon);
             match s.hover {
                 Some(h) if h.accepted => {
-                    let timeout = finish_timeout(h.accepted_action, s.data.offered_ops);
-                    out.push(Effect::SendDrop {
-                        target: h.target,
-                        source_window: s.data.source_window,
-                        timestamp,
-                    });
-                    out.push(Effect::ScheduleTimeout(timeout));
-                    out.push(Effect::Flush);
-                    *state = State::Dropped(DroppedSession {
-                        data: s.data,
-                        target: h.target,
-                        status_action: h.accepted_action,
-                    });
+                    enter_dropped(state, s.data, h.target, h.accepted_action, timestamp, &mut out);
                 }
                 Some(h) if h.waiting_status && !h.received_status => {
                     out.push(Effect::ScheduleTimeout(STATUS_BEFORE_DROP_TIMEOUT));
@@ -565,19 +552,9 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                         target: h.target,
                         source_window: s.data.source_window,
                     });
-                    out.push(Effect::Complete {
-                        drag_id: s.data.drag_id,
-                        outcome: DragOutcome::Cancelled,
-                    });
-                    out.push(Effect::Flush);
+                    cancel_to(state, s.data.drag_id, DragOutcome::Cancelled, true, &mut out);
                 }
-                None => {
-                    out.push(Effect::Complete {
-                        drag_id: s.data.drag_id,
-                        outcome: DragOutcome::Cancelled,
-                    });
-                    out.push(Effect::Flush);
-                }
+                None => cancel_to(state, s.data.drag_id, DragOutcome::Cancelled, true, &mut out),
             }
         }
         Event::EscapePressed => {
@@ -725,8 +702,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                 d.data.offered_ops,
                 d.target.version,
             );
-            out.push(Effect::Complete { drag_id: d.data.drag_id, outcome });
-            out.push(Effect::Flush);
+            cancel_to(state, d.data.drag_id, outcome, true, &mut out);
         }
         Event::SelectionClear => {
             cancel_active(state, true, &mut out);
@@ -755,4 +731,160 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
         }
     }
     out
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    fn target(window: u32) -> TargetInfo {
+        TargetInfo { window, proxy: window, version: 5 }
+    }
+
+    fn session_data(offered_ops: DragOperations) -> SessionData {
+        SessionData {
+            drag_id: 11,
+            origin_window: 1,
+            source_window: 2,
+            timestamp: 3,
+            offered_ops,
+            within_app: false,
+            offers: Vec::new(),
+            max_direct_bytes: 1024,
+            incr: Vec::new(),
+        }
+    }
+
+    fn hover() -> TargetHover {
+        TargetHover {
+            target: target(7),
+            waiting_status: false,
+            received_status: true,
+            accepted: false,
+            accepted_action: XdndAction::None,
+            last_sent_action: XdndAction::Move,
+            suppress_rect: None,
+            pending_move: None,
+        }
+    }
+
+    #[test]
+    fn try_send_position_coalesces_while_a_status_is_outstanding() {
+        let mut hover = hover();
+        hover.waiting_status = true;
+        let mut out = Vec::new();
+        try_send_position(&mut hover, 2, 10, 20, 30, XdndAction::Copy, &mut out);
+        assert!(out.is_empty(), "no position may be sent while a status is outstanding");
+        assert_eq!(
+            hover.pending_move,
+            Some(PendingMove { root_x: 10, root_y: 20, timestamp: 30, action: XdndAction::Copy })
+        );
+        assert_eq!(hover.last_sent_action, XdndAction::Move, "the coalesced move is not sent yet");
+    }
+
+    #[test]
+    fn try_send_position_drops_only_a_repeat_inside_the_suppression_rect() {
+        let mut hover = hover();
+        hover.suppress_rect = Some([0, 0, 100, 100]);
+        let mut out = Vec::new();
+        try_send_position(&mut hover, 2, 50, 50, 30, XdndAction::Move, &mut out);
+        assert!(out.is_empty(), "a repeated action inside the rect is suppressed");
+        assert!(!hover.waiting_status);
+
+        try_send_position(&mut hover, 2, 500, 500, 31, XdndAction::Move, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                Effect::SendPosition {
+                    target: target(7),
+                    source_window: 2,
+                    root_x: 500,
+                    root_y: 500,
+                    timestamp: 31,
+                    action: XdndAction::Move,
+                },
+                Effect::Flush,
+            ]
+        );
+        assert!(hover.waiting_status);
+
+        out.clear();
+        hover.waiting_status = false;
+        try_send_position(&mut hover, 2, 50, 50, 32, XdndAction::Copy, &mut out);
+        assert_eq!(out.len(), 2, "a changed action is sent even inside the rect");
+        assert_eq!(hover.last_sent_action, XdndAction::Copy);
+    }
+
+    #[test]
+    fn enter_dropped_sends_the_drop_and_asks_for_the_finish_window() {
+        let mut state = State::Idle;
+        let mut out = Vec::new();
+        enter_dropped(&mut state, session_data(DragOperations::ALL), target(7), XdndAction::Copy, 99, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                Effect::SendDrop { target: target(7), source_window: 2, timestamp: 99 },
+                Effect::ScheduleTimeout(DROP_FINISH_TIMEOUT),
+                Effect::Flush,
+            ]
+        );
+        assert!(matches!(state, State::Dropped(_)));
+
+        let mut state = State::Idle;
+        let mut out = Vec::new();
+        enter_dropped(
+            &mut state,
+            session_data(DragOperations::ALL.with(DragOperation::Ask)),
+            target(7),
+            XdndAction::Copy,
+            100,
+            &mut out,
+        );
+        assert!(
+            out.contains(&Effect::ScheduleTimeout(ASK_FINISH_TIMEOUT)),
+            "an offered Ask action opens the longer finish window"
+        );
+    }
+
+    #[test]
+    fn cancel_to_completes_once_and_flushes_only_when_live() {
+        let mut state = State::Dragging(DraggingSession {
+            data: session_data(DragOperations::COPY),
+            hover: None,
+        });
+        let mut out = Vec::new();
+        cancel_to(&mut state, 11, DragOutcome::Cancelled, false, &mut out);
+        assert_eq!(out, vec![Effect::Complete { drag_id: 11, outcome: DragOutcome::Cancelled }]);
+        assert!(state.is_idle());
+
+        let mut out = Vec::new();
+        cancel_to(&mut state, 11, DragOutcome::Copied, true, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                Effect::Complete { drag_id: 11, outcome: DragOutcome::Copied },
+                Effect::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_active_releases_the_grab_and_the_hovered_target_first() {
+        let mut state = State::Dragging(DraggingSession {
+            data: session_data(DragOperations::COPY),
+            hover: Some(hover()),
+        });
+        let mut out = Vec::new();
+        cancel_active(&mut state, true, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                Effect::UngrabAndHideIcon,
+                Effect::SendLeave { target: target(7), source_window: 2 },
+                Effect::Complete { drag_id: 11, outcome: DragOutcome::Cancelled },
+                Effect::Flush,
+            ]
+        );
+        assert!(state.is_idle());
+    }
 }

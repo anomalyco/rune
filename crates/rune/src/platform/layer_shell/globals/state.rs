@@ -112,6 +112,16 @@ pub(super) struct GlobalsState {
     pub(super) blur_capability_gen: u64,
 }
 
+/// The value `slot` holds when it was bound from the registry global `name`, taken out so the
+/// caller can destroy it. A removal for another global leaves the binding alone.
+fn take_bound<T>(slot: &mut Option<(u32, T)>, name: u32) -> Option<T> {
+    if slot.as_ref().is_some_and(|(bound, _)| *bound == name) {
+        slot.take().map(|(_, value)| value)
+    } else {
+        None
+    }
+}
+
 impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
     fn event(
         state: &mut Self,
@@ -136,83 +146,53 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     state.released_outputs.note(output.id().protocol_id(), name);
                     release_output(conn, output);
                 }
-                if state.shell.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, shell)) = state.shell.take()
-                {
+                if let Some(shell) = take_bound(&mut state.shell, name) {
                     destroy_shell(conn, shell);
                 }
-                if state.cursor_shapes.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, shapes)) = state.cursor_shapes.take()
-                {
+                if let Some(shapes) = take_bound(&mut state.cursor_shapes, name) {
                     shapes.destroy();
                 }
-                if state.pointer_gestures.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, pg)) = state.pointer_gestures.take()
-                {
+                if let Some(pg) = take_bound(&mut state.pointer_gestures, name) {
                     release_pointer_gestures(conn, pg);
                 }
-                if state.fractional_scale_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.fractional_scale_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.fractional_scale_manager, name) {
                     mgr.destroy();
                 }
-                if state.viewporter.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, vp)) = state.viewporter.take()
-                {
+                if let Some(vp) = take_bound(&mut state.viewporter, name) {
                     vp.destroy();
                 }
-                if state.single_pixel_buffer_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.single_pixel_buffer_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.single_pixel_buffer_manager, name) {
                     mgr.destroy();
                 }
-                if state.shm.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, shm)) = state.shm.take()
-                {
+                if let Some(shm) = take_bound(&mut state.shm, name) {
                     release_shm(conn, shm);
                 }
-                if state.data_device_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.data_device_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.data_device_manager, name) {
                     conn.backend().destroy_object(&mgr.id()).ok();
                 }
-                if state.idle_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.idle_inhibit_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.idle_inhibit_manager, name) {
                     mgr.destroy();
                 }
-                if state.shortcuts_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.shortcuts_inhibit_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.shortcuts_inhibit_manager, name) {
                     mgr.destroy();
                 }
-                if state.text_input_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, tim)) = state.text_input_manager.take()
-                {
+                if let Some(tim) = take_bound(&mut state.text_input_manager, name) {
                     tim.destroy();
                 }
-                if state.activation.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, act)) = state.activation.take()
-                {
+                if let Some(act) = take_bound(&mut state.activation, name) {
                     act.destroy();
                 }
-                if state.session_lock_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.session_lock_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.session_lock_manager, name) {
                     mgr.destroy();
                 }
-                if state.ext_blur.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, ext)) = state.ext_blur.take()
-                {
+                if let Some(ext) = take_bound(&mut state.ext_blur, name) {
                     ext.destroy();
                     if state.ext_blur_capable {
                         state.ext_blur_capable = false;
                         state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
                     }
                 }
-                if state.kde_blur.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, kde)) = state.kde_blur.take()
-                {
+                if let Some(kde) = take_bound(&mut state.kde_blur, name) {
                     conn.backend().destroy_object(&kde.id()).ok();
                     state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
                 }
@@ -378,4 +358,24 @@ pub(super) struct GlobalsInner {
     pub(super) globals: Option<GlobalList>,
     pub(super) queue: EventQueue<GlobalsState>,
     pub(super) state: GlobalsState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_bound;
+
+    #[test]
+    fn take_bound_removes_only_the_named_global() {
+        let mut slot = Some((7u32, "manager"));
+        assert_eq!(take_bound(&mut slot, 8), None);
+        assert_eq!(slot, Some((7u32, "manager")), "an unrelated removal must keep the binding");
+        assert_eq!(take_bound(&mut slot, 7), Some("manager"));
+        assert_eq!(slot, None, "the binding is taken out for the caller to destroy");
+    }
+
+    #[test]
+    fn take_bound_of_an_empty_slot_is_none() {
+        let mut slot: Option<(u32, u8)> = None;
+        assert_eq!(take_bound(&mut slot, 3), None);
+    }
 }
