@@ -336,14 +336,25 @@ fn damage_plan_redraws_whole_for_translucent_clear_and_keeps_partial_for_opaque(
         ..Instance::zeroed()
     }];
 
-    // Transparent clear (alpha 0.0, e.g. active WindowBackdrop): partial damage's blended clear
-    // quad cannot erase old pixels, so Damage::plan must request a whole-frame redraw.
+    // Transparent black clear ([0.0; 4], e.g. transparent windows / active WindowBackdrop):
+    // `render::damaged` clears damaged rects with a non-blending pipeline, so partial damage stays active.
     let mut transparent = Damage::default();
     let _ = transparent.plan(&frame1, size, [0.0; 4], swap, atlas, true);
     assert!(
-        matches!(transparent.plan(&frame2, size, [0.0; 4], swap, atlas, true), Plan::All(_)),
-        "transparent clear must draw whole rather than arm partial damage",
+        matches!(transparent.plan(&frame2, size, [0.0; 4], swap, atlas, true), Plan::Part { .. }),
+        "transparent [0.0; 4] clear must allow partial damage",
     );
+
+    // Non-zero translucent clears (0 < alpha < 1 or non-zero RGB with alpha 0) must still draw whole.
+    for translucent_clear in [[0.0, 0.0, 0.0, 0.5], [0.1, 0.1, 0.1, 0.0]] {
+        let mut translucent = Damage::default();
+        let _ = translucent.plan(&frame1, size, translucent_clear, swap, atlas, true);
+        assert_eq!(
+            translucent.plan(&frame2, size, translucent_clear, swap, atlas, true),
+            Plan::All("translucent clear"),
+            "non-zero translucent clear {translucent_clear:?} must draw whole",
+        );
+    }
 
     // Opaque clear (alpha 1.0): partial damage stays active as before.
     let mut opaque = Damage::default();

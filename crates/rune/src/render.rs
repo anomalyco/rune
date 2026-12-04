@@ -96,6 +96,7 @@ use pass::{ActivePass, Backdrop};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use damaged::KeptDraw;
 pub(crate) use damaged::MAX_RECTS;
+pub(crate) use damaged::supports_clear;
 pub(crate) use shader_check::ShaderError;
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]

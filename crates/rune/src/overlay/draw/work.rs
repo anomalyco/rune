@@ -216,7 +216,9 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
             false
         };
         if !armed {
-            let _ = live.damage.plan(&rt.instances, size, clear, swap, atlas, !whole);
+            // Overlays only seed `Damage` for `can_patch_loop`; ordinary overlay frames draw whole,
+            // so skip instance diffing here (`in_place = false`).
+            let _ = live.damage.plan(&rt.instances, size, clear, swap, atlas, false);
         }
     }
     RenderPrep::Ready(PreparedOverlayFrame {

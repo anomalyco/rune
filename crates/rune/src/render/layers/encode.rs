@@ -74,6 +74,7 @@ impl Renderer {
     }
 
     pub(in crate::render) fn encode_layers_timed(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
+        self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
         let mut first = true;
         for (index, l) in self.layers.plan.iter().enumerate().rev() {

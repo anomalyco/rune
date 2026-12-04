@@ -13,6 +13,11 @@
 //! instance still goes through the pass, each scissor kept inside the rectangle
 //! (`ActivePass::borrowed_within`), so what lands there is exactly what a whole frame draws there.
 
+mod cull;
+use cull::{Cull, cull_runs, cycle_cull, units};
+#[cfg(not(target_arch = "wasm32"))]
+use cull::{PresentBaseline, Units, backdrop_effects_fit_present, gather};
+
 use super::*;
 
 /// Rectangles a frame redraws at most.
@@ -49,7 +54,7 @@ const CLEAR_WGSL: &str = r#"
 /// `clear`: opaque clears overwrite via the blended clear quad, and transparent black
 /// (`[0.0; 4]`) overwrites via the non-blending `Clear` pipeline.
 #[inline]
-fn supports_clear(clear: [f32; 4]) -> bool {
+pub(crate) fn supports_clear(clear: [f32; 4]) -> bool {
     clear[3] == 1.0 || clear == [0.0; 4]
 }
 
@@ -202,6 +207,9 @@ pub(super) struct DamageState {
     pub(super) pixel: Option<super::pixel_check::Check>,
     /// What a compositor that opted in to partial frames said of this frame.
     slots: Slots,
+    /// Cleanliness of the previous presented frame and whether this frame ran a matching hooked draw.
+    #[cfg(not(target_arch = "wasm32"))]
+    present_baseline: PresentBaseline,
 }
 
 /// What a compositor that paints only through the renderer (`Compositor::partial_frames`) said of
@@ -216,7 +224,7 @@ impl DamageState {
         self.armed.clear();
         (self.layers_reached, self.slots) = (false, Slots::Off);
         #[cfg(not(target_arch = "wasm32"))]
-        { (self.loop_units, self.pixel, self.looped) = (None, None, false); }
+        { (self.loop_units, self.pixel, self.looped, self.present_baseline) = (None, None, false, PresentBaseline::Stale); }
     }
 }
 
@@ -228,7 +236,10 @@ fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, Dam
         if let Some(r) = d.retained.as_mut() { r.current = false; }
         d.armed.clear();
         d.runs = None;
+        d.layers_reached = false;
         d.drawn = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        { d.present_baseline = PresentBaseline::Stale; }
         damage.clear_poison();
         d
     })
@@ -268,6 +279,7 @@ impl Renderer {
     /// most `MAX_RECTS`) of a `size` drawable of `format`, cleared to `clear`. `copy_dst` is
     /// whether the presentation target supports `COPY_DST`; when false, a fullscreen exact-texel
     /// blit pipeline is prepared instead.
+    #[cfg(test)]
     pub(crate) fn arm_damage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) {
         self.arm_damage_target(device, queue, rects, DamageTarget { clear, size, format, copy_dst });
     }
@@ -344,8 +356,53 @@ impl Renderer {
         }
         d.armed = rects.iter().take(MAX_RECTS).copied().collect();
         d.runs = None;
+        d.layers_reached = false;
         d.clear = clear;
         d.drawn = Some(Err("drawn by the compositor"));
+        #[cfg(not(target_arch = "wasm32"))]
+        d.present_baseline.begin_frame();
+    }
+
+    /// Like [`Self::arm_damage`], additionally culling `instances` and isolated layers per armed
+    /// rectangle (`units` + `cull_runs`) so untouched instances and offscreen layers are skipped
+    /// during the partial pass. Falls back to unculled arming if layers are unbalanced.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn arm_damage_culled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        rects: &[[u32; 4]],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        copy_dst: bool,
+    ) {
+        let target = DamageTarget { clear, size, format, copy_dst };
+        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 {
+            self.arm_damage_target(device, queue, rects, target);
+            return;
+        }
+        let i32_rects: Vec<[i32; 4]> = rects
+            .iter()
+            .take(MAX_RECTS)
+            .map(|&[x, y, w, h]| {
+                let x0 = x.min(i32::MAX as u32) as i32;
+                let y0 = y.min(i32::MAX as u32) as i32;
+                let x1 = x.saturating_add(w).min(i32::MAX as u32) as i32;
+                let y1 = y.saturating_add(h).min(i32::MAX as u32) as i32;
+                [x0, y0, x1, y1]
+            })
+            .collect();
+        if let Ok(u) = units(instances, size) {
+            let (draw, runs, layers) = cull_runs(instances, &u, &i32_rects, &[]);
+            self.arm_damage_target(device, queue, &draw, target);
+            let mut d = lock(&self.damage);
+            d.runs = Some(runs);
+            d.layers_reached = layers;
+        } else {
+            self.arm_damage_target(device, queue, rects, target);
+        }
     }
 
     fn cached_by_paint<T: Clone>(
@@ -448,9 +505,16 @@ impl Renderer {
                 other => other,
             }
         };
-        d.slots = Slots::Off;
+        let slots = std::mem::replace(&mut d.slots, Slots::Off);
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         if drawn.is_err() && let Some(r) = d.retained.as_mut() { r.current = false; }
+        #[cfg(not(target_arch = "wasm32"))]
+        d.present_baseline.finish_frame(
+            drawn.is_ok(),
+            drawn == Err("effect") && slots != Slots::Off && self.in_place_besides_effects().is_ok(),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let _ = slots;
         drop(d);
         #[cfg(not(target_arch = "wasm32"))]
         drop(stale);
@@ -475,6 +539,14 @@ impl Renderer {
         lock(&self.damage).slots != Slots::Off
     }
 
+    fn in_place_besides_effects(&self) -> Result<(), &'static str> {
+        if self.has_backdrop_blur() { return Err("backdrop blur"); }
+        if self.springs.is_some() { return Err("springs"); }
+        if !self.layers.in_place() { return Err("layer"); }
+        if self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) { return Err("surface"); }
+        Ok(())
+    }
+
     /// Whether this frame can redraw only part of its target: nothing draws there but its own
     /// instances (no turned or blurred layer, effect slot, backdrop blur, native surface or GPU
     /// spring moves pixels the instances don't say). With `slots`, effect slots may draw there
@@ -483,11 +555,23 @@ impl Renderer {
     pub(crate) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {
         let backdrop = |i: &Instance| i.kind() == Some(Kind::BackdropBlur) || i.params[0] != 0.0;
         if !self.effects.is_empty() && !(slots && !self.effects.iter().any(|(_, i)| backdrop(i))) { return Err("effect"); }
-        if self.has_backdrop_blur() { return Err("backdrop blur"); }
-        if self.springs.is_some() { return Err("springs"); }
-        if !self.layers.in_place() { return Err("layer"); }
-        if self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) { return Err("surface"); }
-        Ok(())
+        self.in_place_besides_effects()
+    }
+
+    /// Whether a whole-frame GPU fallback (`Err("effect")`) caused solely by `El::effect_backdrop(true)`
+    /// slots may still present only `present` dirty rects (`Present1` / `VK_KHR_incremental_present`)
+    /// because every backdrop slot lies inside a `present` rect. Must be called before
+    /// `damage_drawn()` clears per-frame slot state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn can_present_whole_as_partial(&self, present: &[[i32; 4]], size: (u32, u32)) -> bool {
+        let d = lock(&self.damage);
+        let ready = d.drawn == Some(Err("effect"))
+            && d.slots == Slots::Unchanged
+            && d.present_baseline.can_present_partial();
+        drop(d);
+        ready
+            && self.in_place_besides_effects().is_ok()
+            && backdrop_effects_fit_present(&self.effects, present, size)
     }
 
     /// Rectangles are armed for the next `draw` (asked before it looks up its target's texture).
@@ -525,6 +609,10 @@ impl Renderer {
         if asked.is_some_and(|c| c != d.clear) {
             d.drawn = Some(Err("clear"));
             return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if slots && d.retained.as_ref().is_some_and(|k| (dst.width(), dst.height()) == (k.texture.width(), k.texture.height())) {
+            d.present_baseline.mark_hooked();
         }
         if let Err(why) = self.redraws_in_place(slots && d.slots == Slots::Unchanged) {
             d.drawn = Some(Err(why));
@@ -577,7 +665,11 @@ impl Renderer {
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
             // flushes them too), not in a submission of their own: a submit costs the CPU about as
             // much as the rest of a loop-only frame.
-            if runs.as_ref().is_none_or(|r| r.is_empty()) || layers_reached { self.encode_layers_timed(encoder, None, hook); } else { self.flush_uploads(encoder); }
+            if runs.as_ref().is_none_or(|r| r.is_empty()) || layers_reached || self.layers.has_pending_cache_renders() {
+                self.encode_layers_timed(encoder, None, hook);
+            } else {
+                self.flush_uploads(encoder);
+            }
             self.submit_uploads();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
@@ -665,102 +757,6 @@ impl Renderer {
         d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
         true
     }
-}
-
-/// A loop-only frame's rectangles, the runs drawn in each, and whether a layer is among them.
-type Cull = (Vec<[u32; 4]>, std::sync::Arc<Vec<Vec<std::ops::Range<u32>>>>, bool);
-
-fn rect_empty(b: &[i32; 4]) -> bool {
-    b[2] <= b[0] || b[3] <= b[1]
-}
-
-fn rect_union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
-    if rect_empty(&a) { b } else if rect_empty(&b) { a } else { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] }
-}
-
-/// The rectangles a loop-only frame redraws (each slot's quad 2 px wider, merged with those it
-/// comes within 8 px of, `MAX_RECTS` at most) and, for each, runs of what reaches it, a pixel
-/// wider still: an instance, or a layer's whole scope (its own bounds and all it holds), which
-/// `draw_layer_range` draws as one.
-fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)) -> Result<Cull, &'static str> {
-    let quads = slots.iter().map(|&s| instances.get(s as usize).ok_or("slot")).collect::<Result<Vec<_>, _>>()?;
-    let rects = gather(quads.into_iter(), size);
-    if rects.is_empty() { return Err("nothing drawn"); }
-    let units = units(instances, size)?;
-    Ok(cull_runs(instances, &units, &rects, &[]))
-}
-
-/// The pixels `quads` draw on, each 2 px wider, merged with those it comes within 8 px of,
-/// `MAX_RECTS` at most (x0, y0, x1, y1).
-fn gather<'a>(quads: impl Iterator<Item = &'a Instance>, size: (u32, u32)) -> Vec<[i32; 4]> {
-    let (w, h) = (size.0 as i32, size.1 as i32);
-    let near = |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[2] + 8 && b[0] <= a[2] + 8 && a[1] <= b[3] + 8 && b[1] <= a[3] + 8;
-    let mut rects: Vec<[i32; 4]> = Vec::new();
-    for q in quads {
-        let b = q.pixel_bounds(w, h);
-        if rect_empty(&b) { continue; }
-        let mut b = [(b[0] - 2).max(0), (b[1] - 2).max(0), (b[2] + 2).min(w), (b[3] + 2).min(h)];
-        while let Some(k) = rects.iter().position(|r| near(r, &b)) { b = rect_union(b, rects.swap_remove(k)); }
-        rects.push(b);
-    }
-    while rects.len() > MAX_RECTS {
-        let (Some(a), Some(b)) = (rects.pop(), rects.pop()) else { break };
-        rects.push(rect_union(a, b));
-    }
-    rects
-}
-
-/// What a frame draws, in units: an instance, or a layer's whole scope (its own bounds and all it
-/// holds), which `draw_layer_range` draws as one, each with its pixel bounds.
-type Units = Vec<(std::ops::Range<u32>, [i32; 4])>;
-
-fn units(instances: &[Instance], size: (u32, u32)) -> Result<Units, &'static str> {
-    let (w, h) = (size.0 as i32, size.1 as i32);
-    let bounds = |i: &Instance| i.pixel_bounds(w, h);
-    let mut units: Units = Vec::new();
-    let mut n = 0;
-    while n < instances.len() {
-        let start = n;
-        let mut b = bounds(&instances[n]);
-        if instances[n].kind() == Some(Kind::Layer) {
-            let mut depth = 1;
-            while depth > 0 {
-                n += 1;
-                let i = instances.get(n).ok_or("open layer")?;
-                b = rect_union(b, bounds(i));
-                match i.kind() {
-                    Some(Kind::Layer) => depth += 1,
-                    Some(Kind::LayerEnd) => depth -= 1,
-                    _ => {}
-                }
-            }
-        }
-        n += 1;
-        units.push((start as u32..n as u32, b));
-    }
-    Ok(units)
-}
-
-/// For each of `rects`, runs of the units that reach it, a pixel wider still, and of any unit
-/// holding one of `always` (ascending): instances whose bounds were found before they moved.
-fn cull_runs(instances: &[Instance], units: &Units, rects: &[[i32; 4]], always: &[u32]) -> Cull {
-    let holds = |u: &std::ops::Range<u32>| always.get(always.partition_point(|&a| a < u.start)).is_some_and(|&a| a < u.end);
-    let runs: Vec<Vec<std::ops::Range<u32>>> = rects.iter().map(|r| {
-        let mut runs: Vec<std::ops::Range<u32>> = Vec::new();
-        for (unit, b) in units {
-            let reaches = !rect_empty(b) && b[0] - 1 < r[2] && r[0] < b[2] + 1 && b[1] - 1 < r[3] && r[1] < b[3] + 1;
-            if !reaches && !holds(unit) { continue; }
-            // A short gap is drawn through: what's in it doesn't reach the rectangle, and one
-            // draw costs less than two.
-            match runs.last_mut() {
-                Some(run) if unit.start - run.end <= 16 => run.end = unit.end,
-                _ => runs.push(unit.clone()),
-            }
-        }
-        runs
-    }).collect();
-    let layers = units.iter().any(|(u, _)| instances[u.start as usize].kind() == Some(Kind::Layer) && runs.iter().flatten().any(|r| r.start <= u.start && u.end <= r.end));
-    (rects.iter().map(|r| [r[0] as u32, r[1] as u32, (r[2] - r[0]) as u32, (r[3] - r[1]) as u32]).collect(), std::sync::Arc::new(runs), layers)
 }
 
 #[cfg(test)]

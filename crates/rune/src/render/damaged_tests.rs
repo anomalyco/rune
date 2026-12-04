@@ -880,3 +880,116 @@ fn arm_loop_transparent_overlay_rotating_icon_matches_fresh_across_copy_and_blit
         assert_eq!(px4, whole4, "transparent overlay whole fallback after swapchain reset matches fresh render");
     }
 }
+
+#[test]
+fn arm_damage_culled_culls_unrelated_instances_layers_and_populates_pending_caches() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let size = (260u32, 80u32);
+    #[derive(Clone, Copy)]
+    struct State { right_lit: bool, cache_ver: u8 }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().w_full().h_full().fill(Color::TRANSPARENT);
+        // >16 unrelated instances + isolated layers on the left so `cull_runs` skips them when
+        // only the far-right swatch changes.
+        for i in 0..20 {
+            root = root.child(
+                el().absolute(4.0 + (i % 5) as f32 * 8.0, 4.0 + (i / 5) as f32 * 8.0)
+                    .size(6.0, 6.0)
+                    .fill(Color { r: 0.2, g: 0.4, b: 0.8, a: 1.0 }),
+            );
+        }
+        let cached_color = if s.cache_ver == 0 {
+            Color { r: 0.3, g: 0.8, b: 0.3, a: 1.0 }
+        } else {
+            Color { r: 0.8, g: 0.3, b: 0.8, a: 1.0 }
+        };
+        root = root
+            .child(
+                el().absolute(4.0, 44.0)
+                    .size(40.0, 24.0)
+                    .opacity(0.5)
+                    .child(el().size(40.0, 24.0).fill(Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 })),
+            )
+            .child(
+                el().key("cached-left")
+                    .cache()
+                    .absolute(50.0, 44.0)
+                    .size(32.0, 24.0)
+                    .child(el().size(32.0, 24.0).fill(cached_color)),
+            )
+            .child(
+                el().absolute(210.0, 16.0)
+                    .size(24.0, 24.0)
+                    .fill(if s.right_lit { Color::WHITE } else { Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 } }),
+            );
+        root
+    }
+
+    let mut rt = Runtime::new(State { right_lit: false, cache_ver: 0 }, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.core_mut().transparent = true;
+    rt.frame(0.0);
+    assert_eq!(rt.clear_color(), [0.0; 4]);
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("culled-damage-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let tex_view = texture.create_view(&Default::default());
+    let right_rect = [[206, 12, 32, 32]];
+    let left_rect = [[2, 40, 46, 30]];
+
+    // Frame 1: catch up the retained transparent texture whole and populate the initial cache.
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &[[0, 0, size.0, size.1]], [0.0; 4], size, OFFSCREEN_FORMAT, true);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &tex_view, [0.0; 4]);
+    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+    assert!(!renderer.layers.has_pending_cache_renders(), "whole catch-up populates cache renders");
+    renderer.submit(&gpu.queue, enc);
+
+    // Frame 2: only right_rect changes; left instances and layers are culled out.
+    rt.update(|s, tx| { s.right_lit = true; tx.instant(); });
+    rt.frame(0.0);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+    assert!(!renderer.layers.has_pending_cache_renders(), "cached layer is a hit on frame 2");
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &right_rect, [0.0; 4], size, OFFSCREEN_FORMAT, true);
+    {
+        let d = renderer.lock_damage();
+        let runs = d.runs.as_ref().expect("arm_damage_culled populates runs");
+        let drawn_instances: usize = runs[0].iter().map(|r| (r.end - r.start) as usize).sum();
+        assert!(drawn_instances < rt.instances.len(), "culled runs ({drawn_instances}) must skip unrelated left instances ({})", rt.instances.len());
+        assert!(!d.layers_reached, "disjoint left layers must not be marked reached");
+    }
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &tex_view, [0.0; 4]);
+    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
+    renderer.submit(&gpu.queue, enc);
+
+    // Frame 3: left cached layer changes key (pending cache render) while only right_rect is armed;
+    // draw_armed must still run encode_layers_timed so the cache texture is populated before frame 4.
+    rt.update(|s, tx| { s.cache_ver = 1; s.right_lit = false; tx.instant(); });
+    rt.frame(0.0);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+    assert!(renderer.layers.has_pending_cache_renders(), "new cache key must mark pending cache render");
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &right_rect, [0.0; 4], size, OFFSCREEN_FORMAT, true);
+    assert!(!renderer.lock_damage().layers_reached);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &tex_view, [0.0; 4]);
+    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
+    assert!(!renderer.layers.has_pending_cache_renders(), "draw_armed must encode pending cache renders even when layers_reached is false");
+    renderer.submit(&gpu.queue, enc);
+
+    // arm_damage_culled reaching a layer sets layers_reached, and plain arm_damage resets it.
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &left_rect, [0.0; 4], size, OFFSCREEN_FORMAT, true);
+    assert!(renderer.lock_damage().layers_reached);
+    renderer.arm_damage(&gpu.device, &gpu.queue, &right_rect, [0.0; 4], size, OFFSCREEN_FORMAT, true);
+    assert!(!renderer.lock_damage().layers_reached, "arm_damage must reset layers_reached");
+    let _ = renderer.damage_drawn();
+}
