@@ -5,6 +5,7 @@ use super::{DBUSMENU_ROOT as ROOT, DbusMenu, DbusMenuValue, Handler, TrayError, 
 use crate::platform::portal;
 use async_channel::{Sender, unbounded};
 use futures_lite::{FutureExt, StreamExt};
+use rune_core::sync::lock_unpoisoned;
 use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc}, thread::JoinHandle, time::Duration};
 use zbus::{
     Connection, Proxy,
@@ -38,7 +39,7 @@ static LIVE: Mutex<Vec<(u64, Sender<Command>)>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn remove_all() {
-    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    let live = std::mem::take(&mut *lock_unpoisoned(&LIVE));
     for (_, tx) in live {
         tx.close();
     }
@@ -92,20 +93,20 @@ struct Item { model: Shared, on_event: Handler }
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
 impl Item {
     fn activate(&self, _x: i32, _y: i32) {
-        let token = self.model.lock().unwrap().token.take();
+        let token = lock_unpoisoned(&self.model).token.take();
         (self.on_event)(TrayEvent::Activate { token });
     }
     fn secondary_activate(&self, _x: i32, _y: i32) {}
     /// The host draws the menu from `Menu`.
     fn context_menu(&self, _x: i32, _y: i32) {}
     fn scroll(&self, _delta: i32, _orientation: &str) {}
-    fn provide_xdg_activation_token(&self, token: String) { self.model.lock().unwrap().token = Some(token); }
+    fn provide_xdg_activation_token(&self, token: String) { lock_unpoisoned(&self.model).token = Some(token); }
     #[zbus(property)]
     fn category(&self) -> &str { "ApplicationStatus" }
     #[zbus(property)]
-    fn id(&self) -> String { self.model.lock().unwrap().id.clone() }
+    fn id(&self) -> String { lock_unpoisoned(&self.model).id.clone() }
     #[zbus(property)]
-    fn title(&self) -> String { self.model.lock().unwrap().title.clone() }
+    fn title(&self) -> String { lock_unpoisoned(&self.model).title.clone() }
     #[zbus(property)]
     fn status(&self) -> &str { "Active" }
     #[zbus(property)]
@@ -113,12 +114,12 @@ impl Item {
     /// A host that resolves the name draws that icon, and may recolour a symbolic one to fit its
     /// panel; one that can't, or gets no name, draws `IconPixmap`.
     #[zbus(property)]
-    fn icon_name(&self) -> String { self.model.lock().unwrap().icon_name.clone() }
+    fn icon_name(&self) -> String { lock_unpoisoned(&self.model).icon_name.clone() }
     #[zbus(property)]
-    fn icon_pixmap(&self) -> Pixmaps { self.model.lock().unwrap().pixmaps.clone() }
+    fn icon_pixmap(&self) -> Pixmaps { lock_unpoisoned(&self.model).pixmaps.clone() }
     #[zbus(property)]
     fn tool_tip(&self) -> (String, Pixmaps, String, String) {
-        (String::new(), Vec::new(), self.model.lock().unwrap().tooltip.clone(), String::new())
+        (String::new(), Vec::new(), lock_unpoisoned(&self.model).tooltip.clone(), String::new())
     }
     #[zbus(property)]
     fn item_is_menu(&self) -> bool { false }
@@ -136,7 +137,7 @@ struct Menu { model: Shared, on_event: Handler }
 impl Menu {
     fn clicked(&self, id: i32, event: &str) {
         if event != "clicked" || id <= ROOT { return; }
-        let Some(picked) = self.model.lock().unwrap().menu.action_id(id).map(str::to_owned) else { return };
+        let Some(picked) = lock_unpoisoned(&self.model).menu.action_id(id).map(str::to_owned) else { return };
         (self.on_event)(TrayEvent::Menu(picked));
     }
 }
@@ -144,17 +145,17 @@ impl Menu {
 #[zbus::interface(name = "com.canonical.dbusmenu")]
 impl Menu {
     fn get_layout(&self, parent_id: i32, _recursion_depth: i32, _property_names: Vec<String>) -> (u32, Layout) {
-        let model = self.model.lock().unwrap();
+        let model = lock_unpoisoned(&self.model);
         (model.menu.revision(), layout(&model.menu, parent_id))
     }
     fn get_group_properties(&self, ids: Vec<i32>, _property_names: Vec<String>) -> Vec<(i32, HashMap<String, OwnedValue>)> {
-        let model = self.model.lock().unwrap();
+        let model = lock_unpoisoned(&self.model);
         // No ids asks for every item.
         let ids = if ids.is_empty() { model.menu.ids().collect() } else { ids };
         ids.into_iter().map(|id| (id, properties(&model.menu, id))).collect()
     }
     fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
-        properties(&self.model.lock().unwrap().menu, id).remove(&name)
+        properties(&lock_unpoisoned(&self.model).menu, id).remove(&name)
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs("no such menu property".into()))
     }
     fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) { self.clicked(id, &event_id); }
@@ -221,23 +222,23 @@ impl Native {
                         .await;
                     match next {
                         Wake::Command(Some(Command::Menu(menu))) => {
-                            let revision = model.lock().unwrap().menu.update(menu);
+                            let revision = lock_unpoisoned(&model).menu.update(menu);
                             if let Ok(emitter) = SignalEmitter::new(&conn, MENU_PATH) { Menu::layout_updated(&emitter, revision, ROOT).await.ok(); }
                         }
                         Wake::Command(Some(Command::Tooltip(tooltip))) => {
-                            model.lock().unwrap().tooltip = tooltip;
+                            lock_unpoisoned(&model).tooltip = tooltip;
                             if let Ok(emitter) = SignalEmitter::new(&conn, ITEM_PATH) { Item::new_tool_tip(&emitter).await.ok(); }
                         }
                         Wake::Command(Some(Command::Icon(pixmaps))) => {
-                            model.lock().unwrap().pixmaps = pixmaps;
+                            lock_unpoisoned(&model).pixmaps = pixmaps;
                             if let Ok(emitter) = SignalEmitter::new(&conn, ITEM_PATH) { Item::new_icon(&emitter).await.ok(); }
                         }
                         Wake::Command(Some(Command::IconName(name))) => {
-                            model.lock().unwrap().icon_name = name;
+                            lock_unpoisoned(&model).icon_name = name;
                             if let Ok(emitter) = SignalEmitter::new(&conn, ITEM_PATH) { Item::new_icon(&emitter).await.ok(); }
                         }
                         Wake::Command(Some(Command::Title(title))) => {
-                            model.lock().unwrap().title = title;
+                            lock_unpoisoned(&model).title = title;
                             if let Ok(emitter) = SignalEmitter::new(&conn, ITEM_PATH) { Item::new_title(&emitter).await.ok(); }
                         }
                         Wake::Command(None) | Wake::Owner(None) => break,
@@ -254,7 +255,7 @@ impl Native {
         match result.recv() {
             Ok(Ok(())) => {
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((id, commands.clone()));
+                lock_unpoisoned(&LIVE).push((id, commands.clone()));
                 Ok(Self { id, commands: Some(commands), worker: Some(worker) })
             }
             Ok(Err(e)) => { worker.join().ok(); Err(e) }
@@ -283,7 +284,7 @@ impl Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| *id != self.id);
+        lock_unpoisoned(&LIVE).retain(|(id, _)| *id != self.id);
         self.commands.take();
         if let Some(worker) = self.worker.take() { worker.join().ok(); }
     }

@@ -75,6 +75,63 @@ fn base_attr_value(stack: &[StackEntry<'_>], attr: AttrKind) -> Option<f32> {
     }
 }
 
+/// Where a track's keyframes come from, before each is parsed into its value type: the SMIL
+/// sources `set`, `values`, and `from`/`to`/`by` in the combinations SMIL allows.
+#[derive(Clone, Copy)]
+enum Keyframes<'a> {
+    /// `<set to="…">`: one keyframe, held forever (`dur` aside).
+    Set(&'a str),
+    /// `values="a;b;c"`: one keyframe per non-empty part, in order.
+    Values(&'a str),
+    FromTo(&'a str, &'a str),
+    FromBy(&'a str, &'a str),
+    /// `to` alone: from the element's inherited base value.
+    To(&'a str),
+    /// `by` alone: implicitly additive, from the animation's zero (or identity).
+    By(&'a str),
+}
+
+impl<'a> Keyframes<'a> {
+    /// Which source `attrs` declare, or `None` when they declare none, or an impossible pair.
+    fn read(attrs: &[(&'a str, &'a str)], is_set: bool) -> Option<Self> {
+        if is_set {
+            return Some(Keyframes::Set(find_attr(attrs, "to")?));
+        }
+        if let Some(values) = find_attr(attrs, "values") {
+            return Some(Keyframes::Values(values));
+        }
+        match (find_attr(attrs, "from"), find_attr(attrs, "to"), find_attr(attrs, "by")) {
+            (Some(from), Some(to), _) => Some(Keyframes::FromTo(from, to)),
+            (Some(from), None, Some(by)) => Some(Keyframes::FromBy(from, by)),
+            (None, Some(to), _) => Some(Keyframes::To(to)),
+            (None, None, Some(by)) => Some(Keyframes::By(by)),
+            // `from` alone says nothing to animate to: the old `_` arm refused it.
+            (Some(_), None, None) | (None, None, None) => None,
+        }
+    }
+}
+
+/// Parses each non-empty part of a `values` list into `out`, bounded: at most `MAX_KEYFRAMES` keep
+/// their value, and a list with more parts than that is refused rather than truncated.
+fn push_values<T>(raw: &str, out: &mut Vec<T>, mut parse: impl FnMut(&str) -> Option<T>) -> Option<()> {
+    let mut parts = 0usize;
+    for part in raw.split(';') {
+        parts += 1;
+        if parts > MAX_KEYFRAMES + 1 {
+            return None;
+        }
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if out.len() >= MAX_KEYFRAMES {
+            return None;
+        }
+        out.push(parse(part)?);
+    }
+    Some(())
+}
+
 fn base_dash_array(stack: &[StackEntry<'_>]) -> DashArray {
     stack.iter().rev().filter_map(|e| e.base_paint).find_map(|p| p.stroke_dasharray).unwrap_or(DashArray::NONE)
 }
@@ -86,50 +143,31 @@ fn parse_dash_track_values(
     stack: &[StackEntry<'_>],
     vb_diag: f32,
 ) -> Option<(Vec<DashArray>, bool)> {
+    let dash = |raw: &str, additive: bool| dash::parse_dash_array(raw, vb_diag, additive);
     let mut values = Vec::new();
     let mut extra_additive = false;
-    if is_set {
-        values.push(dash::parse_dash_array(find_attr(attrs, "to")?, vb_diag, false)?);
-    } else if let Some(raw_vals) = find_attr(attrs, "values") {
-        let mut raw_parts = 0usize;
-        for part in raw_vals.split(';') {
-            raw_parts += 1;
-            if raw_parts > MAX_KEYFRAMES + 1 {
-                return None;
-            }
-            let t = part.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if values.len() >= MAX_KEYFRAMES {
-                return None;
-            }
-            values.push(dash::parse_dash_array(t, vb_diag, additive_sum)?);
+    match Keyframes::read(attrs, is_set)? {
+        Keyframes::Set(to) => values.push(dash(to, false)?),
+        Keyframes::Values(raw) => push_values(raw, &mut values, |raw| dash(raw, additive_sum))?,
+        Keyframes::FromTo(from, to) => {
+            values.push(dash(from, additive_sum)?);
+            values.push(dash(to, additive_sum)?);
         }
-    } else {
-        match (find_attr(attrs, "from"), find_attr(attrs, "to"), find_attr(attrs, "by")) {
-            (Some(f), Some(t), _) => {
-                values.push(dash::parse_dash_array(f, vb_diag, additive_sum)?);
-                values.push(dash::parse_dash_array(t, vb_diag, additive_sum)?);
-            }
-            (Some(f), None, Some(b)) => {
-                let fv = dash::parse_dash_array(f, vb_diag, additive_sum)?;
-                let bv = dash::parse_dash_array(b, vb_diag, true)?;
-                let tv = dash::add_dash_array(fv, bv, !additive_sum)?;
-                values.push(fv);
-                values.push(tv);
-            }
-            (None, Some(t), _) => {
-                values.push(base_dash_array(stack));
-                values.push(dash::parse_dash_array(t, vb_diag, false)?);
-            }
-            (None, None, Some(b)) => {
-                let bv = dash::parse_dash_array(b, vb_diag, true)?;
-                values.push(DashArray::zeros(bv.len));
-                values.push(bv);
-                extra_additive = true;
-            }
-            _ => return None,
+        Keyframes::FromBy(from, by) => {
+            let fv = dash(from, additive_sum)?;
+            let bv = dash(by, true)?;
+            values.push(fv);
+            values.push(dash::add_dash_array(fv, bv, !additive_sum)?);
+        }
+        Keyframes::To(to) => {
+            values.push(base_dash_array(stack));
+            values.push(dash(to, false)?);
+        }
+        Keyframes::By(by) => {
+            let bv = dash(by, true)?;
+            values.push(DashArray::zeros(bv.len));
+            values.push(bv);
+            extra_additive = true;
         }
     }
     Some((values, extra_additive))
@@ -235,72 +273,49 @@ pub(super) fn parse_track(tag: &str, attrs: &[(&str, &str)], target: u16, stack:
         let (dash_vals, extra) = parse_dash_track_values(attrs, is_set, additive_sum, stack, vb_diag)?;
         (TrackValues::Dash(dash_vals), extra)
     } else {
+        let scalar = |raw: &str, additive: bool| parse_key_val(raw, attr, additive, vb_diag);
         let mut scalar_vals = Vec::new();
         let mut extra_additive = false;
-        if is_set {
-            let v = parse_key_val(find_attr(attrs, "to")?, attr, false, vb_diag)?;
-            scalar_vals.push(v);
-        } else if let Some(raw_vals) = find_attr(attrs, "values") {
-            let mut raw_parts = 0usize;
-            for part in raw_vals.split(';') {
-                raw_parts += 1;
-                if raw_parts > MAX_KEYFRAMES + 1 {
-                    return None;
-                }
-                let t = part.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                if scalar_vals.len() >= MAX_KEYFRAMES {
-                    return None;
-                }
-                scalar_vals.push(parse_key_val(t, attr, additive_sum, vb_diag)?);
+        match Keyframes::read(attrs, is_set)? {
+            Keyframes::Set(to) => scalar_vals.push(scalar(to, false)?),
+            Keyframes::Values(raw) => push_values(raw, &mut scalar_vals, |raw| scalar(raw, additive_sum))?,
+            Keyframes::FromTo(from, to) => {
+                scalar_vals.push(scalar(from, additive_sum)?);
+                scalar_vals.push(scalar(to, additive_sum)?);
             }
-        } else {
-            let from_raw = find_attr(attrs, "from");
-            let to_raw = find_attr(attrs, "to");
-            let by_raw = find_attr(attrs, "by");
-            match (from_raw, to_raw, by_raw) {
-                (Some(f), Some(t), _) => {
-                    scalar_vals.push(parse_key_val(f, attr, additive_sum, vb_diag)?);
-                    scalar_vals.push(parse_key_val(t, attr, additive_sum, vb_diag)?);
-                }
-                (Some(f), None, Some(b)) => {
-                    let fv = parse_key_val(f, attr, additive_sum, vb_diag)?;
-                    let bv = parse_key_val(b, attr, true, vb_diag)?;
-                    let len = fv.len.max(bv.len);
-                    let tv = KeyVal {
-                        v: [fv.v[0] + bv.v[0], fv.v[1] + bv.v[1], fv.v[2] + bv.v[2]],
-                        len,
-                    };
-                    scalar_vals.push(fv);
-                    scalar_vals.push(clamp_key_val(tv, attr, additive_sum));
-                }
-                (None, Some(t), _) => {
-                    let base = default_base_key_val(stack, attr)?;
-                    scalar_vals.push(base);
-                    scalar_vals.push(parse_key_val(t, attr, false, vb_diag)?);
-                    // On a transform with an existing static base transform, `to`-only interpolates
-                    // relative to the underlying transform rather than discarding it.
-                    if matches!(attr, AttrKind::Transform(_)) && parent.has_transform {
-                        extra_additive = true;
-                    }
-                }
-                (None, None, Some(b)) => {
-                    // SMIL `by`-only animation is implicitly additive (`additive="sum"`):
-                    // for `scale`, identity is `(1, 1)` so `by` interpolates `(1, 1) -> (1 + bx, 1 + by)`;
-                    // for all other attributes, identity is `0` so `by` interpolates `0 -> by` (signed!).
-                    let bv = parse_key_val(b, attr, true, vb_diag)?;
-                    if matches!(attr, AttrKind::Transform(TransformKind::Scale)) {
-                        scalar_vals.push(KeyVal { v: [1.0, 1.0, 0.0], len: 2 });
-                        scalar_vals.push(clamp_key_val(KeyVal { v: [1.0 + bv.v[0], 1.0 + bv.v[1], 0.0], len: 2 }, attr, false));
-                    } else {
-                        scalar_vals.push(KeyVal { v: [0.0; 3], len: bv.len });
-                        scalar_vals.push(bv);
-                    }
+            Keyframes::FromBy(from, by) => {
+                let fv = scalar(from, additive_sum)?;
+                let bv = scalar(by, true)?;
+                let len = fv.len.max(bv.len);
+                let tv = KeyVal {
+                    v: [fv.v[0] + bv.v[0], fv.v[1] + bv.v[1], fv.v[2] + bv.v[2]],
+                    len,
+                };
+                scalar_vals.push(fv);
+                scalar_vals.push(clamp_key_val(tv, attr, additive_sum));
+            }
+            Keyframes::To(to) => {
+                scalar_vals.push(default_base_key_val(stack, attr)?);
+                scalar_vals.push(scalar(to, false)?);
+                // On a transform with an existing static base transform, `to`-only interpolates
+                // relative to the underlying transform rather than discarding it.
+                if matches!(attr, AttrKind::Transform(_)) && parent.has_transform {
                     extra_additive = true;
                 }
-                _ => return None,
+            }
+            Keyframes::By(by) => {
+                // SMIL `by`-only animation is implicitly additive (`additive="sum"`):
+                // for `scale`, identity is `(1, 1)` so `by` interpolates `(1, 1) -> (1 + bx, 1 + by)`;
+                // for all other attributes, identity is `0` so `by` interpolates `0 -> by` (signed!).
+                let bv = scalar(by, true)?;
+                if matches!(attr, AttrKind::Transform(TransformKind::Scale)) {
+                    scalar_vals.push(KeyVal { v: [1.0, 1.0, 0.0], len: 2 });
+                    scalar_vals.push(clamp_key_val(KeyVal { v: [1.0 + bv.v[0], 1.0 + bv.v[1], 0.0], len: 2 }, attr, false));
+                } else {
+                    scalar_vals.push(KeyVal { v: [0.0; 3], len: bv.len });
+                    scalar_vals.push(bv);
+                }
+                extra_additive = true;
             }
         }
         (TrackValues::Scalar(scalar_vals), extra_additive)

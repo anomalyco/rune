@@ -6,7 +6,8 @@ use crate::Tx;
 use crate::{app::Shared, runtime::Waker};
 use delivery::{Delivery, Handler, queue_synthetic_release, sink};
 use machine::{AttachEffect, AttachEvent, Attachment, BindEffect, BindEvent, Bindings, step_attachment, step_bindings};
-use std::{collections::HashMap, rc::Rc, sync::{Arc, Mutex, OnceLock, PoisonError, Weak, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}};
+use rune_core::sync::lock_unpoisoned;
+use std::{collections::HashMap, rc::Rc, sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}};
 #[cfg(not(target_os = "linux"))]
 use std::cell::RefCell;
 #[cfg(not(target_os = "linux"))]
@@ -153,14 +154,14 @@ impl HostWake {
     fn wake(&self) {
         #[cfg(test)]
         if let Some(pause) = BEFORE_WAKE.with(|hook| hook.borrow_mut().take()) { pause(); }
-        let wake = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let wake = lock_unpoisoned(&self.0).clone();
         if let Some(wake) = wake { wake(); }
     }
 
     /// Ends the host's wake: a wake that starts after this fires nothing.
     fn close(host: &Weak<Self>) {
         let Some(host) = host.upgrade() else { return };
-        let wake = host.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let wake = lock_unpoisoned(&host.0).take();
         // The host's own waker goes once the lock is free.
         drop(wake);
     }
@@ -185,7 +186,7 @@ impl Engine {
     fn register_trigger(&mut self, id: ShortcutId, trigger: Trigger, details: ShortcutDetails) -> Result<(), ShortcutError> {
         // Another App in this process holds a conflicting trigger; some backends (the portal) wouldn't refuse.
         let claimed = !matches!(self.bindings, Bindings::Virtual(_))
-            && NATIVE.lock().unwrap().iter().any(|(_, existing, _)| existing.conflicts_with(&trigger));
+            && lock_unpoisoned(&NATIVE).iter().any(|(_, existing, _)| existing.conflicts_with(&trigger));
         self.apply(BindEvent::Register { id, trigger, claimed }, &details)
     }
 
@@ -203,7 +204,7 @@ impl Engine {
         let mut doubles: Vec<(usize, ShortcutId, DoublePress, ShortcutDetails)> = Vec::new();
         let mut accepted: Vec<Trigger> = Vec::new();
         {
-            let native_claims = NATIVE.lock().unwrap();
+            let native_claims = lock_unpoisoned(&NATIVE);
             for (idx, (id, trigger, details)) in items.into_iter().enumerate() {
                 let duplicate = native_claims.iter().any(|(_, t, _)| t.conflicts_with(&trigger))
                     || self.bindings.has_conflict(&trigger)
@@ -263,7 +264,7 @@ impl Engine {
     fn owner(&self, shortcut: &Shortcut) -> Option<String> {
         if self.bindings.find(shortcut).is_some() { return Some(self.title.into()); }
         if matches!(self.bindings, Bindings::Virtual(_)) { return None; }
-        let other = NATIVE.lock().unwrap().iter()
+        let other = lock_unpoisoned(&NATIVE).iter()
             .find(|(_, trigger, _)| matches!(trigger, Trigger::Chord(s) if s == shortcut))
             .map(|(.., title)| (*title).into());
         other.or_else(|| super::system_owner(shortcut))
@@ -302,9 +303,9 @@ impl Engine {
                     Ok(()) => self.apply(BindEvent::Unbound(id), details),
                     Err(error) => Err(error),
                 },
-                BindEffect::Claim { id, trigger } => NATIVE.lock().unwrap().push((id, trigger, self.title)),
-                BindEffect::Disclaim(id) => NATIVE.lock().unwrap().retain(|(native, ..)| *native != id),
-                BindEffect::DisclaimAll(registrations) => NATIVE.lock().unwrap().retain(|(id, ..)| !registrations.contains_key(id)),
+                BindEffect::Claim { id, trigger } => lock_unpoisoned(&NATIVE).push((id, trigger, self.title)),
+                BindEffect::Disclaim(id) => lock_unpoisoned(&NATIVE).retain(|(native, ..)| *native != id),
+                BindEffect::DisclaimAll(registrations) => lock_unpoisoned(&NATIVE).retain(|(id, ..)| !registrations.contains_key(id)),
                 // Drop the connection/listener when the last registration goes away.
                 BindEffect::Disconnect(native) => drop(native),
             }
@@ -336,13 +337,13 @@ impl Control {
         let slot = Arc::new(Mutex::new(None));
         let out = slot.clone();
         self.call_erased(stamps, Box::new(move |engine| {
-            *out.lock().unwrap() = Some(f(engine));
+            *lock_unpoisoned(&out) = Some(f(engine));
         }))?;
-        slot.lock().unwrap().take().unwrap_or(Err(ShortcutError::NotRunning))
+        lock_unpoisoned(&slot).take().unwrap_or(Err(ShortcutError::NotRunning))
     }
 
     fn call_erased(&self, stamps: &[Stamp], run: Box<dyn FnOnce(&mut Engine) + Send>) -> Result<(), ShortcutError> {
-        let mut route = self.attachment.lock().unwrap();
+        let mut route = lock_unpoisoned(&self.attachment);
         let call = AttachEvent::Call { from: std::thread::current().id(), shared: cfg!(target_os = "linux") };
         let effect = step_attachment(&mut route, call).into_iter().next();
         if !stamps.is_empty() {
@@ -354,12 +355,12 @@ impl Control {
             let Some(AttachEffect::Run { .. }) = effect else { return Err(ShortcutError::NotRunning) };
             drop(effect);
             let (shared, wake) = {
-                let slot = self.engine.lock().unwrap();
+                let slot = lock_unpoisoned(&self.engine);
                 let slot = slot.as_ref().ok_or(ShortcutError::NotRunning)?;
                 (slot.engine.clone(), slot.wake.clone())
             };
             // Acquire the engine before releasing routing, so shutdown cannot race a new call.
-            let mut engine = shared.lock().unwrap();
+            let mut engine = lock_unpoisoned(&shared);
             drop(route);
             run(&mut engine);
             drop(engine);
@@ -425,11 +426,11 @@ impl HubCore {
         })
     }
 
-    pub(super) fn errors(&self) -> Vec<ShortcutError> { std::mem::take(&mut self.errors.lock().unwrap()) }
+    pub(super) fn errors(&self) -> Vec<ShortcutError> { std::mem::take(&mut lock_unpoisoned(&self.errors)) }
 
     fn record_error(&self, error: ShortcutError) {
         eprintln!("rune: {error}");
-        self.errors.lock().unwrap().push(error);
+        lock_unpoisoned(&self.errors).push(error);
     }
 
     pub(crate) fn named(&self, title: &'static str) { self.title.set(title).ok(); }
@@ -469,14 +470,14 @@ impl HubCore {
 
 impl<S: 'static> Hub<S> {
     pub(super) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler<S>) {
-        self.pending.lock().unwrap().push((trigger, details, handler));
+        lock_unpoisoned(&self.pending).push((trigger, details, handler));
     }
 
     pub(super) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler<S>) -> Result<ShortcutId, ShortcutError> {
         let (id, stamp) = self.core.prepare_register(&trigger)?;
-        self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
+        lock_unpoisoned(&self.handlers).insert(id, (stamp.clone(), handler));
         if let Err(e) = self.core.commit_register(id, trigger, details, stamp) {
-            self.handlers.lock().unwrap().remove(&id);
+            lock_unpoisoned(&self.handlers).remove(&id);
             return Err(e);
         }
         Ok(id)
@@ -486,11 +487,11 @@ impl<S: 'static> Hub<S> {
         let handlers = self.handlers.clone();
         let active_delivery = self.active_delivery.clone();
         self.core.unregister_engine(id, Box::new(move || {
-            let removed = handlers.lock().unwrap().remove(&id);
+            let removed = lock_unpoisoned(&handlers).remove(&id);
             if let Some((_, handler)) = removed
                 && handler.wants_release()
-                && let Some(delivery) = active_delivery.lock().unwrap().as_ref().and_then(Weak::upgrade)
-                && delivery.held.lock().unwrap().cancel(id) == Some(ShortcutPhase::Released)
+                && let Some(delivery) = lock_unpoisoned(&active_delivery).as_ref().and_then(Weak::upgrade)
+                && lock_unpoisoned(&delivery.held).cancel(id) == Some(ShortcutPhase::Released)
             {
                 queue_synthetic_release(delivery, id, handler);
             }
@@ -498,7 +499,7 @@ impl<S: 'static> Hub<S> {
     }
 
     fn register_pending(&self) {
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let pending = std::mem::take(&mut *lock_unpoisoned(&self.pending));
         if pending.is_empty() { return; }
         let mut outcomes: Vec<Option<ShortcutError>> = vec![None; pending.len()];
         let mut ready_indices = Vec::new();
@@ -508,7 +509,7 @@ impl<S: 'static> Hub<S> {
         for (idx, (trigger, details, handler)) in pending.into_iter().enumerate() {
             match trigger.and_then(|t| self.core.prepare_register(&t).map(|(id, stamp)| (id, stamp, t))) {
                 Ok((id, stamp, t)) => {
-                    self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
+                    lock_unpoisoned(&self.handlers).insert(id, (stamp.clone(), handler));
                     ready_indices.push(idx);
                     ready_ids.push(id);
                     ready_items.push((id, t, details));
@@ -520,7 +521,7 @@ impl<S: 'static> Hub<S> {
         if !ready_items.is_empty() {
             match self.core.commit_register_batch(ready_items, &ready_stamps) {
                 Ok(results) => {
-                    let mut handlers = self.handlers.lock().unwrap();
+                    let mut handlers = lock_unpoisoned(&self.handlers);
                     for ((idx, id), result) in ready_indices.into_iter().zip(ready_ids).zip(results) {
                         if let Err(error) = result {
                             handlers.remove(&id);
@@ -529,7 +530,7 @@ impl<S: 'static> Hub<S> {
                     }
                 }
                 Err(error) => {
-                    let mut handlers = self.handlers.lock().unwrap();
+                    let mut handlers = lock_unpoisoned(&self.handlers);
                     for (idx, id) in ready_indices.into_iter().zip(ready_ids) {
                         handlers.remove(&id);
                         outcomes[idx] = Some(error.clone());
@@ -607,7 +608,7 @@ impl Guard {
                 pressed: Mutex::default(),
                 held: Mutex::default(),
             });
-            *active_delivery.lock().unwrap() = Some(Arc::downgrade(&delivery));
+            *lock_unpoisoned(&active_delivery) = Some(Arc::downgrade(&delivery));
             sink(delivery)
         })
     }
@@ -640,7 +641,7 @@ impl Guard {
         // A replaced engine closes with the slot locked, so callers wait until its chords are free.
         #[cfg(target_os = "linux")]
         let generation = {
-            let mut slot = control.engine.lock().unwrap();
+            let mut slot = lock_unpoisoned(&control.engine);
             let generation = next_generation();
             control.generation.store(generation, Ordering::Relaxed);
             *slot = Some(Slot { engine: Arc::new(Mutex::new(engine(generation))), wake: wake.clone(), generation });
@@ -661,7 +662,7 @@ impl Guard {
             if let Some(pause) = BEFORE_DEQUEUE.with(|hook| hook.borrow_mut().take()) { pause(); }
             // Calls wait for the routed host, so another host leaves them for it. Routing changes
             // only under this lock, so the host it names is the one the jobs were posted to.
-            let drained = step_attachment(&mut self.control.attachment.lock().unwrap(), AttachEvent::Drain { host: self.generation });
+            let drained = step_attachment(&mut lock_unpoisoned(&self.control.attachment), AttachEvent::Drain { host: self.generation });
             let Some(AttachEffect::Jobs(jobs)) = drained.into_iter().next() else { return };
             // The routed host's thread holds its engine.
             let engine = ENGINES.with(|engines| engines.borrow().get(&self.control.key).filter(|(generation, _)| *generation == self.generation).map(|(_, engine)| engine.clone()));
@@ -671,7 +672,7 @@ impl Guard {
 
     /// Ends routing, whichever host holds it, and releases the callers waiting on it.
     fn close_routing(&self) -> Closing {
-        let mut route = self.control.attachment.lock().unwrap();
+        let mut route = lock_unpoisoned(&self.control.attachment);
         let closed = step_attachment(&mut route, AttachEvent::Close);
         let ended = self.control.hosts.load(Ordering::Relaxed);
         // A host that installs after this reads newer, and counts after `ended`.
@@ -694,12 +695,12 @@ impl Guard {
         // backend still holds its chords.
         #[cfg(target_os = "linux")]
         {
-            let mut slot = self.control.engine.lock().unwrap();
+            let mut slot = lock_unpoisoned(&self.control.engine);
             if slot.as_ref().is_some_and(|slot| slot.generation == self.generation) && let Some(own) = slot.take() {
                 // The close ends every host counted by now. None installed since this one, or the
                 // slot would hold its engine.
                 closing.ended = self.control.hosts.load(Ordering::Relaxed);
-                own.engine.lock().unwrap().release();
+                lock_unpoisoned(&own.engine).release();
             }
         }
     }
@@ -716,7 +717,7 @@ impl Attaching {
     fn route<S: 'static>(self, shared: &Arc<Shared<S>>) -> Guard {
         let handlers = shared.shortcuts.handlers.clone();
         // A host that attached after the close took routing keeps its handlers.
-        let cleanup = Box::new(move |ended: u64| handlers.lock().unwrap().retain(|_, (stamp, _)| stamp.load(Ordering::Relaxed) > ended));
+        let cleanup = Box::new(move |ended: u64| lock_unpoisoned(&handlers).retain(|_, (stamp, _)| stamp.load(Ordering::Relaxed) > ended));
         let guard = self.route_core(cleanup);
         shared.shortcuts.register_pending();
         guard
@@ -725,7 +726,7 @@ impl Attaching {
     fn route_core(self, cleanup: Box<dyn FnOnce(u64)>) -> Guard {
         let Self { control, generation, wake, closes_wake, live, .. } = self;
         let routed = {
-            let mut route = control.attachment.lock().unwrap();
+            let mut route = lock_unpoisoned(&control.attachment);
             control.hosts.fetch_add(1, Ordering::Relaxed);
             // The routed host is the newest, in the same step that routes to it.
             #[cfg(not(target_os = "linux"))]

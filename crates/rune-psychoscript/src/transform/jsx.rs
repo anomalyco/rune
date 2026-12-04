@@ -306,7 +306,16 @@ fn clean_jsx_text(raw: &str) -> Option<String> {
     if !raw.contains(['\n', '\r', '\t']) {
         return (!raw.is_empty()).then(|| decode_jsx_entities(raw));
     }
-    let lines: Vec<&str> = split_jsx_lines(raw);
+    // The parser's line endings are CRLF, CR or LF, and the final empty line after a trailing
+    // newline counts: it is what makes the line before it lose its trailing spaces.
+    let normalized;
+    let raw = if raw.contains('\r') {
+        normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        raw
+    };
+    let lines: Vec<&str> = raw.split('\n').collect();
     let last = lines.len().saturating_sub(1);
     let mut out = String::with_capacity(raw.len());
     let mut wrote_any = false;
@@ -338,33 +347,6 @@ fn clean_jsx_text(raw: &str) -> Option<String> {
         wrote_any = true;
     }
     wrote_any.then_some(out)
-}
-
-fn split_jsx_lines(raw: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                out.push(&raw[start..i]);
-                i += 1;
-                if i < bytes.len() && bytes[i] == b'\n' {
-                    i += 1;
-                }
-                start = i;
-            }
-            b'\n' => {
-                out.push(&raw[start..i]);
-                i += 1;
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    out.push(&raw[start..]);
-    out
 }
 
 /// Decodes standard JSX HTML character references (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,

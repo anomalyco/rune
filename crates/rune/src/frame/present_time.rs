@@ -549,6 +549,7 @@ pub(crate) mod metal {
     pub(crate) use super::instant_at;
     pub(crate) use super::metal_log::Log;
     use super::{Presented, Source};
+    use rune_core::sync::lock_unpoisoned;
     use objc2_metal::MTLDrawable;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, ProtocolObject, Sel};
@@ -614,7 +615,7 @@ pub(crate) mod metal {
 
     unsafe extern "C-unwind" fn next_drawable(this: &AnyObject, _: Sel) -> *mut AnyObject {
         let addr = this as *const AnyObject as usize;
-        let hooked = LAYERS.lock().unwrap().iter().find(|h| h.addr == addr).map(|h| (h.base, h.log.clone()));
+        let hooked = lock_unpoisoned(&LAYERS).iter().find(|h| h.addr == addr).map(|h| (h.base, h.log.clone()));
         let base = match hooked {
             Some((base, _)) => base,
             // The hook dropped while another subclass (key-value observing) sat on top of ours,
@@ -656,7 +657,7 @@ pub(crate) mod metal {
     /// The hooked subclass of `base`, made once per class.
     fn hooked_class(base: &AnyClass) -> Option<&'static AnyClass> {
         static CLASSES: Mutex<Vec<(usize, &'static AnyClass)>> = Mutex::new(Vec::new());
-        let mut classes = CLASSES.lock().unwrap();
+        let mut classes = lock_unpoisoned(&CLASSES);
         let key = base as *const AnyClass as usize;
         if let Some((_, class)) = classes.iter().find(|(k, _)| *k == key) { return Some(class); }
         let name = CString::new(format!("{HOOKED_PREFIX}{}", base.name().to_str().ok()?)).ok()?;
@@ -707,7 +708,7 @@ pub(crate) mod metal {
                 let class = hooked_class(base)?;
                 (base, class)
             };
-            LAYERS.lock().unwrap().push(Hooked { addr: Retained::as_ptr(&layer) as usize, base, log });
+            lock_unpoisoned(&LAYERS).push(Hooked { addr: Retained::as_ptr(&layer) as usize, base, log });
             if !std::ptr::eq(layer.class(), class) {
                 // SAFETY: the subclass adds no ivars, so the instance layout is unchanged.
                 unsafe { AnyObject::set_class(&layer, class) };
@@ -724,7 +725,7 @@ pub(crate) mod metal {
                 unsafe { AnyObject::set_class(&self.layer, self.base) };
             }
             let addr = Retained::as_ptr(&self.layer) as usize;
-            LAYERS.lock().unwrap().retain(|h| h.addr != addr);
+            lock_unpoisoned(&LAYERS).retain(|h| h.addr != addr);
         }
     }
 

@@ -7,8 +7,8 @@
 #![allow(unsafe_code)]
 
 use super::mf::{self, Picture};
-use crate::lock::lock;
 use crate::native_surface::windows::{DecodedPlanes, VideoFences, device_generation, presenting_device};
+use rune_core::sync::lock_unpoisoned as lock;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
 use windows::Win32::Graphics::Direct3D11::*;

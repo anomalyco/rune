@@ -54,6 +54,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use zeroize::Zeroizing;
 
+use crate::sync::lock_unpoisoned;
+
 #[cfg(any(test, target_vendor = "apple"))]
 mod apple;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
@@ -181,7 +183,7 @@ impl Credentials {
         if account.contains('\0') { return Err(CredentialError::Invalid) }
         match &self.store {
             Store::Memory(map) => {
-                lock(map).insert(service.to_owned(), Credential::new(account.to_owned(), secret.to_vec()));
+                lock_unpoisoned(map).insert(service.to_owned(), Credential::new(account.to_owned(), secret.to_vec()));
                 Ok(())
             }
             Store::System => system::write(service, account, secret),
@@ -193,7 +195,7 @@ impl Credentials {
     pub fn read(&self, service: &str) -> Result<Option<Credential>, CredentialError> {
         check(service)?;
         match &self.store {
-            Store::Memory(map) => Ok(lock(map).get(service).cloned()),
+            Store::Memory(map) => Ok(lock_unpoisoned(map).get(service).cloned()),
             Store::System => system::read(service),
         }
     }
@@ -204,7 +206,7 @@ impl Credentials {
         check(service)?;
         match &self.store {
             Store::Memory(map) => {
-                lock(map).remove(service);
+                lock_unpoisoned(map).remove(service);
                 Ok(())
             }
             Store::System => system::delete(service),
@@ -247,10 +249,6 @@ fn check(service: &str) -> Result<(), CredentialError> {
     if service.is_empty() { return Err(CredentialError::Empty) }
     if service.contains('\0') { return Err(CredentialError::Invalid) }
     Ok(())
-}
-
-fn lock(map: &Memory) -> std::sync::MutexGuard<'_, BTreeMap<String, Credential>> {
-    map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(target_vendor = "apple")]

@@ -4,7 +4,7 @@
 
 #![allow(unsafe_code)]
 
-use crate::lock::lock;
+use rune_core::sync::lock_unpoisoned as lock;
 use rune_core::time::Instant;
 use std::sync::Mutex;
 use std::time::Duration;

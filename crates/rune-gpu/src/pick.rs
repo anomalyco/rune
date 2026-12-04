@@ -35,6 +35,8 @@
 //! adapter. `RUNE_GPU_LOG=1` prints every pick in a process with its reason; without it, a
 //! machine with more than one GPU still prints the first once per process.
 
+use std::fmt;
+
 use crate::fallback::same_pci;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +140,62 @@ pub(crate) fn explicit_power(
     }
 }
 
+/// Why no adapter was picked. Each message is formatted here, once: the `Result<_, String>`
+/// API hands the text on, and whether the host has no GPU at all is
+/// [`is_missing_adapter`](PickRefusal::is_missing_adapter), not a match on a literal built
+/// somewhere else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickRefusal {
+    /// The host offers no adapter for this work at all (`wgpu`'s own reason).
+    NoAdapter(String),
+    /// `WGPU_ADAPTER_NAME` matched no adapter, or none of the adapters it matched is usable.
+    Unmatched(String),
+    /// A software-fallback request found no CPU adapter.
+    NoSoftwareAdapter(String),
+    /// A software-fallback request returned an adapter that isn't CPU.
+    NotSoftware { found: wgpu::DeviceType },
+    /// Software fallback was asked for while `WGPU_ADAPTER_NAME` pins an adapter.
+    SoftwareDisabled,
+}
+
+impl PickRefusal {
+    /// Whether the host offered no adapter at all, rather than offering ones Rune couldn't use.
+    pub fn is_missing_adapter(&self) -> bool {
+        matches!(self, PickRefusal::NoAdapter(_))
+    }
+}
+
+impl fmt::Display for PickRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PickRefusal::NoAdapter(reason) => write!(f, "{} {reason}", crate::MISSING_ADAPTER_PREFIX),
+            PickRefusal::Unmatched(message) => f.write_str(message),
+            PickRefusal::NoSoftwareAdapter(reason) => write!(f, "no software GPU adapter: {reason}"),
+            PickRefusal::NotSoftware { found } => {
+                write!(f, "no software GPU adapter is available (fallback request returned {found:?})")
+            }
+            PickRefusal::SoftwareDisabled => {
+                f.write_str("software fallback is disabled while WGPU_ADAPTER_NAME is set")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PickRefusal {}
+
+impl From<PickRefusal> for String {
+    fn from(refusal: PickRefusal) -> Self {
+        refusal.to_string()
+    }
+}
+
+/// Says `refusal` always (the device it was for won't be made) and hands its message on, for the
+/// `Result<_, String>` callers.
+fn refused(refusal: PickRefusal) -> String {
+    eprintln!("rune: no GPU: {refusal}");
+    refusal.to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pick_with<A, E, D, R>(
     env_name: Option<&str>,
@@ -149,11 +207,11 @@ pub(crate) fn pick_with<A, E, D, R>(
     presented: bool,
     mut enumerate: E,
     mut request: R,
-) -> Result<(A, Reason, Option<usize>), String>
+) -> Result<(A, Reason, Option<usize>), PickRefusal>
 where
     E: FnMut() -> (Vec<A>, Vec<(wgpu::AdapterInfo, bool)>),
     D: FnOnce() -> Vec<(u32, u32)>,
-    R: FnMut(wgpu::PowerPreference) -> Result<A, String>,
+    R: FnMut(wgpu::PowerPreference) -> Result<A, PickRefusal>,
 {
     let mut cached: Option<(Vec<A>, Vec<(wgpu::AdapterInfo, bool)>)> = None;
     let mut enumerated = None;
@@ -162,9 +220,7 @@ where
         let found = by_name(name, infos);
         enumerated = Some(infos.len());
         let Some(index) = found else {
-            let error = format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}");
-            log_failure(&error);
-            return Err(error);
+            return Err(PickRefusal::Unmatched(format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}")));
         };
         return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated));
     }
@@ -199,7 +255,7 @@ pub fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, pres
     // DX12: the same order through DXGI's adapter list, and only the chosen adapter goes to wgpu.
     #[cfg(target_os = "windows")]
     if let Some(picked) = dxgi::pick(instance, surface, presented) {
-        let (pick, adapters) = picked.inspect_err(|error| log_failure(error))?;
+        let (pick, adapters) = picked.map_err(refused)?;
         return Ok(log(pick, Some(adapters)));
     }
     let usable = |adapter: &wgpu::Adapter| surface.is_none_or(|s| adapter.is_surface_supported(s));
@@ -219,7 +275,8 @@ pub fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, pres
             (adapters, infos)
         },
         |power| request(instance, surface, power),
-    )?;
+    )
+    .map_err(refused)?;
     Ok(log(Pick { adapter, reason, compositor }, enumerated))
 }
 
@@ -227,15 +284,17 @@ pub fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, pres
 /// elsewhere) for repeated device-loss fallback. Refuses when `WGPU_ADAPTER_NAME` pins an adapter,
 /// and never returns a hardware adapter.
 pub fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Pick, String> {
+    pick_software_refusing(instance, surface).map_err(refused)
+}
+
+/// [`pick_software`], keeping the refusal typed.
+fn pick_software_refusing(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Pick, PickRefusal> {
     if env_policy() == crate::fallback::Policy::Pinned {
-        let error = "software fallback is disabled while WGPU_ADAPTER_NAME is set".to_owned();
-        log_failure(&error);
-        return Err(error);
+        return Err(PickRefusal::SoftwareDisabled);
     }
     #[cfg(target_os = "windows")]
     if let Some(picked) = dxgi::pick_software(instance, surface) {
-        let pick = picked.inspect_err(|error| log_failure(error))?;
-        return Ok(log(pick, None));
+        return picked.map(|pick| log(pick, None));
     }
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
@@ -243,24 +302,23 @@ pub fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'
         compatible_surface: surface,
         apply_limit_buckets: false,
     }))
-    .map_err(|error| format!("no software GPU adapter: {error}"))?;
-    if adapter.get_info().device_type != wgpu::DeviceType::Cpu {
-        return Err(format!(
-            "no software GPU adapter is available (fallback request returned {:?})",
-            adapter.get_info().device_type
-        ));
+    .map_err(|error| PickRefusal::NoSoftwareAdapter(error.to_string()))?;
+    let found = adapter.get_info().device_type;
+    if found != wgpu::DeviceType::Cpu {
+        return Err(PickRefusal::NotSoftware { found });
     }
     Ok(log(Pick { adapter, reason: Reason::SoftwareFallback, compositor: None }, None))
 }
 
-fn request(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, power_preference: wgpu::PowerPreference) -> Result<wgpu::Adapter, String> {
+/// A hardware adapter for `power_preference`, or why the host has none.
+fn request(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, power_preference: wgpu::PowerPreference) -> Result<wgpu::Adapter, PickRefusal> {
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference,
         force_fallback_adapter: false,
         compatible_surface: surface,
         apply_limit_buckets: false,
     }))
-    .map_err(|error| format!("no GPU adapter: {error}"))
+    .map_err(|error| PickRefusal::NoAdapter(error.to_string()))
 }
 
 /// The first usable adapter whose name contains `name`, ignoring case.
@@ -283,7 +341,7 @@ fn by_pci(pci: &str, adapters: &[(wgpu::AdapterInfo, bool)]) -> Option<usize> {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod dxgi {
-    use super::{Pick, Reason};
+    use super::{Pick, PickRefusal, Reason};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
         DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
@@ -317,7 +375,7 @@ mod dxgi {
     /// `wgpu-hal` is unpatched, or an automatic choice can't run D3D12 or present to `surface`
     /// (the caller then asks wgpu). For `WGPU_ADAPTER_NAME` the answer is final: the adapter it
     /// names, or the error saying why not, without making a device on any other adapter.
-    pub(super) fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Option<Result<(Pick, usize), String>> {
+    pub(super) fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Option<Result<(Pick, usize), PickRefusal>> {
         // SAFETY: wgpu's DX12 instance, borrowed for this call.
         let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
         // SAFETY: a DXGI factory and its adapters, asked for their descriptions.
@@ -384,12 +442,12 @@ mod dxgi {
                 }
                 return Some(Ok((Pick { adapter, reason: Reason::EnvName, compositor: None }, count)));
             }
-            let error = if tried.is_empty() {
-                format!("no GPU adapter matches WGPU_ADAPTER_NAME={wanted:?}")
+            let refusal = if tried.is_empty() {
+                PickRefusal::Unmatched(format!("no GPU adapter matches WGPU_ADAPTER_NAME={wanted:?}"))
             } else {
-                format!("WGPU_ADAPTER_NAME={wanted:?} matched {}, none usable", tried.join(", "))
+                PickRefusal::Unmatched(format!("WGPU_ADAPTER_NAME={wanted:?} matched {}, none usable", tried.join(", ")))
             };
-            return Some(Err(error));
+            return Some(Err(refusal));
         }
         let (adapter, reason) = if let Some((power, reason)) =
             super::explicit_power(wgpu::PowerPreference::from_env(), crate::power::preferred())
@@ -442,7 +500,7 @@ mod dxgi {
     /// Picks a DXGI software adapter (`DXGI_ADAPTER_FLAG_SOFTWARE`, i.e. WARP) without creating a
     /// device on any hardware adapter. Returns `None` when the instance is not DX12 or `wgpu-hal`
     /// is unpatched so the caller falls through to wgpu's `force_fallback_adapter`.
-    pub(super) fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Option<Result<Pick, String>> {
+    pub(super) fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Option<Result<Pick, PickRefusal>> {
         // SAFETY: wgpu's DX12 instance, borrowed for this call.
         let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
         // SAFETY: a DXGI factory and its adapters, asked for their descriptions.
@@ -474,7 +532,9 @@ mod dxgi {
             }
             return Some(Ok(Pick { adapter, reason: Reason::SoftwareFallback, compositor: None }));
         }
-        Some(Err("no usable DXGI software adapter (WARP) is available".to_owned()))
+        Some(Err(PickRefusal::NoSoftwareAdapter(
+            "no usable DXGI software adapter (WARP) is available".to_owned(),
+        )))
     }
 }
 
@@ -593,11 +653,6 @@ fn log(pick: Pick, adapters: Option<usize>) -> Pick {
         eprintln!("rune: GPU {:?} ({}; {:?}, {:?}{pci}): {}{compositor}", info.name, crate::backend::label(&pick.adapter), info.backend, info.device_type, pick.reason.describe());
     }
     pick
-}
-
-/// A pick that found no adapter, said always: the device it was for won't be made.
-fn log_failure(error: &str) {
-    eprintln!("rune: no GPU: {error}");
 }
 
 fn gpu_log() -> bool {
@@ -732,6 +787,34 @@ mod dmabuf {
         dmabuf.destroy();
         queue.flush().ok();
         state.main
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::PickRefusal;
+
+    #[test]
+    fn a_missing_adapter_is_the_one_prefix_is_missing_adapter_error_reads() {
+        let refusal = PickRefusal::NoAdapter("No suitable graphics adapter found".into());
+        assert_eq!(refusal.to_string(), "no GPU adapter: No suitable graphics adapter found");
+        assert!(refusal.is_missing_adapter());
+        assert!(crate::is_missing_adapter_error(&refusal.to_string()));
+        let unmatched = PickRefusal::Unmatched("no GPU adapter matches WGPU_ADAPTER_NAME=foo".into());
+        assert!(!unmatched.is_missing_adapter(), "a named adapter finding none is not a host with none");
+        assert!(!crate::is_missing_adapter_error(&unmatched.to_string()));
+    }
+
+    #[test]
+    fn software_refusals_are_not_a_missing_adapter() {
+        let absent = PickRefusal::NoSoftwareAdapter("no usable DXGI software adapter (WARP) is available".into());
+        assert_eq!(absent.to_string(), "no software GPU adapter: no usable DXGI software adapter (WARP) is available");
+        assert!(!absent.is_missing_adapter());
+        let hardware = PickRefusal::NotSoftware { found: wgpu::DeviceType::IntegratedGpu };
+        assert_eq!(hardware.to_string(), "no software GPU adapter is available (fallback request returned IntegratedGpu)");
+        assert!(!hardware.is_missing_adapter());
+        assert!(!PickRefusal::SoftwareDisabled.is_missing_adapter());
+        assert_eq!(String::from(PickRefusal::SoftwareDisabled), "software fallback is disabled while WGPU_ADAPTER_NAME is set");
     }
 }
 

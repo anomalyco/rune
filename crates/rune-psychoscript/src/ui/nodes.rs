@@ -85,6 +85,20 @@ impl Layers {
     }
 }
 
+/// The style and props layers of `ui.x(style?, props?)`: which of `first` and `next` is the style
+/// object and which the props object, shared by every `ui.*` constructor that takes them.
+pub(crate) fn layers_of(ctx: &HostCtx<'_>, first: Val, next: Val) -> Layers {
+    match (is_props_obj(ctx, first), is_props_obj(ctx, next)) {
+        (true, true) => Layers {
+            style: Some(first),
+            props: Some(next),
+        },
+        (true, false) => Layers::one(first),
+        (false, true) if first.is_nullish() => Layers::one(next),
+        _ => Layers::NONE,
+    }
+}
+
 /// Builds a `ui.rich(items, ...)` node from the segment array `items`.
 pub(crate) fn build_rich(ctx: &mut HostCtx<'_>, items: Val, layers: Layers) -> Result<Val, String> {
     build(ctx, Base::Rich(items), layers, None)
@@ -100,32 +114,13 @@ fn container(
     let a0 = args.get(0);
     let a1 = args.get(1);
     let a2 = args.get(2);
-    let (layers, children) = match (
-        is_props_obj(ctx, a0),
-        is_props_obj(ctx, a1),
-        ctx.is_array(a0),
-        ctx.is_array(a1),
-        ctx.is_array(a2),
-    ) {
-        (true, true, _, _, true) => (
-            Layers {
-                style: Some(a0),
-                props: Some(a1),
-            },
-            Some(a2),
-        ),
-        (true, false, _, false, true) if a1.is_nullish() => (Layers::one(a0), Some(a2)),
-        (true, true, _, _, false) => (
-            Layers {
-                style: Some(a0),
-                props: Some(a1),
-            },
-            None,
-        ),
-        (true, false, _, true, _) => (Layers::one(a0), Some(a1)),
-        (true, false, _, false, _) => (Layers::one(a0), None),
-        (false, _, true, _, _) => (Layers::NONE, Some(a0)),
-        (false, _, false, true, _) if a0.is_nullish() => (Layers::NONE, Some(a1)),
+    let (layers, children) = match (is_props_obj(ctx, a0), is_props_obj(ctx, a1)) {
+        (true, true) => (Layers { style: Some(a0), props: Some(a1) }, ctx.is_array(a2).then_some(a2)),
+        // `ui.x(style, null, children)`: a nullish placeholder where the props object would be.
+        (true, false) if a1.is_nullish() => (Layers::one(a0), ctx.is_array(a2).then_some(a2)),
+        (true, false) => (Layers::one(a0), ctx.is_array(a1).then_some(a1)),
+        (false, _) if ctx.is_array(a0) => (Layers::NONE, Some(a0)),
+        (false, _) if a0.is_nullish() && ctx.is_array(a1) => (Layers::NONE, Some(a1)),
         _ => (Layers::NONE, None),
     };
     build(ctx, Base::Box(base, kind), layers, children).map_err(|msg| ctx.error(&msg))
@@ -359,98 +354,37 @@ fn decode_props(
     p: &mut Props,
     el: &mut El,
 ) -> Result<Option<Rc<Callback>>, String> {
-    let Some(obj) = props_val else {
-        return Ok(None);
-    };
-    let mut press_val: Option<Val> = None;
-    let mut hover_val: Option<Val> = None;
-    let mut middle_val: Option<Val> = None;
-    let mut drag_val: Option<Val> = None;
-    let mut link_val: Option<Val> = None;
-    let mut scroll_val: Option<Val> = None;
+    let Some(obj) = props_val else { return Ok(None) };
+    // The six `on*` callbacks, by the slot `callback_slot` gives their atom.
+    let mut callbacks: [Option<Val>; 6] = [None; 6];
     let mut err: Option<String> = None;
 
     ctx.obj_for_each(obj, |name, val| {
         if err.is_some() {
             return;
         }
-        match props::atom(name) {
-            Some(Atom::OnPress) => {
-                if ctx.is_fn(val) {
-                    press_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onPress must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
+        let atom = props::atom(name);
+        if let Some(slot) = atom.and_then(callback_slot) {
+            if ctx.is_fn(val) {
+                callbacks[slot] = Some(val);
+            } else if !val.is_nullish() {
+                err = Some(format!("{name} must be a function, got {}", ctx.type_name(val)));
             }
-            Some(Atom::OnHover) => {
-                if ctx.is_fn(val) {
-                    hover_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onHover must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnMiddlePress) => {
-                if ctx.is_fn(val) {
-                    middle_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onMiddlePress must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnDrag) => {
-                if ctx.is_fn(val) {
-                    drag_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onDrag must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnLink) => {
-                if ctx.is_fn(val) {
-                    link_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onLink must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(Atom::OnScroll) => {
-                if ctx.is_fn(val) {
-                    scroll_val = Some(val);
-                } else if !val.is_nullish() {
-                    err = Some(format!(
-                        "onScroll must be a function, got {}",
-                        ctx.type_name(val)
-                    ));
-                }
-            }
-            Some(atom) => {
-                if let Err(e) = p.decode_val(el, ctx, atom, val, env, is_text) {
-                    err = Some(e);
-                }
-            }
-            None => {
-                if let Err(e) = super::unknown_prop(env, None, name) {
-                    err = Some(e);
-                }
-            }
+            return;
+        }
+        let decoded = match atom {
+            Some(atom) => p.decode_val(el, ctx, atom, val, env, is_text),
+            None => super::unknown_prop(env, None, name),
+        };
+        if let Err(e) = decoded {
+            err = Some(e);
         }
     });
 
     if let Some(e) = err {
         return Err(e);
     }
+    let [press_val, hover_val, middle_val, drag_val, link_val, scroll_val] = callbacks;
     if let Some(v) = hover_val {
         p.on_hover = env.reference(ctx, v);
     }
@@ -467,6 +401,19 @@ fn decode_props(
         p.on_scroll = env.reference(ctx, v);
     }
     Ok(press_val.and_then(|v| env.reference(ctx, v)))
+}
+
+/// Which of `decode_props`'s callback slots an `on*` atom fills.
+fn callback_slot(atom: Atom) -> Option<usize> {
+    Some(match atom {
+        Atom::OnPress => 0,
+        Atom::OnHover => 1,
+        Atom::OnMiddlePress => 2,
+        Atom::OnDrag => 3,
+        Atom::OnLink => 4,
+        Atom::OnScroll => 5,
+        _ => return None,
+    })
 }
 
 const MAX_CHILDREN: usize = 1_000_000;

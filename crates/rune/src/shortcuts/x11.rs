@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, Mutex},
     thread::JoinHandle,
 };
+use rune_core::sync::lock_unpoisoned;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use x11rb::{
     connection::Connection,
@@ -70,7 +71,7 @@ fn emit_repeat_effects(
         match effect {
             x11_repeat::Effect::Press(code) => {
                 if let Some((root, state)) = press_ctx {
-                    let id = keys.lock().unwrap().iter().find(|(_, grabs)| {
+                    let id = lock_unpoisoned(keys).iter().find(|(_, grabs)| {
                         grabs.iter().any(|g| g.root == root && g.code == code && g.mods == state)
                     }).map(|(id, _)| *id);
                     if let Some(id) = id {
@@ -218,7 +219,7 @@ fn dispatch_raw_effects(
 ) {
     let mut emitted = Vec::new();
     {
-        let mut guard = dt_shared.lock().unwrap();
+        let mut guard = lock_unpoisoned(dt_shared);
         if guard.bank.is_empty() { return; }
         let at_ms = guard.bank.widen_ms(raw_time);
         for effect in effects {
@@ -280,9 +281,9 @@ impl Backend for Native {
                 grabbed.push(Grab { root: screen.root, code, mods });
             }
         }
-        self.registrations.lock().unwrap().insert(id, grabbed);
+        lock_unpoisoned(&self.registrations).insert(id, grabbed);
         if let Err(e) = self.stop.write_all(&[1]) {
-            let grabbed = self.registrations.lock().unwrap().remove(&id).unwrap();
+            let grabbed = lock_unpoisoned(&self.registrations).remove(&id).unwrap();
             if let Err(rollback) = self.release(&grabbed) { eprintln!("rune: shortcut rollback: {rollback}"); }
             return Err(error(e));
         }
@@ -292,17 +293,17 @@ impl Backend for Native {
     fn register_double_press(&mut self, id: ShortcutId, trigger: DoublePress, _wants_release: bool) -> Result<(), ShortcutError> {
         let mod_keys = self.load_modifier_map()?;
         {
-            let mut guard = self.double_taps.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.double_taps);
             guard.mod_keys = mod_keys;
             guard.bank.register(id, trigger)?;
         }
         if let Err(err) = self.set_xi2_raw_keys(true) {
-            self.double_taps.lock().unwrap().bank.unregister(id).ok();
+            lock_unpoisoned(&self.double_taps).bank.unregister(id).ok();
             return Err(err);
         }
         if let Err(e) = self.stop.write_all(&[1]) {
-            self.double_taps.lock().unwrap().bank.unregister(id).ok();
-            if self.double_taps.lock().unwrap().bank.is_empty() {
+            lock_unpoisoned(&self.double_taps).bank.unregister(id).ok();
+            if lock_unpoisoned(&self.double_taps).bank.is_empty() {
                 self.set_xi2_raw_keys(false).ok();
             }
             return Err(error(e));
@@ -311,10 +312,10 @@ impl Backend for Native {
     }
 
     fn unregister(&mut self, id: ShortcutId) -> Result<(), ShortcutError> {
-        let is_double = self.double_taps.lock().unwrap().bank.contains(id);
+        let is_double = lock_unpoisoned(&self.double_taps).bank.contains(id);
         if is_double {
             let empty = {
-                let mut guard = self.double_taps.lock().unwrap();
+                let mut guard = lock_unpoisoned(&self.double_taps);
                 guard.bank.unregister(id)?;
                 guard.bank.is_empty()
             };
@@ -323,9 +324,9 @@ impl Backend for Native {
             }
             return Ok(());
         }
-        let grabs = self.registrations.lock().unwrap().get(&id).cloned().ok_or(ShortcutError::UnknownId)?;
+        let grabs = lock_unpoisoned(&self.registrations).get(&id).cloned().ok_or(ShortcutError::UnknownId)?;
         self.release(&grabs)?;
-        self.registrations.lock().unwrap().remove(&id);
+        lock_unpoisoned(&self.registrations).remove(&id);
         Ok(())
     }
 }

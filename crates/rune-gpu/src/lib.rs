@@ -47,11 +47,16 @@ pub fn allow_no_gpu_tests() -> bool {
     rune_core::env::flag(ALLOW_NO_GPU_ENV)
 }
 
+/// The prefix of a GPU error saying the host has no adapter at all: every `PickRefusal::NoAdapter`
+/// message starts with it, and `is_missing_adapter_error` reads it.
+#[doc(hidden)]
+pub const MISSING_ADAPTER_PREFIX: &str = "no GPU adapter:";
+
 /// Whether `error` reports that no GPU adapter exists on the host (as opposed to a device error,
 /// shader rejection, or an unmatched `WGPU_ADAPTER_NAME`).
 #[doc(hidden)]
 pub fn is_missing_adapter_error(error: &str) -> bool {
-    error.starts_with("no GPU adapter:")
+    error.starts_with(MISSING_ADAPTER_PREFIX)
 }
 
 /// Handles a GPU initialization error in a test: returns `true` (after printing one clear skip

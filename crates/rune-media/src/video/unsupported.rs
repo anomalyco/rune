@@ -1,7 +1,7 @@
 //! Platforms without a player yet: every clip fails with a clear message, and video draws the
 //! neutral placeholder.
-use crate::lock::lock;
 use super::*;
+use rune_core::sync::lock_unpoisoned as lock;
 
 fn unsupported(kind: Kind) -> String {
     match kind {

@@ -5,7 +5,7 @@ use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{Color, El, Link, Span};
 
 use super::Env;
-use super::nodes::{Layers, build_rich, is_props_obj};
+use super::nodes::{build_rich, layers_of};
 use super::props::{self, Value};
 use super::values::{format_num, name, positive, weight as parse_weight};
 
@@ -32,17 +32,7 @@ pub(crate) fn ui_rich(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         let what = name(owned.as_ref());
         return Err(ctx.error(&format!("ui.rich needs a list of segments, got {what}")));
     }
-    let a1 = args.get(1);
-    let a2 = args.get(2);
-    let layers = match (is_props_obj(ctx, a1), is_props_obj(ctx, a2)) {
-        (true, true) => Layers {
-            style: Some(a1),
-            props: Some(a2),
-        },
-        (true, false) => Layers::one(a1),
-        (false, true) if a1.is_nullish() => Layers::one(a2),
-        _ => Layers::NONE,
-    };
+    let layers = layers_of(ctx, args.get(1), args.get(2));
     build_rich(ctx, items, layers).map_err(|msg| ctx.error(&msg))
 }
 
@@ -151,87 +141,33 @@ fn read_segment(
                     name(other)
                 )),
             },
-            "color" => match v {
-                Value::Nil => Ok(()),
-                Value::Str(s) => env.resolve(s).map(|c| color = Some(c)),
-                other => Err(format!(
-                    "ui.rich: segment {i} color must be a color token or ui.hex(...), got {}",
-                    name(other)
-                )),
-            },
-            "bold" => match v {
-                Value::Bool(b) => {
-                    bold = b;
-                    Ok(())
-                }
-                Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} bold must be a boolean, got {}",
-                    name(other)
-                )),
-            },
+            "color" => as_color(env, i, key, v).map(|c| color = c),
+            "bold" => as_flag(i, key, v).map(|on| bold = on.unwrap_or(bold)),
             "weight" => match v {
                 Value::Nil => Ok(()),
                 other => parse_weight(env.weights, other)
                     .map(|w| weight = Some(w))
                     .map_err(|e| format!("ui.rich: segment {i} {e}")),
             },
-            "italic" => match v {
-                Value::Bool(b) => {
-                    italic = b;
-                    Ok(())
-                }
-                Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} italic must be a boolean, got {}",
-                    name(other)
-                )),
-            },
-            "mono" => match v {
-                Value::Bool(b) => {
-                    mono = b;
-                    Ok(())
-                }
-                Value::Nil => Ok(()),
-                other => Err(format!(
-                    "ui.rich: segment {i} mono must be a boolean, got {}",
-                    name(other)
-                )),
-            },
+            "italic" => as_flag(i, key, v).map(|on| italic = on.unwrap_or(italic)),
+            "mono" => as_flag(i, key, v).map(|on| mono = on.unwrap_or(mono)),
             "size" => match v {
                 Value::Nil => Ok(()),
                 other => positive("size", other)
                     .map(|n| size = Some(n))
                     .map_err(|e| format!("ui.rich: segment {i} {e}")),
             },
-            "underline" => match v {
-                Value::Bool(true) => {
-                    default_underline = true;
-                    underline = None;
-                    Ok(())
+            "underline" => as_bool_or_color(env, i, key, v).map(|on| {
+                if let Some(color) = on {
+                    default_underline = color.is_none();
+                    underline = color;
                 }
-                Value::Bool(false) | Value::Nil => Ok(()),
-                Value::Str(s) => env.resolve(s).map(|c| {
-                    underline = Some(c);
-                    default_underline = false;
-                }),
-                other => Err(format!(
-                    "ui.rich: segment {i} underline must be a boolean or color, got {}",
-                    name(other)
-                )),
-            },
-            "strike" => match v {
-                Value::Bool(true) => {
-                    strike = Some(None);
-                    Ok(())
+            }),
+            "strike" => as_bool_or_color(env, i, key, v).map(|on| {
+                if let Some(color) = on {
+                    strike = Some(color);
                 }
-                Value::Bool(false) | Value::Nil => Ok(()),
-                Value::Str(s) => env.resolve(s).map(|c| strike = Some(Some(c))),
-                other => Err(format!(
-                    "ui.rich: segment {i} strike must be a boolean or color, got {}",
-                    name(other)
-                )),
-            },
+            }),
             "href" => match v {
                 Value::Nil => Ok(()),
                 Value::Str(s) if !s.is_empty() => {
@@ -291,6 +227,47 @@ fn read_segment(
         }
     }
     Ok(())
+}
+
+/// A `ui.rich` segment's boolean flag: `None` for a nil value (leave it as it was), the flag, or
+/// the error naming the field and what it got.
+fn as_flag(seg: usize, key: &str, v: Value<'_>) -> Result<Option<bool>, String> {
+    match v {
+        Value::Bool(on) => Ok(Some(on)),
+        Value::Nil => Ok(None),
+        other => Err(format!(
+            "ui.rich: segment {seg} {key} must be a boolean, got {}",
+            name(other)
+        )),
+    }
+}
+
+/// A `ui.rich` segment's colour: `None` for a nil value (leave it as it was), the resolved colour,
+/// or the error naming the field and what it got.
+fn as_color(env: &Env, seg: usize, key: &str, v: Value<'_>) -> Result<Option<Color>, String> {
+    match v {
+        Value::Nil => Ok(None),
+        Value::Str(s) => env.resolve(s).map(Some),
+        other => Err(format!(
+            "ui.rich: segment {seg} {key} must be a color token or ui.hex(...), got {}",
+            name(other)
+        )),
+    }
+}
+
+/// A `ui.rich` segment's boolean or colour (`underline`, `strike`): `None` for a nil value or
+/// `false` (leave it as it was), `Some(None)` for `true` (an on flag in the segment's own colour)
+/// and `Some(Some(color))` for a colour.
+fn as_bool_or_color(env: &Env, seg: usize, key: &str, v: Value<'_>) -> Result<Option<Option<Color>>, String> {
+    match v {
+        Value::Bool(true) => Ok(Some(None)),
+        Value::Bool(false) | Value::Nil => Ok(None),
+        Value::Str(s) => env.resolve(s).map(|c| Some(Some(c))),
+        other => Err(format!(
+            "ui.rich: segment {seg} {key} must be a boolean or color, got {}",
+            name(other)
+        )),
+    }
 }
 
 impl Rich {

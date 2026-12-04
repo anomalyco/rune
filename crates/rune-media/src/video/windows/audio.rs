@@ -10,7 +10,7 @@
 use super::super::pcm::decode_f32_samples;
 use super::machine::Anchor;
 use super::mf::Sound;
-use crate::lock::lock;
+use rune_core::sync::lock_unpoisoned as lock;
 use rune_core::time::Instant;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};

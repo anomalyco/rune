@@ -19,9 +19,9 @@ use super::phases::{Item, LOAD_PATIENCE};
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 use super::{Kind, MediaSource, Meta, Shared, playback_enabled};
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-use crate::lock::lock;
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 use crate::native_surface::{ByteFrame, NativeSurface};
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use rune_core::sync::lock_unpoisoned as lock;
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 use rune_core::time::Instant;
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]

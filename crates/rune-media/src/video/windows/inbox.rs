@@ -6,9 +6,9 @@
 use super::LayerSurface;
 use super::decoder::Facts;
 use super::state::{EosEvent, EosPhase, LayerChannel, LayerEvent, step_eos, step_layer};
-use crate::lock::lock;
 use crate::native_surface::ByteFrame;
 use crate::native_surface::windows::DecodedPlanes;
+use rune_core::sync::lock_unpoisoned as lock;
 use rune_core::time::Instant;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};

@@ -33,9 +33,9 @@ use unsupported as platform;
 use windows as platform;
 
 use super::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
-use crate::lock::lock;
 use crate::recorder::{Level, Meter};
 use crate::video::WakerSlot;
+use rune_core::sync::lock_unpoisoned;
 pub use devices::{AudioInputDevice, list_audio_input_devices};
 #[cfg(test)]
 use devices::normalize_input_devices;
@@ -310,7 +310,7 @@ impl SharedInput {
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub(crate) fn set_resolved_device_id(&self, id: Option<String>) {
         if id.is_some() {
-            *lock(&self.device_id) = id;
+            *lock_unpoisoned(&self.device_id) = id;
         }
     }
 
@@ -335,7 +335,7 @@ impl SharedInput {
         self.peak_bits.store(peak.to_bits(), Ordering::Release);
 
         let level = {
-            let mut meter = lock(&self.meter);
+            let mut meter = lock_unpoisoned(&self.meter);
             let effective_rate = self.sample_rate.saturating_mul(u32::from(self.channels)).max(1);
             meter.push_samples(aligned.iter().copied(), effective_rate);
             meter.level()
@@ -343,7 +343,7 @@ impl SharedInput {
         self.level_bits.store(pack_level(level), Ordering::Release);
 
         let total_dropped = {
-            let mut ring = lock(&self.ring);
+            let mut ring = lock_unpoisoned(&self.ring);
             if self.is_stopped() {
                 return 0;
             }
@@ -352,7 +352,7 @@ impl SharedInput {
         };
         self.dropped.store(total_dropped, Ordering::Release);
 
-        let cb = lock(&self.callback).clone();
+        let cb = lock_unpoisoned(&self.callback).clone();
         if let Some(cb) = cb {
             catch_unwind(AssertUnwindSafe(|| cb(aligned))).ok();
         }
@@ -367,7 +367,7 @@ impl SharedInput {
         self.stopped.store(true, Ordering::Release);
         self.reset_levels();
         let changed = {
-            let mut state = lock(&self.state);
+            let mut state = lock_unpoisoned(&self.state);
             if matches!(*state, AudioInputState::Running) {
                 *state = AudioInputState::DeviceLost(reason);
                 true
@@ -385,14 +385,14 @@ impl SharedInput {
         self.rms_bits.store(0.0f32.to_bits(), Ordering::Release);
         self.peak_bits.store(0.0f32.to_bits(), Ordering::Release);
         self.level_bits.store(pack_level(Level::SILENT), Ordering::Release);
-        *lock(&self.meter) = Meter::default();
+        *lock_unpoisoned(&self.meter) = Meter::default();
     }
 
     fn stop_internal(&self) {
         self.stopped.store(true, Ordering::Release);
         self.reset_levels();
         let changed = {
-            let mut state = lock(&self.state);
+            let mut state = lock_unpoisoned(&self.state);
             if matches!(*state, AudioInputState::Running) {
                 *state = AudioInputState::Stopped;
                 true
@@ -400,7 +400,7 @@ impl SharedInput {
                 false
             }
         };
-        let handle = lock(&self.backend).take();
+        let handle = lock_unpoisoned(&self.backend).take();
         if let Some(handle) = handle {
             handle.stop();
         }
@@ -457,9 +457,9 @@ impl AudioInputStream {
         let channels = validated.channels;
         let shared = SharedInput::new(validated);
         let handle = platform::open_stream(&shared, device_id.as_deref(), sample_rate, channels)?;
-        *lock(&shared.backend) = Some(handle);
+        *lock_unpoisoned(&shared.backend) = Some(handle);
         if shared.is_stopped()
-            && let Some(handle) = lock(&shared.backend).take()
+            && let Some(handle) = lock_unpoisoned(&shared.backend).take()
         {
             handle.stop();
         }
@@ -496,7 +496,7 @@ impl AudioInputStream {
 
     /// Resolved or requested input device ID, or `None` for the unnamed default input.
     pub fn device_id(&self) -> Option<String> {
-        lock(&self.shared.device_id).clone()
+        lock_unpoisoned(&self.shared.device_id).clone()
     }
 
     /// Bounded ring-buffer capacity in `f32` samples.
@@ -506,7 +506,7 @@ impl AudioInputStream {
 
     /// Number of unread `f32` samples currently buffered.
     pub fn available_samples(&self) -> usize {
-        lock(&self.shared.ring).len()
+        lock_unpoisoned(&self.shared.ring).len()
     }
 
     /// Cumulative count of oldest samples dropped due to bounded ring overflow.
@@ -520,12 +520,12 @@ impl AudioInputStream {
         if dst.is_empty() {
             return 0;
         }
-        lock(&self.shared.ring).try_read(dst)
+        lock_unpoisoned(&self.shared.ring).try_read(dst)
     }
 
     /// Discards unread samples currently buffered in the ring without stopping capture.
     pub fn clear(&self) {
-        lock(&self.shared.ring).clear();
+        lock_unpoisoned(&self.shared.ring).clear();
     }
 
     /// Recent linear RMS input amplitude in `0.0..=1.0` (lock-free; `0.0` when silent or stopped).
@@ -546,7 +546,7 @@ impl AudioInputStream {
 
     /// Current lifecycle state of this input stream.
     pub fn state(&self) -> AudioInputState {
-        lock(&self.shared.state).clone()
+        lock_unpoisoned(&self.shared.state).clone()
     }
 
     /// Whether the stream is currently running and accepting captured samples.
@@ -561,7 +561,7 @@ impl AudioInputStream {
 
     /// Installs, replaces, or clears (`None`) the sample arrival callback.
     pub fn set_callback(&self, callback: Option<AudioInputCallback>) {
-        *lock(&self.shared.callback) = callback;
+        *lock_unpoisoned(&self.shared.callback) = callback;
     }
 
     /// Stops capturing cleanly and releases OS capture resources. Idempotent.

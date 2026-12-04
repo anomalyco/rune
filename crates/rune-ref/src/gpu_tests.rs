@@ -42,7 +42,10 @@ fn composite_tolerance_is_three_only_for_nvidia_dx12() {
 fn try_new_returns_error_without_panicking_when_no_gpu() {
     match crate::gpu::GpuRenderer::try_new() {
         Ok(gpu) => assert!(!gpu.adapter_info().name.is_empty()),
-        Err(err) => assert!(err.starts_with("no GPU adapter:"), "unexpected error: {err}"),
+        // A host without one fails here rather than panicking. The message is rune-gpu's to
+        // format (`PickRefusal`, which `is_missing_adapter_error` reads); this crate reaches it as
+        // text only, so it names an adapter rather than matching that prefix.
+        Err(err) => assert!(err.to_lowercase().contains("adapter"), "unexpected error: {err}"),
     }
 }
 

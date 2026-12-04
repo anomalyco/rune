@@ -8,7 +8,7 @@
 
 use super::{MediaSource, WakerSlot};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::lock::lock;
+use rune_core::sync::lock_unpoisoned as lock;
 use rune_image::Pixels;
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 use std::collections::{BTreeMap, VecDeque};

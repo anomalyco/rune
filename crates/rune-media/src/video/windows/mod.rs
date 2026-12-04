@@ -24,11 +24,11 @@ pub(super) mod still;
 mod vsync;
 
 use super::*;
-use crate::lock::lock;
 use decoder::{Facts, Job};
 use inbox::{Decoded, News, Pic, Pick, Pipe, SeekAsk};
 use machine::{Effect, Event, Phase};
 use state::{LayerEvent, step_layer};
+use rune_core::sync::lock_unpoisoned as lock;
 use std::time::Duration;
 
 /// A muted clip undrawn this long picks up at its picture when drawn again, rather than

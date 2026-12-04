@@ -1,9 +1,9 @@
 //! Parked paused player pool: keeps at most `PARKED_PLAYERS` native players for fast resume
 //! and evicts the oldest without dropping clip owners while holding the pool lock.
 
-use crate::lock::lock;
 use crate::video::Shared;
 use crate::video::phases::{Event, step};
+use rune_core::sync::lock_unpoisoned as lock;
 use std::sync::{Arc, Mutex, Weak};
 
 /// Paused players that keep a native player (and its decoder) for a quick resume. Older paused

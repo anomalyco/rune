@@ -1,7 +1,7 @@
 //! The app's waker on a media handle ([`Player`](crate::Player), [`Recorder`](crate::Recorder)),
 //! told once per change of the handle's state.
 
-use crate::lock::lock;
+use rune_core::sync::lock_unpoisoned as lock;
 use std::sync::Mutex;
 
 /// The app's waker and the generation it last heard. The generation it compares against is the

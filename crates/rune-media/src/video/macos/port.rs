@@ -3,7 +3,6 @@
 #![allow(unsafe_code)]
 
 use super::{Decoded, Native, Objects, Player, asset, park};
-use crate::lock::lock;
 use crate::native_surface::macos::PixelBuffer;
 use crate::native_surface::{ByteFrame, NativeSurface};
 use crate::video::phases::Item;
@@ -22,6 +21,7 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSDictionary, NSString};
 use rune_core::machine::Attempt;
+use rune_core::sync::lock_unpoisoned as lock;
 use rune_core::time::Instant;
 use std::sync::Arc;
 

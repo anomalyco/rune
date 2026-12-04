@@ -1,4 +1,5 @@
 use super::*;
+use rune_core::sync::lock_unpoisoned;
 use std::num::NonZeroU64;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -142,19 +143,19 @@ pub(crate) struct SharedCore {
 impl SharedCore {
     /// Installs the event loop's wake-up and wakes it once for requests made before it existed.
     pub fn connect(&self, wake: crate::runtime::Waker) {
-        *self.wake.lock().unwrap() = Some(wake);
+        *lock_unpoisoned(&self.wake) = Some(wake);
         self.wake();
     }
 
     pub fn wake(&self) {
-        let wake = self.wake.lock().unwrap().clone();
+        let wake = lock_unpoisoned(&self.wake).clone();
         if let Some(wake) = wake {
             wake();
         }
     }
 
     fn request(&self, f: impl FnOnce(&mut WindowRequests)) {
-        f(&mut self.requests.lock().unwrap());
+        f(&mut lock_unpoisoned(&self.requests));
         self.wake();
     }
 
@@ -227,7 +228,7 @@ impl SharedCore {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_color_scheme(&self) -> Option<crate::ColorScheme> {
-        self.requests.lock().unwrap().color_scheme.take()
+        lock_unpoisoned(&self.requests).color_scheme.take()
     }
 
     /// Consumes a pre-queued `WindowRequest::Open(Some(token))` from `AppHandle::activate` so
@@ -236,7 +237,7 @@ impl SharedCore {
     /// `Hide`, `Close`, and all other queued requests untouched.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_activation_token(&self) -> Option<String> {
-        let mut requests = self.requests.lock().unwrap();
+        let mut requests = lock_unpoisoned(&self.requests);
         if matches!(requests.window, Some(WindowRequest::Open(Some(_))))
             && let Some(WindowRequest::Open(Some(token))) = requests.window.take()
         {
@@ -254,7 +255,7 @@ impl SharedCore {
     }
 
     pub(crate) fn window_error(&self) -> Option<String> {
-        self.window_error.lock().unwrap().clone()
+        lock_unpoisoned(&self.window_error).clone()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -262,21 +263,21 @@ impl SharedCore {
         &self,
         latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
     ) {
-        *self.gpu_loss_latch.lock().unwrap_or_else(|e| e.into_inner()) = latch;
+        *lock_unpoisoned(&self.gpu_loss_latch) = latch;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(dead_code, reason = "read back by the desktop warm path and the GPU-loss tests, neither on every platform")]
     pub(crate) fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>> {
-        self.gpu_loss_latch.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock_unpoisoned(&self.gpu_loss_latch).clone()
     }
 
     pub(crate) fn set_window_error(&self, error: Option<String>) {
-        *self.window_error.lock().unwrap() = error;
+        *lock_unpoisoned(&self.window_error) = error;
     }
 
     pub(crate) fn take_window(&self) -> WindowRequests {
-        std::mem::take(&mut self.requests.lock().unwrap())
+        std::mem::take(&mut lock_unpoisoned(&self.requests))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -289,16 +290,16 @@ impl SharedCore {
     }
 
     pub(crate) fn asks_window(&self) -> bool {
-        self.requests.lock().unwrap().asks_window()
+        lock_unpoisoned(&self.requests).asks_window()
     }
 
     pub(crate) fn take_place(&self) -> Option<crate::windows::PlaceRequest> {
-        self.requests.lock().unwrap().place.take()
+        lock_unpoisoned(&self.requests).place.take()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn push_overlay(&self, builder: crate::overlay::OverlayBuilder) -> bool {
-        let rejected = match &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        let rejected = match &mut *lock_unpoisoned(&self.overlays) {
             OverlayQueue::Open(pending) => {
                 pending.push(builder);
                 None
@@ -316,7 +317,7 @@ impl SharedCore {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_overlays(&self) -> bool {
-        match &*self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        match &*lock_unpoisoned(&self.overlays) {
             OverlayQueue::Open(pending) => !pending.is_empty(),
             OverlayQueue::Closed => false,
         }
@@ -324,7 +325,7 @@ impl SharedCore {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn take_overlays(&self) -> Vec<crate::overlay::OverlayBuilder> {
-        match &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        match &mut *lock_unpoisoned(&self.overlays) {
             OverlayQueue::Open(pending) => std::mem::take(pending),
             OverlayQueue::Closed => Vec::new(),
         }
@@ -333,7 +334,7 @@ impl SharedCore {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
-            &mut *self.overlays.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *lock_unpoisoned(&self.overlays),
             OverlayQueue::Closed,
         );
         drop(dropped);
@@ -341,34 +342,34 @@ impl SharedCore {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn push_open_args(&self, launch: crate::LaunchArgs) {
-        self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(launch);
+        lock_unpoisoned(&self.open_args).push(launch);
         self.wake();
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_open_args(&self) -> Vec<crate::LaunchArgs> {
-        std::mem::take(&mut *self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        std::mem::take(&mut *lock_unpoisoned(&self.open_args))
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_open_args(&self) -> bool {
-        !self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+        !lock_unpoisoned(&self.open_args).is_empty()
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn push_spotlight_open(&self, id: String) {
-        self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(id);
+        lock_unpoisoned(&self.spotlight_opens).push(id);
         self.wake();
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_spotlight_opens(&self) -> Vec<String> {
-        std::mem::take(&mut *self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        std::mem::take(&mut *lock_unpoisoned(&self.spotlight_opens))
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_spotlight_opens(&self) -> bool {
-        !self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+        !lock_unpoisoned(&self.spotlight_opens).is_empty()
     }
 }
 
@@ -423,7 +424,7 @@ impl<S: 'static> Shared<S> {
 
     /// The queued updates alone; the other requests stay.
     pub(crate) fn take_updates(&self) -> Vec<Update<S>> {
-        std::mem::take(&mut self.updates.lock().unwrap())
+        std::mem::take(&mut lock_unpoisoned(&self.updates))
     }
 
     /// Runs the queued updates with `run`, then takes the other requests, so a window an update
@@ -486,7 +487,7 @@ impl<S: 'static> Shared<S> {
 
     /// Queues `f` for the next `take`, as `AppHandle::update_if` does, without waking the loop.
     pub(crate) fn queue_update(&self, f: Update<S>) {
-        self.updates.lock().unwrap().push(f);
+        lock_unpoisoned(&self.updates).push(f);
     }
 
     /// Queues `f` and wakes the event loop.
@@ -497,28 +498,20 @@ impl<S: 'static> Shared<S> {
 
     /// Queues a dynamically mounted shared-state web island and wakes the event loop.
     pub(crate) fn push_web_island(&self, island: WebIsland<S>, handle: IslandHandle) {
-        self.web_islands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((island, handle));
+        lock_unpoisoned(&self.web_islands).push((island, handle));
         self.core.wake();
     }
 
     /// Drains queued shared-state web islands requested through `AppHandle::mount_web_island`.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn take_web_islands(&self) -> Vec<(WebIsland<S>, IslandHandle)> {
-        std::mem::take(
-            &mut *self
-                .web_islands
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        std::mem::take(&mut *lock_unpoisoned(&self.web_islands))
     }
 
     /// Whether any typed updates, `App::on_open_args`, or `App::on_spotlight_open` payloads wait
     /// to be drained.
     pub(crate) fn has_updates(&self) -> bool {
-        !self.updates.lock().unwrap().is_empty()
+        !lock_unpoisoned(&self.updates).is_empty()
             || self.core.has_open_args()
             || self.core.has_spotlight_opens()
     }
@@ -529,7 +522,7 @@ impl<S: 'static> Shared<S> {
         spec: crate::SharedWindowSpec<S>,
         handle: crate::WindowHandle,
     ) -> bool {
-        let accepted = match &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        let accepted = match &mut *lock_unpoisoned(&self.shared_windows) {
             SharedWindowQueue::Open(pending) => {
                 pending.push((spec, handle));
                 true
@@ -544,7 +537,7 @@ impl<S: 'static> Shared<S> {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_shared_windows(&self) -> bool {
-        match &*self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        match &*lock_unpoisoned(&self.shared_windows) {
             SharedWindowQueue::Open(pending) => !pending.is_empty(),
             SharedWindowQueue::Closed => false,
         }
@@ -552,7 +545,7 @@ impl<S: 'static> Shared<S> {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_shared_windows(&self) -> Vec<(crate::SharedWindowSpec<S>, crate::WindowHandle)> {
-        match &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        match &mut *lock_unpoisoned(&self.shared_windows) {
             SharedWindowQueue::Open(pending) => std::mem::take(pending),
             SharedWindowQueue::Closed => Vec::new(),
         }
@@ -561,7 +554,7 @@ impl<S: 'static> Shared<S> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_shared_windows(&self) {
         let dropped = std::mem::replace(
-            &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *lock_unpoisoned(&self.shared_windows),
             SharedWindowQueue::Closed,
         );
         drop(dropped);

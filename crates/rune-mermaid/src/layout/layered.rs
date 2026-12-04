@@ -89,22 +89,110 @@ pub fn layout(g: &Graph, sp: &Spacing) -> Option<Placed> {
 /// [`layout`], holding to `held` while a diagram streams in (see [`steady`]).
 fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)> {
     let n = g.sizes.len();
-    let chain = |mut c: Option<usize>| {
-        let mut v = Vec::new();
-        while let Some(i) = c {
-            if v.len() > g.clusters.len() {
-                break;
-            }
-            v.push(i);
-            c = g.clusters[i].parent;
-        }
-        v.reverse();
-        v
-    };
-    let chains: Vec<Vec<usize>> = (0..g.clusters.len()).map(|c| chain(Some(c))).collect();
+    let chains = cluster_chains(g);
     let chain_of = |c: Option<usize>| c.map_or(&[][..], |c| chains[c].as_slice());
 
     // 1. Break cycles: edges back to a node on the DFS stack are reversed.
+    let reversed = break_cycles(g, n);
+    let ends = |i: usize| {
+        let e = &g.edges[i];
+        if reversed[i] { (e.to, e.from) } else { (e.from, e.to) }
+    };
+    let live: Vec<usize> = (0..g.edges.len()).filter(|&i| g.edges[i].from != g.edges[i].to).collect();
+
+    // 2. Ranks, doubled: every edge spans at least two, so its label has a rank to itself.
+    let span = |i: usize| 2 * g.edges[i].minlen.clamp(1, MAX_MINLEN);
+    let rank = rank_nodes(g, &chains, &live, &ends, &span, held);
+
+    // 3. The layered graph: real nodes, then one dummy per rank an edge crosses.
+    let (nodes, edge_chain, ranks) = layered_nodes(g, n, &chains, &live, &ends, &rank)?;
+
+    // 4. Order within layers: DFS for a start, then barycentre sweeps; keep the fewest crossings.
+    let node_chains: Vec<&[usize]> = nodes.iter().map(|v| chain_of(v.cluster)).collect();
+    let parents: Vec<Option<usize>> = g.clusters.iter().map(|c| c.parent).collect();
+    let layers = order_layers(&nodes, n, ranks, &node_chains, &parents, held);
+
+    // 5. Positions along layers: pack, then pull each node toward its neighbours.
+    let seps = layer_separations(g, &nodes, &layers, &node_chains, sp);
+    let mut x = pack_along(&nodes, &layers, &seps);
+    relax_along(&nodes, &layers, &seps, &mut x, n, ranks, held);
+
+    // 6. Layer depths, with room at each cluster's top and bottom.
+    let (y, first, last) = layer_depths(g, &nodes, &layers, &node_chains, &x, n, ranks, sp, held);
+
+    // 7. Cluster boxes from their members (nested ones included).
+    let mut depth_order: Vec<usize> = (0..g.clusters.len()).collect();
+    depth_order.sort_by_key(|&c| std::cmp::Reverse(chains[c].len()));
+
+    // 8. Push overlapping sibling clusters and loose nodes apart across layers.
+    if !g.clusters.is_empty() {
+        spread_siblings(g, &nodes, &node_chains, &layers, &seps, &mut x, &y, &depth_order, &first, &last, &ends, n, ranks, sp, held);
+    }
+    let boxes = cluster_boxes(g, &nodes, &x, &y, &depth_order, sp);
+
+    // 9. Normalise to the origin.
+    let mut lo = [f32::MAX, f32::MAX];
+    for (v, node) in nodes.iter().enumerate() {
+        lo = [lo[0].min(x[v] - node.size[0] / 2.0), lo[1].min(y[node.rank] - node.size[1] / 2.0)];
+    }
+    for b in boxes.iter().filter(|b| b[0] <= b[2]) {
+        lo = [lo[0].min(b[0]), lo[1].min(b[1])];
+    }
+    if lo[0] == f32::MAX {
+        lo = [0.0, 0.0];
+    }
+    if held.is_some() {
+        // Streaming in, the last layout's axes stay put, and the drawing keeps its corner (see
+        // [`steady::origin`]).
+        lo = [0.0, 0.0];
+    }
+    let at = |v: usize| [x[v] - lo[0], y[nodes[v].rank] - lo[1]];
+    let centers = (0..n).map(at).collect();
+    let mut paths = Vec::with_capacity(g.edges.len());
+    let mut labels = Vec::with_capacity(g.edges.len());
+    for (i, e) in g.edges.iter().enumerate() {
+        if e.from == e.to {
+            paths.push(vec![at(e.from)]);
+            labels.push(None);
+            continue;
+        }
+        let mut pts: Vec<[f32; 2]> = edge_chain[i].iter().map(|&v| at(v)).collect();
+        labels.push(edge_chain[i].iter().find(|&&v| matches!(nodes[v].kind, Kind::Dummy(_, true))).map(|&v| at(v)));
+        if reversed[i] {
+            pts.reverse();
+        }
+        paths.push(pts);
+    }
+    let clusters = boxes
+        .iter()
+        .map(|b| if b[0] <= b[2] { [b[0] - lo[0], b[1] - lo[1], b[2] - lo[0], b[3] - lo[1]] } else { [0.0; 4] })
+        .collect();
+    let memo = Memo { rank, along: (0..n).map(|v| Some(x[v] - lo[0])).collect(), depth: y.iter().map(|d| d - lo[1]).collect(), ..Memo::default() };
+    Some((Placed { centers, paths, labels, clusters }, memo))
+}
+
+/// Each subgraph's ancestry, outermost first: where a member sits, and how deep it nests.
+fn cluster_chains(g: &Graph) -> Vec<Vec<usize>> {
+    let mut chains = Vec::with_capacity(g.clusters.len());
+    for start in 0..g.clusters.len() {
+        let mut chain = Vec::new();
+        let mut c = Some(start);
+        while let Some(i) = c {
+            if chain.len() > g.clusters.len() {
+                break;
+            }
+            chain.push(i);
+            c = g.clusters[i].parent;
+        }
+        chain.reverse();
+        chains.push(chain);
+    }
+    chains
+}
+
+/// Which edges point backwards: a depth-first walk that reverses every edge back to a node on its
+/// own stack, so every step after it sees an acyclic graph.
+fn break_cycles(g: &Graph, n: usize) -> Vec<bool> {
     let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, e) in g.edges.iter().enumerate() {
         if e.from != e.to {
@@ -138,18 +226,20 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             }
         }
     }
-    let ends = |i: usize| {
-        let e = &g.edges[i];
-        if reversed[i] { (e.to, e.from) } else { (e.from, e.to) }
-    };
-    let live: Vec<usize> = (0..g.edges.len()).filter(|&i| g.edges[i].from != g.edges[i].to).collect();
+    reversed
+}
 
-    // 2. Ranks, doubled: every edge spans at least two, so its label has a rank to itself.
-    let span = |i: usize| 2 * g.edges[i].minlen.clamp(1, MAX_MINLEN);
+/// The doubled rank of every real node: longest paths over `live`, a subgraph's members pulled
+/// down to where it is entered, then (streaming in) each node held at or past where it was.
+fn rank_nodes(
+    g: &Graph, chains: &[Vec<usize>], live: &[usize], ends: &dyn Fn(usize) -> (usize, usize),
+    span: &dyn Fn(usize) -> usize, held: Option<&Memo>,
+) -> Vec<usize> {
+    let n = g.sizes.len();
     let mut indeg = vec![0usize; n];
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &i in &live {
+    for &i in live {
         let (a, b) = ends(i);
         indeg[b] += 1;
         succ[a].push(i);
@@ -186,15 +276,24 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             rank[v] = succ[v].iter().map(|&i| rank[ends(i).1] - span(i)).min().unwrap_or(rank[v]);
         }
     }
-    lift_into_clusters(g, &chains, &live, &ends, &pred, &topo, &span, &mut rank);
+    lift_into_clusters(g, chains, live, ends, &pred, &topo, span, &mut rank);
     if let Some(m) = held {
         for &v in &topo {
             let floor = rank[v].max(m.rank.get(v).copied().unwrap_or(0));
             rank[v] = pred[v].iter().map(|&i| rank[ends(i).0] + span(i)).fold(floor, usize::max);
         }
     }
+    rank
+}
 
-    // 3. The layered graph: real nodes, then one dummy per rank an edge crosses.
+/// The layered graph: a node for every real one and a dummy for each rank a live edge crosses,
+/// each edge's chain of node indices, and how many ranks there are. `None` when long edges would
+/// need more than [`MAX_DUMMIES`] points.
+fn layered_nodes(
+    g: &Graph, n: usize, chains: &[Vec<usize>], live: &[usize],
+    ends: &dyn Fn(usize) -> (usize, usize), rank: &[usize],
+) -> Option<(Vec<LNode>, Vec<Vec<usize>>, usize)> {
+    let chain_of = |c: Option<usize>| c.map_or(&[][..], |c| chains[c].as_slice());
     let dummies: usize = live
         .iter()
         .map(|&i| {
@@ -209,7 +308,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         .map(|v| LNode { kind: Kind::Real(v), rank: rank[v], size: g.sizes[v], cluster: g.node_cluster[v], preds: Vec::new(), succs: Vec::new() })
         .collect();
     let mut edge_chain: Vec<Vec<usize>> = vec![Vec::new(); g.edges.len()];
-    for &i in &live {
+    for &i in live {
         let (a, b) = ends(i);
         let (ca, cb) = (chain_of(g.node_cluster[a]), chain_of(g.node_cluster[b]));
         let common = ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
@@ -238,13 +337,12 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         edge_chain[i] = chain;
     }
     let ranks = nodes.iter().map(|v| v.rank).max().map_or(0, |r| r + 1);
+    Some((nodes, edge_chain, ranks))
+}
 
-    // 4. Order within layers: DFS for a start, then barycentre sweeps; keep the fewest crossings.
-    let node_chains: Vec<&[usize]> = nodes.iter().map(|v| chain_of(v.cluster)).collect();
-    let parents: Vec<Option<usize>> = g.clusters.iter().map(|c| c.parent).collect();
-    let layers = order_layers(&nodes, n, ranks, &node_chains, &parents, held);
-
-    // 5. Positions along layers: pack, then pull each node toward its neighbours.
+/// How far apart each layer's neighbours stand: their faces, the gap between them, and the room
+/// a subgraph's border and title need in between.
+fn layer_separations(g: &Graph, nodes: &[LNode], layers: &[Vec<usize>], node_chains: &[&[usize]], sp: &Spacing) -> Vec<Vec<f32>> {
     let seps: Vec<Vec<f32>> = layers
         .iter()
         .map(|layer| {
@@ -263,8 +361,14 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                 .collect()
         })
         .collect();
+    seps
+}
+
+/// Each node's starting place along its layer: packed one after another, the gaps from
+/// [`layer_separations`] between them.
+fn pack_along(nodes: &[LNode], layers: &[Vec<usize>], seps: &[Vec<f32>]) -> Vec<f32> {
     let mut x = vec![0.0f32; nodes.len()];
-    for (layer, sep) in layers.iter().zip(&seps) {
+    for (layer, sep) in layers.iter().zip(seps) {
         let mut at = 0.0;
         for (i, &v) in layer.iter().enumerate() {
             if i > 0 {
@@ -273,6 +377,12 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             x[v] = at;
         }
     }
+    x
+}
+
+/// Pulls each node toward its neighbours, alternating the direction of the sweeps, while every
+/// node a streaming layout held keeps its place or moves on.
+fn relax_along(nodes: &[LNode], layers: &[Vec<usize>], seps: &[Vec<f32>], x: &mut [f32], n: usize, ranks: usize, held: Option<&Memo>) {
     // Streaming in, a node laid out last time stays there unless new ones need the room, and
     // then only moves on (see [`steady`]).
     let floor = |v: usize| held.filter(|_| v < n).and_then(|m| m.along.get(v)?.as_ref());
@@ -314,8 +424,15 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             }
         }
     }
+}
 
-    // 6. Layer depths, with room at each cluster's top and bottom.
+/// Each layer's depth: its tallest node, the gap between ranks, and the room a subgraph's top and
+/// bottom need, plus the upright bends that keep a long sideways edge from leaving a node squeezed.
+#[allow(clippy::too_many_arguments, reason = "the depth step's working state")]
+fn layer_depths(
+    g: &Graph, nodes: &[LNode], layers: &[Vec<usize>], node_chains: &[&[usize]], x: &[f32],
+    n: usize, ranks: usize, sp: &Spacing, held: Option<&Memo>,
+) -> (Vec<f32>, Vec<usize>, Vec<usize>) {
     let mut first = vec![usize::MAX; g.clusters.len()];
     let mut last = vec![0usize; g.clusters.len()];
     for (v, node) in nodes.iter().enumerate().take(n) {
@@ -370,214 +487,182 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             y[r] = y[r - 1] + (fresh[r] - fresh[r - 1]).max(was);
         }
     }
+    (y, first, last)
+}
 
-    // 7. Cluster boxes from their members (nested ones included).
-    let mut depth_order: Vec<usize> = (0..g.clusters.len()).collect();
-    depth_order.sort_by_key(|&c| std::cmp::Reverse(chains[c].len()));
-    let rect = |x: &[f32], v: usize| {
-        let (node, cx) = (&nodes[v], x[v]);
-        let cy = y[node.rank];
-        [cx - node.size[0] / 2.0, cy - node.size[1] / 2.0, cx + node.size[0] / 2.0, cy + node.size[1] / 2.0]
-    };
-    let boxes_of = |x: &[f32]| {
-        let mut boxes = vec![[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; g.clusters.len()];
-        for (v, node) in nodes.iter().enumerate() {
-            if let (Kind::Real(_) | Kind::Dummy(_, true), Some(c)) = (node.kind, node.cluster) {
-                let (r, b) = (rect(x, v), &mut boxes[c]);
-                *b = [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])];
-            }
-        }
-        for &c in &depth_order {
-            let b = boxes[c];
-            if b[0] > b[2] {
-                continue;
-            }
-            let lead = g.clusters[c].lead;
-            let min_span = g.clusters[c].min_span;
-            let mut padded = [b[0] - sp.cluster - lead[0], b[1] - sp.cluster - lead[1], b[2] + sp.cluster, b[3] + sp.cluster];
-            for axis in [0, 1] {
-                let cur = padded[axis + 2] - padded[axis];
-                if cur < min_span[axis] {
-                    let extra = (min_span[axis] - cur) / 2.0;
-                    padded[axis] -= extra;
-                    padded[axis + 2] += extra;
-                }
-            }
-            boxes[c] = padded;
-            if let Some(p) = g.clusters[c].parent {
-                let pb = &mut boxes[p];
-                *pb = [pb[0].min(padded[0]), pb[1].min(padded[1]), pb[2].max(padded[2]), pb[3].max(padded[3])];
-            }
-        }
-        boxes
-    };
+/// A node's box at `x` and its rank's depth in `y`.
+fn node_rect(nodes: &[LNode], y: &[f32], x: &[f32], v: usize) -> [f32; 4] {
+    let node = &nodes[v];
+    let (cx, cy) = (x[v], y[node.rank]);
+    [cx - node.size[0] / 2.0, cy - node.size[1] / 2.0, cx + node.size[0] / 2.0, cy + node.size[1] / 2.0]
+}
 
-    // 8. Push overlapping sibling clusters and loose nodes apart across layers.
-    if !g.clusters.is_empty() {
-        let mut members: Vec<Vec<usize>> = vec![Vec::new(); g.clusters.len()];
-        for (v, ch) in node_chains.iter().enumerate() {
-            for &c in *ch {
-                members[c].push(v);
-            }
-        }
-        let pos = positions(&layers, nodes.len());
-        #[derive(Clone, Copy)]
-        enum Item {
-            Cluster(usize),
-            Node(usize),
-        }
-        let item_nodes = |it: Item| match it {
-            Item::Cluster(c) => members[c].as_slice(),
-            Item::Node(v) => std::slice::from_ref(&layers[nodes[v].rank][pos[v]]),
-        };
-        let first_on_rank: Vec<std::collections::HashMap<usize, usize>> = members
-            .iter()
-            .map(|m| {
-                let mut at = std::collections::HashMap::new();
-                for &v in m {
-                    at.entry(nodes[v].rank).or_insert(v);
-                }
-                at
-            })
-            .collect();
-        let on_rank = |it: Item, r: usize| match it {
-            Item::Cluster(c) => first_on_rank[c].get(&r).copied(),
-            Item::Node(v) => (nodes[v].rank == r).then_some(v),
-        };
-        let left_of = |a: Item, b: Item, ba: [f32; 4], bb: [f32; 4]| {
-            for &u in item_nodes(a) {
-                if let Some(w) = on_rank(b, nodes[u].rank) {
-                    return pos[u] < pos[w];
-                }
-            }
-            ba[0] + ba[2] <= bb[0] + bb[2]
-        };
-        // Sibling nodes grouped by parent cluster (0 = top-level, c + 1 = inside cluster c).
-        let bucket = |p: Option<usize>| p.map_or(0, |c| c + 1);
-        let mut nodes_by_parent: Vec<Vec<usize>> = vec![Vec::new(); g.clusters.len() + 1];
-        for v in 0..n {
-            nodes_by_parent[bucket(g.node_cluster[v])].push(v);
-        }
-        for _ in 0..12 {
-            let boxes = boxes_of(&x);
-            let mut clusters_by_parent: Vec<Vec<(usize, [f32; 4])>> = vec![Vec::new(); g.clusters.len() + 1];
-            for c in 0..g.clusters.len() {
-                if boxes[c][0] <= boxes[c][2] {
-                    clusters_by_parent[bucket(g.clusters[c].parent)].push((c, boxes[c]));
-                }
-            }
-            let mut shift = vec![0.0f32; nodes.len()];
-            let mut moved = false;
-            let mut push_pair = |a: Item, ba: [f32; 4], b: Item, bb: [f32; 4]| {
-                if ba[1] >= bb[3] || bb[1] >= ba[3] {
-                    return;
-                }
-                let ((l, bl), (r, br)) = if left_of(a, b, ba, bb) { ((a, ba), (b, bb)) } else { ((b, bb), (a, ba)) };
-                let d = bl[2] + sp.node / 2.0 - br[0];
-                if d > 0.5 {
-                    // Streaming in, nodes only move on along their ranks, so the right one makes the room.
-                    let (back, on) = if held.is_some() { (0.0, d) } else { (d / 2.0, d / 2.0) };
-                    item_nodes(l).iter().for_each(|&v| shift[v] -= back);
-                    item_nodes(r).iter().for_each(|&v| shift[v] += on);
-                    moved = true;
-                }
-            };
-            for (p, siblings) in clusters_by_parent.iter().enumerate() {
-                if siblings.is_empty() {
-                    continue;
-                }
-                for i in 0..siblings.len() {
-                    let (ca, ba) = siblings[i];
-                    for &(cb, bb) in &siblings[i + 1..] {
-                        push_pair(Item::Cluster(ca), ba, Item::Cluster(cb), bb);
-                    }
-                    for &v in &nodes_by_parent[p] {
-                        push_pair(Item::Cluster(ca), ba, Item::Node(v), rect(&x, v));
-                    }
-                }
-            }
-            // A long edge passing a subgraph it isn't in goes around its box, as dagre's border
-            // nodes make it: its points on the subgraph's ranks, and one rank either side so the
-            // curve doesn't cut a corner, move out past the box's nearer side.
-            for (c, b) in boxes.iter().enumerate().filter(|(_, b)| b[0] <= b[2]) {
-                let r_lo = first[c].saturating_sub(1);
-                let r_hi = (last[c] + 1).min(ranks.saturating_sub(1));
-                let (lo, hi) = (b[0] - sp.node / 2.0, b[2] + sp.node / 2.0);
-                for (r, layer) in layers.iter().enumerate().take(r_hi + 1).skip(r_lo) {
-                    for &v in layer {
-                        if v < n || x[v] <= lo || x[v] >= hi {
-                            continue;
-                        }
-                        let Kind::Dummy(e, _) = nodes[v].kind else { continue };
-                        let (a, z) = ends(e);
-                        if [a, z].iter().any(|&u| node_chains[u].contains(&c)) {
-                            continue;
-                        }
-                        let left = match first_on_rank[c].get(&r) {
-                            Some(&w) => pos[v] < pos[w],
-                            None => x[v] < (b[0] + b[2]) / 2.0,
-                        };
-                        shift[v] += if left { lo - x[v] } else { hi - x[v] };
-                        moved = true;
-                    }
-                }
-            }
-            if !moved {
-                break;
-            }
-            for (xv, s) in x.iter_mut().zip(&shift) {
-                *xv += s;
-            }
-            for (layer, sep) in layers.iter().zip(&seps) {
-                let want: Vec<f32> = layer.iter().map(|&v| x[v]).collect();
-                let placed = isotonic_above(want, vec![1.0; layer.len()], sep, layer.iter().map(|&v| floor(v).copied()));
-                for (&v, p) in layer.iter().zip(placed) {
-                    x[v] = p;
-                }
-            }
-        }
-    }
-    let boxes = boxes_of(&x);
-
-    // 9. Normalise to the origin.
-    let mut lo = [f32::MAX, f32::MAX];
+/// Each subgraph's box around its members, padded by the border and title room, grown to its
+/// minimum span, and grown again around its nested subgraphs.
+fn cluster_boxes(g: &Graph, nodes: &[LNode], x: &[f32], y: &[f32], depth_order: &[usize], sp: &Spacing) -> Vec<[f32; 4]> {
+    let mut boxes = vec![[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; g.clusters.len()];
     for (v, node) in nodes.iter().enumerate() {
-        lo = [lo[0].min(x[v] - node.size[0] / 2.0), lo[1].min(y[node.rank] - node.size[1] / 2.0)];
+        if let (Kind::Real(_) | Kind::Dummy(_, true), Some(c)) = (node.kind, node.cluster) {
+            let (r, b) = (node_rect(nodes, y, x, v), &mut boxes[c]);
+            *b = [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])];
+        }
     }
-    for b in boxes.iter().filter(|b| b[0] <= b[2]) {
-        lo = [lo[0].min(b[0]), lo[1].min(b[1])];
-    }
-    if lo[0] == f32::MAX {
-        lo = [0.0, 0.0];
-    }
-    if held.is_some() {
-        // Streaming in, the last layout's axes stay put, and the drawing keeps its corner (see
-        // [`steady::origin`]).
-        lo = [0.0, 0.0];
-    }
-    let at = |v: usize| [x[v] - lo[0], y[nodes[v].rank] - lo[1]];
-    let centers = (0..n).map(at).collect();
-    let mut paths = Vec::with_capacity(g.edges.len());
-    let mut labels = Vec::with_capacity(g.edges.len());
-    for (i, e) in g.edges.iter().enumerate() {
-        if e.from == e.to {
-            paths.push(vec![at(e.from)]);
-            labels.push(None);
+    for &c in depth_order {
+        let b = boxes[c];
+        if b[0] > b[2] {
             continue;
         }
-        let mut pts: Vec<[f32; 2]> = edge_chain[i].iter().map(|&v| at(v)).collect();
-        labels.push(edge_chain[i].iter().find(|&&v| matches!(nodes[v].kind, Kind::Dummy(_, true))).map(|&v| at(v)));
-        if reversed[i] {
-            pts.reverse();
+        let lead = g.clusters[c].lead;
+        let min_span = g.clusters[c].min_span;
+        let mut padded = [b[0] - sp.cluster - lead[0], b[1] - sp.cluster - lead[1], b[2] + sp.cluster, b[3] + sp.cluster];
+        for axis in [0, 1] {
+            let cur = padded[axis + 2] - padded[axis];
+            if cur < min_span[axis] {
+                let extra = (min_span[axis] - cur) / 2.0;
+                padded[axis] -= extra;
+                padded[axis + 2] += extra;
+            }
         }
-        paths.push(pts);
+        boxes[c] = padded;
+        if let Some(p) = g.clusters[c].parent {
+            let pb = &mut boxes[p];
+            *pb = [pb[0].min(padded[0]), pb[1].min(padded[1]), pb[2].max(padded[2]), pb[3].max(padded[3])];
+        }
     }
-    let clusters = boxes
+    boxes
+}
+/// Pushes overlapping sibling subgraphs and loose nodes apart across layers: each pair's left one
+/// keeps still (both when streaming in) and the right one makes the room, and a long edge passing
+/// a subgraph it isn't in goes around its box, as dagre's border nodes make it.
+#[allow(clippy::too_many_arguments, reason = "the spreading step's working state")]
+fn spread_siblings(
+    g: &Graph, nodes: &[LNode], node_chains: &[&[usize]], layers: &[Vec<usize>], seps: &[Vec<f32>],
+    x: &mut [f32], y: &[f32], depth_order: &[usize], first: &[usize], last: &[usize],
+    ends: &dyn Fn(usize) -> (usize, usize), n: usize, ranks: usize, sp: &Spacing, held: Option<&Memo>,
+) {
+    let floor = |v: usize| held.filter(|_| v < n).and_then(|m| m.along.get(v)?.as_ref());
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); g.clusters.len()];
+    for (v, ch) in node_chains.iter().enumerate() {
+        for &c in *ch {
+            members[c].push(v);
+        }
+    }
+    let pos = positions(layers, nodes.len());
+    #[derive(Clone, Copy)]
+    enum Item {
+        Cluster(usize),
+        Node(usize),
+    }
+    let item_nodes = |it: Item| match it {
+        Item::Cluster(c) => members[c].as_slice(),
+        Item::Node(v) => std::slice::from_ref(&layers[nodes[v].rank][pos[v]]),
+    };
+    let first_on_rank: Vec<std::collections::HashMap<usize, usize>> = members
         .iter()
-        .map(|b| if b[0] <= b[2] { [b[0] - lo[0], b[1] - lo[1], b[2] - lo[0], b[3] - lo[1]] } else { [0.0; 4] })
+        .map(|m| {
+            let mut at = std::collections::HashMap::new();
+            for &v in m {
+                at.entry(nodes[v].rank).or_insert(v);
+            }
+            at
+        })
         .collect();
-    let memo = Memo { rank, along: (0..n).map(|v| Some(x[v] - lo[0])).collect(), depth: y.iter().map(|d| d - lo[1]).collect(), ..Memo::default() };
-    Some((Placed { centers, paths, labels, clusters }, memo))
+    let on_rank = |it: Item, r: usize| match it {
+        Item::Cluster(c) => first_on_rank[c].get(&r).copied(),
+        Item::Node(v) => (nodes[v].rank == r).then_some(v),
+    };
+    let left_of = |a: Item, b: Item, ba: [f32; 4], bb: [f32; 4]| {
+        for &u in item_nodes(a) {
+            if let Some(w) = on_rank(b, nodes[u].rank) {
+                return pos[u] < pos[w];
+            }
+        }
+        ba[0] + ba[2] <= bb[0] + bb[2]
+    };
+    // Sibling nodes grouped by parent cluster (0 = top-level, c + 1 = inside cluster c).
+    let bucket = |p: Option<usize>| p.map_or(0, |c| c + 1);
+    let mut nodes_by_parent: Vec<Vec<usize>> = vec![Vec::new(); g.clusters.len() + 1];
+    for v in 0..n {
+        nodes_by_parent[bucket(g.node_cluster[v])].push(v);
+    }
+    for _ in 0..12 {
+        let boxes = cluster_boxes(g, nodes, x, y, depth_order, sp);
+        let mut clusters_by_parent: Vec<Vec<(usize, [f32; 4])>> = vec![Vec::new(); g.clusters.len() + 1];
+        for c in 0..g.clusters.len() {
+            if boxes[c][0] <= boxes[c][2] {
+                clusters_by_parent[bucket(g.clusters[c].parent)].push((c, boxes[c]));
+            }
+        }
+        let mut shift = vec![0.0f32; nodes.len()];
+        let mut moved = false;
+        let mut push_pair = |a: Item, ba: [f32; 4], b: Item, bb: [f32; 4]| {
+            if ba[1] >= bb[3] || bb[1] >= ba[3] {
+                return;
+            }
+            let ((l, bl), (r, br)) = if left_of(a, b, ba, bb) { ((a, ba), (b, bb)) } else { ((b, bb), (a, ba)) };
+            let d = bl[2] + sp.node / 2.0 - br[0];
+            if d > 0.5 {
+                // Streaming in, nodes only move on along their ranks, so the right one makes the room.
+                let (back, on) = if held.is_some() { (0.0, d) } else { (d / 2.0, d / 2.0) };
+                item_nodes(l).iter().for_each(|&v| shift[v] -= back);
+                item_nodes(r).iter().for_each(|&v| shift[v] += on);
+                moved = true;
+            }
+        };
+        for (p, siblings) in clusters_by_parent.iter().enumerate() {
+            if siblings.is_empty() {
+                continue;
+            }
+            for i in 0..siblings.len() {
+                let (ca, ba) = siblings[i];
+                for &(cb, bb) in &siblings[i + 1..] {
+                    push_pair(Item::Cluster(ca), ba, Item::Cluster(cb), bb);
+                }
+                for &v in &nodes_by_parent[p] {
+                    push_pair(Item::Cluster(ca), ba, Item::Node(v), node_rect(nodes, y, x, v));
+                }
+            }
+        }
+        // A long edge passing a subgraph it isn't in goes around its box, as dagre's border
+        // nodes make it: its points on the subgraph's ranks, and one rank either side so the
+        // curve doesn't cut a corner, move out past the box's nearer side.
+        for (c, b) in boxes.iter().enumerate().filter(|(_, b)| b[0] <= b[2]) {
+            let r_lo = first[c].saturating_sub(1);
+            let r_hi = (last[c] + 1).min(ranks.saturating_sub(1));
+            let (lo, hi) = (b[0] - sp.node / 2.0, b[2] + sp.node / 2.0);
+            for (r, layer) in layers.iter().enumerate().take(r_hi + 1).skip(r_lo) {
+                for &v in layer {
+                    if v < n || x[v] <= lo || x[v] >= hi {
+                        continue;
+                    }
+                    let Kind::Dummy(e, _) = nodes[v].kind else { continue };
+                    let (a, z) = ends(e);
+                    if [a, z].iter().any(|&u| node_chains[u].contains(&c)) {
+                        continue;
+                    }
+                    let left = match first_on_rank[c].get(&r) {
+                        Some(&w) => pos[v] < pos[w],
+                        None => x[v] < (b[0] + b[2]) / 2.0,
+                    };
+                    shift[v] += if left { lo - x[v] } else { hi - x[v] };
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+        for (xv, s) in x.iter_mut().zip(&shift) {
+            *xv += s;
+        }
+        for (layer, sep) in layers.iter().zip(seps) {
+            let want: Vec<f32> = layer.iter().map(|&v| x[v]).collect();
+            let placed = isotonic_above(want, vec![1.0; layer.len()], sep, layer.iter().map(|&v| floor(v).copied()));
+            for (&v, p) in layer.iter().zip(placed) {
+                x[v] = p;
+            }
+        }
+    }
 }
 
 /// A subgraph starts where it's entered: a member nothing leads into ranks with the first member
