@@ -395,3 +395,193 @@ fn large_live_set_scales_sweep_threshold_and_reclaims_transient_entries() {
         peak_capacity,
     );
 }
+
+fn encode_test_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
+struct CountingBytes {
+    bytes: Vec<u8>,
+    conversions: Arc<AtomicUsize>,
+}
+
+impl From<CountingBytes> for Arc<[u8]> {
+    fn from(value: CountingBytes) -> Self {
+        value.conversions.fetch_add(1, Ordering::SeqCst);
+        value.bytes.into()
+    }
+}
+
+struct NeverConvert;
+
+impl From<NeverConvert> for Arc<[u8]> {
+    fn from(_: NeverConvert) -> Self {
+        panic!("Into<Arc<[u8]>> must not be invoked on an ImageCache::load_keyed hit")
+    }
+}
+
+#[test]
+fn load_keyed_deduplicates_in_o1_without_converting_bytes_on_hit() {
+    let (tx, rx) = mpsc::channel();
+    let caller = std::thread::current().id();
+    let cache = ImageCache::new(Arc::new(move || {
+        tx.send(std::thread::current().id()).ok();
+    }));
+
+    let png = encode_test_png(16, 8, [20, 120, 220, 255]);
+    let key: ImageId = [0x42; 32];
+    let conversions = Arc::new(AtomicUsize::new(0));
+
+    let first = cache.load_keyed(key, CountingBytes { bytes: png.clone(), conversions: conversions.clone() });
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "cache miss converts bytes once");
+    let worker = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert_ne!(worker, caller, "load_keyed decode must run off the calling thread");
+    assert_eq!(first.wait(), Ok([16, 8]));
+
+    let sweeps_before = cache.entries.lock().unwrap().sweeps();
+    let len_before = cache.entries.lock().unwrap().len();
+
+    // Cache hit with a counting wrapper must not convert bytes, re-wake, or bump sweeps.
+    let hit_counted = cache.load_keyed(key, CountingBytes { bytes: png, conversions: conversions.clone() });
+    assert!(Arc::ptr_eq(first.state(), hit_counted.state()));
+    assert_eq!(first.id(), hit_counted.id());
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "cache hit must not invoke Into<Arc<[u8]>>");
+
+    // Cache hit with a panicking Into<Arc<[u8]>> proves zero-copy O(1) lookup.
+    let hit_never = cache.load_keyed(key, NeverConvert);
+    assert!(Arc::ptr_eq(first.state(), hit_never.state()));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty), "cache hit must not re-wake");
+    assert_eq!(cache.entries.lock().unwrap().sweeps(), sweeps_before);
+    assert_eq!(cache.entries.lock().unwrap().len(), len_before);
+}
+
+#[test]
+fn load_keyed_is_domain_separated_from_load_and_distinct_keys() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = encode_test_png(12, 10, [200, 50, 80, 255]);
+
+    let unkeyed = cache.load(png.clone());
+    // Even passing load()'s own derived ImageId or raw BLAKE3(bytes) as the caller key must not collide.
+    let keyed_same_id = cache.load_keyed(unkeyed.id(), png.clone());
+    let keyed_raw_hash = cache.load_keyed(*blake3::hash(&png).as_bytes(), png.clone());
+    let keyed_other = cache.load_keyed([0x99; 32], png);
+
+    assert_eq!(unkeyed.wait(), Ok([12, 10]));
+    assert_eq!(keyed_same_id.wait(), Ok([12, 10]));
+    assert_eq!(keyed_raw_hash.wait(), Ok([12, 10]));
+    assert_eq!(keyed_other.wait(), Ok([12, 10]));
+
+    assert_ne!(unkeyed.id(), keyed_same_id.id());
+    assert_ne!(unkeyed.id(), keyed_raw_hash.id());
+    assert_ne!(keyed_same_id.id(), keyed_raw_hash.id());
+    assert_ne!(keyed_raw_hash.id(), keyed_other.id());
+    assert!(!Arc::ptr_eq(unkeyed.state(), keyed_same_id.state()));
+    assert!(!Arc::ptr_eq(unkeyed.state(), keyed_raw_hash.state()));
+    assert!(!Arc::ptr_eq(keyed_raw_hash.state(), keyed_other.state()));
+}
+
+#[test]
+fn load_keyed_with_limits_shares_default_and_isolates_tighter_limits() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = encode_test_png(32, 16, [40, 80, 120, 255]);
+    let key: ImageId = [0x11; 32];
+
+    // Keep rejected preview handles alive to verify they never poison full-budget loads.
+    let tight_side = ImageLimits::new().with_max_side(31);
+    let rej_side = cache.load_keyed_with_limits(key, png.clone(), tight_side);
+    let rej_pixels = cache.load_keyed_with_limits(key, png.clone(), ImageLimits::new().with_max_pixels(32 * 16 - 1));
+    let rej_alloc = cache.load_keyed_with_limits(key, png.clone(), ImageLimits::new().with_max_alloc(32 * 16 * 4 - 1));
+    assert!(rej_side.wait().is_err());
+    assert!(rej_pixels.wait().is_err());
+    assert!(rej_alloc.wait().is_err());
+
+    // Repeated call with the same tight limit hits cache in O(1) without converting bytes.
+    let rej_side_hit = cache.load_keyed_with_limits(key, NeverConvert, tight_side);
+    assert!(Arc::ptr_eq(rej_side.state(), rej_side_hit.state()));
+
+    // Full-budget load_keyed succeeds even while tight-limit rejections remain live.
+    let full = cache.load_keyed(key, png.clone());
+    assert_eq!(full.wait(), Ok([32, 16]));
+
+    // Default limits delegate to load_keyed and hit the live entry without converting bytes.
+    let default_hit = cache.load_keyed_with_limits(key, NeverConvert, ImageLimits::default());
+    assert!(Arc::ptr_eq(full.state(), default_hit.state()));
+    assert_eq!(full.id(), default_hit.id());
+
+    // Exact custom limits succeed under their own key, hit without converting bytes, and stay
+    // domain-separated from load_with_limits.
+    let exact = ImageLimits::new().with_max_side(32).with_max_pixels(32 * 16).with_max_alloc(32 * 16 * 4);
+    let keyed_exact = cache.load_keyed_with_limits(key, png.clone(), exact);
+    assert_eq!(keyed_exact.wait(), Ok([32, 16]));
+    assert_ne!(keyed_exact.id(), full.id());
+    let keyed_exact_hit = cache.load_keyed_with_limits(key, NeverConvert, exact);
+    assert!(Arc::ptr_eq(keyed_exact.state(), keyed_exact_hit.state()));
+
+    let unkeyed_exact = cache.load_with_limits(png, exact);
+    assert_eq!(unkeyed_exact.wait(), Ok([32, 16]));
+    assert_ne!(keyed_exact.id(), unkeyed_exact.id());
+    assert!(!Arc::ptr_eq(keyed_exact.state(), unkeyed_exact.state()));
+
+    #[cfg(feature = "svg")]
+    {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#000"/></svg>"##;
+        let svg_key: ImageId = [0x22; 32];
+        assert!(cache.load_keyed_with_limits(svg_key, &svg[..], ImageLimits::new().with_max_pixels(511)).wait().is_err());
+        assert_eq!(cache.load_keyed_with_limits(svg_key, &svg[..], ImageLimits::new().with_max_pixels(512)).wait(), Ok([32, 16]));
+    }
+}
+
+#[test]
+fn load_keyed_eviction_reload_invalidation_and_poison_recovery() {
+    let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+    let png_a = encode_test_png(16, 8, [255, 0, 0, 255]);
+    let png_b = encode_test_png(24, 12, [0, 255, 0, 255]);
+    let key_v1: ImageId = [0x01; 32];
+    let key_v2: ImageId = [0x02; 32];
+
+    let img_v1 = cache.load_keyed(key_v1, png_a);
+    assert_eq!(img_v1.wait(), Ok([16, 8]));
+    let id_v1 = img_v1.id();
+
+    // Key-based invalidation: a new key admits updated bytes immediately while v1 stays live.
+    let img_v2 = cache.load_keyed(key_v2, png_b.clone());
+    assert_eq!(img_v2.wait(), Ok([24, 12]));
+    assert_ne!(id_v1, img_v2.id());
+    assert!(!Arc::ptr_eq(img_v1.state(), img_v2.state()));
+
+    // Eviction & re-load: dropping all handles for key_v1 releases the cached State so a fresh
+    // load_keyed under key_v1 converts and decodes the new payload.
+    drop(img_v1);
+    assert!(cache.entries.lock().unwrap().get(&id_v1).and_then(Weak::upgrade).is_none());
+
+    let conversions = Arc::new(AtomicUsize::new(0));
+    let reloaded = cache.load_keyed(key_v1, CountingBytes { bytes: png_b.clone(), conversions: conversions.clone() });
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "re-load after eviction must convert new bytes");
+    assert_eq!(reloaded.id(), id_v1, "derived cache id for key_v1 stays deterministic");
+    assert_eq!(reloaded.wait(), Ok([24, 12]));
+
+    // Same eviction & re-load guarantee for load_keyed_with_limits (recovering after a failed load drops).
+    let custom = ImageLimits::new().with_max_side(64);
+    let bad = cache.load_keyed_with_limits(key_v1, b"not an image".as_slice(), custom);
+    assert!(bad.wait().is_err());
+    let bad_id = bad.id();
+    drop(bad);
+    assert!(cache.entries.lock().unwrap().get(&bad_id).and_then(Weak::upgrade).is_none());
+    let fixed = cache.load_keyed_with_limits(key_v1, png_b, custom);
+    assert_eq!(fixed.id(), bad_id);
+    assert_eq!(fixed.wait(), Ok([24, 12]));
+
+    // Poisoned entries mutex still serves O(1) cache hits without panicking.
+    let cache_to_poison = cache.clone();
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = cache_to_poison.entries.lock().unwrap();
+        panic!("poison ImageCache::entries");
+    }));
+    assert!(poisoned.is_err());
+    assert!(cache.entries.lock().is_err());
+    let hit_after_poison = cache.load_keyed(key_v1, NeverConvert);
+    assert!(Arc::ptr_eq(reloaded.state(), hit_after_poison.state()));
+}

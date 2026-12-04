@@ -1,9 +1,11 @@
 //! Per-load image decode budgets for [`crate::ImageCache::load_with_limits`],
+//! [`crate::ImageCache::load_keyed_with_limits`],
 //! [`crate::ImageCache::load_scaled_with_limits`], and
 //! [`crate::ImageCache::file_scaled_with_limits`].
 use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 
 /// Per-load decode limits for [`crate::ImageCache::load_with_limits`],
+/// [`crate::ImageCache::load_keyed_with_limits`],
 /// [`crate::ImageCache::load_scaled_with_limits`], and
 /// [`crate::ImageCache::file_scaled_with_limits`].
 ///

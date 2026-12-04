@@ -173,6 +173,69 @@ impl ImageCache {
         self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, limits))
     }
 
+    /// Like [`ImageCache::load`], but deduplicates by a caller-supplied 32-byte `key` instead of
+    /// hashing `bytes` on the calling thread.
+    ///
+    /// Use this when an asset browser, disk cache, or thumbnail slab already holds a stable
+    /// content-addressed key (such as a precomputed BLAKE3/SHA-256 digest or versioned slab entry
+    /// ID). The cache hashes `key` under a dedicated domain prefix so caller keys never collide
+    /// with [`ImageCache::load`] or other cache methods, and checks for a live entry before
+    /// calling `bytes.into()`: a cache hit returns in O(1) without hashing, allocating, or copying
+    /// `bytes`. On a miss, `bytes` are converted once and decoded off the calling thread
+    /// identically to [`ImageCache::load`] (on both native and `wasm32`).
+    ///
+    /// Callers must ensure distinct payloads use distinct keys, or drop all existing [`Image`]
+    /// handles for `key` before reloading updated bytes under the same key.
+    ///
+    /// # Example
+    /// ```
+    /// # #[cfg(feature = "svg")]
+    /// # {
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#000"/></svg>"##;
+    /// let key = [7u8; 32];
+    /// let first = cache.load_keyed(key, &svg[..]);
+    /// let hit = cache.load_keyed(key, &svg[..]);
+    /// assert_eq!(first.id(), hit.id());
+    /// assert_eq!(first.wait(), Ok([16, 16]));
+    /// # }
+    /// ```
+    pub fn load_keyed(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-keyed\0");
+        hash.update(&key);
+        let id = *hash.finalize().as_bytes();
+        self.request_lazy(id, || Input::Encoded(bytes.into()))
+    }
+
+    /// Like [`ImageCache::load_keyed`], but enforces caller-supplied per-load [`ImageLimits`]
+    /// (clamped to Rune's global ceiling) during preflight, inside native decoders, and before
+    /// raster buffer allocation, matching [`ImageCache::load_with_limits`].
+    ///
+    /// Default limits share cache entries with [`ImageCache::load_keyed`]; tighter or customized
+    /// limits derive a distinct cache key so a rejected preview load never poisons a full-budget
+    /// load for the same `key`. Like [`ImageCache::load_keyed`], a cache hit returns in O(1)
+    /// without converting `bytes` into `Arc<[u8]>`.
+    pub fn load_keyed_with_limits(
+        &self,
+        key: ImageId,
+        bytes: impl Into<Arc<[u8]>>,
+        limits: ImageLimits,
+    ) -> Image {
+        if limits.is_default() {
+            return self.load_keyed(key, bytes);
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-keyed-limited\0");
+        hash_limits(&mut hash, limits);
+        hash.update(&key);
+        let id = *hash.finalize().as_bytes();
+        self.request_lazy(id, || Input::EncodedLimited(bytes.into(), limits))
+    }
+
     /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
     /// `scale` device pixels per point (pass the window's `Env::scale`), keeping the aspect ratio
     /// and decoding only the first frame of animations, before building mipmaps.
@@ -476,6 +539,19 @@ impl ImageCache {
             waker: self.waker.clone(),
         }));
         ticket
+    }
+
+    /// Looks up `id` under `self.entries` before invoking `make_input`, so pre-keyed cache hits
+    /// avoid allocating or copying `bytes`. On a miss, `make_input` runs outside the cache lock
+    /// and `request_set` re-checks `self.entries` so concurrent misses still share one `State`.
+    fn request_lazy(&self, id: ImageId, make_input: impl FnOnce() -> Input) -> Image {
+        {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+                return Image::new(state);
+            }
+        }
+        self.request(id, make_input())
     }
 
     pub(crate) fn request(&self, id: ImageId, input: Input) -> Image {
