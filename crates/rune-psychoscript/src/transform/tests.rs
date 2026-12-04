@@ -480,6 +480,21 @@ fn contains_esm_keyword_skips_comments_strings_keys_and_member_accesses() {
         "return /`/;\nexport const x = 1;",
         "const s = `a ${`b`} c`;\nexport const x = 1;",
         "/* leading comment */ export default function render() {}",
+        // Opus + Gemini adversarial false-negative regression cases:
+        "const esc = s => `<a title=\"${s.replace(/\"/g, \"&quot;\")}\">`; export default esc;",
+        "const s = `${x.replace(/`/g, \"\")}`;\nexport default s;",
+        "const s = `${x.replace(/{/g, \"\")}`;\nexport default s;",
+        "\u{FEFF}export default function render() {}",
+        "\u{00A0}export const x = 1;",
+        "if (c) /`/.test(s);\nexport default 1;",
+        "const x = a / /`/.source.length;\nexport default x;",
+        "let x = a++ / 2; export const y = b / 2;",
+        "let x = obj.return / 2; export const y = b / 2;",
+        "const x = 1.\nexport default x;",
+        "\"a \\\r\n`b\";\nexport default 1;",
+        "// comment\u{2028}export default 1;",
+        "// comment\rexport default 1;",
+        "function f() {} /`/.test(s);\nexport default 1;",
     ];
     for src in esm_cases {
         assert!(

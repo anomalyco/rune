@@ -84,6 +84,11 @@ impl Script {
         compiled: Compiled,
         options: ScriptOptions,
     ) -> Self {
+        let sources = if sources.entry_path() == compiled.entry() {
+            sources
+        } else {
+            sources.entry(compiled.entry())
+        };
         let inner = Inner::new_empty(name, sources, options);
         if let Err(err) = inner.swap(compiled) {
             inner.fail(err);

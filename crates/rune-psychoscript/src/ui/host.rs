@@ -366,7 +366,7 @@ fn collect_host_props(
             Some(Prop::String(s))
         } else if ctx.is_fn(v) {
             fn_entries.push((out.len(), v));
-            Some(Prop::Bool(false)) // placeholder replaced below once ctx borrow ends
+            None // populated below once ctx borrow ends
         } else {
             Some(Prop::Data(Data::from_val_budget(ctx, v, budget)))
         };
@@ -422,7 +422,10 @@ fn build_from(
                         p.decode_val(el, ctx, atom, entry.raw, env, false)?;
                     }
                     _ => match &entry.prop {
-                        None => {}
+                        None if entry.raw.is_nullish() => {}
+                        None => {
+                            p.decode_val(el, ctx, atom, entry.raw, env, false)?;
+                        }
                         Some(Prop::Bool(b)) => {
                             p.decode(el, atom, Value::Bool(*b), env, false)?;
                         }

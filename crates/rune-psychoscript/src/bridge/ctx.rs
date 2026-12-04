@@ -149,8 +149,11 @@ impl<'a> HostCtx<'a> {
 
     /// Borrows a JS string value directly as `&str` without heap allocation when possible.
     ///
-    /// Note: `f` must not mutably borrow `HostCtx` while running (it holds an immutable borrow
-    /// of the underlying VM context).
+    /// # Panics
+    ///
+    /// Panics if `f` re-enters any `HostCtx` method that mutably borrows the underlying VM
+    /// context (such as `obj_get`, `obj_set`, `obj_for_each`, `array_len`, or `call_fn_val`)
+    /// while the shared borrow is held.
     #[inline]
     pub fn with_str<R>(&self, v: Val, f: impl FnOnce(&str) -> R) -> Option<R> {
         if !v.is_str() {

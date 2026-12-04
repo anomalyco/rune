@@ -1037,6 +1037,8 @@ module.exports = { value() { return shared.tag + ":" + uiOnly.label; } };
         .expect("lazy compile");
     assert_eq!(shared_bundle.compiled_module_count(), 1);
 
+    // Pass sources with default entry ("init.js") while compiled targets "app.js":
+    // Script::with_compiled must align stored sources.entry_path() to compiled.entry().
     let app_script = Script::with_compiled(
         "two_half@app",
         sources.clone(),
@@ -1048,6 +1050,7 @@ module.exports = { value() { return shared.tag + ":" + uiOnly.label; } };
         "app: {:?}",
         app_script.error()
     );
+    assert_eq!(app_script.sources().entry_path(), "app.js");
     assert_eq!(
         app_script.query("value", []).expect("app value"),
         Data::from("ok:app")

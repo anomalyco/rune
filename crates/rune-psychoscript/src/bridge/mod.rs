@@ -507,6 +507,7 @@ impl Session {
     pub fn unpin_roots(&mut self, roots: &[psychoscript::Root]) {
         if !roots.is_empty() {
             self.inner.unroot(roots);
+            self.last_heap_bytes.set(0);
         }
     }
 
@@ -515,6 +516,7 @@ impl Session {
     pub fn unpin_val(&mut self, h: ValHandle) {
         if let Some(root) = h.root {
             self.inner.unroot(&[root]);
+            self.last_heap_bytes.set(0);
         }
     }
 
@@ -522,6 +524,7 @@ impl Session {
     #[inline]
     pub fn unpin_fn(&mut self, h: FnHandle) {
         self.inner.unroot(&[h.root]);
+        self.last_heap_bytes.set(0);
     }
 
     fn user_data_table(&self) -> Option<Rc<UserDataTable>> {
@@ -568,6 +571,7 @@ impl Session {
     /// Drains unhandled promise rejections collected since the last call (and any buffered VM logs).
     pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
         let _ = self.inner.take_logs();
+        self.last_heap_bytes.set(0);
         self.inner.take_unhandled_rejections()
     }
 
