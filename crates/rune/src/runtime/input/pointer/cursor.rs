@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// Roles treated as interactive controls for [`Cx::disabled_cursor`] and disabled-control
+/// explicit [`El::cursor`] hit-testing. Containers (`group`, `list`, `radiogroup`, `toolbar`,
+/// etc.) stay out so gaps between children keep the cursor of what they sit in.
+const CONTROL_ROLES: [&str; 17] = [
+    "button",
+    "link",
+    "tab",
+    "checkbox",
+    "switch",
+    "radio",
+    "combobox",
+    "option",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "slider",
+    "spinbutton",
+    "textbox",
+    "searchbox",
+    "treeitem",
+    "gridcell",
+];
+
 impl RuntimeCore {
     pub(crate) fn pointer_move(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.move_pointer(app, x, y, true); }
 
@@ -259,18 +282,33 @@ impl RuntimeCore {
             return edge.cursor();
         }
         loop {
-            if let Some(c) = self.tree.nodes[i].handlers.cursor
-                && !(self.tree.nodes[i].text.as_ref().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
-                    && !self.is_selectable(i))
-            {
+            if let Some(c) = self.explicit_cursor(i) {
                 return c;
             }
-            if let Some(pc) = self.commit.defaults.press_cursor {
-                if self.tree.nodes[i].a11y.disabled || self.disabled_textbox(i) {
+            if self.is_disabled_control(i) {
+                // An explicit cursor on an enclosing disabled control (such as `.cursor(..)` on a
+                // disabled `TextInput` or `NumberField` wrapper) wins over `disabled_cursor` and
+                // `press_cursor`'s default arrow without letting an enabled ancestor's cursor
+                // (such as a canvas's `Crosshair`) bleed through.
+                if let Some(c) = self.disabled_control_explicit_cursor(i) {
+                    return c;
+                }
+                if !self.disabled_cursor_suppressed(i) {
+                    if let Some(dc) = self.commit.defaults.disabled_cursor {
+                        return dc;
+                    }
+                    if self.commit.defaults.press_cursor.is_some() {
+                        return crate::el::Cursor::Default;
+                    }
+                }
+            } else if let Some(pc) = self.commit.defaults.press_cursor {
+                let disabled = self.tree.nodes[i].a11y.disabled || self.disabled_textbox(i);
+                if disabled && !self.disabled_cursor_suppressed(i) {
                     return crate::el::Cursor::Default;
                 }
-                if self.tree.nodes[i].handlers.on_press.is_some()
-                    || self.tree.nodes[i].handlers.on_double_press.is_some()
+                if !disabled
+                    && (self.tree.nodes[i].handlers.on_press.is_some()
+                        || self.tree.nodes[i].handlers.on_double_press.is_some())
                 {
                     return pc;
                 }
@@ -280,9 +318,61 @@ impl RuntimeCore {
         }
     }
 
+    /// The explicit cursor set on node `i`, ignoring `TextFlags::SELECTABLE_CURSOR` when text
+    /// selection is disabled.
+    #[inline]
+    pub(in crate::runtime) fn explicit_cursor(&self, i: usize) -> Option<crate::el::Cursor> {
+        let n = &self.tree.nodes[i];
+        let c = n.handlers.cursor?;
+        if n.text.as_ref().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
+            && !self.is_selectable(i)
+        {
+            return None;
+        }
+        Some(c)
+    }
+
+    /// Whether node `i` is a control: has a control role, a press or drag handler, or a text field.
+    #[inline]
+    pub(in crate::runtime) fn is_control(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        CONTROL_ROLES.contains(&n.role)
+            || n.input.is_some()
+            || n.handlers.get().is_some_and(|h| {
+                h.on_press.is_some()
+                    || h.on_double_press.is_some()
+                    || h.on_drag.is_some()
+                    || h.drag_out.is_some()
+                    || h.app_drag.is_some()
+            })
+    }
+
+    /// Whether node `i` is a disabled control (`El::disabled` or `El::aria_disabled`, directly or
+    /// through a disabled ancestor, or a `role("textbox")` wrapper whose editors are all disabled).
+    #[inline]
+    pub(in crate::runtime) fn is_disabled_control(&self, i: usize) -> bool {
+        self.is_control(i) && (self.node_disabled(i) || self.disabled_textbox(i))
+    }
+
+    /// Whether node `i` or an ancestor opted out via [`El::no_disabled_cursor`].
+    #[inline]
+    pub(in crate::runtime) fn disabled_cursor_suppressed(&self, i: usize) -> bool {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+            .any(|k| self.tree.nodes[k].handlers.no_disabled_cursor)
+    }
+
+    /// Explicit cursor on disabled control `i` itself or on an enclosing disabled control
+    /// (skipping non-control layout wrappers between them, never reading non-disabled ancestors).
+    #[inline]
+    pub(in crate::runtime) fn disabled_control_explicit_cursor(&self, i: usize) -> Option<crate::el::Cursor> {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+            .filter(|&p| p == i || self.is_disabled_control(p))
+            .find_map(|p| self.explicit_cursor(p))
+    }
+
     /// Whether node `i` is a disabled text input (itself or via a disabled ancestor), or a
     /// `role("textbox")` wrapper whose descendant text inputs are all disabled.
-    fn disabled_textbox(&self, i: usize) -> bool {
+    pub(in crate::runtime) fn disabled_textbox(&self, i: usize) -> bool {
         if self.node_disabled(i) { return true; }
         let n = &self.tree.nodes[i];
         if n.input.is_some() || n.role != "textbox" { return false; }

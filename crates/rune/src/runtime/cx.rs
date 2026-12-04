@@ -28,6 +28,8 @@ pub(crate) struct ViewDefaults {
     pub(crate) help: Option<super::HelpLook>,
     /// [`Cx::press_cursor`].
     pub(crate) press_cursor: Option<crate::el::Cursor>,
+    /// [`Cx::disabled_cursor`].
+    pub(crate) disabled_cursor: Option<crate::el::Cursor>,
     /// [`Cx::web_focus`].
     pub(crate) web_focus: bool,
     /// [`Cx::press_on_return`].
@@ -209,6 +211,7 @@ impl CxCore {
     }
     pub(crate) fn help_look(&mut self, look: crate::HelpLook) { self.defaults.help = Some(look); }
     pub(crate) fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.press_cursor = Some(cursor); }
+    pub(crate) fn disabled_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.disabled_cursor = Some(cursor); }
     pub(crate) fn force_focus_rings(&mut self) { self.defaults.force_focus_rings = true; }
     pub(crate) fn web_focus(&mut self) { self.defaults.web_focus = true; }
     pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
@@ -368,6 +371,35 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.core.press_cursor(cursor); }
+    /// The cursor a disabled control shows when it sets no [`El::cursor`](crate::El::cursor) of
+    /// its own—for example `Cursor::NotAllowed`. Applies to any live, visible control (a control
+    /// role such as `button`, `link`, `tab`, `checkbox`, `switch`, `radio`, `combobox`,
+    /// `option`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, `slider`, `spinbutton`,
+    /// `textbox`, `searchbox`, `treeitem`, or `gridcell`, an element with a press or drag
+    /// handler, or a text field) marked [`El::disabled`](crate::El::disabled) or
+    /// [`El::aria_disabled`](crate::El::aria_disabled), directly or through a disabled ancestor.
+    /// Containers such as `group`, `list`, and `radiogroup` are not controls, so gaps between
+    /// their children keep the cursor of what they sit in.
+    ///
+    /// A disabled control becomes a hit target for the cursor only: presses, focus, and hover
+    /// behave as before. An element's own `El::cursor` wins, and
+    /// [`El::no_disabled_cursor`](crate::El::no_disabled_cursor) opts a control out so the
+    /// enclosing cursor (including [`Self::press_cursor`]) shows through. Off by default. Set it
+    /// on every run of the view.
+    ///
+    /// ```
+    /// # use rune::{Cursor, Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     cx.disabled_cursor(Cursor::NotAllowed);
+    ///     col().size(120.0, 40.0).child(el().role("button").size(120.0, 40.0).disabled(true))
+    /// }
+    /// # let mut rt = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(20.0, 20.0);
+    /// # assert_eq!(rt.cursor(), Cursor::NotAllowed);
+    /// ```
+    #[inline(always)]
+    pub fn disabled_cursor(&mut self, cursor: crate::el::Cursor) { self.core.disabled_cursor(cursor); }
     /// Every control that can take focus draws its keyboard focus ring (and its focus fill) as
     /// if the keyboard had focused it, whether or not it has focus: a developer tool for checking
     /// focus styles at a glance, as forcing `:focus` and `:focus-visible` on every focusable

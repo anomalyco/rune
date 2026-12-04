@@ -26,8 +26,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn refresh_node_flags(&mut self) -> bool {
         let (mut dissolve, mut cache, mut pix, mut drawn_ly, mut mount, mut key_up, mut any_press, mut link_hover, mut pointer_lock, mut sticky, mut raise, mut any_loop) =
             (false, false, false, false, false, false, false, false, false, false, false, false);
-        let (mut ordered, mut above, mut link_help, mut icon_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels) =
-            (false, false, false, false, false, false, false, false, false, false);
+        let (mut ordered, mut above, mut link_help, mut icon_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels, mut disabled) =
+            (false, false, false, false, false, false, false, false, false, false, false);
         let mut fade_stops: Option<[f32; 2]> = None;
         for n in &self.tree.nodes {
             dissolve |= n.vis_flags.blend() == crate::render::Blend::PlusLighter;
@@ -37,6 +37,7 @@ impl RuntimeCore {
                 sticky |= c.sticky.as_ref().is_some_and(|s| s.edge.is_some());
                 above |= c.above.is_some();
                 any_loop |= c.looping.is_some();
+                disabled |= c.a11y.disabled;
             }
             let mut press_hand = false;
             if let Some(h) = n.handlers.get() {
@@ -95,6 +96,7 @@ impl RuntimeCore {
         self.tree.has_group_motion = group_motion;
         self.tree.has_hover_or_press_visuals = hover_or_press;
         self.tree.has_live_pixels = live_pixels;
+        self.tree.has_disabled = disabled;
         self.tree.has_sticky = self.holding() || sticky;
         self.tree.has_raise = raise;
         self.tree.has_paint_order = ordered;

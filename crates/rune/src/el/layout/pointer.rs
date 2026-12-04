@@ -12,6 +12,29 @@ impl El {
         if let Some(t) = &mut self.text && t.flags.has(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR) { t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false); }
         self
     }
+    /// Opt a disabled control (and its descendants) out of
+    /// [`Cx::disabled_cursor`](crate::Cx::disabled_cursor) and
+    /// [`Cx::press_cursor`](crate::Cx::press_cursor)'s disabled-control arrow stop, so the cursor
+    /// of what it sits in—including an enclosing row's `Cx::press_cursor`—shows through. An
+    /// explicit [`El::cursor`] set on the control itself still wins.
+    ///
+    /// ```
+    /// # use rune::{Cursor, Cx, El, Env, Runtime, el, row};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     cx.press_cursor(Cursor::Pointer);
+    ///     cx.disabled_cursor(Cursor::NotAllowed);
+    ///     row().size(120.0, 40.0).on_press(|_: &mut ()| {})
+    ///         .child(el().role("checkbox").size(40.0, 40.0).disabled(true).no_disabled_cursor())
+    /// }
+    /// # let mut rt = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(20.0, 20.0);
+    /// # assert_eq!(rt.cursor(), Cursor::Pointer);
+    /// ```
+    pub fn no_disabled_cursor(mut self) -> Self {
+        self.handlers.no_disabled_cursor = true;
+        self
+    }
     /// Pressing this element moves the window (or a window-backed overlay; pair with `.hit()`
     /// under `OverlayInput::Regions`), and on ordinary non-panel windows a double press zooms or
     /// minimises it as the system's titlebar setting says (overlays and macOS non-activating

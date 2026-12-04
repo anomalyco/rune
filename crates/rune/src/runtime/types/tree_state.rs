@@ -34,6 +34,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_group_motion: bool,
     pub(in crate::runtime) has_hover_or_press_visuals: bool,
     pub(in crate::runtime) has_live_pixels: bool,
+    /// Some element is marked `El::disabled` or `El::aria_disabled`.
+    pub(in crate::runtime) has_disabled: bool,
     pub(in crate::runtime) node_index: NodeIndex,
     /// The node ids the last build indexed its scratch by.
     pub(in crate::runtime) built_ids: Vec<NodeId>,
@@ -92,6 +94,7 @@ impl TreeState {
             has_group_motion: false,
             has_hover_or_press_visuals: false,
             has_live_pixels: false,
+            has_disabled: false,
             built: false,
             has_playground: false,
             node_index: NodeIndex::default(),
