@@ -407,6 +407,7 @@ pub(super) fn radio_surfaces(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
 pub(super) fn slider_basic(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
     let vol = s.value("slider-vol", 50.0);
     let thumb = s.value("slider-thumb", 240.0);
+    let scrub = s.value("slider-scrub", 42.0);
     let hidden = s.value("slider-hidden", 0.65);
     let mixed_preview = s.values.get("slider-mixed").copied();
     let is_mixed = mixed_preview.is_none();
@@ -438,6 +439,20 @@ pub(super) fn slider_basic(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                         .build(k),
                 )
                 .child(caption(k, &format!("{thumb:.0} px")).w(52.0)),
+        )
+        .child(
+            row().gap(12.0).center_y()
+                .child(
+                    Slider::new("slider-scrub", scrub)
+                        .range(0.0..=120.0)
+                        .knobless()
+                        .keyboard_step(5.0)
+                        .label("Playback scrub bar")
+                        .value_text(format!("{scrub:.1} s"))
+                        .on_change(|s: &mut G, v, _| s.set_value("slider-scrub", v))
+                        .build(k),
+                )
+                .child(caption(k, &format!("{scrub:.1} s")).w(52.0)),
         )
         .child(
             row().gap(12.0).center_y()
@@ -503,6 +518,11 @@ pub(super) fn slider_sizes(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
 }
 
 pub(super) fn slider_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
+    let knobless = [
+        ("Knobless", State::Rest),
+        ("Knobless focus", State::Focus),
+        ("Knobless disabled", State::Disabled),
+    ];
     let mixed = [
         ("Mixed", State::Rest),
         ("Mixed focus", State::Focus),
@@ -517,6 +537,18 @@ pub(super) fn slider_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
                     Slider::new(format!("slider-state-{name}"), 0.55)
                         .label(cap_first(name))
                         .hide_label()
+                        .state(st)
+                        .build(k),
+                )
+        }))
+        .children(knobless.into_iter().map(|(name, st)| {
+            row().gap(12.0).center_y()
+                .child(caption(k, name).w(104.0))
+                .child(
+                    Slider::new(format!("slider-state-knobless-{}", name.to_lowercase().replace(' ', "-")), 0.55)
+                        .label(name)
+                        .hide_label()
+                        .knobless()
                         .state(st)
                         .build(k),
                 )

@@ -67,19 +67,43 @@ struct Binding {
     min: f32,
     max: f32,
     explicit_step: Option<f64>,
+    explicit_kbd_step: Option<f64>,
     kbd_step: f64,
     knob: f32,
+    knobless: bool,
     mixed: bool,
 }
 
 impl Binding {
-    fn new(value: f32, range: RangeInclusive<f32>, step: f32, knob: f32, mixed: bool) -> Binding {
+    fn new(
+        value: f32,
+        range: RangeInclusive<f32>,
+        step: f32,
+        keyboard_step: f32,
+        knob: f32,
+        knobless: bool,
+        mixed: bool,
+    ) -> Binding {
         let (min, max) = normalize_range(range);
         let span = f64::from(max) - f64::from(min);
         let current = if value.is_nan() { min } else { value.clamp(min, max) };
         let explicit_step = (step > 0.0 && step.is_finite()).then(|| f64::from(step));
-        let kbd_step = explicit_step.unwrap_or_else(|| if span > 0.0 { span / 20.0 } else { 0.0 });
-        Binding { value: current, min, max, explicit_step, kbd_step, knob, mixed }
+        let explicit_kbd_step =
+            (keyboard_step > 0.0 && keyboard_step.is_finite()).then(|| f64::from(keyboard_step));
+        let kbd_step = explicit_kbd_step
+            .or(explicit_step)
+            .unwrap_or_else(|| if span > 0.0 { span / 20.0 } else { 0.0 });
+        Binding {
+            value: current,
+            min,
+            max,
+            explicit_step,
+            explicit_kbd_step,
+            kbd_step,
+            knob: if knobless { 0.0 } else { knob },
+            knobless,
+            mixed,
+        }
     }
 
     fn min64(self) -> f64 {
@@ -125,7 +149,15 @@ impl Binding {
         if self.span64() <= 0.0 || self.kbd_step <= 0.0 {
             return self.min;
         }
-        self.snap(f64::from(current) + f64::from(delta) * self.kbd_step)
+        let target = f64::from(current) + f64::from(delta) * self.kbd_step;
+        if self.explicit_kbd_step.is_some() {
+            // An explicit `keyboard_step` steps directly by that increment without re-snapping onto
+            // `step`, so sub-step or non-multiple intervals (e.g. `step(1.0).keyboard_step(0.4)` or
+            // `1.5`) never stall or round away from the requested keyboard step.
+            (target.clamp(self.min64(), self.max64()) as f32).clamp(self.min, self.max)
+        } else {
+            self.snap(target)
+        }
     }
 
     fn value_from_a11y(self, current: f32, target: f64) -> f32 {
@@ -172,7 +204,7 @@ fn handle_drag(
         b.value_from_frac(frac)
     };
     let grab_offset = |pre_value: f32| {
-        if pre_value.is_nan() {
+        if b.knobless || pre_value.is_nan() {
             return 0.0;
         }
         let knob_center = b.knob * 0.5 + b.frac(pre_value) * travel;
@@ -191,6 +223,15 @@ fn handle_drag(
                 // and mark the gesture so subsequent Move/Up phases keep zero grab offset
                 // even after the app rebuilds with `mixed(false)`.
                 d.data = f32::NAN;
+                let next = to_value(lx);
+                live.set(next);
+                if let Some(f) = on_change {
+                    f(s, next, false, tx);
+                }
+            } else if b.knobless {
+                // Linear bar with no knob: record pre-drag value for cancel restore and jump
+                // directly to the pointer's linear track position with zero grab offset.
+                d.data = live.get();
                 let next = to_value(lx);
                 live.set(next);
                 if let Some(f) = on_change {
@@ -244,10 +285,11 @@ fn handle_drag(
 
 /// An accessible range slider control following the WAI-ARIA Slider pattern.
 ///
-/// Supports track click jump, smooth knob drag with grab offset, Escape or cancelled-drag
-/// value restore (or [`Self::on_cancel`]), mixed multi-value state ([`Self::mixed`]),
-/// keyboard stepping (Arrows by one step, PageUp/PageDown by ten steps, Home/End to bounds,
-/// mirrored in `Direction::Rtl`), AccessKit `Increment`/`Decrement`/`SetValue`, and disabled state.
+/// Supports track click jump, smooth knob drag with grab offset, knobless linear scrub-bar mode
+/// ([`Self::knobless`]), Escape or cancelled-drag value restore (or [`Self::on_cancel`]), mixed
+/// multi-value state ([`Self::mixed`]), keyboard stepping (Arrows by one step, PageUp/PageDown
+/// by ten steps, Home/End to bounds, mirrored in `Direction::Rtl`, with optional independent
+/// [`Self::keyboard_step`]), AccessKit `Increment`/`Decrement`/`SetValue`, and disabled state.
 ///
 /// ```
 /// # use rune_kit::{Kit, Slider};
@@ -271,12 +313,14 @@ pub struct Slider {
     value: f32,
     range: RangeInclusive<f32>,
     step: f32,
+    keyboard_step: f32,
     label: Option<String>,
     hide_label: bool,
     value_text: Option<String>,
     size: ControlSize,
     width: f32,
     fill: bool,
+    knobless: bool,
     mixed: bool,
     state: State,
     on_change: Option<ChangeFn>,
@@ -295,12 +339,14 @@ impl Slider {
             value,
             range: 0.0..=1.0,
             step: 0.0,
+            keyboard_step: 0.0,
             label: None,
             hide_label: false,
             value_text: None,
             size: ControlSize::Regular,
             width: DEFAULT_WIDTH,
             fill: false,
+            knobless: false,
             mixed: false,
             state: State::Rest,
             on_change: None,
@@ -315,10 +361,27 @@ impl Slider {
         self
     }
 
-    /// Sets the step increment. Values `<= 0.0` (the default) drag continuously and step by
-    /// 1/20th of the range on keyboard and assistive increment/decrement.
+    /// Sets the quantization step increment for pointer drags and assistive `SetValue`, and the
+    /// default step for keyboard stepping and assistive `Increment`/`Decrement` when
+    /// [`Self::keyboard_step`] is unset. Values `<= 0.0` (the default) drag continuously and step
+    /// by [`Self::keyboard_step`] (or 1/20th of the range when unset) on keyboard and assistive
+    /// increment/decrement.
     pub fn step(mut self, step: f32) -> Self {
         self.step = step;
+        self
+    }
+
+    /// Sets the step increment used for keyboard stepping (Arrows by one step, PageUp/PageDown
+    /// by ten steps) and assistive `Increment`/`Decrement` actions, without quantizing pointer
+    /// drags or assistive `SetValue`.
+    ///
+    /// Values `<= 0.0` or non-finite (the default) fall back to [`Self::step`] when positive, or
+    /// 1/20th of the range otherwise. When explicitly set to a positive finite value, keyboard and
+    /// assistive `Increment`/`Decrement` step directly by `keyboard_step` (clamped to the range)
+    /// without re-snapping onto [`Self::step`], while pointer drags and assistive `SetValue` keep
+    /// following [`Self::step`] (continuous when unset, quantized when positive).
+    pub fn keyboard_step(mut self, step: f32) -> Self {
+        self.keyboard_step = step;
         self
     }
 
@@ -354,7 +417,8 @@ impl Slider {
     }
 
     /// Fills the parent's width instead of using [`Self::width`] (taking precedence regardless of
-    /// call order), shrinking inside a horizontal row beside a label down to the knob diameter.
+    /// call order), shrinking inside a horizontal row beside a label down to the knob diameter
+    /// (or `0.0` when [`Self::knobless`] is set).
     ///
     /// ```
     /// # use rune_kit::{Kit, Slider};
@@ -364,6 +428,33 @@ impl Slider {
     /// ```
     pub fn fill(mut self) -> Self {
         self.fill = true;
+        self
+    }
+
+    /// Renders a knobless linear bar instead of a circular knob, mapping pointer coordinates
+    /// linearly over the full `0..width` track with zero grab offset.
+    ///
+    /// When set:
+    /// - The circular knob is omitted and the focus ring moves onto the track rail.
+    /// - Clicking or dragging anywhere on the bar maps `x / width` linearly across the range
+    ///   (mirrored in `Direction::Rtl`) with no grab offset; Escape / lost-pointer cancellation
+    ///   still restores the pre-drag value (or calls [`Self::on_cancel`]).
+    /// - The minimum width drops from the knob diameter to `0.0` so [`Self::fill`] bars can shrink
+    ///   freely inside compact rows.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Slider};
+    /// # let k = &Kit::neutral(true);
+    /// let el = Slider::new("scrub", 30.0)
+    ///     .range(0.0..=120.0)
+    ///     .knobless()
+    ///     .keyboard_step(5.0)
+    ///     .fill()
+    ///     .build(k);
+    /// # let _ = el;
+    /// ```
+    pub fn knobless(mut self) -> Self {
+        self.knobless = true;
         self
     }
 
@@ -433,9 +524,18 @@ impl Slider {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
-        let (hit_h, knob_d, bar_h) = slider_metrics(self.size);
+        let (hit_h, raw_knob_d, bar_h) = slider_metrics(self.size);
+        let knob_d = if self.knobless { 0.0 } else { raw_knob_d };
         let w = if self.width.is_finite() { self.width.max(knob_d) } else { DEFAULT_WIDTH };
-        let b = Binding::new(self.value, self.range, self.step, knob_d, self.mixed);
+        let b = Binding::new(
+            self.value,
+            self.range,
+            self.step,
+            self.keyboard_step,
+            knob_d,
+            self.knobless,
+            self.mixed,
+        );
         let frac = b.frac(b.value);
         // Scale fractional shares above 1.0 so CSS Grid always distributes 100% of the
         // travel width even under f32 rounding of `frac + (1.0 - frac)`.
@@ -444,15 +544,16 @@ impl Slider {
         let track_y = (hit_h - bar_h) * 0.5;
         let knob_y = (hit_h - knob_d) * 0.5;
 
+        let track_span = if self.knobless { 2 } else { 3 };
         let mut track = el()
             .key("track")
-            .grid_place(0, 3, 0, 1)
+            .grid_place(0, track_span, 0, 1)
             .h(bar_h)
             .mt(track_y)
             .radius(bar_h * 0.5)
             .fill(c.layer_03)
             .a11y_hidden();
-        if self.mixed {
+        if self.mixed || self.knobless {
             track = k.focus_ring_state(track, 2.0, 2.0, self.state == State::Focus);
         }
 
@@ -461,27 +562,40 @@ impl Slider {
             .key(self.key.clone())
             .role("slider")
             .range_value(a11y_value, b.min64(), b.max64())
-            .grid_columns(&[
+            .min_w(knob_d)
+            .h(hit_h)
+            .motion(k.motion.control);
+        control = if self.knobless {
+            control.grid_columns(&[
+                GridTrack::new(0.0, lead_share),
+                GridTrack::new(0.0, trail_share),
+            ])
+        } else {
+            control.grid_columns(&[
                 GridTrack::new(0.0, lead_share),
                 GridTrack::fixed(knob_d),
                 GridTrack::new(0.0, trail_share),
             ])
-            .min_w(knob_d)
-            .h(hit_h)
-            .motion(k.motion.control)
-            .child(track);
+        };
+        control = control.child(track);
         if !self.mixed {
-            let fill = el()
+            let mut fill = el()
                 .key("fill")
-                .grid_place(0, 2, 0, 1)
+                .grid_place(0, if self.knobless { 1 } else { 2 }, 0, 1)
                 .h(bar_h)
                 .mt(track_y)
-                .mr(knob_d * 0.5)
                 .radius(bar_h * 0.5)
                 .fill(c.bg_accent)
                 .a11y_hidden();
-            let knob = knob_visual("knob", knob_d, knob_y, self.state, k).grid_place(1, 1, 0, 1);
-            control = control.child(fill).child(knob);
+            if !self.knobless {
+                fill = fill.mr(knob_d * 0.5);
+            }
+            control = control.child(fill);
+            if !self.knobless {
+                let knob =
+                    knob_visual("knob", knob_d, knob_y, self.state, k).grid_place(1, 1, 0, 1);
+                control = control.child(knob);
+            }
         }
         control = if self.fill { control.w_full().shrink() } else { control.w(w) };
         if b.kbd_step > 0.0 {
@@ -576,3 +690,7 @@ mod tests;
 #[cfg(test)]
 #[path = "slider_mixed_tests.rs"]
 mod mixed_tests;
+
+#[cfg(test)]
+#[path = "slider_scrub_tests.rs"]
+mod scrub_tests;
