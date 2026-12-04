@@ -160,10 +160,11 @@ fn drain_until_configured(host: &Connection, layer: &mut super::LayerSurface) {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `guard.connection_fd()` is the live socket fd owned by `host` for this poll.
             #[allow(unsafe_code)]
             let ret = unsafe { libc::poll(&mut pfd, 1, 10) };
             if ret > 0 && (pfd.revents & libc::POLLIN != 0) {
-                let _ = guard.read();
+                guard.read().ok();
             }
         }
         let _ = layer.dispatch();
@@ -175,10 +176,11 @@ fn drain_until_configured(host: &Connection, layer: &mut super::LayerSurface) {
                     events: libc::POLLIN,
                     revents: 0,
                 };
+                // SAFETY: `guard.connection_fd()` is the live socket fd owned by `host` for this poll.
                 #[allow(unsafe_code)]
                 let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
                 if ret > 0 && (pfd.revents & libc::POLLIN != 0) {
-                    let _ = guard.read();
+                    guard.read().ok();
                     let _ = layer.dispatch();
                 }
             }
