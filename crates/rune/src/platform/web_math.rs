@@ -533,7 +533,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         }
         rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
         rt.track_marks = compositor.is_some();
-        (rt, shared, compositor, on_frame_drawn, spec_fonts)
+        (*rt, shared, compositor, on_frame_drawn, spec_fonts)
     }
 }
 
