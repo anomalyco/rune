@@ -11,12 +11,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::clipboard::mime;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::pipe::ReadOutcome;
 
-/// MIME types advertised on our `zwp_primary_selection_source_v1`.
+/// MIME types advertised on our `zwp_primary_selection_source_v1`, best first.
 #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
-pub(crate) const OFFERED_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+pub(crate) const OFFERED_MIMES: [&str; 3] = [mime::MIME_TEXT_UTF8, mime::MIME_TEXT_PLAIN, "UTF8_STRING"];
 
 /// Hard upper bound on a single primary-selection read or write transfer (4 MiB, matching
 /// `clipboard/html.rs::MAX_RICH_BYTES`).
@@ -74,13 +75,13 @@ pub(crate) enum TextEncoding {
 /// Returns `Some((priority, encoding))` for a recognized primary-selection text MIME type,
 /// matching Chromium's RFC 2045 case-insensitive ASCII preference order:
 /// `text/plain;charset=utf-8` (0) > `UTF8_STRING` (1) > `text/plain` (2) > `TEXT` (3) > `STRING` (4).
-pub(crate) fn mime_priority(mime: &str) -> Option<(u8, TextEncoding)> {
-    let trimmed = mime.trim_ascii();
+///
+/// The charset parameter and the plain-text aliases come from `clipboard::mime`, shared with the
+/// clipboard and drag backends.
+pub(crate) fn mime_priority(value: &str) -> Option<(u8, TextEncoding)> {
+    let trimmed = value.trim_ascii();
     if trimmed.eq_ignore_ascii_case("UTF8_STRING") {
         return Some((1, TextEncoding::Utf8));
-    }
-    if trimmed.eq_ignore_ascii_case("text/plain") {
-        return Some((2, TextEncoding::Utf8));
     }
     if trimmed.eq_ignore_ascii_case("TEXT") {
         return Some((3, TextEncoding::Utf8));
@@ -88,24 +89,15 @@ pub(crate) fn mime_priority(mime: &str) -> Option<(u8, TextEncoding)> {
     if trimmed.eq_ignore_ascii_case("STRING") {
         return Some((4, TextEncoding::Latin1));
     }
-    // Check RFC 2045 parameter form: `text/plain;charset=utf-8` (allowing ASCII whitespace around
-    // `;` / `=` and optional quotes around the charset value).
-    if let Some((media, params)) = trimmed.split_once(';')
-        && media.trim_ascii().eq_ignore_ascii_case("text/plain")
-    {
-        for param in params.split(';') {
-            if let Some((k, v)) = param.split_once('=')
-                && k.trim_ascii().eq_ignore_ascii_case("charset")
-            {
-                let v = v.trim_ascii();
-                let unquoted = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
-                if unquoted.eq_ignore_ascii_case("utf-8") {
-                    return Some((0, TextEncoding::Utf8));
-                }
-            }
-        }
+    if !mime::is_plain_text(trimmed) {
+        return None;
     }
-    None
+    if trimmed.split_once(';').is_none() {
+        return Some((2, TextEncoding::Utf8));
+    }
+    mime::charset(trimmed)
+        .filter(|charset| charset.eq_ignore_ascii_case("utf-8"))
+        .map(|_| (0, TextEncoding::Utf8))
 }
 
 /// Picks the highest-priority text MIME from `mimes`, returning the **exact advertised MIME

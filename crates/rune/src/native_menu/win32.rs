@@ -69,14 +69,14 @@ type Sink = Arc<dyn Fn(&str) + Send + Sync>;
 static NEXT_SUBCLASS: AtomicUsize = AtomicUsize::new(0x5255_4E4D);
 
 /// Escapes a title so Windows shows it literally: `&` would underline the next character as a
-/// mnemonic and a tab would start the right-aligned shortcut column. Matches `popup_menu::win32`.
-pub(super) fn escape_title(title: &str) -> String {
+/// mnemonic and a tab would start the right-aligned shortcut column. Shared with `popup_menu::win32`.
+pub(crate) fn escape_title(title: &str) -> String {
     title.replace('&', "&&").replace('\t', " ")
 }
 
 /// Formats a menu item's title with its right-aligned shortcut hint after a tab, as Windows menus
-/// draw it. Matches `popup_menu::win32`.
-pub(super) fn format_item_label(title: &str, equivalent: Option<&Shortcut>) -> String {
+/// draw it. Shared with `popup_menu::win32`.
+pub(crate) fn format_item_label(title: &str, equivalent: Option<&Shortcut>) -> String {
     let title = escape_title(title);
     match equivalent {
         Some(shortcut) => format!("{title}\t{}", shortcut.menu_keycaps().join("+")),
@@ -362,7 +362,7 @@ mod imp {
     use super::*;
 
     /// An owned Win32 `HMENU`, destroyed with all of its submenus when dropped.
-    pub(super) struct OwnedMenu(pub(super) HMENU);
+    pub(crate) struct OwnedMenu(pub(crate) HMENU);
 
     impl Drop for OwnedMenu {
         fn drop(&mut self) {
@@ -373,7 +373,7 @@ mod imp {
         }
     }
 
-    pub(super) fn wide(s: &str) -> Vec<u16> {
+    pub(crate) fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
@@ -667,7 +667,7 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use imp::Native;
+pub(crate) use imp::{Native, OwnedMenu, wide};
 
 #[cfg(test)]
 #[path = "win32_tests.rs"]

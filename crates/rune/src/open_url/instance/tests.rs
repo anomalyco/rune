@@ -9,6 +9,7 @@ fn a_link_has_a_scheme_and_a_path_or_a_flag_is_none() {
     assert!(is_link("myapp://open?id=1"));
     assert!(is_link("http://localhost:4096"));
     assert!(!is_link(r"C:\Users\me\notes.txt"));
+    assert!(!is_link("C://work/app"), "a one-letter drive scheme is a path, not a link");
     assert!(!is_link("--server"));
     assert!(!is_link("--server=http://localhost:4096"));
     assert!(!is_link("://nothing"));

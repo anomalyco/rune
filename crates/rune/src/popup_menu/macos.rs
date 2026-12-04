@@ -191,14 +191,10 @@ fn set_symbol(item: &NSMenuItem, name: &str) {
 
 /// AppKit may keep a closed menu's items alive (autoreleased) after the target is gone.
 fn clear_targets(menu: &NSMenu) {
-    // SAFETY: main-thread items, indices bounded by the item count.
-    unsafe {
-        for i in 0..menu.numberOfItems() {
-            let Some(item) = menu.itemAtIndex(i) else { continue };
-            item.setTarget(None);
-            item.setAction(None);
-            if let Some(submenu) = item.submenu() { clear_targets(&submenu); }
-        }
+    for i in 0..menu.numberOfItems() {
+        let Some(item) = menu.itemAtIndex(i) else { continue };
+        // SAFETY: main-thread items of a menu this module built; shared with `native_menu::macos`.
+        unsafe { crate::native_menu::macos::clear_item_targets(&item) };
     }
 }
 

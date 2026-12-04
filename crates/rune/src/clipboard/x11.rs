@@ -3,10 +3,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::offer::{
-    MIME_PASSWORD_HINT, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, SelectionKind, is_plain_text_mime,
-    normalize_offered_types,
-};
+use super::mime::{self, TEXT_ALIASES};
+use super::offer::{MIME_PASSWORD_HINT, SelectionKind, normalize_offered_types};
 
 /// Maximum foreign X11 target atoms cached dynamically beyond the pinned core protocol atoms.
 pub(crate) const MAX_DYNAMIC_ATOMS: usize = 512;
@@ -99,16 +97,16 @@ pub(crate) const X11_METADATA_ATOMS: &[&str] = &[
 pub(crate) fn x11_offered_target_names(offer_mimes: &[&str], secret: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut has_plain = false;
-    for &mime in offer_mimes {
-        if !mime.is_empty() && !out.iter().any(|m: &String| m == mime) {
-            out.push(mime.to_owned());
+    for &name in offer_mimes {
+        if !name.is_empty() && !out.iter().any(|m: &String| m == name) {
+            out.push(name.to_owned());
         }
-        if is_plain_text_mime(mime) {
+        if mime::is_plain_text(name) {
             has_plain = true;
         }
     }
     if has_plain {
-        for alias in [MIME_TEXT_UTF8, "UTF8_STRING", MIME_TEXT_PLAIN, "STRING", "TEXT"] {
+        for alias in TEXT_ALIASES {
             if !out.iter().any(|m| m == alias) {
                 out.push(alias.to_owned());
             }
@@ -139,17 +137,7 @@ pub(crate) fn x11_resolve_target_mime<'a>(
     requested: &str,
     offer_mimes: &'a [&'a str],
 ) -> Option<&'a str> {
-    if let Some(&exact) = offer_mimes.iter().find(|&&m| m == requested) {
-        return Some(exact);
-    }
-    if is_plain_text_mime(requested) {
-        for pref in [MIME_TEXT_UTF8, MIME_TEXT_PLAIN] {
-            if let Some(&found) = offer_mimes.iter().find(|&&m| m.eq_ignore_ascii_case(pref)) {
-                return Some(found);
-            }
-        }
-    }
-    None
+    mime::match_offered(offer_mimes.iter().copied(), requested)
 }
 
 /// Filters X11 `TARGETS` atom names into deduplicated data format names for callers.

@@ -183,8 +183,8 @@ pub(super) fn map_pasteboard_types(types: impl IntoIterator<Item = String>) -> V
     normalize_offered_types(mapped)
 }
 
-/// Assembles a [`ClipboardContent`] from raw forms read from `UIPasteboard`, capping HTML and RTF
-/// to `MAX_RICH_BYTES` and validating PNG bytes through [`ClipboardImage::from_png`].
+/// Assembles a [`ClipboardContent`] from raw forms read from `UIPasteboard`, sharing the
+/// rich-text and image caps with every other backend (`ClipboardContent::from_read_forms`).
 pub(super) fn assemble_content(
     text: Option<String>,
     html: Option<String>,
@@ -192,26 +192,14 @@ pub(super) fn assemble_content(
     png: Option<Vec<u8>>,
     offered_types: Vec<String>,
 ) -> Option<ClipboardContent> {
-    let html = html.filter(|h| !h.is_empty() && h.len() <= html::MAX_RICH_BYTES);
-    let rtf = rtf.filter(|r| !r.is_empty() && r.len() <= html::MAX_RICH_BYTES);
-    let image = png.and_then(ClipboardImage::from_png);
-    if text.is_none() && html.is_none() && rtf.is_none() && image.is_none() {
-        return None;
-    }
-    let mut content = ClipboardContent::from(Zeroizing::new(text.unwrap_or_default()));
-    if let Some(html) = html {
-        content = content.with_html(html);
-    }
-    if let Some(rtf) = rtf {
-        content = content.with_rtf(rtf);
-    }
-    if let Some(image) = image {
-        content = content.with_image(image);
-    }
-    if !offered_types.is_empty() {
-        content = content.with_offered_types(offered_types);
-    }
-    Some(content)
+    ClipboardContent::from_read_forms(ReadForms {
+        text: text.map(Zeroizing::new),
+        html,
+        rtf,
+        png,
+        offered_types,
+        ..ReadForms::default()
+    })
 }
 
 #[cfg(target_os = "ios")]

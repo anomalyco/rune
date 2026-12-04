@@ -208,14 +208,11 @@ impl Native {
                         Location::Dock => unreachable!(),
                     }
                 };
-                let anchor = d.meta.after.as_deref().and_then(|a| anchor_index(&menu, a, &placed, &chained).map(|i| (a, i)));
                 if d.meta.replaces_about {
                     menu.insertItem_atIndex(&item, 0);
                     custom_about = true;
-                } else if let Some((a, index)) = anchor {
-                    menu.insertItem_atIndex(&item, index + 1);
-                    chained.retain(|(c, _)| *c != a);
-                    chained.push((a, item.clone()));
+                } else if insert_after_anchor(&menu, d.meta.after.as_deref(), &item, &placed, &mut chained) {
+                    // Inserted after its anchor; the helper kept the chain in order.
                 } else if *location == Location::App {
                     // App items follow the app menu's About item (custom or standard), where
                     // AppKit apps list Check for Updates… and Settings…; an app menu without
@@ -307,13 +304,7 @@ unsafe fn build_item(
                 let mut chained: Vec<(&str, Retained<NSMenuItem>)> = Vec::new();
                 for child in children {
                     let ns_child = build_item(mtm, child, effective_enabled, sink, targets);
-                    let anchor = child.meta.after.as_deref()
-                        .and_then(|a| anchor_index(&submenu, a, &placed, &chained).map(|i| (a, i)));
-                    if let Some((a, index)) = anchor {
-                        submenu.insertItem_atIndex(&ns_child, index + 1);
-                        chained.retain(|(c, _)| *c != a);
-                        chained.push((a, ns_child.clone()));
-                    } else {
+                    if !insert_after_anchor(&submenu, child.meta.after.as_deref(), &ns_child, &placed, &mut chained) {
                         submenu.addItem(&ns_child);
                     }
                     if !matches!(child.kind, EntryKind::Separator) {
@@ -333,8 +324,8 @@ unsafe fn build_item(
 }
 
 /// Detaches targets and actions recursively through any nested submenus before releasing
-/// `Native::targets`.
-unsafe fn clear_item_targets(item: &NSMenuItem) {
+/// `Native::targets`. Shared with `popup_menu::macos`.
+pub(crate) unsafe fn clear_item_targets(item: &NSMenuItem) {
     // SAFETY: main-thread AppKit items; indices are bounded by `numberOfItems`.
     unsafe {
         if let Some(submenu) = item.submenu() {
@@ -347,6 +338,24 @@ unsafe fn clear_item_targets(item: &NSMenuItem) {
         item.setTarget(None);
         item.setAction(None);
     }
+}
+
+/// Inserts `item` directly after its `after` anchor when this menu already holds that anchor,
+/// remembering it as the last item placed after that anchor so a chain keeps the order given.
+fn insert_after_anchor<'a>(
+    menu: &NSMenu,
+    after: Option<&'a str>,
+    item: &Retained<NSMenuItem>,
+    placed: &[(&'a str, Retained<NSMenuItem>)],
+    chained: &mut Vec<(&'a str, Retained<NSMenuItem>)>,
+) -> bool {
+    let Some((anchor, index)) = after.and_then(|anchor| anchor_index(menu, anchor, placed, &chained[..]).map(|index| (anchor, index))) else {
+        return false;
+    };
+    menu.insertItem_atIndex(item, index + 1);
+    chained.retain(|(c, _)| *c != anchor);
+    chained.push((anchor, item.clone()));
+    true
 }
 
 /// Where `MenuItem::after`'s `anchor` is in `menu`: the last item already placed after it, else

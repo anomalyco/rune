@@ -9,6 +9,7 @@
 #![cfg_attr(
     not(any(
         target_os = "ios",
+        target_os = "android",
         all(
             feature = "native-file-dialog",
             any(target_os = "linux", target_os = "windows", target_os = "macos")
@@ -25,7 +26,7 @@ pub(crate) enum FilterPattern {
     Wildcard,
     /// A validated lowercase MIME type or media range without parameters (e.g. `"image/*"`,
     /// `"image/png"`).
-    Mime(#[cfg_attr(not(any(target_os = "ios", all(feature = "native-file-dialog", target_os = "linux"))), allow(dead_code))] String),
+    Mime(#[cfg_attr(not(any(target_os = "ios", target_os = "android", all(feature = "native-file-dialog", target_os = "linux"))), allow(dead_code))] String),
     /// A file extension stripped of leading wildcards and dots (e.g. `"png"`).
     Extension(String),
 }

@@ -44,9 +44,45 @@ impl PartialEq for ClipboardContent {
     }
 }
 impl Eq for ClipboardContent {}
+
+/// Raw clipboard forms as a backend read them, before the size caps and image validation.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "windows"), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct ReadForms {
+    pub(crate) text: Option<Zeroizing<String>>,
+    pub(crate) html: Option<String>,
+    pub(crate) rtf: Option<String>,
+    /// PNG bytes as the clipboard held them, validated to [`MAX_IMAGE_BYTES`].
+    pub(crate) png: Option<Vec<u8>>,
+    /// An image a backend already decoded and validated, used as is (macOS keeps the
+    /// [`ClipboardImage`] its pasteboard read produced instead of copying its PNG).
+    pub(crate) image: Option<ClipboardImage>,
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) offered_types: Vec<String>,
+}
+
 impl ClipboardContent {
     /// Plain text, the form every app can paste. Empty when only other forms carry content.
     pub fn new(text: impl Into<String>) -> Self { Self { text: Wiped(text.into()), ..Self::default() } }
+    /// Assembles clipboard content from raw forms, enforcing [`MAX_RICH_BYTES`](super::html::MAX_RICH_BYTES)
+    /// for HTML and RTF and [`MAX_IMAGE_BYTES`] for a PNG image in one place.
+    ///
+    /// `None` when the backend read no form at all; an empty text is still a form.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "windows"), allow(dead_code))]
+    pub(crate) fn from_read_forms(forms: ReadForms) -> Option<Self> {
+        let ReadForms { text, html, rtf, png, image, files, offered_types } = forms;
+        let html = html.filter(|h| !h.is_empty() && h.len() <= super::html::MAX_RICH_BYTES);
+        let rtf = rtf.filter(|r| !r.is_empty() && r.len() <= super::html::MAX_RICH_BYTES);
+        let image = image.or_else(|| png.and_then(ClipboardImage::from_png));
+        if text.is_none() && html.is_none() && rtf.is_none() && image.is_none() && files.is_empty() {
+            return None;
+        }
+        let mut content = Self::from(text.unwrap_or_default()).with_files(files);
+        if let Some(html) = html { content = content.with_html(html); }
+        if let Some(rtf) = rtf { content = content.with_rtf(rtf); }
+        if let Some(image) = image { content = content.with_image(image); }
+        Some(content.with_offered_types(offered_types))
+    }
     /// Adds an HTML form (a fragment or a document), for apps that paste formatted text.
     pub fn with_html(mut self, html: impl Into<String>) -> Self { self.html = Some(Wiped(html.into())); self }
     /// Adds an RTF form, for apps that read RTF but not HTML.

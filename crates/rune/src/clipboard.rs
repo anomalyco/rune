@@ -14,12 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::OnceLock;
 use std::time::Duration;
-use crate::time::Instant;
+use crate::{machine::Seq, time::Instant, Waker};
 use zeroize::Zeroizing;
-use crate::machine::Seq;
 #[cfg(any(test, target_arch = "wasm32"))]
 use crate::Runtime;
-use crate::Waker;
 
 #[cfg(any(target_os = "android", test))]
 mod android;
@@ -32,6 +30,7 @@ mod ios;
 #[cfg(test)]
 mod ios_tests;
 mod memory;
+pub(crate) mod mime;
 mod offer;
 #[cfg(test)]
 mod offer_tests;
@@ -39,6 +38,7 @@ mod secret;
 #[cfg(test)]
 mod secret_tests;
 pub(crate) mod tx;
+pub(crate) mod uri_list;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 #[cfg(any(x11, test))]
@@ -59,7 +59,8 @@ pub(crate) mod web_file;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::tiff_to_png;
 pub use content::{ClipboardContent, ClipboardImage, CopyError, CopyImageError, MAX_IMAGE_BYTES};
-pub(crate) use content::valid_image_size;
+#[cfg_attr(any(target_arch = "wasm32", target_os = "windows"), allow(unused_imports))]
+pub(crate) use content::{ReadForms, valid_image_size};
 pub use html::sanitize_html;
 pub use memory::{MemoryClipboard, memory};
 #[cfg(test)]
@@ -83,7 +84,7 @@ pub use web_file::{MAX_WEB_FILES, WebFile};
 use offer::LostNotice;
 use secret::{Alarm, Hold, HoldEffect, HoldEvent, Slot, Unwritten, step_hold};
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { rune_core::sync::lock_unpoisoned(m) }
 
 /// Monotonic generation and OS clipboard revision captured when a write was queued, so a slow
 /// background encode never overwrites a newer in-app or external-app clipboard write.

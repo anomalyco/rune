@@ -17,7 +17,7 @@ use crate::{App, AppHandle, Shortcut, Tx, app::Shared};
 mod bar_wait;
 mod guard;
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 mod default_macos;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -31,7 +31,7 @@ mod standard;
 #[cfg(target_os = "macos")]
 mod standard_macos;
 #[cfg(any(test, target_os = "windows"))]
-mod win32;
+pub(crate) mod win32;
 
 const NATIVE_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 pub(crate) use guard::MenuGuard;

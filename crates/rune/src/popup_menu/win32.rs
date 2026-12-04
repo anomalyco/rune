@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, EndMenu, GetClientRect, GetCursorPos, GetForegroundWindow, HMENU,
+    AppendMenuW, CreatePopupMenu, EndMenu, GetClientRect, GetCursorPos, GetForegroundWindow,
     IsWindow, IsWindowVisible, KillTimer, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_LAYOUTRTL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, TPMPARAMS, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
@@ -29,8 +29,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use winit::window::Window;
 
-use super::{PopupEntry, PopupItem, PopupMenu, Session, Show};
+use super::{PopupEntry, PopupMenu, Session, Show};
 use crate::runtime::Waker;
+pub(crate) use crate::native_menu::win32::{OwnedMenu, escape_title, format_item_label, wide};
 
 pub(super) const SUPPORTED: bool = true;
 
@@ -92,16 +93,6 @@ impl Drop for TurnGuard {
 
 /// A menu handed over and waiting for its posted message.
 struct Pending { show: Show, dark: bool, session: Rc<Session>, wake: Option<Waker> }
-
-/// A menu this thread created, destroyed with its submenus when dropped.
-struct OwnedMenu(HMENU);
-
-impl Drop for OwnedMenu {
-    fn drop(&mut self) {
-        // SAFETY: a menu this thread created and still owns.
-        unsafe { DestroyMenu(self.0) };
-    }
-}
 
 /// Posts `show` to `window`, to open once the current winit handler returns. The answer lands
 /// in `session` and `wake` brings the host to read it. False when the window has no Win32
@@ -319,7 +310,8 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
                 PopupEntry::Item(item) => {
                     let Ok(command) = u16::try_from(ids.len() + 1) else { break };
                     let flags = MF_STRING | if item.enabled { 0 } else { MF_GRAYED } | if item.checked { MF_CHECKED } else { 0 };
-                    if AppendMenuW(hmenu.0, flags, usize::from(command), wide(&label(item)).as_ptr()) != 0 {
+                    let label = format_item_label(&item.title, item.key_equivalent.as_ref());
+                    if AppendMenuW(hmenu.0, flags, usize::from(command), wide(&label).as_ptr()) != 0 {
                         ids.push(item.id.clone());
                     }
                 }
@@ -327,7 +319,7 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
                 PopupEntry::Submenu { title, menu, enabled } => {
                     let Some(submenu) = build(menu, ids) else { continue };
                     let flags = MF_STRING | MF_POPUP | if *enabled { 0 } else { MF_GRAYED };
-                    if AppendMenuW(hmenu.0, flags, submenu.0 as usize, wide(&escape(title)).as_ptr()) != 0 {
+                    if AppendMenuW(hmenu.0, flags, submenu.0 as usize, wide(&escape_title(title)).as_ptr()) != 0 {
                         std::mem::forget(submenu);
                     }
                 }
@@ -336,21 +328,6 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
         Some(hmenu)
     }
 }
-
-/// An item's title, with its shortcut hint right-aligned after a tab, as Windows draws it.
-fn label(item: &PopupItem) -> String {
-    let title = escape(&item.title);
-    match &item.key_equivalent {
-        Some(shortcut) => format!("{title}\t{}", shortcut.menu_keycaps().join("+")),
-        None => title,
-    }
-}
-
-/// A title as Windows shows it literally: `&` would underline the next letter, and a tab would
-/// start the shortcut column.
-fn escape(title: &str) -> String { title.replace('&', "&&").replace('\t', " ") }
-
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 
 #[cfg(test)]
 #[path = "win32_tests.rs"]

@@ -111,9 +111,8 @@ pub fn release_instance() {
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub(crate) fn is_link(arg: &str) -> bool {
     let Some((scheme, _)) = arg.split_once("://") else { return false };
-    scheme.len() >= 2
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    // A one-letter scheme is a Windows drive path (`C://...`), never a link.
+    scheme.len() >= 2 && super::scheme::is_scheme(scheme)
 }
 
 /// The schemes the app named as its own (`url_schemes`), lowercased; none while it hasn't.

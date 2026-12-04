@@ -44,25 +44,18 @@ pub(super) fn prepare_form(copy: &ClipboardWrite) -> Result<AndroidForm<'_>, Str
 }
 
 /// Assembles a [`ClipboardContent`] from the raw forms read out of Android's `ClipboardManager`,
-/// capping HTML to `MAX_RICH_BYTES` and validating any PNG payload through [`ClipboardImage::from_png`].
+/// sharing the rich-text and image caps with every other backend (`ClipboardContent::from_read_forms`).
 pub(super) fn assemble_content(
     text: Option<String>,
     html: Option<String>,
     png: Option<Vec<u8>>,
 ) -> Option<ClipboardContent> {
-    let html = html.filter(|h| !h.is_empty() && h.len() <= html::MAX_RICH_BYTES);
-    let image = png.and_then(ClipboardImage::from_png);
-    if text.is_none() && html.is_none() && image.is_none() {
-        return None;
-    }
-    let mut content = ClipboardContent::from(Zeroizing::new(text.unwrap_or_default()));
-    if let Some(html) = html {
-        content = content.with_html(html);
-    }
-    if let Some(image) = image {
-        content = content.with_image(image);
-    }
-    Some(content)
+    ClipboardContent::from_read_forms(ReadForms {
+        text: text.map(Zeroizing::new),
+        html,
+        png,
+        ..ReadForms::default()
+    })
 }
 
 #[cfg(target_os = "android")]

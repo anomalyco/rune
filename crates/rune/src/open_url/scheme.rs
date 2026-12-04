@@ -43,13 +43,21 @@ impl std::error::Error for UrlSchemeError {}
 
 const MAX_LEN: usize = 256;
 
+/// Whether `scheme` has RFC 3986's scheme characters: a letter first, then letters, digits,
+/// `+`, `-` or `.` (no `:` or `//`).
+pub(crate) fn is_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// `scheme` lowercased, when it's a URL scheme (RFC 3986: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
 pub(crate) fn check(scheme: &str) -> Result<String, UrlSchemeError> {
-    let valid = !scheme.is_empty()
-        && scheme.len() <= MAX_LEN
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    if valid { Ok(scheme.to_ascii_lowercase()) } else { Err(UrlSchemeError::Invalid) }
+    if scheme.len() <= MAX_LEN && is_scheme(scheme) {
+        Ok(scheme.to_ascii_lowercase())
+    } else {
+        Err(UrlSchemeError::Invalid)
+    }
 }
 
 #[derive(Default)]

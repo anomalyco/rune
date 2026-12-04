@@ -26,7 +26,7 @@ use super::offer::{
     MIME_TEXT_UTF8, MIME_URI_LIST, normalize_offered_types, parse_uri_list_paths,
     uri_list_from_paths,
 };
-use super::{ClipboardContent, ClipboardImage, MAX_IMAGE_BYTES};
+use super::{ClipboardContent, ClipboardImage, MAX_IMAGE_BYTES, ReadForms};
 
 /// Refuse to hand AppKit's RTF parser multi-megabyte blobs (e.g. embedded images).
 const MAX_RTF_CONVERT_BYTES: usize = 1024 * 1024;
@@ -217,14 +217,17 @@ pub(super) fn read(pb: &NSPasteboard, all: bool) -> Option<ClipboardContent> {
             .map(|d| Zeroizing::new(d.to_vec()));
         let image = if all { read_image(pb) } else { None };
         let files = if all { read_files(pb) } else { Vec::new() };
-        if text.is_none() && html.is_none() && rtf.is_none() && image.is_none() && files.is_empty() { return None; }
         let html = html.or_else(|| rtf.as_deref().and_then(|rtf| rtf_to_html(rtf)));
-        let mut content = ClipboardContent::from(text.unwrap_or_default()).with_files(files);
-        if let Some(html) = html { content = content.with_html(html); }
-        if let Some(rtf) = rtf { content = content.with_rtf(String::from_utf8_lossy(&rtf)); }
-        if let Some(image) = image { content = content.with_image(image); }
-        if all { content = content.with_offered_types(available_formats(pb)); }
-        Some(content)
+        let has_forms = text.is_some() || html.is_some() || rtf.is_some() || image.is_some() || !files.is_empty();
+        ClipboardContent::from_read_forms(ReadForms {
+            text,
+            html,
+            rtf: rtf.map(|rtf| String::from_utf8_lossy(&rtf).into_owned()),
+            image,
+            files,
+            offered_types: if all && has_forms { available_formats(pb) } else { Vec::new() },
+            ..ReadForms::default()
+        })
     })
 }
 
