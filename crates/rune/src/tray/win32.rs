@@ -1,6 +1,7 @@
-//! `Shell_NotifyIcon` on a message-only window that owns its thread and message loop. A left
-//! click activates; a right click opens a `TrackPopupMenu` menu. The icon comes back when
-//! Explorer restarts (`TaskbarCreated`).
+//! `Shell_NotifyIcon` on a message-only window that owns its thread and message loop. By default
+//! a left click activates and a right click opens a `TrackPopupMenu` menu; with
+//! `TraySpec::menu_on_primary_click` a left click also opens the menu while it has items. The
+//! icon comes back when Explorer restarts (`TaskbarCreated`).
 
 #![allow(unsafe_code)]
 
@@ -12,7 +13,13 @@ const CALLBACK: u32 = WM_APP + 1;
 const UPDATE: u32 = WM_APP + 2;
 const ICON_ID: u32 = 1;
 
-struct Model { tooltip: String, menu: Vec<TrayItem>, pending_icon: Option<TrayIcon> }
+struct Model {
+    tooltip: String,
+    accessibility_label: String,
+    menu: Vec<TrayItem>,
+    menu_on_primary_click: bool,
+    pending_icon: Option<TrayIcon>,
+}
 struct Context { model: Arc<Mutex<Model>>, on_event: Handler, icon: Cell<HICON>, taskbar_created: u32 }
 pub(super) struct Native { window: isize, model: Arc<Mutex<Model>>, worker: Option<JoinHandle<()>> }
 
@@ -120,7 +127,11 @@ fn notify(hwnd: HWND, context: &Context, message: NOTIFY_ICON_MESSAGE) -> bool {
     let mut data = data(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP);
     data.uCallbackMessage = CALLBACK;
     data.hIcon = context.icon.get();
-    set_tip(&mut data, &context.model.lock().unwrap_or_else(|e| e.into_inner()).tooltip);
+    let tip = {
+        let model = context.model.lock().unwrap_or_else(|e| e.into_inner());
+        super::win32_resolved_tip(&model.tooltip, &model.accessibility_label).to_owned()
+    };
+    set_tip(&mut data, &tip);
     // SAFETY: `data` is fully initialized for this window's icon.
     unsafe { Shell_NotifyIconW(message, &data) != 0 }
 }
@@ -176,7 +187,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         match message {
             CALLBACK => {
                 let event = match l as u32 {
-                    WM_LBUTTONUP => Some(TrayEvent::Activate { token: None }),
+                    WM_LBUTTONUP => {
+                        let open_menu = {
+                            let model = context.model.lock().unwrap_or_else(|e| e.into_inner());
+                            super::primary_click_opens_menu(
+                                model.menu_on_primary_click,
+                                !model.menu.is_empty(),
+                            )
+                        };
+                        if open_menu {
+                            pick(hwnd, context).map(TrayEvent::Menu)
+                        } else {
+                            Some(TrayEvent::Activate { token: None })
+                        }
+                    }
                     WM_RBUTTONUP => pick(hwnd, context).map(TrayEvent::Menu),
                     _ => None,
                 };
@@ -227,7 +251,9 @@ impl Native {
         validate_icon_dimensions(&spec.icon)?;
         let model = Arc::new(Mutex::new(Model {
             tooltip: spec.tooltip.clone(),
+            accessibility_label: String::new(),
             menu: spec.menu.clone(),
+            menu_on_primary_click: spec.menu_on_primary_click,
             pending_icon: None,
         }));
         let shared = model.clone();
@@ -274,6 +300,10 @@ impl Native {
     }
     pub(super) fn set_tooltip(&self, tooltip: String) {
         self.model.lock().unwrap_or_else(|e| e.into_inner()).tooltip = tooltip;
+        self.update();
+    }
+    pub(super) fn set_accessibility_label(&self, label: String) {
+        self.model.lock().unwrap_or_else(|e| e.into_inner()).accessibility_label = label;
         self.update();
     }
     pub(super) fn set_icon(&self, icon: TrayIcon) -> Result<(), TrayError> {
@@ -406,5 +436,25 @@ mod tests {
         assert_eq!(menu_item_flags(true, Some(false)), MF_STRING | MF_UNCHECKED);
         assert_eq!(menu_item_flags(false, Some(true)), MF_STRING | MF_GRAYED | MF_CHECKED);
         assert_eq!(menu_item_flags(false, Some(false)), MF_STRING | MF_GRAYED | MF_UNCHECKED);
+    }
+
+    #[test]
+    fn set_tip_uses_accessibility_label_when_tooltip_is_empty() {
+        let decode_tip = |d: &NOTIFYICONDATAW| {
+            let len = d.szTip.iter().position(|&c| c == 0).unwrap_or(d.szTip.len());
+            String::from_utf16(&d.szTip[..len]).unwrap()
+        };
+
+        let mut d = data(ptr::null_mut(), NIF_TIP);
+        set_tip(&mut d, super::super::win32_resolved_tip("", "Agent unavailable"));
+        assert_eq!(decode_tip(&d), "Agent unavailable");
+
+        let mut d = data(ptr::null_mut(), NIF_TIP);
+        set_tip(&mut d, super::super::win32_resolved_tip("Visible tip", "Agent unavailable"));
+        assert_eq!(decode_tip(&d), "Visible tip");
+
+        let mut d = data(ptr::null_mut(), NIF_TIP);
+        set_tip(&mut d, super::super::win32_resolved_tip("", ""));
+        assert_eq!(decode_tip(&d), "");
     }
 }
