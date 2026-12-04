@@ -53,7 +53,7 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
   `SegmentedControl` (icons, badges, `.as_tabs()`), `Checkbox`, `RadioGroup`/`RadioItem`,
   `Slider`, `RangeSlider`, `ColorPicker`, `TimeField`, `DateTimeField`, `TabStrip` (with `TabGroup` drag reorder
   and tear-out), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Accordion`,
-  `Collapsible`, `Spinner`, `Loader`, `Progress`, `ProgressCircle`, and `ScrollBarStyle`
+  `Collapsible`, `Spinner`, `Loader`, `Progress`, `ProgressCircle`, `Skeleton`, and `ScrollBarStyle`
   (`.scroll_bar(&k)`, `.scroll_bars_xy(&k)`, `windows` preset, and `row_pitch` with zero view
   commits per scroll frame).
 - **Text inputs & forms:** `TextInput` and `TextArea` wrap `rune::TextEdit` (single-line,
