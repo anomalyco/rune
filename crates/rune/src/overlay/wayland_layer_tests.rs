@@ -287,3 +287,145 @@ fn left_and_right_screen_edges_place_cross_platform_local_rects() {
     let right_end = Placement { size: (56.0, 300.0), edge: ScreenEdge::Right, margin: 12.0, align: Align::End, inset: 20.0 };
     assert_eq!(crate::overlay::options::local_rect(right_end, None, area), [1852.0, 760.0, 56.0, 300.0]);
 }
+
+#[test]
+fn span_edge_resize_keeps_configured_width_and_uses_output_span_before_configure() {
+    use crate::platform::layer_shell_machine::placement::compute_with;
+    use crate::platform::layer_shell_machine::scale::SurfaceScale;
+
+    let app = AppSpec::new("host", (800.0, 600.0), || (), |_, _| el());
+    let (mut bar, _) = Overlay::new(
+        OverlaySpec {
+            edge: ScreenEdge::Top,
+            ..OverlaySpec::new("bar", (0.0, 46.0), |_: &(), _| el())
+        }
+        .options(OverlayOptions::default())
+        .wayland_layer(WaylandLayer::Top)
+        .exclusive_zone(ExclusiveZone::Reserve(46))
+        .span_edge(true),
+        (),
+        &app,
+    );
+
+    // Before the first configure, stretched_base_size uses the output's span minus insets,
+    // even if a zero/unconfigured live width is passed.
+    let pre_cfg = bar.requested_size(bar.rt.core(), Some((0.0, 47.0)), None).unwrap();
+    bar.record_client_size(pre_cfg);
+    assert_eq!(bar.canvas_size, (0.0, 47.0));
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, None, Some((1920.0, 1080.0)), 8.0),
+        (1904.0, 47.0),
+    );
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, Some((0.0, 47.0)), Some((1920.0, 1080.0)), 8.0),
+        (1904.0, 47.0),
+    );
+
+    // After compositor configure to 1920 x 46, resize((0.0, 47.0)) keeps 1920pt width
+    // so set_destination is (1920, 47) and set_size is (0, 47), never 1pt wide.
+    bar.at.size = (1920.0, 46.0);
+    let next = bar.requested_size(bar.rt.core(), Some((0.0, 47.0)), None).unwrap();
+    assert_eq!(next, (1920.0, 47.0));
+    bar.record_client_size(next);
+    bar.at.size = next;
+    assert_eq!(bar.canvas_size, (0.0, 47.0), "stretched axis keeps original client canvas_size");
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, Some(bar.at.size), Some((1920.0, 1080.0)), 0.0),
+        (1920.0, 47.0),
+    );
+    assert_eq!(SurfaceScale::logical_destination(bar.at.size), (1920, 47));
+    assert_eq!(compute_with(bar.at, bar.options.placement, bar.wayland_layer, Some((1920.0, 1080.0)), None).size, (0, 47));
+
+    // Same-height resize((0.0, 47.0)) keeps (1920.0, 47.0) with no size change; non-zero width is also ignored.
+    assert_eq!(bar.requested_size(bar.rt.core(), Some((0.0, 47.0)), None), Some((1920.0, 47.0)));
+    assert_eq!(bar.requested_size(bar.rt.core(), Some((999.0, 48.0)), None), Some((1920.0, 48.0)));
+
+    // After a fractional-scale configure (1.25x -> 1536 x 46), resize((0.0, 47.0)) keeps 1536 x 47.
+    bar.at.size = (1536.0, 46.0);
+    let scaled_next = bar.requested_size(bar.rt.core(), Some((0.0, 47.0)), None).unwrap();
+    assert_eq!(scaled_next, (1536.0, 47.0));
+    bar.at.size = scaled_next;
+    assert_eq!(SurfaceScale::logical_destination(bar.at.size), (1536, 47));
+    assert_eq!(compute_with(bar.at, bar.options.placement, bar.wayland_layer, Some((1536.0, 864.0)), None).size, (0, 47));
+}
+
+#[test]
+fn span_edge_resize_covers_vertical_dock_content_sizing_fullscreen_edge_flip_and_non_span() {
+    use crate::platform::layer_shell_machine::placement::compute_with;
+    use crate::platform::layer_shell_machine::scale::SurfaceScale;
+
+    let app = AppSpec::new("host", (800.0, 600.0), || (), |_, _| el());
+
+    // Vertical dock (Left, span_edge): keeps compositor-configured height, updates width.
+    let (mut dock, _) = Overlay::new(
+        OverlaySpec {
+            edge: ScreenEdge::Left,
+            ..OverlaySpec::new("dock", (56.0, 0.0), |_: &(), _| el())
+        }
+        .options(OverlayOptions::default())
+        .span_edge(true),
+        (),
+        &app,
+    );
+    dock.at.size = (56.0, 1080.0);
+    let next = dock.requested_size(dock.rt.core(), Some((64.0, 0.0)), None).unwrap();
+    assert_eq!(next, (64.0, 1080.0));
+    dock.at.size = next;
+    assert_eq!(SurfaceScale::logical_destination(dock.at.size), (64, 1080));
+    assert_eq!(compute_with(dock.at, dock.options.placement, dock.wayland_layer, Some((1920.0, 1080.0)), None).size, (64, 0));
+
+    // Span-edge bar with ContentSizing::Fit (effective FitHeight): resize ignores both stretched width and fitted height.
+    let (mut fit_bar, _) = Overlay::new(
+        OverlaySpec {
+            edge: ScreenEdge::Top,
+            ..OverlaySpec::new("fit-bar", (120.0, 46.0), |_: &(), _| el())
+        }
+        .options(OverlayOptions::default())
+        .span_edge(true)
+        .sizing(ContentSizing::Fit),
+        (),
+        &app,
+    );
+    fit_bar.at.size = (1920.0, 46.0);
+    assert_eq!(fit_bar.requested_size(fit_bar.rt.core(), Some((0.0, 99.0)), None), Some((1920.0, 46.0)));
+    assert_eq!(fit_bar.requested_size(fit_bar.rt.core(), None, Some((300.0, 52.0))), Some((1920.0, 52.0)));
+
+    // FullScreen: both axes are compositor-sized, so resize ignores both values.
+    let (mut full, _) = Overlay::new(
+        OverlaySpec::new("full", (400.0, 300.0), |_: &(), _| el())
+            .options(OverlayOptions { placement: Some(OverlayPlacement::FullScreen), ..Default::default() }),
+        (),
+        &app,
+    );
+    full.at.size = (1920.0, 1080.0);
+    assert_eq!(full.requested_size(full.rt.core(), Some((0.0, 0.0)), None), Some((1920.0, 1080.0)));
+    assert_eq!(full.requested_size(full.rt.core(), Some((300.0, 200.0)), None), Some((1920.0, 1080.0)));
+
+    // Same-turn edge flip (Top -> Left with span_edge) uses the target edge's stretched axis.
+    let (mut flip, _) = Overlay::new(
+        OverlaySpec {
+            edge: ScreenEdge::Top,
+            ..OverlaySpec::new("flip", (0.0, 46.0), |_: &(), _| el())
+        }
+        .options(OverlayOptions::default())
+        .span_edge(true),
+        (),
+        &app,
+    );
+    flip.at.size = (1920.0, 46.0);
+    let left_axes = CompositorSizedAxes::for_placement(ScreenEdge::Left, flip.options.placement, flip.wayland_layer.span_edge);
+    assert_eq!(flip.requested_size_for(flip.rt.core(), left_axes, Some((56.0, 0.0)), None), Some((56.0, 46.0)));
+
+    // Non-span overlay still takes both axes from resize.
+    let (mut plain, _) = Overlay::new(
+        OverlaySpec::new("plain", (200.0, 46.0), |_: &(), _| el()).options(OverlayOptions::default()),
+        (),
+        &app,
+    );
+    plain.at.size = (200.0, 46.0);
+    let plain_next = plain.requested_size(plain.rt.core(), Some((320.0, 47.0)), None).unwrap();
+    assert_eq!(plain_next, (320.0, 47.0));
+    plain.at.size = plain_next;
+    assert_eq!(SurfaceScale::logical_destination(plain.at.size), (320, 47));
+    assert_eq!(compute_with(plain.at, plain.options.placement, plain.wayland_layer, Some((1920.0, 1080.0)), None).size, (320, 47));
+}

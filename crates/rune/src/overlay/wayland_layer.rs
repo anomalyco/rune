@@ -177,7 +177,7 @@ pub(crate) fn stretched_base_size(
 ) -> (f32, f32) {
     let inset = if inset.is_finite() { inset } else { 0.0 };
     let w = if stretched.width {
-        if let Some((lw, _)) = live_size {
+        if let Some((lw, _)) = live_size && lw.is_finite() && lw > 0.0 {
             lw.max(1.0)
         } else if let Some((aw, _)) = area {
             (aw - 2.0 * inset).max(1.0)
@@ -188,7 +188,7 @@ pub(crate) fn stretched_base_size(
         canvas_size.0.max(1.0)
     };
     let h = if stretched.height {
-        if let Some((_, lh)) = live_size {
+        if let Some((_, lh)) = live_size && lh.is_finite() && lh > 0.0 {
             lh.max(1.0)
         } else if let Some((_, ah)) = area {
             (ah - 2.0 * inset).max(1.0)

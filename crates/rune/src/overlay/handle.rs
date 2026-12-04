@@ -524,7 +524,9 @@ impl<T: 'static> OverlayHandle<T> {
     pub fn set_align(&self, align: Align, inset: f32) { self.shared.core.set_align(align, inset); }
 
     /// Resizes the overlay (points), keeping its edge and alignment. An overlay that fits its
-    /// content (`ConfiguredOverlay::fit_content_height`) takes only the width.
+    /// content (`ConfiguredOverlay::fit_content_height`) takes only the width. On an axis the
+    /// compositor sizes (`ConfiguredOverlay::span_edge`, `OverlayPlacement::FullScreen`), the
+    /// value is ignored.
     #[inline(always)]
     pub fn resize(&self, size: (f32, f32)) { self.shared.core.resize(size); }
 
