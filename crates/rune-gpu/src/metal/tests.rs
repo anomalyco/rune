@@ -256,6 +256,7 @@ fn immediates_match_wgpus_pixel_for_pixel() {
     let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
     assert!(adapter.features().contains(wgpu::Features::IMMEDIATES));
     assert_eq!(adapter.limits().max_immediate_size, 4096, "what setVertexBytes takes");
+    assert_eq!(adapter.limits().max_texture_array_layers, 2048, "Metal Apple/Mac 2 family array layer limit");
     let (device, queue) = gpu();
     let pixels = immediate_scene(&device, &queue);
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
