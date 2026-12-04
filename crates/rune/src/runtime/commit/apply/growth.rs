@@ -249,7 +249,8 @@ impl RuntimeCore {
                     if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
                     g.retarget(t);
-                    let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting && g.shutting_fold()) {
+                    let shutting_fold = shutting && g.shutting_fold();
+                    let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {
                         held_folds.push((id, before - g.h));
                         hidden_cut += g.hide_above(above);
                         Some(header)
@@ -257,6 +258,7 @@ impl RuntimeCore {
                         None
                     };
                     g.was_moving |= g.moving();
+                    if shutting_fold { self.scroll.capture_fold_sections(nodes, j, &self.scene); }
                     if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
                     }

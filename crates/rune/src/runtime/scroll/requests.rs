@@ -26,6 +26,8 @@ pub(crate) struct ScrollTables {
     /// Sections whose rows fade under their stuck header this frame (`ScrollFade::below_sticky`),
     /// with the paint clip top the header keeps.
     pub(in crate::runtime) sticky_bands: Vec<(usize, f32)>,
+    /// Actual section height lost when a fold retargets shut, keyed by (fold, section).
+    pub(in crate::runtime) fold_sections: HashMap<(NodeId, NodeId), f32>,
     pub(crate) scrolls: HashMap<NodeId, ScrollState>,
     /// `Tx::keep_on_screen` across the commit underway, and `Tx::scroll_into_view` requests that
     /// follow their target while growth/layout springs run.
@@ -55,6 +57,7 @@ impl ScrollTables {
             stuck: Vec::new(),
             sticky_frame: Vec::new(),
             sticky_bands: Vec::new(),
+            fold_sections: HashMap::default(),
             scrolls: HashMap::default(),
             requests: Default::default(),
             wheel_lock: Default::default(),

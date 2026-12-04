@@ -90,6 +90,10 @@ impl RuntimeCore {
         for id in emptied {
             if let Some(g) = self.motion.grows.get_mut(&id) { g.forget_folded(); }
         }
+        self.scroll.fold_sections.retain(|(row, section), _| {
+            self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
+                && self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+        });
         // A fold's lifted contents (`GrowTrack::hide_above`) draw that far up inside it, all but
         // the header it shuts under.
         for idx in 0..self.paint.row_lifts().len() {

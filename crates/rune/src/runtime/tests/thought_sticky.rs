@@ -108,6 +108,7 @@ fn nested_thought_sticky_motion() {
                 }
                 assert!(errors.is_empty(), "virtual={virtualized} body={body} fps={fps}: {errors:#?}");
                 assert!(!rt.animating, "the disclosures settle");
+                assert!(rt.scroll.fold_sections.is_empty(), "settled folds release section measurements");
             }
         }
     }
@@ -169,7 +170,7 @@ fn nested_thought_follows_one_spring() {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CollapseShape { VirtualSections, OverflowingSections, ClosingSibling }
+enum CollapseShape { VirtualSections, OverflowingSections, ClosingSibling, ClosingSlot, RemovingSibling, Preview }
 
 #[derive(Clone, Copy)]
 struct Sections {
@@ -211,6 +212,16 @@ fn collapsing_sections(s: &Sections, _: &mut Cx<Sections>) -> El {
                 .child(section("first-section", "first-header", 300.0))
                 .child(col().key("lower-stack").w_full().growth(GrowthSpec::default())
                     .child(col().key("lower-row").w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0)).child(slot)))
+        }
+        CollapseShape::ClosingSlot | CollapseShape::RemovingSibling | CollapseShape::Preview => {
+            let mut content = col().key("content").w_full()
+                .child(section("first-section", "first-header", 300.0));
+            if !s.closing || !matches!(s.shape, CollapseShape::RemovingSibling) {
+                let slot = col().key("lower-slot").w_full().child(el().w_full().h(1000.0));
+                let slot = if s.closing && matches!(s.shape, CollapseShape::ClosingSlot) { slot.h(0.0) } else { slot };
+                content = content.child(slot);
+            }
+            if s.closing && matches!(s.shape, CollapseShape::Preview) { content.h(400.0) } else { content }
         }
     };
     col().key("scroll").size(400.0, 600.0).scroll(ScrollSpec { stick_bottom: true })
@@ -267,4 +278,19 @@ fn nested_thought_sticky_overflowing_section_does_not_reappear_on_collapse() {
 #[test]
 fn nested_thought_sticky_section_does_not_borrow_a_closing_siblings_height() {
     check_section_collapse(CollapseShape::ClosingSibling);
+}
+
+#[test]
+fn nested_thought_sticky_section_does_not_borrow_a_closing_slots_height() {
+    check_section_collapse(CollapseShape::ClosingSlot);
+}
+
+#[test]
+fn nested_thought_sticky_section_does_not_borrow_a_removed_siblings_height() {
+    check_section_collapse(CollapseShape::RemovingSibling);
+}
+
+#[test]
+fn nested_thought_sticky_section_does_not_borrow_a_preview_slots_height() {
+    check_section_collapse(CollapseShape::Preview);
 }

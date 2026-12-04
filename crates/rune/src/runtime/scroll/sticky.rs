@@ -201,6 +201,23 @@ fn target_shift(
 }
 
 impl requests::ScrollTables {
+    /// Read prior scene targets before this commit applies new frames. A section borrows
+    /// only the height it actually lost, never height lost by its siblings or ancestors.
+    pub(in crate::runtime) fn capture_fold_sections(&mut self, nodes: &[Node], row: usize, scene: &Scene) {
+        for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent.is_some_and(|p| p >= row)) {
+            if nodes[i].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Top)) { continue; }
+            let Some(p) = nodes[i].parent else { continue };
+            let key = (nodes[row].id, nodes[p].id);
+            let old_h = scene.store().target(nodes[p].id, prop::FRAME).map_or(nodes[p].local.h, |r| r.h);
+            let lost = (old_h - nodes[p].local.h).max(0.0);
+            if lost > 0.0 {
+                self.fold_sections.insert(key, lost);
+            } else {
+                self.fold_sections.remove(&key);
+            }
+        }
+    }
+
     /// Node `i`, or the header holding it, if it's drawn stuck to the top of viewport `s`.
     pub(super) fn stuck_header(&self, nodes: &[Node], has_sticky: bool, i: usize, s: usize) -> Option<usize> {
         if !has_sticky || self.stuck.len() != nodes.len() { return None; }
@@ -381,10 +398,10 @@ impl RuntimeCore {
                     if nd.growth.is_none()
                         && self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
                         && let Some(p) = n.parent
-                        && self.fold_shrink_belongs_to(a, p)
                     {
-                        let bottom = |k: usize| self.tree.nodes[k].target[3] - self.tree.nodes[k].inset[3];
-                        frame[3] = self.scroll.sticky_frame[a][3] - (bottom(a) - bottom(p));
+                        let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
+                        let remaining = (self.paint.row_h[a] - (nd.target[3] - nd.target[1])).max(0.0);
+                        frame[3] += lost.min(remaining);
                     }
                     // A stack owns its section bounds too; never borrow an outer fold's
                     // remaining height after reaching a virtual list or growth stack.
@@ -408,27 +425,6 @@ impl RuntimeCore {
             frame[3] = self.scroll.sticky_frame[r][3] - (content_bottom(r) - content_bottom(p));
         }
         (frame, viewport)
-    }
-
-    /// Only restore a fold's uncollapsed space to the section that lost that space.
-    fn fold_shrink_belongs_to(&self, row: usize, section: usize) -> bool {
-        let nodes = &self.tree.nodes;
-        let bottom = |i: usize| nodes[i].target[3] - nodes[i].inset[3];
-        // A zero-height slot can retain several overflowing sections. Their own bottoms
-        // still bound their headers; the slot's missing height belongs to none of them.
-        if std::iter::successors(nodes[section].parent, |&i| nodes[i].parent)
-            .take_while(|&i| i >= row)
-            .any(|i| bottom(i) < bottom(section) - 0.5)
-        {
-            return false;
-        }
-        // Shrink below (or beside) this section must not extend its header across the
-        // closing sibling. A nested stack inside the section can still supply its height.
-        !(row + 1..nodes.len())
-            .take_while(|&i| self.tree.is_descendant(i, row))
-            .any(|i| nodes[i].growth.is_some()
-                && self.paint.row_h[i] > nodes[i].target[3] - nodes[i].target[1] + 0.5
-                && !self.tree.is_descendant(i, section))
     }
 
     /// Scrolls each kept element's viewport so the element's top lands where it showed before
