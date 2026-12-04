@@ -404,7 +404,13 @@ fn capacited_drag_target_matches_normal_across_overlay_layer_blur_cache_and_arme
         for (label, state, size, begin_drag) in transitions {
             app.rt.state = state;
             app.rt.core_mut().set_viewport((size.0 as f32, size.1 as f32), 1.0);
+            app.rt.settle_all();
             app.rt.frame(0.0);
+            assert_eq!(
+                app.rt.core().instances.iter().any(|i| i.kind() == Some(crate::render::Kind::BackdropBlur)),
+                state.blur_popover_open,
+                "backdrop blur presence must match {label}",
+            );
             // Simulate a stray armed partial-damage rect whose retained buffer matches the
             // capacited drag target's full dimensions (as when shrinking from a 256-aligned size):
             // `run_drag_frame` must disarm it before `draw_ui` rather than running `draw_armed`.
@@ -562,10 +568,17 @@ fn second_drag_never_exposes_previous_drag_redirection_pixels_before_two_dwm_fra
     assert_eq!(state, State::Idle);
 
     // Between drags: close dialog and open the frosted popover (normal DComp presentation;
-    // the hidden HWND redirection surface still holds `stale_prev_drag_pixels`).
+    // the hidden HWND redirection surface still holds `stale_prev_drag_pixels`). Land default
+    // opacity transitions so Drag #2 renders the settled popover scene instead of starting at
+    // opacity 0, where a microsecond `run_one_drag_step` clock gap leaves Drag #1's exiting
+    // dialog opaque and Drag #2's entering popover culled.
     app.rt.state = OverlayScene { dialog_open: false, blur_popover_open: true };
-    app.rt.core_mut().commit.dirty = true;
+    app.rt.settle_all();
     app.rt.frame(0.0);
+    assert!(
+        app.rt.core().instances.iter().any(|i| i.kind() == Some(crate::render::Kind::BackdropBlur)),
+        "drag 2 must settle the frosted popover before drag begins",
+    );
 
     // Drag #2 begins at cFrame = 500: DWM's visible redirection surface would still expose
     // `stale_prev_drag_pixels` at cFrame 500 and 501, and only guarantees Drag #2's pixels at 502.
