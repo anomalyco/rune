@@ -485,6 +485,7 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
         cx.force_focus_rings();
         cx.web_focus();
         cx.press_on_return();
+        cx.no_focus_rescue();
         el().size(40.0, 20.0)
     }
     CALLS.set(0);
@@ -498,6 +499,7 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
     assert!(rt.commit.defaults.force_focus_rings, "cx.force_focus_rings survives hot builds");
     assert!(rt.commit.defaults.web_focus, "cx.web_focus survives hot builds");
     assert!(rt.commit.defaults.press_on_return, "cx.press_on_return survives hot builds");
+    assert!(rt.commit.defaults.no_focus_rescue, "cx.no_focus_rescue survives hot builds");
 }
 
 #[test]

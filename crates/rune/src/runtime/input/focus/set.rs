@@ -250,8 +250,9 @@ impl RuntimeCore {
     ///   hands its selection to the neighbour.
     ///
     /// Without a rescue focus fell to nothing: a screen reader went back to the window and Tab
-    /// started over at its top. A modal's own focus is left to the modal machine, which returns
-    /// it where it was.
+    /// started over at its top. Windows that want focus to end with the control that held it can
+    /// opt out with [`Cx::no_focus_rescue`](crate::Cx::no_focus_rescue). A modal's own focus is
+    /// left to the modal machine, which returns it where it was.
     pub(super) fn focus_fallback(&self, nodes: &[Node]) -> Option<String> {
         // A field that Escape blurred and that then closed (a comment box cancelled, gone once
         // its exit ends) counts as focused: the keyboard was on it, and nothing took focus since.
