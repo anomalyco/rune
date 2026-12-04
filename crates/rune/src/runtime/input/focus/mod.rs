@@ -160,10 +160,15 @@ fn is_landmark(nodes: &[Node], i: usize) -> bool {
     LANDMARK_ROLES.contains(&n.role) || (n.role == "region" && n.label.as_deref().is_some_and(|l| !l.trim().is_empty()))
 }
 
+/// `path` is `root` or a `/`-separated descendant of it (every path is inside an empty
+/// root).
+pub(in crate::runtime::input) fn path_inside_str(root: &str, path: &str) -> bool {
+    path == root || root.is_empty() || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
+}
+
 /// Node `j` is node `i` or inside it.
 fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
-    let (p, root) = (nodes[j].path.as_str(), nodes[i].path.as_str());
-    p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
+    path_inside_str(nodes[i].path.as_str(), nodes[j].path.as_str())
 }
 
 /// The innermost landmark around node `i`, for F6 to come back to what had focus in it.
@@ -336,8 +341,7 @@ impl ModalScope {
 
 /// `descendant` is `ancestor` or inside it along `/`-separated path segments.
 fn path_holds(ancestor: &str, descendant: &str) -> bool {
-    !ancestor.is_empty()
-        && descendant.strip_prefix(ancestor).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    !ancestor.is_empty() && path_inside_str(ancestor, descendant)
 }
 
 /// Yields `path` and each of its `/`-separated ancestor paths, innermost to outermost.

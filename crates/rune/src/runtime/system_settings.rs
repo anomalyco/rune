@@ -5,6 +5,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
+/// The OS settings sampled for this window that are not appearance: the tablet/slate posture of
+/// a hybrid Windows machine, and the generation its settings notification carried.
+#[derive(Default)]
+pub(in crate::runtime) struct SystemSettings {
+    /// Last sampled OS tablet/slate-mode posture, so focus changes on hybrid touchscreen laptops
+    /// preserve live touch vs. mouse mode unless the system posture itself transitioned.
+    #[cfg(target_os = "windows")]
+    pub(in crate::runtime) tablet_mode: Option<bool>,
+    #[cfg(target_os = "windows")]
+    pub(in crate::runtime) tablet_setting_gen: u64,
+}
+
 pub(super) struct ScrollBarHost {
     pub(super) state: crate::platform::scroll_bars::SystemScrollBars,
     pub(super) runtime_id: u64,
@@ -720,8 +732,8 @@ impl RuntimeCore {
     #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_system_tablet_mode(&mut self, tablet: bool) -> bool {
-        let prev = self.host.system_tablet_mode;
-        self.host.system_tablet_mode = Some(tablet);
+        let prev = self.host.system.tablet_mode;
+        self.host.system.tablet_mode = Some(tablet);
         if prev == Some(tablet) {
             return false;
         }
@@ -733,7 +745,7 @@ impl RuntimeCore {
     #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_windows_tablet_mode(&mut self) -> bool {
-        self.host.tablet_setting_gen = crate::platform::win32::touch_input::setting_generation();
+        self.host.system.tablet_setting_gen = crate::platform::win32::touch_input::setting_generation();
         self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode())
     }
 
@@ -742,10 +754,10 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn sync_windows_tablet_mode_if_changed(&mut self) -> bool {
         let current_gen = crate::platform::win32::touch_input::setting_generation();
-        if current_gen == self.host.tablet_setting_gen {
+        if current_gen == self.host.system.tablet_setting_gen {
             return false;
         }
-        self.host.tablet_setting_gen = current_gen;
+        self.host.system.tablet_setting_gen = current_gen;
         self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode())
     }
 

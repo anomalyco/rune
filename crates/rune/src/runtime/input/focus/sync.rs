@@ -21,21 +21,9 @@ impl RuntimeCore {
         if blurred { self.kbd.focus_before_commit = None; }
         let waits = asked.as_ref().filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown).map(|(key, ring, _)| (key.clone(), *ring));
         self.kbd.record_unmounted_focused(&self.tree.nodes, nodes, &self.commit.virtual_inputs);
-        let within = |path: &str, root: &str| {
-            path == root || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
-        };
+        let within = |path: &str, root: &str| path_inside_str(root, path);
         let shown = |idx: usize| node_shown(nodes, idx);
-        let first_link = |j: usize| {
-            (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
-        };
-        let link_target = |key: &str| {
-            (0..nodes.len()).find_map(|j| {
-                if nodes[j].input.is_some() { return None; }
-                let k = nodes[j].text.as_ref()?.cold.links.iter().position(|l| l.id == key)?;
-                if !self.locally_focusable(&nodes[j]) || !shown(j) || ancestor_disabled(nodes, j) { return None; }
-                Some((j, k))
-            })
-        };
+        let link_target = |key: &str| self.link_focus_target(nodes, key);
         let restore = (!blurred).then(|| self.tree.nodes.iter().enumerate().rev().find_map(|(i, old)| {
             let key = old.focus.return_to.as_deref()?;
             if self.subtree_exiting(i) || nodes.iter().any(|n| n.path == old.path) { return None; }
@@ -54,15 +42,12 @@ impl RuntimeCore {
             };
             if !within(focused, scope) { return None; }
             let by_key = nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|anchor| {
-                let candidates = (0..nodes.len()).filter(|&j| self.locally_focusable(&nodes[j])
-                    && within(&nodes[j].path, &anchor.path)
-                    && shown(j)
-                    && !ancestor_disabled(nodes, j));
+                let candidates = (0..nodes.len()).filter(|&j| self.can_focus_in(nodes, j) && within(&nodes[j].path, &anchor.path));
                 candidates.clone().find(|&j| nodes[j].focus.selected)
                     .or_else(|| candidates.into_iter().next())
-                    .map(|j| (j, first_link(j)))
+                    .map(|j| (j, self.first_link_in(nodes, j)))
             });
-            let (j, link) = by_key.or_else(|| link_target(key).map(|(j, k)| (j, Some(k))))?;
+            let (j, link) = by_key.or_else(|| link_target(key))?;
             Some((nodes[j].path.clone(), link))
         })).flatten();
         // With `Cx::focus_into_popovers`, a non-modal dialog (a popover) mounting while the
@@ -88,13 +73,7 @@ impl RuntimeCore {
         // `Tx::focus`: the first shown element with the key, or its first focusable child,
         // else a shown text's `Link` with that id.
         let asked = asked.and_then(|(key, ring, ask)| {
-            let by_key = (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j))
-                .and_then(|anchor| {
-                    (anchor..nodes.len()).take_while(|&j| within(&nodes[j].path, &nodes[anchor].path))
-                        .find(|&j| self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
-                        .map(|j| (j, first_link(j)))
-                });
-            let (j, link) = by_key.or_else(|| link_target(key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            let (j, link) = self.resolve_named_focus(nodes, key.as_str())?;
             Some((nodes[j].path.clone(), link, ring, ask))
         });
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
@@ -188,6 +167,43 @@ impl RuntimeCore {
         }
         self.kbd.prune_unmounted_focused(nodes, &self.commit.virtual_inputs);
         changed
+    }
+
+
+    /// Whether node `i` in `nodes` can take keyboard focus and would show: locally focusable,
+    /// clear of a disabled ancestor, and visible with a box.
+    fn can_focus_in(&self, nodes: &[Node], i: usize) -> bool {
+        self.can_take_focus_in(nodes, i) && node_shown(nodes, i)
+    }
+
+    /// The first link a text at `i` holds when it takes focus.
+    fn first_link_in(&self, nodes: &[Node], i: usize) -> Option<usize> {
+        (nodes[i].input.is_none() && links::link_count(&nodes[i]) > 0).then_some(0)
+    }
+
+    /// The first focusable descendant of `anchor` (or `anchor` itself).
+    fn first_focus_in(&self, nodes: &[Node], anchor: usize) -> Option<(usize, Option<usize>)> {
+        (anchor..nodes.len()).take_while(|&j| path_inside(nodes, j, anchor))
+            .find(|&j| self.can_focus_in(nodes, j))
+            .map(|j| (j, self.first_link_in(nodes, j)))
+    }
+
+    /// A shown text's link with id `key`, for `Tx::focus` on a link id.
+    fn link_focus_target(&self, nodes: &[Node], key: &str) -> Option<(usize, Option<usize>)> {
+        (0..nodes.len()).find_map(|j| {
+            if nodes[j].input.is_some() { return None; }
+            let k = nodes[j].text.as_ref()?.cold.links.iter().position(|l| l.id == key)?;
+            if !self.locally_focusable(&nodes[j]) || !node_shown(nodes, j) || ancestor_disabled(nodes, j) { return None; }
+            Some((j, Some(k)))
+        })
+    }
+
+    /// Resolves a named focus request: the first shown element with `key` and its first focusable
+    /// descendant, else a shown text's link with that id.
+    fn resolve_named_focus(&self, nodes: &[Node], key: &str) -> Option<(usize, Option<usize>)> {
+        (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key) && node_shown(nodes, j))
+            .and_then(|anchor| self.first_focus_in(nodes, anchor))
+            .or_else(|| self.link_focus_target(nodes, key))
     }
 
     /// In a group whose selection follows focus, focus follows selection too: when the app

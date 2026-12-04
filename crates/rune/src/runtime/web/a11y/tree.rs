@@ -11,6 +11,12 @@ use crate::a11y::roles;
 use crate::el::Align;
 use crate::runtime::{RuntimeCore, text_height, text_y};
 
+/// The per-node facts a mirrored link or control item is built from.
+struct NodeItemCtx<'a> {
+    i: usize, end: usize, rect: [f32; 4], busy: bool,
+    test_id: Option<&'a str>, mask: Option<&'a crate::a11y::node::A11yModalMask>,
+}
+
 impl RuntimeCore {
     pub(crate) fn subtree_end(&self, root: usize) -> usize {
         let mut j = root + 1;
@@ -195,7 +201,7 @@ impl RuntimeCore {
             if self.host.page.is_some() && n.scroll_axes == crate::el::ScrollAxes::X {
                 let rect = self.mirror_rect(i, [0.0, 0.0]);
                 let shift = self.scroll.scrolls.get(&n.id).map_or(0.0, |st| st.x.shift());
-                let mut item = A11yItem::new("scroll_x", &n.path, rect);
+                let mut item = self.base_item("scroll_x", i, rect);
                 item.tag = Some("div");
                 item.busy = busy;
                 item.test_id = test_id;
@@ -232,7 +238,7 @@ impl RuntimeCore {
                     let label = named.unwrap_or_else(|| inp.placeholder.clone());
                     let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain());
                     if automation || !label.is_empty() || !value.is_empty() || test_id.is_some() {
-                        let mut item = A11yItem::new(if automation { "textbox" } else { "button" }, &n.path, rect);
+                        let mut item = self.base_item(if automation { "textbox" } else { "button" }, i, rect);
                         if automation { item.tag = Some("input"); }
                         item.role = Some("combobox");
                         item.level = n.a11y.level;
@@ -262,7 +268,7 @@ impl RuntimeCore {
                         self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain())
                     };
                     let aria = self.mirror_aria(i);
-                    let mut item = A11yItem::new("textbox", &n.path, rect);
+                    let mut item = self.base_item("textbox", i, rect);
                     if automation {
                         item.tag = Some(if aria.multiline { "textarea" } else { "input" });
                         item.secure = secure;
@@ -309,7 +315,7 @@ impl RuntimeCore {
                 && (in_control || (!keep_pres_group && !keep_pres_live_box && !keep_pres_live_text))
             {
                 if !in_control && let Some(ti) = test_id {
-                    let mut item = A11yItem::new("group", &n.path, rect);
+                    let mut item = self.base_item("group", i, rect);
                     item.tag = Some("div");
                     item.busy = busy;
                     item.test_id = Some(ti);
@@ -335,7 +341,7 @@ impl RuntimeCore {
                 && self.host.page.is_none()
                 && n.scroll.is_some();
             if !in_control && (container_tag.is_some() || app_scroll) {
-                let mut item = A11yItem::new("group", &n.path, rect);
+                let mut item = self.base_item("group", i, rect);
                 item.tag = Some(container_tag.unwrap_or("div"));
                 item.role = roles::container_aria(n.role).or(labelled_group.then_some("group"));
                 item.live = live;
@@ -372,19 +378,9 @@ impl RuntimeCore {
                 continue;
             }
             if !presentational && let Some(href) = raw_href.and_then(|u| crate::open_url::check_href(u).ok()) {
-                let desc = self.descendant_label_with_mask(i, end, modal_mask.as_ref());
-                let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
-                if (named.is_some() || test_id.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
-                    let label = named.unwrap_or_default();
-                    let mut item = A11yItem::new("link", &n.path, rect);
-                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
-                    item.text = label;
-                    item.href = Some(href);
-                    item.id = anchor_id(n.key.as_deref());
-                    item.disabled = n.a11y.disabled;
-                    item.busy = busy;
-                    item.aria = self.mirror_aria(i);
-                    item.test_id = test_id;
+                // The link's whole subtree is its words: nothing inside mirrors on its own.
+                let cx = NodeItemCtx { i, end, rect, busy, test_id: test_id.as_deref(), mask: modal_mask.as_ref() };
+                if let Some(item) = self.link_item(cx, href) {
                     push(&mut out, item);
                 }
                 i = end;
@@ -392,7 +388,7 @@ impl RuntimeCore {
                 continue;
             }
             if !in_control && matches!(n.role, "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
-                let mut item = A11yItem::new("image", &n.path, rect);
+                let mut item = self.base_item("image", i, rect);
                 item.description = self.mirror_description(i, Some(&label), help_as_name);
                 item.text = label;
                 item.busy = busy;
@@ -407,7 +403,7 @@ impl RuntimeCore {
                 let (named, help_as_name) = self.mirror_name_with_help(i, None);
                 if named.is_some() || test_id.is_some() {
                     let label = named.unwrap_or_default();
-                    let mut item = A11yItem::new("progressbar", &n.path, rect);
+                    let mut item = self.base_item("progressbar", i, rect);
                     item.role = Some("progressbar");
                     item.live = live;
                     item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
@@ -424,82 +420,18 @@ impl RuntimeCore {
                     continue;
                 }
             }
-            let control_role = roles::web_control_role(n.role);
-            let delegated_control = control_role.is_some()
-                && !n.a11y.disabled
-                && self.a11y_role(i).is_some_and(roles::composite_item)
-                && self.a11y_action_ancestor(i).is_some();
-            let range_or_combo = matches!(control_role, Some("combobox" | "slider" | "spinbutton" | "scrollbar"));
-            let stateful_control = control_role.is_some()
-                && (n.a11y.disabled
-                    || self.takes_focus(n)
-                    || n.a11y.checked.is_some()
-                    || n.focus.selected
-                    || n.a11y.expanded.is_some());
-            let button_like = raw_href.is_none()
-                && n.handlers.on_a11y_action.is_none()
-                && (n.role == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
-                && !matches!(n.window_drag, crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_));
-            // Only collapse a pressable container into one button when it doesn't wrap an entire
-            // multi-block section with independent buttons inside, unless it has an explicit
-            // control role (such as a closable tab or treeitem with row actions, whose child
-            // controls mirror as siblings).
-            let nested_press = (i + 1..end).any(|j| {
-                let nj = &self.tree.nodes[j];
-                !matches!(nj.role, "none" | "presentation")
-                    && (nj.handlers.on_press.is_some()
-                        || nj.role == "button"
-                        || roles::web_control_role(nj.role).is_some())
-            });
-            if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
-                let desc = self.descendant_label_with_mask(i, end, modal_mask.as_ref());
-                let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
-                let label = named.unwrap_or_default();
-                let value = self.mirror_value(i).unwrap_or_default().to_owned();
-                let is_range = matches!(control_role, Some("slider" | "spinbutton" | "scrollbar"));
-                let range = is_range.then(|| finite_range(n)).flatten();
-                if !label.is_empty() || !value.is_empty() || (control_role == Some("scrollbar") && range.is_some()) || test_id.is_some() {
-                    let mut item = A11yItem::new("button", &n.path, rect);
-                    item.level = n.a11y.level;
-                    item.expanded = n.a11y.expanded;
-                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
-                    item.text = label;
-                    item.disabled = n.a11y.disabled;
-                    item.busy = busy;
-                    if is_range {
-                        item.range = range;
-                        item.value_text = value;
-                    } else {
-                        item.value = value;
-                    }
-                    item.aria = self.mirror_aria(i);
-                    item.test_id = test_id;
-                    if let Some(role) = control_role {
-                        item.role = Some(role);
-                        if self.a11y_role(i).is_some_and(roles::selectable_item) { item.selected = Some(n.focus.selected); }
-                        item.set = self.mirror_set_pos(i);
-                    }
-                    let checked = n.a11y.checked
-                        .or_else(|| (n.role == "radio").then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
-                    if let Some(c) = checked {
-                        match checked_attr(item.role) {
-                            Some(CheckedAttr::Pressed) => item.pressed = Some(checked_str(c)),
-                            Some(CheckedAttr::Checked) => item.checked = Some(checked_str(c)),
-                            Some(CheckedAttr::Selected) => item.selected = Some(c == crate::el::Checked::True),
-                            None => {}
-                        }
-                    }
-                    push(&mut out, item);
-                    self.push_web_custom_actions(i, rect, parent, node_flow, item_dir, &mut out, &mut item_flows);
-                    if nested_press {
-                        control_end = control_end.max(end);
-                        i += 1;
-                    } else {
-                        i = end;
-                    }
-                    last_flow_parent = None;
-                    continue;
+            let cx = NodeItemCtx { i, end, rect, busy, test_id: test_id.as_deref(), mask: modal_mask.as_ref() };
+            if !presentational && let Some((item, nested_press)) = self.control_item(cx) {
+                push(&mut out, item);
+                self.push_web_custom_actions(i, rect, parent, node_flow, item_dir, &mut out, &mut item_flows);
+                if nested_press {
+                    control_end = control_end.max(end);
+                    i += 1;
+                } else {
+                    i = end;
                 }
+                last_flow_parent = None;
+                continue;
             }
             let is_live_text = live_role.is_some() || live.is_some();
             if !in_control && let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
@@ -576,7 +508,7 @@ impl RuntimeCore {
                     } else {
                         (String::new(), runs)
                     };
-                    let mut item = A11yItem::new(if is_heading { "heading" } else { "text" }, &n.path, rect);
+                    let mut item = self.base_item(if is_heading { "heading" } else { "text" }, i, rect);
                     item.font_size = round1(spec.style.size * zoom);
                     item.level = is_heading.then(|| n.a11y.level.unwrap_or(2).clamp(1, 6));
                     item.role = if is_heading { None } else { live_role.or(text_aria) };
@@ -621,7 +553,7 @@ impl RuntimeCore {
                     continue;
                 }
             } else if !in_control && n.role == "heading" && let (Some(lbl), _) = self.mirror_name_with_help(i, None) {
-                let mut item = A11yItem::new("heading", &n.path, rect);
+                let mut item = self.base_item("heading", i, rect);
                 item.font_size = round1(16.0 * zoom);
                 item.level = Some(n.a11y.level.unwrap_or(2).clamp(1, 6));
                 item.live = live;
@@ -640,7 +572,7 @@ impl RuntimeCore {
             // role-less `<div>` holding its mirrored children so `getByTestId` resolves it
             // without altering the accessibility tree.
             if !in_control && let Some(ti) = test_id {
-                let mut item = A11yItem::new("group", &n.path, rect);
+                let mut item = self.base_item("group", i, rect);
                 item.tag = Some("div");
                 item.busy = busy;
                 item.test_id = Some(ti);
@@ -652,6 +584,97 @@ impl RuntimeCore {
             i += 1;
         }
         out
+    }
+
+    /// The item every mirrored node starts from: its kind, path and drawn rect.
+    fn base_item(&self, kind: &'static str, i: usize, rect: [f32; 4]) -> A11yItem { A11yItem::new(kind, &self.tree.nodes[i].path, rect) }
+
+    /// The mirror's `link` item for node `cx.i`, named by its descendant words, or `None`
+    /// without a name or a drawn box.
+    fn link_item(&self, cx: NodeItemCtx<'_>, href: String) -> Option<A11yItem> {
+        let NodeItemCtx { i, end, rect, busy, test_id, mask } = cx;
+        let n = &self.tree.nodes[i];
+        if rect[2] <= 0.0 || rect[3] <= 0.0 { return None; }
+        let desc = self.descendant_label_with_mask(i, end, mask);
+        let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
+        if named.is_none() && test_id.is_none() { return None; }
+        let label = named.unwrap_or_default();
+        let mut item = self.base_item("link", i, rect);
+        item.busy = busy;
+        item.test_id = test_id.map(str::to_owned);
+        item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
+        item.text = label;
+        item.href = Some(href);
+        item.id = anchor_id(n.key.as_deref());
+        item.disabled = n.a11y.disabled;
+        item.aria = self.mirror_aria(i);
+        Some(item)
+    }
+
+    /// The mirror's control item (a button, or an explicit role such as a slider or tab) for
+    /// node `cx.i`, with whether independent controls in its subtree keep it open for them too.
+    fn control_item(&self, cx: NodeItemCtx<'_>) -> Option<(A11yItem, bool)> {
+        let NodeItemCtx { i, end, rect, busy, test_id, mask } = cx;
+        let n = &self.tree.nodes[i];
+        if rect[2] <= 0.0 || rect[3] <= 0.0 { return None; }
+        let raw_href = n.a11y.more.as_ref().and_then(|m| m.href.as_deref());
+        let control_role = roles::web_control_role(n.role);
+        let delegated_control = control_role.is_some() && !n.a11y.disabled
+            && self.a11y_role(i).is_some_and(roles::composite_item) && self.a11y_action_ancestor(i).is_some();
+        let range_or_combo = matches!(control_role, Some("combobox" | "slider" | "spinbutton" | "scrollbar"));
+        let stateful_control = control_role.is_some()
+            && (n.a11y.disabled || self.takes_focus(n) || n.a11y.checked.is_some() || n.focus.selected || n.a11y.expanded.is_some());
+        let button_like = raw_href.is_none() && n.handlers.on_a11y_action.is_none()
+            && (n.role == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
+            && !matches!(n.window_drag, crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_));
+        if !button_like { return None; }
+        // Only collapse a pressable container into one button when it doesn't wrap an entire
+        // multi-block section with independent buttons inside, unless it has an explicit
+        // control role (such as a closable tab or treeitem with row actions, whose child
+        // controls mirror as siblings).
+        let nested_press = (i + 1..end).any(|j| {
+            let nj = &self.tree.nodes[j];
+            !matches!(nj.role, "none" | "presentation")
+                && (nj.handlers.on_press.is_some() || nj.role == "button" || roles::web_control_role(nj.role).is_some())
+        });
+        if nested_press && control_role.is_none() { return None; }
+        let desc = self.descendant_label_with_mask(i, end, mask);
+        let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
+        let label = named.unwrap_or_default();
+        let value = self.mirror_value(i).unwrap_or_default().to_owned();
+        let is_range = matches!(control_role, Some("slider" | "spinbutton" | "scrollbar"));
+        let range = is_range.then(|| finite_range(n)).flatten();
+        if label.is_empty() && value.is_empty() && !(control_role == Some("scrollbar") && range.is_some()) && test_id.is_none() { return None; }
+        let mut item = self.base_item("button", i, rect);
+        item.level = n.a11y.level;
+        item.expanded = n.a11y.expanded;
+        item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
+        item.text = label;
+        item.disabled = n.a11y.disabled;
+        item.busy = busy;
+        if is_range {
+            item.range = range;
+            item.value_text = value;
+        } else {
+            item.value = value;
+        }
+        item.aria = self.mirror_aria(i);
+        item.test_id = test_id.map(str::to_owned);
+        if let Some(role) = control_role {
+            item.role = Some(role);
+            if self.a11y_role(i).is_some_and(roles::selectable_item) { item.selected = Some(n.focus.selected); }
+            item.set = self.mirror_set_pos(i);
+        }
+        let checked = n.a11y.checked.or_else(|| (n.role == "radio").then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
+        if let Some(c) = checked {
+            match checked_attr(item.role) {
+                Some(CheckedAttr::Pressed) => item.pressed = Some(checked_str(c)),
+                Some(CheckedAttr::Checked) => item.checked = Some(checked_str(c)),
+                Some(CheckedAttr::Selected) => item.selected = Some(c == crate::el::Checked::True),
+                None => {}
+            }
+        }
+        Some((item, nested_press))
     }
 
     /// Node `i`'s name in the mirror, as the native tree names it: its label, else the words of

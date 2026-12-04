@@ -2,6 +2,17 @@
 //! fits its content asks for (`App::fit_content_height`), and the title (`Tx::set_title`).
 use super::*;
 
+/// Window requests latched for the host that are not properties: a one-shot urgent frame and a
+/// deferred redraw hold.
+#[derive(Default)]
+pub(in crate::runtime) struct WindowProps {
+    /// `Tx::request_urgent_frame` waiting for the host to arm one-shot macOS display-link
+    /// admission on the next drawn frame.
+    pub(crate) urgent_frame: bool,
+    /// `Tx::hold_frame` waiting for a native host to defer its next redraw while idle.
+    pub(crate) hold_frame: Option<std::time::Duration>,
+}
+
 /// Window/host boundary state owned by [`RuntimeCore`]: system settings, zoom, titlebar, window
 /// frame/title/fit/minimize requests, popups, file dialogs, open-URL requests, accessibility and
 /// web page bands.
@@ -115,11 +126,8 @@ pub(crate) struct HostState {
     /// A user-initiated close request (`Tx::request_user_close`) waiting for the host's
     /// `close_requested` gate.
     pub(crate) user_close_request: bool,
-    /// `Tx::request_urgent_frame` waiting for the host to arm one-shot macOS display-link
-    /// admission on the next drawn frame.
-    pub(crate) urgent_frame: bool,
-    /// `Tx::hold_frame` waiting for a native host to defer its next redraw while idle.
-    pub(crate) hold_frame: Option<std::time::Duration>,
+    /// One-shot urgent frame and deferred redraw hold requests latched for the host.
+    pub(in crate::runtime) window_props: WindowProps,
     /// A handler or `update` asked to minimize the window (`Tx::minimize`); the shell takes it,
     /// after a show the same turn asked for (`window::Minimize`).
     pub(crate) minimize: crate::window::Minimize,
@@ -138,21 +146,13 @@ pub(crate) struct HostState {
     pending_open_urls: Vec<crate::open_url::Link>,
     /// Pop-up menus asked for (`Tx::popup_menu`) and not yet answered, oldest first.
     pub(in crate::runtime) popups: popup_dispatch::Popups,
-    /// Opt-in (`App::in_window_popup_menus`) routing pop-up and field menus to `on_popup_menu` / `on_field_menu` on macOS and Windows too.
-    pub(in crate::runtime) in_window_popup_menus: bool,
     /// Lifecycle state of the in-window fallback pop-up menu delivered to `App::on_popup_menu`.
-    pub(in crate::runtime) popup_fallback: popup_fallback::PopupFallbackState,
-    /// Monotonic token tagging each opened fallback pop-up menu.
-    pub(in crate::runtime) popup_fallback_seq: u64,
+    pub(in crate::runtime) popup_fallback: popup_fallback::FallbackMenu,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
     #[cfg(test)]
     pub(crate) force_popup_menu_fallback: bool,
     /// Pending text-field menu delivered to `App::on_field_menu`, awaiting `Tx::resolve_field_menu`.
     pub(in crate::runtime) field_menu_fallback: Option<Box<crate::runtime::field_menu::PendingFieldMenu>>,
-    /// Monotonic token tagging each opened fallback field menu so a deferred pick never matches a newer menu.
-    pub(in crate::runtime) field_menu_seq: u64,
-    /// `Tx::resolve_field_menu(Some(id))` deferred until after the frame's commit unmounts a closing modal.
-    pub(in crate::runtime) deferred_field_menu_pick: Option<(u64, String)>,
     /// Test-only seam forcing `App::on_field_menu` even where `popup_menu_supported()` is true.
     #[cfg(test)]
     pub(crate) force_field_menu_fallback: bool,
@@ -189,12 +189,11 @@ pub(crate) struct HostState {
     pub(in crate::runtime) primary_pointer: cx::PrimaryPointer,
     /// Whether the last committed view read `Cx::touch_controls` or `Cx::hover_none`.
     pub(in crate::runtime) primary_pointer_read: bool,
-    /// Last sampled OS tablet/slate-mode posture, so focus changes on hybrid touchscreen laptops
-    /// preserve live touch vs. mouse mode unless the system posture itself transitioned.
-    #[cfg(target_os = "windows")]
-    pub(in crate::runtime) system_tablet_mode: Option<bool>,
-    #[cfg(target_os = "windows")]
-    pub(in crate::runtime) tablet_setting_gen: u64,
+    /// The OS settings sampled for this window (tablet/slate posture on Windows).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(in crate::runtime) system: system_settings::SystemSettings,
+    /// Menu routing and the fallback menus' tokens.
+    pub(in crate::runtime) menus: popup_fallback::Menus,
     /// Host-supplied safe-area insets `[top, right, bottom, left]` in logical points
     /// (`Runtime::set_safe_area`); `None` falls back to browser insets on wasm32 or `[0.0; 4]`.
     pub(in crate::runtime) safe_area: Option<[f32; 4]>,
@@ -271,8 +270,7 @@ impl HostState {
             fit: Default::default(),
             overlay_fit: None,
             user_close_request: false,
-            urgent_frame: false,
-            hold_frame: None,
+            window_props: Default::default(),
             minimize: Default::default(),
             url_requests: Vec::new(),
             path_requests: Vec::new(),
@@ -281,14 +279,10 @@ impl HostState {
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
             popups: Default::default(),
-            in_window_popup_menus: false,
             popup_fallback: Default::default(),
-            popup_fallback_seq: 0,
             #[cfg(test)]
             force_popup_menu_fallback: false,
             field_menu_fallback: None,
-            field_menu_seq: 0,
-            deferred_field_menu_pick: None,
             #[cfg(test)]
             force_field_menu_fallback: false,
             text_menus: false,
@@ -307,10 +301,8 @@ impl HostState {
             wm_state_read: false,
             primary_pointer: cx::PrimaryPointer::Hover,
             primary_pointer_read: false,
-            #[cfg(target_os = "windows")]
-            system_tablet_mode: None,
-            #[cfg(target_os = "windows")]
-            tablet_setting_gen: 0,
+            system: Default::default(),
+            menus: Default::default(),
             safe_area: None,
             keyboard_inset: 0.0,
             visual_viewport_y: None,
@@ -797,13 +789,13 @@ impl RuntimeCore {
     /// Takes a latched `Tx::request_urgent_frame` request for the host.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_urgent_frame(&mut self) -> bool {
-        std::mem::take(&mut self.host.urgent_frame)
+        std::mem::take(&mut self.host.window_props.urgent_frame)
     }
 
     /// Takes a latched `Tx::hold_frame` request for the host.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_hold_frame(&mut self) -> Option<std::time::Duration> {
-        self.host.hold_frame.take()
+        self.host.window_props.hold_frame.take()
     }
 
     /// Whether a user-initiated close request is pending for the host.

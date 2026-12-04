@@ -221,6 +221,36 @@ impl RuntimeCore {
         ActionResult { ran, shared: ran && !local_only }
     }
 
+    /// Runs the handler `pick` finds on the live node at `path`, through `call`, and says whether
+    /// one ran.
+    fn fire_handler<T>(
+        &mut self,
+        app: &mut dyn AppDriver,
+        one: &mut Tx,
+        path: &str,
+        pick: impl FnOnce(&Node) -> Option<T>,
+        call: impl FnOnce(T, &mut dyn AppDriver, &mut Tx),
+    ) -> bool {
+        let Some(f) = self.node(path).and_then(pick) else { return false };
+        call(f, app, one);
+        true
+    }
+
+    /// Runs the handler `pick` finds on the live node at `path`, through `call`, and says whether
+    /// one ran: `call`'s report is the result, so a handler that returns `false` (such as
+    /// `El::on_visible_rows`) skips the view commit the action would otherwise ask for.
+    fn fire_handler_if<T>(
+        &mut self,
+        app: &mut dyn AppDriver,
+        one: &mut Tx,
+        path: &str,
+        pick: impl FnOnce(&Node) -> Option<T>,
+        call: impl FnOnce(T, &mut dyn AppDriver, &mut Tx) -> bool,
+    ) -> bool {
+        let Some(f) = self.node(path).and_then(pick) else { return false };
+        call(f, app, one)
+    }
+
     fn dispatch_action_inner(&mut self, app: &mut dyn AppDriver, action: Action, one: &mut Tx) -> bool {
         let repeat = matches!(action, Action::DragRepeat(..));
         match action {
@@ -261,64 +291,23 @@ impl RuntimeCore {
                 f(app.states(), one);
                 true
             }
-            Action::ScrimWheelDismiss(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else { return false };
-                f(app.states(), one);
-                true
-            }
-            Action::PointerMove(path, point) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_pointer_move.clone()) else { return false };
-                f(app.states(), point, one);
-                true
-            }
+            Action::ScrimWheelDismiss(path) => self.fire_handler(app, one, &path, |n| n.handlers.on_press.clone(), |f, app, tx| { f(app.states(), tx); }),
+            Action::PointerMove(path, point) => self.fire_handler(app, one, &path, |n| n.handlers.on_pointer_move.clone(), |f, app, tx| { f(app.states(), point, tx); }),
             Action::PointerLockMotion(path, delta) => {
                 let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
                 let Some(f) = self.tree.nodes[i].handlers.pointer_lock.clone() else { return false };
                 f(app.states(), delta, one);
                 true
             }
-            Action::AtBottom(path, at) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_at_bottom.clone()) else { return false };
-                f(app.states(), at)
-            }
-            Action::GrowthSettled(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_growth_settled.clone()) else { return false };
-                f(app.states(), one);
-                true
-            }
-            Action::FarFromBottom(path, far) => {
-                let Some((_, _, f)) = self.node(&path).and_then(|n| n.handlers.on_far_from_bottom.clone()) else { return false };
-                f(app.states(), far)
-            }
-            Action::VisibleRows(path, range) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_visible_rows.clone()) else { return false };
-                f(app.states(), range)
-            }
-            Action::Layout(path, rect) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_layout.clone()) else { return false };
-                f(app.states(), rect, one);
-                true
-            }
-            Action::ScreenLayout(path, rect) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_screen_layout.clone()) else { return false };
-                f(app.states(), rect);
-                true
-            }
-            Action::DrawnLayout(path, rect, _) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drawn_layout.clone()) else { return false };
-                f(app.states(), rect, one);
-                true
-            }
-            Action::Visible(path, on) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_visible.clone()) else { return false };
-                f(app.states(), on, one);
-                true
-            }
-            Action::Hover(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover.clone()) else { return false };
-                f(app.states(), one);
-                true
-            }
+            Action::AtBottom(path, at) => self.fire_handler_if(app, one, &path, |n| n.handlers.on_at_bottom.clone(), |f, app, _| f(app.states(), at)),
+            Action::GrowthSettled(path) => self.fire_handler(app, one, &path, |n| n.handlers.on_growth_settled.clone(), |f, app, tx| { f(app.states(), tx); }),
+            Action::FarFromBottom(path, far) => self.fire_handler_if(app, one, &path, |n| n.handlers.on_far_from_bottom.clone(), |(_, _, f), app, _| f(app.states(), far)),
+            Action::VisibleRows(path, range) => self.fire_handler_if(app, one, &path, |n| n.handlers.on_visible_rows.clone(), |f, app, _| f(app.states(), range)),
+            Action::Layout(path, rect) => self.fire_handler(app, one, &path, |n| n.handlers.on_layout.clone(), |f, app, tx| { f(app.states(), rect, tx); }),
+            Action::ScreenLayout(path, rect) => self.fire_handler(app, one, &path, |n| n.handlers.on_screen_layout.clone(), |f, app, _| { f(app.states(), rect); }),
+            Action::DrawnLayout(path, rect, _) => self.fire_handler(app, one, &path, |n| n.handlers.on_drawn_layout.clone(), |f, app, tx| { f(app.states(), rect, tx); }),
+            Action::Visible(path, on) => self.fire_handler(app, one, &path, |n| n.handlers.on_visible.clone(), |f, app, tx| { f(app.states(), on, tx); }),
+            Action::Hover(path) => self.fire_handler(app, one, &path, |n| n.handlers.on_hover.clone(), |f, app, tx| { f(app.states(), tx); }),
             Action::HoverChange(path, inside) => {
                 let gone = self.pointer.take_hover_gone(&path);
                 // A leave still reaches an element on its way out.
@@ -333,38 +322,7 @@ impl RuntimeCore {
                 if let Some(cold) = one.cold.as_deref_mut() { cold.select_from_change = cold.select.is_some(); }
                 true
             }
-            Action::Press(path, button, touch, point) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else { return false };
-                log_event!(self, "press {path}");
-                one.button = button;
-                one.touch_tap = touch;
-                one.press_point = point;
-                f(app.states(), one);
-                true
-            }
-            Action::DoublePress(path, point) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_double_press.clone()) else { return false };
-                log_event!(self, "double press {path}");
-                one.press_point = point;
-                f(app.states(), one);
-                true
-            }
-            Action::MiddlePress(path, point) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_middle_press.clone()) else { return false };
-                log_event!(self, "middle press {path}");
-                one.button = crate::PointerButton::Middle;
-                one.press_point = point;
-                f(app.states(), one);
-                true
-            }
-            Action::AnyPress(path, button, point) => {
-                let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i)) else { return false };
-                let Some(f) = self.tree.nodes[i].handlers.on_any_press.clone() else { return false };
-                log_event!(self, "any press {path}");
-                one.button = button;
-                f(app.states(), button, point, one);
-                true
-            }
+            action @ (Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::AnyPress(..)) => self.dispatch_press(app, action, one),
             Action::Link(path, k, button) => {
                 one.button = button;
                 self.press_link(app, &path, k, one)
@@ -429,16 +387,10 @@ impl RuntimeCore {
                 }
                 true
             }
-            Action::DragStart(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_start.clone()) else { return false };
-                f(app.states(), one);
-                true
-            }
+            Action::DragStart(path) => self.fire_handler(app, one, &path, |n| n.handlers.on_drag_start.clone(), |f, app, tx| { f(app.states(), tx); }),
             Action::DragEnd(path, outcome) => {
                 log_event!(self, "drag-end {outcome:?} {path}");
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()) else { return false };
-                f(app.states(), outcome, one);
-                true
+                self.fire_handler(app, one, &path, |n| n.handlers.on_drag_end.clone(), |f, app, tx| { f(app.states(), outcome, tx); })
             }
             Action::Files(event) => self.run_files(app, event, one),
             Action::AppDrag(event) => self.run_app_drag(app, event, one),
@@ -460,6 +412,74 @@ impl RuntimeCore {
             Action::FinishIme { reset_ime } => self.finish_ime(app, one, reset_ime),
             Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
             Action::KeyboardClosed(target) => self.run_keyboard_closed(app, target, one),
+            action @ (Action::Paste(..)
+                | Action::ClipboardRead(..)
+                | Action::PrimarySelectionRead(..)
+                | Action::ClipboardFormats(..)
+                | Action::ClipboardFormatRead(..)
+                | Action::CopyImageDone(..)
+                | Action::UrlOpened(..)) => self.dispatch_async(app, action, one),
+            Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
+            Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
+            Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
+            Action::AfterPresented(id, outcome) => self.run_after_presented(app, id, outcome, one),
+            Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
+            Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
+            Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
+            Action::Blur => {
+                if self.kbd.focus.path().is_none() { return false; }
+                self.set_focus(app, None, self.kbd.focus.keyboard());
+                one.local_only = true;
+                true
+            }
+            Action::A11y(path, act) => self.run_a11y(app, path, act, one),
+        }
+    }
+
+    /// Presses on a node's own handlers: the pointer's press, double press, middle press and any
+    /// press, each handed the `Tx` facts its handler reads.
+    fn dispatch_press(&mut self, app: &mut dyn AppDriver, action: Action, one: &mut Tx) -> bool {
+        match action {
+            Action::Press(path, button, touch, point) => {
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else { return false };
+                log_event!(self, "press {path}");
+                one.button = button;
+                one.touch_tap = touch;
+                one.press_point = point;
+                f(app.states(), one);
+                true
+            }
+            Action::DoublePress(path, point) => {
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_double_press.clone()) else { return false };
+                log_event!(self, "double press {path}");
+                one.press_point = point;
+                f(app.states(), one);
+                true
+            }
+            Action::MiddlePress(path, point) => {
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_middle_press.clone()) else { return false };
+                log_event!(self, "middle press {path}");
+                one.button = crate::PointerButton::Middle;
+                one.press_point = point;
+                f(app.states(), one);
+                true
+            }
+            Action::AnyPress(path, button, point) => {
+                let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i)) else { return false };
+                let Some(f) = self.tree.nodes[i].handlers.on_any_press.clone() else { return false };
+                log_event!(self, "any press {path}");
+                one.button = button;
+                f(app.states(), button, point, one);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clipboard and async answers the host delivers as actions: pastes, clipboard reads, image
+    /// copies and opened URLs, each answered by the callback that asked for it.
+    fn dispatch_async(&mut self, app: &mut dyn AppDriver, action: Action, one: &mut Tx) -> bool {
+        match action {
             Action::Paste(mut content, target) => {
                 if target.is_some_and(|target| target != self.paste_target()) { return false; }
                 let hook = self.focused_input().and_then(|i| i.paste.clone());
@@ -515,32 +535,16 @@ impl RuntimeCore {
                 f(app.states(), data, one);
                 true
             }
-            Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
-            Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
             Action::CopyImageDone(id, result) => {
-                if let Some(f) = self.edit.take_copy_image_callback(id) {
-                    f(app.states(), result, one);
-                    true
-                } else {
-                    false
-                }
+                let Some(f) = self.edit.take_copy_image_callback(id) else { return false };
+                f(app.states(), result, one);
+                true
             }
             Action::UrlOpened(f, result) => {
                 f(app.states(), result, one);
                 true
             }
-            Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
-            Action::AfterPresented(id, outcome) => self.run_after_presented(app, id, outcome, one),
-            Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
-            Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
-            Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
-            Action::Blur => {
-                if self.kbd.focus.path().is_none() { return false; }
-                self.set_focus(app, None, self.kbd.focus.keyboard());
-                one.local_only = true;
-                true
-            }
-            Action::A11y(path, act) => self.run_a11y(app, path, act, one),
+            _ => false,
         }
     }
 

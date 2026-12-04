@@ -95,40 +95,10 @@ impl RuntimeCore {
         }
     }
 
-    /// [`Self::latch_requests`] once the pick callbacks have run.
-    fn latch_after_picks(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
-        if let Some(picked) = tx.take_cold(|cold| &mut cold.field_menu_resolution) {
-            self.latch_field_menu_resolution(app, picked, tx);
-        }
-        if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
-            self.latch_popup_menu_resolution(app, picked, tx);
-        }
-        self.latch_drop_finishes(tx);
-        self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
-        self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
-        self.host.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);
-        if let Some(max) = tx.take_cold(|cold| &mut cold.hold_frame) {
-            self.host.hold_frame = crate::window::frame_hold::merge_hold_duration(self.host.hold_frame, max);
-        }
-        if tx.take_cold(|cold| &mut cold.minimize_order).is_some() { self.minimize_step(crate::window::MinimizeEvent::Asked); }
-        self.host.titlebar.toggle_maximized |= tx.take_cold(|cold| &mut cold.toggle_maximized);
-        if let Some(req) = tx.take_cold(|cold| &mut cold.full_screen) { self.host.titlebar.full_screen = Some(req); }
-        for ev in tx.take_cold(|cold| &mut cold.keys) { self.key(ev); }
-        self.latch_playground(app, tx);
-        for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
-        let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
-        if !open_urls.is_empty() { self.open_urls(open_urls); }
-        let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
-        if !open_paths.is_empty() { self.open_paths(open_paths); }
-        let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
-        if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
-        let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
-        if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
-        if tx.take_cold(|cold| &mut cold.clear_secret) {
-            if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
-            self.edit.clear_secret_request = true;
-            self.edit.pill_copy = None;
-        }
+    /// Latches copy, paste, primary-selection and clipboard read requests for the shell,
+    /// applying clipboard requests to a memory clipboard at once. A secret clear drops an
+    /// earlier secret copy not yet written.
+    pub(in crate::runtime) fn latch_clipboard_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         for superseded in tx.take_cold(|cold| &mut cold.superseded_copy_images).into_iter().filter_map(|cb| cb.take()) {
             self.edit.next_clipboard_read += 1;
             let id = self.edit.next_clipboard_read;
@@ -220,6 +190,43 @@ impl RuntimeCore {
                 }
             }
         }
+    }
+
+    /// [`Self::latch_requests`] once the pick callbacks have run.
+    fn latch_after_picks(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+        if let Some(picked) = tx.take_cold(|cold| &mut cold.field_menu_resolution) {
+            self.latch_field_menu_resolution(app, picked, tx);
+        }
+        if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
+            self.latch_popup_menu_resolution(app, picked, tx);
+        }
+        self.latch_drop_finishes(tx);
+        self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
+        self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
+        self.host.window_props.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);
+        if let Some(max) = tx.take_cold(|cold| &mut cold.hold_frame) {
+            self.host.window_props.hold_frame = crate::window::frame_hold::merge_hold_duration(self.host.window_props.hold_frame, max);
+        }
+        if tx.take_cold(|cold| &mut cold.minimize_order).is_some() { self.minimize_step(crate::window::MinimizeEvent::Asked); }
+        self.host.titlebar.toggle_maximized |= tx.take_cold(|cold| &mut cold.toggle_maximized);
+        if let Some(req) = tx.take_cold(|cold| &mut cold.full_screen) { self.host.titlebar.full_screen = Some(req); }
+        for ev in tx.take_cold(|cold| &mut cold.keys) { self.key(ev); }
+        self.latch_playground(app, tx);
+        for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
+        let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
+        if !open_urls.is_empty() { self.open_urls(open_urls); }
+        let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
+        if !open_paths.is_empty() { self.open_paths(open_paths); }
+        let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
+        if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
+        let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
+        if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
+        if tx.take_cold(|cold| &mut cold.clear_secret) {
+            if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
+            self.edit.clear_secret_request = true;
+            self.edit.pill_copy = None;
+        }
+        self.latch_clipboard_reads(app, tx);
         self.latch_popups(app, tx);
         for request in tx.take_cold(|cold| &mut cold.file_dialogs).into_iter().filter_map(|call| call.take()) {
             self.request_file_dialog(request);

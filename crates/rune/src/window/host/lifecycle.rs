@@ -312,16 +312,20 @@ impl Host {
         .can_hold()
     }
 
-    /// Re-verifies after `Host::shell` that the window is still shown, drawable, and not resizing.
+    /// Re-verifies after `Host::shell` that the window is still shown, drawable, and not resizing,
+    /// by the same [`HoldFacts::can_hold`] rule `can_hold_frame` uses (already settled idle here).
     pub(in crate::window) fn post_shell_can_hold(&self, now: crate::time::Instant) -> bool {
         let Some(w) = self.shown_win() else { return false };
-        !self.life.covered()
-            && !w.minimized()
-            && !w.backing_off(now)
-            && !w.waits_for_slot()
-            && !w.paced()
-            && !FrameMove::moving(&self.frame_move)
-            && self.app.rt().host.window_frame.is_none()
+        HoldFacts {
+            drawable: !self.life.covered() && !w.minimized(),
+            waiting: w.backing_off(now) || w.waits_for_slot(),
+            paced: w.paced(),
+            animating: FrameMove::moving(&self.frame_move),
+            window_frame_pending: self.app.rt().host.window_frame.is_some(),
+            idle: true,
+            already_holding: false,
+        }
+        .can_hold()
     }
 
     /// Steps `frame_hold` for a completed off-draw dispatch, either arming a deferred redraw hold
@@ -658,7 +662,8 @@ impl Host {
                 if !self.gpu_loss_failed() {
                     self.shared.set_window_error(Some(error.clone()));
                 }
-                if self.life.fail_create(self.keep_running, self.shown) {
+                let created = self.life.has_created();
+                if self.life.fail_create(self.keep_running, created || self.shown) {
                     self.startup_error = Some(format!("could not create the window {key}: {error}"));
                 } else {
                     eprintln!("rune: could not create the window {key}: {error}");

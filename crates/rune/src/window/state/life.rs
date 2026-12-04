@@ -37,6 +37,12 @@ impl Life {
 
     pub(crate) fn finished(self) -> bool { self == Life::Finished }
 
+    /// Whether a window has ever been created: it is on screen or was hidden after showing. A
+    /// failed creation (`fail_create` finishes it), a deferred one and a windowless run stay
+    /// [`Life::Unopened`].
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn has_created(self) -> bool { matches!(self, Life::Shown { .. } | Life::Hidden { .. }) }
+
     /// When it last hid, for reopening.
     pub(crate) fn hidden_at(self) -> Option<u64> {
         match self {
@@ -93,6 +99,26 @@ impl Life {
             Life::Unopened => exists && !keep_running,
             Life::Finished => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod has_created_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_window_that_ever_showed_has_been_created() {
+        assert!(!Life::Unopened.has_created());
+        assert!(!Life::default().has_created());
+        assert!(Life::Shown { sight: Sight::Seen }.has_created());
+        assert!(Life::Hidden { at: 3 }.has_created());
+        // A creation that failed finishes the window: it never showed.
+        assert!(!Life::Finished.has_created());
+        let mut life = Life::default();
+        life.show();
+        assert!(life.has_created());
+        life.hide(|| 7);
+        assert!(life.has_created());
     }
 }
 

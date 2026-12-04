@@ -27,8 +27,7 @@ impl RuntimeCore {
     /// Whether the focused element (including a scrolled-out virtual input) is `layer` or inside it.
     pub(in crate::runtime) fn focus_inside_layer(&self, layer: usize) -> bool {
         let Some(p) = self.kbd.focus.path() else { return false };
-        let root = self.tree.nodes[layer].path.as_str();
-        p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
+        path_inside_str(self.tree.nodes[layer].path.as_str(), p)
     }
 
     /// Runs `layer`'s `El::key_layer` handler, returning whether it consumed `ev`.
@@ -145,12 +144,7 @@ impl RuntimeCore {
             if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() {
                 if tx.key_repeat { tx.local_only = true; return true; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
-                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
-                    f(app.states(), tx);
-                    if self.is_node_local_only(i) { tx.local_only = true; }
-                } else {
-                    tx.local_only = true;
-                }
+                self.press_and_mark_local(app, i, tx);
                 return true;
             }
             return false;
@@ -306,11 +300,9 @@ impl RuntimeCore {
                     let path = n.path.clone();
                     self.set_focus(app, Some(path.clone()), true);
                     tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-                    if let Some(f) = action {
-                        f(app.states(), tx);
-                        if self.is_node_local_only(target) { tx.local_only = true; }
-                    } else {
-                        tx.local_only = true;
+                    match action {
+                        Some(f) => { f(app.states(), tx); if self.is_node_local_only(target) { tx.local_only = true; } },
+                        None => tx.local_only = true,
                     }
                     return true;
                 }
@@ -318,12 +310,7 @@ impl RuntimeCore {
         } else if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
             if repeat { tx.local_only = true; return true; }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
-                f(app.states(), tx);
-                if self.is_node_local_only(i) { tx.local_only = true; }
-            } else {
-                tx.local_only = true;
-            }
+            self.press_and_mark_local(app, i, tx);
             return true;
         }
         if self.tree.nodes[i].input.is_none()
@@ -345,15 +332,20 @@ impl RuntimeCore {
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return true;
             }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
-                f(app.states(), tx);
-                if self.is_node_local_only(i) { tx.local_only = true; }
-            } else {
-                tx.local_only = true;
-            }
+            self.press_and_mark_local(app, i, tx);
             return true;
         }
         false
+    }
+
+    /// Presses node `i`'s control, marking the transaction local when the control is.
+    fn press_and_mark_local(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) {
+        if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+            f(app.states(), tx);
+            if self.is_node_local_only(i) { tx.local_only = true; }
+        } else {
+            tx.local_only = true;
+        }
     }
 
     /// The item Page Down (or Up) moves to from `items[pos]`: the farthest one still inside a

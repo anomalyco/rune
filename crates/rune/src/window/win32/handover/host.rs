@@ -6,6 +6,74 @@ use super::*;
 #[cfg(target_os = "windows")]
 use super::thread::{FIRST_GPU, count_drift, lower_priority, prepare, raise_priority};
 
+/// A handing-over window's phase, as `Host::watch_handover` reads it: waiting for the frame both
+/// renderers draw, paused for input the CPU draws meanwhile, or waiting for the submitted frame
+/// to finish. It borrows the mode's fields, so a turn applies the step's result to them.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+enum HandingPhase<'a> {
+    /// Waiting for a frame both renderers draw.
+    Waiting { since: &'a Instant, nudged: &'a Option<Instant> },
+    /// Input came while handing over: the CPU draws it and the hand-over waits for a frame at rest.
+    Paused { since: &'a Instant, nudged: &'a Option<Instant> },
+    /// The frame both renderers drew was submitted; nothing draws until the GPU finishes it.
+    Submitted { done: &'a Option<(Arc<AtomicBool>, Instant)>, at: Instant },
+}
+
+/// What a turn does for a hand-over, from [`HandingPhase::step`].
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandingTurn {
+    /// Nothing yet.
+    Wait,
+    /// Ask for a frame, in sight or not.
+    Nudge,
+    /// A paused hand-over's input stopped: ask for the frame again.
+    Resume,
+    /// The submitted frame finished: commit the visual (`hand_over_if_done` does).
+    Draw,
+    /// No frame could be drawn by both renderers, or the submitted one didn't finish, in time.
+    Fail,
+}
+
+#[cfg(target_os = "windows")]
+impl<'a> HandingPhase<'a> {
+    /// The hand-over phase of `mode`, or `None` for any other mode.
+    fn of(mode: &'a SurfaceMode) -> Option<Self> {
+        let SurfaceMode::HandingOver { done, since, nudged, paused, .. } = mode else { return None };
+        if *paused { return Some(HandingPhase::Paused { since, nudged }); }
+        Some(match done {
+            Some((_, at)) => HandingPhase::Submitted { done, at: *at },
+            None => HandingPhase::Waiting { since, nudged },
+        })
+    }
+
+    /// Steps the phase at `now`: a waiting hand-over asks for its frame every `NUDGE_EVERY` and
+    /// fails after `FINISH_LIMIT`, a paused one asks for its frame on that same beat until its
+    /// input stops, then resumes `QUIET_WAIT` after it, never failing, and a submitted frame is
+    /// committed once it finishes or fails after `FINISH_LIMIT`.
+    fn step(&self, now: Instant, input_pending: bool) -> HandingTurn {
+        match *self {
+            HandingPhase::Waiting { since, nudged } => match waiting_turn(now, *since, *nudged, false, false) {
+                WaitingTurn::Fail => HandingTurn::Fail,
+                WaitingTurn::Nudge => HandingTurn::Nudge,
+                WaitingTurn::Resume | WaitingTurn::Wait => HandingTurn::Wait,
+            },
+            HandingPhase::Paused { since, nudged } => match waiting_turn(now, *since, *nudged, true, input_pending) {
+                WaitingTurn::Resume => HandingTurn::Resume,
+                // A nudge moves `nudged` and asks for a redraw, as it does while waiting: the
+                // paused hand-over's deadline is `nudged + NUDGE_EVERY` too.
+                WaitingTurn::Nudge => HandingTurn::Nudge,
+                WaitingTurn::Fail | WaitingTurn::Wait => HandingTurn::Wait,
+            },
+            HandingPhase::Submitted { done, at } => {
+                if now < at + FINISH_LIMIT { return HandingTurn::Wait; }
+                if done.as_ref().is_some_and(|(done, _)| done.load(Ordering::Acquire)) { HandingTurn::Draw } else { HandingTurn::Fail }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl Host {
     /// The first idle turn after the window's first CPU frame: starts background GPU handover
@@ -445,6 +513,7 @@ impl Host {
         if self.poll_gpu_loss() { return; }
         let input_pending = self.app.rt().has_pending_input();
         let Some(w) = self.win.as_mut() else { return };
+        let handover_turn = HandingPhase::of(&w.native.mode).map(|phase| phase.step(now, input_pending));
         match &mut w.native.mode {
             SurfaceMode::Cpu { job: GpuJob::Building { thread, since, raised, ready, .. }, .. } => {
                 if ready.is_some_and(|at| now >= at + QUIET_WAIT) { return self.gpu_ready(); }
@@ -455,32 +524,41 @@ impl Host {
                 }
                 if now >= *since + BUILD_SLOW { crate::marks::mark("gpu.window.slow"); }
             }
-            SurfaceMode::HandingOver { done: None, since, nudged, tries, paused, .. } => match waiting_turn(now, *since, *nudged, *paused, input_pending) {
-                WaitingTurn::Fail => {
-                    let tries = *tries;
-                    self.fail_gpu(format!("no frame could be drawn by both renderers in {} s", FINISH_LIMIT.as_secs()), tries);
-                }
-                WaitingTurn::Resume => {
-                    (*paused, *since, *nudged) = (false, now, Some(now));
-                    w.request_redraw();
-                }
-                WaitingTurn::Nudge => {
-                    *nudged = Some(now);
-                    crate::marks::mark("gpu.window.nudged");
-                    w.request_redraw();
-                }
-                WaitingTurn::Wait => {}
-            },
-            SurfaceMode::HandingOver { done: Some((_, at)), tries, .. } => {
-                if now < *at + FINISH_LIMIT { return; }
+            SurfaceMode::HandingOver { done, since, nudged, tries, paused, .. } => {
                 let tries = *tries;
-                self.fail_gpu(format!("the GPU didn't finish the hand-over frame in {} s", FINISH_LIMIT.as_secs()), tries);
+                match handover_turn {
+                    Some(HandingTurn::Fail) => {
+                        // A submitted frame waited out its own limit; one never submitted never
+                        // got both renderers to draw it.
+                        let why = if done.is_some() {
+                            format!("the GPU didn't finish the hand-over frame in {} s", FINISH_LIMIT.as_secs())
+                        } else {
+                            format!("no frame could be drawn by both renderers in {} s", FINISH_LIMIT.as_secs())
+                        };
+                        self.fail_gpu(why, tries);
+                    }
+                    Some(HandingTurn::Resume) => {
+                        (*paused, *since, *nudged) = (false, now, Some(now));
+                        w.request_redraw();
+                    }
+                    Some(HandingTurn::Nudge) => {
+                        *nudged = Some(now);
+                        crate::marks::mark("gpu.window.nudged");
+                        w.request_redraw();
+                    }
+                    Some(HandingTurn::Draw | HandingTurn::Wait) | None => {}
+                }
             }
             SurfaceMode::Cpu { job: GpuJob::Waiting { retry_at: Some(at), .. }, .. } => {
                 if now >= *at && w.first_frame.ready() { self.cpu_idle(); }
             }
             SurfaceMode::Cpu { job: GpuJob::Waiting { retry_at: None, .. } | GpuJob::SoftwareDeferred | GpuJob::Failed, .. }
             | SurfaceMode::Gpu | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => {}
+        }
+        if handover_turn == Some(HandingTurn::Draw) {
+            // The submitted hand-over frame finished: commit it this turn, rather than having
+            // `handover_deadline` wake the loop again on a deadline already past (a busy spin).
+            self.hand_over_if_done();
         }
     }
 }

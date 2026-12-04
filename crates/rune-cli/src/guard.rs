@@ -297,10 +297,18 @@ fn visit_safe_macro_args<V: for<'a> Visit<'a>>(visitor: &mut V, m: &syn::Macro) 
     false
 }
 
+/// A const item's name, whether its value's literals may be scrubbed, and the identifiers its
+/// value mentions (which it pins when it may not be scrubbed).
+struct ConstParts {
+    name: String,
+    scrub: bool,
+    idents: HashSet<String>,
+}
+
 #[derive(Default)]
 struct BodyPinned {
     pinned: HashSet<String>,
-    local_consts: Vec<(String, bool, HashSet<String>)>,
+    local_consts: Vec<ConstParts>,
 }
 
 impl<'ast> Visit<'ast> for BodyPinned {
@@ -312,7 +320,7 @@ impl<'ast> Visit<'ast> for BodyPinned {
             let mut init_idents = HashSet::new();
             collect_token_stream_idents(&c.expr, &mut init_idents);
             let mode = const_scrub_mode(&c.ident, &syn::Visibility::Inherited, &c.attrs, &c.generics, &c.ty, &c.expr, false, true);
-            self.local_consts.push((c.ident.to_string(), mode != ConstScrubMode::None, init_idents));
+            self.local_consts.push(ConstParts { name: c.ident.to_string(), scrub: mode != ConstScrubMode::None, idents: init_idents });
         } else {
             collect_token_stream_idents(item, &mut self.pinned);
         }
@@ -323,13 +331,13 @@ impl<'ast> Visit<'ast> for BodyPinned {
     }
 }
 
-fn propagate_pinned(pinned: &mut HashSet<String>, consts: &[(String, bool, HashSet<String>)]) {
+fn propagate_pinned(pinned: &mut HashSet<String>, consts: &[ConstParts]) {
     let mut changed = true;
     while changed {
         changed = false;
-        for (name, eligible, init_idents) in consts {
-            if !eligible || pinned.contains(name) {
-                for id in init_idents {
+        for parts in consts {
+            if !parts.scrub || pinned.contains(&parts.name) {
+                for id in &parts.idents {
                     if pinned.insert(id.clone()) { changed = true; }
                 }
             }
@@ -339,7 +347,7 @@ fn propagate_pinned(pinned: &mut HashSet<String>, consts: &[(String, bool, HashS
 
 struct FileAnalysis {
     pinned: HashSet<String>,
-    consts: Vec<(String, bool, HashSet<String>)>,
+    consts: Vec<ConstParts>,
     has_external_mod: bool,
 }
 
@@ -374,7 +382,7 @@ fn analyze_const(
     let mut init_idents = HashSet::new();
     collect_token_stream_idents(expr, &mut init_idents);
     let mode = const_scrub_mode(ident, vis, attrs, generics, ty, expr, has_external_mod, has_crate_context);
-    out.consts.push((ident.to_string(), mode != ConstScrubMode::None, init_idents));
+    out.consts.push(ConstParts { name: ident.to_string(), scrub: mode != ConstScrubMode::None, idents: init_idents });
 }
 
 fn analyze_items(items: &[syn::Item], has_external_mod: bool, has_crate_context: bool, out: &mut FileAnalysis) {

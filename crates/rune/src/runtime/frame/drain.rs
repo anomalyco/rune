@@ -106,37 +106,63 @@ pub(in crate::runtime) fn drain_turn<C>(
     }
 }
 
+/// Flags one frame pass accumulates while it runs queued actions and same-turn poll rounds:
+/// whether anything ran and how far it reached, the commit reason bits, and whether a handler
+/// (rather than a layout observer) ran.
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct FrameRun {
+    /// A handler, poll or layout pass ran and what it changed needs a commit.
+    pub(in crate::runtime) ran: bool,
+    /// What ran reaches shared state (another window or the web island).
+    pub(in crate::runtime) ran_shared: bool,
+    /// A layout observer's handler ran.
+    pub(in crate::runtime) ran_layout: bool,
+    /// `CommitWhy` bits gathered so far.
+    pub(in crate::runtime) why: u16,
+    /// A hover handler ran, so a press need not re-hover what it holds.
+    pub(in crate::runtime) pointer_hover: bool,
+    /// A handler that is not a layout observer ran (drives the live-only checks).
+    pub(in crate::runtime) handler_ran: bool,
+    /// A held drag was cancelled in this pass.
+    pub(in crate::runtime) drag_cancelled: bool,
+    /// Whether the frame's input queues held input when the pass began.
+    pub(in crate::runtime) frame_had_input: bool,
+    /// Debug builds: a handler that changed more than live values ran.
+    #[cfg(debug_assertions)]
+    pub(in crate::runtime) ran_other: bool,
+}
+
+impl FrameRun {
+    /// A pass starting from `why` (what the frame already knows it must commit).
+    #[cfg(test)]
+    pub(in crate::runtime) fn starting(why: u16) -> Self {
+        Self { why, ..Self::default() }
+    }
+}
+
 impl RuntimeCore {
     /// Runs a batch of queued actions inside `frame_step`, preserving split-commit routing
     /// boundaries and tracking whether any non-`live_only`, non-layout-observer handler ran.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_action_queue(
         &mut self,
         app: &mut dyn AppDriver,
         queue: ActionQueue,
         tx: &mut Tx,
-        ran: &mut bool,
-        ran_shared: &mut bool,
-        ran_layout: &mut bool,
-        why: &mut u16,
-        pointer_hover: &mut bool,
-        handler_ran: &mut bool,
-        drag_cancelled: &mut bool,
-        #[cfg(debug_assertions)] ran_other: &mut bool,
+        run: &mut FrameRun,
     ) {
         let mut iter = queue.into_iter();
         while let Some(Queued { action, at, input }) = iter.next() {
-            if *drag_cancelled {
+            if run.drag_cancelled {
                 match &action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
-                    Action::Drag(_, d, _) if d.phase == Phase::Down => *drag_cancelled = false,
+                    Action::Drag(_, d, _) if d.phase == Phase::Down => run.drag_cancelled = false,
                     _ => {}
                 }
             }
             if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. }) {
                 crate::marks::input_handled(true);
             }
-            *pointer_hover |= matches!(action, Action::Hover(_));
+            run.pointer_hover |= matches!(action, Action::Hover(_));
             // The user's own key or press takes over from a `Tx::focus_when_shown` still waiting.
             if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)) {
                 self.kbd.focus_owed = None;
@@ -157,14 +183,14 @@ impl RuntimeCore {
             }
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
-            let split = self.motion.motion_needs_cause() && *why & CommitWhy::POLL != 0 && (input || routed);
-            if split || (*ran || self.commit.dirty || !tx.reveals_asked().is_empty()) && routed {
+            let split = self.motion.motion_needs_cause() && run.why & CommitWhy::POLL != 0 && (input || routed);
+            if split || (run.ran || self.commit.dirty || !tx.reveals_asked().is_empty()) && routed {
                 if split {
                     let deferred = EndOfFrameRequests::take_from(tx);
                     self.latch_requests(app, tx);
                     deferred.restore_into(tx);
                 }
-                if *ran || self.commit.dirty {
+                if run.ran || self.commit.dirty {
                     let tracing = self.tracing();
                     self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
                     match self.commit.pending_settle() {
@@ -174,19 +200,19 @@ impl RuntimeCore {
                     }
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
-                    if *ran_other || self.commit.dirty || *ran_layout { self.frame.clear_live_check(); }
+                    if run.ran_other || self.commit.dirty || run.ran_layout { self.frame.clear_live_check(); }
                     self.capture_keeps(tx);
-                    tx.unprompted = self.motion.motion_needs_cause() && *why & CommitWhy::INPUT == 0 && !tx.asked_motion;
+                    tx.unprompted = self.motion.motion_needs_cause() && run.why & CommitWhy::INPUT == 0 && !tx.asked_motion;
                     if split && tx.unprompted { tx.commit = tx.commit.without_input(); }
-                    if routed { *why |= CommitWhy::ROUTE; }
-                    if self.commit.dirty { *why |= CommitWhy::DIRTY; }
-                    self.commit_for(app, tx, std::mem::take(why));
+                    if routed { run.why |= CommitWhy::ROUTE; }
+                    if self.commit.dirty { run.why |= CommitWhy::DIRTY; }
+                    self.commit_for(app, tx, std::mem::take(&mut run.why));
                     #[cfg(debug_assertions)]
-                    { let check = self.frame.take_live_check(); self.compare_live_check(check); *ran_other = false; }
+                    { let check = self.frame.take_live_check(); self.compare_live_check(check); run.ran_other = false; }
                     self.apply_keeps(app);
                     self.finish_deferred_field_menu(app, tx, None);
                     self.finish_deferred_popup_menu(app, tx, None);
-                    *ran = false;
+                    run.ran = false;
                 }
                 if split {
                     self.finish_scroll_requests(app, tx, false);
@@ -197,7 +223,7 @@ impl RuntimeCore {
                     tx.motion = None;
                     tx.color_motion = None;
                     tx.follow_edge = false;
-                    *ran_layout = false;
+                    run.ran_layout = false;
                 } else if !tx.reveals_asked().is_empty() {
                     self.drop_scroll_holds();
                     for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps()); }
@@ -209,7 +235,7 @@ impl RuntimeCore {
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
-                *ran_layout |= self.run_action(app, action, tx).ran;
+                run.ran_layout |= self.run_action(app, action, tx).ran;
             } else {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
@@ -223,13 +249,13 @@ impl RuntimeCore {
                 #[cfg(not(debug_assertions))]
                 let non_live = res.ran;
                 #[cfg(debug_assertions)]
-                { *ran_other |= non_live; }
+                { run.ran_other |= non_live; }
                 if !observer {
-                    *handler_ran |= non_live;
+                    run.handler_ran |= non_live;
                 }
-                *ran |= res.ran;
-                *ran_shared |= res.shared;
-                if res.ran { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
+                run.ran |= res.ran;
+                run.ran_shared |= res.shared;
+                if res.ran { run.why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
             }
             if self.commit.panic.caught_in_frame() {
                 break;
@@ -238,16 +264,8 @@ impl RuntimeCore {
             if self.commit.panic.caught_in_frame() {
                 break;
             }
-            *drag_cancelled |= self.flush_cancel_pointer(
-                app,
-                tx,
-                ran,
-                ran_shared,
-                why,
-                handler_ran,
-                #[cfg(debug_assertions)]
-                ran_other,
-            );
+            let cancelled = self.flush_cancel_pointer(app, tx, run);
+            run.drag_cancelled |= cancelled;
             if self.commit.panic.caught_in_frame() {
                 break;
             }
@@ -257,82 +275,53 @@ impl RuntimeCore {
     /// Runs bounded same-frame follow-up `poll <-> handlers` rounds through [`drain_turn`]
     /// (at most [`MAX_POLL_ROUNDS`]) before the main commit, preserving `CommitWhy::INPUT` and
     /// the frame's `polled_at()` clock.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_poll_follow_ups(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,
-        ran: &mut bool,
-        ran_shared: &mut bool,
-        ran_layout: &mut bool,
-        why: &mut u16,
-        pointer_hover: &mut bool,
-        handler_ran: &mut bool,
-        frame_had_input: &mut bool,
-        #[cfg(debug_assertions)] ran_other: &mut bool,
+        run: &mut FrameRun,
     ) {
         let poll_clock = self.polled_at();
         struct Ctx<'a> {
             rt: &'a mut RuntimeCore,
             app: &'a mut dyn AppDriver,
             tx: &'a mut Tx,
-            ran: &'a mut bool,
-            ran_shared: &'a mut bool,
-            ran_layout: &'a mut bool,
-            why: &'a mut u16,
-            pointer_hover: &'a mut bool,
-            handler_ran: &'a mut bool,
-            frame_had_input: &'a mut bool,
-            #[cfg(debug_assertions)]
-            ran_other: &'a mut bool,
+            run: &'a mut FrameRun,
         }
-        let mut ctx = Ctx {
-            rt: self,
-            app,
-            tx,
-            ran,
-            ran_shared,
-            ran_layout,
-            why,
-            pointer_hover,
-            handler_ran,
-            frame_had_input,
-            #[cfg(debug_assertions)]
-            ran_other,
-        };
+        let mut ctx = Ctx { rt: self, app, tx, run };
         let outcome = drain_turn(
             &mut ctx,
             |c| {
                 !c.rt.commit.panic.caught_in_frame()
-                    && (*c.handler_ran
+                    && (c.run.handler_ran
                         || c.tx.request_poll
                         || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty())
                         || (c.rt.frame.queue.has_input() && !c.rt.files_held()))
             },
             |c, _| {
-                let need_poll = (std::mem::take(c.handler_ran) || std::mem::take(&mut c.tx.request_poll)) && !c.rt.is_panicked();
+                let need_poll = (std::mem::take(&mut c.run.handler_ran) || std::mem::take(&mut c.tx.request_poll)) && !c.rt.is_panicked();
                 if need_poll {
                     let mut one = c.rt.transaction(c.app);
                     one.clock = poll_clock;
-                    one.input_waiting = *c.frame_had_input || c.rt.frame.queue.has_input();
+                    one.input_waiting = c.run.frame_had_input || c.rt.frame.queue.has_input();
                     match c.rt.run_poll_step(c.app, poll_clock, &mut one, true) {
                         Some(changed) => {
                             if changed {
-                                *c.ran = true;
-                                if !one.stays_local() { *c.ran_shared = true; }
+                                c.run.ran = true;
+                                if !one.stays_local() { c.run.ran_shared = true; }
                                 #[cfg(debug_assertions)]
-                                { *c.ran_other = true; }
-                                *c.why |= CommitWhy::POLL;
+                                { c.run.ran_other = true; }
+                                c.run.why |= CommitWhy::POLL;
                                 c.rt.commit.watch.meter.poll();
                             }
                             merge(c.tx, one);
                         }
                         None => {
-                            *c.ran = true;
-                            *c.ran_shared = true;
+                            c.run.ran = true;
+                            c.run.ran_shared = true;
                             #[cfg(debug_assertions)]
-                            { *c.ran_other = true; }
-                            *c.why |= CommitWhy::DIRTY;
+                            { c.run.ran_other = true; }
+                            c.run.why |= CommitWhy::DIRTY;
                             return;
                         }
                     }
@@ -340,47 +329,39 @@ impl RuntimeCore {
                 for ev in c.tx.take_cold(|cold| &mut cold.keys) {
                     c.rt.key(ev);
                 }
-                let mut drag_cancelled = c.rt.flush_cancel_pointer(
-                    c.app,
-                    c.tx,
-                    c.ran,
-                    c.ran_shared,
-                    c.why,
-                    c.handler_ran,
-                    #[cfg(debug_assertions)]
-                    c.ran_other,
-                );
+                let cancelled = c.rt.flush_cancel_pointer(c.app, c.tx, c.run);
+                c.run.drag_cancelled |= cancelled;
                 if !c.rt.frame.queue.is_empty() && !c.rt.files_held() {
-                    *c.frame_had_input |= c.rt.frame.queue.has_input();
+                    c.run.frame_had_input |= c.rt.frame.queue.has_input();
                     let ended: Vec<_> = c.rt.pointer.drag_ends.borrow_mut().drain(..).collect();
                     let q = order_drag_ends(
                         std::mem::take(&mut c.rt.frame.queue),
                         ended,
                         &mut c.rt.pointer.drags_open,
                     );
-                    let q = c.rt.hold_files(q, *c.ran || c.rt.commit.dirty);
-                    c.rt.run_action_queue(
-                        c.app,
-                        q,
-                        c.tx,
-                        c.ran,
-                        c.ran_shared,
-                        c.ran_layout,
-                        c.why,
-                        c.pointer_hover,
-                        c.handler_ran,
-                        &mut drag_cancelled,
-                        #[cfg(debug_assertions)]
-                        c.ran_other,
-                    );
+                    let q = c.rt.hold_files(q, c.run.ran || c.rt.commit.dirty);
+                    c.rt.run_action_queue(c.app, q, c.tx, c.run);
                 }
             },
         );
         if outcome.capped {
             self.frame.set_poll_capped(true);
-            if *handler_ran || std::mem::take(&mut tx.request_poll) {
+            if run.handler_ran || std::mem::take(&mut tx.request_poll) {
                 self.schedule_wakes_from(poll_clock, [std::time::Duration::ZERO]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_run_starts_from_the_frames_commit_reasons() {
+        let run = FrameRun::starting(CommitWhy::POLL);
+        assert_eq!(run.why, CommitWhy::POLL);
+        assert!(!run.ran && !run.ran_shared && !run.handler_ran && !run.drag_cancelled);
+        assert!(!run.frame_had_input && !run.pointer_hover && !run.ran_layout);
     }
 }

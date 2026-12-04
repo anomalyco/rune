@@ -2,6 +2,7 @@
 use super::*;
 
 pub(in crate::runtime) mod drain;
+use self::drain::FrameRun;
 mod hidden;
 mod latch;
 mod motion;
@@ -197,7 +198,14 @@ impl RuntimeCore {
 
     /// `elapsed` advances the logical clock when no wall clock drives it; `catch_up` steps
     /// running motion before the commit and `dt` steps all motion after it.
-    pub(super) fn frame_step(&mut self, app: &mut dyn AppDriver, elapsed: f64, mut catch_up: f64, mut dt: f64) -> bool {
+    pub(super) fn frame_step(&mut self, app: &mut dyn AppDriver, elapsed: f64, catch_up: f64, dt: f64) -> bool {
+        let mut run = FrameRun::default();
+        self.frame_step_in(app, elapsed, catch_up, dt, &mut run)
+    }
+
+    /// [`Self::frame_step`] carrying the pass's [`FrameRun`] flags, which queued actions and
+    /// same-turn poll rounds accumulate.
+    fn frame_step_in(&mut self, app: &mut dyn AppDriver, elapsed: f64, mut catch_up: f64, mut dt: f64, run: &mut FrameRun) -> bool {
         // Each queued action runs with its own input's arrival time; nothing else has one.
         let _input = crate::input::time::scope(None);
         self.commit.panic.clear_caught_in_frame();
@@ -223,9 +231,7 @@ impl RuntimeCore {
             self.commit(app, &Tx::default());
         }
         let mut tx = std::mem::take(&mut self.frame.pending);
-        let mut ran = false;
-        let mut ran_shared = false;
-        let mut why = if tx.polled_change && self.commit.dirty { CommitWhy::POLL } else { 0 };
+        run.why = if tx.polled_change && self.commit.dirty { CommitWhy::POLL } else { 0 };
         let commits0 = self.commit.commits;
         #[cfg(debug_assertions)]
         let view_commits0 = self.commit.view_commits();
@@ -283,61 +289,46 @@ impl RuntimeCore {
             self.schedule_wakes([delay]);
         }
         self.frame.set_poll_capped(false);
-        let mut frame_had_input = self.frame.queue.has_input();
+        run.frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
-            self.run_frame_poll(app, &mut tx, frame_had_input, &mut ran, &mut ran_shared, &mut why);
+            self.run_frame_poll(app, &mut tx, run.frame_had_input, &mut run.ran, &mut run.ran_shared, &mut run.why);
         }
         if !polled && app.playground().is_some_and(|p| p.polls()) {
             let mut one = self.transaction(app);
             let clock = self.clock;
             if self.poll_playground(app, clock, &mut one) {
-                ran = true;
-                if !one.stays_local() { ran_shared = true; }
-                why |= CommitWhy::POLL;
+                run.ran = true;
+                if !one.stays_local() { run.ran_shared = true; }
+                run.why |= CommitWhy::POLL;
             }
             merge(&mut tx, one);
         }
         if self.commit.commits == 0 && self.frame.queue.iter().any(|a| matches!(a, Action::WindowFocus(_))) {
             self.commit(app, &Tx::default());
         }
-        let mut ran_layout = false;
         self.report_visible_rows();
         // Hosts take a drag-out inside the move that asked for it; by now nothing will.
         self.drop_drag_out_request();
         self.sync_remote_app_drag();
         let ended: Vec<_> = self.pointer.drag_ends.borrow_mut().drain(..).collect();
         let queue = order_drag_ends(std::mem::take(&mut self.frame.queue), ended, &mut self.pointer.drags_open);
-        let queue = self.hold_files(queue, ran || self.commit.dirty);
+        let queue = self.hold_files(queue, run.ran || self.commit.dirty);
         // Something besides a checked live-only event wants this frame's commit, so a change
         // it makes isn't the live-only handler's.
         #[cfg(debug_assertions)]
-        let mut ran_other = ran;
-        let mut handler_ran = false;
-        let mut drag_cancelled = self.flush_cancel_pointer(app, &mut tx, &mut ran, &mut ran_shared, &mut why, &mut handler_ran, #[cfg(debug_assertions)] &mut ran_other);
+        { run.ran_other = run.ran; }
+        let cancelled = self.flush_cancel_pointer(app, &mut tx, run);
+        run.drag_cancelled = cancelled;
         // A host settle (an uncover, a restore, a shown window) lands the tree the frame began
         // with, before this frame's input runs. The input's own commit below then animates, so
         // a dialog the first press closes still plays its exit.
         if self.commit.is_settling() && queue.has_input() {
-            self.settle_before_input(app, &mut tx, &mut why);
-            ran = false;
+            self.settle_before_input(app, &mut tx, &mut run.why);
+            run.ran = false;
             #[cfg(debug_assertions)]
-            { ran_other = false; }
+            { run.ran_other = false; }
         }
-        let mut pointer_hover = false;
-        self.run_action_queue(
-            app,
-            queue,
-            &mut tx,
-            &mut ran,
-            &mut ran_shared,
-            &mut ran_layout,
-            &mut why,
-            &mut pointer_hover,
-            &mut handler_ran,
-            &mut drag_cancelled,
-            #[cfg(debug_assertions)]
-            &mut ran_other,
-        );
+        self.run_action_queue(app, queue, &mut tx, run);
         // Once a frame, however often a drag moved the selection, and in time for this commit.
         for action in self.selection_changes(app) {
             #[cfg(debug_assertions)]
@@ -348,26 +339,14 @@ impl RuntimeCore {
             #[cfg(not(debug_assertions))]
             let non_live = res.ran;
             #[cfg(debug_assertions)]
-            { ran_other |= non_live; }
-            handler_ran |= non_live;
-            ran_shared |= res.shared;
-            if res.ran { ran = true; why |= CommitWhy::DIRTY; }
-            self.flush_cancel_pointer(app, &mut tx, &mut ran, &mut ran_shared, &mut why, &mut handler_ran, #[cfg(debug_assertions)] &mut ran_other);
+            { run.ran_other |= non_live; }
+            run.handler_ran |= non_live;
+            run.ran_shared |= res.shared;
+            if res.ran { run.ran = true; run.why |= CommitWhy::DIRTY; }
+            self.flush_cancel_pointer(app, &mut tx, run);
         }
         if app.has_poll() {
-            self.run_poll_follow_ups(
-                app,
-                &mut tx,
-                &mut ran,
-                &mut ran_shared,
-                &mut ran_layout,
-                &mut why,
-                &mut pointer_hover,
-                &mut handler_ran,
-                &mut frame_had_input,
-                #[cfg(debug_assertions)]
-                &mut ran_other,
-            );
+            self.run_poll_follow_ups(app, &mut tx, run);
         }
         let mut end_of_frame = EndOfFrameRequests::take_from(&mut tx);
         self.latch_requests(app, &mut tx);
@@ -385,25 +364,15 @@ impl RuntimeCore {
                 #[cfg(not(debug_assertions))]
                 let non_live = res.ran;
                 #[cfg(debug_assertions)]
-                { ran_other |= non_live; }
+                { run.ran_other |= non_live; }
                 popup_handler_ran |= non_live;
-                ran_shared |= res.shared;
-                if res.ran { ran = true; why |= if queued.input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
+                run.ran_shared |= res.shared;
+                if res.ran { run.ran = true; run.why |= if queued.input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
             }
             if app.has_poll() && !self.frame.poll_capped() && (popup_handler_ran || tx.request_poll) {
-                self.run_poll_follow_ups(
-                    app,
-                    &mut tx,
-                    &mut ran,
-                    &mut ran_shared,
-                    &mut ran_layout,
-                    &mut why,
-                    &mut pointer_hover,
-                    &mut popup_handler_ran,
-                    &mut frame_had_input,
-                    #[cfg(debug_assertions)]
-                    &mut ran_other,
-                );
+                let saved = std::mem::replace(&mut run.handler_ran, popup_handler_ran);
+                self.run_poll_follow_ups(app, &mut tx, run);
+                run.handler_ran = saved;
             }
             end_of_frame.extend_from(&mut tx);
             self.latch_requests(app, &mut tx);
@@ -420,15 +389,15 @@ impl RuntimeCore {
         let shifted = !(self.commit.dirty || self.commit.relayout || settling) && self.virtual_window_changed();
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
-        let defer_shift = shifted && !ran && !ran_layout && !read_moved && !tx.commit.lands() && has_scroll_request;
-        if ran_shared {
+        let defer_shift = shifted && !run.ran && !run.ran_layout && !read_moved && !tx.commit.lands() && has_scroll_request;
+        if run.ran_shared {
             app.notify_state_changed();
         }
         let besides = self.commit.dirty || self.commit.relayout || settling || (shifted && !defer_shift);
-        let other = ran || besides;
-        self.count_layout_echo(ran_layout || read_moved, other);
-        if other || ran_layout || read_moved {
-            if self.commit.relayout && !ran && !self.commit.dirty {
+        let other = run.ran || besides;
+        self.count_layout_echo(run.ran_layout || read_moved, other);
+        if other || run.ran_layout || read_moved {
+            if self.commit.relayout && !run.ran && !self.commit.dirty {
                 if self.commit.is_viewport_stepped() { tx.window_step = true } else { tx.relayout = true }
             }
             match self.commit.pending_settle() {
@@ -437,21 +406,21 @@ impl RuntimeCore {
                 commit::PendingSettle::None => {}
             }
             self.settled = tx.commit.lands();
-            self.commit.set_state_unchanged(!ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0);
+            self.commit.set_state_unchanged(!run.ran && !self.commit.dirty && !run.ran_layout && !settling && self.commit.commits > 0);
             #[cfg(debug_assertions)]
-            if ran_other || besides || ran_layout || read_moved { self.frame.clear_live_check(); }
+            if run.ran_other || besides || run.ran_layout || read_moved { self.frame.clear_live_check(); }
             let tracing = self.tracing();
             self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
             self.capture_keeps(&mut tx);
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
             // Motion has a cause: the user, in this window. A commit nothing in this frame's
             // input asked for shows what it brings in its final state (`Tx::unprompted`).
-            tx.unprompted = self.motion.motion_needs_cause() && why & CommitWhy::INPUT == 0 && !tx.asked_motion;
+            tx.unprompted = self.motion.motion_needs_cause() && run.why & CommitWhy::INPUT == 0 && !tx.asked_motion;
             // Its layout lands too, as an instant change's does: a container that grows to fit what a
             // server brought doesn't ease to its height (motion already running keeps on).
             if tx.unprompted { tx.commit = tx.commit.without_input(); }
-            self.commit_for(app, &tx, why | flag(self.commit.dirty, CommitWhy::DIRTY) | flag(self.commit.relayout, CommitWhy::RELAYOUT) | flag(settling, CommitWhy::SETTLE)
-                | flag(shifted, CommitWhy::VIRTUAL) | flag(ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
+            self.commit_for(app, &tx, run.why | flag(self.commit.dirty, CommitWhy::DIRTY) | flag(self.commit.relayout, CommitWhy::RELAYOUT) | flag(settling, CommitWhy::SETTLE)
+                | flag(shifted, CommitWhy::VIRTUAL) | flag(run.ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
             #[cfg(debug_assertions)]
             { let check = self.frame.take_live_check(); self.compare_live_check(check); }
             self.apply_keeps(app);
@@ -474,7 +443,7 @@ impl RuntimeCore {
             self.schedule_wakes([std::time::Duration::ZERO]);
         }
         if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
-        self.queue_reveal_selected(&mut tx, pointer_hover);
+        self.queue_reveal_selected(&mut tx, run.pointer_hover);
         #[cfg(debug_assertions)]
         let instant_scroll = tx.cold().and_then(|cold| cold.scroll_offsets.iter().find(|r| tx.commit.snaps() || r.glide.is_none()).map(|r| r.key.clone()));
         self.edit.caret_follow_check = None;
@@ -496,7 +465,7 @@ impl RuntimeCore {
         if (self.edit.caret_watch && self.caret_moved(None)) || self.field_selection_read_moved() {
             self.commit(app, &Tx { commit: Commit::Instant, ..Tx::default() });
         }
-        self.deliver_visible_rows(app, &tx, commits0, pointer_hover);
+        self.deliver_visible_rows(app, &tx, commits0, run.pointer_hover);
         if self.commit.commits != commits_before_scroll && mount_rounds < mount::MAX_MOUNT_ROUNDS {
             let (late_rounds, late_shared) = self.deliver_mounts(
                 app,
@@ -581,16 +550,11 @@ impl RuntimeCore {
     /// returned: ends pointer capture/hover without re-entrancy and delivers the cancelled
     /// `Phase::Up` drag and hover-leave actions in this same frame. Returns whether a held
     /// drag was cancelled.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn flush_cancel_pointer(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,
-        ran: &mut bool,
-        ran_shared: &mut bool,
-        why: &mut u16,
-        handler_ran: &mut bool,
-        #[cfg(debug_assertions)] ran_other: &mut bool,
+        run: &mut FrameRun,
     ) -> bool {
         if !tx.take_cold(|cold| &mut cold.cancel_pointer) { return false; }
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
@@ -607,12 +571,12 @@ impl RuntimeCore {
             #[cfg(not(debug_assertions))]
             let non_live = res.ran;
             #[cfg(debug_assertions)]
-            { *ran_other |= non_live; }
-            *handler_ran |= non_live;
-            *ran_shared |= res.shared;
+            { run.ran_other |= non_live; }
+            run.handler_ran |= non_live;
+            run.ran_shared |= res.shared;
             if res.ran {
-                *ran = true;
-                *why |= if q.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
+                run.ran = true;
+                run.why |= if q.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
             }
             self.run_pick_reads(app, tx);
         }

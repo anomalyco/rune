@@ -258,7 +258,12 @@ pub(super) fn reuse_keys(
         }
     };
     let old_spans = keyed.spans.as_deref().unwrap_or(&[]);
-    let (prefix, suffix) = bound_by_spans(old_spans, keyed.disjoint_spans, old.len(), layout_spans, layout_disjoint, new.len(), raw_prefix, raw_suffix);
+    let (prefix, suffix) = bound_by_spans(
+        KeyCtx { spans: old_spans, disjoint: keyed.disjoint_spans, len: old.len() },
+        KeyCtx { spans: layout_spans, disjoint: layout_disjoint, len: new.len() },
+        raw_prefix,
+        raw_suffix,
+    );
     let suffix = suffix.min(old.len().min(new.len()) - prefix);
     let ps = &prev.paragraphs;
     // Before the edit: its newline too. After it: the newline before it too.
@@ -272,19 +277,25 @@ pub(super) fn reuse_keys(
     })
 }
 
+/// One text's side of a key-reuse comparison: its layout spans, whether they are disjoint, and
+/// its length in bytes.
+#[derive(Clone, Copy)]
+struct KeyCtx<'a> {
+    spans: &'a [Span],
+    disjoint: bool,
+    len: usize,
+}
+
 /// Narrows `prefix` and `suffix` so every paragraph strictly inside `..prefix` or
-/// `len - suffix..` sees the exact same sequence of layout spans in `old_spans` and `new_spans`.
-#[allow(clippy::too_many_arguments)]
+/// `len - suffix..` sees the exact same sequence of layout spans in `old` and `new`.
 fn bound_by_spans(
-    old_spans: &[Span],
-    old_disjoint: bool,
-    old_len: usize,
-    new_spans: &[Span],
-    new_disjoint: bool,
-    new_len: usize,
+    old: KeyCtx<'_>,
+    new: KeyCtx<'_>,
     mut prefix: usize,
     mut suffix: usize,
 ) -> (usize, usize) {
+    let KeyCtx { spans: old_spans, disjoint: old_disjoint, len: old_len } = old;
+    let KeyCtx { spans: new_spans, disjoint: new_disjoint, len: new_len } = new;
     if old_spans.is_empty() && new_spans.is_empty() {
         return (prefix, suffix);
     }

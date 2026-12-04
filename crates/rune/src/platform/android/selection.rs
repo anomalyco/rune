@@ -205,6 +205,15 @@ pub(crate) enum Mode {
     },
 }
 
+/// Whether a suspended selection's floating toolbar comes back when it resumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+enum ToolbarRestore {
+    #[default]
+    No,
+    OnResume,
+}
+
 /// Complete host-side selection overlay state machine.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -213,7 +222,7 @@ pub(crate) struct State {
     seq: Seq,
     dismissed_caret_rev: Option<u64>,
     pub(crate) suspended: bool,
-    restore_toolbar: bool,
+    toolbar_restore: ToolbarRestore,
     last_applied: Presentation,
 }
 
@@ -226,7 +235,7 @@ impl Default for State {
             // the user taps it.
             dismissed_caret_rev: Some(0),
             suspended: false,
-            restore_toolbar: false,
+            toolbar_restore: ToolbarRestore::No,
             last_applied: Presentation::default(),
         }
     }
@@ -298,6 +307,14 @@ impl State {
     }
 }
 
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+impl Mode {
+    /// Showing the collapsed field caret handle, optionally with the floating toolbar.
+    fn caret(revision: u64, caret: Option<HandlePose>, hide_at: Option<f64>, attempt: Attempt, toolbar: ToolbarActions, content_rect: [f32; 4]) -> Self {
+        Mode::Caret { revision, caret, hide_at, attempt, toolbar, content_rect }
+    }
+}
+
 /// Inputs driving [`step`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -359,11 +376,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 state.mode,
                 Mode::Caret { toolbar, .. } | Mode::Range { toolbar, .. } if !toolbar.is_empty()
             ) {
-                state.restore_toolbar = true;
+                state.toolbar_restore = ToolbarRestore::OnResume;
             }
             if let Mode::Dragging { reopen_toolbar, .. } = state.mode {
                 if reopen_toolbar {
-                    state.restore_toolbar = true;
+                    state.toolbar_restore = ToolbarRestore::OnResume;
                 }
                 state.mode = Mode::Hidden;
                 effects.push(Effect::ReleaseHandle);
@@ -410,7 +427,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
                 Mode::Hidden => (None, None, None, Some((x, y))),
             };
-            state.restore_toolbar = false;
+            state.toolbar_restore = ToolbarRestore::No;
             state.mode = Mode::Dragging {
                 handle,
                 reopen_toolbar: handle != HandleKind::Caret,
@@ -438,14 +455,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 HandleKind::Caret => {
                     let attempt = state.seq.next();
                     let rect = caret.map_or([0.0; 4], |p| [p.x, p.top, p.x, p.bottom]);
-                    state.mode = Mode::Caret {
-                        revision: state.dismissed_caret_rev.map_or(1, |r| r.wrapping_add(1)),
+                    state.mode = Mode::caret(
+                        state.dismissed_caret_rev.map_or(1, |r| r.wrapping_add(1)),
                         caret,
-                        hide_at: Some(now + CARET_HANDLE_TIMEOUT_SECS),
+                        Some(now + CARET_HANDLE_TIMEOUT_SECS),
                         attempt,
-                        toolbar: ToolbarActions::NONE,
-                        content_rect: rect,
-                    };
+                        ToolbarActions::NONE,
+                        rect,
+                    );
                 }
                 HandleKind::Start | HandleKind::End => {
                     let rect = toolbar_avoidance_rect([0.0; 4], [start, end, None]);
@@ -456,7 +473,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                         content_rect: rect,
                     };
                     if reopen_toolbar {
-                        state.restore_toolbar = true;
+                        state.toolbar_restore = ToolbarRestore::OnResume;
                         effects.push(Effect::RequestTextMenu);
                     }
                 }
@@ -490,7 +507,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     Mode::Hidden | Mode::Dragging { .. } => {}
                 }
                 if code == TOOLBAR_SELECT_ALL {
-                    state.restore_toolbar = true;
+                    state.toolbar_restore = ToolbarRestore::OnResume;
                 }
                 effects.push(Effect::ResolveTextMenu(Some(id)));
                 emit_presentation_if_changed(state, &mut effects);
@@ -516,7 +533,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
                 Mode::Hidden | Mode::Dragging { .. } => false,
             };
-            state.restore_toolbar = false;
+            state.toolbar_restore = ToolbarRestore::No;
             if had_toolbar {
                 effects.push(Effect::ResolveTextMenu(None));
             }
@@ -534,7 +551,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 if had_toolbar || menu.is_some() {
                     effects.push(Effect::ResolveTextMenu(None));
                 }
-                state.restore_toolbar = false;
+                state.toolbar_restore = ToolbarRestore::No;
                 state.mode = Mode::Hidden;
                 emit_presentation_if_changed(state, &mut effects);
                 return effects;
@@ -571,57 +588,29 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 TouchSelectionKind::FieldCaret => {
                     let caret = HandlePose::from_anchor(snap.start);
                     if let Some(actions) = menu_actions {
-                        state.restore_toolbar = false;
+                        state.toolbar_restore = ToolbarRestore::No;
                         state.dismissed_caret_rev = None;
                         let attempt = state.seq.next();
-                        state.mode = Mode::Caret {
-                            revision: snap.revision,
-                            caret,
-                            hide_at: None,
-                            attempt,
-                            toolbar: actions,
-                            content_rect: snap.content_rect,
-                        };
+                        state.mode = Mode::caret(snap.revision, caret, None, attempt, actions, snap.content_rect);
                     } else if let Mode::Caret { revision, hide_at, attempt, toolbar, .. } = state.mode {
                         if revision != snap.revision {
                             state.dismissed_caret_rev = None;
                             let next_attempt = state.seq.next();
-                            state.mode = Mode::Caret {
-                                revision: snap.revision,
-                                caret,
-                                hide_at: Some(now + CARET_HANDLE_TIMEOUT_SECS),
-                                attempt: next_attempt,
-                                toolbar: ToolbarActions::NONE,
-                                content_rect: snap.content_rect,
-                            };
+                            state.mode = Mode::caret(snap.revision, caret, Some(now + CARET_HANDLE_TIMEOUT_SECS), next_attempt, ToolbarActions::NONE, snap.content_rect);
                         } else if toolbar.is_empty() && hide_at.is_some_and(|due| now >= due) {
                             state.dismissed_caret_rev = Some(revision);
                             state.mode = Mode::Hidden;
                         } else {
-                            state.mode = Mode::Caret {
-                                revision,
-                                caret,
-                                hide_at,
-                                attempt,
-                                toolbar,
-                                content_rect: snap.content_rect,
-                            };
+                            state.mode = Mode::caret(revision, caret, hide_at, attempt, toolbar, snap.content_rect);
                         }
                     } else if state.dismissed_caret_rev != Some(snap.revision) {
                         let attempt = state.seq.next();
-                        state.mode = Mode::Caret {
-                            revision: snap.revision,
-                            caret,
-                            hide_at: Some(now + CARET_HANDLE_TIMEOUT_SECS),
-                            attempt,
-                            toolbar: ToolbarActions::NONE,
-                            content_rect: snap.content_rect,
-                        };
+                        state.mode = Mode::caret(snap.revision, caret, Some(now + CARET_HANDLE_TIMEOUT_SECS), attempt, ToolbarActions::NONE, snap.content_rect);
                     } else {
                         state.mode = Mode::Hidden;
                     }
-                    if state.restore_toolbar && !state.suspended {
-                        state.restore_toolbar = false;
+                    if state.toolbar_restore == ToolbarRestore::OnResume && !state.suspended {
+                        state.toolbar_restore = ToolbarRestore::No;
                         effects.push(Effect::RequestTextMenu);
                     }
                 }
@@ -640,9 +629,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                         content_rect: snap.content_rect,
                     };
                     if menu_actions.is_some() {
-                        state.restore_toolbar = false;
-                    } else if state.restore_toolbar && !state.suspended {
-                        state.restore_toolbar = false;
+                        state.toolbar_restore = ToolbarRestore::No;
+                    } else if state.toolbar_restore == ToolbarRestore::OnResume && !state.suspended {
+                        state.toolbar_restore = ToolbarRestore::No;
                         effects.push(Effect::RequestTextMenu);
                     }
                 }

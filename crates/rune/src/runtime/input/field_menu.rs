@@ -5,6 +5,7 @@
 //! (`El::on_spellcheck_languages`). A field with its own `on_secondary_press` shows that instead.
 //! The items read the app's names for them (`rune::set_labels`) each time the menu opens.
 use super::input_click::hit;
+use super::popup_fallback::{MenuKind, PopupFallbackEffect, PopupFallbackEvent, PopupFallbackState, step};
 use super::*;
 use crate::labels::label;
 use crate::popup_menu::{PopupAnchor, Request};
@@ -30,7 +31,6 @@ impl FieldMenu {
 /// A pending fallback field menu delivered to `App::on_field_menu`, awaiting
 /// `Tx::resolve_field_menu`.
 pub(crate) struct PendingFieldMenu {
-    pub(crate) token: u64,
     pub(crate) menu: PopupMenu,
     pub(crate) field: FieldMenu,
 }
@@ -46,7 +46,7 @@ impl RuntimeCore {
         if self.host.force_field_menu_fallback {
             return true;
         }
-        self.host.in_window_popup_menus || !crate::popup_menu_supported()
+        self.host.menus.in_window || !crate::popup_menu_supported()
     }
 
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
@@ -232,10 +232,19 @@ impl RuntimeCore {
         one.commit = one.commit.instant();
         log_event!(self, "field menu {path}");
         if self.field_menu_fallback_active() && app.has_on_field_menu() {
-            self.host.field_menu_seq = self.host.field_menu_seq.wrapping_add(1);
-            let token = self.host.field_menu_seq;
-            self.host.deferred_field_menu_pick = None;
-            self.host.field_menu_fallback = Some(Box::new(PendingFieldMenu { token, menu: menu.clone(), field }));
+            // One fallback menu at a time: opening over an open one resolves it first.
+            if self.host.popup_fallback.is_active() {
+                let effects = step(&mut self.host.popup_fallback, &mut self.host.menus.seq, PopupFallbackEvent::Supersede);
+                for effect in effects {
+                    match effect {
+                        PopupFallbackEffect::Resolve(picked) => { self.resolve_popup_into(app, picked.as_deref(), one).ok(); }
+                        PopupFallbackEffect::ResolveField(picked) => { self.resolve_field_menu_fallback(app, picked.as_deref(), one); }
+                        PopupFallbackEffect::Deliver => {}
+                    }
+                }
+            }
+            self.host.field_menu_fallback = Some(Box::new(PendingFieldMenu { menu: menu.clone(), field }));
+            let _ = step(&mut self.host.popup_fallback, &mut self.host.menus.seq, PopupFallbackEvent::OpenField { queued_behind: 0 });
             one.cold_mut().field_menu_opened = true;
             self.trace_event("field-menu:open");
             let request = crate::FieldMenuRequest::new(field_key, path, crate::PointerPress { x: at.0, y: at.1 }, menu);
@@ -257,19 +266,55 @@ impl RuntimeCore {
     /// Dismissals (`None`) cancel immediately. Picks (`Some(id)`) run immediately when the target
     /// field is currently reachable, or defer until right after the commit when an active modal
     /// (such as a closing in-window `rune_kit::Menu`) currently blocks `self.live(&field.path)`.
-    pub(in crate::runtime) fn latch_field_menu_resolution(&mut self, app: &mut dyn AppDriver, picked: Option<String>, one: &mut Tx) {
-        let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
+    pub(in crate::runtime) fn latch_field_menu_resolution(
+        &mut self,
+        app: &mut dyn AppDriver,
+        picked: Option<String>,
+        one: &mut Tx,
+    ) {
+        // A pop-up menu (or no menu at all) owns the fallback state: a field payload left behind
+        // by `cancel_popups` resetting the state to `Idle` is stale, and resolving it must not
+        // step a `MenuKind::Popup` menu away.
+        if !matches!(self.host.popup_fallback.kind(), Some(MenuKind::Field)) {
+            self.host.field_menu_fallback = None;
+            return;
+        }
+        let Some(pending) = self.host.field_menu_fallback.as_ref() else {
+            self.host.popup_fallback = PopupFallbackState::Idle;
+            return;
+        };
         if let Some(id) = picked.as_deref() {
-            let Some(item) = pending.menu.find(id) else { return };
-            if !item.enabled { return; }
-            if self.active_modal().is_some() && self.live(&pending.field.path).is_none() {
-                self.host.deferred_field_menu_pick = Some((pending.token, id.to_owned()));
-                self.commit.dirty = true;
+            let Some(item) = pending.menu.find(id) else {
+                return;
+            };
+            if !item.enabled {
                 return;
             }
         }
-        self.host.deferred_field_menu_pick = None;
-        self.resolve_field_menu_fallback(app, picked.as_deref(), one);
+        let defer = picked.is_some()
+            && self.active_modal().is_some()
+            && self
+                .host
+                .field_menu_fallback
+                .as_ref()
+                .is_some_and(|p| self.live(&p.field.path).is_none());
+        let effects = step(
+            &mut self.host.popup_fallback,
+            &mut self.host.menus.seq,
+            PopupFallbackEvent::Resolve { picked, defer },
+        );
+        if matches!(
+            self.host.popup_fallback,
+            PopupFallbackState::DeferredPick { .. }
+        ) {
+            self.commit.dirty = true;
+            return;
+        }
+        for effect in effects {
+            if let PopupFallbackEffect::ResolveField(picked) = effect {
+                self.resolve_field_menu_fallback(app, picked.as_deref(), one);
+            }
+        }
     }
 
     /// Resolves a deferred `Tx::resolve_field_menu(Some(id))` right after a commit unmounts the
@@ -279,27 +324,60 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,
-        end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
+        mut end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
     ) {
-        let Some((token, id)) = self.host.deferred_field_menu_pick.take() else { return };
-        let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
-        if pending.token != token || self.live(&pending.field.path).is_none() {
+        let PopupFallbackState::DeferredPick { kind: MenuKind::Field, .. } = &self.host.popup_fallback else { return; };
+        let Some(pending) = self.host.field_menu_fallback.as_ref() else {
+            self.host.popup_fallback = PopupFallbackState::Idle;
+            return;
+        };
+        if self.live(&pending.field.path).is_none() {
+            // The modal that covered the field is still mounted: keep the menu, drop the pick.
+            let _ = step(&mut self.host.popup_fallback, &mut self.host.menus.seq, PopupFallbackEvent::Reopen);
             return;
         }
-        let mut post_tx = self.transaction(app);
-        self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
-        self.flush_popup_post_tx(app, post_tx, tx, end_of_frame);
+        let effects = step(
+            &mut self.host.popup_fallback,
+            &mut self.host.menus.seq,
+            PopupFallbackEvent::PostCommit,
+        );
+        for effect in effects {
+            if let PopupFallbackEffect::ResolveField(picked) = effect {
+                let mut post_tx = self.transaction(app);
+                self.resolve_field_menu_fallback(app, picked.as_deref(), &mut post_tx);
+                self.flush_popup_post_tx(app, post_tx, tx, end_of_frame.as_deref_mut());
+            }
+        }
     }
 
     /// Resolves the pending fallback field menu delivered to `App::on_field_menu` when
     /// `Tx::resolve_field_menu` runs.
-    pub(in crate::runtime) fn resolve_field_menu_fallback(&mut self, app: &mut dyn AppDriver, picked: Option<&str>, one: &mut Tx) {
-        let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
+    pub(in crate::runtime) fn resolve_field_menu_fallback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        picked: Option<&str>,
+        one: &mut Tx,
+    ) {
+        let Some(pending) = self.host.field_menu_fallback.as_ref() else {
+            if matches!(self.host.popup_fallback.kind(), Some(MenuKind::Field)) {
+                self.host.popup_fallback = PopupFallbackState::Idle;
+            }
+            return;
+        };
         if let Some(id) = picked {
-            let Some(item) = pending.menu.find(id) else { return };
-            if !item.enabled { return; }
+            let Some(item) = pending.menu.find(id) else {
+                return;
+            };
+            if !item.enabled {
+                return;
+            }
         }
-        let Some(pending) = self.host.field_menu_fallback.take() else { return };
+        let Some(pending) = self.host.field_menu_fallback.take() else {
+            return;
+        };
+        if matches!(self.host.popup_fallback.kind(), Some(MenuKind::Field)) {
+            self.host.popup_fallback = PopupFallbackState::Idle;
+        }
         match picked {
             Some(id) => {
                 self.trace_event(format_args!("field-menu:pick:{id}"));

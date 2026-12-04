@@ -152,6 +152,21 @@ pub(super) fn push_span_chunks(
     }
 }
 
+/// A shaping cluster as a line places it: its byte range, its measured box in view points
+/// (left edge and advance), whether it starts a word, whether it reads right-to-left, and (for a
+/// replaced pill) the words it is spoken as.
+struct RawCluster<'a> {
+    range: std::ops::Range<usize>,
+    left: f32,
+    width: f32,
+    word: bool,
+    rtl: bool,
+    label: Option<&'a str>,
+}
+
+/// A line's shaping clusters, in byte order.
+type Clusters<'a> = Vec<RawCluster<'a>>;
+
 pub(super) fn build_visual_line(
     p: &crate::text::Piece<'_>,
     line: parley::layout::Line<'_, crate::text::Ink>,
@@ -162,7 +177,7 @@ pub(super) fn build_visual_line(
     let m = line.metrics();
     let range = p.content(line.text_range().start)..p.content(line.text_range().end);
     if range.end > content.len() { return None; }
-    let mut raw_clusters = Vec::new();
+    let mut raw_clusters: Clusters<'_> = Vec::new();
     let line_rtl = p.flow == crate::el::Flow::Rtl;
     let line_start = m.inline_min_coord + m.offset;
     let mut max_right = line_start;
@@ -174,17 +189,17 @@ pub(super) fn build_visual_line(
             let r = cl.text_range();
             let r = p.content(r.start)..p.content(r.end);
             if r.start < range.end && r.end <= range.end && !r.is_empty() {
-                raw_clusters.push((r, (cx - line_start) / s, adv / s, cl.is_word_boundary()));
+                raw_clusters.push(RawCluster { range: r, left: (cx - line_start) / s, width: adv / s, word: cl.is_word_boundary(), rtl: false, label: None });
             }
             cx += adv;
             max_right = max_right.max(cx);
         }
     }
-    raw_clusters.sort_by_key(|(r, _, _, _)| r.start);
+    raw_clusters.sort_by_key(|c| c.range.start);
     let (mut lengths, mut positions, mut widths, mut word_starts) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut at = range.start;
-    for (r, vis_pos, vis_w, wb) in raw_clusters {
+    for RawCluster { range: r, left: vis_pos, width: vis_w, word: wb, .. } in raw_clusters {
         if r.end <= at { continue; }
         let start = r.start.max(at);
         if start > at {
@@ -301,8 +316,7 @@ fn push_bidi_line_runs(
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    let mut raw_clusters: Vec<(std::ops::Range<usize>, f32, f32, bool, bool, Option<&str>)> = Vec::new();
+    let mut raw_clusters: Clusters<'_> = Vec::new();
     for run in line.runs() {
         if has_replaced && crate::text::is_hidden_size(run.font_size()) {
             continue;
@@ -316,17 +330,17 @@ fn push_bidi_line_runs(
             let in_replaced = !replaced_boxes.is_empty()
                 && replaced_boxes.iter().any(|(rr, _, _, _)| rr.start <= r.start && r.end <= rr.end);
             if !in_replaced && r.start < range.end && r.end <= range.end && !r.is_empty() {
-                raw_clusters.push((r, (cx - line_start) / s, adv / s, cl.is_word_boundary(), cl.is_rtl(), None));
+                raw_clusters.push(RawCluster { range: r, left: (cx - line_start) / s, width: adv / s, word: cl.is_word_boundary(), rtl: cl.is_rtl(), label: None });
             }
             cx += adv;
             max_right = max_right.max(cx);
         }
     }
     let line_rtl = p.flow == crate::el::Flow::Rtl;
-    for (r, vis_left, vis_w, label) in replaced_boxes {
-        raw_clusters.push((r, vis_left, vis_w, true, line_rtl, label));
+    for (range, left, width, label) in replaced_boxes {
+        raw_clusters.push(RawCluster { range, left, width, word: true, rtl: line_rtl, label });
     }
-    raw_clusters.sort_by_key(|(r, _, _, _, _, _)| r.start);
+    raw_clusters.sort_by_key(|c| c.range.start);
 
     if raw_clusters.is_empty() {
         let (mut lengths, mut positions, mut widths) = (Vec::new(), Vec::new(), Vec::new());
@@ -352,30 +366,31 @@ fn push_bidi_line_runs(
     let mut si = 0usize;
     let mut idx = 0usize;
     while idx < raw_clusters.len() {
-        let run_rtl = raw_clusters[idx].4;
+        let run_rtl = raw_clusters[idx].rtl;
         let mut end_idx = idx + 1;
-        while end_idx < raw_clusters.len() && raw_clusters[end_idx].4 == run_rtl {
+        while end_idx < raw_clusters.len() && raw_clusters[end_idx].rtl == run_rtl {
             end_idx += 1;
         }
         let slice = &raw_clusters[idx..end_idx];
         let is_last_slice = end_idx == raw_clusters.len();
         let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-        for &(_, vis_left, vis_w, _, _, _) in slice {
-            min_x = min_x.min(vis_left);
-            max_x = max_x.max(vis_left + vis_w.max(0.0));
+        for c in slice {
+            min_x = min_x.min(c.left);
+            max_x = max_x.max(c.left + c.width.max(0.0));
         }
         if !min_x.is_finite() { min_x = 0.0; max_x = 0.0; }
         let run_w = (max_x - min_x).max(0.0);
 
         let run_start = cur_byte;
-        let has_label = slice.iter().any(|c| c.5.is_some());
+        let has_label = slice.iter().any(|c| c.label.is_some());
         let (mut lengths, mut positions, mut widths, mut word_starts) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
         if has_label {
             let mut spoken = String::new();
             let mut raw_offsets = Vec::new();
-            for (r, vis_left, vis_w, _, _, label) in slice {
+            for c in slice {
+                let (r, vis_left, vis_w, label) = (&c.range, c.left, c.width, c.label);
                 if r.end <= cur_byte { continue; }
                 let pos = if run_rtl {
                     (max_x - (vis_left + vis_w.max(0.0))).max(0.0)
@@ -397,7 +412,7 @@ fn push_bidi_line_runs(
                         &mut raw_offsets,
                     );
                 }
-                if let Some(lbl) = *label {
+                if let Some(lbl) = label {
                     spoken.push_str(lbl);
                     let count = lbl.chars().count();
                     let cw = if count > 0 { vis_w.max(0.0) / count as f32 } else { 0.0 };
@@ -412,7 +427,7 @@ fn push_bidi_line_runs(
                         content,
                         span_start..r.end,
                         pos,
-                        *vis_w,
+                        vis_w,
                         &mut spoken,
                         &mut lengths,
                         &mut positions,
@@ -455,7 +470,8 @@ fn push_bidi_line_runs(
                 continues_line: si > 0,
             });
         } else {
-            for (r, vis_left, vis_w, wb, _, _) in slice {
+            for c in slice {
+                let (r, vis_left, vis_w, wb) = (&c.range, c.left, c.width, c.word);
                 if r.end <= cur_byte { continue; }
                 let pos = if run_rtl {
                     (max_x - (vis_left + vis_w.max(0.0))).max(0.0)
@@ -474,10 +490,10 @@ fn push_bidi_line_runs(
                         push_span_chunks(content, cur_byte..span_start, prev_end, 0.0, &mut lengths, &mut positions, &mut widths);
                     }
                 }
-                if *wb && (si > 0 || li > 0 || !lengths.is_empty()) && lengths.len() < 256 {
+                if wb && (si > 0 || li > 0 || !lengths.is_empty()) && lengths.len() < 256 {
                     word_starts.push(lengths.len() as u8);
                 }
-                push_span_chunks(content, span_start..r.end, pos, *vis_w, &mut lengths, &mut positions, &mut widths);
+                push_span_chunks(content, span_start..r.end, pos, vis_w, &mut lengths, &mut positions, &mut widths);
                 cur_byte = r.end;
             }
             if is_last_slice && cur_byte < range.end {
