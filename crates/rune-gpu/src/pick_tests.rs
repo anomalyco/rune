@@ -204,6 +204,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     let (picked, reason, count) = pick_with(
         None,
         None,
+        None,
         Some("0000:99:00.0"),
         || vec![(0x1002, 0x13c0)],
         true,
@@ -222,6 +223,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     let mut enum_calls = 0usize;
     let mut display_calls = 0usize;
     let (picked, reason, count) = pick_with(
+        None,
         None,
         None,
         Some("0000:01:00.0"),
@@ -246,6 +248,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     let (picked, reason, count) = pick_with(
         None,
         Some(wgpu::PowerPreference::HighPerformance),
+        None,
         Some("0000:01:00.0"),
         || unreachable!("env_power returns early"),
         false,
@@ -261,5 +264,161 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     )
     .unwrap();
     assert_eq!((enum_calls, picked, reason, count), (0, "perf", Reason::EnvPower, None));
+}
+
+#[test]
+fn app_power_preference_sits_between_env_and_compositor_or_display() {
+    use super::{Reason, explicit_power, pick_with};
+    use wgpu::DeviceType::*;
+    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+
+    assert_eq!(explicit_power(None, None), None);
+    assert_eq!(explicit_power(None, Some(NoPref)), None);
+    assert_eq!(
+        explicit_power(None, Some(HighPerformance)),
+        Some((HighPerformance, Reason::AppPower(HighPerformance))),
+    );
+    assert_eq!(
+        explicit_power(None, Some(LowPower)),
+        Some((LowPower, Reason::AppPower(LowPower))),
+    );
+    assert_eq!(
+        explicit_power(Some(LowPower), Some(HighPerformance)),
+        Some((LowPower, Reason::EnvPower)),
+    );
+    assert_eq!(
+        explicit_power(Some(NoPref), Some(HighPerformance)),
+        Some((NoPref, Reason::EnvPower)),
+    );
+
+    let make_list = || {
+        let mut dgpu = gpu("NVIDIA RTX", DiscreteGpu, 0x10de, 0x2c05);
+        dgpu.backend = wgpu::Backend::Vulkan;
+        dgpu.device_pci_bus_id = "0000:01:00.0".into();
+        let mut igpu = gpu("AMD iGPU", IntegratedGpu, 0x1002, 0x13c0);
+        igpu.backend = wgpu::Backend::Vulkan;
+        igpu.device_pci_bus_id = "0000:0f:00.0".into();
+        (vec!["dgpu", "igpu"], vec![(dgpu, true), (igpu, true)])
+    };
+
+    // 1. `WGPU_ADAPTER_NAME` beats `WGPU_POWER_PREF` and app preference.
+    let (picked, reason, count) = pick_with(
+        Some("igpu"),
+        Some(HighPerformance),
+        Some(HighPerformance),
+        Some("0000:01:00.0"),
+        || vec![(0x10de, 0x2c05)],
+        true,
+        false,
+        make_list,
+        |_| unreachable!("WGPU_ADAPTER_NAME wins"),
+    )
+    .unwrap();
+    assert_eq!((picked, reason, count), ("igpu", Reason::EnvName, Some(2)));
+
+    // 2. `WGPU_POWER_PREF` beats app preference.
+    let (picked, reason, count) = pick_with(
+        None,
+        Some(LowPower),
+        Some(HighPerformance),
+        Some("0000:01:00.0"),
+        || unreachable!("env_power wins before display"),
+        true,
+        false,
+        || unreachable!("env_power skips enumeration"),
+        |p| {
+            assert_eq!(p, LowPower);
+            Ok("env-low")
+        },
+    )
+    .unwrap();
+    assert_eq!((picked, reason, count), ("env-low", Reason::EnvPower, None));
+
+    // 3. App preference beats compositor, display, and default `LowPower`, skipping enumeration.
+    for pref in [HighPerformance, LowPower] {
+        let mut enum_calls = 0usize;
+        let (picked, reason, count) = pick_with(
+            None,
+            None,
+            Some(pref),
+            Some("0000:0f:00.0"),
+            || unreachable!("app_power wins before display"),
+            true,
+            false,
+            || {
+                enum_calls += 1;
+                make_list()
+            },
+            |p| {
+                assert_eq!(p, pref);
+                Ok("app-pref")
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (enum_calls, picked, reason, count),
+            (0, "app-pref", Reason::AppPower(pref), None),
+        );
+    }
+
+    // 4. `Some(PowerPreference::None)` behaves like no app preference and falls through to
+    //    compositor / display / default `LowPower`.
+    let (picked, reason, _) = pick_with(
+        None,
+        None,
+        Some(NoPref),
+        Some("0000:0f:00.0"),
+        || vec![(0x10de, 0x2c05)],
+        true,
+        false,
+        make_list,
+        |_| unreachable!("compositor matched when app_power is None"),
+    )
+    .unwrap();
+    assert_eq!((picked, reason), ("igpu", Reason::Compositor));
+
+    // 5. Without env, app preference, compositor, or displays, default remains `LowPower`.
+    let (picked, reason, count) = pick_with(
+        None,
+        None,
+        None,
+        None,
+        Vec::new,
+        false,
+        false,
+        || unreachable!("default LowPower skips enumeration"),
+        |p| {
+            assert_eq!(p, LowPower);
+            Ok("default-low")
+        },
+    )
+    .unwrap();
+    assert_eq!((picked, reason, count), ("default-low", Reason::LowPower, None));
+}
+
+#[test]
+fn app_power_reason_is_not_from_env_keeps_automatic_policy_and_describes_preference() {
+    use super::Reason;
+    use crate::fallback::Policy;
+    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+
+    assert!(Reason::EnvName.is_from_env());
+    assert_eq!(Reason::EnvName.policy(), Policy::Pinned);
+    assert!(Reason::EnvPower.is_from_env());
+    assert_eq!(Reason::EnvPower.policy(), Policy::Automatic);
+
+    for pref in [HighPerformance, LowPower, NoPref] {
+        let reason = Reason::AppPower(pref);
+        assert!(!reason.is_from_env(), "AppPower must not count as from_env so translucency can move");
+        assert_eq!(reason.policy(), Policy::Automatic, "AppPower must keep Automatic fallback policy");
+    }
+    assert_eq!(
+        Reason::AppPower(HighPerformance).describe(),
+        "app power preference (HighPerformance)",
+    );
+    assert_eq!(
+        Reason::AppPower(LowPower).describe(),
+        "app power preference (LowPower)",
+    );
 }
 

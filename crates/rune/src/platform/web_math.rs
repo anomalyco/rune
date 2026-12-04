@@ -169,18 +169,28 @@ pub(crate) enum WebBackend {
 }
 
 /// Adapter options for a web GPU backend (`WebGPU` with `compatible_surface: None`, or `WebGL2`
-/// with `compatible_surface: Some(&surface)`).
+/// with `compatible_surface: Some(&surface)`), using the active startup power preference
+/// ([`crate::set_gpu_power_preference`]).
 ///
-/// Leaves `power_preference` at [`wgpu::PowerPreference::None`] so `navigator.gpu.requestAdapter`
-/// omits `powerPreference` and lets the browser choose the GPU (e.g. Chromium picks `LowPower` on
-/// battery and `HighPerformance` on AC power, avoids forcing an integrated GPU that cannot import
-/// textures across to a discrete display GPU on Linux, and avoids Chrome's Windows console warning
-/// for explicit `powerPreference`).
+/// By default `power_preference` is [`wgpu::PowerPreference::None`] so
+/// `navigator.gpu.requestAdapter` omits `powerPreference` and lets the browser choose the GPU
+/// (e.g. Chromium picks `LowPower` on battery and `HighPerformance` on AC power, avoids forcing
+/// an integrated GPU that cannot import textures across to a discrete display GPU on Linux, and
+/// avoids Chrome's Windows console warning for explicit `powerPreference`). When an app
+/// explicitly configures `LowPower` or `HighPerformance`, that preference is passed through.
 pub(crate) fn adapter_options<'a, 'b>(
     compatible_surface: Option<&'a wgpu::Surface<'b>>,
 ) -> wgpu::RequestAdapterOptions<'a, 'b> {
+    adapter_options_with(compatible_surface, crate::gpu::power::current())
+}
+
+/// Pure form of [`adapter_options`] parameterized by `power_preference` for unit tests.
+pub(crate) fn adapter_options_with<'a, 'b>(
+    compatible_surface: Option<&'a wgpu::Surface<'b>>,
+    power_preference: wgpu::PowerPreference,
+) -> wgpu::RequestAdapterOptions<'a, 'b> {
     wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::None,
+        power_preference,
         compatible_surface,
         force_fallback_adapter: false,
         apply_limit_buckets: false,

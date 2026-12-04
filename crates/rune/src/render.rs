@@ -139,6 +139,7 @@ pub use device::prewarm_gpu;
 pub use device::prewarm_gpu_on;
 pub use device::set_gpu_limits;
 pub use device::set_gpu_memory_policy;
+pub use device::set_gpu_power_preference;
 pub use effect_warm::PrewarmEffects;
 pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;

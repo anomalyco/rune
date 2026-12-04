@@ -322,6 +322,21 @@ fn web_adapter_options_leave_power_preference_unset() {
 }
 
 #[test]
+fn web_adapter_options_forward_explicit_power_preference() {
+    for pref in [
+        wgpu::PowerPreference::None,
+        wgpu::PowerPreference::LowPower,
+        wgpu::PowerPreference::HighPerformance,
+    ] {
+        let opts = adapter_options_with(None, pref);
+        assert_eq!(opts.power_preference, pref);
+        assert!(!opts.force_fallback_adapter);
+        assert!(!opts.apply_limit_buckets);
+        assert!(opts.compatible_surface.is_none());
+    }
+}
+
+#[test]
 fn web_runtime_preserves_on_frame_drawn_hook_and_reads_presented_state() {
     use std::cell::RefCell;
     use std::rc::Rc;

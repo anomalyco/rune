@@ -497,7 +497,10 @@ impl Gpu {
             instance
         };
         #[cfg(not(target_os = "windows"))]
-        let instance = Self::wgpu_instance_on(Self::default_backends(), Self::direct_vulkan_bypassed());
+        let instance = Self::wgpu_instance_on(
+            Self::default_backends(),
+            Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
+        );
         instance
     }
 
@@ -773,6 +776,49 @@ pub(super) fn apply_gpu_limits<F>(modify: F, install: impl FnOnce(F), invalidate
     invalidate();
 }
 
+/// Sets the preferred GPU power class (`wgpu::PowerPreference`) for adapters chosen from now on,
+/// process-wide.
+///
+/// Call this before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
+/// [`crate::App::run`] (or use [`crate::App::gpu_power_preference`]). When the preference
+/// changes while a prewarmed or parked GPU is already in flight or waiting, that cached device
+/// is restarted (macOS) or discarded (Windows/Linux) so the next window or overlay picks its
+/// adapter under the new preference.
+///
+/// On native targets, an explicit preference (`HighPerformance` or `LowPower`) applies after
+/// `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` (so users can still override it via environment
+/// variables) and before the Wayland compositor's device, the primary display's GPU, and the
+/// default `LowPower` fallback. Unlike `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF`, a translucent
+/// window may still move to a GPU that composites alpha and automatic fallback stays enabled.
+/// Passing [`wgpu::PowerPreference::None`] restores Rune's default automatic selection (leaving
+/// the choice to the browser on the web). Live devices keep their existing adapter; devices
+/// recreated after loss follow the active preference.
+///
+/// # Example
+///
+/// ```no_run
+/// rune::set_gpu_power_preference(rune::wgpu::PowerPreference::HighPerformance);
+/// ```
+pub fn set_gpu_power_preference(preference: wgpu::PowerPreference) {
+    apply_gpu_power_preference(
+        preference,
+        crate::gpu::power::choose,
+        invalidate_prewarm_for_policy,
+    );
+}
+
+/// Updates the power preference before invalidating any prewarmed or parked GPU so a restarted
+/// thread always reads the new preference.
+pub(super) fn apply_gpu_power_preference(
+    preference: wgpu::PowerPreference,
+    choose: impl FnOnce(wgpu::PowerPreference) -> bool,
+    invalidate: impl FnOnce(),
+) {
+    if choose(preference) {
+        invalidate();
+    }
+}
+
 fn invalidate_prewarm_for_policy() {
     #[cfg(target_os = "macos")]
     prewarm::restart();
@@ -844,3 +890,6 @@ mod tests;
 #[cfg(test)]
 #[path = "device_limits_tests.rs"]
 mod limits_tests;
+#[cfg(test)]
+#[path = "device_power_tests.rs"]
+mod power_tests;
