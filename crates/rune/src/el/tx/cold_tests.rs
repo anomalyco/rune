@@ -33,6 +33,7 @@ fn hot_requests_and_reads_box_nothing() {
     tx.trace_event("ignored");
     tx.trace_channel("ignored", "level", 1.0);
     assert!(!tx.tracing());
+    assert!(!tx.text_focused());
     assert!(!tx.frame_work());
     assert!(!tx.scroll_asked());
     assert!(tx.reveals_asked().is_empty() && tx.growth_asked().is_empty() && tx.tail_rooms_asked().is_empty());
