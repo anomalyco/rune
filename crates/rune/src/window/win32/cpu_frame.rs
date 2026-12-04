@@ -223,7 +223,7 @@ impl Host {
             let scale = w.window.scale_factor() as f32;
             let rt = self.app.rt_mut();
             if size.width > 0 && size.height > 0 {
-                w.resize_surface(None, size);
+                w.resize_surface(None, size, &mut self.meter);
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(rt, &w.window);

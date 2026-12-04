@@ -21,6 +21,19 @@ impl RuntimeCore {
         self.paint.srgb_blend()
     }
 
+    /// Sets whether this runtime uses a transparent alpha background (`false` by default).
+    pub fn set_transparent(&mut self, transparent: bool) {
+        if self.transparent != transparent {
+            self.transparent = transparent;
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Whether this runtime uses a transparent alpha background (`false` by default).
+    pub fn transparent(&self) -> bool {
+        self.transparent
+    }
+
     /// Set the maximum number of native `El::system_material` views this runtime admits per frame
     /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), as
     /// [`App::max_native_materials`](crate::App::max_native_materials) does for a window. Visible

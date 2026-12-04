@@ -324,7 +324,7 @@ impl FrameHost for WindowFrame<'_> {
                 return Acquire::Missed(Missed::Occluded);
             }
             AcquirePrep::Reconfigure(width, height) => {
-                let _ = l.resize_surface(Some(gpu), winit::dpi::PhysicalSize::new(width, height));
+                let _ = l.resize_surface(Some(gpu), winit::dpi::PhysicalSize::new(width, height), &mut self.host.meter);
                 if !l.surface_ok {
                     self.host.meter.failed(Missed::Unconfigured);
                     return Acquire::Missed(Missed::Unconfigured);
@@ -681,7 +681,10 @@ impl FrameHost for WindowFrame<'_> {
                 _ => None,
             };
             match configured {
-                Some(Ok(())) => l.note_surface_configured(),
+                Some(Ok(())) => {
+                    l.note_surface_configured();
+                    self.host.meter.configured();
+                }
                 Some(Err(error)) => {
                     eprintln!("rune: a window's surface refused its frame latency: {error}");
                     l.surface_ok = false;

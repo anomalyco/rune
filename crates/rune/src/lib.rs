@@ -460,6 +460,7 @@ pub use render::MAX_BACKDROP_BLURS;
 pub use render::PrewarmEffects;
 pub use render::RendererKind;
 pub use render::gpu_events::GpuEvent;
+pub use render::gpu_events::gpu_ready_instant;
 pub use render::gpu_events::on_gpu;
 pub use render::prewarm_gpu;
 pub use render::prewarm_gpu_on;

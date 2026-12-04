@@ -419,7 +419,7 @@ impl AndroidSurface {
         let Some(attached) = &mut self.surface else {
             return false;
         };
-        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, renderer, &mut self.alpha, rt);
+        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, renderer, &mut self.alpha, rt, None);
         if ok {
             self.surface_srgb_blend = rt.srgb_blend();
         }

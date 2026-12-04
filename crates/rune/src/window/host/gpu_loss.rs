@@ -361,7 +361,10 @@ impl Host {
             Ok(config)
         };
         let config = match setup() {
-            Ok(cfg) => cfg,
+            Ok(cfg) => {
+                self.meter.configured();
+                cfg
+            }
             Err(err) => {
                 drop(surface);
                 let kind = if err.kind == crate::gpu::fallback::Failure::DeviceLost {

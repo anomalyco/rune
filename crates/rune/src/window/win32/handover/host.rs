@@ -162,8 +162,9 @@ impl Host {
             }
             self.terminal_loss.attach_gpu(&gpu);
         }
+        self.meter.configured();
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
-            if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut()) {
+            if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut(), Some(&mut self.meter)) {
                 w.alpha = None;
                 drop((surface, renderer, gpu));
                 drop(handover);
@@ -215,7 +216,7 @@ impl Host {
             w.surface_retries.note_software();
         }
         // The window changed size while the GPU was made.
-        if size.width > 0 && size.height > 0 { w.resize_surface(Some(&*gpu), size); }
+        if size.width > 0 && size.height > 0 { w.resize_surface(Some(&*gpu), size, &mut self.meter); }
         // A window that hands over names its effects when the hand-over is committed
         // (`hand_over_if_done`). Named here, the hand-over frame's own prepare would start the
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
@@ -233,7 +234,7 @@ impl Host {
         if !matches!(l.native.mode, SurfaceMode::HandingOver { paused: false, .. }) { return; }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             let Some(surface) = l.surface.as_ref() else { return };
-            let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut());
+            let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), Some(&mut self.meter));
             l.native.slot.reconfigured(ok);
             if !ok {
                 l.surface_ok = false;
@@ -245,7 +246,7 @@ impl Host {
             return;
         }
         if l.surface_ok {
-            let _ = l.resize_surface(Some(&**gpu), inner);
+            let _ = l.resize_surface(Some(&**gpu), inner, &mut self.meter);
             if !l.surface_ok {
                 return;
             }

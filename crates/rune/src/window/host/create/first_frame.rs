@@ -13,7 +13,7 @@ impl Host {
             let size = w.window.inner_size();
             let scale = w.window.scale_factor() as f32;
             if size.width > 0 && size.height > 0 {
-                w.resize_surface(gpu, size);
+                w.resize_surface(gpu, size, &mut self.meter);
                 self.app.rt_mut().set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(self.app.rt_mut(), &w.window);

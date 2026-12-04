@@ -373,6 +373,29 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn srgb_blend(&self) -> bool { self.core().srgb_blend() }
 
+    /// Enables or disables a transparent alpha background for this runtime, matching
+    /// [`WindowOptions::transparent`](crate::WindowOptions::transparent) (`false` by default).
+    ///
+    /// When enabled (and no opaque backdrop fallback is active), [`Self::clear_color`] returns
+    /// `[0.0, 0.0, 0.0, 0.0]` instead of the root element's opaque fill, allowing headless and
+    /// offscreen renders to exercise transparent compositing.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// assert!(!rt.transparent());
+    /// rt.set_transparent(true);
+    /// assert!(rt.transparent());
+    /// assert_eq!(rt.clear_color(), [0.0, 0.0, 0.0, 0.0]);
+    /// ```
+    #[inline(always)]
+    pub fn set_transparent(&mut self, transparent: bool) { self.core_mut().set_transparent(transparent); }
+
+    /// Whether this runtime uses a transparent alpha background (`false` by default).
+    #[inline(always)]
+    pub fn transparent(&self) -> bool { self.core().transparent() }
+
     /// Set the maximum number of native `El::system_material` views this runtime admits per frame
     /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), as
     /// [`App::max_native_materials`](crate::App::max_native_materials) does for a window.

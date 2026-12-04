@@ -133,3 +133,41 @@ fn surface_meter_and_read_tolerate_poisoned_shared_mutex() {
     assert_eq!(snap.totals.presents, 1);
     assert_eq!(snap.per_second.presents, 1);
 }
+
+#[test]
+fn surface_configure_count_tracks_totals_rates_summary_and_runtime_visibility() {
+    use crate::{Env, Runtime, el};
+
+    let (mut meter, start) = meter();
+    let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    rt.core_mut().host.surface_stats = Some(meter.shared());
+
+    assert_eq!(rt.surface_stats().unwrap().totals.configures, 0);
+
+    meter.configured();
+    meter.configured();
+    let immediate = rt.surface_stats().expect("attached surface stats");
+    assert_eq!(immediate.totals.configures, 2, "configures publish immediately to totals");
+    assert_eq!(immediate.per_second.configures, 0, "rates wait for a whole second");
+    assert!(immediate.summary().contains("2 configures"), "{}", immediate.summary());
+
+    assert!(meter.tick(start + Duration::from_secs(1)).is_none());
+    let rolled = meter.shared.lock().unwrap().clone();
+    assert_eq!(rolled.totals.configures, 2);
+    assert_eq!(rolled.per_second.configures, 2);
+
+    // Steady-state frames with zero reconfigures keep totals fixed and drop per-second rate to 0.
+    for _ in 0..60 {
+        meter.redraw(true);
+        meter.presented();
+    }
+    assert!(meter.tick(start + Duration::from_secs(2)).is_none());
+    let steady = meter.shared.lock().unwrap().clone();
+    assert_eq!(steady.totals.configures, 2);
+    assert_eq!(steady.per_second.configures, 0);
+
+    // Stale stats zero per_second while preserving totals.
+    let stale = steady.aged(start + Duration::from_secs(5));
+    assert_eq!(stale.totals.configures, 2);
+    assert_eq!(stale.per_second.configures, 0);
+}
