@@ -4,6 +4,8 @@
 use super::*;
 use super::style::{TableBody, TableFrame};
 
+#[cfg(test)]
+mod card_tests;
 mod measure;
 pub(super) use measure::auto_layout;
 #[cfg(test)]
@@ -406,21 +408,21 @@ impl Renderer<'_> {
                     rows = rows.child(row);
                 }
                 let rows = if self.streaming { rows.growth_card(inset, 0.0) } else { rows };
-                if let Some((widths, _)) = &fixed {
+                if fixed.is_some() {
                     // Keep the raised `bg_base` body card stationary inside `decor` behind the
-                    // horizontal scroll viewport so `scroll_edge_fade` fades only cell ink and
-                    // row rules—header into the frame fill, body into `body.fill`—while all four
-                    // inner corners and the elevation stay put.
-                    let head_h = self.head_height(t, widths, head_font, head_pad);
+                    // horizontal scroll viewport—spanning `tbc`'s exact laid-out vertical bounds—so
+                    // `scroll_edge_fade` fades only cell ink and row rules while all four inner
+                    // corners, row-hover corner clips and the elevation stay put.
                     let card_bg = el()
                         .key("tb")
-                        .pin(Some(inset), Some(inset + head_h), Some(inset), Some(inset))
+                        .pin(Some(inset), Some(0.0), Some(inset), None)
+                        .span_y_of("tbc")
                         .radius(body.radius)
                         .fill(body.fill)
                         .a11y_hidden();
                     let card_bg = if self.streaming { card_bg.growth_card(inset, 0.0) } else { card_bg };
                     decor = decor.child(body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)));
-                    frame = frame.child(rows);
+                    frame = frame.child(rows.clip_in_scroll());
                 } else {
                     let card = col().key("tb").w_full().radius(body.radius).fill(body.fill);
                     let card = if self.streaming { card.growth_card(inset, 0.0) } else { card };

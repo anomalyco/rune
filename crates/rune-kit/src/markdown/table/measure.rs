@@ -1,4 +1,4 @@
-//! Table column width solving, row-width caching, and header row height measurement.
+//! Table column width solving and row-width caching.
 
 use super::*;
 
@@ -121,51 +121,6 @@ fn font_key(f: TextStyle) -> (u32, u32, u32, u32, String) {
 }
 
 impl Renderer<'_> {
-    /// Laid-out height in points of the header row `t.head` across fixed column `widths`, so a
-    /// stationary body card behind a sideways-scrolling table starts cleanly at the header's
-    /// bottom edge even when header cells wrap or carry inline code or link icons.
-    pub(super) fn head_height(&self, t: &Table, widths: &[f32], font: TextStyle, [pad_x, pad_y]: [f32; 2]) -> f32 {
-        let mut text_h = font.line_px();
-        let mut boxes = Vec::new();
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for (j, &col_w) in widths.iter().enumerate() {
-            let Some(inl) = t.head.get(j).filter(|c| !c.text.is_empty()) else { continue };
-            let avail_w = (col_w - self.pad_left(j, pad_x) - pad_x).max(0.0) + (1.0 / 256.0);
-            let resolved = self.resolve_links(inl);
-            let spans = self.spans_resolved(&resolved, font);
-            let mut opts = rune::text::RichLayoutOptions::new();
-            if self.wrap_anywhere {
-                opts = opts.wrap_anywhere();
-            }
-            if let Some(dir) = super::bidi::inline_dir(inl) {
-                opts = opts.direction(dir);
-            }
-            boxes.clear();
-            ranges.clear();
-            if let Some([size, gap]) = self.s.link_icon {
-                for (a, b, url) in &resolved.links {
-                    if link_icon::link_host(url).is_none()
-                        || resolved.text.get(*a..*b).is_none_or(|s| s.trim().is_empty())
-                        || *a >= resolved.text.len()
-                        || !resolved.text.is_char_boundary(*a)
-                    {
-                        continue;
-                    }
-                    let word = resolved.text[*a..].find(char::is_whitespace).unwrap_or(resolved.text.len() - *a);
-                    let end = *a + word;
-                    if word == 0 || ranges.iter().any(|&(rs, re)| rs < end && *a < re) {
-                        continue;
-                    }
-                    ranges.push((*a, end));
-                    boxes.push((*a, rune::InlineBox::new(size + gap, 0.0)));
-                }
-            }
-            let (_, h) = rune::text::measure_inline_with(&resolved.text, &spans, &boxes, font, Some(avail_w), opts);
-            text_h = text_h.max(h);
-        }
-        text_h + 2.0 * pad_y
-    }
-
     /// Column widths from the header and every finished row, cached by content and font. A last
     /// row without a newline is still arriving only while the text streams; otherwise the
     /// document is whole and it counts too.

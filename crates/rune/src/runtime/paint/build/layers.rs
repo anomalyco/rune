@@ -149,6 +149,40 @@ impl paint_state::PaintState {
 impl RuntimeCore {
     // Phases of `build`'s single paint loop; keep them inlined into it.
     #[inline(always)]
+    fn clamp_to_scroll_viewport(&self, node_idx: usize, mut mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+        let n = &self.tree.nodes[node_idx];
+        if !n.vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
+            return mask;
+        }
+        let Some(v) = std::iter::successors(
+            n.parent.filter(|_| n.above.is_none()),
+            |&p| self.tree.nodes[p].parent.filter(|_| self.tree.nodes[p].above.is_none()),
+        )
+        .find(|&p| self.tree.nodes[p].scroll.is_some()) else {
+            return mask;
+        };
+        let [dx, dy, dw, dh] = self.paint.unturned_drawn.get(v)
+            .filter(|_| self.paint.inh_scratch[v].turn != 0)
+            .map_or_else(|| self.paint.drawn[v], |&(b, _)| [b[0], b[1], b[2] - b[0], b[3] - b[1]]);
+        let vr = if snap_disabled || self.tree.nodes[v].vis_flags.no_pixel_snap() {
+            [dx * s, dy * s, (dx + dw) * s, (dy + dh) * s]
+        } else {
+            let snap_px = |pt: f32| grid(pt, s) * s;
+            [snap_px(dx), snap_px(dy), snap_px(dx + dw), snap_px(dy + dh)]
+        };
+        let axes = self.tree.nodes[v].scroll_axes;
+        if axes.x() {
+            mask[0] = mask[0].max(vr[0]);
+            mask[2] = mask[2].min(vr[2]);
+        }
+        if axes.y() {
+            mask[1] = mask[1].max(vr[1]);
+            mask[3] = mask[3].min(vr[3]);
+        }
+        mask
+    }
+
+    #[inline(always)]
     pub(super) fn prepare_dissolve(&mut self) {
         let n_nodes = self.tree.nodes.len();
         // One linear pass, including retained exits, Live opacity, presence and loops. Reuse
@@ -216,16 +250,18 @@ impl RuntimeCore {
             if let Some(radius) = ancestor.vis.clip_radius {
                 let [x, y, w, h] = self.paint.unturned_drawn.get(p).filter(|_| k != 0)
                     .map_or_else(|| self.paint.drawn[p].map(|v| v * s), |&(b, _)| [b[0] * s, b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s]);
+                let mask = self.clamp_to_scroll_viewport(p, [x, y, x + w, y + h], pinh.snap_off() || ancestor.vis_flags.no_pixel_snap(), s);
+                let (mw, mh) = ((mask[2] - mask[0]).max(0.0), (mask[3] - mask[1]).max(0.0));
                 let radii = ancestor.vis.clip_corners.unwrap_or_else(|| {
                     if ancestor.vis.radii() != [0.0; 4] {
                         self.scene.presented(ancestor.id).map_or(ancestor.vis.radii(), |p| p.radius.0)
                     } else { [radius; 4] }
                 }).map(|radius| {
-                    let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s).min(w.min(h) * 0.5);
+                    let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s).min(mw.min(mh) * 0.5);
                     if ancestor.vis_flags.continuous_corners() { -radius } else { radius }
                 });
                 let start = self.instances.len();
-                let mut marker = Instance::begin_layer([x, y, w, h], [x, y, x + w, y + h], Default::default());
+                let mut marker = Instance::begin_layer([mask[0], mask[1], mw, mh], mask, Default::default());
                 marker.round_clip_corners(radii);
                 self.instances.push(marker);
                 layers.push((p, start, surfaces_len));
@@ -342,6 +378,8 @@ impl RuntimeCore {
             }
         }
         // A negative clip radius rounds with continuous corners (`render::corner_extent`).
+        let mask_r = self.clamp_to_scroll_viewport(i, r, pinh.snap_off() || n.vis_flags.no_pixel_snap(), s);
+        let (mw, mh) = ((mask_r[2] - mask_r[0]).max(0.0), (mask_r[3] - mask_r[1]).max(0.0));
         let mut own_round = n.vis.clip_corners.or_else(|| {
             n.vis.clip_radius.map(|radius| {
                 if n.vis.radii() != [0.0; 4] {
@@ -351,12 +389,12 @@ impl RuntimeCore {
                 }
             })
         }).map(|radii| {
-            let half = w.min(h) * 0.5;
+            let half = mw.min(mh) * 0.5;
             let radii = radii.map(|radius| {
                 let r = (radius.max(0.0) * sc * s).min(half);
                 if n.vis_flags.continuous_corners() && r > 0.0 { -r } else { r }
             });
-            (r, radii)
+            (mask_r, radii)
         });
         let mut hit_clip = intersect(pinh.clip, *clip);
         if let Some((rect, _)) = own_round { hit_clip = intersect(hit_clip, rect); }

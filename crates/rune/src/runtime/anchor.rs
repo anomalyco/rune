@@ -326,6 +326,7 @@ impl Measurement<'_> {
     pub(super) fn place(&mut self, taffy: &LayoutEngine, nodes: &mut [Node]) {
         self.node_index.rebuild(nodes.len());
         let mut deferred = Vec::new();
+        let mut span_y = Vec::new();
         for i in 0..nodes.len() {
             let id = if nodes[i].id != NodeId(0) {
                 debug_assert_eq!(self.path_ids.get(&nodes[i].path).copied(), Some(nodes[i].id));
@@ -382,9 +383,46 @@ impl Measurement<'_> {
             }
             nodes[i].target = if resolved { [x, y, x + l.w, y + l.h] } else { [0.0; 4] };
             nodes[i].inset = l.inset;
+            if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
+                span_y.push(i);
+            }
         }
         if !deferred.is_empty() {
             self.place_deferred(nodes, &mut deferred);
+        }
+        for i in span_y {
+            self.place_span_y(nodes, i);
+        }
+    }
+
+    fn place_span_y(&self, nodes: &mut [Node], i: usize) {
+        let Some(parent) = nodes[i].parent else { return };
+        let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
+        let mut found = None;
+        let mut j = parent + 1;
+        while j < nodes.len() && nodes[j].parent.is_some_and(|p| p >= parent) {
+            if j != i && !in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
+                found = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(j) = found else { return };
+        let py = nodes[parent].target[1];
+        let y0 = nodes[j].target[1];
+        let h = (nodes[j].target[3] - y0).max(0.0);
+        let dy = y0 - nodes[i].target[1];
+        nodes[i].local.y = y0 - py;
+        nodes[i].local.h = h;
+        nodes[i].target[1] = y0;
+        nodes[i].target[3] = y0 + h;
+        if dy != 0.0 {
+            let mut k = i + 1;
+            while k < nodes.len() && nodes[k].parent.is_some_and(|p| p >= i) {
+                nodes[k].target[1] += dy;
+                nodes[k].target[3] += dy;
+                k += 1;
+            }
         }
     }
 
