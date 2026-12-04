@@ -13,11 +13,44 @@ use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
 use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 use crate::image::{Image, Input};
 use crate::pixels::Pixels;
-use crate::{DecodeFailure, ImageId, ImageLimits, State, MAX_SIDE};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::ImageError;
+use crate::{DecodeFailure, ImageError, ImageId, ImageLimits, State, MAX_SIDE};
 #[cfg(target_arch = "wasm32")]
 use crate::from_url;
+
+/// Why [`ImageCache::try_rgba_into`] rejected an RGBA buffer without modifying the target
+/// [`Pixels`] handle.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgbaError {
+    /// Width or height exceeded Rune's per-side raster limit (`max_side`, currently 8192 px).
+    DimensionsTooLarge { width: u32, height: u32, max_side: u32 },
+    /// `bytes.len()` did not equal `width * height * 4`.
+    ByteLengthMismatch { expected: usize, actual: usize },
+    /// The shared background image worker could not be started to build mipmaps off-thread.
+    WorkerStopped,
+}
+
+impl std::fmt::Display for RgbaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DimensionsTooLarge { width, height, max_side } => {
+                write!(f, "RGBA dimensions {width}x{height} exceed maximum side of {max_side} px")
+            }
+            Self::ByteLengthMismatch { expected, actual } => {
+                write!(f, "RGBA byte length {actual} does not match expected {expected} bytes")
+            }
+            Self::WorkerStopped => f.write_str("image worker stopped"),
+        }
+    }
+}
+
+impl std::error::Error for RgbaError {}
+
+impl From<RgbaError> for ImageError {
+    fn from(err: RgbaError) -> Self {
+        ImageError(err.to_string())
+    }
+}
 
 /// Construct once during app setup. The cache deduplicates by content, not a path or pointer;
 /// dropping all handles releases decoded pixels. Its images decode on the process's decoder
@@ -203,6 +236,8 @@ impl ImageCache {
     /// the same handle so an older worker never overwrites a newer frame. Passing zero width or
     /// height with empty `bytes` clears `target` to empty; oversized dimensions (over 8192
     /// pixels per side) or a mismatched byte length are ignored without modifying `target`.
+    /// To detect and handle rejected buffers instead of ignoring them, use
+    /// [`ImageCache::try_rgba_into`].
     ///
     /// # Example
     /// ```
@@ -215,17 +250,52 @@ impl ImageCache {
     /// assert_eq!(thumb.size(), (4, 4));
     /// ```
     pub fn rgba_into(&self, target: &Pixels, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) {
+        let _ignored = self.try_rgba_into(target, width, height, bytes);
+    }
+
+    /// Fallible form of [`ImageCache::rgba_into`] that validates dimensions and byte length
+    /// synchronously and returns [`RgbaError`] instead of silently dropping an invalid buffer.
+    ///
+    /// On `Err`, `target` is left unchanged, no in-flight update is superseded, and no waker
+    /// fires. Passing zero width or height with empty `bytes` clears `target` to empty and
+    /// returns `Ok(())`. Check [`ImageLimits::new`](crate::ImageLimits::new)
+    /// (`.max_side()`, currently 8192 px) when capping dimensions up front.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::{ImageCache, Pixels, RgbaError};
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let thumb = Pixels::new();
+    /// assert!(cache.try_rgba_into(&thumb, 4, 4, vec![200u8; 4 * 4 * 4]).is_ok());
+    /// assert_eq!(thumb.size(), (4, 4));
+    /// assert_eq!(
+    ///     cache.try_rgba_into(&thumb, 4, 4, vec![0u8; 4]),
+    ///     Err(RgbaError::ByteLengthMismatch { expected: 64, actual: 4 }),
+    /// );
+    /// assert_eq!(thumb.size(), (4, 4));
+    /// ```
+    pub fn try_rgba_into(
+        &self,
+        target: &Pixels,
+        width: u32,
+        height: u32,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Result<(), RgbaError> {
         let bytes = bytes.into();
-        let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
-        if expected != Some(bytes.len()) {
-            return;
+        if width > MAX_SIDE || height > MAX_SIDE {
+            return Err(RgbaError::DimensionsTooLarge { width, height, max_side: MAX_SIDE });
+        }
+        // Both sides are <= MAX_SIDE (8192), so width * height * 4 <= 256 MiB and never overflows
+        // usize on 32-bit (wasm32) or 64-bit targets.
+        let expected = (width as usize) * (height as usize) * 4;
+        if bytes.len() != expected {
+            return Err(RgbaError::ByteLengthMismatch { expected, actual: bytes.len() });
         }
         if width == 0 || height == 0 {
             target.set(width, height, Vec::new());
-            return;
-        }
-        if width > MAX_SIDE || height > MAX_SIDE {
-            return;
+            return Ok(());
         }
         let ticket = target.advance_ticket();
         #[cfg(not(target_arch = "wasm32"))]
@@ -237,13 +307,15 @@ impl ImageCache {
                 {
                     (self.waker)();
                 }
-                return;
+                return Ok(());
             }
-            let _ = decode_later(Job {
+            if !decode_later(Job {
                 target: JobTarget::Pixels { target: target.downgrade(), ticket },
                 input,
                 waker: self.waker.clone(),
-            });
+            }) {
+                return Err(RgbaError::WorkerStopped);
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -258,6 +330,7 @@ impl ImageCache {
                 }
             });
         }
+        Ok(())
     }
 
     /// Queues an `rgba_into` mip build behind a test gate so tests can force out-of-order
@@ -382,51 +455,5 @@ impl ImageCache {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    #[test]
-    fn request_set_recovers_from_poisoned_entries_and_runs_waker_unlocked() {
-        let slot: Arc<OnceLock<Arc<ImageCache>>> = Arc::new(OnceLock::new());
-        let slot_for_waker = slot.clone();
-        let unlocked_in_waker = Arc::new(AtomicBool::new(false));
-        let unlocked_flag = unlocked_in_waker.clone();
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let wakes_for_waker = wakes.clone();
-
-        let cache = Arc::new(ImageCache::new(Arc::new(move || {
-            let count = wakes_for_waker.fetch_add(1, Ordering::SeqCst) + 1;
-            if count == 1
-                && let Some(cache) = slot_for_waker.get()
-            {
-                if !matches!(cache.entries.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
-                    unlocked_flag.store(true, Ordering::SeqCst);
-                }
-                let nested = cache.rgba(1, 1, vec![1, 2, 3, 255]);
-                assert_eq!(nested.size(), Some([1, 1]));
-            }
-        })));
-        assert!(slot.set(cache.clone()).is_ok());
-
-        let cache_to_poison = cache.clone();
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = cache_to_poison.entries.lock().unwrap();
-            panic!("poison ImageCache::entries");
-        }));
-        assert!(poisoned.is_err());
-        assert!(cache.entries.lock().is_err(), "entries mutex should be poisoned");
-
-        let inline = cache.rgba(2, 2, [10, 20, 30, 255].repeat(4));
-        assert_eq!(inline.size(), Some([2, 2]));
-        assert!(unlocked_in_waker.load(Ordering::SeqCst), "waker must run with entries unlocked");
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
-
-        let hit = cache.rgba(2, 2, [10, 20, 30, 255].repeat(4));
-        assert!(Arc::ptr_eq(inline.state(), hit.state()));
-        assert_eq!(wakes.load(Ordering::SeqCst), 2, "cache hit must not re-wake");
-
-        let srcset = cache.url_set(&[("https://example.com/pic-320.avif", 320)], 100.0, 1.0);
-        assert_eq!(srcset.pixels().source_set(), Some("https://example.com/pic-320.avif 320w"));
-    }
-}
+#[path = "cache_tests.rs"]
+mod tests;

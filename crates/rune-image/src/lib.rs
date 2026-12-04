@@ -44,6 +44,7 @@ mod tests;
 
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
+pub use cache::RgbaError;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;
