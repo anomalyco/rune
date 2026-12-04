@@ -114,8 +114,11 @@ pub(super) fn key_modifier_state(
     let eff = state.serialize_mods(effective);
     let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective);
     let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, effective);
+    // xkbcommon 0.9 maps xkb_state_led_*_is_active's -1 (absent LED) to true via `!= 0`,
+    // so check that the keymap defines the LED before querying its state.
+    let scroll_led = state.get_keymap().led_get_index(xkb::LED_NAME_SCROLL);
     let scroll_lock = masks.scroll_lock_active(eff)
-        || state.led_name_is_active(xkb::LED_NAME_SCROLL);
+        || (scroll_led != xkb::LED_INVALID && state.led_index_is_active(scroll_led));
     let alt_graph = masks.alt_graph_active(eff);
     crate::KeyModifierState::default()
         .with_caps_lock(caps_lock)
