@@ -182,7 +182,7 @@ impl Host {
             Some(handover) => {
                 let vendor = gpu.adapter.get_info().vendor;
                 w.native.video_layers.hold_premultiplied(
-                    vrr_guard(vendor) && config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    hold_premultiplied(self.options.transparent, vendor, config.alpha_mode),
                 );
                 w.native.mode = SurfaceMode::HandingOver { cpu, handover, done: None, readback: None, since: crate::time::now(), nudged: None, tries, paused: false };
             }

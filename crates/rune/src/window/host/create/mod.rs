@@ -445,11 +445,11 @@ impl Host {
             };
             let last_maximized = window.is_maximized();
             let mut video_layers = crate::window::win32::video_layer::VideoLayers::default();
-            video_layers.hold_premultiplied(
-                !self.options.transparent
-                    && handover::vrr_guard(gpu.adapter.get_info().vendor)
-                    && config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
-            );
+            video_layers.hold_premultiplied(handover::hold_premultiplied(
+                self.options.transparent,
+                gpu.adapter.get_info().vendor,
+                config.alpha_mode,
+            ));
             Native { cloak, frame, mode, a11y_start, last_maximized, video_layers, ..Default::default() }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

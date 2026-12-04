@@ -1,0 +1,1 @@
+- **Windows transparent DirectComposition idle fix**: Transparent windows (`WindowOptions::transparent == true`) using DirectComposition handover now hold their premultiplied swap chain and skip `VideoLayers` alpha rebinding (`fixed_alpha`), preventing an infinite full-VSync redraw loop after `OPAQUE_AFTER` (2 s) when idle while preserving DirectComposition video layers.

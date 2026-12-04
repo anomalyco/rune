@@ -464,6 +464,30 @@ fn vrr_alpha_mode_premultiplies_initial_nvidia_directcomposition_only() {
     }
 }
 
+#[test]
+fn hold_premultiplied_covers_transparent_windows_and_nvidia_vrr_guard() {
+    use super::hold_premultiplied;
+    use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+    // Transparent DirectComposition windows hold PreMultiplied on every GPU vendor so
+    // VideoLayers never tries to downgrade them back to Opaque after OPAQUE_AFTER.
+    for vendor in [0x10DE, 0x1002, 0x8086, 0x1414, 0x0000] {
+        assert!(hold_premultiplied(true, vendor, PreMultiplied), "transparent {vendor:#x}");
+        for mode in [Auto, Opaque, PostMultiplied, Inherit] {
+            assert!(!hold_premultiplied(true, vendor, mode), "transparent {vendor:#x} {mode:?}");
+        }
+    }
+
+    // Opaque windows hold PreMultiplied only on NVIDIA adapters (vrr_guard) configured PreMultiplied.
+    assert!(hold_premultiplied(false, 0x10DE, PreMultiplied));
+    for mode in [Auto, Opaque, PostMultiplied, Inherit] {
+        assert!(!hold_premultiplied(false, 0x10DE, mode), "opaque NVIDIA {mode:?}");
+    }
+    for vendor in [0x1002, 0x8086, 0x1414, 0x0000] {
+        assert!(!hold_premultiplied(false, vendor, PreMultiplied), "opaque {vendor:#x}");
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {

@@ -52,7 +52,9 @@ mod thread;
 pub(in crate::window) use surface::{GpuJob, PrepareOutcome, Prepared, Readback, SurfaceMode};
 #[cfg(target_os = "windows")]
 pub(crate) use thread::warm_gpu_cache;
-pub(crate) use surface::{vrr_alpha_mode, vrr_guard};
+pub(crate) use surface::{hold_premultiplied, vrr_alpha_mode};
+#[cfg(test)]
+pub(crate) use surface::vrr_guard;
 
 /// Outcome of the background GPU preparation thread (`prepare`), generic over the prepared payload.
 #[derive(Debug, PartialEq, Eq)]
