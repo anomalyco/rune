@@ -80,6 +80,21 @@ fn the_icon_is_argb_in_network_order() {
     assert!(matches!(pixmaps_from_icon(&TrayIcon::rgba(u32::MAX, 1, Vec::new())), Err(TrayError::Backend(_))));
 }
 
+#[test]
+fn multi_scale_icon_publishes_all_non_empty_pixmaps_in_order() {
+    let icon = TrayIcon::rgba(1, 1, vec![1, 2, 3, 4])
+        .with_rgba(2, 1, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+    assert_eq!(
+        pixmaps_from_icon(&icon).unwrap(),
+        vec![
+            (1, 1, vec![4, 1, 2, 3]),
+            (2, 1, vec![40, 10, 20, 30, 80, 50, 60, 70]),
+        ]
+    );
+    let overflow = TrayIcon::rgba(1, 1, vec![1, 2, 3, 4]).with_rgba(u32::MAX, 1, Vec::new());
+    assert!(matches!(pixmaps_from_icon(&overflow), Err(TrayError::Backend(_))));
+}
+
 fn item(icon_name: &str) -> Item {
     let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4])).icon_name(icon_name);
     let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();

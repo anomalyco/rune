@@ -141,11 +141,66 @@ fn make_image_sets_point_size_template_accessibility_and_premultiplied_pixels() 
 }
 
 #[test]
+fn make_image_attaches_multiple_scale_representations_and_honors_point_size() {
+    // 1x (22x22) + 2x (44x44) at default bar thickness (22 pt).
+    let mut px_1x = vec![0u8; 22 * 22 * 4];
+    px_1x[0..4].copy_from_slice(&[200, 100, 50, 128]);
+    let mut px_2x = vec![0u8; 44 * 44 * 4];
+    px_2x[0..4].copy_from_slice(&[100, 200, 50, 255]);
+    let multi = TrayIcon::rgba(22, 22, px_1x).with_rgba(44, 44, px_2x).template(true);
+    let image = make_image(&multi, 22.0, "Multi").unwrap();
+    assert_eq!(image.size(), NSSize::new(22.0, 22.0));
+    assert!(image.isTemplate());
+    let reps = image.representations();
+    assert_eq!(reps.len(), 2);
+
+    let rep_1x = reps.objectAtIndex(0);
+    assert_eq!(rep_1x.pixelsWide(), 22);
+    assert_eq!(rep_1x.pixelsHigh(), 22);
+    assert_eq!(rep_1x.size(), NSSize::new(22.0, 22.0));
+    let bmp_1x = rep_1x.downcast::<NSBitmapImageRep>().expect("NSBitmapImageRep");
+    // SAFETY: bitmap owns 22x22x4 bytes.
+    let p0_1x = unsafe { std::slice::from_raw_parts(bmp_1x.bitmapData(), 4) };
+    assert_eq!(p0_1x, &[100, 50, 25, 128]);
+
+    let rep_2x = reps.objectAtIndex(1);
+    assert_eq!(rep_2x.pixelsWide(), 44);
+    assert_eq!(rep_2x.pixelsHigh(), 44);
+    assert_eq!(rep_2x.size(), NSSize::new(22.0, 22.0));
+    let bmp_2x = rep_2x.downcast::<NSBitmapImageRep>().expect("NSBitmapImageRep");
+    // SAFETY: bitmap owns 44x44x4 bytes.
+    let p0_2x = unsafe { std::slice::from_raw_parts(bmp_2x.bitmapData(), 4) };
+    assert_eq!(p0_2x, &[100, 200, 50, 255]);
+
+    // Explicit 18x18 pt logical size with 18x18 (1x) + 36x36 (2x) bitmaps inside a 22 pt bar.
+    let compact = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4])
+        .with_rgba(36, 36, vec![255; 36 * 36 * 4])
+        .point_size(18.0, 18.0)
+        .template(true);
+    let compact_img = make_image(&compact, 22.0, "Compact").unwrap();
+    assert_eq!(compact_img.size(), NSSize::new(18.0, 18.0));
+    let compact_reps = compact_img.representations();
+    assert_eq!(compact_reps.len(), 2);
+    assert_eq!(compact_reps.objectAtIndex(0).pixelsWide(), 18);
+    assert_eq!(compact_reps.objectAtIndex(0).pixelsHigh(), 18);
+    assert_eq!(compact_reps.objectAtIndex(0).size(), NSSize::new(18.0, 18.0));
+    assert_eq!(compact_reps.objectAtIndex(1).pixelsWide(), 36);
+    assert_eq!(compact_reps.objectAtIndex(1).pixelsHigh(), 36);
+    assert_eq!(compact_reps.objectAtIndex(1).size(), NSSize::new(18.0, 18.0));
+}
+
+#[test]
 fn make_image_refuses_zero_or_mismatched_dimensions() {
     for (w, h, len) in [(0, 0, 0), (0, 16, 0), (16, 0, 0), (2, 2, 12)] {
         let icon = TrayIcon::rgba(w, h, vec![0; len]);
         assert!(matches!(make_image(&icon, 22.0, "T"), Err(TrayError::Backend(_))));
     }
+    let bad_extra_zero = TrayIcon::rgba(22, 22, vec![255; 22 * 22 * 4]).with_rgba(0, 44, Vec::new());
+    assert!(matches!(make_image(&bad_extra_zero, 22.0, "T"), Err(TrayError::Backend(_))));
+    let bad_extra_len = TrayIcon::rgba(22, 22, vec![255; 22 * 22 * 4]).with_rgba(44, 44, vec![0; 8]);
+    assert!(matches!(make_image(&bad_extra_len, 22.0, "T"), Err(TrayError::Backend(_))));
+    let bad_pt = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).point_size(0.0, 18.0);
+    assert!(matches!(make_image(&bad_pt, 22.0, "T"), Err(TrayError::Backend(_))));
 }
 
 #[test]

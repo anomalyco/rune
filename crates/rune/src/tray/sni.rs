@@ -48,17 +48,28 @@ pub(super) struct Native { id: u64, commands: Option<Sender<Command>>, worker: O
 
 fn backend(e: impl std::fmt::Display) -> TrayError { TrayError::Backend(e.to_string()) }
 
-/// ARGB32 in network byte order, as the spec's `IconPixmap` wants.
+/// ARGB32 in network byte order, as the spec's `IconPixmap` wants. Every non-empty bitmap on
+/// `icon` is included so tray hosts can pick the closest resolution for their panel.
 fn pixmaps_from_icon(icon: &TrayIcon) -> Result<Pixmaps, TrayError> {
-    if icon.width == 0 || icon.height == 0 {
-        return Ok(Vec::new());
+    let mut pixmaps = Vec::with_capacity(icon.bitmap_count());
+    for bitmap in icon.bitmaps() {
+        if bitmap.width == 0 || bitmap.height == 0 {
+            continue;
+        }
+        let width = i32::try_from(bitmap.width)
+            .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
+        let height = i32::try_from(bitmap.height)
+            .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
+        let argb = bitmap
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, a]| [a, r, g, b])
+            .collect();
+        pixmaps.push((width, height, argb));
     }
-    let width = i32::try_from(icon.width)
-        .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
-    let height = i32::try_from(icon.height)
-        .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
-    let argb = icon.rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [a, r, g, b]).collect();
-    Ok(vec![(width, height, argb)])
+    Ok(pixmaps)
 }
 
 fn properties(menu: &DbusMenu, id: i32) -> HashMap<String, OwnedValue> {

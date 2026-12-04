@@ -27,152 +27,16 @@ mod native;
 #[path = "tray/win32.rs"]
 mod native;
 
-/// The icon as straight (not premultiplied) RGBA rows, `width × height × 4` bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrayIcon {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
-    pub(crate) template: bool,
-}
-/// Largest side accepted by [`TrayIcon::from_png`] and [`TrayIcon::from_png_resized`], matching
-/// `rune-image`'s raster limit so decoded and resized RGBA buffers stay bounded and fit every
-/// platform backend's integer dimensions.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
-pub(super) const MAX_PNG_SIDE: u32 = 8192;
-
-/// Computes the target `(width, height)` that fits `(width, height)` inside a `size_px × size_px`
-/// box while preserving aspect ratio, scaling the longest side to `size_px` and clamping the
-/// shorter side to at least 1 pixel.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
-pub(super) fn scaled_icon_size(width: u32, height: u32, size_px: u32) -> (u32, u32) {
-    if width == 0 || height == 0 || size_px == 0 {
-        return (0, 0);
-    }
-    if width == height {
-        (size_px, size_px)
-    } else if width > height {
-        let nh = ((u64::from(height) * u64::from(size_px) + u64::from(width) / 2) / u64::from(width))
-            .clamp(1, u64::from(size_px)) as u32;
-        (size_px, nh)
-    } else {
-        let nw = ((u64::from(width) * u64::from(size_px) + u64::from(height) / 2) / u64::from(height))
-            .clamp(1, u64::from(size_px)) as u32;
-        (nw, size_px)
-    }
-}
-
-impl TrayIcon {
-    pub fn rgba(width: u32, height: u32, pixels: Vec<u8>) -> Self {
-        Self { width, height, rgba: pixels, template: false }
-    }
-
-    /// Decodes a PNG image synchronously into a straight-alpha sRGB RGBA8 [`TrayIcon`] at its
-    /// encoded dimensions.
-    ///
-    /// Any embedded RGB ICC profile is converted to sRGB. Fails with [`TrayError::Backend`] when
-    /// `bytes` is not a valid PNG or its dimensions are zero or exceed 8192 pixels on a side.
-    /// Returns [`TrayError::Unsupported`] on `wasm32` builds without the `png` feature.
-    ///
-    /// ```
-    /// use rune::{TrayError, TrayIcon};
-    ///
-    /// fn load_tray_icon(png_bytes: &[u8]) -> Result<TrayIcon, TrayError> {
-    ///     TrayIcon::from_png(png_bytes)
-    /// }
-    /// assert!(load_tray_icon(b"not a png").is_err());
-    /// ```
-    pub fn from_png(bytes: &[u8]) -> Result<Self, TrayError> {
-        #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-        {
-            let rgba = crate::image::png_rgba8(bytes)
-                .map_err(|e| TrayError::Backend(format!("invalid tray icon PNG: {e}")))?;
-            let (w, h) = rgba.dimensions();
-            if w == 0 || h == 0 {
-                return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
-            }
-            if w > MAX_PNG_SIDE || h > MAX_PNG_SIDE {
-                return Err(TrayError::Backend(format!(
-                    "tray icon dimensions {w}x{h} exceed maximum side {MAX_PNG_SIDE}"
-                )));
-            }
-            Ok(Self::rgba(w, h, rgba.into_raw()))
-        }
-        #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
-        {
-            let _ = bytes;
-            Err(TrayError::Unsupported)
-        }
-    }
-
-    /// Decodes a PNG image synchronously and resizes it to fit within a `size_px × size_px`
-    /// square while preserving its aspect ratio.
-    ///
-    /// A square PNG becomes `size_px × size_px`; a rectangular PNG scales its longest side to
-    /// `size_px` (clamping the shorter side to at least 1 pixel). Resampling runs in premultiplied
-    /// RGBA space using integer 2×2 box halving and separable area/bilinear passes so transparent
-    /// edges stay free of dark halos.
-    ///
-    /// Fails with [`TrayError::Backend`] when `size_px` is zero or exceeds 8192, or when `bytes`
-    /// is not a valid PNG. Returns [`TrayError::Unsupported`] on `wasm32` builds without the
-    /// `png` feature.
-    ///
-    /// ```
-    /// use rune::{TrayError, TrayIcon};
-    ///
-    /// fn load_tray_icon(png_bytes: &[u8]) -> Result<TrayIcon, TrayError> {
-    ///     TrayIcon::from_png_resized(png_bytes, 32)
-    /// }
-    /// assert!(load_tray_icon(b"not a png").is_err());
-    /// ```
-    pub fn from_png_resized(bytes: &[u8], size_px: u32) -> Result<Self, TrayError> {
-        #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-        {
-            if size_px == 0 {
-                return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
-            }
-            if size_px > MAX_PNG_SIDE {
-                return Err(TrayError::Backend(format!(
-                    "tray icon target size {size_px} exceeds maximum side {MAX_PNG_SIDE}"
-                )));
-            }
-            let icon = Self::from_png(bytes)?;
-            let (dst_w, dst_h) = scaled_icon_size(icon.width, icon.height, size_px);
-            if (dst_w, dst_h) == (icon.width, icon.height) {
-                return Ok(icon);
-            }
-            let resized = crate::platform::app_icon::resize::resize_icon_rgba(
-                icon.width,
-                icon.height,
-                &icon.rgba,
-                dst_w,
-                dst_h,
-            );
-            Ok(Self::rgba(dst_w, dst_h, resized))
-        }
-        #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
-        {
-            let _ = (bytes, size_px);
-            Err(TrayError::Unsupported)
-        }
-    }
-
-    /// Marks the icon as a macOS template image (`NSImage.isTemplate`).
-    ///
-    /// Template images use their alpha channel as a mask so macOS tints the glyph for light and
-    /// dark menu bars. Ignored on other platforms. Defaults to `false`.
-    ///
-    /// ```
-    /// use rune::TrayIcon;
-    ///
-    /// let icon = TrayIcon::rgba(32, 32, vec![0; 32 * 32 * 4]).template(true);
-    /// # let _ = icon;
-    /// ```
-    pub fn template(mut self, template: bool) -> Self {
-        self.template = template;
-        self
-    }
-}
+#[path = "tray/icon.rs"]
+mod icon;
+pub use icon::TrayIcon;
+#[cfg(test)]
+use icon::{MAX_PNG_SIDE, scaled_icon_size};
+#[cfg(target_os = "macos")]
+use icon::TrayBitmapRef;
+#[cfg(any(target_os = "windows", test))]
+use icon::select_bitmap_for_size;
+use icon::validate_icon;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -301,17 +165,6 @@ pub struct Tray {
 pub(crate) fn remove_all() {
     #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
     native::remove_all();
-}
-
-pub(super) fn validate_icon(icon: &TrayIcon) -> Result<(), TrayError> {
-    let expected = usize::try_from(icon.width)
-        .ok()
-        .and_then(|w| usize::try_from(icon.height).ok()?.checked_mul(w))
-        .and_then(|pixels| pixels.checked_mul(4));
-    if expected != Some(icon.rgba.len()) {
-        return Err(TrayError::Backend("tray icon size doesn't match its pixels".into()));
-    }
-    Ok(())
 }
 
 impl Tray {
@@ -666,8 +519,20 @@ pub(super) fn macos_icon_point_size(width: u32, height: u32, bar_thickness: f64)
     if width == 0 || height == 0 || !bar_thickness.is_finite() || bar_thickness <= 0.0 {
         return None;
     }
-    let pt_w = bar_thickness * (f64::from(width) / f64::from(height));
+    let pt_w = (bar_thickness * f64::from(width)) / f64::from(height);
     pt_w.is_finite().then_some((pt_w, bar_thickness))
+}
+
+/// Resolves the logical point size `(width, height)` for a macOS `NSImage`: uses
+/// `icon.point_size` when explicitly set, otherwise sizes the primary bitmap's aspect ratio to
+/// `bar_thickness`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn macos_resolved_point_size(icon: &TrayIcon, bar_thickness: f64) -> Option<(f64, f64)> {
+    if let Some(size) = icon.point_size {
+        let (w, h) = size.as_f64();
+        return (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
+    }
+    macos_icon_point_size(icon.width, icon.height, bar_thickness)
 }
 
 /// Converts a row of straight RGBA pixels into premultiplied RGBA pixels.
