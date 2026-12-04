@@ -43,7 +43,8 @@ use crate::platform_impl::{PlatformCustomCursor, PlatformIcon, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
 use crate::platform_impl::wayland::seat::{
-    PointerConstraintsState, WinitPointerData, WinitPointerDataExt, ZwpTextInputV3Ext,
+    PointerConstraintsState, PointerWarpState, WinitPointerData, WinitPointerDataExt,
+    ZwpTextInputV3Ext,
 };
 use crate::platform_impl::wayland::state::{WindowCompositorUpdate, WinitState};
 
@@ -88,6 +89,9 @@ pub struct WindowState {
 
     /// Pointer constraints to lock/confine pointer.
     pub pointer_constraints: Option<Arc<PointerConstraintsState>>,
+
+    /// Pointer warp manager (`wp_pointer_warp_v1`).
+    pub pointer_warp: Option<Arc<PointerWarpState>>,
 
     /// Queue handle.
     pub queue_handle: QueueHandle<WinitState>,
@@ -186,6 +190,7 @@ impl WindowState {
     ) -> Self {
         let compositor = winit_state.compositor_state.clone();
         let pointer_constraints = winit_state.pointer_constraints.clone();
+        let pointer_warp = winit_state.pointer_warp.clone();
         let viewport = winit_state
             .viewporter_state
             .as_ref()
@@ -221,6 +226,7 @@ impl WindowState {
             min_inner_size: MIN_WINDOW_SIZE,
             resize_increments: None,
             pointer_constraints,
+            pointer_warp,
             pointers: Default::default(),
             active_touches: ActiveTouches::default(),
             queue_handle: queue_handle.clone(),
@@ -1045,23 +1051,70 @@ impl WindowState {
     }
 
     /// Set the position of the cursor.
-    pub fn set_cursor_position(&self, position: LogicalPosition<f64>) -> Result<(), ExternalError> {
+    ///
+    /// Returns `Ok(true)` when a locked-pointer hint was updated (double-buffered, needs a surface
+    /// commit/redraw) or `Ok(false)` when `wp_pointer_warp_v1` warped immediately.
+    pub fn set_cursor_position(
+        &self,
+        position: LogicalPosition<f64>,
+    ) -> Result<bool, ExternalError> {
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
+                "cursor position must be finite."
+            ))));
+        }
+
+        if self.cursor_grab_mode.current_grab_mode == CursorGrabMode::Locked {
+            if self.pointer_constraints.is_none() {
+                return Err(ExternalError::NotSupported(NotSupportedError::new()));
+            }
+
+            self.apply_on_pointer(|_, data| {
+                data.set_locked_cursor_position(position.x, position.y);
+            });
+
+            return Ok(true);
+        }
+
+        if let Some(pointer_warp) = self.pointer_warp.as_ref() {
+            if !position_within_surface(position, self.size) {
+                return Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
+                    "cursor position is outside the window."
+                ))));
+            }
+
+            let surface = self.window.wl_surface();
+            let mut warped = false;
+            self.apply_on_pointer(|pointer, data| {
+                if let Some(serial) = data.pointer_data().latest_enter_serial() {
+                    pointer_warp.warp_pointer(
+                        surface,
+                        pointer.pointer(),
+                        position.x,
+                        position.y,
+                        serial,
+                    );
+                    warped = true;
+                }
+            });
+
+            if !warped {
+                return Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
+                    "pointer is not over this window."
+                ))));
+            }
+
+            let _ = self.connection.flush();
+            return Ok(false);
+        }
+
         if self.pointer_constraints.is_none() {
             return Err(ExternalError::NotSupported(NotSupportedError::new()));
         }
 
-        // Position can be set only for locked cursor.
-        if self.cursor_grab_mode.current_grab_mode != CursorGrabMode::Locked {
-            return Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
-                "cursor position can be set only for locked cursor."
-            ))));
-        }
-
-        self.apply_on_pointer(|_, data| {
-            data.set_locked_cursor_position(position.x, position.y);
-        });
-
-        Ok(())
+        Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
+            "cursor position can be set only for locked cursor."
+        ))))
     }
 
     /// Set the visibility state of the cursor.
@@ -1385,9 +1438,19 @@ impl<S: PartialEq> ActiveTouches<S> {
     }
 }
 
+/// Whether a surface-local logical coordinate lies inside a surface of `size`.
+fn position_within_surface(position: LogicalPosition<f64>, size: LogicalSize<u32>) -> bool {
+    position.x >= 0.0
+        && position.y >= 0.0
+        && position.x < f64::from(size.width)
+        && position.y < f64::from(size.height)
+}
+
 #[cfg(test)]
 mod touch_serial_tests {
-    use super::ActiveTouches;
+    use crate::dpi::{LogicalPosition, LogicalSize};
+
+    use super::{position_within_surface, ActiveTouches};
 
     #[test]
     fn active_touch_serial_tracks_down_up_and_multitouch() {
@@ -1410,5 +1473,23 @@ mod touch_serial_tests {
         // Lifting the last finger returns None so callers fall back to pointer serials.
         touches.up(0, &"seat0");
         assert_eq!(touches.latest(), None);
+    }
+
+    #[test]
+    fn pointer_warp_position_bounds_reject_outside_zero_and_non_finite() {
+        let size = LogicalSize::new(640, 480);
+        assert!(position_within_surface(LogicalPosition::new(0.0, 0.0), size));
+        assert!(position_within_surface(LogicalPosition::new(320.5, 240.25), size));
+        assert!(position_within_surface(LogicalPosition::new(639.99, 479.99), size));
+
+        assert!(!position_within_surface(LogicalPosition::new(-0.01, 10.0), size));
+        assert!(!position_within_surface(LogicalPosition::new(10.0, -0.01), size));
+        assert!(!position_within_surface(LogicalPosition::new(640.0, 10.0), size));
+        assert!(!position_within_surface(LogicalPosition::new(10.0, 480.0), size));
+        assert!(!position_within_surface(LogicalPosition::new(f64::NAN, 10.0), size));
+        assert!(!position_within_surface(LogicalPosition::new(10.0, f64::INFINITY), size));
+        assert!(!position_within_surface(LogicalPosition::new(f64::NEG_INFINITY, 10.0), size));
+        assert!(!position_within_surface(LogicalPosition::new(0.0, 0.0), LogicalSize::new(0, 480)));
+        assert!(!position_within_surface(LogicalPosition::new(0.0, 0.0), LogicalSize::new(640, 0)));
     }
 }

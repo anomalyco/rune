@@ -591,12 +591,12 @@ impl Window {
     pub fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
         let scale_factor = self.scale_factor();
         let position = position.to_logical(scale_factor);
-        self.window_state
-            .lock()
-            .unwrap()
-            .set_cursor_position(position)
-            // Request redraw on success, since the state is double buffered.
-            .map(|_| self.request_redraw())
+        let needs_redraw = self.window_state.lock().unwrap().set_cursor_position(position)?;
+        if needs_redraw {
+            // Request redraw on success, since the locked-pointer hint is double buffered.
+            self.request_redraw();
+        }
+        Ok(())
     }
 
     #[inline]

@@ -530,3 +530,25 @@ fn conceal_seam_rejects_hidden_window_rolls_back_on_error_and_cleans_up_on_hide(
     assert!(!handle.native.concealed.load(Ordering::Acquire));
     assert_eq!(seam.calls, vec![ConcealCall::Visual(false), ConcealCall::Hittest(true)]);
 }
+
+#[test]
+fn set_pointer_position_rejects_non_finite_and_unbound_handles() {
+    let handle = WindowHandle::new("cad");
+
+    // Non-finite coordinates fail before touching the native window and queue no wake events.
+    for bad in [
+        (f64::NAN, 10.0),
+        (10.0, f64::NAN),
+        (f64::INFINITY, 10.0),
+        (10.0, f64::NEG_INFINITY),
+    ] {
+        assert_eq!(handle.set_pointer_position(bad), Err("pointer position must be finite".into()));
+        assert!(validate_pointer_position(bad).is_err());
+    }
+
+    // Valid finite coordinates preserve logical window points and fail cleanly when unbound/closed.
+    let pos = validate_pointer_position((123.5, 45.25)).expect("finite coordinates");
+    assert_eq!((pos.x, pos.y), (123.5, 45.25));
+    assert_eq!(handle.set_pointer_position((123.5, 45.25)), Err("window is closed".into()));
+    assert!(!handle.headless_pending());
+}
