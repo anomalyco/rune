@@ -265,10 +265,14 @@ mod live {
                 _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
                 _drop: drop_target,
             };
+            let mut first_frame = FirstFrame::opened(crate::time::now());
+            if launcher {
+                first_frame.prepare(crate::time::now());
+            }
             self.win = Some(Win {
                 a11y,
                 native,
-                first_frame: FirstFrame::opened(crate::time::now()),
+                first_frame,
                 surface: None,
                 config,
                 surface_ok: true,
@@ -286,9 +290,6 @@ mod live {
                 presented: None,
                 redraw: std::cell::Cell::new(Redraw::Idle),
             });
-            if launcher {
-                self.win.as_mut().unwrap().first_frame.prepare(crate::time::now());
-            }
             self.sync_window_backdrop(false);
             self.sync_keep_awake();
             self.apply_placement(event_loop);
