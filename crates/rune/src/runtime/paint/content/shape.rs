@@ -124,7 +124,7 @@ impl RuntimeCore {
                 let [x, y, iw, ih] = image.rect.map(|v| v as f32);
                 // A letterboxed image rounds its own, smaller corners.
                 let half = rect[2].min(rect[3]) * 0.5;
-                let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
+                let mut flags = placed_image_flags(&image);
                 if image_filter == crate::ImageFilter::Nearest {
                     flags |= crate::render::shader_consts::IMAGE_FLAG_NEAREST;
                 }

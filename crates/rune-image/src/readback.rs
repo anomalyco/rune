@@ -1,7 +1,7 @@
 //! A decoded image's pixels read back as straight RGBA, for a copy to the clipboard or a save.
 use std::borrow::Cow;
-use super::{Decoded, Image};
-use super::mips::{downsample_rgba_to, straight_rgba};
+use super::{ColorGamut, Decoded, Image};
+use super::mips::{downsample_rgba_to, straight_rgba_for_gamut};
 
 /// Borrowed or owned pixel data ready for off-thread PNG encoding without running
 /// linear-premultiplied un-premultiplication on the UI thread.
@@ -21,18 +21,24 @@ pub(crate) fn with_decoded_copy_pixels<R>(decoded: &Decoded, f: impl FnOnce(Copy
         let side = |v: f32| if v.is_finite() { v.round().max(1.0) as u32 } else { u32::MAX };
         let (nw, nh) = (side(iw), side(ih));
         if nw <= full.0 && nh <= full.1 && (nw, nh) != full {
-            let (w, h, rgba) = downsample_rgba_to(full.0, full.1, straight_rgba(&mip.pixels), nw, nh).ok()?;
+            let straight = straight_rgba_for_gamut(&mip.pixels, decoded.gamut);
+            let (w, h, rgba) = downsample_rgba_to(full.0, full.1, straight, nw, nh).ok()?;
             return Some(f(CopyPixels::Straight { width: w, height: h, bytes: Cow::Owned(rgba) }));
         }
+    }
+    if decoded.gamut != ColorGamut::Srgb {
+        let rgba = straight_rgba_for_gamut(&mip.pixels, decoded.gamut);
+        return Some(f(CopyPixels::Straight { width: full.0, height: full.1, bytes: Cow::Owned(rgba) }));
     }
     Some(f(CopyPixels::PremulMip0 { width: full.0, height: full.1, bytes: &mip.pixels }))
 }
 
-/// Converts a decoded image's top mip (linear-premultiplied sRGB RGBA8) back to straight-alpha
-/// sRGB RGBA8, downsampling a 2x-rasterized SVG to its rounded intrinsic size when smaller.
+/// Converts a decoded image's top mip (linear-premultiplied RGBA8) back to straight-alpha sRGB
+/// RGBA8 (clamping wide-gamut Display P3 channels to sRGB), downsampling a 2x-rasterized SVG to
+/// its rounded intrinsic size when smaller.
 pub(crate) fn decoded_to_rgba(decoded: &Decoded) -> Option<(u32, u32, Vec<u8>)> {
     let mip = decoded.mips.first()?;
-    let rgba = straight_rgba(&mip.pixels);
+    let rgba = straight_rgba_for_gamut(&mip.pixels, decoded.gamut);
     let full = (mip.width, mip.height);
     let Some([iw, ih]) = decoded.intrinsic else { return Some((full.0, full.1, rgba)) };
     let side = |v: f32| if v.is_finite() { v.round().max(1.0) as u32 } else { u32::MAX };

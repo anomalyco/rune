@@ -1,10 +1,14 @@
-//! Embedded ICC colour-profile conversion to sRGB for decoded RGBA8 and RGB8 images.
+//! Embedded ICC colour-profile classification and conversion for decoded RGBA8 and RGB8 images.
 //!
-//! Matches browser and Skia image colour management: RGB ICC profiles are converted to sRGB
-//! with relative colorimetric intent (clipping out-of-gamut colours and preserving alpha).
-//! Untagged images, sRGB-equivalent profiles (detected via a 5×5×5 RGB identity probe),
-//! non-RGB profiles (grey, CMYK, Lab, XYZ), oversized profiles (> 16 MiB), and corrupt or
-//! unreadable profiles are safe no-ops that leave pixels unchanged.
+//! Matches browser and Skia image colour management:
+//! - Display P3 profiles (matched via a 5×5×5 RGB probe against `ColorProfile::new_display_p3()`,
+//!   or PNG3 `cICP` `[12, 13, 0, 1]`) skip CPU conversion and tag the image `ColorGamut::DisplayP3`
+//!   so wide-gamut pixels flow losslessly through `Rgba8UnormSrgb` mipmaps and convert in linear
+//!   light during shading.
+//! - Other non-sRGB RGB ICC profiles (Adobe RGB, DCI-P3, Rec.2020, ProPhoto, etc.) convert to sRGB
+//!   with relative colorimetric intent (clipping out-of-gamut colours and preserving alpha).
+//! - Untagged images, sRGB-equivalent profiles, non-RGB profiles (grey, CMYK, Lab, XYZ), oversized
+//!   profiles (> 16 MiB), and corrupt or unreadable profiles are safe no-ops tagged `ColorGamut::Srgb`.
 
 use std::sync::{Arc, LazyLock};
 
@@ -12,6 +16,8 @@ use moxcms::{
     ColorProfile, DataColorSpace, Layout, ParsingOptions, RenderingIntent, Transform8BitExecutor,
     TransformOptions,
 };
+
+use crate::ColorGamut;
 
 /// Upper bound on an embedded ICC profile accepted for parsing (16 MiB).
 pub(crate) const MAX_PROFILE_BYTES: usize = 16 * 1024 * 1024;
@@ -71,6 +77,64 @@ const PROBE_RGB: [u8; 125 * 3] = {
 };
 
 static SRGB_PROFILE: LazyLock<ColorProfile> = LazyLock::new(ColorProfile::new_srgb);
+static DISPLAY_P3_PROFILE: LazyLock<ColorProfile> = LazyLock::new(ColorProfile::new_display_p3);
+
+/// Returns `true` when `profile` maps the 125-colour 5×5×5 RGB probe to Display P3 within ±1
+/// channel level (allowing for `s15Fixed16` matrix and 1024-entry `curv` TRC rounding in real
+/// Apple `Display P3.icc` profiles, while rejecting sRGB, DCI-P3, Adobe RGB, Rec.709, and Rec.2020
+/// which all diverge by ≥ 6 levels).
+fn is_display_p3_profile(profile: &ColorProfile) -> bool {
+    let Ok(executor) =
+        profile.create_transform_8bit(Layout::Rgb, &DISPLAY_P3_PROFILE, Layout::Rgb, srgb_options())
+    else {
+        return false;
+    };
+    let mut out = [0u8; PROBE_RGB.len()];
+    if executor.transform(&PROBE_RGB, &mut out).is_err() {
+        return false;
+    }
+    out.iter().zip(PROBE_RGB.iter()).all(|(&a, &b)| a.abs_diff(b) <= 1)
+}
+
+/// Maps PNG3 `cICP` code points (`colour_primaries`, `transfer_function`, `matrix_coefficients`,
+/// `full_range`) to a preserved [`ColorGamut`] when recognised.
+pub(crate) fn cicp_gamut(primaries: u8, transfer: u8, matrix: u8, full_range: bool) -> Option<ColorGamut> {
+    if matrix != 0 || !full_range || transfer != 13 {
+        return None;
+    }
+    match primaries {
+        12 => Some(ColorGamut::DisplayP3),
+        1 => Some(ColorGamut::Srgb),
+        _ => None,
+    }
+}
+
+/// Scans a PNG datastream's pre-`IDAT` chunks for a 4-byte `cICP` chunk (W3C PNG Third Edition),
+/// returning its gamut if it names Display P3 (`[12, 13, 0, 1]`) or sRGB (`[1, 13, 0, 1]`).
+pub(crate) fn png_cicp_gamut(bytes: &[u8]) -> Option<ColorGamut> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let data_end = (pos + 8).checked_add(len)?;
+        let next = data_end.checked_add(4)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if kind == b"cICP" && len == 4 {
+            let b = &bytes[pos + 8..data_end];
+            return cicp_gamut(b[0], b[1], b[2], b[3] != 0);
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return None;
+        }
+        pos = next;
+    }
+    None
+}
 
 fn parse_rgb_profile(icc: &[u8]) -> Option<ColorProfile> {
     if icc.is_empty() || icc.len() > MAX_PROFILE_BYTES {
@@ -137,6 +201,7 @@ impl RgbTransform {
     ///
     /// Returns `None` when `icc` is empty, exceeds [`MAX_PROFILE_BYTES`], cannot be parsed, is
     /// not an RGB profile, or maps the 125-colour probe identically to sRGB.
+    #[cfg(test)]
     pub(crate) fn to_srgb(icc: &[u8]) -> Option<Self> {
         let profile = parse_rgb_profile(icc)?;
         let executor = profile
@@ -163,6 +228,94 @@ impl RgbTransform {
     }
 }
 
+/// Classification of an embedded colour profile for RGBA8 decoding.
+pub(crate) enum RgbaColorAction {
+    /// Keep pixels unchanged and tag the decoded image with this gamut.
+    Keep(ColorGamut),
+    /// Convert pixels in place to sRGB and tag the decoded image as `ColorGamut::Srgb`.
+    Convert(Transform),
+}
+
+/// Classification of an embedded colour profile for RGB8 decoding.
+pub(crate) enum RgbColorAction {
+    /// Keep pixels unchanged and tag the decoded image with this gamut.
+    Keep(ColorGamut),
+    /// Convert pixels in place to sRGB and tag the decoded image as `ColorGamut::Srgb`.
+    Convert(RgbTransform),
+}
+
+/// Classifies `icc` (with optional PNG3 `cICP` override) for RGBA8 decoding: Display P3 is
+/// preserved without CPU pixel conversion, sRGB is a no-op, and other RGB profiles build an
+/// sRGB conversion transform.
+pub(crate) fn classify_rgba(icc: Option<&[u8]>, cicp: Option<ColorGamut>) -> RgbaColorAction {
+    if let Some(gamut) = cicp {
+        return RgbaColorAction::Keep(gamut);
+    }
+    let Some(profile) = icc.and_then(parse_rgb_profile) else {
+        return RgbaColorAction::Keep(ColorGamut::Srgb);
+    };
+    let Ok(executor) =
+        profile.create_transform_8bit(Layout::Rgba, &SRGB_PROFILE, Layout::Rgba, srgb_options())
+    else {
+        return RgbaColorAction::Keep(ColorGamut::Srgb);
+    };
+    let mut out = [0u8; PROBE_RGBA.len()];
+    if executor.transform(&PROBE_RGBA, &mut out).is_err() || out == PROBE_RGBA {
+        return RgbaColorAction::Keep(ColorGamut::Srgb);
+    }
+    if is_display_p3_profile(&profile) {
+        return RgbaColorAction::Keep(ColorGamut::DisplayP3);
+    }
+    RgbaColorAction::Convert(Transform(executor))
+}
+
+/// Classifies `icc` (with optional PNG3 `cICP` override) for RGB8 decoding: Display P3 is
+/// preserved without CPU pixel conversion, sRGB is a no-op, and other RGB profiles build an
+/// sRGB conversion transform.
+pub(crate) fn classify_rgb(icc: Option<&[u8]>, cicp: Option<ColorGamut>) -> RgbColorAction {
+    if let Some(gamut) = cicp {
+        return RgbColorAction::Keep(gamut);
+    }
+    let Some(profile) = icc.and_then(parse_rgb_profile) else {
+        return RgbColorAction::Keep(ColorGamut::Srgb);
+    };
+    let Ok(executor) =
+        profile.create_transform_8bit(Layout::Rgb, &SRGB_PROFILE, Layout::Rgb, srgb_options())
+    else {
+        return RgbColorAction::Keep(ColorGamut::Srgb);
+    };
+    let mut out = [0u8; PROBE_RGB.len()];
+    if executor.transform(&PROBE_RGB, &mut out).is_err() || out == PROBE_RGB {
+        return RgbColorAction::Keep(ColorGamut::Srgb);
+    }
+    if is_display_p3_profile(&profile) {
+        return RgbColorAction::Keep(ColorGamut::DisplayP3);
+    }
+    RgbColorAction::Convert(RgbTransform(executor))
+}
+
+/// Applies non-P3 ICC conversion to `rgba` in place and returns the resulting [`ColorGamut`].
+pub(crate) fn apply_rgba(icc: Option<&[u8]>, cicp: Option<ColorGamut>, rgba: &mut [u8]) -> ColorGamut {
+    match classify_rgba(icc, cicp) {
+        RgbaColorAction::Keep(gamut) => gamut,
+        RgbaColorAction::Convert(transform) => {
+            transform.apply_rgba(rgba);
+            ColorGamut::Srgb
+        }
+    }
+}
+
+/// Applies non-P3 ICC conversion to `rgb` in place and returns the resulting [`ColorGamut`].
+pub(crate) fn apply_rgb(icc: Option<&[u8]>, cicp: Option<ColorGamut>, rgb: &mut [u8]) -> ColorGamut {
+    match classify_rgb(icc, cicp) {
+        RgbColorAction::Keep(gamut) => gamut,
+        RgbColorAction::Convert(transform) => {
+            transform.apply_rgb(rgb);
+            ColorGamut::Srgb
+        }
+    }
+}
+
 /// Converts `rgba` in place to sRGB when `icc` carries a non-identity RGB ICC profile.
 pub(crate) fn convert_rgba_to_srgb(icc: Option<&[u8]>, rgba: &mut [u8]) {
     if let Some(transform) = icc.and_then(Transform::to_srgb) {
@@ -171,6 +324,7 @@ pub(crate) fn convert_rgba_to_srgb(icc: Option<&[u8]>, rgba: &mut [u8]) {
 }
 
 /// Converts `rgb` in place to sRGB when `icc` carries a non-identity RGB ICC profile.
+#[cfg(test)]
 pub(crate) fn convert_rgb_to_srgb(icc: Option<&[u8]>, rgb: &mut [u8]) {
     if let Some(transform) = icc.and_then(RgbTransform::to_srgb) {
         transform.apply_rgb(rgb);

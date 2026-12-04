@@ -557,6 +557,17 @@ pub(in crate::runtime) fn zoom_glyph(mut g: Instance, origin: [f32; 2], r_origin
     g
 }
 
+/// Base `KIND_IMAGE` flags for a placed atlas image (`IMAGE_FLAG_PREMULTIPLIED` and
+/// `IMAGE_FLAG_DISPLAY_P3`).
+#[inline]
+pub(in crate::runtime) fn placed_image_flags(image: &crate::pixels::Placed) -> u32 {
+    let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
+    if image.gamut == crate::ColorGamut::DisplayP3 {
+        flags |= crate::render::shader_consts::IMAGE_FLAG_DISPLAY_P3;
+    }
+    flags
+}
+
 /// A text glyph's instance: alpha-atlas coverage tinted by `fill`, or a colour glyph's image
 /// at `fill`'s alpha. None when the image atlas can't place it.
 pub(in crate::runtime) fn glyph_or_image(q: &GlyphQuad, text: &TextSystem, images: &mut crate::pixels::ImageAtlas, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Option<Instance> {
@@ -571,7 +582,7 @@ pub(in crate::runtime) fn glyph_or_image(q: &GlyphQuad, text: &TextSystem, image
         radii: [0.0; 4],
         fill: [0.0, 0.0, 0.0, fill[3]],
         border: [0.0; 4],
-        params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
+        params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
         uv: image.rect.map(|v| v as f32),
         clip,
         fade: crate::render::pack_fade(fade, clip, clip),

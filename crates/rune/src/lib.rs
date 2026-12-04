@@ -286,6 +286,7 @@ pub use growth::edge;
 pub use haptics::Haptic;
 pub use haptics::HapticOutcome;
 pub use haptics::ImpactStrength;
+pub use image::ColorGamut;
 pub use image::Image;
 pub use image::ImageCache;
 pub use image::ImageError;

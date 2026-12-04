@@ -39,6 +39,7 @@ pub struct Placed {
     pub rect: [u32; 4],
     pub page: usize,
     pub premultiplied: bool,
+    pub gamut: crate::ColorGamut,
 }
 
 /// Confirmed placement of a still image in [`ImageAtlas`], passed back to [`ImageAtlas::can_hold`]
@@ -196,6 +197,10 @@ impl ImageAtlas {
         let mut animated = false;
         let mut stream_frame: Option<Arc<Vec<crate::Mip>>> = None;
         let premultiplied = matches!(data, FrameData::Mips(_));
+        let gamut = match &data {
+            FrameData::Mips(decoded) => decoded.gamut,
+            FrameData::Empty | FrameData::Rgba(_) | FrameData::SharedRgba(_) => crate::ColorGamut::Srgb,
+        };
         let bytes: &[u8] = match &data {
             FrameData::Mips(decoded) => {
                 animated = decoded.motion.is_some();
@@ -306,7 +311,7 @@ impl ImageAtlas {
             let (y0, y1) = (slot.y, slot.y + h);
             page.dirty = Some(page.dirty.map_or((y0, y1), |(a, b)| (a.min(y0), b.max(y1))));
         }
-        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied };
+        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut };
         let held = (!animated).then_some(Held { id: pixels.id, level, generation, limit, placed });
         Some((placed, next, held))
     }
