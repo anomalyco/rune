@@ -408,6 +408,9 @@ impl Button {
 pub enum IconButtonVariant {
     #[default]
     Neutral,
+    /// Danger-tinted surface (`c.danger.bg`) with a 1 point inset ring (`c.danger.border`) and
+    /// `c.danger.fg` glyph; hover, press and disabled opacity match [`Self::Ghost`].
+    Danger,
     Contrast,
     Submit,
     Ghost,
@@ -514,6 +517,13 @@ impl IconButton {
         let (side, radius, glyph) = (m.size, m.radius, m.icon);
         let mut s = match self.variant {
             IconButtonVariant::Neutral => skin(k, ButtonVariant::Neutral),
+            IconButtonVariant::Danger => ButtonSkin {
+                fill: k.c.danger.bg,
+                ring: Some((1.0, k.c.danger.border)),
+                ink: k.c.danger.fg,
+                icon: k.c.danger.fg,
+                ..skin(k, ButtonVariant::Ghost)
+            },
             IconButtonVariant::Contrast | IconButtonVariant::Submit => {
                 let mut s = skin(k, ButtonVariant::Submit);
                 s.icon = k.c.submit_icon;
@@ -555,3 +565,7 @@ impl IconButton {
         self.acts.apply(e.disabled(!enabled), enabled)
     }
 }
+
+#[cfg(test)]
+#[path = "actions_tests.rs"]
+mod tests;

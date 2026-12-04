@@ -20,11 +20,13 @@ pub struct Dialog {
     close: Option<Box<dyn FnOnce(El) -> El>>,
     button: Option<Box<dyn FnOnce(El) -> El>>,
     close_button: bool,
+    close_variant: IconButtonVariant,
 }
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
-            outside: true, width: 480.0, fit: false, close_label: None, close_disabled: false, close: None, button: None, close_button: true }
+            outside: true, width: 480.0, fit: false, close_label: None, close_disabled: false, close: None, button: None,
+            close_button: true, close_variant: IconButtonVariant::Ghost }
     }
     pub fn open(mut self, open: bool) -> Self { self.open = open; self }
     pub fn description(mut self, description: impl Into<String>) -> Self { self.description = Some(description.into()); self }
@@ -74,6 +76,23 @@ impl Dialog {
     /// outside clicks still request dismissal through [`Self::on_close`]: for a dialog whose own
     /// Cancel already says no, so there aren't two ways to.
     pub fn close_button(mut self, shown: bool) -> Self { self.close_button = shown; self }
+    /// Visual variant for the header's close button ([`IconButtonVariant::Ghost`] by default).
+    /// Applies alongside [`Self::close_label`] and [`Self::close_disabled`] whenever the close
+    /// button is shown.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, IconButtonVariant, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("rename", "Rename layer")
+    ///     .open(s.open)
+    ///     .close_variant(IconButtonVariant::Danger)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn close_variant(mut self, variant: IconButtonVariant) -> Self { self.close_variant = variant; self }
     /// Requests to dismiss the dialog: the header's close button, Escape, and outside clicks
     /// (when [`Self::click_outside`] is true). Without it the dialog still opens as a modal,
     /// leaves out the close button, and closes only from its own controls.
@@ -103,7 +122,7 @@ impl Dialog {
             let close_label = self.close_label
                 .filter(|l| !l.trim().is_empty())
                 .unwrap_or_else(|| rune::labels::label(rune::Label::Close));
-            let dismiss = IconButton::new(k.glyph.close).variant(IconButtonVariant::Ghost)
+            let dismiss = IconButton::new(k.glyph.close).variant(self.close_variant)
                 .control_size(ControlSize::Regular).label(close_label).disabled(self.close_disabled)
                 .build(k).key("close");
             let dismiss = if self.close_disabled { dismiss } else { button(dismiss) }
