@@ -28,6 +28,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 
+use super::super::native::SelectionOwnership;
 use super::super::offer::{
     ClipboardOffer, MIME_PASSWORD_HINT, SelectionKind, match_mime, normalize_offered_types,
 };
@@ -142,6 +143,11 @@ impl Offer {
             Self::Zwlr(o) => o.destroy(),
         }
     }
+}
+
+struct WakeOnDrop(Arc<StopSignal>);
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) { self.0.signal(); }
 }
 
 struct ActiveWriter {
@@ -280,10 +286,12 @@ pub(super) struct WlState {
     owned: Option<OwnedSelection>,
     next_source_id: u64,
     writers: Vec<ActiveWriter>,
+    ownership: Arc<SelectionOwnership>,
+    loop_wake: Arc<StopSignal>,
 }
 
 impl WlState {
-    fn new(manager: Manager) -> Self {
+    fn new(manager: Manager, ownership: Arc<SelectionOwnership>, loop_wake: Arc<StopSignal>) -> Self {
         Self {
             manager,
             seats: HashMap::new(),
@@ -291,7 +299,13 @@ impl WlState {
             owned: None,
             next_source_id: 1,
             writers: Vec::new(),
+            ownership,
+            loop_wake,
         }
+    }
+
+    fn sync_ownership(&self) {
+        self.ownership.set_active(self.owned.is_some() || !self.writers.is_empty());
     }
 
     fn add_seat(&mut self, seat_id: u32, seat: WlSeat, qh: &QueueHandle<Self>) {
@@ -326,6 +340,7 @@ impl WlState {
                 i += 1;
             }
         }
+        self.sync_ownership();
     }
 
     fn drop_owned(&mut self, fire_lost: bool) {
@@ -337,6 +352,7 @@ impl WlState {
                 owned.offer.fire_lost();
             }
         }
+        self.sync_ownership();
     }
 
     fn write_offer(&mut self, offer: ClipboardOffer, secret: bool, qh: &QueueHandle<Self>) -> Result<(), String> {
@@ -367,6 +383,7 @@ impl WlState {
             return Err("no Wayland data-control devices available".into());
         }
         self.owned = Some(OwnedSelection { offer, secret, sources });
+        self.sync_ownership();
         Ok(())
     }
 
@@ -396,14 +413,18 @@ impl WlState {
         let Some(cancel) = WriteCancel::new().map(Arc::new) else { return };
         let (done_wait, done_signal) = DoneFlag::new();
         let worker_cancel = Arc::clone(&cancel);
+        let wake_on_done = Arc::clone(&self.loop_wake);
         if let Ok(thread) = std::thread::Builder::new()
             .name("rune-wl-clip-write".into())
             .spawn(move || {
+                // `_signal` drops before `_wake` so `reap_writers` sees `done.is_done()` immediately.
+                let _wake = WakeOnDrop(wake_on_done);
                 let _signal = SignalOnDrop(done_signal);
                 let _ = write_fd_bounded(fd, &bytes, &worker_cancel, MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT);
             })
         {
             self.writers.push(ActiveWriter { cancel, done: done_wait, thread: Some(thread) });
+            self.sync_ownership();
         }
     }
 
@@ -582,8 +603,19 @@ pub(super) enum Cmd {
     Shutdown,
 }
 
-pub(super) fn connect_data_control() -> Option<(Connection, GlobalList, EventQueue<WlState>, WlState)> {
+pub(super) fn connect_data_control(
+    ownership: Arc<SelectionOwnership>,
+    loop_wake: Arc<StopSignal>,
+) -> Option<(Connection, GlobalList, EventQueue<WlState>, WlState)> {
     let conn = Connection::connect_to_env().ok()?;
+    connect_data_control_on(conn, ownership, loop_wake)
+}
+
+pub(super) fn connect_data_control_on(
+    conn: Connection,
+    ownership: Arc<SelectionOwnership>,
+    loop_wake: Arc<StopSignal>,
+) -> Option<(Connection, GlobalList, EventQueue<WlState>, WlState)> {
     let (globals, mut queue) = registry_queue_init::<WlState>(&conn).ok()?;
     let qh = queue.handle();
     let manager = globals
@@ -591,7 +623,7 @@ pub(super) fn connect_data_control() -> Option<(Connection, GlobalList, EventQue
         .map(Manager::Ext)
         .or_else(|_| globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ()).map(Manager::Zwlr))
         .ok()?;
-    let mut state = WlState::new(manager);
+    let mut state = WlState::new(manager, ownership, loop_wake);
     let seats: Vec<(u32, u32)> = globals.contents().with_list(|list| {
         list.iter()
             .filter(|g| g.interface == WlSeat::interface().name)

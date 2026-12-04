@@ -38,34 +38,138 @@ enum Request {
     Write(String),
     /// Paste it into field `target`: the answer comes back as that field's paste.
     Read { target: String, reply: mpsc::Sender<Reply>, wake: Waker },
+    Wake,
+    Shutdown,
 }
 
-static WORKER: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
+struct PrimaryWorker {
+    id: u64,
+    sender: mpsc::Sender<Request>,
+    handle: std::thread::JoinHandle<()>,
+    completed: mpsc::Receiver<()>,
+}
 
-fn worker() -> &'static mpsc::Sender<Request> {
+struct PrimarySlot {
+    worker: Option<PrimaryWorker>,
+    next_id: u64,
+}
+
+static WORKER: Mutex<PrimarySlot> = Mutex::new(PrimarySlot { worker: None, next_id: 1 });
+
+fn send(request: Request) {
     if cfg!(test) {
         panic!("unit test reached the OS primary selection; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)");
     }
-    WORKER.get_or_init(|| {
+    let mut slot = lock(&WORKER);
+    if slot.worker.is_none() {
+        let id = slot.next_id;
+        slot.next_id = slot.next_id.wrapping_add(1).max(1);
         let (sender, requests) = mpsc::channel();
-        std::thread::Builder::new().name("rune-primary".into()).spawn(move || run(requests)).ok();
-        sender
-    })
+        let (done, completed) = mpsc::channel();
+        if let Ok(handle) = std::thread::Builder::new().name("rune-primary".into()).spawn(move || {
+            run(id, requests);
+            done.send(()).ok();
+        }) {
+            slot.worker = Some(PrimaryWorker { id, sender, handle, completed });
+        }
+    }
+    if let Some(worker) = &slot.worker {
+        worker.sender.send(request).ok();
+    }
 }
 
-fn run(requests: mpsc::Receiver<Request>) {
+pub(super) fn wake() {
+    let slot = lock(&WORKER);
+    if let Some(worker) = &slot.worker {
+        worker.sender.send(Request::Wake).ok();
+    }
+}
+
+pub(super) fn shutdown() {
+    let worker = lock(&WORKER).worker.take();
+    if let Some(worker) = worker {
+        worker.sender.send(Request::Shutdown).ok();
+        if worker.completed.recv_timeout(Duration::from_millis(250)).is_ok() {
+            worker.handle.join().ok();
+        }
+    }
+}
+
+fn try_retire(id: u64, requests: &mpsc::Receiver<Request>, idle_since: Instant) -> Option<Option<Request>> {
+    let mut slot = lock(&WORKER);
+    loop {
+        match requests.try_recv() {
+            Ok(Request::Wake) => continue,
+            Ok(Request::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return Some(None),
+            Ok(req) => return Some(Some(req)),
+            Err(mpsc::TryRecvError::Empty) => break,
+        }
+    }
+    if slot.worker.as_ref().is_none_or(|w| w.id != id) {
+        return Some(None);
+    }
+    let due = super::native::keep_alive().and_then(|d| idle_since.checked_add(d))?;
+    if crate::time::now() < due {
+        return None;
+    }
+    let retired = slot.worker.take();
+    drop(slot);
+    drop(retired);
+    Some(None)
+}
+
+fn run(id: u64, requests: mpsc::Receiver<Request>) {
     let mut board: Option<Board> = None;
-    for request in requests {
+    #[cfg_attr(wayland_only, allow(unused_mut))]
+    let mut owns_primary = false;
+    let mut idle_since = crate::time::now();
+    let mut pending: Option<Request> = None;
+    loop {
+        let request = if let Some(req) = pending.take() {
+            req
+        } else {
+            let retire_at = (!owns_primary)
+                .then(|| super::native::keep_alive().and_then(|d| idle_since.checked_add(d)))
+                .flatten();
+            if let Some(at) = retire_at && crate::time::now() >= at {
+                match try_retire(id, &requests, idle_since) {
+                    Some(None) => break,
+                    Some(Some(req)) => { pending = Some(req); continue; }
+                    None => continue,
+                }
+            }
+            let received = match retire_at {
+                Some(at) => requests.recv_timeout(at.saturating_duration_since(crate::time::now())),
+                None => requests.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            match received {
+                Ok(Request::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(Request::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(req) => req,
+            }
+        };
+        if matches!(request, Request::Shutdown) { break; }
+        if matches!(request, Request::Wake) { continue; }
         if board.is_none() { board = open(); }
-        let Some(cb) = board.as_mut() else { continue };
+        let Some(cb) = board.as_mut() else {
+            idle_since = crate::time::now();
+            continue;
+        };
         match request {
-            Request::Write(text) => write(cb, text),
+            Request::Write(text) => {
+                write(cb, text);
+                // On X11, `arboard::Clipboard` owns the selection while alive; keep it.
+                #[cfg(not(wayland_only))]
+                { owns_primary = true; }
+            }
             Request::Read { target, reply, wake } => {
                 let text = read(cb);
                 let answer = Purpose::Paste(Some(target), Forms::Text).reply(text.map(|t| ClipboardContent::from(Zeroizing::new(t))));
                 if let Some(answer) = answer && reply.send(answer).is_ok() { wake(); }
             }
+            Request::Wake | Request::Shutdown => {}
         }
+        idle_since = crate::time::now();
     }
 }
 
@@ -91,7 +195,7 @@ impl Client {
         if let Some(text) = primary.served.take() {
             match primary.source {
                 Some(source) => wire::provide(source, Some(text).filter(|t| !t.is_empty())),
-                None if !text.is_empty() => { worker().send(Request::Write(text)).ok(); }
+                None if !text.is_empty() => { send(Request::Write(text)); }
                 None => {}
             }
         }
@@ -109,7 +213,7 @@ impl Client {
             match crate::platform::wayland::primary_selection::wire::try_read(target, self.wake.clone(), deliver) {
                 ReadDispatch::Handled => {}
                 ReadDispatch::Fallback(target) => {
-                    worker().send(Request::Read { target, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+                    send(Request::Read { target, reply: self.sender.clone(), wake: self.wake.clone() });
                 }
             }
         }

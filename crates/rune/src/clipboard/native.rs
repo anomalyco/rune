@@ -5,7 +5,7 @@ use super::*;
 
 impl Client {
     pub(super) fn read_for(&self, purpose: Purpose) {
-        worker().send(Request::Read { purpose, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+        send_request(Request::Read { purpose, reply: self.sender.clone(), wake: self.wake.clone() });
     }
     pub(crate) fn flush_core(&self, rt: &mut crate::runtime::RuntimeCore) {
         if rt.edit.has_clipboard() { return flush_memory(rt); }
@@ -14,33 +14,33 @@ impl Client {
         #[cfg(target_os = "linux")]
         self.flush_primary(rt);
         // Nothing to clear before the first write.
-        if std::mem::take(&mut rt.edit.clear_secret_request) && let Some(w) = WORKER.get() { w.sender.send(Request::Clear(None)).ok(); }
+        if std::mem::take(&mut rt.edit.clear_secret_request) && let Some(slot) = WORKER.get() {
+            slot.send_if_running(Request::Clear(None));
+        }
         if let Some(mut copy) = rt.copy_request.take() {
-            let worker = worker_handle();
-            copy.bind(Route::System(worker.sender.clone()));
             if let Some(id) = copy.copy_image_id() {
                 copy.attach_copy_reply(CopyReply { id, sender: self.sender.clone(), wake: self.wake.clone() });
             }
-            worker.send_write(copy, Some(Notify { changed: self.changed.clone(), wake: self.wake.clone() }), revision());
+            global_slot().send_write(copy, Some(Notify { changed: self.changed.clone(), wake: self.wake.clone() }), revision());
         }
         if let Some(target) = rt.edit.paste_request.take() { self.read_for(Purpose::paste(rt, target)); }
         for id in std::mem::take(&mut rt.edit.read_requests) { self.read_for(Purpose::Read(id)); }
         for id in std::mem::take(&mut rt.edit.format_list_requests) {
-            worker().send(Request::Formats { id, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+            send_request(Request::Formats { id, reply: self.sender.clone(), wake: self.wake.clone() });
         }
         for (id, mime) in std::mem::take(&mut rt.edit.format_read_requests) {
-            worker().send(Request::ReadFormat { id, mime, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+            send_request(Request::ReadFormat { id, mime, reply: self.sender.clone(), wake: self.wake.clone() });
         }
         #[cfg(target_os = "linux")]
         {
             for id in std::mem::take(&mut rt.edit.primary_read_requests) {
-                worker().send(Request::ReadPrimary { id, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+                send_request(Request::ReadPrimary { id, reply: self.sender.clone(), wake: self.wake.clone() });
             }
             for (id, mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
                 if !is_valid_mime(&mime) {
                     if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
                 } else {
-                    worker().send(Request::ReadPrimaryFormat { id, mime, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+                    send_request(Request::ReadPrimaryFormat { id, mime, reply: self.sender.clone(), wake: self.wake.clone() });
                 }
             }
         }
@@ -84,9 +84,7 @@ pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
         return Err(CopyError::Failed("clipboard offer is empty".into()));
     }
     let (reply, rx) = mpsc::channel();
-    let w = worker_handle();
-    let _ = w.latest_write.fetch_add(1, Ordering::AcqRel);
-    if w.sender.send(Request::WriteDirect { offer: offer.clone(), reply }).is_err() {
+    if !global_slot().send_write_direct(offer.clone(), reply) {
         offer.fire_lost();
         return Err(CopyError::Failed("clipboard worker stopped".into()));
     }
@@ -101,7 +99,7 @@ pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
 /// thread never waits on OS clipboard I/O.
 pub fn clipboard_available_formats() -> Vec<String> {
     let (reply, rx) = mpsc::channel();
-    if worker().send(Request::FormatsDirect { reply }).is_err() {
+    if !send_request(Request::FormatsDirect { reply }) {
         return Vec::new();
     }
     direct_wait(&rx).unwrap_or_default()
@@ -115,7 +113,7 @@ pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
         return None;
     }
     let (reply, rx) = mpsc::channel();
-    if worker().send(Request::ReadFormatDirect { mime: mime.to_owned(), reply }).is_err() {
+    if !send_request(Request::ReadFormatDirect { mime: mime.to_owned(), reply }) {
         return None;
     }
     direct_wait(&rx).ok().flatten()
@@ -129,7 +127,7 @@ pub fn clipboard_read_primary() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let (reply, rx) = mpsc::channel();
-        if worker().send(Request::ReadPrimaryDirect { reply }).is_err() {
+        if !send_request(Request::ReadPrimaryDirect { reply }) {
             return None;
         }
         direct_wait(&rx).ok().flatten()
@@ -151,7 +149,7 @@ pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
         let (reply, rx) = mpsc::channel();
-        if worker().send(Request::ReadPrimaryFormatDirect { mime: mime.to_owned(), reply }).is_err() {
+        if !send_request(Request::ReadPrimaryFormatDirect { mime: mime.to_owned(), reply }) {
             return None;
         }
         direct_wait(&rx).ok().flatten()
@@ -162,37 +160,16 @@ pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
     }
 }
 
-static WORKER: OnceLock<Worker> = OnceLock::new();
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+pub(super) use super::worker::SelectionOwnership;
+#[cfg(test)]
+pub(super) use super::worker::Worker;
+pub(super) use super::worker::WorkerSlot;
+
+static WORKER: OnceLock<WorkerSlot> = OnceLock::new();
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
-pub(super) fn worker_started() -> bool { WORKER.get().is_some() }
-pub(super) struct Worker {
-    pub(super) sender: mpsc::Sender<Request>,
-    latest_write: Arc<AtomicU64>,
-    join: Mutex<Option<(std::thread::JoinHandle<()>, mpsc::Receiver<()>)>>,
-}
-impl Worker {
-    pub(super) fn spawn<B: Backend + 'static>(open: impl FnMut() -> Option<B> + Send + 'static) -> Self {
-        let (sender, recv) = mpsc::channel();
-        let (done, completed) = mpsc::channel();
-        let handle = std::thread::Builder::new().name("rune-clipboard".into()).spawn(move || {
-            run_worker(recv, open);
-            // Backend dropped (including Linux handoff) before acknowledging completion.
-            done.send(()).ok();
-        }).expect("clipboard worker");
-        Self { sender, latest_write: Arc::new(AtomicU64::new(0)), join: Mutex::new(Some((handle, completed))) }
-    }
-    pub(super) fn send_write(&self, mut copy: ClipboardWrite, notify: Option<Notify>, revision_before: Option<u64>) {
-        let generation = self.latest_write.fetch_add(1, Ordering::AcqRel) + 1;
-        copy.stamp(generation, self.latest_write.clone(), revision_before);
-        self.sender.send(Request::Write(copy, notify)).ok();
-    }
-    pub(super) fn stop(&self) {
-        let Some((handle, completed)) = self.join.lock().unwrap().take() else { return };
-        self.sender.send(Request::Shutdown).ok();
-        // A hung clipboard owner must not hang application exit. Join only after completion.
-        if completed.recv_timeout(Duration::from_millis(250)).is_ok() { handle.join().ok(); }
-    }
-}
+pub(super) fn worker_started() -> bool { WORKER.get().is_some_and(WorkerSlot::is_running) }
+
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 enum LinuxBoard {
     Wayland(super::wayland::DataControlBoard),
@@ -322,39 +299,73 @@ impl Backend for LinuxBoard {
             Self::Arboard(b) => b.handles_own_lost_notice(),
         }
     }
-}
-
-fn spawn_platform_worker() -> Worker {
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    { Worker::spawn(LinuxBoard::open) }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    { Worker::spawn(|| arboard::Clipboard::new().ok()) }
-    #[cfg(target_os = "ios")]
-    { Worker::spawn(ios::open) }
-    #[cfg(target_os = "android")]
-    { Worker::spawn(android::open) }
-}
-
-fn worker_handle() -> &'static Worker {
-    if cfg!(test) {
-        panic!("unit test reached the OS clipboard; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)");
+    fn holds_selection(&self) -> bool {
+        match self {
+            Self::Wayland(b) => b.holds_selection(),
+            #[cfg(x11)]
+            Self::X11(b) => b.holds_selection(),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.holds_selection(),
+        }
     }
-    WORKER.get_or_init(spawn_platform_worker)
+    fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        match self {
+            Self::Wayland(b) => b.set_ownership_wake(wake),
+            #[cfg(x11)]
+            Self::X11(b) => b.set_ownership_wake(wake),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.set_ownership_wake(wake),
+        }
+    }
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Wayland(b) => b.is_alive(),
+            #[cfg(x11)]
+            Self::X11(b) => b.is_alive(),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.is_alive(),
+        }
+    }
 }
 
-fn worker() -> &'static mpsc::Sender<Request> {
-    &worker_handle().sender
+fn build_global_slot() -> WorkerSlot {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    { WorkerSlot::with_open(LinuxBoard::open, true) }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    { WorkerSlot::with_open(|| arboard::Clipboard::new().ok(), true) }
+    #[cfg(target_os = "ios")]
+    { WorkerSlot::with_open(ios::open, true) }
+    #[cfg(target_os = "android")]
+    { WorkerSlot::with_open(android::open, true) }
 }
+
+fn global_slot() -> &'static WorkerSlot { WORKER.get_or_init(build_global_slot) }
+
+fn send_request(request: Request) -> bool { global_slot().send(request) }
+
+/// Sets the process-wide idle keep-alive for the shared native clipboard worker (`App::clipboard_keep_alive`).
+#[doc(hidden)]
+pub fn set_keep_alive(keep_alive: Option<Duration>) {
+    global_slot().set_keep_alive(keep_alive);
+    #[cfg(target_os = "linux")]
+    super::primary::wake();
+}
+
+/// Current process-wide idle keep-alive for the shared native clipboard worker.
+#[doc(hidden)]
+pub fn keep_alive() -> Option<Duration> { WORKER.get().and_then(WorkerSlot::keep_alive) }
 
 /// Called by the shared event-loop exit path, including overlay-only applications.
 /// `clipboard::clear_secret_now`: the worker clears the last secret if it still holds the clipboard.
 #[cfg(target_os = "windows")]
 pub(super) fn clear_secret_now() {
-    if let Some(w) = WORKER.get() { w.sender.send(Request::Clear(None)).ok(); }
+    if let Some(slot) = WORKER.get() { slot.send_if_running(Request::Clear(None)); }
 }
 
 pub(super) fn shutdown() {
-    if let Some(worker) = WORKER.get() { worker.stop(); }
+    if let Some(slot) = WORKER.get() { slot.shutdown(); }
+    #[cfg(target_os = "linux")]
+    super::primary::shutdown();
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android", wayland_only)))]
@@ -437,69 +448,6 @@ impl Backend for arboard::Clipboard {
     }
     fn revision(&self) -> Option<u64> { revision() }
     fn clear(&mut self) -> Result<(), String> { arboard::Clipboard::clear(self).map_err(|e| e.to_string()) }
-}
-
-fn run_worker<B: Backend>(recv: mpsc::Receiver<Request>, mut open: impl FnMut() -> Option<B>) {
-    let mut clipboard: Option<B> = None;
-    let mut core = Core::default();
-    loop {
-        let request = match core.next_check() {
-            Some(at) => recv.recv_timeout(at.saturating_duration_since(crate::time::now())),
-            None => recv.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-        };
-        if let Some(cb) = &mut clipboard { core.tick(cb); }
-        let request = match request {
-            Ok(Request::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(request) => request,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-        };
-        if matches!(request, Request::Clear(_)) && core.hold.is_free() { continue; }
-        if clipboard.is_none() { clipboard = open(); }
-        let Some(cb) = &mut clipboard else {
-            match request {
-                Request::Write(mut copy, notify) => {
-                    copy.fire_lost();
-                    if let Some(r) = copy.take_copy_reply() { r.send(Err(CopyImageError::Failed("no clipboard".into()))); }
-                    if let Some(slot) = copy.slot() {
-                        slot.set(SecretState::Failed("no clipboard".into()));
-                        if let Some(n) = notify { n.send(); }
-                    }
-                }
-                Request::WriteDirect { offer, reply } => {
-                    offer.fire_lost();
-                    reply.send(Err(CopyError::Failed("no clipboard".into()))).ok();
-                }
-                Request::Read { purpose, reply, wake } => {
-                    if let Some(answer) = purpose.reply(None) && reply.send(answer).is_ok() { wake(); }
-                }
-                Request::Formats { id, reply, wake } => {
-                    if reply.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { wake(); }
-                }
-                Request::FormatsDirect { reply } => { reply.send(Vec::new()).ok(); }
-                Request::ReadFormat { id, reply, wake, .. } => {
-                    if reply.send(Reply::FormatData { id, data: None }).is_ok() { wake(); }
-                }
-                Request::ReadFormatDirect { reply, .. } => { reply.send(None).ok(); }
-                #[cfg(any(target_os = "linux", test))]
-                Request::ReadPrimaryFormat { id, reply, wake, .. } => {
-                    if reply.send(Reply::FormatData { id, data: None }).is_ok() { wake(); }
-                }
-                #[cfg(any(target_os = "linux", test))]
-                Request::ReadPrimaryFormatDirect { reply, .. } => { reply.send(None).ok(); }
-                #[cfg(any(target_os = "linux", test))]
-                Request::ReadPrimary { id, reply, wake } => {
-                    if reply.send(Reply::PrimaryText { id, text: None }).is_ok() { wake(); }
-                }
-                #[cfg(any(target_os = "linux", test))]
-                Request::ReadPrimaryDirect { reply } => { reply.send(None).ok(); }
-                Request::Clear(_) | Request::Shutdown => {}
-            }
-            continue;
-        };
-        core.handle(cb, request);
-    }
-    if let Some(cb) = clipboard.as_mut() { core.clear(cb, None); }
-    drop(clipboard);
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android", wayland_only)))]

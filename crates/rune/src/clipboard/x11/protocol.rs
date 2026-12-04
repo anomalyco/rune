@@ -605,4 +605,8 @@ impl X11State {
             }
         }
     }
+
+    pub(super) fn has_active_work(&self) -> bool {
+        self.owned.is_some() || !self.incrs.is_empty()
+    }
 }

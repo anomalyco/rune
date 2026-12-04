@@ -47,6 +47,8 @@ mod x11;
 mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker;
 #[cfg(target_os = "linux")]
 mod primary;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -69,12 +71,12 @@ pub(crate) use offer::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
-    clipboard_read_primary_format, clipboard_write_formats,
+    clipboard_read_primary_format, clipboard_write_formats, keep_alive, set_keep_alive,
 };
 #[cfg(target_arch = "wasm32")]
 pub use web::{
     clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
-    clipboard_read_primary_format, clipboard_write_formats,
+    clipboard_read_primary_format, clipboard_write_formats, set_keep_alive,
 };
 pub use secret::{SecretCopy, SecretState};
 pub use web_file::{MAX_WEB_FILES, WebFile};
@@ -320,6 +322,8 @@ impl Notify {
 enum Request {
     #[cfg(not(target_arch = "wasm32"))]
     Shutdown,
+    #[cfg(not(target_arch = "wasm32"))]
+    Wake,
     Write(ClipboardWrite, Option<Notify>),
     #[cfg(not(target_arch = "wasm32"))]
     WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
@@ -545,6 +549,12 @@ trait Backend {
     /// True when the backend fires `ClipboardOffer::on_lost` directly from OS ownership-loss
     /// events (Wayland `cancelled`, X11 `SelectionClear`).
     fn handles_own_lost_notice(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn holds_selection(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_ownership_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_alive(&self) -> bool { true }
 }
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
@@ -586,6 +596,9 @@ struct Core {
     active_lost: Option<(Option<u64>, LostNotice)>,
 }
 impl Core {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_idle(&self) -> bool { self.hold.is_free() && self.active_lost.is_none() }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn next_check(&self) -> Option<Instant> {
         let watch = crate::time::now() + WATCH;
@@ -655,6 +668,8 @@ impl Core {
             Request::ReadPrimaryFormatDirect { mime, reply } => { reply.send(cb.read_primary_format(&mime)).ok(); }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Shutdown => self.fire_active_lost(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::Wake => {},
         }
     }
 
@@ -822,5 +837,7 @@ impl Core {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod keep_alive_tests;
 #[cfg(test)]
 mod tests;
