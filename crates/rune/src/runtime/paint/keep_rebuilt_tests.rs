@@ -1,0 +1,521 @@
+use super::*;
+use crate::{
+    Color, Cx, El, Env, Icon, ImageFilter, Key, KeyEvent, LoopSpec, Pixels, Runtime, Shape,
+    SurfaceFit, TextEdit, TextStyle, canvas, col, el, icon, row, text, text_input,
+};
+
+static ICON_A: Icon = Icon {
+    name: "keep-rebuilt-a",
+    view: 24.0,
+    body: r#"<path d="M4 4h16v16H4z" fill="currentColor"/>"#,
+};
+
+static ICON_B: Icon = Icon {
+    name: "keep-rebuilt-b",
+    view: 24.0,
+    body: r#"<path d="M12 3l9 18H3z" fill="currentColor"/>"#,
+};
+
+fn solid_pixels(w: u32, h: u32, rgba: [u8; 4]) -> Pixels {
+    let px = Pixels::new();
+    px.set(w, h, rgba.repeat((w * h) as usize));
+    px
+}
+
+fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
+    rt.core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing node with key {key:?}"))
+}
+
+fn assert_paint_matches<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "{label}: instances differ",
+    );
+    assert_eq!(copy.core().marks, fresh.core().marks, "{label}: marks differ");
+    assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
+    assert_eq!(copy.core().hit.wheel_hits, fresh.core().hit.wheel_hits, "{label}: wheel_hits differ");
+    assert_eq!(copy.core().hit.overlay_hits, fresh.core().hit.overlay_hits, "{label}: overlay_hits differ");
+    assert_eq!(copy.core().hit.help_hits, fresh.core().hit.help_hits, "{label}: help_hits differ");
+    assert_eq!(copy.core().hit.drop_hits, fresh.core().hit.drop_hits, "{label}: drop_hits differ");
+    assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn, "{label}: drawn rects differ");
+}
+
+#[test]
+fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
+    #[derive(Clone)]
+    struct State {
+        counter: usize,
+        img: Pixels,
+        shape: Shape,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(13.0, 500.0);
+        // Rebuilt every view run with no `memo`: toolbar chrome with closures, hover/focus/press
+        // styles, tooltips, icons, pixels, shared shape, and truncated + plain text.
+        let toolbar = row()
+            .key("toolbar")
+            .w_full()
+            .h(36.0)
+            .padding(4.0)
+            .gap(6.0)
+            .fill(Color { r: 0.14, g: 0.15, b: 0.18, a: 1.0 })
+            .child(
+                row()
+                    .key("btn_save")
+                    .size(64.0, 28.0)
+                    .radius(4.0)
+                    .fill(Color { r: 0.22, g: 0.24, b: 0.28, a: 1.0 })
+                    .hover(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.1 })
+                    .press_scale(0.97)
+                    .focus_ring(2.0, 1.0, Color::WHITE)
+                    .help("Save document")
+                    .on_press(|s: &mut State| {
+                        s.counter += 1;
+                    })
+                    .child(icon(&ICON_A, 14.0).key("btn_icon").color(Color::WHITE))
+                    .child(text("Save").key("btn_label").font(style).color(Color::WHITE)),
+            )
+            .child(
+                el().key("thumb")
+                    .size(20.0, 20.0)
+                    .pixels(&s.img)
+                    .pixels_tint(Color::WHITE),
+            )
+            .child(
+                text("A deliberately long toolbar title that truncates cleanly")
+                    .key("trunc_title")
+                    .w(90.0)
+                    .font(style)
+                    .color(Color::WHITE)
+                    .truncate(),
+            );
+
+        let body = row()
+            .key("body")
+            .w_full()
+            .h(60.0)
+            .child(
+                text(format!("Count: {}", s.counter))
+                    .key("counter_text")
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+            // Freshly cloned `Shape` builds a new `Rc<Shape>` each view run, so it must repaint.
+            .child(canvas(s.shape.clone()).key("badge_shape").size(20.0, 20.0));
+
+        let status = row()
+            .key("status")
+            .w_full()
+            .h(24.0)
+            .fill(Color { r: 0.10, g: 0.11, b: 0.13, a: 1.0 })
+            .child(text("Ready").key("status_text").font(style).color(Color::WHITE));
+
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(toolbar)
+            .child(body)
+            .child(status)
+    }
+
+    let make = || {
+        let state = State {
+            counter: 0,
+            img: solid_pixels(8, 8, [60, 140, 220, 255]),
+            shape: Shape::new().rect([2.0, 2.0, 16.0, 16.0], Color { r: 0.9, g: 0.5, b: 0.2, a: 1.0 }),
+        };
+        Runtime::new(state, view, (360.0, 140.0), Env::new(true, 2.0))
+    };
+
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    let dt = 1.0 / 60.0;
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.frame(0.0);
+    }
+
+    let toolbar_epoch0 = strict.core().tree.nodes[idx_of(&strict, "toolbar")].epoch;
+    let status_epoch0 = strict.core().tree.nodes[idx_of(&strict, "status")].epoch;
+    let counter_epoch0 = strict.core().tree.nodes[idx_of(&strict, "counter_text")].epoch;
+
+
+    // Trigger a full view rebuild by mutating only `counter`.
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.update(|s, tx| {
+            s.counter = 1;
+            tx.instant();
+        });
+    }
+    let commits_before = strict.stats.commits;
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+
+    assert_eq!(strict.stats.commits, commits_before + 1, "view must have rebuilt");
+    assert!(strict.core().paint.keep.on, "PaintKeep must be active on rebuild frame");
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "strict debug check must pass with zero mismatches");
+
+    // Unchanged rebuilt subtrees must keep their epochs and be clean & copied.
+    assert_eq!(
+        strict.core().tree.nodes[idx_of(&strict, "toolbar")].epoch,
+        toolbar_epoch0,
+        "rebuilt unchanged toolbar must preserve its epoch",
+    );
+    assert_eq!(
+        strict.core().tree.nodes[idx_of(&strict, "status")].epoch,
+        status_epoch0,
+        "rebuilt unchanged status bar must preserve its epoch",
+    );
+    assert_ne!(
+        strict.core().tree.nodes[idx_of(&strict, "counter_text")].epoch,
+        counter_epoch0,
+        "changed counter text must get a new epoch",
+    );
+
+    for k in ["toolbar", "btn_save", "btn_icon", "btn_label", "thumb", "trunc_title", "status", "status_text"] {
+        let i = idx_of(&strict, k);
+        assert!(strict.core().paint.keep.clean[i], "rebuilt unchanged node {k:?} must be clean");
+    }
+    assert!(!strict.core().paint.keep.clean[idx_of(&strict, "badge_shape")], "freshly allocated Shape must repaint");
+    assert!(!strict.core().paint.keep.clean[idx_of(&strict, "counter_text")], "changed counter_text must repaint");
+    assert!(!strict.core().paint.keep.clean[idx_of(&strict, "body")], "parent of changed node must repaint");
+
+    let toolbar_i = idx_of(&strict, "toolbar");
+    let toolbar_len = strict.core().paint.keep.end[toolbar_i] as usize - toolbar_i;
+    let status_i = idx_of(&strict, "status");
+    let status_len = strict.core().paint.keep.end[status_i] as usize - status_i;
+    assert_eq!(
+        copy.core().paint.keep.last_kept,
+        toolbar_len + status_len,
+        "toolbar and status subtrees must both be copied without repainting",
+    );
+    assert_paint_matches(&copy, &fresh, "rebuilt unchanged chrome");
+}
+
+#[test]
+fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
+    struct State {
+        // Style
+        fill: Color,
+        border_w: f32,
+        radius: f32,
+        opacity: f32,
+        pad: f32,
+        // Text
+        label: String,
+        text_color: Color,
+        font_size: f32,
+        // Children
+        extra_child: bool,
+        swap_children: bool,
+        // Hover/focus/active style & handlers
+        hover_fill: Color,
+        has_press: bool,
+        has_help: bool,
+        // Transform
+        offset_x: f32,
+        rotate: f32,
+        scale: f32,
+        // Animation
+        spinning: bool,
+        // Image & icon
+        img: Pixels,
+        img_tint: Color,
+        img_fit: SurfaceFit,
+        img_filter: ImageFilter,
+        use_icon_b: bool,
+        icon_turn: f32,
+        // Layout
+        box_w: f32,
+        spacer_h: f32,
+        // Input
+        edit: TextEdit,
+    }
+
+    impl State {
+        fn initial(img: Pixels) -> Self {
+            Self {
+                fill: Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 },
+                border_w: 1.0,
+                radius: 4.0,
+                opacity: 1.0,
+                pad: 4.0,
+                label: "Alpha".to_owned(),
+                text_color: Color::WHITE,
+                font_size: 13.0,
+                extra_child: false,
+                swap_children: false,
+                hover_fill: Color { r: 0.3, g: 0.4, b: 0.6, a: 1.0 },
+                has_press: true,
+                has_help: false,
+                offset_x: 0.0,
+                rotate: 0.0,
+                scale: 1.0,
+                spinning: false,
+                img,
+                img_tint: Color::WHITE,
+                img_fit: SurfaceFit::Fill,
+                img_filter: ImageFilter::Linear,
+                use_icon_b: false,
+                icon_turn: 0.0,
+                box_w: 80.0,
+                spacer_h: 4.0,
+                edit: TextEdit::new("hi"),
+            }
+        }
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut style_box = el()
+            .key("style_box")
+            .size(s.box_w, 24.0)
+            .padding(s.pad)
+            .fill(s.fill)
+            .border(s.border_w, Color::WHITE)
+            .radius(s.radius)
+            .opacity(s.opacity);
+        if s.spinning {
+            style_box = style_box.looping(LoopSpec::rotation(1.0));
+        }
+
+        let txt = text(&s.label)
+            .key("txt")
+            .font(TextStyle::new(s.font_size, 400.0))
+            .color(s.text_color);
+
+        let c1 = el().key("c1").size(10.0, 10.0).fill(Color::WHITE);
+        let c2 = el().key("c2").size(10.0, 10.0).fill(Color::BLACK);
+        let mut group = row().key("group").gap(2.0);
+        if s.swap_children {
+            group = group.child(c2).child(c1);
+        } else {
+            group = group.child(c1).child(c2);
+        }
+        if s.extra_child {
+            group = group.child(el().key("c3").size(10.0, 10.0).fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }));
+        }
+
+        let mut btn = el()
+            .key("btn")
+            .label("Action")
+            .size(48.0, 22.0)
+            .fill(Color { r: 0.25, g: 0.25, b: 0.3, a: 1.0 })
+            .hover_fill(s.hover_fill)
+            .focusable(true)
+            .focus_ring(1.0, 1.0, Color::WHITE);
+        if s.has_press {
+            btn = btn.on_press(|_: &mut State| {});
+        }
+        if s.has_help {
+            btn = btn.help("Button tip");
+        }
+
+        let xform = el()
+            .key("xform")
+            .size(20.0, 20.0)
+            .fill(Color { r: 0.8, g: 0.3, b: 0.3, a: 1.0 })
+            .offset(s.offset_x, 0.0)
+            .rotate(s.rotate)
+            .scale(s.scale);
+
+        let pic = el()
+            .key("pic")
+            .size(20.0, 20.0)
+            .pixels_fit(&s.img, s.img_fit)
+            .pixels_tint(s.img_tint)
+            .image_filter(s.img_filter);
+
+        let ic = icon(if s.use_icon_b { &ICON_B } else { &ICON_A }, 16.0)
+            .key("ic")
+            .color(Color::WHITE)
+            .icon_rotation(s.icon_turn);
+
+        let anchor = col()
+            .key("steady_anchor")
+            .size(90.0, 24.0)
+            .fill(Color { r: 0.12, g: 0.14, b: 0.16, a: 1.0 })
+            .child(text("Anchor").key("anchor_txt").color(Color::WHITE));
+
+        let moved_box = el()
+            .key("moved_box")
+            .size(40.0, 16.0)
+            .fill(Color { r: 0.4, g: 0.7, b: 0.4, a: 1.0 });
+
+        let field = text_input(&s.edit, TextStyle::new(12.0, 400.0))
+            .key("field")
+            .size(80.0, 22.0);
+
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .gap(4.0)
+            .child(anchor)
+            .child(style_box)
+            .child(txt)
+            .child(group)
+            .child(btn)
+            .child(xform)
+            .child(pic)
+            .child(ic)
+            .child(el().key("spacer").size(10.0, s.spacer_h))
+            .child(moved_box)
+            .child(field)
+    }
+
+    let make = || {
+        let img = solid_pixels(8, 8, [40, 200, 120, 255]);
+        Runtime::new(State::initial(img), view, (320.0, 360.0), Env::new(true, 1.0))
+    };
+
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    let dt = 1.0 / 60.0;
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.frame(0.0);
+    }
+
+    let mut step_and_check = |label: &str, changed_key: &str, expect_anchor_clean: bool, mutate: &dyn Fn(&mut State)| {
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.update(|s, tx| {
+                mutate(s);
+                tx.instant();
+            });
+        }
+        strict.frame(dt);
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: strict check mismatch");
+        assert_paint_matches(&copy, &fresh, label);
+        if strict.core().paint.keep.on {
+            assert!(
+                !strict.core().paint.keep.clean[idx_of(&strict, changed_key)],
+                "{label}: changed node {changed_key:?} must repaint",
+            );
+            if expect_anchor_clean {
+                assert!(
+                    strict.core().paint.keep.clean[idx_of(&strict, "steady_anchor")],
+                    "{label}: untouched steady_anchor must stay clean",
+                );
+            }
+        }
+    };
+
+    // Style mutations
+    step_and_check("fill", "style_box", true, &|s| s.fill = Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 });
+    step_and_check("border", "style_box", true, &|s| s.border_w = 2.0);
+    step_and_check("radius", "style_box", true, &|s| s.radius = 10.0);
+    step_and_check("opacity", "style_box", true, &|s| s.opacity = 0.6);
+    step_and_check("padding/inset", "style_box", true, &|s| s.pad = 8.0);
+    // Text mutations
+    step_and_check("text content", "txt", true, &|s| s.label = "Beta".to_owned());
+    step_and_check("text color", "txt", true, &|s| s.text_color = Color { r: 0.2, g: 0.9, b: 0.5, a: 1.0 });
+    step_and_check("font size", "txt", true, &|s| s.font_size = 16.0);
+    // Children mutations
+    step_and_check("add child", "group", true, &|s| s.extra_child = true);
+    step_and_check("swap children", "group", true, &|s| s.swap_children = true);
+    step_and_check("remove child", "group", true, &|s| s.extra_child = false);
+    // Hover / handler mutations
+    step_and_check("hover_fill", "btn", true, &|s| s.hover_fill = Color { r: 0.8, g: 0.7, b: 0.2, a: 1.0 });
+    step_and_check("remove on_press", "btn", true, &|s| s.has_press = false);
+    step_and_check("add help", "btn", true, &|s| s.has_help = true);
+    // Transform mutations
+    step_and_check("offset", "xform", true, &|s| s.offset_x = 12.0);
+    step_and_check("rotate", "xform", true, &|s| s.rotate = 0.4);
+    step_and_check("scale", "xform", true, &|s| s.scale = 1.25);
+    // Animation mutation
+    step_and_check("looping on", "style_box", true, &|s| s.spinning = true);
+    step_and_check("looping off", "style_box", true, &|s| s.spinning = false);
+    // Image & icon mutations
+    step_and_check("pixels swap", "pic", true, &|s| s.img = solid_pixels(8, 8, [220, 40, 40, 255]));
+    step_and_check("pixels tint", "pic", true, &|s| s.img_tint = Color { r: 1.0, g: 0.8, b: 0.2, a: 1.0 });
+    step_and_check("pixels fit", "pic", true, &|s| s.img_fit = SurfaceFit::Fit);
+    step_and_check("image filter", "pic", true, &|s| s.img_filter = ImageFilter::Nearest);
+    step_and_check("icon swap", "ic", true, &|s| s.use_icon_b = true);
+    step_and_check("icon rotation", "ic", true, &|s| s.icon_turn = 0.5);
+    // Layout mutations (size and position)
+    step_and_check("size change", "style_box", true, &|s| s.box_w = 120.0);
+    step_and_check("position shift", "moved_box", true, &|s| s.spacer_h = 20.0);
+
+    // In-place Pixels mutation (same Arc, bumped pixel generation) must repaint `pic`.
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.state.img.set(8, 8, [10, 10, 240, 255].repeat(64));
+        rt.invalidate();
+    }
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "in-place pixels: strict check mismatch");
+    assert_paint_matches(&copy, &fresh, "in-place pixels");
+
+    // Pointer hover + press on `btn` must repaint `btn` while keeping `steady_anchor` clean.
+    let btn_rect = strict.core().paint.drawn[idx_of(&strict, "btn")];
+    let (bx, by) = ((btn_rect[0] + btn_rect[2]) * 0.5, (btn_rect[1] + btn_rect[3]) * 0.5);
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.pointer_move(bx, by);
+    }
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "pointer hover: strict check mismatch");
+    assert_paint_matches(&copy, &fresh, "pointer hover");
+
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.pointer_down(bx, by);
+    }
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "pointer press: strict check mismatch");
+    assert_paint_matches(&copy, &fresh, "pointer press");
+
+    // Keyboard focus change must repaint cleanly.
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.key(KeyEvent { key: Key::Tab, mods: Default::default() });
+    }
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "keyboard focus: strict check mismatch");
+    assert_paint_matches(&copy, &fresh, "keyboard focus");
+
+    // Window resize must repaint cleanly (PaintKeep off across viewport change).
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.set_viewport((400.0, 360.0), 1.0);
+    }
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(!strict.core().paint.keep.on, "PaintKeep must be off across resize");
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "resize: strict check mismatch");
+    assert_paint_matches(&copy, &fresh, "resize");
+}

@@ -4,6 +4,7 @@ use super::*;
 
 mod exits;
 mod growth;
+mod keep_epoch;
 mod unkeyed;
 
 impl RuntimeCore {
@@ -708,6 +709,11 @@ impl RuntimeCore {
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
         self.tree.nodes_changed();
         exits::carry_live_bindings(&self.tree.node_index, &mut self.scene, &mut nodes, &old_nodes, tx);
+        if !first && self.commit.reuse.scale == self.env.scale && self.commit.reuse.window_size == self.cx_window_size() && self.commit.reuse.srgb == Some(self.paint.srgb_blend()) {
+            let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
+            keep_epoch::preserve_unchanged_epochs(&old_nodes[..old_present_len], &mut nodes[..present_len], &self.tree.node_index, &scratch.released_layouts, &self.text);
+        }
+        scratch.released_layouts.clear();
         if !any_gone {
             old_nodes = apply_scratch::clear_old_nodes(old_nodes, &memo_reused, &mut scratch.moved_spans);
         } else {

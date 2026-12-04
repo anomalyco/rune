@@ -635,6 +635,7 @@ pub(super) struct Measurement<'a> {
     pub(super) app_drag_read: u8,
     pub(super) layout_seen: layout_read::LayoutRects,
     pub(super) layout_reads: layout_read::LayoutReads,
+    pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
     pub(super) clock: f64,
 }
@@ -686,6 +687,7 @@ impl RuntimeCore {
             }
         }
         self.note_drawn_rows();
+        self.commit.apply_scratch.released_layouts.clear();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
         if self.apply_zoom(measured.zoom) {
