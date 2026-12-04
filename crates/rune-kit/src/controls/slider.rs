@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{Direction, Drag, El, Phase, TextStyle, Tx, col, el, text};
+use rune::{Direction, Drag, El, GridTrack, Phase, TextStyle, Tx, col, el, text};
 
 use crate::{ControlSize, Kit, State};
 
@@ -185,6 +185,7 @@ pub struct Slider {
     value_text: Option<String>,
     size: ControlSize,
     width: f32,
+    fill: bool,
     state: State,
     bind: Option<BindFn>,
 }
@@ -205,6 +206,7 @@ impl Slider {
             value_text: None,
             size: ControlSize::Regular,
             width: 180.0,
+            fill: false,
             state: State::Rest,
             bind: None,
         }
@@ -248,9 +250,23 @@ impl Slider {
         self
     }
 
-    /// Sets the slider track width in points (default `180.0`).
+    /// Sets the slider track width in points (default `180.0`). Ignored when [`Self::fill`] is set.
     pub fn width(mut self, width: f32) -> Self {
         self.width = width;
+        self
+    }
+
+    /// Fills the parent's width instead of using [`Self::width`] (taking precedence regardless of
+    /// call order), shrinking inside a horizontal row beside a label down to the knob diameter.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Slider};
+    /// # let k = &Kit::neutral(true);
+    /// let el = Slider::new("volume", 0.5).label("Volume").fill().build(k);
+    /// # let _ = el;
+    /// ```
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
         self
     }
 
@@ -312,29 +328,37 @@ impl Slider {
             ControlSize::ExtraLarge => (36.0, 24.0, 6.0),
         };
         let w = if self.width.is_finite() { self.width.max(knob_d) } else { 180.0 };
-        let travel = (w - knob_d).max(0.0);
         let b = Binding::new(self.value, self.range, self.step, knob_d);
         let frac = b.frac(b.value);
-        let fill_w = (knob_d * 0.5 + frac * travel).min(w);
+        // Scale fractional shares above 1.0 so CSS Grid always distributes 100% of the
+        // travel width even under f32 rounding of `frac + (1.0 - frac)`.
+        let lead_share = frac * 2.0;
+        let trail_share = (1.0 - frac).max(0.0) * 2.0;
+        let track_y = (hit_h - bar_h) * 0.5;
+        let knob_y = (hit_h - knob_d) * 0.5;
 
         let track = el()
             .key("track")
-            .size(w, bar_h)
-            .absolute(0.0, (hit_h - bar_h) * 0.5)
+            .grid_place(0, 3, 0, 1)
+            .h(bar_h)
+            .mt(track_y)
             .radius(bar_h * 0.5)
             .fill(c.layer_03)
             .a11y_hidden();
         let fill = el()
             .key("fill")
-            .size(fill_w, bar_h)
-            .absolute(0.0, (hit_h - bar_h) * 0.5)
+            .grid_place(0, 2, 0, 1)
+            .h(bar_h)
+            .mt(track_y)
+            .mr(knob_d * 0.5)
             .radius(bar_h * 0.5)
             .fill(c.bg_accent)
             .a11y_hidden();
         let knob = el()
             .key("knob")
+            .grid_place(1, 1, 0, 1)
             .size(knob_d, knob_d)
-            .absolute(frac * travel, (hit_h - knob_d) * 0.5)
+            .mt(knob_y)
             .radius(knob_d * 0.5)
             .border(1.0, c.border_base);
         let knob = k.surface_state(knob, self.state, c.knob, c.hover, c.pressed, !disabled);
@@ -345,11 +369,18 @@ impl Slider {
             .key(self.key.clone())
             .role("slider")
             .range_value(f64::from(b.value), b.min64(), b.max64())
-            .size(w, hit_h)
+            .grid_columns(&[
+                GridTrack::new(0.0, lead_share),
+                GridTrack::fixed(knob_d),
+                GridTrack::new(0.0, trail_share),
+            ])
+            .min_w(knob_d)
+            .h(hit_h)
             .motion(k.motion.control)
             .child(track)
             .child(fill)
             .child(knob);
+        control = if self.fill { control.w_full().shrink() } else { control.w(w) };
         if b.kbd_step > 0.0 {
             control = control.range_step(b.kbd_step);
         }
@@ -370,18 +401,24 @@ impl Slider {
         }
 
         match (self.label, self.hide_label) {
-            (Some(l), false) => col()
-                .key(format!("{}-field", self.key))
-                .gap(4.0)
-                .items_start()
-                .child(
-                    text(l)
-                        .key("label")
-                        .font(TextStyle { line_height: 16.0, ..k.ty.small })
-                        .color(if disabled { c.text_muted } else { c.text_base })
-                        .a11y_hidden(),
-                )
-                .child(control),
+            (Some(l), false) => {
+                let mut field = col()
+                    .key(format!("{}-field", self.key))
+                    .gap(4.0)
+                    .items_start()
+                    .child(
+                        text(l)
+                            .key("label")
+                            .font(TextStyle { line_height: 16.0, ..k.ty.small })
+                            .color(if disabled { c.text_muted } else { c.text_base })
+                            .a11y_hidden(),
+                    )
+                    .child(control);
+                if self.fill {
+                    field = field.w_full().min_w(knob_d).shrink();
+                }
+                field
+            }
             _ => control,
         }
     }
