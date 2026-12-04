@@ -126,8 +126,8 @@ fn buffer_that_missed_too_many_rectangles_takes_the_whole_frame() {
 #[test]
 fn wayland_shm_format_selects_argb8888_for_alpha_and_xrgb8888_for_opaque() {
     use wayland_client::protocol::wl_shm::Format;
-    assert_eq!(super::wayland::shm_format(true), Format::Argb8888);
-    assert_eq!(super::wayland::shm_format(false), Format::Xrgb8888);
+    assert_eq!(super::super::wayland::shm_format(true), Format::Argb8888);
+    assert_eq!(super::super::wayland::shm_format(false), Format::Xrgb8888);
 }
 
 #[test]
