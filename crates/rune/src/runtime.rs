@@ -383,6 +383,55 @@ macro_rules! runtime_core_fields {
                 }
             }
 
+            /// [`Self::from_parts`] built in its heap allocation, the state moved there from its
+            /// own box: neither `S` nor `Runtime<S>` passes through the stack, where an unoptimised
+            /// build gives every by-value move its own slot (a large state overflowed Windows' 1 MB
+            /// main-thread stack at launch).
+            #[allow(unsafe_code)]
+            pub(crate) fn boxed_from_parts(
+                core: RuntimeCore,
+                state: Box<S>,
+                poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                hooks: RuntimeHooks<S>,
+            ) -> Box<Self> {
+                assert_prefix_layout::<S>();
+                // Every field below is written: a field added to `Runtime<S>` fails this pattern.
+                #[allow(dead_code)]
+                fn every_field_is_written<S: 'static>(rt: Runtime<S>) {
+                    let Runtime {
+                        $(
+                            $(#[cfg($($cfg)*)])*
+                            $name: _,
+                        )*
+                        _core_end: _,
+                        state: _,
+                        poll: _,
+                        on_key: _,
+                        hooks: _,
+                    } = rt;
+                }
+                let mut rt = Box::<Self>::new_uninit();
+                let p = rt.as_mut_ptr();
+                let state = Box::into_raw(state);
+                // SAFETY: `p` is a fresh, aligned allocation for one `Runtime<S>`. Its `#[repr(C)]`
+                // prefix is laid out exactly as `RuntimeCore` up to `size_of::<RuntimeCore>()`, which
+                // every tail field starts at or past (`assert_prefix_layout`), so writing `core`
+                // through the cast initializes every core field and `_core_end`, and the tail
+                // writes initialize the rest without overlap. `state` came from `Box::into_raw`: its
+                // bytes are copied out once and its allocation freed as `MaybeUninit<S>`, without
+                // dropping the `S` now owned by the runtime. Nothing here can panic part-way.
+                unsafe {
+                    p.cast::<RuntimeCore>().write(core);
+                    std::ptr::addr_of_mut!((*p).state).copy_from_nonoverlapping(state, 1);
+                    drop(Box::from_raw(state.cast::<std::mem::MaybeUninit<S>>()));
+                    std::ptr::addr_of_mut!((*p).poll).write(poll);
+                    std::ptr::addr_of_mut!((*p).on_key).write(on_key);
+                    std::ptr::addr_of_mut!((*p).hooks).write(hooks);
+                    rt.assume_init()
+                }
+            }
+
             #[allow(clippy::type_complexity)]
             pub(crate) fn into_parts(
                 self,
@@ -566,10 +615,11 @@ impl<S: 'static> Runtime<S> {
         Self::from_core(RuntimeCore::new(viewport, env, text), state, view)
     }
 
-    /// [`Self::with_text`] from a boxed state into a boxed runtime, which callers then move as a
-    /// pointer (`tooling::runtime_for_configured`).
+    /// [`Self::with_text`] from a boxed state into a boxed runtime (as `from_core`, through
+    /// [`Self::boxed_from_parts`]), which callers then move as a pointer
+    /// (`tooling::runtime_for_configured`).
     pub(crate) fn boxed(state: Box<S>, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Box<Self> {
-        Box::new(Self::from_parts(RuntimeCore::new(viewport, env, text), *state, None, None, RuntimeHooks::new(view)))
+        Self::boxed_from_parts(RuntimeCore::new(viewport, env, text), state, None, None, RuntimeHooks::new(view))
     }
 
     #[inline(always)]

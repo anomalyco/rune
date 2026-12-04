@@ -467,8 +467,11 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     SharedRuntime::new(core, shared, peer, spec.poll, spec.on_key, hooks)
 }
 
-/// Host-side runtime storage: either an owned [`Runtime<S>`] (zero overhead) or a
+/// Host-side runtime storage: either an owned, boxed [`Runtime<S>`] or a
 /// [`SharedRuntime<S>`] borrowing a shared [`SharedState<S>`].
+// `Owned` is boxed so the launch moves a pointer, not a runtime holding the app's state;
+// `Shared` holds no state, so its size doesn't depend on the app.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum HostRuntime<S: 'static> {
     /// Boxed, so hosts move it as a pointer (`tooling::runtime_for_configured`).
     Owned(Box<Runtime<S>>),
@@ -486,6 +489,8 @@ impl<S: 'static> From<Runtime<S>> for HostRuntime<S> {
 impl<S: 'static> HostRuntime<S> {
     /// Installs `rt.state` into a late-bound `shared` slot (created by [`App::shared_window`])
     /// and returns a [`HostRuntime::Shared`] subscribed with `waker`.
+    // The host's boxed runtime (`HostRuntime::Owned`), passed on as a pointer.
+    #[allow(clippy::boxed_local)]
     pub(crate) fn from_owned_with_shared(
         rt: Box<Runtime<S>>,
         shared: Rc<SharedState<S>>,
