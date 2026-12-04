@@ -316,6 +316,7 @@ fn same_handlers(
         claims_drag_axis,
         edge_drags,
         press_on_down,
+        control_click_presses,
         on_drag_start,
         on_drag_end,
         drop,
@@ -393,6 +394,7 @@ fn same_handlers(
             _ => false,
         }
         && a.press_on_down == *press_on_down
+        && a.control_click_presses == *control_click_presses
         && opt_rc_eq(&a.on_drag_start, on_drag_start)
         && opt_rc_eq(&a.on_drag_end, on_drag_end)
         && same_drop(&a.drop, drop)

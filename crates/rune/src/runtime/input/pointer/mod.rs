@@ -10,3 +10,6 @@ mod wheel;
 
 /// How far (points, per axis) a click may travel and still pair into a double click.
 pub(in crate::runtime) const CLICK_SLOP: f32 = 4.0;
+
+#[cfg(test)]
+mod control_click_presses_tests;
