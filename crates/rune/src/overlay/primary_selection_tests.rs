@@ -274,7 +274,7 @@ mod linux {
 
         let Ok(host) = Connection::from_socket(client) else {
             drop(server_tx);
-            let _ = server_thread.join();
+            server_thread.join().ok();
             return Ok(());
         };
         let _shutdown = PrimaryWireShutdown;
