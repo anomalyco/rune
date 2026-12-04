@@ -1,6 +1,7 @@
-use rune::{Color, Cx, Env, Key, KeyEvent, Mods, Runtime, col};
+use rune::{Color, Cx, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec, col, el, text};
 
 use super::*;
+use crate::Button;
 
 #[derive(Default)]
 struct App {
@@ -701,4 +702,269 @@ fn movable_supports_app_viewport_clamping_and_works_on_modal_dialogs() {
     modal_rt.pointer_up(orig_left_x, orig_mid_y);
     modal_rt.frame(0.080);
     assert!(!modal_rt.state.open, "clicking old centred spot outside moved modal dismisses it");
+}
+
+#[test]
+fn height_fixes_panel_clamps_to_viewport_scrolls_body_and_is_mutually_exclusive_with_fit() {
+    #[derive(Clone, Copy)]
+    enum Mode { Default, Fixed(f32), FitThenFixed(f32), FixedThenFit(f32), FitThenNonFinite(f32), DefaultThenNonFinite(f32) }
+
+    fn view(mode: &Mode, _: &mut Cx<Mode>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let child = match *mode {
+            Mode::Fixed(_) | Mode::FitThenFixed(_) => col()
+                .key("list").w_full().grow(1.0).shrink().min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .children((0..60).map(|i| el().key(format!("row-{i}")).w_full().h(20.0).child(text(format!("Row {i}"))))),
+            _ => el().key("content").w_full().h(100.0),
+        };
+        let mut dlg = Dialog::new("browser", "Knowledge browser")
+            .width(680.0).open(true).on_close(|_: &mut Mode| {}).child(child);
+        dlg = match *mode {
+            Mode::Default => dlg,
+            Mode::Fixed(h) | Mode::DefaultThenNonFinite(h) => dlg.height(h),
+            Mode::FitThenFixed(h) | Mode::FitThenNonFinite(h) => dlg.fit().height(h),
+            Mode::FixedThenFit(h) => dlg.height(h).fit(),
+        };
+        dlg.build(&k, &mut layer);
+        crate::root(el().w_full().h_full(), layer)
+    }
+
+    let run = |mode: Mode, size: (f32, f32)| {
+        let mut rt = Runtime::new(mode, view, size, Env::new(true, 1.0));
+        rt.frame(0.0); rt.settle_all(); rt.frame(0.0);
+        rt
+    };
+    let rect_of = |rt: &Runtime<Mode>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect
+    };
+
+    // Default stays 368 pt tall.
+    assert_eq!(rect_of(&run(Mode::Default, (1000.0, 800.0)), "browser-dialog")[3], 368.0);
+
+    // Explicit width(680).height(520) fixes panel height, body fills remainder, and list scrolls.
+    let mut rt = run(Mode::Fixed(520.0), (1000.0, 800.0));
+    let (panel, header, body, list) = (
+        rect_of(&rt, "browser-dialog"), rect_of(&rt, "header"), rect_of(&rt, "body"), rect_of(&rt, "list"),
+    );
+    assert_eq!((panel[2], panel[3]), (680.0, 520.0));
+    assert!((body[1] - (header[1] + header[3])).abs() < 0.5);
+    assert!((body[3] - (panel[3] - header[3])).abs() < 0.5);
+    assert!((list[3] - body[3]).abs() < 0.5);
+
+    let before_y = rect_of(&rt, "row-0")[1];
+    rt.wheel(list[0] + list[2] / 2.0, list[1] + list[3] / 2.0, -120.0);
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    let after_y = rect_of(&rt, "row-0")[1];
+    assert!(after_y < before_y - 10.0, "scrollable body inside fixed-height dialog scrolls: {before_y} -> {after_y}");
+
+    // Short window clamps explicit height(520) to viewport height less the 16 pt margin.
+    let rt_short = run(Mode::Fixed(520.0), (1000.0, 400.0));
+    let (panel_s, header_s, body_s) = (rect_of(&rt_short, "browser-dialog"), rect_of(&rt_short, "header"), rect_of(&rt_short, "body"));
+    assert!((panel_s[3] - (400.0 - 32.0)).abs() < 0.5, "clamped panel height: {panel_s:?}");
+    assert!(panel_s[1] >= 16.0 - 0.5 && panel_s[1] + panel_s[3] <= 400.0 - 16.0 + 0.5);
+    assert!((body_s[3] - (panel_s[3] - header_s[3])).abs() < 0.5);
+
+    // fit().height(520) uses 520; height(520).fit() fits header + 100 pt body (last call wins).
+    assert_eq!(rect_of(&run(Mode::FitThenFixed(520.0), (1000.0, 800.0)), "browser-dialog")[3], 520.0);
+    let rt_fixed_then_fit = run(Mode::FixedThenFit(520.0), (1000.0, 800.0));
+    let expected_fit_h = rect_of(&rt_fixed_then_fit, "header")[3] + 100.0;
+    assert_eq!(rect_of(&rt_fixed_then_fit, "browser-dialog")[3], expected_fit_h);
+    assert!(expected_fit_h < 368.0);
+
+    // Non-finite heights are ignored; negative heights clamp to 0.0.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(rect_of(&run(Mode::DefaultThenNonFinite(bad), (1000.0, 800.0)), "browser-dialog")[3], 368.0);
+        assert_eq!(rect_of(&run(Mode::FitThenNonFinite(bad), (1000.0, 800.0)), "browser-dialog")[3], expected_fit_h);
+    }
+    assert_eq!(rect_of(&run(Mode::Fixed(-20.0), (1000.0, 800.0)), "browser-dialog")[3], 0.0);
+}
+
+#[test]
+fn header_false_omits_chrome_while_preserving_a11y_modal_trap_dismissal_and_sizing() {
+    struct Local {
+        open: bool,
+        modal: bool,
+        header: bool,
+        restore_header: bool,
+        fit: bool,
+        height: Option<f32>,
+        offset: Option<[f32; 2]>,
+        click_outside: bool,
+        close_disabled: bool,
+        behind_clicks: usize,
+        confirm_clicks: usize,
+    }
+    impl Default for Local {
+        fn default() -> Self {
+            Self {
+                open: true,
+                modal: true,
+                header: false,
+                restore_header: false,
+                fit: false,
+                height: None,
+                offset: None,
+                click_outside: true,
+                close_disabled: false,
+                behind_clicks: 0,
+                confirm_clicks: 0,
+            }
+        }
+    }
+
+    fn view(s: &Local, _: &mut Cx<Local>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let behind = Button::new("Behind")
+            .on_press(|s: &mut Local| s.behind_clicks += 1)
+            .build(&k)
+            .key("behind");
+        let mut dlg = Dialog::new("custom", "Confirm delete")
+            .description("Removes the selected item permanently.")
+            .width(420.0)
+            .open(s.open)
+            .modal(s.modal)
+            .header(s.header)
+            .click_outside(s.click_outside)
+            .close_disabled(s.close_disabled)
+            .on_close(|s: &mut Local| s.open = false)
+            .child(
+                col().key("custom-content").w_full().h(120.0).child(
+                    Button::new("Confirm")
+                        .on_press(|s: &mut Local| s.confirm_clicks += 1)
+                        .build(&k)
+                        .key("confirm"),
+                ),
+            );
+        if s.restore_header {
+            dlg = dlg.header(true);
+        }
+        if s.fit {
+            dlg = dlg.fit();
+        }
+        if let Some(h) = s.height {
+            dlg = dlg.height(h);
+        }
+        if let Some(at) = s.offset {
+            dlg = dlg.movable(at, |s: &mut Local, next| s.offset = Some(next));
+        }
+        dlg.build(&k, &mut layer);
+        crate::root(col().w_full().h_full().child(behind), layer)
+    }
+
+    let mount = |state: Local, size: (f32, f32)| {
+        let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    };
+    fn find_a11y<'a>(tree: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if tree.get("key").and_then(|v| v.as_str()) == Some(key) {
+            return Some(tree);
+        }
+        tree.get("children")
+            .and_then(|v| v.as_array())
+            .and_then(|children| children.iter().find_map(|c| find_a11y(c, key)))
+    }
+
+    // header(false) + height(500): no header or close button, scrim + elevation preserved, body fills panel.
+    let mut rt = mount(Local { height: Some(500.0), ..Default::default() }, (1000.0, 800.0));
+    let k = Kit::neutral(true);
+    let els = rt.elements();
+    assert!(!els.iter().any(|e| e.key.as_deref() == Some("header")), "header row omitted");
+    assert!(!els.iter().any(|e| e.key.as_deref() == Some("close")), "close button omitted");
+    assert!(els.iter().any(|e| e.key.as_deref() == Some("custom-scrim")), "scrim preserved");
+    let panel = els.iter().find(|e| e.key.as_deref() == Some("custom-dialog")).expect("dialog panel");
+    let body = els.iter().find(|e| e.key.as_deref() == Some("body")).expect("dialog body");
+    assert_eq!(panel.fill, k.c.layer_01);
+    assert!(!rt.presented_pose(&panel.path).unwrap().shadows().is_empty(), "panel elevation preserved");
+    assert_eq!(panel.rect[2], 420.0);
+    assert_eq!(panel.rect[3], 500.0);
+    assert!((body.rect[1] - panel.rect[1]).abs() < 0.5, "body starts at panel top");
+    assert!((body.rect[3] - 500.0).abs() < 0.5, "body fills full fixed height");
+
+    // Accessibility: AccessKit and web mirror retain dialog role, title name, description, and modal state.
+    let tree = rt.accessibility_json();
+    let dlg_node = find_a11y(&tree, "custom-dialog").expect("dialog in a11y tree");
+    assert_eq!(dlg_node["role"].as_str(), Some("dialog"));
+    assert_eq!(dlg_node["name"].as_str(), Some("Confirm delete"));
+    assert_eq!(dlg_node["description"].as_str(), Some("Removes the selected item permanently."));
+    let states: Vec<&str> = dlg_node["states"]
+        .as_array()
+        .map_or(Vec::new(), |s| s.iter().filter_map(serde_json::Value::as_str).collect());
+    assert!(states.contains(&"modal"), "dialog reports modal state: {dlg_node}");
+    assert!(find_a11y(&tree, "header").is_none());
+    assert!(find_a11y(&tree, "close").is_none());
+    assert!(find_a11y(&tree, "behind").is_none(), "background hidden while modal");
+    assert!(find_a11y(&tree, "confirm").is_some(), "body controls remain accessible");
+
+    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    assert!(
+        mirror.iter().any(|v| {
+            v["o"] == "dialog"
+                && v["t"] == "Confirm delete"
+                && v["d"] == "Removes the selected item permanently."
+        }),
+        "web a11y mirror preserves dialog role, title, and description: {mirror:?}"
+    );
+
+    // Body control is interactive while clicking outside dismisses without clicking behind.
+    let (bx, by) = rt.find("confirm").unwrap();
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.016);
+    assert_eq!(rt.state.confirm_clicks, 1);
+    assert!(rt.state.open);
+
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open, "outside click dismisses body-only dialog");
+    assert_eq!(rt.state.behind_clicks, 0, "modal trap blocks background clicks");
+
+    // Escape dismisses when on_close is active and click_outside(false) keeps outside clicks from closing.
+    let mut rt_esc = mount(Local { fit: true, click_outside: false, ..Default::default() }, (1000.0, 800.0));
+    let els = rt_esc.elements();
+    let panel = els.iter().find(|e| e.key.as_deref() == Some("custom-dialog")).unwrap();
+    let body = els.iter().find(|e| e.key.as_deref() == Some("body")).unwrap();
+    assert_eq!(panel.rect[3], 120.0, "fit() + header(false) sizes tightly to body");
+    assert_eq!(body.rect[3], 120.0);
+
+    rt_esc.pointer_down(10.0, 10.0);
+    rt_esc.pointer_up(10.0, 10.0);
+    rt_esc.frame(0.016);
+    assert!(rt_esc.state.open, "click_outside(false) stays open on backdrop click");
+    assert_eq!(rt_esc.state.behind_clicks, 0);
+
+    rt_esc.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt_esc.frame(0.016);
+    assert!(!rt_esc.state.open, "Escape still closes header(false) dialog");
+
+    // close_disabled(true) blocks Escape even without header chrome.
+    let mut rt_disabled = mount(Local { fit: true, close_disabled: true, ..Default::default() }, (1000.0, 800.0));
+    rt_disabled.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt_disabled.frame(0.016);
+    assert!(rt_disabled.state.open, "close_disabled(true) blocks Escape");
+
+    // Non-modal + movable + header(false): omits scrim and header, still honors offset, closes on Escape.
+    let mut rt_nonmodal = mount(
+        Local { modal: false, fit: true, offset: Some([40.0, -30.0]), ..Default::default() },
+        (1000.0, 800.0),
+    );
+    let els = rt_nonmodal.elements();
+    assert!(!els.iter().any(|e| e.key.as_deref() == Some("custom-scrim")));
+    assert!(!els.iter().any(|e| e.key.as_deref() == Some("header")));
+    let moved = els.iter().find(|e| e.key.as_deref() == Some("custom-dialog")).unwrap();
+    assert!((moved.rect[0] - ((1000.0 - 420.0) / 2.0 + 40.0)).abs() < 0.5);
+    assert!((moved.rect[1] - ((800.0 - 120.0) / 2.0 - 30.0)).abs() < 0.5);
+    rt_nonmodal.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt_nonmodal.frame(0.016);
+    assert!(!rt_nonmodal.state.open, "Escape closes non-modal header(false) dialog");
+
+    // header(false).header(true) restores the default header row.
+    let rt_restored = mount(Local { restore_header: true, fit: true, ..Default::default() }, (1000.0, 800.0));
+    assert!(rt_restored.elements().iter().any(|e| e.key.as_deref() == Some("header")));
 }
