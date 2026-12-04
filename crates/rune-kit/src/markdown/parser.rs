@@ -102,6 +102,11 @@ pub fn parse(src: &str) -> Vec<Block> {
     parse_doc(src, true).0
 }
 
+/// Parses `src` into blocks under `dialect` (see [`Dialect`]).
+pub fn parse_with(src: &str, dialect: Dialect) -> Vec<Block> {
+    parse_doc_with(src, dialect).0
+}
+
 pub(super) fn parse_doc(src: &str, autolink: bool) -> ParsedDoc {
     parse_doc_with(src, Dialect { autolink, ..Dialect::default() })
 }
@@ -148,7 +153,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail) {
     let mut b = Builder::new(dialect.autolink);
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     #[cfg(feature = "math")]
-    let (parse_src, mut math) = math::Math::prepare(src, opts);
+    let (parse_src, mut math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
     #[cfg(feature = "math")]
     let parse_src: &str = &parse_src;
     #[cfg(not(feature = "math"))]

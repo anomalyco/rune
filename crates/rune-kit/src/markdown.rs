@@ -105,11 +105,11 @@ use crate::budget::Budget;
 use crate::syntax::{Highlighter, SyntaxTheme};
 pub use crate::syntax::Syntax;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
-pub use cache::parse_cached;
+pub use cache::{parse_cached, parse_cached_with};
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};
 pub use highlight::{Highlight, HighlightItem};
-pub use parser::parse;
+pub use parser::{parse, parse_with};
 
 use autolink::autolink_inline;
 #[cfg(test)]
