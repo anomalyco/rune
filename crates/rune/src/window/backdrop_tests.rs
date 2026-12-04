@@ -367,10 +367,10 @@ fn window_backdrop_supported_defaults_memo_invalidates_and_clear_chrome_resets()
 
 #[test]
 fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
-    // Wayland translucent GPU windows draw whole frames with `LoadOp::Clear([0, 0, 0, 0])`
-    // (Windows partial damage is not used on Wayland and now also requires `clear[3] == 1.0`).
     // Verify off-screen that updating text over a translucent `WindowBackdrop::Blur` fill
-    // (`bg.alpha(0.75)`) leaves zero ghost pixels from the prior frame.
+    // (`bg.alpha(0.75)`, `clear == [0.0; 4]`) leaves zero ghost pixels from the prior frame on
+    // both whole (`LoadOp::Clear([0, 0, 0, 0])`) and `Damage::plan` + `arm_damage_culled` partial
+    // redraws (non-blending transparent clear pipeline).
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
     let size = (240u32, 64u32);
     let mut rt = Runtime::new(
@@ -436,4 +436,57 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
 
     assert_ne!(frame1, frame2, "frame content should change");
     assert_eq!(frame2, expected, "translucent blur redraw must not ghost prior frame pixels");
+
+    // Also verify retained partial damage (`Damage::plan` + `arm_damage_culled`) over the same
+    // translucent blur window matches `expected` with zero ghosting.
+    let mut partial_rt = Runtime::new(
+        "First frame text",
+        |label: &&'static str, cx| {
+            let bg = if cx.window_backdrop() == WindowBackdrop::Blur {
+                Color { r: 0.12, g: 0.14, b: 0.18, a: 0.75 }
+            } else {
+                Color { r: 0.12, g: 0.14, b: 0.18, a: 1.0 }
+            };
+            el().w_full()
+                .h_full()
+                .fill(bg)
+                .child(crate::text(*label).color(Color::WHITE))
+        },
+        (size.0 as f32, size.1 as f32),
+        Env::new(true, 1.0),
+    );
+    partial_rt.core_mut().transparent = true;
+    partial_rt.set_window_backdrop(WindowBackdrop::Blur);
+    let mut partial_renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+    let mut damage = crate::window::surface::damage::Damage::default();
+    let render_partial = |rt: &mut Runtime<&'static str>, renderer: &mut crate::render::Renderer, damage: &mut crate::window::surface::damage::Damage, seed_whole: bool| {
+        rt.frame(0.0);
+        let clear = rt.clear_color();
+        assert_eq!(clear, [0.0; 4]);
+        let core = rt.core_mut();
+        let atlas = crate::window::surface::damage::GlyphAtlas::of(&core.text.atlas);
+        let plan = damage.plan(&core.instances, size, clear, 1, atlas, true);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, size);
+        let rects = if seed_whole {
+            vec![[0, 0, size.0, size.1]]
+        } else {
+            match plan {
+                crate::window::surface::damage::Plan::Part { draw, .. } => draw,
+                other => panic!("expected partial damage plan for transparent clear, got {other:?}"),
+            }
+        };
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, &core.instances, &rects, clear, size, crate::render::OFFSCREEN_FORMAT, false);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        let drawn = renderer.damage_drawn();
+        target.copy(&mut enc);
+        gpu.queue.submit([enc.finish()]);
+        (target.read(&gpu.device), drawn)
+    };
+    let (_, d1) = render_partial(&mut partial_rt, &mut partial_renderer, &mut damage, true);
+    assert_eq!(d1, Ok(crate::render::KeptDraw::Whole));
+    partial_rt.update(|label, _| *label = "Second");
+    let (partial_frame2, d2) = render_partial(&mut partial_rt, &mut partial_renderer, &mut damage, false);
+    assert_eq!(d2, Ok(crate::render::KeptDraw::Partial));
+    assert_eq!(partial_frame2, expected, "translucent blur culled partial redraw must not ghost prior frame pixels");
 }

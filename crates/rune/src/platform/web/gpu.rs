@@ -470,9 +470,10 @@ pub(super) fn prepare_gpu_frame(
         atlas,
         in_place,
     ) {
-        side.renderer.arm_damage(
+        side.renderer.arm_damage_culled(
             &side.gpu.device,
             &side.gpu.queue,
+            &rt.instances,
             &draw,
             rt.clear_color(),
             size,

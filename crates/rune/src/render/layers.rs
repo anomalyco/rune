@@ -70,6 +70,9 @@ pub(super) struct Layers {
     bindings: u64,
     cache_budget: u64,
     frame_stamp: u64,
+    /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
+    /// and cleared once `encode_layers_timed` populates it.
+    cache_render_pending: std::sync::atomic::AtomicBool,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(test)]
     peak: u64,
@@ -93,6 +96,12 @@ impl Layers {
             Some(Disposition::Inline | Disposition::Skip) | None => true,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => l.turn.is_none() && !l.free && l.blur == 0.0,
         })
+    }
+
+    /// Whether a newly allocated `El::cache` target (`Disposition::Render { cache: Some(_), .. }`)
+    /// is still awaiting its initial `encode_layers_timed` pass this frame.
+    pub(super) fn has_pending_cache_renders(&self) -> bool {
+        self.cache_render_pending.load(std::sync::atomic::Ordering::Relaxed)
     }
 
 
@@ -136,6 +145,7 @@ impl Layers {
         self.targets.clear();
         self.retained.clear();
         self.spare.clear();
+        self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
@@ -185,6 +195,7 @@ impl Default for Layers {
             bindings: 0,
             cache_budget: DEFAULT_CACHE_BUDGET,
             frame_stamp: 0,
+            cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             peak: 0,
             #[cfg(test)]
@@ -609,6 +620,11 @@ impl Renderer {
         debug_assert!(self.layers.planner.dispositions.iter().zip(&self.layers.targets)
             .all(|(d, t)| t.is_some() == matches!(d, Disposition::Render { .. } | Disposition::Cached { .. })),
             "only Render and Cached layers hold a target");
+        let pending_cache = self.layers.plan.iter().enumerate().any(|(i, _)| {
+            matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { cache: Some(_), .. }))
+                && self.layers.targets.get(i).is_some_and(Option::is_some)
+        });
+        self.layers.cache_render_pending.store(pending_cache, std::sync::atomic::Ordering::Relaxed);
         self.refresh_layer_bindings(device);
         if before > 0 || !self.layers.plan.is_empty() { self.position_layer_surfaces(queue); }
     }

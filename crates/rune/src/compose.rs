@@ -116,8 +116,9 @@ pub trait Compositor<S: 'static>: 'static {
     /// `Renderer::draw_with` redraws only what changed, calling the hook for slots that reach it
     /// (and for slots inside an isolated layer it redraws, with the layer). A frame with effect
     /// slots that doesn't call it draws whole, as does one with a slot that asks for a backdrop
-    /// (`El::effect_backdrop`), or one drawn with another `clear` than the window's. Windows
-    /// only; overlays and the web draw whole frames.
+    /// (`El::effect_backdrop`), or one drawn with another `clear` than the window's; frames with a
+    /// backdrop slot still draw whole, but may present only the dirty rectangles when every
+    /// backdrop slot lies inside one. Windows only; overlays and the web draw whole frames.
     fn partial_frames(&self) -> bool {
         false
     }
@@ -493,7 +494,9 @@ impl<S: 'static> Frame<'_, S> {
     /// [`Compositor::partial_frames`], `Renderer::draw_with` then redraws only the regions that
     /// changed, and calls the hook only for slots that reach one. Call it before drawing, on
     /// frames where nothing a slot shows changed (a slot that moved or resized is redrawn where it
-    /// was and is: its instance changed). Without `partial_frames` it does nothing.
+    /// was and is: its instance changed). Frames with a backdrop slot (`El::effect_backdrop`)
+    /// still draw whole, but may present only the dirty rectangles when every backdrop slot lies
+    /// inside one. Without `partial_frames` it does nothing.
     pub fn effects_unchanged(&mut self) {
         self.ui.effects_unchanged();
     }

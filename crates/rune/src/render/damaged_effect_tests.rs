@@ -265,3 +265,181 @@ fn a_hook_may_use_the_renderer_on_a_partial_frame() {
     assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
     renderer.submit(&gpu.queue, encoder);
 }
+
+#[test]
+fn arm_damage_culled_includes_intersecting_effect_and_skips_disjoint_effect() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let size = (220u32, 80u32);
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut root = el().w_full().h_full().fill(Color::TRANSPARENT)
+            .child(effect(1).effect_bleed(4.0).absolute(10.0, 10.0).size(40.0, 40.0));
+        // >16 unrelated rects so `cull_runs` separates slot 1 and slot 2 into distinct runs.
+        for i in 0..20 {
+            root = root.child(
+                el().absolute(70.0 + (i % 5) as f32 * 10.0, 10.0 + (i / 5) as f32 * 10.0)
+                    .size(8.0, 8.0)
+                    .fill(Color { r: 0.3, g: 0.5, b: 0.7, a: 1.0 }),
+            );
+        }
+        root.child(effect(2).effect_bleed(4.0).absolute(150.0, 10.0).size(40.0, 40.0))
+    }
+
+    let mut rt = Runtime::new((), view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.core_mut().transparent = true;
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("culled-effect-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let tex_view = texture.create_view(&Default::default());
+
+    let mut step = |rects: &[[u32; 4]]| -> (Drawn, Vec<u32>, Vec<std::ops::Range<u32>>) {
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        renderer.arm_for_compositor(true);
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, rects, [0.0; 4], size, OFFSCREEN_FORMAT, true);
+        renderer.effects_unchanged();
+        let runs = renderer.lock_damage().runs.as_ref().expect("culled runs")[0].clone();
+        let mut marks = Vec::new();
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw_with(&mut enc, &tex_view, [0.0; 4], &mut |_, site| marks.push(site.mark));
+        let drawn = renderer.damage_drawn();
+        renderer.submit(&gpu.queue, enc);
+        (drawn, marks, runs)
+    };
+
+    // Frame 1: catch up whole.
+    let (d1, marks1, _) = step(&[[0, 0, size.0, size.1]]);
+    assert_eq!(d1, Ok(KeptDraw::Whole));
+    assert_eq!(marks1, vec![1, 2]);
+
+    // Frame 2: rect touching only slot 2 includes slot 2 and culls slot 1 completely.
+    let slot1_idx = rt.instances.iter().position(|i| i.effect_mark() == Some(1)).unwrap() as u32;
+    let slot2_idx = rt.instances.iter().position(|i| i.effect_mark() == Some(2)).unwrap() as u32;
+    let (d2, marks2, runs2) = step(&[[148, 8, 46, 46]]);
+    assert_eq!(d2, Ok(KeptDraw::Partial));
+    assert!(runs2.iter().any(|r| r.contains(&slot2_idx)), "intersecting effect slot 2 must be in runs: {runs2:?}");
+    assert!(!runs2.iter().any(|r| r.contains(&slot1_idx)), "disjoint effect slot 1 must be culled from runs: {runs2:?}");
+    assert_eq!(marks2, vec![2]);
+
+    // Frame 3: rect touching only slot 1's bleed margin ([51..55], outside [10..50]) still includes slot 1.
+    let (d3, marks3, runs3) = step(&[[51, 20, 4, 10]]);
+    assert_eq!(d3, Ok(KeptDraw::Partial));
+    assert!(runs3.iter().any(|r| r.contains(&slot1_idx)), "bleed-intersecting effect slot 1 must be in runs: {runs3:?}");
+    assert_eq!(marks3, vec![1]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn can_present_whole_as_partial_preserves_present_rects_for_contained_backdrop_effects() {
+    use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let size = (200u32, 100u32);
+    struct BackdropScene {
+        backdrop: bool,
+        surface: Option<NativeSurface>,
+    }
+    fn backdrop_view(s: &BackdropScene, _: &mut Cx<BackdropScene>) -> El {
+        let mut root = el().w_full().h_full().fill(Color::TRANSPARENT);
+        if let Some(surface) = &s.surface {
+            root = root.child(el().w_full().h_full().native_surface(surface, SurfaceFit::Fill));
+        }
+        root.child(effect(1).effect_backdrop(s.backdrop).absolute(10.0, 10.0).size(80.0, 50.0))
+            .child(el().absolute(150.0, 20.0).size(20.0, 20.0).fill(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(
+        BackdropScene { backdrop: true, surface: None },
+        backdrop_view,
+        (size.0 as f32, size.1 as f32),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().transparent = true;
+    rt.frame(0.0);
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("backdrop-present-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let tex_view = texture.create_view(&Default::default());
+
+    let disjoint = [[140i32, 10, 180, 50]];
+    let contained = [[0i32, 0, 100, 70]];
+    let overlapping = [[50i32, 20, 150, 60]];
+
+    let mut draw_frame = |rt: &mut Runtime<BackdropScene>, present: &[[i32; 4]], unchanged: bool, hooked: bool, clear_override: Option<[f32; 4]>| -> (bool, Drawn) {
+        let draw_rects: Vec<[u32; 4]> = present.iter().map(|r| [r[0] as u32, r[1] as u32, (r[2] - r[0]) as u32, (r[3] - r[1]) as u32]).collect();
+        let clear = rt.clear_color();
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
+        renderer.arm_for_compositor(true);
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw_rects, clear, size, OFFSCREEN_FORMAT, true);
+        if unchanged { renderer.effects_unchanged(); }
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        let draw_clear = clear_override.unwrap_or(clear);
+        if hooked {
+            renderer.draw_with_backdrop(&mut enc, &tex_view, draw_clear, &mut |_, _| {});
+        } else {
+            renderer.draw(&mut enc, &tex_view, draw_clear);
+        }
+        let preserve = renderer.can_present_whole_as_partial(present, size);
+        let drawn = renderer.damage_drawn();
+        renderer.submit(&gpu.queue, enc);
+        (preserve, drawn)
+    };
+
+    // Frame 1: previous baseline is not yet clean, so the first Err("effect") presents whole and marks baseline clean.
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (false, Err("effect")));
+
+    // Frame 2: backdrop slot completely contained inside present rect preserves dirty present rects.
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (true, Err("effect")));
+
+    // Frame 3: disjoint present rect falls back to whole present (backdrop shaders may sample outside slot bleed).
+    assert_eq!(draw_frame(&mut rt, &disjoint, true, true, None), (false, Err("effect")));
+
+    // Frame 4: partially overlapping present rect falls back to whole present.
+    assert_eq!(draw_frame(&mut rt, &overlapping, true, true, None), (false, Err("effect")));
+
+    // Frame 5: without effects_unchanged(), falls back to whole present (and keeps baseline clean).
+    assert_eq!(draw_frame(&mut rt, &contained, false, true, None), (false, Err("effect")));
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (true, Err("effect")));
+
+    // Frame 6: Renderer::draw (unhooked) declines partial present and invalidates baseline so next frame catches up whole.
+    assert_eq!(draw_frame(&mut rt, &contained, true, false, None), (false, Err("effect")));
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (false, Err("effect")));
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (true, Err("effect")));
+
+    // Frame 7: mismatched clear declines partial present and invalidates baseline so next frame catches up whole.
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, Some([1.0, 0.0, 0.0, 1.0])), (false, Err("clear")));
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (false, Err("effect")));
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (true, Err("effect")));
+
+    // Frame 8: active NativeSurface invalidates baseline, so switching to empty NativeSurface catches up whole (#2499).
+    let loaded = NativeSurface::new();
+    let bgra = vec![255u8; (size.0 * size.1 * 4) as usize];
+    loaded
+        .push_bytes(ByteFrame { width: size.0, height: size.1, format: Format::Bgra, color: ColorInfo::default(), planes: [bgra, vec![]] }, 1)
+        .unwrap();
+    rt.update(|s, tx| { s.surface = Some(loaded); tx.instant(); });
+    rt.frame(0.0);
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (false, Err("effect")));
+
+    rt.update(|s, tx| { s.surface = Some(NativeSurface::new()); tx.instant(); });
+    rt.frame(0.0);
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (false, Err("effect")), "first frame after active NativeSurface must present whole");
+    assert_eq!(draw_frame(&mut rt, &contained, true, true, None), (true, Err("effect")), "steady state resumes partial present");
+}
