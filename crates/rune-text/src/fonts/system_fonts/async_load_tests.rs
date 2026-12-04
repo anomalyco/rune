@@ -462,6 +462,20 @@ fn sync_cjk_fallback_registration_advances_text_epoch_and_invalidates_notdef_lay
     }
 }
 
+fn preloaded_covers_chars(entries: &[super::PreloadedFont], text: &str) -> bool {
+    use skrifa::MetadataProvider;
+    text.chars().all(|ch| {
+        entries.iter().any(|(_, blob)| {
+            let Ok(file) = skrifa::raw::FileRef::new(blob.as_ref()) else {
+                return false;
+            };
+            file.fonts()
+                .flatten()
+                .any(|face| face.charmap().map(ch).is_some_and(|gid| gid.to_u32() != 0))
+        })
+    })
+}
+
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[test]
 fn linux_prewarm_cached_hit_cjk_registration_invalidates_earlier_notdef_layout() {
@@ -476,6 +490,9 @@ fn linux_prewarm_cached_hit_cjk_registration_invalidates_earlier_notdef_layout()
     if preloaded.is_empty() {
         return;
     }
+    // On minimal Linux hosts without CJK fonts (such as bare Ubuntu CI runners), fontconfig still
+    // returns its generic sans fallback (e.g. DejaVu Sans) which carries zero Han glyphs.
+    let has_cjk_glyphs = preloaded_covers_chars(&preloaded, "字体修复中文测试");
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     ts.set_async_fallback_waker(Some(Arc::new(|| {})));
@@ -496,6 +513,16 @@ fn linux_prewarm_cached_hit_cjk_registration_invalidates_earlier_notdef_layout()
     // STILL enabled takes the synchronous `try_cached_fallback_entries` cache-hit branch.
     ts.fallbacks.cjk.clear();
     let later = ts.layout_rich("中文测试", &[], style, 1.0, None);
+    if !ts.fallbacks.cjk_families.is_empty() {
+        assert!(
+            ts.text_epoch() > epoch_before,
+            "synchronous cached-hit CJK registration must advance text_epoch via drop_shaped()",
+        );
+    }
+    if !has_cjk_glyphs {
+        return;
+    }
+
     let (_, later_notdef) = count_notdef_glyphs(&later);
     assert_eq!(later_notdef, 0, "prewarmed cached hit must shape later CJK with zero .notdef");
     assert!(
@@ -531,6 +558,8 @@ fn apply_cached_cjk_entries_invalidates_notdef_layout_and_is_idempotent() {
         false,
     )));
     let entries = vec![(PathBuf::from("sync-mock-cjk-3399.ttf"), mock_cjk)];
+    assert!(preloaded_covers_chars(&entries, "字体修复中文"));
+    assert!(!preloaded_covers_chars(&entries, "测试"));
 
     let epoch0 = ts.text_epoch();
     let emit0 = ts.emit_key();
