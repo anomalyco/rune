@@ -223,6 +223,8 @@ pub(in crate::runtime) struct Touch {
     hold_command: Option<TouchHoldCommand>,
     /// [`Drag::data`] kept across an `El::on_edge_drag` gesture's phases.
     pub(in crate::runtime) edge_data: f32,
+    /// [`Drag::data_xy`] kept across an `El::on_edge_drag` gesture's phases.
+    pub(in crate::runtime) edge_data_xy: [f32; 2],
     /// Active `El::on_edge_drag` target and fallback handler, kept in lockstep with `Mode::Edge`.
     pub(in crate::runtime) active_edge: Option<edge_drag::ActiveEdge>,
     /// Fallback handlers for cancelled `Action::EdgeDrag` `Phase::Up` events whose element left.

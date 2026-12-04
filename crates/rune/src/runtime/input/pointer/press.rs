@@ -20,6 +20,7 @@ impl RuntimeCore {
             dx: 0.0,
             dy: 0.0,
             data: 0.0,
+            data_xy: [0.0; 2],
             clicks,
             cancelled: false,
             escaped: false,

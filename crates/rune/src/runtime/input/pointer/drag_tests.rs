@@ -322,3 +322,62 @@ fn escape_ending_selection_drag_does_not_taint_earlier_cancelled_drag_in_same_fr
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state, [(true, false)]);
 }
+
+#[test]
+fn drag_data_xy_carries_across_phases_and_resets_on_new_drag() {
+    #[derive(Default)]
+    struct S {
+        start: [f32; 2],
+        seen: Vec<(Phase, [f32; 2], bool)>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let start = s.start;
+        el().key("box").size(200.0, 200.0).on_drag(move |s: &mut S, d: &mut Drag, _| {
+            if d.phase == Phase::Down {
+                s.seen.push((d.phase, d.data_xy(), d.cancelled()));
+                d.set_data_xy(start);
+            } else {
+                s.seen.push((d.phase, d.data_xy(), d.cancelled()));
+                if d.phase == Phase::Move {
+                    s.start = [999.0, 999.0];
+                }
+            }
+        })
+    }
+
+    let mut rt = Runtime::new(S { start: [12.0, -7.0], seen: Vec::new() }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.016);
+    rt.pointer_move(70.0, 55.0);
+    rt.frame(0.032);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.048);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, [0.0, 0.0], false),
+            (Phase::Move, [12.0, -7.0], false),
+            (Phase::Up, [12.0, -7.0], true),
+        ]
+    );
+
+    // Next drag starts fresh at [0.0, 0.0] on Down and carries the new value.
+    rt.update(|s, _| {
+        s.seen.clear();
+        s.start = [-3.0, 25.0];
+    });
+    rt.frame(0.064);
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_move(50.0, 60.0);
+    rt.pointer_up(50.0, 60.0);
+    rt.frame(0.080);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, [0.0, 0.0], false),
+            (Phase::Move, [-3.0, 25.0], false),
+            (Phase::Up, [-3.0, 25.0], false),
+        ]
+    );
+}

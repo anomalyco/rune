@@ -396,8 +396,10 @@ impl RuntimeCore {
                 one.button = button;
                 one.drag_repeat = repeat;
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.drag_data() };
+                d.data_xy = if d.phase == Phase::Down { [0.0; 2] } else { self.pointer.drag_data_xy() };
                 f(app.states(), &mut d, one);
                 self.pointer.set_drag_data(d.data);
+                self.pointer.set_drag_data_xy(d.data_xy);
                 if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
                     self.arm_press_repeat(&path, after);
                 }
@@ -422,8 +424,10 @@ impl RuntimeCore {
                     one.commit = one.commit.instant();
                 }
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.touch.edge_data };
+                d.data_xy = if d.phase == Phase::Down { [0.0; 2] } else { self.pointer.touch.edge_data_xy };
                 f(app.states(), &mut d, one);
                 self.pointer.touch.edge_data = d.data;
+                self.pointer.touch.edge_data_xy = d.data_xy;
                 if d.phase != Phase::Move {
                     log_event!(self, "edge drag {:?} {path}", d.phase);
                 }

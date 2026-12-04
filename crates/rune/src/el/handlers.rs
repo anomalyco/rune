@@ -288,6 +288,8 @@ pub struct Drag {
     pub dy: f32,
     /// Scratch kept across one gesture's phases (e.g. a grab offset).
     pub data: f32,
+    /// Two-component scratch kept across one gesture's phases (e.g. a 2D grab offset).
+    pub(crate) data_xy: [f32; 2],
     /// Which click of a run the press is, the same on every phase: 1, then 2 and 3 (and on, as
     /// AppKit's `clickCount`) for presses on this element each within the double-click
     /// interval and 4 pt of the one before. A press that drags past 4 pt ends the run. A text
@@ -371,6 +373,18 @@ impl Drag {
     /// and where the system hides window positions (Wayland).
     pub fn screen_point(&self) -> Option<(i32, i32)> {
         self.screen
+    }
+
+    /// Two-component scratch kept across one gesture's phases (as [`Drag::data`] keeps one
+    /// `f32`, for a 2D grab offset or starting position). Starts at `[0.0, 0.0]` on
+    /// `Phase::Down`.
+    pub fn data_xy(&self) -> [f32; 2] {
+        self.data_xy
+    }
+
+    /// Stores two-component scratch for the remaining phases of this gesture.
+    pub fn set_data_xy(&mut self, value: [f32; 2]) {
+        self.data_xy = value;
     }
 }
 
