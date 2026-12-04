@@ -13,13 +13,44 @@ use crate::windows::WindowSpec;
 use super::{WakeEvent, Windows};
 use super::Factory;
 
+/// Process-level settings extracted from `App` or `RunOptions` before building the event loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct LaunchConfig {
+    accessory: bool,
+    open_inactive: bool,
+    single_instance_dbus: bool,
+    prewarm: bool,
+}
+
+impl LaunchConfig {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    fn for_app<S>(app: &App<S>) -> Self {
+        Self {
+            accessory: app.accessory,
+            open_inactive: app.open_inactive,
+            single_instance_dbus: app.single_instance_dbus,
+            prewarm: app.gpu.is_none(),
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    const fn for_windows(options: crate::RunOptions) -> Self {
+        Self {
+            accessory: options.accessory,
+            open_inactive: false,
+            single_instance_dbus: true,
+            prewarm: true,
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
-    let accessory = app.accessory;
-    let single_instance_dbus = app.single_instance_dbus;
-    let prewarm = app.gpu.is_none();
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, accessory, single_instance_dbus, prewarm)
+    let config = LaunchConfig::for_app(&app);
+    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, config)
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions) -> Result<(), String> {
@@ -29,7 +60,7 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
         return crate::platform::android::run_windows(factory);
     }
     #[cfg(not(target_os = "android"))]
-    run_configured(factory, args, options.accessory, true, true)
+    run_configured(factory, args, LaunchConfig::for_windows(options))
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
@@ -116,14 +147,14 @@ pub(crate) fn exit_action(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn run_configured(_: Factory, _: Args, _: bool, _: bool, _: bool) -> Result<(), String> {
+fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
-fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance_dbus: bool, prewarm: bool) -> Result<(), String> {
-    let _ = (accessory, single_instance_dbus);
+fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
+    let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
@@ -131,9 +162,14 @@ fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance
     super::display_queue::reset_closed();
     crate::tooling::perf_warn::launch::run_starts();
     crate::platform::ready_signal::run_starts();
-    // `RUNE_OPEN_INACTIVE` (a tool's launch): the app doesn't take activation at launch either.
+    // `App::open_inactive` and `RUNE_OPEN_INACTIVE` leave activation alone at launch while
+    // keeping a regular app's Dock icon and default menu bar.
     #[cfg(target_os = "macos")]
-    let inactive = accessory || std::env::var_os("RUNE_OPEN_INACTIVE").is_some();
+    let activation = crate::platform::macos::launch_policy::LaunchActivation::resolve(
+        config.accessory,
+        config.open_inactive,
+        std::env::var_os("RUNE_OPEN_INACTIVE").is_some(),
+    );
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
     #[cfg(target_os = "macos")]
@@ -141,20 +177,21 @@ fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance
     // Beside AppKit's start: whether there is a window server session to launch in (read below,
     // before the loop runs), and what AppKit would otherwise wait for on this thread.
     #[cfg(target_os = "macos")]
-    let beside = crate::platform::macos::launch::begin(!inactive).inspect_err(|_| crate::render::discard_prewarm())?;
+    let beside = crate::platform::macos::launch::begin(activation.takes_activation())
+        .inspect_err(|_| crate::render::discard_prewarm())?;
     // While AppKit starts up (skip when the app already supplied its own GPU).
-    if prewarm {
+    if config.prewarm {
         crate::render::prewarm_gpu();
     }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();
     #[cfg(target_os = "macos")]
-    if inactive {
+    if activation.inactive {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        if accessory {
+        if activation.accessory_policy {
             builder.with_activation_policy(ActivationPolicy::Accessory).with_default_menu(false);
         }
-        builder.with_activate_ignoring_other_apps(false);
+        builder.with_activate_ignoring_other_apps(activation.activate_ignoring_other_apps());
     }
     // Create the first window in `applicationDidFinishLaunching:` by default so AppKit finishes
     // Launch Services and Dock handoff before windows, delegate hooks, and winit's running state
@@ -162,7 +199,7 @@ fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance
     // `RUNE_WINDOW_AFTER_LAUNCH` always keeps post-launch order.
     #[cfg(target_os = "macos")]
     if crate::platform::macos::launch_policy::should_init_before_finish_launching(
-        accessory,
+        config.accessory,
         std::env::var_os("RUNE_WINDOW_AFTER_LAUNCH").is_some(),
         std::env::var_os("RUNE_WINDOW_BEFORE_LAUNCH").is_some(),
     ) {
@@ -173,7 +210,7 @@ fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance
     // the same turn of the launch (`native_menu::bar_ready`): winit's default menu, which it
     // installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
     #[cfg(target_os = "macos")]
-    if !accessory && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
+    if !config.accessory && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
         crate::native_menu::bar_waits();
@@ -229,7 +266,7 @@ fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance
         dev_state: None,
     };
     crate::open_url::incoming::prepare();
-    crate::open_url::instance::start_dbus(single_instance_dbus);
+    crate::open_url::instance::start_dbus(config.single_instance_dbus);
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
@@ -410,4 +447,52 @@ fn exit_action_returns_when_drained_and_ends_process_without_destructors_on_time
             message: format!("rune: run: display failed\nrune: 1 GPU warm-up thread(s) did not finish within {secs} s before exit; ending process without destructors"),
         },
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn launch_config_forwards_open_inactive_and_preserves_normal_launch_activation() {
+    #[cfg(target_os = "macos")]
+    use crate::platform::macos::launch_policy::LaunchActivation;
+    #[cfg(not(target_os = "macos"))]
+    use crate::platform::macos_launch_policy::LaunchActivation;
+
+    let normal = App::new(crate::AppSpec::new("normal", (200.0, 100.0), || (), |_, _| crate::el()));
+    let normal_cfg = LaunchConfig::for_app(&normal);
+    assert!(!normal_cfg.accessory);
+    assert!(!normal_cfg.open_inactive);
+    let normal_act = LaunchActivation::resolve(normal_cfg.accessory, normal_cfg.open_inactive, false);
+    assert!(!normal_act.inactive);
+    assert!(normal_act.takes_activation());
+    assert!(normal_act.activate_ignoring_other_apps());
+
+    let inactive = App::new(crate::AppSpec::new("inactive", (200.0, 100.0), || (), |_, _| crate::el()))
+        .open_inactive();
+    let inactive_cfg = LaunchConfig::for_app(&inactive);
+    assert!(!inactive_cfg.accessory);
+    assert!(inactive_cfg.open_inactive);
+    let inactive_act = LaunchActivation::resolve(inactive_cfg.accessory, inactive_cfg.open_inactive, false);
+    assert!(inactive_act.inactive);
+    assert!(!inactive_act.accessory_policy, "open_inactive must keep the regular Dock icon and menu");
+    assert!(!inactive_act.takes_activation());
+    assert!(!inactive_act.activate_ignoring_other_apps());
+
+    let accessory = App::new(crate::AppSpec::new("acc", (200.0, 100.0), || (), |_, _| crate::el()))
+        .accessory();
+    let accessory_cfg = LaunchConfig::for_app(&accessory);
+    assert!(accessory_cfg.accessory);
+    assert!(!accessory_cfg.open_inactive);
+    let accessory_act = LaunchActivation::resolve(accessory_cfg.accessory, accessory_cfg.open_inactive, false);
+    assert!(accessory_act.inactive);
+    assert!(accessory_act.accessory_policy);
+    assert!(!accessory_act.takes_activation());
+    assert!(!accessory_act.activate_ignoring_other_apps());
+
+    let windows_default = LaunchConfig::for_windows(crate::RunOptions::default());
+    assert!(!windows_default.accessory);
+    assert!(!windows_default.open_inactive);
+
+    let windows_acc = LaunchConfig::for_windows(crate::RunOptions { accessory: true });
+    assert!(windows_acc.accessory);
+    assert!(!windows_acc.open_inactive);
 }

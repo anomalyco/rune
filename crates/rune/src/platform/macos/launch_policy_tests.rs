@@ -106,3 +106,111 @@ fn defaults_to_post_launch_window_creation_for_all_apps() {
     assert!(!should_init_before_finish_launching(true, true, false));
     assert!(!should_init_before_finish_launching(true, true, true));
 }
+
+#[test]
+fn launch_activation_matrix_for_open_inactive_accessory_and_env() {
+    // Normal launch: takes foreground activation, keeps regular Dock/menu policy.
+    let normal = LaunchActivation::resolve(false, false, false);
+    assert!(!normal.inactive);
+    assert!(!normal.accessory_policy);
+    assert!(normal.takes_activation());
+    assert!(normal.activate_ignoring_other_apps());
+
+    // App::open_inactive() alone: stays inactive at launch without dropping the Dock icon or menu.
+    let open_inactive = LaunchActivation::resolve(false, true, false);
+    assert!(open_inactive.inactive);
+    assert!(!open_inactive.accessory_policy);
+    assert!(!open_inactive.takes_activation());
+    assert!(!open_inactive.activate_ignoring_other_apps());
+
+    // RUNE_OPEN_INACTIVE alone: stays inactive at launch while keeping regular activation policy.
+    let env_inactive = LaunchActivation::resolve(false, false, true);
+    assert!(env_inactive.inactive);
+    assert!(!env_inactive.accessory_policy);
+    assert!(!env_inactive.takes_activation());
+    assert!(!env_inactive.activate_ignoring_other_apps());
+
+    // App::accessory() alone: inactive at launch and switches to ActivationPolicy::Accessory.
+    let accessory = LaunchActivation::resolve(true, false, false);
+    assert!(accessory.inactive);
+    assert!(accessory.accessory_policy);
+    assert!(!accessory.takes_activation());
+    assert!(!accessory.activate_ignoring_other_apps());
+
+    // All remaining combinations with at least one inactive trigger stay inactive, and
+    // accessory_policy tracks accessory exclusively.
+    for (acc, opt, env) in [
+        (false, true, true),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let resolved = LaunchActivation::resolve(acc, opt, env);
+        assert!(resolved.inactive, "expected inactive for ({acc}, {opt}, {env})");
+        assert_eq!(resolved.accessory_policy, acc);
+        assert!(!resolved.takes_activation());
+        assert!(!resolved.activate_ignoring_other_apps());
+    }
+}
+
+#[test]
+fn vendored_winit_macos_inactive_launch_skips_activation_and_patch_is_synced() {
+    let app_state = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit/src/platform_impl/macos/app_state.rs"
+    ))
+    .expect("read vendor/winit macOS app_state.rs");
+    let did_finish_start = app_state
+        .find("fn did_finish_launching")
+        .expect("did_finish_launching in vendor/winit macOS app_state.rs");
+    let did_finish_end = app_state[did_finish_start..]
+        .find("fn will_terminate")
+        .map(|off| did_finish_start + off)
+        .expect("end of did_finish_launching");
+    let did_finish = &app_state[did_finish_start..did_finish_end];
+
+    assert!(
+        did_finish.contains("if self.ivars().activate_ignoring_other_apps {"),
+        "did_finish_launching must gate launch activation on activate_ignoring_other_apps",
+    );
+    assert!(
+        !did_finish.contains("app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps)"),
+        "did_finish_launching must not call activateIgnoringOtherApps(false) unconditionally",
+    );
+    let gate_pos = did_finish
+        .find("if self.ivars().activate_ignoring_other_apps {")
+        .unwrap();
+    let hack_pos = did_finish.find("window_activation_hack(&app);").unwrap();
+    let act_pos = did_finish.find("app.activateIgnoringOtherApps(true);").unwrap();
+    assert!(
+        gate_pos < hack_pos && hack_pos < act_pos,
+        "both window_activation_hack and activateIgnoringOtherApps(true) must sit inside the activate_ignoring_other_apps guard",
+    );
+
+    let platform_macos = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit/src/platform/macos.rs"
+    ))
+    .expect("read vendor/winit platform/macos.rs");
+    assert!(
+        platform_macos.contains("skips both") && platform_macos.contains("window_activation_hack"),
+        "with_activate_ignoring_other_apps doc must document skipping launch activation when false",
+    );
+
+    let patch = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit.patch"
+    ))
+    .expect("read vendor/winit.patch");
+    for needle in [
+        "+        if self.ivars().activate_ignoring_other_apps {",
+        "+            window_activation_hack(&app);",
+        "+            app.activateIgnoringOtherApps(true);",
+        "-        app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps);",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the macOS inactive-launch fix",
+        );
+    }
+}
