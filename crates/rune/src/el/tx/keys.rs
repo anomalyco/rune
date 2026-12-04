@@ -21,6 +21,46 @@ impl Tx {
     /// handlers (such as a lone Alt tap opening a menu) can ignore releases where this is true.
     pub fn key_inferred(&self) -> bool { self.key_inferred }
 
+    /// Whether the key press being handled has a pending platform menu or window fallback action
+    /// that Rune will run if no handler consumes the key:
+    ///
+    /// - [`KeyFallback::Close`](crate::KeyFallback::Close) /
+    ///   [`KeyFallback::Minimize`](crate::KeyFallback::Minimize): macOS standard
+    ///   `Window › Close` (`⌘W`) and `Window › Minimize` (`⌘M`) under
+    ///   [`App::standard_menus`](crate::App::standard_menus), including clicks on those menu items
+    ///   and System Settings shortcut remaps. Only set on the initial press (`!repeat`), matching
+    ///   when the window action actually fires.
+    /// - [`KeyFallback::Menu`](crate::KeyFallback::Menu): an app menu item marked
+    ///   [`MenuItem::keys_first`](crate::MenuItem::keys_first) (macOS and Windows). Set on repeats
+    ///   too when the host repeats the menu item (macOS).
+    /// - [`KeyFallback::WindowMenu`](crate::KeyFallback::WindowMenu): the platform window system
+    ///   menu (`Alt+Space` on Windows and Linux when supported). Only set on the initial press
+    ///   (`!repeat`).
+    ///
+    /// Returns `None` for ordinary keys, key releases, repeats of non-repeating window actions
+    /// (`Close`, `Minimize`, `WindowMenu`), `PhysicalInput::Modifiers`,
+    /// `PhysicalInput::FocusLost`, and outside key handlers.
+    ///
+    /// Elements that forward raw hardware keys in
+    /// [`El::on_physical_input`](crate::El::on_physical_input) (VM consoles, terminals, remote
+    /// desktops) can return `false` when `tx.key_fallback().is_some()` so host window and menu
+    /// actions still work:
+    ///
+    /// ```
+    /// use rune::{El, PhysicalInput, el};
+    ///
+    /// struct App { sent: Vec<(rune::PhysicalKeyCode, bool)> }
+    /// let _console: El = el().focusable(true).on_physical_input(|s: &mut App, ev, tx| {
+    ///     if tx.key_fallback().is_some() { return false; }
+    ///     if let PhysicalInput::Key { key, pressed, .. } = ev {
+    ///         s.sent.push((*key, *pressed));
+    ///         return true;
+    ///     }
+    ///     false
+    /// });
+    /// ```
+    pub fn key_fallback(&self) -> Option<crate::KeyFallback> { self.key_fallback }
+
     /// In an [`El::on_key`](crate::El::on_key) handler, the layout direction of the focused
     /// element the key arrived at ([`El::dir`](crate::El::dir), inherited), so a handler maps
     /// Left and Right to start and end as Rune's own focus navigation does: in `Rtl`, Right moves
