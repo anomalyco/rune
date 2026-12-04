@@ -52,16 +52,78 @@ impl From<RgbaError> for ImageError {
     }
 }
 
+/// Minimum cache misses between dead weak-entry sweeps on [`ImageCache`]. Larger live sets scale
+/// the interval to `entries.len() / SWEEP_DIVISOR` so bulk admission stays O(1) amortized while
+/// dead weak shells remain bounded to roughly `max(MIN_SWEEP_INTERVAL, live / SWEEP_DIVISOR)`.
+const MIN_SWEEP_INTERVAL: usize = 64;
+/// Divisor for scaling the dead-entry sweep interval with the current map size (`len / 8`).
+const SWEEP_DIVISOR: usize = 8;
+
+pub(crate) struct CacheEntries {
+    map: HashMap<ImageId, Weak<State>>,
+    inserts_since_sweep: usize,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    sweeps: usize,
+}
+
+impl CacheEntries {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            inserts_since_sweep: 0,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            sweeps: 0,
+        }
+    }
+
+    pub(crate) fn get(&self, id: &ImageId) -> Option<&Weak<State>> {
+        self.map.get(id)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn sweeps(&self) -> usize {
+        self.sweeps
+    }
+
+    fn insert(&mut self, id: ImageId, state: Weak<State>) {
+        self.inserts_since_sweep = self.inserts_since_sweep.saturating_add(1);
+        let threshold = (self.map.len() / SWEEP_DIVISOR).max(MIN_SWEEP_INTERVAL);
+        if self.inserts_since_sweep >= threshold {
+            self.map.retain(|_, value| value.strong_count() > 0);
+            let max_cap = self.map.len().saturating_mul(4).max(MIN_SWEEP_INTERVAL * 4);
+            if self.map.capacity() > max_cap {
+                self.map.shrink_to(self.map.len().saturating_mul(2).max(MIN_SWEEP_INTERVAL));
+            }
+            self.inserts_since_sweep = 0;
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            {
+                self.sweeps += 1;
+            }
+        }
+        self.map.insert(id, state);
+    }
+}
+
 /// Construct once during app setup. The cache deduplicates by content, not a path or pointer;
 /// dropping all handles releases decoded pixels. Its images decode on the process's decoder
 /// threads, which every cache shares. The waker should be the one supplied by `AppSpec::setup`.
 pub struct ImageCache {
-    pub(crate) entries: Mutex<HashMap<ImageId, Weak<State>>>,
+    pub(crate) entries: Mutex<CacheEntries>,
     waker: rune_core::Waker,
 }
 impl ImageCache {
     pub fn new(waker: rune_core::Waker) -> Self {
-        Self { entries: Mutex::new(HashMap::new()), waker }
+        Self { entries: Mutex::new(CacheEntries::new()), waker }
     }
 
     /// PNG (APNG animates), JPEG, GIF and WebP (both animate), BMP, ICO, AVIF (with the `avif`
@@ -442,13 +504,11 @@ impl ImageCache {
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
                 return Image::new(state);
             }
-            entries.retain(|_, value| value.strong_count() > 0);
             entries.insert(id, Arc::downgrade(image.state()));
             drop(entries);
             (self.waker)();
             return image;
         }
-        entries.retain(|_, value| value.strong_count() > 0);
         let url: Option<Arc<str>> = match &input {
             Input::Url(url, _) => Some(url.as_str().into()),
             #[cfg(target_arch = "wasm32")]
