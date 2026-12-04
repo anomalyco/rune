@@ -121,6 +121,10 @@ fn empty_non_deferred_async_result_does_not_trigger_spurious_relayout() {
 
     ts.fallbacks.async_load.push_for_test(FallbackResult::Cjk {
         entries: Vec::new(),
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        msyh_entries: Vec::new(),
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        msyh_weights: super::super::windows_fast_path::MsyhWeights::NONE,
     });
     assert!(ts.async_fallbacks_ready());
     assert!(!ts.follow_async_fallbacks(), "empty CJK result adds no faces and needs no relayout");
@@ -156,19 +160,43 @@ fn async_fallback_worker_resolves_cjk_off_thread_and_wakes_caller() {
     // Frame 0: uncached CJK dispatches off-thread and returns immediately without loading CJK files synchronously.
     let _ = ts.layout_rich("han \u{6F22}", &[], style, 1.0, None);
 
-    // Wait for the background worker to finish and fire the wake callback.
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("background fallback worker must wake caller once CJK lookup finishes");
-    assert!(ts.async_fallbacks_ready());
+    #[cfg(windows)]
+    let hit_cached_msyh = !ts.fallbacks.cjk_families.is_empty();
+    #[cfg(not(windows))]
+    let hit_cached_msyh = false;
 
-    let files_before = ts.font_files.len();
-    let changed = ts.follow_async_fallbacks();
-    // On hosts with a system CJK font, the fallback registers with zero extra wake loops;
-    // on minimal containers with no CJK font installed, changed may be false.
-    if changed {
-        assert!(ts.font_files.len() >= files_before);
+    if hit_cached_msyh {
+        // An earlier test in the same Windows test binary already cached `msyh.ttc` in `blobs`,
+        // so Frame 0 registered `Microsoft YaHei` synchronously with zero I/O or worker dispatch.
+        #[cfg(windows)]
+        {
+            assert!(ts.fallbacks.windows_fast.msyh.used());
+            assert!(!ts.font_files.is_empty());
+            assert!(!ts.async_fallbacks_ready());
+            assert!(
+                ts.fallbacks
+                    .system_cjk
+                    .iter()
+                    .any(|&id| ts.font_cx.collection.family_name(id) == Some("Microsoft YaHei")),
+                "cached fast path must register Microsoft YaHei in system_cjk"
+            );
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        }
+    } else {
+        // Wait for the background worker to finish and fire the wake callback.
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("background fallback worker must wake caller once CJK lookup finishes");
+        assert!(ts.async_fallbacks_ready());
+
+        let files_before = ts.font_files.len();
+        let changed = ts.follow_async_fallbacks();
+        // On hosts with a system CJK font, the fallback registers with zero extra wake loops;
+        // on minimal containers with no CJK font installed, changed may be false.
+        if changed {
+            assert!(ts.font_files.len() >= files_before);
+        }
+        assert!(!ts.async_fallbacks_ready());
     }
-    assert!(!ts.async_fallbacks_ready());
 
     // Frame 1: laying out the same CJK text must not re-dispatch a second background job.
     let _ = ts.layout_rich("han \u{6F22}", &[], style, 1.0, None);
