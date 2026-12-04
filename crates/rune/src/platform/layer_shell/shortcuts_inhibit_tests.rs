@@ -729,12 +729,19 @@ fn ordering_of_ask_let_go_configure_closed_and_withdrawal_destroys_at_most_once(
         assert!(has_live_inhibitor(&layer));
 
         // Compositor sends zwlr_layer_surface_v1.closed -> inhibitor destroyed once.
+        // Async server events (wl_seat.capabilities / inhibitor.active) may arrive ahead of the
+        // CloseSync wl_callback.done reply, so pump until the close sync finishes.
         send_msg(&mut server_tx, layer_id, 1, &[])?;
-        host_read_once(&host);
-        let _ = layer.dispatch();
-        host_read_once(&host);
-        let changes = layer.dispatch();
-        assert_eq!(changes.closed, Some(CloseKind::Closed));
+        let mut closed = None;
+        for _ in 0..8 {
+            host_read_once(&host);
+            let changes = layer.dispatch();
+            if changes.closed.is_some() {
+                closed = changes.closed;
+                break;
+            }
+        }
+        assert_eq!(closed, Some(CloseKind::Closed));
         assert!(!has_live_inhibitor(&layer));
 
         // Post-closed asks must not create a new inhibitor.

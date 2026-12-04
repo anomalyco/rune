@@ -227,7 +227,7 @@ fn spawn_dnd_compositor(
         let mut sources = HashSet::<u32>::new();
         let mut viewporters = HashSet::<u32>::new();
         let mut viewports = HashSet::<u32>::new();
-        let mut offer_ids: HashSet<u32> = HashSet::from([0xff00_0001, 0xff00_0002, 0xff00_0003]);
+        let mut offer_ids: HashSet<u32> = HashSet::from([0xff00_0000, 0xff00_0001, 0xff00_0002]);
         let mut layer_surfaces = HashMap::<u32, u32>::new();
 
         while let Ok(n) = recv_chunk(&server, &mut buf, &mut fds) {
@@ -472,7 +472,7 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
     };
 
     // 1. Send a non-URI offer (text/plain only) -> rejected with accept(None) + set_actions(0, 0).
-    let bad_offer = 0xff00_0001u32;
+    let bad_offer = 0xff00_0000u32;
     send_msg(&mut tx, dev_id, 0, &bad_offer.to_ne_bytes()).unwrap(); // data_offer
     let mut p = Vec::new();
     push_str(&mut p, "text/plain");
@@ -487,16 +487,16 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
     host_read_once(&conn);
     let changes = layer.dispatch();
     assert!(!changes.input.iter().any(|i| matches!(i, Input::FileDrop(_))));
-    let events = log.wait_for(|s| {
+    log.wait_for(|s| {
         s.events.iter().any(|e| matches!(e, DndWire::OfferAccept { offer_id, mime: None, .. } if *offer_id == bad_offer))
+            && s.events.iter().any(|e| matches!(
+                e,
+                DndWire::OfferSetActions { offer_id, actions: 0, preferred: 0 } if *offer_id == bad_offer
+            ))
     });
-    assert!(events.iter().any(|e| matches!(
-        e,
-        DndWire::OfferSetActions { offer_id, actions: 0, preferred: 0 } if *offer_id == bad_offer
-    )));
 
     // 2. Send a text/uri-list offer with Copy action -> Enter, Motion, Drop.
-    let good_offer = 0xff00_0002u32;
+    let good_offer = 0xff00_0001u32;
     send_msg(&mut tx, dev_id, 0, &good_offer.to_ne_bytes()).unwrap(); // data_offer
     let mut p = Vec::new();
     push_str(&mut p, "text/uri-list");
@@ -572,7 +572,10 @@ fn layer_shell_drag_out_uses_press_serial_viewport_icon_streams_pipe_and_reports
     };
     let mut layer = LayerSurface::new(display, "dnd-src", placement(), true, &opts, None, false).unwrap();
 
-    log.wait_for(|s| s.data_device_id != 0 && s.surface_id != 0 && s.pointer_id != 0 && s.keyboard_id != 0);
+    log.wait_for(|s| s.data_device_id != 0 && s.surface_id != 0);
+    host_read_once(&conn);
+    let _ = layer.dispatch();
+    log.wait_for(|s| s.pointer_id != 0 && s.keyboard_id != 0);
     let (surface_id, pointer_id, keyboard_id) = {
         let s = log.shared.lock().unwrap();
         (s.surface_id, s.pointer_id, s.keyboard_id)
@@ -674,7 +677,10 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
     let other_opts = OverlayOptions { input: OverlayInput::None, ..Default::default() };
     let _other = LayerSurface::new(display, "dnd-sibling", placement(), false, &other_opts, None, false).unwrap();
 
-    log.wait_for(|s| s.data_device_id != 0 && s.surface_ids.len() >= 2 && s.pointer_id != 0);
+    log.wait_for(|s| s.data_device_id != 0 && s.surface_ids.len() >= 2);
+    host_read_once(&conn);
+    let _ = layer.dispatch();
+    log.wait_for(|s| s.pointer_id != 0);
     let (dev_id, surface_id, other_surface_id, pointer_id) = {
         let s = log.shared.lock().unwrap();
         (s.data_device_id, s.surface_ids[0], s.surface_ids[1], s.pointer_id)
@@ -682,7 +688,7 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
 
     // Foreign surface (a real sibling wl_surface on the same display): enter must NOT send
     // accept(None) or set_actions(0, 0) so sibling drop acceptance is never clobbered.
-    let foreign_offer = 0xff00_0003u32;
+    let foreign_offer = 0xff00_0000u32;
     send_msg(&mut tx, dev_id, 0, &foreign_offer.to_ne_bytes()).unwrap();
     let mut p = Vec::new();
     push_str(&mut p, "text/uri-list");
@@ -757,7 +763,7 @@ fn layer_shell_drop_negotiates_source_actions_feedback_and_deferred_ask_finish()
         (s.data_device_id, s.surface_id)
     };
 
-    let offer = 0xff00_0010u32;
+    let offer = 0xff00_0000u32;
     let all_bits = 1u32 | 2u32 | 4u32; // Copy | Move | Ask
     send_msg(&mut tx, dev_id, 0, &offer.to_ne_bytes()).unwrap(); // data_offer
     let mut p = Vec::new();
