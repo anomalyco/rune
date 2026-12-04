@@ -70,22 +70,49 @@ impl Host {
         }
     }
 
-    /// Applies completed platform drawable timestamps (macOS Metal / Windows DXGI) to any waiting
+    /// Applies completed platform drawable outcomes (macOS Metal / Windows DXGI) to any waiting
     /// window `after_presented` callbacks.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::window) fn apply_drawable_after_presented(
         &mut self,
-        completions: &[(u64, Option<crate::time::Instant>)],
+        outcomes: &[(u64, PresentedOutcome)],
     ) {
-        if completions.is_empty() || self.after_presented.is_empty() {
+        if outcomes.is_empty() || self.after_presented.is_empty() {
             return;
         }
         let mut completed = Vec::new();
-        for &(seq, at) in completions {
-            self.after_presented.complete_drawable(seq, PresentedOutcome::Presented(at), &mut completed);
+        for &(seq, outcome) in outcomes {
+            self.after_presented.complete_drawable(seq, outcome, &mut completed);
         }
         if !completed.is_empty() {
             self.deliver_window_after_presented(completed);
+        }
+    }
+
+    /// Drains Metal drawable completions directly from the window's `present_log` for one-shot
+    /// `Tx::after_presented` callbacks when `App::on_frame_presented` is not actively driving the
+    /// log, mapping skipped Metal drawables (`presentedTime == 0.0`) to
+    /// [`PresentedOutcome::Discarded`].
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn drain_macos_after_presented_only(&mut self) {
+        if !self.after_presented.has_pending_drawable() {
+            return;
+        }
+        let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.clone()) else {
+            return;
+        };
+        let mut raw = Vec::new();
+        log.poll_callbacks(&mut raw, true);
+        if !raw.is_empty() {
+            let outcomes: Vec<_> = raw
+                .into_iter()
+                .map(|(seq, at)| (seq, crate::frame::present_time::metal_drawable_outcome(at)))
+                .collect();
+            self.apply_drawable_after_presented(&outcomes);
+        }
+        if !self.after_presented.has_pending_drawable() {
+            log.set_after_presented_active(false);
+            self.maybe_detach_macos_launch_hook();
         }
     }
 
@@ -107,7 +134,13 @@ impl Host {
     /// [`PresentedOutcome::Discarded`] (used on window hide, close, or GPU/surface loss).
     pub(in crate::window) fn cancel_window_after_presented(&mut self) {
         self.after_presented.clear();
+        #[cfg(target_os = "macos")]
+        if let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.as_ref()) {
+            log.set_after_presented_active(false);
+        }
         self.app.driver(|rt, app| rt.cancel_after_presented(app));
+        #[cfg(target_os = "macos")]
+        self.maybe_detach_macos_launch_hook();
     }
 
     /// Delivers completed `after_presented` callbacks on the UI thread, flushing requests and

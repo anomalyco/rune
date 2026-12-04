@@ -147,7 +147,7 @@ impl Host {
             w.damage.reset();
             w.surface_ok = false;
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); }
+            { w.native.prime.stop(); w.reset_launch_display(); }
             #[cfg(target_os = "windows")]
             {
                 #[cfg(feature = "windows-system-material")]
@@ -416,7 +416,7 @@ impl Host {
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]
-        { w.native.present = present; w.native.prime.stop(); w.note_surface_configured(); }
+        { w.native.present = present; w.native.prime.stop(); w.reset_launch_display(); w.note_surface_configured(); }
         self.sync_window_backdrop(true);
         true
     }

@@ -259,6 +259,7 @@ mod live {
                 fn_key,
                 media_keys,
                 prime,
+                launch_display: crate::window::surface::LaunchDisplay::Settled,
                 launch_drawables: LaunchDrawables::Steady,
                 hidden_drawable: HiddenDrawable::Full,
                 mode: SurfaceMode::Cpu(cpu),

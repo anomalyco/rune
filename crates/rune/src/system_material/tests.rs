@@ -888,3 +888,26 @@ fn offscreen_material_with_shadow_in_viewport_is_not_listed_and_does_not_spend_a
     assert!(!rt.paint.material_fallback_warned());
     assert!(!kind(&rt, KIND_SHADOW).is_empty(), "offscreen card's shadow reaching into viewport still draws");
 }
+
+#[test]
+fn launch_transaction_flag_restores_async_present_without_clearing_materials_or_resize() {
+    let mut flag = PresentFlag::default();
+    assert!(!flag.written());
+    assert_eq!(flag.launch(true), Some(true));
+    assert!(flag.written());
+    // Clearing moving/live while launch is active must not drop presentsWithTransaction early.
+    assert_eq!(flag.moving(false), None);
+    assert_eq!(flag.live(false), None);
+    assert!(flag.written());
+    // Once the launch frame flushes, turning launch off restores async presentation.
+    assert_eq!(flag.launch(false), Some(false));
+    assert!(!flag.written());
+
+    // When native materials activate during the first frame, clearing launch keeps transactions on.
+    assert_eq!(flag.launch(true), Some(true));
+    assert_eq!(flag.materials(true), None);
+    assert_eq!(flag.launch(false), None);
+    assert!(flag.written());
+    assert_eq!(flag.materials(false), Some(false));
+    assert!(!flag.written());
+}
