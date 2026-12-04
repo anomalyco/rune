@@ -1,10 +1,26 @@
-//! Modal surface; focus, dismissal and background inertness belong to Rune. Whether it's open is
-//! the app's; its focus lifecycle is Rune's modal stack (`runtime/input/modal_focus.rs`), as
-//! Desktop's dialog stack has it (`ui/src/context/dialog-machine.ts`): the top dialog holds the
-//! trap, opens on its content and hands focus back to where it was before it opened.
-use rune::{El, TextStyle, col, el, row, text};
+//! Dialog surface: modal by default, or non-modal via [`Dialog::modal`] (`false`), and optionally
+//! draggable by its header via [`Dialog::movable`]. Whether it's open is the app's; a modal
+//! dialog's focus lifecycle is Rune's modal stack (`runtime/input/modal_focus.rs`), as Desktop's
+//! dialog stack has it (`ui/src/context/dialog-machine.ts`): the top modal holds the trap, opens
+//! on its content and hands focus back to where it was before it opened.
+use rune::{Anim, Cursor, Drag, El, Phase, TextStyle, Tx, col, el, row, text};
 use super::overlay::scrim_key;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
+
+type ClosePolicy = Box<dyn FnOnce(El, bool, bool) -> El>;
+
+struct Movable {
+    offset: [f32; 2],
+    attach: Box<dyn FnOnce(El) -> El>,
+}
+
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn sanitize_offset([x, y]: [f32; 2]) -> [f32; 2] {
+    [finite_or_zero(x), finite_or_zero(y)]
+}
 
 pub struct Dialog {
     key: String,
@@ -12,23 +28,92 @@ pub struct Dialog {
     description: Option<String>,
     body: Vec<El>,
     open: bool,
+    modal: bool,
     outside: bool,
     width: f32,
     fit: bool,
     close_label: Option<String>,
     close_disabled: bool,
-    close: Option<Box<dyn FnOnce(El) -> El>>,
+    close: Option<ClosePolicy>,
     button: Option<Box<dyn FnOnce(El) -> El>>,
     close_button: bool,
     close_variant: IconButtonVariant,
+    movable: Option<Movable>,
 }
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
-            outside: true, width: 480.0, fit: false, close_label: None, close_disabled: false, close: None, button: None,
-            close_button: true, close_variant: IconButtonVariant::Ghost }
+            modal: true, outside: true, width: 480.0, fit: false, close_label: None, close_disabled: false, close: None, button: None,
+            close_button: true, close_variant: IconButtonVariant::Ghost, movable: None }
     }
     pub fn open(mut self, open: bool) -> Self { self.open = open; self }
+    /// Whether the dialog opens as a modal (`true` by default). With `false`, it opens without a
+    /// scrim or focus trap so the window behind it stays interactive, and presses outside leave
+    /// it open ([`Self::click_outside`] does not apply). Escape still closes it through
+    /// [`Self::on_close`] (as an [`El::on_escape`] surface) unless [`Self::close_disabled`] is
+    /// set.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("issues", "Import issues")
+    ///     .open(s.open)
+    ///     .modal(false)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn modal(mut self, modal: bool) -> Self { self.modal = modal; self }
+    /// Draws the panel `offset` points from its centred place and lets the user drag it by its
+    /// header. Non-finite components of `offset` count as `0.0`.
+    ///
+    /// The header shows [`Cursor::Grab`]; dragging it calls `on_move` with the offset at the press
+    /// plus pointer travel (`[start_x + dx, start_y + dy]`), and the panel moves there immediately
+    /// without a spring. A cancelled drag (Escape, window focus loss) calls `on_move` with the
+    /// offset the drag began at. The app owns the offset (and may clamp it to the viewport) and
+    /// passes it back on the next build. Works on both modal and non-modal dialogs.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool, at: [f32; 2] }
+    /// # let s = App { open: true, at: [0.0, 0.0] };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("issues", "Import issues")
+    ///     .open(s.open)
+    ///     .modal(false)
+    ///     .movable(s.at, |s: &mut App, at| s.at = at)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn movable<S: 'static>(
+        mut self,
+        offset: [f32; 2],
+        on_move: impl Fn(&mut S, [f32; 2]) + 'static,
+    ) -> Self {
+        let start = sanitize_offset(offset);
+        self.movable = Some(Movable {
+            offset: start,
+            attach: Box::new(move |header| {
+                header.cursor(Cursor::Grab).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => d.set_data_xy(start),
+                    Phase::Move => {
+                        let [ox, oy] = d.data_xy();
+                        tx.instant();
+                        on_move(s, sanitize_offset([ox + d.dx, oy + d.dy]));
+                    }
+                    Phase::Up if d.cancelled() => {
+                        tx.instant();
+                        on_move(s, d.data_xy());
+                    }
+                    Phase::Up => {}
+                })
+            }),
+        });
+        self
+    }
     pub fn description(mut self, description: impl Into<String>) -> Self { self.description = Some(description.into()); self }
     pub fn child(mut self, body: El) -> Self { self.body.push(body); self }
     pub fn width(mut self, width: f32) -> Self { self.width = width; self }
@@ -94,13 +179,20 @@ impl Dialog {
     /// ```
     pub fn close_variant(mut self, variant: IconButtonVariant) -> Self { self.close_variant = variant; self }
     /// Requests to dismiss the dialog: the header's close button, Escape, and outside clicks
-    /// (when [`Self::click_outside`] is true). Without it the dialog still opens as a modal,
-    /// leaves out the close button, and closes only from its own controls.
+    /// (when [`Self::modal`] and [`Self::click_outside`] are true). Without it a modal dialog
+    /// still opens with its focus trap, leaves out the close button, and closes only from its
+    /// own controls; a non-modal dialog omits the close button and ignores Escape.
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + Clone + 'static) -> Self {
         let button = f.clone();
         self.button = Some(Box::new(move |e| e.on_press(button)));
-        // The policy is applied at build time, regardless of builder call order.
-        self.close = Some(Box::new(move |e| e.modal(true, f)));
+        // The modal vs non-modal policy is applied at build time, regardless of builder call order.
+        self.close = Some(Box::new(move |e, modal, outside| {
+            if modal {
+                e.modal(outside, f)
+            } else {
+                e.on_escape(move |s: &mut S, _: &mut Tx| f(s))
+            }
+        }));
         self
     }
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
@@ -117,6 +209,7 @@ impl Dialog {
         if let Some(description) = self.description.clone() {
             title = title.child(text(description).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
         }
+        let is_movable = self.movable.is_some();
         let mut header = row().key("header").w_full().padding(dm.padding).items_start().child(title);
         if let Some(button) = self.button.filter(|_| self.close_button) {
             let close_label = self.close_label
@@ -125,24 +218,44 @@ impl Dialog {
             let dismiss = IconButton::new(k.glyph.close).variant(self.close_variant)
                 .control_size(ControlSize::Regular).label(close_label).disabled(self.close_disabled)
                 .build(k).key("close");
-            let dismiss = if self.close_disabled { dismiss } else { button(dismiss) }
-                .size(20.0, 20.0).mt(-2.0).mr(-2.0);
+            let dismiss = if self.close_disabled {
+                if is_movable { dismiss.hit() } else { dismiss }
+            } else {
+                button(dismiss)
+            }
+            .size(20.0, 20.0).mt(-2.0).mr(-2.0);
             header = header.child(dismiss);
         }
+        let offset = if let Some(movable) = self.movable {
+            header = (movable.attach)(header);
+            Some(movable.offset)
+        } else {
+            None
+        };
         let body = col().key("body").w_full().shrink().min_h(0.0).children(self.body);
         let (panel, body) = if self.fit { (col(), body) } else { (col().h(368.0), body.grow(1.0)) };
         let panel = panel.description(self.description.unwrap_or_default());
-        let panel = k.elevate(panel.key(format!("{}-dialog", self.key)).role("dialog").label(self.title.clone())
+        let mut panel = k.elevate(panel.key(format!("{}-dialog", self.key)).role("dialog").label(self.title.clone())
             .w_full().max_w(self.width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
             .child(header)
             .child(body)
             .token_motion(k.motion.overlay), &k.elevation.overlay);
-        let panel = match (self.close, self.close_disabled) {
-            (Some(close), false) => close(panel).modal_click_outside(self.outside),
-            _ => panel.modal_trap(),
-        };
-        layer.push(el().key(scrim_key(&self.key)).absolute(0.0, 0.0).w_full().h_full()
-            .fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
+        if let Some([ox, oy]) = offset {
+            panel = panel.offset(ox, oy).offset_motion(Anim::INSTANT);
+        }
+        if self.modal {
+            panel = match (self.close, self.close_disabled) {
+                (Some(close), false) => close(panel, true, self.outside),
+                _ => panel.modal_trap(),
+            };
+            layer.push(el().key(scrim_key(&self.key)).absolute(0.0, 0.0).w_full().h_full()
+                .fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
+        } else {
+            panel = panel.hit();
+            if let (Some(close), false) = (self.close, self.close_disabled) {
+                panel = close(panel, false, false);
+            }
+        }
         layer.push(col().key(format!("{}-layer", self.key)).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
     }
 }

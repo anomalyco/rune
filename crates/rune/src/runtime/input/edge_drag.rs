@@ -106,6 +106,7 @@ impl RuntimeCore {
             dx: x - origin.0,
             dy: y - origin.1,
             data: 0.0,
+            data_xy: [0.0; 2],
             clicks: 1,
             cancelled,
             escaped,
