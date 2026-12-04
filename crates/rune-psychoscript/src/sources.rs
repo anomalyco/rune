@@ -785,10 +785,12 @@ impl Compiled {
             .or_else(|| self.bundle.json_files.get(&key).map(|s| &**s))
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn module(&self, path: &str) -> Option<&Arc<ModuleSlot>> {
         self.bundle.modules.get(path)
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn json(&self, path: &str) -> Option<&str> {
         self.bundle.json_files.get(path).map(|s| &**s)
     }

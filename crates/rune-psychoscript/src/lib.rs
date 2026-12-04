@@ -40,50 +40,86 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "runtime")]
 pub mod bridge;
+#[cfg(feature = "runtime")]
 mod card;
+#[cfg(feature = "runtime")]
 mod data;
 mod error;
+#[cfg(feature = "runtime")]
 mod functions;
+#[cfg(feature = "runtime")]
 mod handle;
+#[cfg(feature = "runtime")]
 mod options;
+#[cfg(feature = "runtime")]
 mod require;
+#[cfg(feature = "runtime")]
 mod script;
+#[cfg(feature = "runtime")]
 mod scroll;
 mod sources;
+#[cfg(feature = "runtime")]
 mod task;
 mod transform;
+#[cfg(feature = "runtime")]
 mod ui;
+#[cfg(feature = "runtime")]
 mod vm;
 #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
 mod watch;
+#[cfg(feature = "runtime")]
 mod workers;
 
+#[cfg(feature = "runtime")]
 pub use bridge::DirectArgs;
+#[cfg(feature = "runtime")]
 pub use bridge::FnHandle;
+#[cfg(feature = "runtime")]
 pub use bridge::HostCtx;
+#[cfg(feature = "runtime")]
 pub use bridge::Key;
+#[cfg(feature = "runtime")]
 pub use bridge::Session;
+#[cfg(feature = "runtime")]
 pub use bridge::Val;
+#[cfg(feature = "runtime")]
 pub use bridge::ValHandle;
+#[cfg(feature = "runtime")]
 pub use data::Data;
 pub use error::ErrorKind;
+#[cfg(feature = "runtime")]
 pub use error::JsError;
+#[cfg(feature = "runtime")]
 pub use error::JsResult;
 pub use error::ScriptError;
+#[cfg(feature = "runtime")]
 pub use handle::JsFn;
+#[cfg(feature = "runtime")]
 pub use handle::JsObj;
+#[cfg(feature = "runtime")]
 pub use handle::JsVal;
+#[cfg(feature = "runtime")]
 pub use handle::Record;
+#[cfg(feature = "runtime")]
 pub use options::EventRouter;
+#[cfg(feature = "runtime")]
 pub use options::RoutedEvent;
+#[cfg(feature = "runtime")]
 pub use options::ScriptOptions;
+#[cfg(feature = "runtime")]
 pub use options::Shadows;
 pub use psychoscript;
+#[cfg(feature = "runtime")]
 pub use script::LogLevel;
+#[cfg(feature = "runtime")]
 pub use script::LogLine;
+#[cfg(feature = "runtime")]
 pub use script::Metrics;
+#[cfg(feature = "runtime")]
 pub use script::Reload;
+#[cfg(feature = "runtime")]
 pub use script::Script;
 pub use sources::Compiled;
 pub use sources::ENTRY;
@@ -92,14 +128,25 @@ pub use sources::ENTRY_TS;
 pub use sources::ENTRY_TSX;
 pub use sources::Sources;
 pub use sources::precompile_module;
+#[cfg(feature = "runtime")]
 pub use ui::Palette;
+#[cfg(feature = "runtime")]
 pub use ui::default_palette;
+#[cfg(feature = "runtime")]
 pub use ui::host::Handler;
+#[cfg(feature = "runtime")]
 pub use ui::host::HostNode;
+#[cfg(feature = "runtime")]
 pub use ui::host::NodeArgs;
+#[cfg(feature = "runtime")]
 pub use ui::host::Press;
+#[cfg(feature = "runtime")]
 pub use ui::host::Prop;
+#[cfg(feature = "runtime")]
 pub use ui::props::prop_names;
+#[cfg(feature = "runtime")]
 pub use vm::Host;
+#[cfg(feature = "runtime")]
 pub use workers::Completer;
+#[cfg(feature = "runtime")]
 pub use workers::spawn_blocking;

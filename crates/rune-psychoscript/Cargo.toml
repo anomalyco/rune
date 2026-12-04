@@ -6,11 +6,14 @@ license.workspace = true
 description = "Sandboxed pure-Rust PsychoScript (JS/TS) scripting for Rune UIs, with direct element builders, native Promises, async task scheduling, and hot reload."
 
 [features]
-default = []
+default = ["runtime"]
+# Full Rune UI scripting runtime (`Script`, `@rune/ui`, tasks, workers). Disable (`default-features = false`)
+# in build scripts that only need `precompile_module` / `Sources` without pulling in `rune`/`wgpu`/`winit`.
+runtime = ["dep:rune", "dep:rustc-hash"]
 # `Script::watch`: reload a script folder when a file in it is saved (notify; native only).
-watch = ["dep:notify"]
+watch = ["runtime", "dep:notify"]
 # Decoding script values into host records via serde_json (`Data::decode`, `Data::to_json`, `Data::from_json`).
-serde = ["dep:serde", "dep:serde_json"]
+serde = ["runtime", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 oxc_allocator = "0.159"
@@ -20,8 +23,8 @@ oxc_parser = { version = "0.159", default-features = false }
 oxc_span = "0.159"
 oxc_syntax = "0.159"
 psychoscript = { workspace = true }
-rune = { workspace = true }
-rustc-hash = { workspace = true }
+rune = { workspace = true, optional = true }
+rustc-hash = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

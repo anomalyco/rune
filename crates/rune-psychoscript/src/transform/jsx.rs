@@ -429,6 +429,6 @@ fn decode_entity(name: &str) -> Option<char> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 #[path = "jsx_tests.rs"]
 mod tests;

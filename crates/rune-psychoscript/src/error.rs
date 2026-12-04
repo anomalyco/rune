@@ -4,6 +4,7 @@ use std::fmt;
 
 use psychoscript::{Diagnostic, DiagnosticKind};
 
+#[cfg(feature = "runtime")]
 use crate::bridge::{HostCtx, Val};
 
 /// What went wrong when compiling or running a script.
@@ -69,6 +70,7 @@ impl From<Diagnostic> for ScriptError {
 }
 
 /// An error returned from host bindings or JS helpers.
+#[cfg(feature = "runtime")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsError {
     pub kind: ErrorKind,
@@ -76,8 +78,10 @@ pub struct JsError {
 }
 
 /// Result alias for host bindings and JS helpers.
+#[cfg(feature = "runtime")]
 pub type JsResult<T> = Result<T, JsError>;
 
+#[cfg(feature = "runtime")]
 impl JsError {
     pub fn runtime(message: impl Into<String>) -> Self {
         JsError {
@@ -117,14 +121,17 @@ impl JsError {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl fmt::Display for JsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
+#[cfg(feature = "runtime")]
 impl std::error::Error for JsError {}
 
+#[cfg(feature = "runtime")]
 impl From<Diagnostic> for JsError {
     fn from(diag: Diagnostic) -> Self {
         let e = ScriptError::from(diag);
@@ -135,6 +142,7 @@ impl From<Diagnostic> for JsError {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl From<ScriptError> for JsError {
     fn from(e: ScriptError) -> Self {
         JsError {
@@ -144,6 +152,7 @@ impl From<ScriptError> for JsError {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl From<JsError> for ScriptError {
     fn from(e: JsError) -> Self {
         ScriptError {

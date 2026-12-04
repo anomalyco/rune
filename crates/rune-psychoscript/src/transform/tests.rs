@@ -1,9 +1,12 @@
 use std::borrow::Cow;
 
+#[cfg(feature = "runtime")]
 use rune::{Env, Runtime};
 
 use super::*;
-use crate::{Data, ErrorKind, Script, Sources};
+use crate::ErrorKind;
+#[cfg(feature = "runtime")]
+use crate::{Data, Script, Sources};
 
 #[test]
 fn plain_cjs_js_uses_zero_copy_fast_path() {
@@ -15,6 +18,7 @@ fn plain_cjs_js_uses_zero_copy_fast_path() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn strips_erasable_typescript_and_preserves_line_numbers() {
     let ts = r#"import type { Unused } from "./types";
 interface User {
@@ -95,6 +99,7 @@ fn rejects_non_erasable_typescript_syntax() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn lowers_esm_imports_exports_and_reexports() {
     let sources = Sources::new()
         .with(
@@ -181,6 +186,7 @@ export default {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn entry_export_default_arrow_function_renders_directly() {
     let sources = Sources::new().with(
         "init.ts",
@@ -204,6 +210,7 @@ export default (view: ViewCtx) => ui.col([ui.text(view.dark ? "dark-ts" : "light
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn runtime_stack_trace_preserves_exact_ts_line_number() {
     // Line 12 is the deliberate throw inside `boom`.
     let ts = "\
@@ -236,6 +243,7 @@ export default {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn from_dir_loads_ts_and_skips_d_ts_files() {
     let dir = std::env::temp_dir().join(format!("rune-psychoscript-ts-dir-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
@@ -270,6 +278,7 @@ fn from_dir_loads_ts_and_skips_d_ts_files() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn erases_catch_chain_assignment_targets_and_accessor_definite() {
     let acc_src = "class Box { public accessor x!: number; }";
     let acc_js = transform("acc.ts", acc_src).expect("transform accessor");
@@ -329,6 +338,7 @@ export default {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn handles_adjacent_exports_asi_strict_mode_and_callable_reexports() {
     let sources = Sources::new()
         .with(
@@ -408,6 +418,7 @@ export default { bad() { undeclaredGlobal = 1; } };",
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn mixed_default_and_named_entry_preserves_hot_state_exports() {
     let v1 = Sources::new().with(
         "init.ts",
