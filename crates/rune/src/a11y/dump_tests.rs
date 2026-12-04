@@ -191,3 +191,55 @@ fn dump_actions_cover_every_emitted_action_including_scroll_right() {
         assert!(json_actions.contains(name), "dumped JSON missing action {name:?}");
     }
 }
+
+#[test]
+fn non_finite_range_value_omits_numeric_value_while_keeping_bounds_step_and_text() {
+    fn range_scene(val: &f64, _: &mut Cx<f64>) -> El {
+        let mut slider = el()
+            .key("opacity")
+            .role("slider")
+            .label("Opacity")
+            .range_value(*val, 0.0, 100.0)
+            .range_step(5.0)
+            .focusable(true)
+            .size(160.0, 24.0)
+            .on_step(|_: &mut f64, _, _| {})
+            .on_set_value(|s: &mut f64, v, _| *s = v);
+        slider = if val.is_finite() {
+            slider.a11y_value(format!("{val:.0}%"))
+        } else {
+            slider.a11y_value("Mixed")
+        };
+        col().size(240.0, 80.0).child(slider)
+    }
+
+    let mut rt = Runtime::new(f64::NAN, range_scene, (240.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_tree();
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("opacity")).expect("opacity node");
+    assert_eq!(node.numeric_value(), None, "NaN range value must omit AccessKit numeric_value");
+    assert_eq!(node.min_numeric_value(), Some(0.0));
+    assert_eq!(node.max_numeric_value(), Some(100.0));
+    assert_eq!(node.numeric_value_step(), Some(5.0));
+    assert_eq!(node.value(), Some("Mixed"));
+    assert!(node.supports_action(Action::Increment));
+    assert!(node.supports_action(Action::Decrement));
+    assert!(node.supports_action(Action::SetValue));
+
+    let json = rt.accessibility_json();
+    let dumped = find(&json, "opacity").expect("dumped opacity node");
+    assert_eq!(dumped["value"], "Mixed");
+    assert_eq!(dumped["range"], serde_json::json!([null, 0.0, 100.0, 5.0]));
+
+    // Updating to a finite value restores numeric_value in AccessKit and JSON.
+    rt.update(|v, _| *v = 45.0);
+    rt.frame(1.0 / 60.0);
+    let tree = rt.accessibility_tree();
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("opacity")).expect("opacity node");
+    assert_eq!(node.numeric_value(), Some(45.0));
+    assert_eq!(node.value(), Some("45%"));
+    let json = rt.accessibility_json();
+    let dumped = find(&json, "opacity").expect("dumped opacity node");
+    assert_eq!(dumped["range"], serde_json::json!([45.0, 0.0, 100.0, 5.0]));
+}

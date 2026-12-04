@@ -408,6 +408,10 @@ pub(super) fn slider_basic(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
     let vol = s.value("slider-vol", 50.0);
     let thumb = s.value("slider-thumb", 240.0);
     let hidden = s.value("slider-hidden", 0.65);
+    let mixed_preview = s.values.get("slider-mixed").copied();
+    let is_mixed = mixed_preview.is_none();
+    let mixed_val = mixed_preview.unwrap_or(50.0);
+    let mixed_text = if is_mixed { "Mixed".to_owned() } else { format!("{mixed_val:.0}%") };
     col()
         .gap(16.0)
         .child(
@@ -434,6 +438,31 @@ pub(super) fn slider_basic(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                         .build(k),
                 )
                 .child(caption(k, &format!("{thumb:.0} px")).w(52.0)),
+        )
+        .child(
+            row().gap(12.0).center_y()
+                .child(
+                    Slider::new("slider-mixed", mixed_val)
+                        .range(0.0..=100.0)
+                        .label("Opacity (multi-select)")
+                        .value_text(mixed_text.clone())
+                        .mixed(is_mixed)
+                        .on_change(|s: &mut G, v, done| {
+                            s.set_value("slider-mixed", v);
+                            if done {
+                                s.set_value("slider-mixed-committed", v);
+                            }
+                        })
+                        .on_cancel(|s: &mut G| {
+                            if let Some(prev) = s.values.get("slider-mixed-committed").copied() {
+                                s.set_value("slider-mixed", prev);
+                            } else {
+                                s.values.remove("slider-mixed");
+                            }
+                        })
+                        .build(k),
+                )
+                .child(caption(k, &mixed_text).w(48.0)),
         )
         .child(
             row().gap(12.0).center_y()
@@ -474,15 +503,35 @@ pub(super) fn slider_sizes(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
 }
 
 pub(super) fn slider_states(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    col().gap(12.0).children(STATES.into_iter().map(|(name, st)| {
-        row().gap(12.0).center_y()
-            .child(caption(k, &cap_first(name)).w(80.0))
-            .child(
-                Slider::new(format!("slider-state-{name}"), 0.55)
-                    .label(cap_first(name))
-                    .hide_label()
-                    .state(st)
-                    .build(k),
-            )
-    }))
+    let mixed = [
+        ("Mixed", State::Rest),
+        ("Mixed focus", State::Focus),
+        ("Mixed disabled", State::Disabled),
+    ];
+    col()
+        .gap(12.0)
+        .children(STATES.into_iter().map(|(name, st)| {
+            row().gap(12.0).center_y()
+                .child(caption(k, &cap_first(name)).w(104.0))
+                .child(
+                    Slider::new(format!("slider-state-{name}"), 0.55)
+                        .label(cap_first(name))
+                        .hide_label()
+                        .state(st)
+                        .build(k),
+                )
+        }))
+        .children(mixed.into_iter().map(|(name, st)| {
+            row().gap(12.0).center_y()
+                .child(caption(k, name).w(104.0))
+                .child(
+                    Slider::new(format!("slider-state-mixed-{}", name.to_lowercase().replace(' ', "-")), 0.55)
+                        .label(name)
+                        .hide_label()
+                        .value_text("Mixed")
+                        .mixed(true)
+                        .state(st)
+                        .build(k),
+                )
+        }))
 }
