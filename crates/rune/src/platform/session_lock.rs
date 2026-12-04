@@ -288,9 +288,15 @@ impl SessionLockWire {
 
     /// Requests a new `ext_session_lock_v1` lock.
     pub(crate) fn request_lock(&mut self) -> Vec<WireOutcome> {
-        if self.dead || self.display_is_fatal(None, None) {
-            self.dead = true;
-            return vec![WireOutcome::Active(SessionLockEvent::Unsupported("the Wayland display connection failed".into()))];
+        if self.dead {
+            return vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)];
+        }
+        if self.display_is_fatal(None, None) {
+            let mut out = self.handle_connection_failed();
+            if out.is_empty() {
+                out.push(WireOutcome::Active(SessionLockEvent::ConnectionLost));
+            }
+            return out;
         }
         let manager = self.globals.session_lock_manager();
         let supported = manager.is_some();
@@ -326,6 +332,9 @@ impl SessionLockWire {
                 Effect::RejectDuplicate => {
                     out.push(WireOutcome::Duplicate("a session lock is already active".into()));
                 }
+                Effect::EmitConnectionLost => {
+                    out.push(WireOutcome::Active(SessionLockEvent::ConnectionLost));
+                }
                 Effect::EmitUnsupported => {
                     out.push(WireOutcome::Active(SessionLockEvent::Unsupported("compositor does not advertise ext_session_lock_manager_v1".into())));
                 }
@@ -337,6 +346,12 @@ impl SessionLockWire {
 
     /// Requests unlocking the currently held `Locked` session.
     pub(crate) fn request_unlock(&mut self) -> Vec<WireOutcome> {
+        if self.dead {
+            return Vec::new();
+        }
+        if self.display_is_fatal(None, None) {
+            return self.handle_connection_failed();
+        }
         let effects = {
             let shared = self.globals.session_lock();
             let mut inner = shared.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -533,6 +548,7 @@ impl SessionLockWire {
                 }
                 Effect::EmitLocked => out.push(WireOutcome::Active(SessionLockEvent::Locked)),
                 Effect::EmitFinished => out.push(WireOutcome::Active(SessionLockEvent::Finished)),
+                Effect::EmitConnectionLost => out.push(WireOutcome::Active(SessionLockEvent::ConnectionLost)),
                 Effect::EmitUnlocked => out.push(WireOutcome::Active(SessionLockEvent::Unlocked)),
                 Effect::EmitUnsupported => {
                     out.push(WireOutcome::Active(SessionLockEvent::Unsupported("compositor does not advertise ext_session_lock_manager_v1".into())));
@@ -595,8 +611,8 @@ impl SessionLockWire {
         };
         let mut out = Vec::new();
         for effect in effects {
-            if effect == Effect::EmitFinished {
-                out.push(WireOutcome::Active(SessionLockEvent::Finished));
+            if effect == Effect::EmitConnectionLost {
+                out.push(WireOutcome::Active(SessionLockEvent::ConnectionLost));
             }
         }
         out
