@@ -23,6 +23,8 @@ icu_provider = { version = "2", features = ["sync"] }
 writeable = "0.6"
 # Catalogs read from JSON: at build time (`codegen`), and at run time on the web.
 serde_json = { workspace = true }
+# The BCP 47 tag rules and OS language-list shapes the runtime reads too.
+rune-core = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization"] }

@@ -142,6 +142,9 @@ baseline-taffy = ["rune-taffy/baseline-taffy"]
 test-gpu-counters = ["wgpu/counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
 test-gpu-noop = ["wgpu/noop"]
+# The CoreText pixel comparison harness (`text::pixel_compare`) and its
+# `--example coretext_compare`: a development tool, off in every app build.
+text-compare = []
 
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
@@ -303,6 +306,10 @@ zeno = { workspace = true }
 # A UI Automation client for `tests/gui_harness/accessibility_windows.rs`.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"] }
+
+[[example]]
+name = "coretext_compare"
+required-features = ["text-compare"]
 
 [[example]]
 name = "upload_bench"

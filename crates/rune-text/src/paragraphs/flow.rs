@@ -199,10 +199,10 @@ impl<'a> TextFlow<'a> {
             false => return (!strict).then_some((0, parley::layout::Affinity::Downstream, x)),
         };
         let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans);
-        let Some(m) = t.layout.get(line).filter(|_| !t.is_blank()).map(|l| *l.metrics()) else {
+        let hit = if t.is_blank() { None } else { cursor::hit_line_middle(t.layout, line, x) };
+        let Some(hit) = hit else {
             return Some((t.start, parley::layout::Affinity::Downstream, x));
         };
-        let hit = cursor_from_point(t.layout, x, (m.block_min_coord + m.block_max_coord) * 0.5);
         Some((t.content(hit.index()), hit.affinity(), x))
     }
 
@@ -224,10 +224,8 @@ impl<'a> TextFlow<'a> {
             TextFlow::Single(l) => {
                 if l.is_empty() { return (0, parley::layout::Affinity::Downstream); }
                 let idx = if first { 0 } else { l.len() - 1 };
-                let Some(line) = l.get(idx) else { return (0, parley::layout::Affinity::Downstream) };
-                let m = line.metrics();
-                let cur = cursor_from_point(l, x, (m.block_min_coord + m.block_max_coord) * 0.5);
-                (cur.index(), cur.affinity())
+                let Some(hit) = cursor::hit_line_middle(l, idx, x) else { return (0, parley::layout::Affinity::Downstream) };
+                (hit.index(), hit.affinity())
             }
             TextFlow::Paragraphs(pl) => {
                 if pl.paragraphs.is_empty() { return (0, parley::layout::Affinity::Downstream); }
@@ -237,10 +235,8 @@ impl<'a> TextFlow<'a> {
                     return (t.start, parley::layout::Affinity::Downstream);
                 }
                 let li = if first { 0 } else { t.layout.len() - 1 };
-                let Some(line) = t.layout.get(li) else { return (t.start, parley::layout::Affinity::Downstream) };
-                let m = line.metrics();
-                let cur = cursor_from_point(t.layout, x, (m.block_min_coord + m.block_max_coord) * 0.5);
-                (t.content(cur.index()), cur.affinity())
+                let Some(hit) = cursor::hit_line_middle(t.layout, li, x) else { return (t.start, parley::layout::Affinity::Downstream) };
+                (t.content(hit.index()), hit.affinity())
             }
         }
     }

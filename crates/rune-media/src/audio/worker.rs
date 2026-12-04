@@ -218,8 +218,10 @@ impl Shared {
         // Bound inline iterations so a call never loops indefinitely even if the clock is frozen.
         for _ in 0..64 {
             match step_device_once(self, device.as_mut(), scratch) {
-                WorkerAction::Continue => {}
-                WorkerAction::Wait | WorkerAction::Park | WorkerAction::Exit => break,
+                Work::Again => {}
+                // The decision variants are carried out inside `step_device_once`.
+                Work::Device(_) | Work::Write { .. } | Work::Poll { .. } => {}
+                Work::Wait | Work::Park | Work::Exit => break,
             }
         }
     }
@@ -244,17 +246,32 @@ pub(super) fn apply_event(g: &mut Inner, sample_rate: u32, event: Event) -> Step
     StepOutcome { wake_worker, tell_waker }
 }
 
-enum WorkerAction {
-    Continue,
+/// What one device step does, and what the driver's loop does after it.
+///
+/// The first three variants are decided in one lock ([`next_work`]) and carried out at once; the
+/// last four say whether the worker steps again, sleeps, parks or stops.
+enum Work {
+    /// Run a pending device flush or pause rewind.
+    Device(PendingDevice),
+    /// Write `frames` frames of `scratch`, committed against `flush_seq`.
+    Write { frames: usize, flush_seq: u64 },
+    /// Sample device latency with the app ring empty; `draining` during an end-of-stream drain.
+    Poll { draining: bool },
+    /// Take another step at once (a device action finished, or writing can continue).
+    Again,
+    /// Sleep for `delay` before the next step.
     #[cfg(not(target_arch = "wasm32"))]
     Wait(Duration),
+    /// Sleep before the next step (a browser pumps the driver itself).
     #[cfg(target_arch = "wasm32")]
     Wait,
+    /// Park until played, pushed, flushed or finished.
     Park,
+    /// Stop the worker: the output is gone or the device is lost.
     Exit,
 }
 
-impl WorkerAction {
+impl Work {
     fn wait(delay: Duration) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -268,54 +285,53 @@ impl WorkerAction {
     }
 }
 
-fn step_device_once(shared: &Shared, device: &mut dyn SinkDevice, scratch: &mut [u8]) -> WorkerAction {
-    let (pending, is_draining, is_playing, started, underrun, frames, flush_seq) = {
-        let g = shared.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(not(target_arch = "wasm32"))]
-        if g.stop {
-            return WorkerAction::Exit;
-        }
-        if g.phase.is_lost() {
-            return WorkerAction::Exit;
-        }
-        let pending = g.phase.pending_device();
-        if pending.is_some() {
-            (pending, false, false, false, false, 0, g.flush_seq)
-        } else {
-            match g.phase {
-                Phase::Paused { .. } | Phase::Ended { .. } => return WorkerAction::Park,
-                Phase::DeviceLost { .. } => return WorkerAction::Exit,
-                Phase::Playing { started, underrun, .. } => {
-                    let frames = g.buffer.peek_scaled(shared.quantum_frames, g.volume, g.muted, scratch);
-                    (None, false, true, started, underrun, frames, g.flush_seq)
-                }
-                Phase::Draining { .. } => {
-                    let frames = g.buffer.peek_scaled(shared.quantum_frames, g.volume, g.muted, scratch);
-                    (None, true, false, true, false, frames, g.flush_seq)
-                }
+/// One device step: decide what the device needs, then do it.
+fn step_device_once(shared: &Shared, device: &mut dyn SinkDevice, scratch: &mut [u8]) -> Work {
+    match next_work(shared, scratch) {
+        Work::Device(pending) => handle_pending_device(shared, device, pending),
+        Work::Write { frames, flush_seq } => write_quantum(shared, device, scratch, frames, flush_seq),
+        Work::Poll { draining } => poll_empty(shared, device, draining),
+        work => work,
+    }
+}
+
+/// What the device needs next, read in one lock so the worker never unpacks `Phase` into a fan of
+/// booleans (and never touches `PauseRewind`'s bookkeeping outside `machine::step`).
+fn next_work(shared: &Shared, scratch: &mut [u8]) -> Work {
+    let g = shared.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    #[cfg(not(target_arch = "wasm32"))]
+    if g.stop {
+        return Work::Exit;
+    }
+    if g.phase.is_lost() {
+        return Work::Exit;
+    }
+    if let Some(pending) = g.phase.pending_device() {
+        return Work::Device(pending);
+    }
+    match g.phase {
+        Phase::Paused { .. } | Phase::Ended { .. } => Work::Park,
+        Phase::DeviceLost { .. } => Work::Exit,
+        Phase::Playing { started, underrun, .. } => {
+            let frames = g.buffer.peek_scaled(shared.quantum_frames, g.volume, g.muted, scratch);
+            if frames > 0 {
+                Work::Write { frames, flush_seq: g.flush_seq }
+            } else if !started || underrun {
+                // Nothing is playing yet (or the device ran dry): wait for a push or a play.
+                Work::Park
+            } else {
+                Work::Poll { draining: false }
             }
         }
-    };
-
-    if let Some(pending) = pending {
-        return handle_pending_device(shared, device, pending);
-    }
-
-    if frames > 0 {
-        return write_quantum(shared, device, scratch, frames, flush_seq);
-    }
-
-    // App buffer is empty.
-    if is_playing {
-        if !started || underrun {
-            return WorkerAction::Park;
+        Phase::Draining { .. } => {
+            let frames = g.buffer.peek_scaled(shared.quantum_frames, g.volume, g.muted, scratch);
+            if frames > 0 {
+                Work::Write { frames, flush_seq: g.flush_seq }
+            } else {
+                Work::Poll { draining: true }
+            }
         }
-        return poll_empty(shared, device, false);
     }
-    if is_draining {
-        return poll_empty(shared, device, true);
-    }
-    WorkerAction::Park
 }
 
 fn write_quantum(
@@ -324,7 +340,7 @@ fn write_quantum(
     scratch: &[u8],
     frames: usize,
     flush_seq: u64,
-) -> WorkerAction {
+) -> Work {
     let bytes = frames * shared.frame_bytes;
     let write_res = device.write(&scratch[..bytes]);
     let latency_res = if write_res.is_ok() { Some(device.latency_frames()) } else { None };
@@ -340,20 +356,13 @@ fn write_quantum(
                 if g.flush_seq == flush_seq {
                     if accepted > 0 {
                         g.buffer.commit_read(accepted);
-                    }
-                    match &mut g.phase {
-                        Phase::Paused { heard, pending: pending @ None, .. } if accepted > 0 => {
-                            *pending = Some(PendingDevice::PauseRewind {
-                                total_written: heard.saturating_add(accepted as u64),
-                                heard_floor: *heard,
-                            });
-                        }
-                        Phase::Paused { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. }
-                        | Phase::Playing { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. }
-                        | Phase::Draining { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. } => {
-                            *total_written = total_written.saturating_add(accepted as u64);
-                        }
-                        _ => {}
+                        // The write may have started before a pause landed; the machine owns the
+                        // rewind bookkeeping (`total_written`).
+                        apply_event(
+                            &mut g,
+                            shared.sample_rate,
+                            Event::WroteWhilePaused { frames: accepted as u64 },
+                        );
                     }
                     match latency_res {
                         Some(Ok(latency)) => apply_event(
@@ -392,19 +401,19 @@ fn write_quantum(
         shared.waker.tell(gen_id);
     }
     if lost {
-        WorkerAction::Exit
+        Work::Exit
     } else if has_pending {
-        WorkerAction::Continue
+        Work::Again
     } else if accepted_zero {
-        WorkerAction::wait(pace.max(Duration::from_millis(1)))
+        Work::wait(pace.max(Duration::from_millis(1)))
     } else if !pace.is_zero() {
-        WorkerAction::wait(pace)
+        Work::wait(pace)
     } else {
-        WorkerAction::Continue
+        Work::Again
     }
 }
 
-fn poll_empty(shared: &Shared, device: &mut dyn SinkDevice, draining: bool) -> WorkerAction {
+fn poll_empty(shared: &Shared, device: &mut dyn SinkDevice, draining: bool) -> Work {
     let lat_res = device.latency_frames();
     let now = (shared.clock)();
     let (tell_waker, next_action) = {
@@ -416,9 +425,9 @@ fn poll_empty(shared: &Shared, device: &mut dyn SinkDevice, draining: bool) -> W
             Err(SinkError::Lost(reason)) => apply_event(&mut g, shared.sample_rate, Event::DeviceLost { reason, now }),
         };
         let action = match g.phase {
-            Phase::DeviceLost { .. } => WorkerAction::Exit,
-            Phase::Playing { underrun: true, .. } | Phase::Paused { .. } | Phase::Ended { .. } => WorkerAction::Park,
-            _ => WorkerAction::wait(DRAIN_POLL_INTERVAL),
+            Phase::DeviceLost { .. } => Work::Exit,
+            Phase::Playing { underrun: true, .. } | Phase::Paused { .. } | Phase::Ended { .. } => Work::Park,
+            _ => Work::wait(DRAIN_POLL_INTERVAL),
         };
         (outcome.tell_waker, action)
     };
@@ -428,7 +437,7 @@ fn poll_empty(shared: &Shared, device: &mut dyn SinkDevice, draining: bool) -> W
     next_action
 }
 
-fn handle_pending_device(shared: &Shared, device: &mut dyn SinkDevice, pending: PendingDevice) -> WorkerAction {
+fn handle_pending_device(shared: &Shared, device: &mut dyn SinkDevice, pending: PendingDevice) -> Work {
     match pending {
         PendingDevice::FlushOnly => {
             let res = device.flush();
@@ -444,7 +453,7 @@ fn handle_pending_device(shared: &Shared, device: &mut dyn SinkDevice, pending: 
             if let Some(gen_id) = tell_waker {
                 shared.waker.tell(gen_id);
             }
-            if lost { WorkerAction::Exit } else { WorkerAction::Continue }
+            if lost { Work::Exit } else { Work::Again }
         }
         PendingDevice::PauseRewind { .. } => {
             let lat_res = device.latency_frames();
@@ -467,7 +476,7 @@ fn handle_pending_device(shared: &Shared, device: &mut dyn SinkDevice, pending: 
             if let Some(gen_id) = tell_waker {
                 shared.waker.tell(gen_id);
             }
-            if lost { WorkerAction::Exit } else { WorkerAction::Continue }
+            if lost { Work::Exit } else { Work::Again }
         }
     }
 }
@@ -492,8 +501,8 @@ fn run_worker(
             step_device_once(&shared, device.as_mut(), &mut scratch)
         };
         match action {
-            WorkerAction::Continue => {}
-            WorkerAction::Wait(delay) => {
+            Work::Again => {}
+            Work::Wait(delay) => {
                 let g = inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if g.stop || g.phase.is_lost() {
                     return;
@@ -503,7 +512,7 @@ fn run_worker(
                 }
                 drop(condvar.wait_timeout(g, delay).unwrap_or_else(PoisonError::into_inner));
             }
-            WorkerAction::Park => {
+            Work::Park => {
                 let g = inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if g.stop || g.phase.is_lost() {
                     return;
@@ -521,7 +530,9 @@ fn run_worker(
                     drop(condvar.wait(g).unwrap_or_else(PoisonError::into_inner));
                 }
             }
-            WorkerAction::Exit => return,
+            Work::Exit => return,
+            // The decision variants are carried out inside `step_device_once`.
+            Work::Device(_) | Work::Write { .. } | Work::Poll { .. } => {}
         }
     }
 }

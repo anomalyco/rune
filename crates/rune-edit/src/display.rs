@@ -41,7 +41,7 @@ impl TextEdit {
             return Vec::new();
         }
         if self.has_display_transforms() {
-            return self.display_map().map_range(s, e);
+            return self.display_map_cow().map_range(s, e);
         }
         let Some((p, _)) = self.preedit() else {
             return vec![(s as u32, e as u32)];
@@ -91,7 +91,7 @@ impl TextEdit {
         } else {
             &self.text
         };
-        let map = self.display_map();
+        let map = self.display_map_cow();
         let display_blocks = self.display_blocks(disp_text, &map);
         let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
         let push_block_span = |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
@@ -275,7 +275,7 @@ impl TextEdit {
                 })
                 .collect();
         }
-        let map = self.display_map();
+        let map = self.display_map_cow();
         let t = &self.text;
         self.marks
             .iter()
@@ -337,7 +337,7 @@ impl TextEdit {
             return self.soft_breaks.clone();
         }
         let (disp_text, _) = self.display();
-        let map = self.display_map();
+        let map = self.display_map_cow();
         let mut out = Vec::new();
         let mut line_idx = 0u32;
         let mut cursor = LineCursor::new(&self.text);

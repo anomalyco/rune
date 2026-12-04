@@ -122,8 +122,21 @@ pub(super) fn select_linux_devices(
                 alsa_fallback()
             }
         }
-        Err(_) => alsa_fallback(),
+        Err(error) => {
+            note_pulse_unavailable(&error);
+            alsa_fallback()
+        }
     }
+}
+
+/// Says why PulseAudio/PipeWire didn't answer the device query, once for the process, so a
+/// machine without it gets ALSA's list without a repeated line on every refresh and the reason
+/// isn't thrown away.
+fn note_pulse_unavailable(error: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        eprintln!("rune: PulseAudio input devices unavailable ({error}); listing ALSA devices")
+    });
 }
 
 /// Converts raw ALSA `snd_device_name_hint` records into capture [`AudioInputDevice`] descriptors.

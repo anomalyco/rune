@@ -126,55 +126,11 @@ pub(crate) struct ImeWindow {
     last_reported: Option<SelectionState>,
 }
 
-/// Total UTF-16 code units in `s`.
-pub(crate) fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-/// Converts a UTF-8 byte offset in `s` (clamped and floored to a char boundary) into its
-/// UTF-16 code-unit offset.
-pub(crate) fn byte_to_utf16(s: &str, byte: usize) -> usize {
-    let mut b = byte.min(s.len());
-    while b > 0 && !s.is_char_boundary(b) {
-        b -= 1;
-    }
-    s[..b].encode_utf16().count()
-}
-
-/// Converts a UTF-16 code-unit offset into a UTF-8 byte offset in `s`, rounding DOWN to the
-/// start of any supplementary character whose surrogate pair would be split.
-pub(crate) fn utf16_to_byte_floor(s: &str, utf16: usize) -> usize {
-    let mut acc = 0usize;
-    for (idx, ch) in s.char_indices() {
-        let len16 = ch.len_utf16();
-        if acc + len16 > utf16 {
-            return idx;
-        }
-        acc += len16;
-    }
-    s.len()
-}
-
-/// Converts a UTF-16 code-unit offset into a UTF-8 byte offset in `s`, rounding UP to the
-/// end of any supplementary character whose surrogate pair would be split.
-pub(crate) fn utf16_to_byte_ceil(s: &str, utf16: usize) -> usize {
-    let mut acc = 0usize;
-    for (idx, ch) in s.char_indices() {
-        if acc >= utf16 {
-            return idx;
-        }
-        acc += ch.len_utf16();
-    }
-    s.len()
-}
-
-fn clamp_char_boundary(s: &str, byte: usize) -> usize {
-    let mut b = byte.min(s.len());
-    while b > 0 && !s.is_char_boundary(b) {
-        b -= 1;
-    }
-    b
-}
+// The same UTF-16 <-> UTF-8 conversions the Windows and iOS bridges use
+// (`platform::text_offsets`), re-exported so this module's tests keep their names.
+pub(crate) use crate::platform::text_offsets::{
+    byte_to_utf16, clamp_char_boundary, utf16_len, utf16_to_byte_ceil, utf16_to_byte_floor,
+};
 
 fn step_back_chars(s: &str, from: usize, count: usize) -> (usize, usize) {
     let mut pos = clamp_char_boundary(s, from);

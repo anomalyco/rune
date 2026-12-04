@@ -846,3 +846,112 @@ fn rich_specs_pills_and_soft_breaks_map_multiline_transforms_linearly() {
     // Model line 2 was concealed; model line 5 ("tail") lands on display line 4.
     assert_eq!(e.display_soft_breaks(), vec![4]);
 }
+
+#[test]
+fn plain_display_map_is_cached_and_rebuilt_after_a_transform_or_text_change() {
+    let mut e = TextEdit::new("one two");
+    // No transform: the map is the identity over the text there is now, and a longer text is
+    // still the identity over its new length.
+    assert!(e.display_map_plain().is_identity());
+    e.insert("!");
+    assert_eq!(e.display_map_plain().model_len(), 8);
+
+    // A pill allocates its map once; the next query in the same frame reads the same one.
+    e.set_replacements([(0..3, "1")]);
+    assert_eq!(e.display_map_plain().display_len(), 6);
+    assert!(matches!(e.display_map_plain(), std::borrow::Cow::Borrowed(_)));
+    assert!(std::ptr::eq(&*e.display_map_plain(), &*e.display_map_plain()));
+
+    // Concealing more drops the cached map, so the next query sees both transforms.
+    e.set_concealed([(4..7)]);
+    assert_eq!(e.display_map_plain().display_len(), 3);
+
+    // Typing shifts both transforms, and the map follows the text it now describes: the pill,
+    // the space at model 3, the concealed bytes (which draw nothing) and the typed "XY".
+    e.insert("XY");
+    assert_eq!(e.display_map_plain().display_len(), 5);
+    assert_eq!(e.transform_model_to_display(3), 1);
+    assert_eq!(e.transform_model_to_display(4), 2, "the concealed span starts after the space");
+    assert_eq!(e.transform_model_to_display(7), 2);
+}
+
+#[test]
+fn a_direct_text_assignment_invalidates_a_warm_plain_map() {
+    let mut e = TextEdit::new("one two");
+    e.set_replacements([(0..3, "1")]);
+    assert_eq!(e.display_map_plain().model_len(), 7);
+    assert_eq!(e.display_map_plain().display_len(), 5);
+
+    // Growing `text` behind the cache's back: the next query answers for the new text instead
+    // of clamping to the length it last saw.
+    e.text.push_str(" more");
+    assert_eq!(e.display_map_plain().model_len(), 12);
+    assert_eq!(e.display_map_plain().display_len(), 10);
+    assert_eq!(e.transform_model_to_display(12), 10);
+
+    // Shrinking it while the transform still fits must not hand back a model offset past the
+    // end of the text.
+    e.text.truncate(5);
+    assert_eq!(e.display_map_plain().model_len(), 5);
+    assert!(e.model_index_start(4) <= e.text.len());
+
+    // `sync_invariants` drops the stale cache, so the map it keeps describes the text there is.
+    e.sync_invariants();
+    assert_eq!(e.display_map_plain().model_len(), 5);
+    assert_eq!(e.display_map_plain().display_len(), 3);
+    assert!(matches!(e.display_map_plain(), std::borrow::Cow::Borrowed(_)));
+
+    // A warm cache clones as a refcount bump, so a per-frame `text_input` clone shares its map.
+    let mut frame = e.clone();
+    frame.sync_invariants();
+    assert!(std::ptr::eq(&*frame.display_map_plain(), &*e.display_map_plain()));
+}
+
+#[test]
+fn display_map_cow_borrows_the_frame_cache_and_takes_a_preedit_copy() {
+    let mut e = TextEdit::new("one two");
+    e.set_replacements([(0..3, "1")]);
+    assert_eq!(e.display_map_plain().display_len(), 5);
+
+    // No composition: the shared map is the cached one, not a fresh build.
+    let borrowed = e.display_map_cow();
+    assert!(matches!(&borrowed, std::borrow::Cow::Borrowed(_)));
+    assert!(std::ptr::eq(&*borrowed, &*e.display_map_plain()));
+
+    // A composition splices its own preedit span, so it needs a map of its own.
+    e.ime(&Ime::Preedit("か".into(), None, Vec::new()));
+    let spliced = e.display_map_cow();
+    assert!(matches!(&spliced, std::borrow::Cow::Owned(_)));
+    assert!(spliced.display_len() > e.display_map_plain().display_len());
+
+    // Which goes back to the cached map once the composition ends.
+    e.ime(&Ime::Commit("か".into()));
+    assert!(matches!(e.display_map_cow(), std::borrow::Cow::Borrowed(_)));
+
+    // A plain field never warms the cache with an identity map.
+    let plain = TextEdit::new("plain");
+    assert!(plain.display_map_plain().is_identity());
+    assert!(matches!(plain.display_map_plain(), std::borrow::Cow::Owned(_)));
+}
+
+#[test]
+fn concealed_offsets_map_through_the_display_map_like_pills_do() {
+    let mut e = TextEdit::new("one two three");
+    e.set_concealed([(0..4)]);
+    assert_eq!(e.transform_model_to_display(0), 0);
+    assert_eq!(e.transform_model_to_display(4), 0);
+    assert_eq!(e.transform_model_to_display(5), 1);
+    assert_eq!(e.transform_model_to_display(13), 9);
+    assert_eq!(e.transform_display_to_model(0), 4);
+    assert_eq!(e.model_index_start(0), 0);
+    assert_eq!(e.model_index_start(1), 5);
+}
+
+#[test]
+fn a_warm_display_map_does_not_change_equality() {
+    let cold = TextEdit::new("one two").with_replacements([(0..3, "1")]);
+    let mut warm = cold.clone();
+    let _ = warm.display_map_plain();
+    assert!(!warm.display_map_plain().is_identity(), "the pill's map is warm");
+    assert_eq!(cold, warm, "the cached map is derived state, not part of the field's value");
+}

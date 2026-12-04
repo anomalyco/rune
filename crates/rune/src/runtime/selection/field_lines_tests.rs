@@ -194,6 +194,47 @@ fn a_wrapping_composition_reads_as_one_line_and_walks_end() {
     assert_eq!(rt.text_line("f", 4).unwrap().start, 4);
 }
 
+/// Builds the field with `text` drawn through `replacements` (pills) or `concealed` ranges and
+/// lays it out, exactly as an app's own field would draw it.
+fn drawn(
+    text: &str,
+    replacements: &[(std::ops::Range<usize>, &str)],
+    concealed: &[std::ops::Range<usize>],
+) -> Runtime<TextEdit> {
+    let mut e = TextEdit::new(text);
+    e.set_replacements(replacements.iter().map(|(r, s)| (r.clone(), *s)));
+    e.set_concealed(concealed.iter().cloned());
+    let mut rt = Runtime::new(e, field, (120.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn replacement_pills_before_the_query_keep_lines_in_model_bytes() {
+    // "one\n" draws as a one-byte pill, so the layout's lines start at display 0 and 5 while the
+    // model's start at 0 and 8.
+    let rt = drawn("one\ntwo\nthree", &[(0..4, "X")], &[]);
+    let first = rt.text_line("f", 0).unwrap();
+    assert_eq!((first.start, first.prev, first.next), (0, None, Some(8)));
+    let last = rt.text_line("f", 8).unwrap();
+    assert_eq!((last.start, last.prev, last.next), (8, Some(0), None));
+    assert_eq!(rt.text_line("f", 13).unwrap().start, 8);
+    // A byte inside the pill reads as the pill's own line.
+    assert_eq!(rt.text_line("f", 2).unwrap().start, 0);
+    assert_eq!(walk_both_ways(&rt), [0, 8]);
+}
+
+#[test]
+fn concealed_leading_lines_keep_lines_in_model_bytes() {
+    // "one\n" is hidden: the drawn text is "two\nthree", whose lines start at model 0 and 8.
+    let rt = drawn("one\ntwo\nthree", &[], &[0..4]);
+    let first = rt.text_line("f", 0).unwrap();
+    assert_eq!((first.start, first.prev, first.next), (0, None, Some(8)));
+    assert_eq!(rt.text_line("f", 4).unwrap().start, 0);
+    assert_eq!(rt.text_line("f", 9).unwrap().start, 8);
+    assert_eq!(walk_both_ways(&rt), [0, 8]);
+}
+
 #[test]
 fn tight_line_height_stacks_lines_without_overlap_or_negative_top() {
     fn tight(e: &TextEdit, _: &mut Cx<TextEdit>) -> El {

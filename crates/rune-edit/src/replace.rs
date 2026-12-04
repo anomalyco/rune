@@ -15,7 +15,7 @@ pub fn prev_char(s: &str, i: usize) -> usize {
 /// a decomposed syllable), so a typist fixes the last thing they typed without retyping the
 /// cluster; but a CR LF and an emoji sequence (a variation selector, a skin tone, a keycap, a
 /// flag's pair, a tag sequence, a ZWJ sequence of emoji) go whole.
-pub(crate) fn prev_backspace(s: &str, i: usize) -> usize {
+pub fn prev_backspace(s: &str, i: usize) -> usize {
     let start = prev_char(s, i);
     let cluster = &s[start..i];
     let emoji = cluster.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))

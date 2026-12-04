@@ -99,6 +99,13 @@ impl CubicBezier {
         (y, self.slope_at(t))
     }
 
+    /// Eased progress `y` at `x`, without the slope [`eval_with_slope`](Self::eval_with_slope)
+    /// also returns.
+    #[inline]
+    pub fn eval(&self, x: f32) -> f32 {
+        self.eval_with_slope(x).0
+    }
+
     fn slope_at(&self, t: f32) -> f32 {
         let (ax, bx, cx) = Self::coefficients(self.x1, self.x2);
         let (ay, by, cy) = Self::coefficients(self.y1, self.y2);
@@ -210,6 +217,22 @@ mod tests {
             let t = b.solve_t(x);
             let back = ((ax * t + bx) * t + cx) * t;
             assert!((back - x).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn eval_is_the_slope_free_half_of_eval_with_slope() {
+        for b in [CubicBezier::new(0.2, 0.8, 0.2, 1.0), CubicBezier::new(0.34, 1.45, 0.64, 1.0)] {
+            for i in 0..=100 {
+                let x = i as f32 / 100.0;
+                assert_eq!(b.eval(x), b.eval_with_slope(x).0);
+            }
+        }
+        // A control polygon on the diagonal eases linearly, as SVG's spline key times expect.
+        let linear = CubicBezier::new(0.25, 0.25, 0.75, 0.75);
+        for i in 0..=10 {
+            let x = i as f32 / 10.0;
+            assert!((linear.eval(x) - x).abs() < 1e-6, "x = {x}");
         }
     }
 

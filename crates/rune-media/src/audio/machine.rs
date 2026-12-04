@@ -100,6 +100,10 @@ pub(crate) enum Event {
     DeviceFlushed,
     /// Worker queried `latency` and flushed the device for `PendingDevice::PauseRewind`.
     PauseFlushed { latency: u64 },
+    /// Worker wrote `frames` to the device while a pause's rewind was pending or just armed (the
+    /// write began before the pause landed): the rewind's `total_written` grows and nothing is
+    /// heard yet.
+    WroteWhilePaused { frames: u64 },
     /// Worker wrote `frames` to the device and observed `latency` buffered device frames.
     Wrote { frames: u64, latency: u64, now: Instant },
     /// Worker sampled device latency while `Playing` with an empty app ring.
@@ -292,44 +296,9 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
         },
 
         Event::Pause { now } => match *phase {
-            Phase::Playing {
-                written,
-                segment_base,
-                pending,
-                ..
-            } => {
-                let snapped = phase.heard_at(now, sample_rate);
-                let next_pending = pause_pending(pending, segment_base, written, snapped);
-                *phase = Phase::Paused {
-                    heard: snapped,
-                    resume_draining: false,
-                    pending: next_pending,
-                };
-                if next_pending.is_some() {
-                    Effects::one(Effect::WakeWorker)
-                } else {
-                    Effects::none()
-                }
-            }
-            Phase::Draining {
-                written,
-                segment_base,
-                pending,
-                ..
-            } => {
-                let snapped = phase.heard_at(now, sample_rate);
-                let next_pending = pause_pending(pending, segment_base, written, snapped);
-                *phase = Phase::Paused {
-                    heard: snapped,
-                    resume_draining: true,
-                    pending: next_pending,
-                };
-                if next_pending.is_some() {
-                    Effects::one(Effect::WakeWorker)
-                } else {
-                    Effects::none()
-                }
-            }
+            Phase::Playing { .. } => pause_to(phase, now, sample_rate, false),
+            // Paused mid-drain resumes draining when played again.
+            Phase::Draining { .. } => pause_to(phase, now, sample_rate, true),
             Phase::Paused { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => Effects::none(),
         },
 
@@ -438,62 +407,24 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             Effects::none()
         }
 
-        Event::PauseFlushed { latency } => match phase {
-            Phase::Paused { heard, pending, .. } => {
-                if let Some(PendingDevice::PauseRewind { total_written, heard_floor }) = *pending {
-                    let final_heard = total_written
-                        .saturating_sub(latency)
-                        .max(heard_floor)
-                        .max(*heard)
-                        .min(total_written);
-                    let unheard = total_written.saturating_sub(final_heard);
-                    *heard = final_heard;
-                    *pending = None;
-                    if unheard > 0 {
-                        Effects::one(Effect::RewindTail(unheard))
-                    } else {
-                        Effects::none()
-                    }
-                } else {
-                    Effects::none()
-                }
+        Event::WroteWhilePaused { frames } => match phase {
+            Phase::Paused { heard, pending, .. } if pending.is_none() && frames > 0 => {
+                *pending = Some(PendingDevice::PauseRewind {
+                    total_written: heard.saturating_add(frames),
+                    heard_floor: *heard,
+                });
+                Effects::none()
             }
-            Phase::Playing {
-                heard,
-                segment_base,
-                anchor_heard,
-                pending,
-                ..
+            Phase::Paused { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. }
+            | Phase::Playing { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. }
+            | Phase::Draining { pending: Some(PendingDevice::PauseRewind { total_written, .. }), .. } => {
+                *total_written = total_written.saturating_add(frames);
+                Effects::none()
             }
-            | Phase::Draining {
-                heard,
-                segment_base,
-                anchor_heard,
-                pending,
-                ..
-            } => {
-                if let Some(PendingDevice::PauseRewind { total_written, heard_floor }) = *pending {
-                    let final_heard = total_written
-                        .saturating_sub(latency)
-                        .max(heard_floor)
-                        .max(*heard)
-                        .min(total_written);
-                    let unheard = total_written.saturating_sub(final_heard);
-                    *heard = final_heard;
-                    *segment_base = final_heard;
-                    *anchor_heard = final_heard;
-                    *pending = None;
-                    if unheard > 0 {
-                        Effects::one(Effect::RewindTail(unheard))
-                    } else {
-                        Effects::none()
-                    }
-                } else {
-                    Effects::none()
-                }
-            }
-            Phase::Ended { .. } | Phase::DeviceLost { .. } => Effects::none(),
+            _ => Effects::none(),
         },
+
+        Event::PauseFlushed { latency } => finish_pause_rewind(phase, latency),
 
         Event::Wrote { frames, latency, now } => match phase {
             Phase::Playing {
@@ -703,6 +634,67 @@ fn pause_pending(
     } else {
         existing
     }
+}
+
+/// Parks `phase` in [`Phase::Paused`] at `now`, arming the device rewind the pause needs; a phase
+/// that was draining (`resume_draining`) drains on again when played. Shared by `Playing` and
+/// `Draining` so both pause paths settle heard frames and the rewind the same way.
+fn pause_to(phase: &mut Phase, now: Instant, sample_rate: u32, resume_draining: bool) -> Effects<Effect> {
+    let snapped = phase.heard_at(now, sample_rate);
+    let pending = match *phase {
+        Phase::Playing { written, segment_base, pending, .. }
+        | Phase::Draining { written, segment_base, pending, .. } => {
+            pause_pending(pending, segment_base, written, snapped)
+        }
+        Phase::Paused { .. } | Phase::Ended { .. } | Phase::DeviceLost { .. } => return Effects::none(),
+    };
+    *phase = Phase::Paused { heard: snapped, resume_draining, pending };
+    if pending.is_some() { Effects::one(Effect::WakeWorker) } else { Effects::none() }
+}
+
+/// Settles a pause's rewind once the device answered with `latency` buffered frames: heard frames
+/// become `total_written - latency` (never below what was already reported heard), and the
+/// unheard tail goes back ahead of the unread ring. A phase that left `Paused` before the answer
+/// arrived keeps its segment anchored at the new heard count.
+fn finish_pause_rewind(phase: &mut Phase, latency: u64) -> Effects<Effect> {
+    match phase {
+        Phase::Paused { heard, pending, .. } => {
+            let Some(PendingDevice::PauseRewind { total_written, heard_floor }) = *pending else {
+                return Effects::none();
+            };
+            let final_heard = total_written
+                .saturating_sub(latency)
+                .max(heard_floor)
+                .max(*heard)
+                .min(total_written);
+            *heard = final_heard;
+            *pending = None;
+            rewind_unheard(total_written, final_heard)
+        }
+        Phase::Playing { heard, segment_base, anchor_heard, pending, .. }
+        | Phase::Draining { heard, segment_base, anchor_heard, pending, .. } => {
+            let Some(PendingDevice::PauseRewind { total_written, heard_floor }) = *pending else {
+                return Effects::none();
+            };
+            let final_heard = total_written
+                .saturating_sub(latency)
+                .max(heard_floor)
+                .max(*heard)
+                .min(total_written);
+            *heard = final_heard;
+            *segment_base = final_heard;
+            *anchor_heard = final_heard;
+            *pending = None;
+            rewind_unheard(total_written, final_heard)
+        }
+        Phase::Ended { .. } | Phase::DeviceLost { .. } => Effects::none(),
+    }
+}
+
+/// The tail the device never played goes back ahead of the unread ring.
+fn rewind_unheard(total_written: u64, final_heard: u64) -> Effects<Effect> {
+    let unheard = total_written.saturating_sub(final_heard);
+    if unheard > 0 { Effects::one(Effect::RewindTail(unheard)) } else { Effects::none() }
 }
 
 /// Converts a frame count at `sample_rate` Hz into an exact `Duration` using integer math.

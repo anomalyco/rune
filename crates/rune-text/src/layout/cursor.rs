@@ -448,19 +448,31 @@ pub fn line_edge_with_affinity(
     }
 }
 
+/// The caret a hit at `x` on line `idx` puts down, at that line's vertical middle: where a run of
+/// Up and Down lands.
+pub(crate) fn hit_line_middle(layout: &Layout<Ink>, idx: usize, x: f32) -> Option<parley::editing::Cursor> {
+    let m = *layout.get(idx)?.metrics();
+    Some(cursor_from_point(layout, x, (m.block_min_coord + m.block_max_coord) * 0.5))
+}
+
+/// The column a vertical step keeps: `goal`'s x when the run already has one, else the caret's
+/// own, and the caret's line middle.
+fn caret_column(layout: &Layout<Ink>, byte: usize, side: parley::layout::Affinity, goal: Option<f32>) -> (f32, f32) {
+    let cur = parley::editing::Cursor::from_byte_index(layout, byte, side);
+    let bb = cursor_geometry(&cur, layout, 0.0);
+    (goal.unwrap_or(bb.x0 as f32), ((bb.y0 + bb.y1) * 0.5) as f32)
+}
+
 /// Byte index on the previous (`!down`) or next (`down`) visual line at `goal`'s x (the column
 /// a run of Up and Down keeps), else `byte`'s, and that x; the start on the first line moving
 /// up, `None` on the last moving down.
 #[doc(hidden)]
 pub fn move_line(layout: &Layout<Ink>, byte: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
-    use parley::{editing::Cursor, layout::Affinity};
+    use parley::layout::Affinity;
     if layout.is_empty() {
         return None;
     }
-    let cur = Cursor::from_byte_index(layout, byte, Affinity::Downstream);
-    let bb = cursor_geometry(&cur, layout, 0.0);
-    let x = goal.unwrap_or(bb.x0 as f32);
-    let y = ((bb.y0 + bb.y1) * 0.5) as f32;
+    let (x, y) = caret_column(layout, byte, Affinity::Downstream, goal);
     let limit = layout.len() - 1;
     let idx = line_for_offset(layout, y).map_or(limit, |(ix, _)| ix);
     if !down && idx == 0 {
@@ -469,9 +481,7 @@ pub fn move_line(layout: &Layout<Ink>, byte: usize, down: bool, goal: Option<f32
     if down && idx >= limit {
         return None;
     }
-    let line = layout.get(if down { idx + 1 } else { idx - 1 })?;
-    let m = line.metrics();
-    Some((cursor_from_point(layout, x, (m.block_min_coord + m.block_max_coord) * 0.5).index(), x))
+    Some((hit_line_middle(layout, if down { idx + 1 } else { idx - 1 }, x)?.index(), x))
 }
 
 /// Like [`move_line`], but respects `side` affinity on wrapped lines and returns `None` at both
@@ -485,21 +495,15 @@ pub fn move_line_strict(
     down: bool,
     goal: Option<f32>,
 ) -> Option<(usize, parley::layout::Affinity, f32)> {
-    use parley::editing::Cursor;
     if layout.is_empty() {
         return None;
     }
-    let cur = Cursor::from_byte_index(layout, byte, side);
-    let bb = cursor_geometry(&cur, layout, 0.0);
-    let x = goal.unwrap_or(bb.x0 as f32);
+    let (x, _) = caret_column(layout, byte, side, goal);
     let (idx, _) = line_for_cursor(layout, byte, side)?;
     if (!down && idx == 0) || (down && idx + 1 >= layout.len()) {
         return None;
     }
-    let target_idx = if down { idx + 1 } else { idx - 1 };
-    let line = layout.get(target_idx)?;
-    let m = line.metrics();
-    let hit = cursor_from_point(layout, x, (m.block_min_coord + m.block_max_coord) * 0.5);
+    let hit = hit_line_middle(layout, if down { idx + 1 } else { idx - 1 }, x)?;
     Some((hit.index(), hit.affinity(), x))
 }
 

@@ -1,4 +1,4 @@
-use super::{normalize_tags, parse_wide_multi_sz, posix_languages};
+use super::{normalize, parse_wide_multi_sz, posix_languages};
 
 fn encode_multi_sz(entries: &[&str]) -> Vec<u16> {
     let mut buf = Vec::new();
@@ -62,9 +62,9 @@ fn parse_wide_multi_sz_handles_empty_leading_nul_and_unterminated_buffers() {
 }
 
 #[test]
-fn normalize_tags_trims_and_deduplicates_preserving_order() {
+fn normalize_trims_and_deduplicates_preserving_order() {
     assert_eq!(
-        normalize_tags(["  zh-CN ", "", "en-US", "zh-CN", "   ", "it-IT"]),
+        normalize(["  zh-CN ", "", "en-US", "zh-CN", "   ", "it-IT"]),
         vec!["zh-CN", "en-US", "it-IT"],
     );
 }

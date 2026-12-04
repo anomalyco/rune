@@ -10,6 +10,8 @@ pub mod dirs;
 pub mod env;
 pub mod gradient;
 pub mod growth;
+#[doc(hidden)]
+pub mod languages;
 pub mod latest;
 pub mod live;
 pub mod machine;

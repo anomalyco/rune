@@ -11,12 +11,12 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cargo run -q -p rune --example coretext_compare -- export "$tmp"
+cargo run -q -p rune --features text-compare --example coretext_compare -- export "$tmp"
 for set in inter sf mono; do
   [[ -d "$tmp/$set" ]] || continue
   for scale in 1 2; do
     swift scripts/coretext-reference.swift "$tmp/$set/cases-${scale}x.json" "$tmp/$set" >/dev/null
   done
 done
-cargo run -q -p rune --example coretext_compare -- pack "$tmp"
+cargo run -q -p rune --features text-compare --example coretext_compare -- pack "$tmp"
 du -ch crates/rune/tests/coretext/*.png | tail -1

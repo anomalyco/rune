@@ -11,7 +11,7 @@ use crate::TextSystem;
 
 use super::super::blobs;
 use super::super::worker::OnDemandWorker;
-use super::{FallbackResult, SlotLoadState};
+use super::{FallbackResult, FallbackSlot, SlotLoadState};
 
 static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -135,13 +135,17 @@ fn empty_non_deferred_async_result_does_not_trigger_spurious_relayout() {
 #[test]
 fn slot_load_state_deduplicates_pending_dispatches() {
     let mut state = super::AsyncFallbacks::default();
-    assert_eq!(state.math, SlotLoadState::Idle);
-    assert!(state.mark_math_pending());
-    assert!(state.math_pending());
-    assert!(!state.mark_math_pending(), "second pending mark while in-flight must be ignored");
-    state.mark_math_loaded();
-    assert!(!state.math_pending());
-    assert!(!state.mark_math_pending(), "loaded slot must not re-enter pending");
+    assert_eq!(state.slots, [SlotLoadState::Idle; FallbackSlot::COUNT]);
+    assert!(!state.is_pending(FallbackSlot::Math));
+    assert!(state.mark_pending(FallbackSlot::Math));
+    assert!(state.is_pending(FallbackSlot::Math));
+    assert!(!state.mark_pending(FallbackSlot::Math), "second pending mark while in-flight must be ignored");
+    assert!(state.mark_loaded(FallbackSlot::Math), "the load was in flight");
+    assert!(!state.is_pending(FallbackSlot::Math));
+    assert!(!state.mark_pending(FallbackSlot::Math), "loaded slot must not re-enter pending");
+    // One slot's state never speaks for another's.
+    assert!(state.mark_pending(FallbackSlot::MonoScripts));
+    assert_eq!(state.slots[FallbackSlot::Math.index()], SlotLoadState::Loaded);
 }
 
 #[test]

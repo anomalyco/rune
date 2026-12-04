@@ -183,44 +183,22 @@ impl TextEdit {
                         let next_blk = if blk == Block::Rule { Block::Paragraph } else { blk };
                         self.insert_newline(next_blk, false);
                     } else {
+                        let empty = a == b && line_range.is_empty();
                         match blk {
-                            Block::Code => {
-                                // Return on a blank last line leaves the block, as on an empty
-                                // list item; anywhere else it inserts a newline.
-                                if a == b && line_range.is_empty() && self.blocks.get(line_idx + 1) != Some(&Block::Code) {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Code, false);
-                                }
-                            }
-                            Block::Bullet(_) | Block::Numbered(_) => {
-                                // Return in an empty list item ends the list; otherwise continues it.
-                                if a == b && line_range.is_empty() {
+                            Block::Code | Block::Bullet(_) | Block::Numbered(_) | Block::Quote => {
+                                let next_is_code = self.blocks.get(line_idx + 1) == Some(&Block::Code);
+                                if empty && !continues_on_empty_line(blk, next_is_code) {
                                     self.set_block(Block::Paragraph);
                                 } else {
                                     self.insert_newline(blk, false);
                                 }
                             }
-                            Block::Quote => {
-                                if a == b && line_range.is_empty() {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Quote, false);
-                                }
-                            }
-                            Block::Heading(_) => {
-                                if a == b && line_range.is_empty() {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Paragraph, false);
-                                }
-                            }
-                            Block::Rule => {
-                                self.insert_newline(Block::Paragraph, false);
-                            }
-                            Block::Paragraph => {
-                                out.submit = true;
-                            }
+                            // A heading's Return starts a paragraph whether or not it is empty;
+                            // an empty one leaves the heading.
+                            Block::Heading(_) if empty => self.set_block(Block::Paragraph),
+                            Block::Heading(_) => self.insert_newline(Block::Paragraph, false),
+                            Block::Rule => self.insert_newline(Block::Paragraph, false),
+                            Block::Paragraph => out.submit = true,
                         }
                     }
                 }
@@ -724,6 +702,15 @@ impl TextEdit {
         self.record_change_with_shifts(before, EditKind::Other, &shifts);
         EditOutcome::default()
     }
+}
+
+/// Whether Return on a block's empty line continues the block rather than ending it.
+///
+/// A list item, quote and code line all end their block there (the empty line becomes a
+/// paragraph, so Return twice ends a list). A code run alone keeps going, and only while its next
+/// line is code too, so the blank line that ends a code block leaves it.
+fn continues_on_empty_line(block: Block, next_is_code: bool) -> bool {
+    matches!(block, Block::Code) && next_is_code
 }
 
 #[cfg(test)]

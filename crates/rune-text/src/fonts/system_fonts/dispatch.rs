@@ -12,7 +12,7 @@ use parley::fontique::Attributes;
 use crate::TextSystem;
 use crate::fonts::fallback;
 
-use super::async_load::PreloadedFont;
+use super::async_load::{FallbackSlot, PreloadedFont};
 #[cfg(not(target_arch = "wasm32"))]
 use super::async_load::FallbackJob;
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
@@ -129,7 +129,7 @@ impl TextSystem {
                 let present = present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MONO_SCRIPT_FAMILIES);
                 changed |= !present.is_empty();
                 self.mono_scripts = Some(present);
-                self.fallbacks.async_load.mark_mono_scripts_loaded();
+                self.fallbacks.async_load.mark_loaded(FallbackSlot::MonoScripts);
             }
             if changed || self.font_files.len() > files_before {
                 self.drop_shaped_if_unresolved();
@@ -139,7 +139,7 @@ impl TextSystem {
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
             self.has_unresolved_fallback = true;
-            let also_mono_scripts = needs_mono && self.fallbacks.async_load.mark_mono_scripts_pending();
+            let also_mono_scripts = needs_mono && self.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts);
             self.fallbacks.async_load.enqueue(FallbackJob::Script {
                 index,
                 sample: ch,
@@ -169,7 +169,7 @@ impl TextSystem {
             );
             changed |= !present.is_empty();
             self.mono_scripts = Some(present);
-            self.fallbacks.async_load.mark_mono_scripts_loaded();
+            self.fallbacks.async_load.mark_loaded(FallbackSlot::MonoScripts);
         }
         if changed || self.font_files.len() > files_before {
             self.drop_shaped_if_unresolved();
@@ -290,7 +290,7 @@ impl TextSystem {
         if self.fallbacks.symbols {
             return true;
         }
-        if self.fallbacks.async_load.symbols_pending() {
+        if self.fallbacks.async_load.is_pending(FallbackSlot::Symbols) {
             self.has_unresolved_fallback = true;
             if emoji_wanted {
                 self.fallbacks.async_load.emoji_wanted_with_symbols = true;
@@ -317,7 +317,7 @@ impl TextSystem {
             let sym_before = self.symbol_families.len();
             let emoji_before = self.emoji;
             self.fallbacks.symbols = true;
-            self.fallbacks.async_load.mark_symbols_loaded();
+            self.fallbacks.async_load.mark_loaded(FallbackSlot::Symbols);
             load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
             #[cfg(target_vendor = "apple")]
             for name in present_families(&mut self.font_cx.collection, &self.family_aliases, SYMBOL_FAMILIES) {
@@ -345,7 +345,10 @@ impl TextSystem {
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
             self.has_unresolved_fallback = true;
-            if self.fallbacks.async_load.mark_symbols_pending(emoji_wanted) {
+            if emoji_wanted {
+                self.fallbacks.async_load.emoji_wanted_with_symbols = true;
+            }
+            if self.fallbacks.async_load.mark_pending(FallbackSlot::Symbols) {
                 self.fallbacks.async_load.enqueue(FallbackJob::Symbols {
                     #[cfg(target_vendor = "apple")]
                     skip_slot_prefix: self.fallbacks.slot_fallback,
@@ -357,7 +360,7 @@ impl TextSystem {
         let sym_before = self.symbol_families.len();
         let emoji_before = self.emoji;
         self.load_symbol_families();
-        self.fallbacks.async_load.mark_symbols_loaded();
+        self.fallbacks.async_load.mark_loaded(FallbackSlot::Symbols);
         if self.font_files.len() > files_before
             || self.symbol_families.len() > sym_before
             || self.emoji != emoji_before
@@ -378,7 +381,7 @@ impl TextSystem {
         }
         #[cfg(any(windows, target_vendor = "apple"))]
         {
-            if self.fallbacks.async_load.emoji_pending() {
+            if self.fallbacks.async_load.is_pending(FallbackSlot::Emoji) {
                 self.has_unresolved_fallback = true;
                 return false;
             }
@@ -391,7 +394,7 @@ impl TextSystem {
                 let sym_before = self.symbol_families.len();
                 let emoji_before = self.emoji;
                 self.fallbacks.asked.insert('\u{FE0F}');
-                self.fallbacks.async_load.mark_emoji_loaded();
+                self.fallbacks.async_load.mark_loaded(FallbackSlot::Emoji);
                 #[cfg(target_vendor = "apple")]
                 {
                     load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
@@ -411,7 +414,7 @@ impl TextSystem {
             }
             if self.fallbacks.async_load.is_enabled() {
                 self.has_unresolved_fallback = true;
-                if self.fallbacks.async_load.mark_emoji_pending() {
+                if self.fallbacks.async_load.mark_pending(FallbackSlot::Emoji) {
                     self.fallbacks.async_load.enqueue(FallbackJob::Emoji);
                 }
                 return false;
@@ -424,7 +427,7 @@ impl TextSystem {
             self.add_symbol_files(super::direct_write::family_files(SYMBOL_FAMILIES));
             #[cfg(target_vendor = "apple")]
             self.load_emoji_family();
-            self.fallbacks.async_load.mark_emoji_loaded();
+            self.fallbacks.async_load.mark_loaded(FallbackSlot::Emoji);
             if self.font_files.len() > files_before
                 || self.symbol_families.len() > sym_before
                 || self.emoji != emoji_before
@@ -439,7 +442,7 @@ impl TextSystem {
         if self.math.is_some() {
             return true;
         }
-        if self.fallbacks.async_load.math_pending() {
+        if self.fallbacks.async_load.is_pending(FallbackSlot::Math) {
             self.has_unresolved_fallback = true;
             return false;
         }
@@ -449,7 +452,7 @@ impl TextSystem {
             let present = present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MATH_FAMILIES);
             let changed = !present.is_empty() || self.font_files.len() > files_before;
             self.math = Some(present);
-            self.fallbacks.async_load.mark_math_loaded();
+            self.fallbacks.async_load.mark_loaded(FallbackSlot::Math);
             if changed {
                 self.drop_shaped_if_unresolved();
             }
@@ -458,7 +461,7 @@ impl TextSystem {
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
             self.has_unresolved_fallback = true;
-            if self.fallbacks.async_load.mark_math_pending() {
+            if self.fallbacks.async_load.mark_pending(FallbackSlot::Math) {
                 self.fallbacks.async_load.enqueue(FallbackJob::Math);
             }
             return false;
@@ -472,7 +475,7 @@ impl TextSystem {
         );
         let changed = !present.is_empty() || self.font_files.len() > files_before;
         self.math = Some(present);
-        self.fallbacks.async_load.mark_math_loaded();
+        self.fallbacks.async_load.mark_loaded(FallbackSlot::Math);
         if changed {
             self.drop_shaped_if_unresolved();
         }
@@ -656,7 +659,7 @@ impl TextSystem {
             names.retain(|name| self.family_aliases.resolve_id(&mut self.font_cx.collection, name).is_some());
             let changed = !names.is_empty() || self.font_files.len() > files_before;
             self.system_mono = Some(names);
-            self.fallbacks.async_load.mark_system_mono_loaded();
+            self.fallbacks.async_load.mark_loaded(FallbackSlot::SystemMono);
             if changed {
                 self.drop_shaped_if_unresolved();
             }
@@ -665,7 +668,7 @@ impl TextSystem {
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
             self.has_unresolved_fallback = true;
-            if self.fallbacks.async_load.mark_system_mono_pending() {
+            if self.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono) {
                 self.fallbacks.async_load.enqueue(FallbackJob::SystemMono);
             }
             return &[];
@@ -675,7 +678,7 @@ impl TextSystem {
         let names = super::load_system_mono(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files);
         let changed = !names.is_empty() || self.font_files.len() > files_before;
         self.system_mono = Some(names);
-        self.fallbacks.async_load.mark_system_mono_loaded();
+        self.fallbacks.async_load.mark_loaded(FallbackSlot::SystemMono);
         if changed {
             self.drop_shaped_if_unresolved();
         }

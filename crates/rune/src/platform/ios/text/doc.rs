@@ -9,8 +9,6 @@
 
 use std::ops::Range;
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use crate::edit::{Ime, ImeText};
 use crate::runtime::KeyboardEdit;
 use crate::{Key, KeyEvent};
@@ -47,77 +45,16 @@ pub(crate) struct TextDoc {
     secure_nonempty: bool,
 }
 
-/// Counts UTF-16 code units in `s`.
-#[inline]
-pub(crate) fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
+// The same UTF-16 <-> UTF-8 conversions the Windows and Android bridges use
+// (`platform::text_offsets`), re-exported so this module's tests keep their names.
+pub(crate) use crate::platform::text_offsets::{
+    byte_to_utf16, clamp_char_boundary, utf16_len, utf16_to_byte_ceil, utf16_to_byte_floor,
+};
 
-/// Converts a UTF-8 byte offset in `s` (clamped and floored to a char boundary) into its
-/// UTF-16 code-unit offset.
-pub(crate) fn byte_to_utf16(s: &str, byte: usize) -> usize {
-    let b = clamp_char_boundary(s, byte);
-    s[..b].encode_utf16().count()
-}
-
-/// Converts a UTF-16 code-unit offset in `s` into a UTF-8 byte offset, rounding DOWN to the
-/// start of any supplementary character whose surrogate pair would be split.
-pub(crate) fn utf16_to_byte_floor(s: &str, utf16: usize) -> usize {
-    let mut acc = 0usize;
-    for (idx, ch) in s.char_indices() {
-        let len16 = ch.len_utf16();
-        if acc + len16 > utf16 {
-            return idx;
-        }
-        acc += len16;
-    }
-    s.len()
-}
-
-/// Converts a UTF-16 code-unit offset in `s` into a UTF-8 byte offset, rounding UP to the
-/// end of any supplementary character whose surrogate pair would be split.
-pub(crate) fn utf16_to_byte_ceil(s: &str, utf16: usize) -> usize {
-    let mut acc = 0usize;
-    for (idx, ch) in s.char_indices() {
-        if acc >= utf16 {
-            return idx;
-        }
-        acc += ch.len_utf16();
-    }
-    s.len()
-}
-
-#[inline]
-fn clamp_char_boundary(s: &str, byte: usize) -> usize {
-    let mut b = byte.min(s.len());
-    while b > 0 && !s.is_char_boundary(b) {
-        b -= 1;
-    }
-    b
-}
-
-/// Matches `rune_edit`'s backspace unit: CRLF or emoji grapheme clusters go whole; otherwise one
-/// scalar value.
+/// `rune_edit`'s backspace unit (CRLF and emoji clusters go whole, otherwise one scalar
+/// value), on a byte offset first clamped to a character boundary.
 fn prev_backspace_byte(s: &str, byte: usize) -> usize {
-    let i = clamp_char_boundary(s, byte);
-    if i == 0 {
-        return 0;
-    }
-    let start = s[..i]
-        .grapheme_indices(true)
-        .next_back()
-        .map_or(0, |(j, _)| j);
-    let cluster = &s[start..i];
-    let emoji = cluster.chars().any(|c| {
-        matches!(
-            c as u32,
-            0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F
-        )
-    }) || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text::is_pictographic));
-    if cluster == "\r\n" || emoji {
-        return start;
-    }
-    s[..i].char_indices().next_back().map_or(0, |(j, _)| j)
+    crate::edit::prev_backspace(s, clamp_char_boundary(s, byte))
 }
 
 impl TextDoc {

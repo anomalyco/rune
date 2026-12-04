@@ -19,39 +19,16 @@ pub struct TextLine {
     pub next: Option<usize>,
 }
 
-/// Where an IME preedit sits in the drawn text: the model range it replaces and its length.
-fn splice(e: &crate::edit::TextEdit) -> Option<(usize, usize, usize)> {
-    let (p, _) = e.preedit()?;
-    let (a, b) = e.range();
-    Some((a, b, p.len()))
-}
-
-/// Model byte `byte` in the drawn (display) text: a byte the preedit replaces, and the byte it
-/// sits at, land where the preedit starts.
-fn to_display(e: &crate::edit::TextEdit, byte: usize) -> usize {
-    let byte = byte.min(e.text.len());
-    match splice(e) {
-        Some((a, _, _)) if byte <= a => byte,
-        Some((a, b, _)) if byte < b => a,
-        Some((a, b, len)) => byte - (b - a) + len,
-        None => byte,
-    }
-}
-
-/// Drawn (display) byte `byte` in the model text: a byte inside the preedit lands where it starts.
-fn to_model(e: &crate::edit::TextEdit, byte: usize) -> usize {
-    match splice(e) {
-        Some((a, b, len)) if byte >= a + len => (byte - len + (b - a)).min(e.text.len()),
-        Some((a, _, _)) if byte > a => a,
-        _ => byte.min(e.text.len()),
-    }
-}
-
 /// Whether the visual line starting at display byte `start` begins a model line. A line that
-/// starts inside the preedit or just past it continues the one above, so the visual lines a
-/// composition covers read as one line and model line starts strictly increase.
-fn heads(e: &crate::edit::TextEdit, start: usize) -> bool {
-    splice(e).is_none_or(|(a, _, len)| !(a < start && start <= a + len))
+/// starts inside a drawn replacement (a pill, or the IME preedit) continues the one above, so
+/// the visual lines a replacement covers read as one line and model line starts strictly
+/// increase. So does the line that starts right after an insertion (a preedit over a collapsed
+/// caret): its model byte is the same one the insertion began at.
+fn heads(map: &crate::edit::DisplayMap, start: usize) -> bool {
+    !map.spans().iter().any(|span| {
+        (span.display.start < start && start < span.display.end)
+            || (span.model.is_empty() && span.display.start < start && start == span.display.end)
+    })
 }
 
 /// The first display byte of the visual line above (`!down`) or below (`down`) the one
@@ -74,24 +51,27 @@ impl RuntimeCore {
         if n.is_secure() { return None; }
         let (inp, spec, laid) = (n.input.as_deref()?, n.text.as_deref()?, n.text_layout.as_ref()?);
         let e = &inp.edit;
+        // The drawn text's own map: concealed ranges, replacement pills and any IME preedit sit
+        // between the model bytes the caller passes and the visual lines the layout holds.
+        let map = e.display_map_cow();
         let flow = laid.view();
         let s = self.env.scale;
         let len = spec.content.len();
-        let at = spec.content.floor_char_boundary(to_display(e, byte).min(len));
-        let mut start = flow.line_edge(at, false).min(len);
-        while !heads(e, start) && let Some(up) = step(flow, len, start, false) {
+        let d = map.model_to_display(byte.min(e.text.len())).min(len);
+        let mut start = flow.line_edge(spec.content.floor_char_boundary(d), false).min(len);
+        while !heads(&map, start) && let Some(up) = step(flow, len, start, false) {
             start = up;
         }
         let mut last = start;
         let next = loop {
             match step(flow, len, last, true) {
-                Some(b) if heads(e, b) => break Some(b),
+                Some(b) if heads(&map, b) => break Some(b),
                 Some(b) => last = b,
                 None => break None,
             }
         };
         let mut prev = step(flow, len, start, false);
-        while let Some(p) = prev.filter(|&p| !heads(e, p)) {
+        while let Some(p) = prev.filter(|&p| !heads(&map, p)) {
             prev = step(flow, len, p, false);
         }
         let [x, y] = self.field_text_origin(&self.tree.nodes, i, inp, spec, laid);
@@ -100,15 +80,17 @@ impl RuntimeCore {
         let (bot_y0, bot_y1) = flow.line_bounds(last, parley::Affinity::Downstream);
         let y0 = top_y0 / s;
         let y1 = if bot_y1 > bot_y0 { bot_y1 / s } else { bot_y0 / s + line_px };
+        // Line starts take a display boundary's leading model byte, so a concealed range at the
+        // line's start reports the line's own first byte and not the bytes it hides.
+        let model = |d: usize| map.display_to_model_start(d).min(e.text.len());
         Some(TextLine {
             rect: [x, y + y0, text_width(flow.full_width()) / s, (y1 - y0).max(0.0)],
-            start: to_model(e, start),
-            prev: prev.map(|b| to_model(e, b)),
-            next: next.map(|b| to_model(e, b)),
+            start: model(start),
+            prev: prev.map(|d| model(d)),
+            next: next.map(|d| model(d)),
         })
     }
 }
-
 
 /// One laid-out visual run of the currently focused non-secure `text_input`, with per-character
 /// boxes in window points (after scroll and zoom). Used by iOS `UITextInput` geometry queries

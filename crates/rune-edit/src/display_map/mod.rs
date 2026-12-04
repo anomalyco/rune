@@ -47,6 +47,56 @@ pub struct DisplayMap {
     preedit_span: Option<usize>,
 }
 
+/// A [`DisplayMap`] built on first use and dropped whenever the field's text transforms
+/// change.
+///
+/// A frame asks for the map once per caret geometry, hit test and selection box, and building
+/// one allocates its spans; the cache makes the first query after an edit pay for them and the
+/// rest read. `OnceLock` keeps `TextEdit` `Sync` where a plain cell would not, and `PartialEq`
+/// answers for the field's own state: two edits that draw the same are equal whatever either
+/// cached.
+///
+/// The map sits behind an `Arc` so `TextEdit::clone` (which `text_input` does every frame)
+/// bumps a refcount instead of copying the spans.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlainMapCache(std::sync::OnceLock<std::sync::Arc<DisplayMap>>);
+
+impl PlainMapCache {
+    /// The cached map, if one was built since the last change.
+    #[inline]
+    pub(crate) fn get(&self) -> Option<&DisplayMap> {
+        self.0.get().map(|map| &**map)
+    }
+
+    /// The cached map, building it with `build` when the last transform change dropped it.
+    #[inline]
+    pub(crate) fn get_or_build(&self, build: impl FnOnce() -> DisplayMap) -> &DisplayMap {
+        &**self.0.get_or_init(|| std::sync::Arc::new(build()))
+    }
+
+    /// Drops the cached map. Every text change and every change to `concealed` or
+    /// `replacements` calls this.
+    #[inline]
+    pub(crate) fn forget(&mut self) {
+        self.0 = std::sync::OnceLock::new();
+    }
+
+    /// Drops the cached map when it describes a different text length than `model_len`, which
+    /// happens when an app assigns `TextEdit::text` directly and leaves the transforms valid.
+    #[inline]
+    pub(crate) fn forget_if_stale(&mut self, model_len: usize) {
+        if self.get().is_some_and(|map| map.model_len() != model_len) {
+            self.forget();
+        }
+    }
+}
+
+impl PartialEq for PlainMapCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 impl DisplayMap {
     /// Zero-allocation identity map for text of length `len`.
     pub const fn identity(len: usize) -> Self {

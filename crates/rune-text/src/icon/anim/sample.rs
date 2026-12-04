@@ -1,4 +1,4 @@
-//! Keyframe track sampling, cubic-bezier spline solving, and `KeyVal` interpolation.
+//! Keyframe track sampling and `KeyVal` interpolation.
 
 use zeno::Transform;
 
@@ -111,7 +111,7 @@ impl Track {
         let frac = match self.calc_mode {
             CalcMode::Spline => {
                 let s = self.key_splines[seg];
-                cubic_bezier(s[0], s[1], s[2], s[3], raw)
+                rune_motion::CubicBezier::new(s[0], s[1], s[2], s[3]).eval(raw)
             }
             CalcMode::Linear | CalcMode::Paced => raw,
             CalcMode::Discrete => 0.0,
@@ -144,7 +144,7 @@ impl Track {
         let frac = match self.calc_mode {
             CalcMode::Spline => {
                 let s = self.key_splines[seg];
-                cubic_bezier(s[0], s[1], s[2], s[3], raw)
+                rune_motion::CubicBezier::new(s[0], s[1], s[2], s[3]).eval(raw)
             }
             CalcMode::Linear | CalcMode::Paced => raw,
             CalcMode::Discrete => 0.0,
@@ -207,44 +207,6 @@ fn lerp_key_val(a: KeyVal, b: KeyVal, frac: f32) -> KeyVal {
         *slot = if out.is_finite() { out } else { b.v[i] };
     }
     KeyVal { v, len }
-}
-
-fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
-    if (x1 - y1).abs() < 1e-5 && (x2 - y2).abs() < 1e-5 {
-        return x;
-    }
-    let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
-    let sample = |a: f32, b: f32, t: f32| -> f32 {
-        let mt = 1.0 - t;
-        3.0 * mt * mt * t * a + 3.0 * mt * t * t * b + t * t * t
-    };
-    let slope = |a: f32, b: f32, t: f32| -> f32 {
-        let mt = 1.0 - t;
-        3.0 * mt * mt * a + 6.0 * mt * t * (b - a) + 3.0 * t * t * (1.0 - b)
-    };
-    let mut s = x;
-    for _ in 0..8 {
-        let err = sample(x1, x2, s) - x;
-        if err.abs() < 1e-6 {
-            return sample(y1, y2, s);
-        }
-        let d = slope(x1, x2, s);
-        if d.abs() < 1e-6 {
-            break;
-        }
-        s = (s - err / d).clamp(0.0, 1.0);
-    }
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    s = x;
-    for _ in 0..20 {
-        let v = sample(x1, x2, s);
-        if (v - x).abs() < 1e-6 {
-            break;
-        }
-        if v < x { lo = s; } else { hi = s; }
-        s = 0.5 * (lo + hi);
-    }
-    sample(y1, y2, s)
 }
 
 pub(super) fn key_val_to_transform(kind: TransformKind, kv: KeyVal) -> Transform {
