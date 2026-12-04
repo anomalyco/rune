@@ -1,0 +1,1 @@
+- Add `Derived<T>`, an owned cache for data computed from tracked state, with dependency replay on hits and panic-safe recording. Virtual row builders now propagate their tracked reads to enclosing regions, including rows first mounted by scrolling.

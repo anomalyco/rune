@@ -60,7 +60,7 @@ impl RuntimeCore {
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
                 let state = app.states_ref();
-                let mut row = (rows.build)(state, r).key(key.clone());
+                let mut row = rows.build_row(state, r).key(key.clone());
                 if !crate::input::key_diagnostics::clean(&row) {
                     let _ = crate::input::key_diagnostics::repair_at(&mut row, &format!("{list_path}/{key}"));
                 }

@@ -56,6 +56,11 @@ use crate::runtime::HashMap;
 use crate::runtime::layout_read::LayoutRects;
 
 mod built;
+pub(crate) mod deferred;
+#[cfg(test)]
+mod deferred_tests;
+#[cfg(test)]
+mod derived_tests;
 mod reads;
 mod region;
 pub(crate) mod snapshot;
@@ -78,7 +83,7 @@ pub(crate) use reads::read_layout_with;
 pub(crate) use reads::read_selection;
 pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
-use reads::{Read, Seen, dedup_states, note_reads, replay_cx};
+use reads::{Read, Seen, dedup_states, note_reads};
 
 pub use reads::anchor_placement;
 pub use reads::layout;
@@ -485,13 +490,12 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
             } else {
                 report_miss(&key, e.version == version, &e.reads, &s.seen);
                 let hit = e.version == version
-                    && crate::tracked::all_hold(&e.reads.states)
-                    && e.reads.cx.iter().all(|r| s.seen.holds(r));
+                    && e.reads.holds(Some(&s.seen));
                 if hit {
                     e.pass = pass;
                     e.virtual_row = s.virtual_row;
-                    replay_cx(&e.reads.cx, &mut s.replayed);
-                    note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
+                    e.reads.replay_cx(&mut s.replayed);
+                    note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
                     if let Some(parent) = s.nested.last_mut() {
                         parent.push(e.id.clone());
                     }
@@ -531,9 +535,9 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
     // A region's `Tracked` reads join its reads; a memo's closure records none of its own (a
     // region inside it still does, and they reach it as any nested read does).
     let (el, states) = if region {
-        crate::tracked::begin();
+        let scope = crate::tracked::ReadScope::new();
         let el = keyed(build(), key);
-        (el, crate::tracked::end())
+        (el, scope.finish())
     } else {
         let paused = crate::tracked::pause();
         let el = keyed(build(), key);
@@ -547,7 +551,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         let mut reads = s.reads.pop().unwrap_or_default();
         reads.states.extend(states);
         dedup_states(&mut reads.states);
-        note_reads(&mut s.reads, &reads.cx, &reads.states);
+        note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred);
         #[cfg(test)]
         {
             s.cache.builds += 1;
@@ -676,13 +680,12 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         if let Some(e) = s.cache.entries.get_mut(s.cache.id_scratch.as_str())
             && e.pass != pass
             && e.version == version
-            && crate::tracked::all_hold(&e.reads.states)
-            && e.reads.cx.iter().all(|r| s.seen.holds(r))
+            && e.reads.holds(Some(&s.seen))
         {
             e.pass = pass;
             e.virtual_row = s.virtual_row;
-            replay_cx(&e.reads.cx, &mut s.replayed);
-            note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
+            e.reads.replay_cx(&mut s.replayed);
+            note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
             if let Some(parent) = s.nested.last_mut() {
                 parent.push(e.id.clone());
             }
@@ -720,7 +723,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         let nested = s.nested.pop().unwrap_or_default();
         let mut reads = s.reads.pop().unwrap_or_default();
         dedup_states(&mut reads.states);
-        note_reads(&mut s.reads, &reads.cx, &reads.states);
+        note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred);
         #[cfg(test)]
         {
             s.cache.builds += 1;

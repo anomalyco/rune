@@ -95,6 +95,9 @@ impl El {
     /// )
     /// # ;
     /// ```
+    ///
+    /// Tracked values read by the lazy row builder invalidate any enclosing region, even
+    /// though rows build later during layout or a scroll-only remount.
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtual_rows<S: 'static>(
         mut self,
@@ -612,6 +615,7 @@ pub(crate) struct RowSource {
     pub(crate) count: usize,
     pub(crate) key: Box<KeyFn>,
     pub(crate) build: Box<BuildFn>,
+    deps: Option<crate::memo::deferred::Deferred>,
 }
 
 fn key_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>>(f: F) -> F {
@@ -623,6 +627,23 @@ fn state<S: 'static>(s: crate::states::StatesRef<'_>) -> &S {
 }
 
 impl RowSource {
+    /// A full mounted window replaces the previous reads. Reuse the list's existing recorder,
+    /// rather than opening a second recording scope and allocating for every visible row.
+    pub(crate) fn record<R>(&self, build: impl FnOnce() -> R) -> (R, crate::memo::Reads) {
+        let (out, reads) = crate::memo::recording(build);
+        if let Some(deps) = &self.deps { deps.replace(&reads); }
+        (out, reads)
+    }
+
+    /// A scroll-only remount or selection builds just one row. Keep earlier rows' reads too,
+    /// since their mounted elements still depend on them.
+    pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
+        let Some(deps) = &self.deps else { return (self.build)(state, index) };
+        let (el, reads) = crate::memo::recording(|| (self.build)(state, index));
+        deps.extend(reads);
+        el
+    }
+
     pub(crate) fn new<S: 'static>(
         count: usize,
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
@@ -637,6 +658,7 @@ impl RowSource {
             count,
             key: Box::new(key_fn(move |s, i| key(state::<S>(s), i))),
             build: Box::new(move |s, i| build(state::<S>(s), i)),
+            deps: crate::memo::deferred::Deferred::capture(),
         }
     }
 }

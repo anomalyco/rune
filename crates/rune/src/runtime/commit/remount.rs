@@ -31,7 +31,7 @@ fn build_indexed_row(
     key_warnings: &mut Option<Vec<String>>,
 ) -> El {
     let tag = crate::memo::virtual_row_tag(path, key);
-    let mut row = crate::memo::in_virtual_row(tag, || (rows.build)(state, i)).key(key.to_owned());
+    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i)).key(key.to_owned());
     if crate::input::key_diagnostics::clean(&row) {
         return row;
     }

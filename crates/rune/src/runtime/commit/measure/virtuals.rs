@@ -552,7 +552,7 @@ impl Measurement<'_> {
                 crate::el::virtual_rows::note_selected_row(v, el, path, self.pass.reveals());
             }
             // What the rows read, so a memo holding the list can keep them while it holds.
-            let ((), reads) = crate::memo::recording(|| {
+            let ((), reads) = rows.record(|| {
                 #[cfg(debug_assertions)]
                 if v.append_only_fast {
                     for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, |i| (rows.key)(state, i)); }

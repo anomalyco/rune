@@ -313,11 +313,40 @@ impl Reads {
 /// Runs `f`, recording which [`Tracked`] values it reads. A region building around the call
 /// reads them too.
 pub fn tracked_reads<R>(f: impl FnOnce() -> R) -> (R, Reads) {
-    begin();
+    let scope = ReadScope::new();
     let out = f();
-    let reads = Reads(end());
+    let reads = Reads(scope.finish());
     reads.read();
     (out, reads)
+}
+
+/// A nested read frame, restored even when its computation unwinds.
+#[doc(hidden)]
+pub struct ReadScope(bool);
+
+impl ReadScope {
+    pub fn new() -> Self {
+        begin();
+        Self(true)
+    }
+
+    pub fn finish(mut self) -> Vec<(u32, u64)> {
+        self.0 = false;
+        end()
+    }
+}
+
+impl Default for ReadScope {
+    fn default() -> Self { Self::new() }
+}
+
+impl Drop for ReadScope {
+    fn drop(&mut self) {
+        if self.0 {
+            RECORDING.set(RECORDING.get().saturating_sub(1));
+            READS.try_with(|r| r.borrow_mut().pop()).ok();
+        }
+    }
 }
 
 #[cfg(test)]
