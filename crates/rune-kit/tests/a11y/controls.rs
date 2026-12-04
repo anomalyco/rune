@@ -345,6 +345,71 @@ fn sliders_read_range_value_and_step_by_any_input() {
     assert!(!act(&mut rt, "speed", Action::Increment), "disabled slider takes no assistive action");
 }
 
+#[test]
+fn range_sliders_read_group_and_per_handle_bounds() {
+    use rune::accesskit::ActionData;
+    struct Clip {
+        low: f32,
+        high: f32,
+    }
+    fn view(s: &Clip, _: &mut Cx<Clip>) -> El {
+        let k = kit();
+        col()
+            .gap(12.0)
+            .child(
+                RangeSlider::new("clip", s.low, s.high)
+                    .range(0.0..=100.0)
+                    .step(1.0)
+                    .min_gap(2.0)
+                    .label("Clip")
+                    .low_label("Low clip")
+                    .high_label("High clip")
+                    .low_value_text(format!("{:.0}%", s.low))
+                    .high_value_text(format!("{:.0}%", s.high))
+                    .on_change(|s: &mut Clip, h, v, _| match h {
+                        RangeHandle::Low => s.low = v,
+                        RangeHandle::High => s.high = v,
+                    })
+                    .build(&k),
+            )
+            .child(RangeSlider::new("locked", 10.0, 90.0).label("Locked").hide_label().disabled(true).build(&k))
+    }
+
+    let mut rt = rune::Runtime::new(Clip { low: 10.0, high: 90.0 }, view, (720.0, 240.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let tree = rt.accessibility_json();
+    let clip = node(&tree, "clip");
+    assert_eq!(said(clip), ("group", "Clip"));
+    let lo = node(clip, "clip-low");
+    assert_eq!((said(lo), lo["value"].as_str()), (("slider", "Low clip"), Some("10%")));
+    assert_eq!(lo["range"], serde_json::json!([10.0, 0.0, 88.0, 1.0]));
+    assert!(can(lo, "focus") && can(lo, "increment") && can(lo, "decrement") && can(lo, "set-value"));
+    assert!(lo["children"].is_null());
+
+    let hi = node(clip, "clip-high");
+    assert_eq!((said(hi), hi["value"].as_str()), (("slider", "High clip"), Some("90%")));
+    assert_eq!(hi["range"], serde_json::json!([90.0, 12.0, 100.0, 1.0]));
+    assert!(can(hi, "focus") && can(hi, "increment") && can(hi, "decrement") && can(hi, "set-value"));
+    assert!(hi["children"].is_null());
+
+    let locked = node(&tree, "locked");
+    assert_eq!(said(locked), ("group", "Locked"));
+    assert!(has(node(locked, "locked-low"), "disabled") && actions(node(locked, "locked-low")).is_empty());
+    assert!(has(node(locked, "locked-high"), "disabled") && actions(node(locked, "locked-high")).is_empty());
+    no_echo(&tree);
+
+    assert!(rt.accessibility_action("clip-low", Action::Increment, None));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.low, 11.0);
+    assert!(rt.accessibility_action("clip-high", Action::SetValue, Some(ActionData::NumericValue(12.0))));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.high, 13.0, "SetValue clamps to low + min_gap");
+    assert!(!rt.accessibility_action("locked-low", Action::Increment, None));
+}
+
 fn fields(s: &App, _: &mut Cx<App>) -> El {
     let k = kit();
     col()

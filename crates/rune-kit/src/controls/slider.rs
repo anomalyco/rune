@@ -9,6 +9,53 @@ use rune::{Direction, Drag, El, GridTrack, Phase, TextStyle, Tx, col, el, text};
 
 use crate::{ControlSize, Kit, State};
 
+pub(super) const DEFAULT_WIDTH: f32 = 180.0;
+pub(super) const KNOB_GRAB_SLOP: f32 = 2.0;
+
+pub(super) fn slider_metrics(size: ControlSize) -> (f32, f32, f32) {
+    match size {
+        ControlSize::Mini => (16.0, 12.0, 3.0),
+        ControlSize::Small => (20.0, 14.0, 4.0),
+        ControlSize::Regular => (24.0, 18.0, 4.0),
+        ControlSize::Large => (28.0, 20.0, 5.0),
+        ControlSize::ExtraLarge => (36.0, 24.0, 6.0),
+    }
+}
+
+pub(super) fn normalize_range(range: RangeInclusive<f32>) -> (f32, f32) {
+    let (raw_min, raw_max) = (*range.start(), *range.end());
+    if !raw_min.is_finite() || !raw_max.is_finite() {
+        (0.0, 1.0)
+    } else if raw_min <= raw_max {
+        (raw_min, raw_max)
+    } else {
+        (raw_min, raw_min)
+    }
+}
+
+pub(super) fn knob_visual(key: &'static str, knob_d: f32, knob_y: f32, state: State, k: &Kit) -> El {
+    let c = &k.c;
+    let disabled = state == State::Disabled;
+    let knob = el()
+        .key(key)
+        .size(knob_d, knob_d)
+        .mt(knob_y)
+        .radius(knob_d * 0.5)
+        .border(1.0, c.border_base);
+    let knob = k.surface_state(knob, state, c.knob, c.hover, c.pressed, !disabled);
+    let knob = k.elevate(knob, &k.elevation.knob);
+    k.focus_ring_state(knob, 2.0, 2.0, state == State::Focus).a11y_hidden()
+}
+
+pub(super) fn slider_label(label: String, disabled: bool, k: &Kit) -> El {
+    let c = &k.c;
+    text(label)
+        .key("label")
+        .font(TextStyle { line_height: 16.0, ..k.ty.small })
+        .color(if disabled { c.text_muted } else { c.text_base })
+        .a11y_hidden()
+}
+
 /// Normalized range, step and geometry values shared by the slider's input handlers.
 #[derive(Clone, Copy, Debug)]
 struct Binding {
@@ -22,14 +69,7 @@ struct Binding {
 
 impl Binding {
     fn new(value: f32, range: RangeInclusive<f32>, step: f32, knob: f32) -> Binding {
-        let (raw_min, raw_max) = (*range.start(), *range.end());
-        let (min, max) = if !raw_min.is_finite() || !raw_max.is_finite() {
-            (0.0, 1.0)
-        } else if raw_min <= raw_max {
-            (raw_min, raw_max)
-        } else {
-            (raw_min, raw_min)
-        };
+        let (min, max) = normalize_range(range);
         let span = f64::from(max) - f64::from(min);
         let current = if value.is_nan() { min } else { value.clamp(min, max) };
         let explicit_step = (step > 0.0 && step.is_finite()).then(|| f64::from(step));
@@ -109,7 +149,7 @@ fn handle_drag(
     let grab_offset = |pre_value: f32| {
         let knob_center = b.knob * 0.5 + b.frac(pre_value) * travel;
         let start_lx = logical(d.start_x);
-        if (start_lx - knob_center).abs() <= b.knob * 0.5 + 2.0 {
+        if (start_lx - knob_center).abs() <= b.knob * 0.5 + KNOB_GRAB_SLOP {
             start_lx - knob_center
         } else {
             0.0
@@ -121,7 +161,7 @@ fn handle_drag(
             d.data = pre;
             let knob_center = b.knob * 0.5 + b.frac(pre) * travel;
             let lx = logical(d.x);
-            if (lx - knob_center).abs() > b.knob * 0.5 + 2.0 {
+            if (lx - knob_center).abs() > b.knob * 0.5 + KNOB_GRAB_SLOP {
                 // Clicked the track: jump to the press point and let the knob spring there.
                 let next = to_value(lx);
                 live.set(next);
@@ -205,7 +245,7 @@ impl Slider {
             hide_label: false,
             value_text: None,
             size: ControlSize::Regular,
-            width: 180.0,
+            width: DEFAULT_WIDTH,
             fill: false,
             state: State::Rest,
             bind: None,
@@ -320,14 +360,8 @@ impl Slider {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
-        let (hit_h, knob_d, bar_h) = match self.size {
-            ControlSize::Mini => (16.0, 12.0, 3.0),
-            ControlSize::Small => (20.0, 14.0, 4.0),
-            ControlSize::Regular => (24.0, 18.0, 4.0),
-            ControlSize::Large => (28.0, 20.0, 5.0),
-            ControlSize::ExtraLarge => (36.0, 24.0, 6.0),
-        };
-        let w = if self.width.is_finite() { self.width.max(knob_d) } else { 180.0 };
+        let (hit_h, knob_d, bar_h) = slider_metrics(self.size);
+        let w = if self.width.is_finite() { self.width.max(knob_d) } else { DEFAULT_WIDTH };
         let b = Binding::new(self.value, self.range, self.step, knob_d);
         let frac = b.frac(b.value);
         // Scale fractional shares above 1.0 so CSS Grid always distributes 100% of the
@@ -354,16 +388,7 @@ impl Slider {
             .radius(bar_h * 0.5)
             .fill(c.bg_accent)
             .a11y_hidden();
-        let knob = el()
-            .key("knob")
-            .grid_place(1, 1, 0, 1)
-            .size(knob_d, knob_d)
-            .mt(knob_y)
-            .radius(knob_d * 0.5)
-            .border(1.0, c.border_base);
-        let knob = k.surface_state(knob, self.state, c.knob, c.hover, c.pressed, !disabled);
-        let knob = k.elevate(knob, &k.elevation.knob);
-        let knob = k.focus_ring_state(knob, 2.0, 2.0, self.state == State::Focus).a11y_hidden();
+        let knob = knob_visual("knob", knob_d, knob_y, self.state, k).grid_place(1, 1, 0, 1);
 
         let mut control = el()
             .key(self.key.clone())
@@ -406,13 +431,7 @@ impl Slider {
                     .key(format!("{}-field", self.key))
                     .gap(4.0)
                     .items_start()
-                    .child(
-                        text(l)
-                            .key("label")
-                            .font(TextStyle { line_height: 16.0, ..k.ty.small })
-                            .color(if disabled { c.text_muted } else { c.text_base })
-                            .a11y_hidden(),
-                    )
+                    .child(slider_label(l, disabled, k))
                     .child(control);
                 if self.fill {
                     field = field.w_full().min_w(knob_d).shrink();
