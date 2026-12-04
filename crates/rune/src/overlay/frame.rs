@@ -541,6 +541,10 @@ pub(super) fn present_submitted(
         };
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
+        #[cfg(x11)]
+        if let Backing::Window(w) = &live.backing {
+            crate::platform::x11::resize_sync::ack_after_present(w);
+        }
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         if gpu.is_lost() && let Some(planner) = live.present_damage.as_mut() {
             planner.reset();

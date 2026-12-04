@@ -9,8 +9,9 @@ use crate::window::CursorIcon;
 use super::atoms::Atoms;
 use super::ffi;
 use super::monitor::MonitorHandle;
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt};
 use x11rb::resource_manager;
 use x11rb::xcb_ffi::XCBConnection;
@@ -51,6 +52,9 @@ pub struct XConnection {
 
     /// RandR version.
     randr_version: (u32, u32),
+
+    /// Whether XSync >= 3.0 is available for `_NET_WM_SYNC_REQUEST`.
+    sync_supported: bool,
 
     /// Atom for the XSettings screen.
     xsettings_screen: Option<xproto::Atom>,
@@ -113,6 +117,22 @@ impl XConnection {
             .reply()
             .expect("failed to query XRandR version");
 
+        // Probe XSync >= 3.0 gracefully for EWMH `_NET_WM_SYNC_REQUEST`; fall back to unsynced
+        // resizing when the X server lacks the SYNC extension.
+        let sync_supported = xcb
+            .extension_information(sync::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .is_some()
+            && xcb
+                .sync_initialize(3, 1)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.major_version >= 3);
+        if !sync_supported {
+            tracing::debug!("XSync >= 3.0 unavailable; disabling _NET_WM_SYNC_REQUEST resize sync");
+        }
+
         let xsettings_screen = Self::new_xsettings_screen(&xcb, default_screen);
         if xsettings_screen.is_none() {
             tracing::warn!("error setting XSETTINGS; Xft options won't reload automatically")
@@ -138,6 +158,7 @@ impl XConnection {
             database: RwLock::new(database),
             cursor_cache: Default::default(),
             randr_version: (randr_version.major_version, randr_version.minor_version),
+            sync_supported,
             xsettings_screen,
         })
     }
@@ -182,6 +203,12 @@ impl XConnection {
     #[inline]
     pub fn randr_version(&self) -> (u32, u32) {
         self.randr_version
+    }
+
+    /// Whether the X server supports XSync >= 3.0 counters for `_NET_WM_SYNC_REQUEST`.
+    #[inline]
+    pub fn sync_supported(&self) -> bool {
+        self.sync_supported
     }
 
     /// Get the underlying XCB connection.

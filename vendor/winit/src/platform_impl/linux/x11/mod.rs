@@ -129,6 +129,7 @@ pub struct ActiveEventLoop {
     xconn: Arc<XConnection>,
     wm_delete_window: xproto::Atom,
     net_wm_ping: xproto::Atom,
+    net_wm_sync_request: xproto::Atom,
     ime_sender: ImeSender,
     control_flow: Cell<ControlFlow>,
     exit: Cell<Option<i32>>,
@@ -178,6 +179,7 @@ impl<T: 'static> EventLoop<T> {
 
         let wm_delete_window = atoms[WM_DELETE_WINDOW];
         let net_wm_ping = atoms[_NET_WM_PING];
+        let net_wm_sync_request = atoms[_NET_WM_SYNC_REQUEST];
 
         let dnd = Dnd::new(Arc::clone(&xconn))
             .expect("Failed to call XInternAtoms when initializing drag and drop");
@@ -294,6 +296,7 @@ impl<T: 'static> EventLoop<T> {
             xconn,
             wm_delete_window,
             net_wm_ping,
+            net_wm_sync_request,
             redraw_sender: WakeSender {
                 sender: redraw_sender, // not used again so no clone
                 waker: waker.clone(),
@@ -573,6 +576,11 @@ impl<T: 'static> EventLoop<T> {
             }
         }
 
+        // Acknowledge any configured `_NET_WM_SYNC_REQUEST` that was not already acknowledged
+        // right after presenting (e.g. same-size configure, minimized/occluded skip, or no redraw
+        // queued), and age `PendingConfigure` requests by one turn so a WM never stalls.
+        self.finish_sync_turn();
+
         // Apply IME requests queued during UserEvent / RedrawRequested immediately so the
         // replacement XIC is created, focused, and flushed before the loop sleeps in poll.
         self.drain_ime(callback);
@@ -585,6 +593,13 @@ impl<T: 'static> EventLoop<T> {
         // Apply any IME requests queued inside AboutToWait without dispatching callbacks after
         // AboutToWait; resulting ImeEvents wake the next iteration via `has_pending`.
         self.event_processor.process_ime_requests();
+    }
+
+    fn finish_sync_turn(&self) {
+        let wt = EventProcessor::window_target(&self.event_processor.target);
+        for window in wt.windows.borrow().values().filter_map(Weak::upgrade) {
+            window.finish_sync_turn();
+        }
     }
 
     fn drain_ime<F>(&mut self, callback: &mut F)
@@ -825,6 +840,8 @@ impl Drop for Window {
     fn drop(&mut self) {
         let window = self.deref();
         let xconn = &window.xconn;
+
+        window.destroy_sync_counter();
 
         if let Ok(c) = xconn.xcb_connection().destroy_window(window.id().0 as xproto::Window) {
             c.ignore_error();

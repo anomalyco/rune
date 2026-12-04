@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
+use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ClipOrdering, ConnectionExt as _, Rectangle};
 use x11rb::protocol::{randr, xinput};
 
@@ -64,6 +65,25 @@ pub struct SharedState {
     pub has_focus: bool,
     // Use `Option` to not apply hittest logic when it was never requested.
     pub cursor_hittest: Option<bool>,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+enum SyncRequestState {
+    #[default]
+    Idle,
+    /// `_NET_WM_SYNC_REQUEST` arrived; waiting for its paired `ConfigureNotify`.
+    PendingConfigure {
+        value: sync::Int64,
+        waited_turn: bool,
+    },
+    /// `ConfigureNotify` arrived; waiting for post-present ack or end of the redraw turn.
+    ReadyToAck(sync::Int64),
+}
+
+#[derive(Debug)]
+struct SyncCounter {
+    counter: sync::Counter,
+    state: SyncRequestState,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -126,6 +146,7 @@ pub struct UnownedWindow {
     redraw_sender: WakeSender<WindowId>,
     activation_sender: WakeSender<super::ActivationToken>,
     wm_state_changed: AtomicBool,
+    sync_counter: Mutex<Option<SyncCounter>>,
 }
 
 macro_rules! leap {
@@ -354,6 +375,7 @@ impl UnownedWindow {
             redraw_sender: event_loop.redraw_sender.clone(),
             activation_sender: event_loop.activation_sender.clone(),
             wm_state_changed: AtomicBool::new(false),
+            sync_counter: Mutex::new(None),
         };
 
         // Title must be set before mapping. Some tiling window managers (i.e. i3) use the window
@@ -477,18 +499,71 @@ impl UnownedWindow {
                 leap!(window.set_icon_inner(icon.inner)).ignore_error();
             }
 
-            // Opt into handling window close
+            // Create an XSync counter for EWMH §6.2 `_NET_WM_SYNC_REQUEST` before mapping when
+            // XSync >= 3.0 is available; otherwise omit the property and protocol atom.
+            let sync_counter = if xconn.sync_supported() {
+                match xconn.xcb_connection().generate_id() {
+                    Ok(counter) => match xconn
+                        .xcb_connection()
+                        .sync_create_counter(counter, sync::Int64 { hi: 0, lo: 0 })
+                    {
+                        Ok(cookie) => {
+                            cookie.ignore_error();
+                            match xconn.xcb_connection().change_property(
+                                xproto::PropMode::REPLACE,
+                                window.xwindow,
+                                atoms[_NET_WM_SYNC_REQUEST_COUNTER],
+                                xproto::AtomEnum::CARDINAL,
+                                32,
+                                1,
+                                bytemuck::cast_slice::<sync::Counter, u8>(&[counter]),
+                            ) {
+                                Ok(prop_cookie) => {
+                                    prop_cookie.ignore_error();
+                                    Some(SyncCounter { counter, state: SyncRequestState::Idle })
+                                },
+                                Err(err) => {
+                                    warn!("Failed to set _NET_WM_SYNC_REQUEST_COUNTER: {err}");
+                                    if let Ok(c) =
+                                        xconn.xcb_connection().sync_destroy_counter(counter)
+                                    {
+                                        c.ignore_error();
+                                    }
+                                    None
+                                },
+                            }
+                        },
+                        Err(err) => {
+                            warn!("Failed to create XSync counter: {err}");
+                            None
+                        },
+                    },
+                    Err(err) => {
+                        warn!("Failed to allocate XSync counter XID: {err}");
+                        None
+                    },
+                }
+            } else {
+                None
+            };
+            let has_sync = sync_counter.is_some();
+            *window.sync_counter.get_mut().unwrap() = sync_counter;
+
+            // Opt into handling window close, ping, and (when available) resize sync.
+            let mut protocols = Vec::with_capacity(3);
+            protocols.push(atoms[WM_DELETE_WINDOW]);
+            protocols.push(atoms[_NET_WM_PING]);
+            if has_sync {
+                protocols.push(atoms[_NET_WM_SYNC_REQUEST]);
+            }
             let result = xconn.xcb_connection().change_property(
                 xproto::PropMode::REPLACE,
                 window.xwindow,
                 atoms[WM_PROTOCOLS],
                 xproto::AtomEnum::ATOM,
                 32,
-                2,
-                bytemuck::cast_slice::<xproto::Atom, u8>(&[
-                    atoms[WM_DELETE_WINDOW],
-                    atoms[_NET_WM_PING],
-                ]),
+                protocols.len() as u32,
+                bytemuck::cast_slice::<xproto::Atom, u8>(&protocols),
             );
             leap!(result).ignore_error();
 
@@ -840,6 +915,97 @@ impl UnownedWindow {
     #[inline]
     pub fn take_wm_state_changed(&self) -> bool {
         self.wm_state_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Rune: records a `_NET_WM_SYNC_REQUEST` value received from the window manager.
+    pub(crate) fn note_sync_request(&self, value: sync::Int64) {
+        if let Some(sync) = self.sync_counter.lock().unwrap().as_mut() {
+            sync.state = SyncRequestState::PendingConfigure { value, waited_turn: false };
+        }
+    }
+
+    /// Rune: marks a pending `_NET_WM_SYNC_REQUEST` ready to acknowledge once its paired
+    /// `ConfigureNotify` has been received.
+    pub(crate) fn note_sync_configure(&self) {
+        let mut guard = self.sync_counter.lock().unwrap();
+        let Some(sync) = guard.as_mut() else {
+            return;
+        };
+        if let SyncRequestState::PendingConfigure { value, .. } = sync.state {
+            sync.state = SyncRequestState::ReadyToAck(value);
+        }
+    }
+
+    /// Rune: acknowledges a configured `_NET_WM_SYNC_REQUEST` immediately after presenting
+    /// the resized frame (`WindowExtX11::ack_sync_request`).
+    pub fn ack_sync_request(&self) -> bool {
+        let ack = {
+            let mut guard = self.sync_counter.lock().unwrap();
+            match guard.as_mut() {
+                Some(sync) => match sync.state {
+                    SyncRequestState::ReadyToAck(value) => {
+                        sync.state = SyncRequestState::Idle;
+                        Some((sync.counter, value))
+                    },
+                    SyncRequestState::Idle | SyncRequestState::PendingConfigure { .. } => None,
+                },
+                None => None,
+            }
+        };
+        match ack {
+            Some((counter, value)) => {
+                self.send_sync_counter(counter, value);
+                true
+            },
+            None => false,
+        }
+    }
+
+    /// Rune: safety net at the end of an event-loop redraw turn so same-size configures,
+    /// skipped/occluded frames, or non-compliant WMs never leave the counter unacknowledged.
+    pub(crate) fn finish_sync_turn(&self) {
+        let ack = {
+            let mut guard = self.sync_counter.lock().unwrap();
+            match guard.as_mut() {
+                Some(sync) => match sync.state {
+                    SyncRequestState::ReadyToAck(value) => {
+                        sync.state = SyncRequestState::Idle;
+                        Some((sync.counter, value))
+                    },
+                    SyncRequestState::PendingConfigure { value, waited_turn: true } => {
+                        sync.state = SyncRequestState::Idle;
+                        Some((sync.counter, value))
+                    },
+                    SyncRequestState::PendingConfigure { value, waited_turn: false } => {
+                        sync.state = SyncRequestState::PendingConfigure { value, waited_turn: true };
+                        None
+                    },
+                    SyncRequestState::Idle => None,
+                },
+                None => None,
+            }
+        };
+        if let Some((counter, value)) = ack {
+            self.send_sync_counter(counter, value);
+        }
+    }
+
+    fn send_sync_counter(&self, counter: sync::Counter, value: sync::Int64) {
+        let xcb = self.xconn.xcb_connection();
+        if let Ok(cookie) = xcb.sync_set_counter(counter, value) {
+            cookie.ignore_error();
+            let _ = xcb.flush();
+        }
+    }
+
+    /// Rune: destroys the window's XSync counter on window teardown.
+    pub(crate) fn destroy_sync_counter(&self) {
+        let Some(counter) = self.sync_counter.lock().unwrap().take().map(|sync| sync.counter) else {
+            return;
+        };
+        if let Ok(cookie) = self.xconn.xcb_connection().sync_destroy_counter(counter) {
+            cookie.ignore_error();
+        }
     }
 
     // Called by EventProcessor when a VisibilityNotify event is received
