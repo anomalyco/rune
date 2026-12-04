@@ -239,3 +239,159 @@ fn rgba_error_display_and_image_error_conversion() {
     let err: &dyn std::error::Error = &oversized;
     assert!(err.source().is_none());
 }
+
+#[test]
+fn transient_bulk_admission_sweeps_dead_entries_and_stays_bounded() {
+    // Exercise both miss paths in `request_set`: inline small-RGBA and general worker-queued load.
+    for use_inline_rgba in [true, false] {
+        let (tx, rx) = mpsc::channel();
+        let cache = ImageCache::new(Arc::new(move || {
+            tx.send(()).ok();
+        }));
+        for i in 0u32..200 {
+            let img = if use_inline_rgba {
+                cache.rgba(1, 1, i.to_le_bytes().to_vec())
+            } else {
+                cache.load(i.to_le_bytes().as_slice())
+            };
+            // Wait for the waker so any worker thread has finished and dropped its temporary `Arc<State>`.
+            rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            let id = img.id();
+            drop(img);
+
+            let entries = cache.entries.lock().unwrap();
+            assert!(
+                entries.get(&id).and_then(Weak::upgrade).is_none(),
+                "dropped handle must release strong State immediately",
+            );
+            assert!(
+                entries.len() <= MIN_SWEEP_INTERVAL + 1,
+                "entries.len() {} exceeded bound after {} transient misses (inline={use_inline_rgba})",
+                entries.len(),
+                i + 1,
+            );
+        }
+
+        let entries = cache.entries.lock().unwrap();
+        // 200 misses at a floor interval of 64 triggers 3 sweeps (at 64, 128, 192), not 200.
+        assert_eq!(entries.sweeps(), 200 / MIN_SWEEP_INTERVAL);
+        assert!(entries.len() <= MIN_SWEEP_INTERVAL + 1);
+    }
+}
+
+#[test]
+fn large_live_set_scales_sweep_threshold_and_reclaims_transient_entries() {
+    let (tx, rx) = mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || {
+        tx.send(()).ok();
+    }));
+    let mut live: Vec<(u32, Image)> = Vec::with_capacity(640);
+    for i in 0u32..640 {
+        let img = if i % 2 == 0 {
+            cache.rgba(1, 1, i.to_le_bytes().to_vec())
+        } else {
+            cache.load(i.to_le_bytes().as_slice())
+        };
+        live.push((i, img));
+    }
+    for _ in 0..640 {
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    }
+
+    let sweeps_after_live = {
+        let entries = cache.entries.lock().unwrap();
+        assert_eq!(entries.len(), 640);
+        // Amortized sweeps over 640 live inserts: 8 at interval 64 (up to 512) + 1 at 584 = 9.
+        assert_eq!(entries.sweeps(), 9, "bulk admission must not sweep on every miss");
+        entries.sweeps()
+    };
+
+    // Cache hits must not increment the miss counter or trigger sweeps.
+    for (i, handle) in &live {
+        let hit = if i % 2 == 0 {
+            cache.rgba(1, 1, i.to_le_bytes().to_vec())
+        } else {
+            cache.load(i.to_le_bytes().as_slice())
+        };
+        assert!(Arc::ptr_eq(handle.state(), hit.state()));
+    }
+    assert_eq!(cache.entries.lock().unwrap().sweeps(), sweeps_after_live);
+
+    // Advance to the next sweep boundary so we measure a full scaled interval from 0 inserts.
+    let mut next_transient = 10_000u32;
+    while cache.entries.lock().unwrap().sweeps() == sweeps_after_live {
+        let transient = cache.rgba(1, 1, next_transient.to_le_bytes().to_vec());
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        drop(transient);
+        next_transient += 1;
+    }
+    let sweeps_at_boundary = cache.entries.lock().unwrap().sweeps();
+    assert_eq!(cache.entries.lock().unwrap().len(), 641);
+
+    // With 640 live entries, threshold is len / 8 (>= 80 > 64), so 64 misses must not sweep yet.
+    for _ in 0..MIN_SWEEP_INTERVAL {
+        let transient = cache.load(next_transient.to_le_bytes().as_slice());
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        drop(transient);
+        next_transient += 1;
+    }
+    {
+        let entries = cache.entries.lock().unwrap();
+        assert_eq!(
+            entries.sweeps(),
+            sweeps_at_boundary,
+            "640-entry live set must scale sweep threshold above MIN_SWEEP_INTERVAL (64)",
+        );
+        assert_eq!(entries.len(), 641 + MIN_SWEEP_INTERVAL);
+    }
+
+    // Continuing past the scaled len / 8 threshold triggers a sweep that reclaims transient entries
+    // while keeping every live handle intact.
+    for _ in 0..40 {
+        let transient = cache.rgba(1, 1, next_transient.to_le_bytes().to_vec());
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        drop(transient);
+        next_transient += 1;
+    }
+    {
+        let entries = cache.entries.lock().unwrap();
+        assert_eq!(entries.sweeps(), sweeps_at_boundary + 1);
+        assert!(
+            entries.len() < 640 + MIN_SWEEP_INTERVAL,
+            "scaled sweep must reclaim transient dead weak entries (len={})",
+            entries.len(),
+        );
+    }
+
+    // Every live handle must still deduplicate in the cache after the sweep.
+    for (i, handle) in &live {
+        let hit = if i % 2 == 0 {
+            cache.rgba(1, 1, i.to_le_bytes().to_vec())
+        } else {
+            cache.load(i.to_le_bytes().as_slice())
+        };
+        assert!(Arc::ptr_eq(handle.state(), hit.state()));
+    }
+
+    // Dropping the live set frees States immediately and the next sweep reclaims entries + capacity.
+    let peak_capacity = cache.entries.lock().unwrap().capacity();
+    let sample_id = live[0].1.id();
+    drop(live);
+    assert!(cache.entries.lock().unwrap().get(&sample_id).and_then(Weak::upgrade).is_none());
+
+    let sweeps_before_reclaim = cache.entries.lock().unwrap().sweeps();
+    while cache.entries.lock().unwrap().sweeps() == sweeps_before_reclaim {
+        let transient = cache.rgba(1, 1, next_transient.to_le_bytes().to_vec());
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        drop(transient);
+        next_transient += 1;
+    }
+    let entries = cache.entries.lock().unwrap();
+    assert_eq!(entries.len(), 1, "sweep after dropping live set must reclaim all dead entries");
+    assert!(
+        entries.capacity() < peak_capacity,
+        "sweep after large live set drops should shrink table capacity ({} < {})",
+        entries.capacity(),
+        peak_capacity,
+    );
+}
