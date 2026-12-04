@@ -288,6 +288,11 @@ pub(crate) mod unix {
         pub(crate) fn is_cancelled(&self) -> bool {
             self.cancelled.load(Ordering::Acquire)
         }
+
+        /// The descriptor a `poll(2)` waits on to wake promptly when cancelled.
+        pub(crate) fn poll_fd(&self) -> RawFd {
+            self.signal.poll_fd()
+        }
     }
 
     struct FdPipeDriver<'a> {

@@ -411,8 +411,7 @@ impl Browser {
         let Some(window) = self.window.as_ref() else { return };
         let should_end = if let Some(r) = &mut *self.running.borrow_mut() {
             r.app.covered_wake();
-            r.apply_frame_requests(window);
-            r.clipboard.flush_core(r.app.rt_mut());
+            r.commit_requests(window);
             r.app.rt_mut().shell_request.take().is_some()
         } else {
             false

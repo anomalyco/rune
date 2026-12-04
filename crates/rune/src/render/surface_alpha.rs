@@ -89,14 +89,12 @@ impl AlphaSurface {
             .as_ref()
             .and_then(|c| c.get_surface_alpha(format, precompiled_flag))
             .unwrap_or_else(|| {
-                let make = |shaders: &super::dxbc::Shaders| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("straight alpha"), layout: Some(&base.pipeline_layout),
-                    vertex: wgpu::VertexState { module: &shaders.vertex, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                    primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState { module: &shaders.fragment, entry_point: Some("fs"), compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-                    multiview_mask: None, cache: None,
-                });
+                let make = |shaders: &super::dxbc::Shaders| super::pipelines::fullscreen::fullscreen_pipeline(
+                    device,
+                    super::pipelines::fullscreen::FullscreenPipeline::new(
+                        "straight alpha", &base.pipeline_layout, &shaders.vertex, &shaders.fragment, format,
+                    ),
+                );
                 let (shaders, pipeline) = if let Some(shaders) = &base.shaders {
                     (shaders.clone(), make(shaders))
                 } else {

@@ -419,65 +419,12 @@ mod uikit {
             };
 
             if can_undo {
-                let undo_title = NSString::from_str("Undo");
-                let s = Arc::clone(&slot);
-                let block = RcBlock::new(move |_act: *mut AnyObject| {
-                    if let Some(v) = s.upgrade() {
-                        unsafe { handle_shake_choice(&v, ShakeChoice::Undo) };
-                    }
-                });
-                let act: Option<Retained<AnyObject>> = unsafe {
-                    msg_send![
-                        action_cls,
-                        actionWithTitle: &*undo_title,
-                        style: UI_ALERT_ACTION_STYLE_DEFAULT,
-                        handler: &*block
-                    ]
-                };
-                if let Some(act) = act {
-                    let _: () = unsafe { msg_send![&*alert, addAction: &*act] };
-                }
+                unsafe { add_action(&alert, action_cls, &slot, "Undo", UI_ALERT_ACTION_STYLE_DEFAULT, ShakeChoice::Undo) };
             }
-
             if can_redo {
-                let redo_title = NSString::from_str("Redo");
-                let s = Arc::clone(&slot);
-                let block = RcBlock::new(move |_act: *mut AnyObject| {
-                    if let Some(v) = s.upgrade() {
-                        unsafe { handle_shake_choice(&v, ShakeChoice::Redo) };
-                    }
-                });
-                let act: Option<Retained<AnyObject>> = unsafe {
-                    msg_send![
-                        action_cls,
-                        actionWithTitle: &*redo_title,
-                        style: UI_ALERT_ACTION_STYLE_DEFAULT,
-                        handler: &*block
-                    ]
-                };
-                if let Some(act) = act {
-                    let _: () = unsafe { msg_send![&*alert, addAction: &*act] };
-                }
+                unsafe { add_action(&alert, action_cls, &slot, "Redo", UI_ALERT_ACTION_STYLE_DEFAULT, ShakeChoice::Redo) };
             }
-
-            let cancel_title = NSString::from_str("Cancel");
-            let s = Arc::clone(&slot);
-            let cancel_block = RcBlock::new(move |_act: *mut AnyObject| {
-                if let Some(v) = s.upgrade() {
-                    unsafe { handle_shake_choice(&v, ShakeChoice::Cancel) };
-                }
-            });
-            let cancel_act: Option<Retained<AnyObject>> = unsafe {
-                msg_send![
-                    action_cls,
-                    actionWithTitle: &*cancel_title,
-                    style: UI_ALERT_ACTION_STYLE_CANCEL,
-                    handler: &*cancel_block
-                ]
-            };
-            if let Some(act) = cancel_act {
-                let _: () = unsafe { msg_send![&*alert, addAction: &*act] };
-            }
+            unsafe { add_action(&alert, action_cls, &slot, "Cancel", UI_ALERT_ACTION_STYLE_CANCEL, ShakeChoice::Cancel) };
 
             self.presented = Some(Weak::from_retained(&alert));
             unsafe {
@@ -505,6 +452,38 @@ mod uikit {
                     ];
                 }
             }
+        }
+    }
+
+    /// Adds one alert action whose handler reports `choice` to `slot`, styled as `style`.
+    ///
+    /// # Safety
+    /// Must be called on UIKit's main thread with an alert built by `UIAlertController`.
+    unsafe fn add_action(
+        alert: &AnyObject,
+        action_cls: &AnyClass,
+        slot: &Arc<WakeSlot>,
+        title: &str,
+        style: isize,
+        choice: ShakeChoice,
+    ) {
+        let title = NSString::from_str(title);
+        let slot = Arc::clone(slot);
+        let block = RcBlock::new(move |_act: *mut AnyObject| {
+            if let Some(v) = slot.upgrade() {
+                unsafe { handle_shake_choice(&v, choice) };
+            }
+        });
+        let act: Option<Retained<AnyObject>> = unsafe {
+            msg_send![
+                action_cls,
+                actionWithTitle: &*title,
+                style: style,
+                handler: &*block
+            ]
+        };
+        if let Some(act) = act {
+            let _: () = unsafe { msg_send![alert, addAction: &*act] };
         }
     }
 

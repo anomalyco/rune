@@ -370,25 +370,7 @@ pub(crate) fn decode_region_to_straight_rgba(
                     .ok_or_else(|| CaptureError::Failed("mapped readback buffer shorter than expected".into()))?;
                 out.extend_from_slice(slice);
             }
-            if bgra {
-                for p in out.as_chunks_mut::<4>().0 {
-                    p.swap(0, 2);
-                }
-            }
-            if srgb_target {
-                crate::render::surface_alpha::straight_alpha(&mut out);
-            } else {
-                for p in out.as_chunks_mut::<4>().0 {
-                    let a = p[3];
-                    if a == 0 {
-                        p[..3].fill(0);
-                    } else if a != 255 {
-                        for c in &mut p[..3] {
-                            *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-                        }
-                    }
-                }
-            }
+            crate::render::surface_alpha::premul_to_straight_rgba(&mut out, bgra, srgb_target);
         }
         wgpu::TextureFormat::Rgba16Float => {
             for row in 0..rh as usize {

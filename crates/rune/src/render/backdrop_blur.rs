@@ -215,22 +215,14 @@ impl WarmedBackdropBlur {
                     bind_group_layouts: &[Some(&level_layout)],
                     immediate_size: 0,
                 });
-                let pass = |vertex: &wgpu::ShaderModule, fragment: &wgpu::ShaderModule, entry| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("backdrop blur"),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState { module: vertex, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: fragment,
-                        entry_point: Some(entry),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState { format: layers::FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                });
+                let pass = |vertex: &wgpu::ShaderModule, fragment: &wgpu::ShaderModule, entry: &str| {
+                    super::pipelines::fullscreen::fullscreen_pipeline(
+                        device,
+                        super::pipelines::fullscreen::FullscreenPipeline::new(
+                            "backdrop blur", &layout, vertex, fragment, layers::FORMAT,
+                        ).fragment_entry(entry),
+                    )
+                };
                 // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when it's stale or
                 // refused, the WGSL compiles here.
                 #[cfg(target_os = "windows")]
@@ -307,31 +299,14 @@ impl WarmedBackdropBlur {
             return;
         }
         let composite_layout = &self.composite_layout;
-        let make = |shaders: &super::dxbc::Shaders| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("backdrop blur composite"),
-            layout: Some(composite_layout),
-            vertex: wgpu::VertexState {
-                module: &shaders.vertex,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(metallib::uber_vertex_layout())],
-            },
-            primitive: metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shaders.fragment,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(super::blend_state(Blend::SourceOver)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make = |shaders: &super::dxbc::Shaders| super::pipelines::fullscreen::fullscreen_pipeline(
+            device,
+            super::pipelines::fullscreen::FullscreenPipeline::new(
+                "backdrop blur composite", composite_layout, &shaders.vertex, &shaders.fragment, format,
+            )
+            .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
+            .blend(super::blend_state(Blend::SourceOver)),
+        );
         #[cfg(target_os = "windows")]
         if self.composite_precompiled {
             if let Some(pipeline) = super::dxbc::checked(device, "backdrop blur composite", "compiling WGSL", || make(&self.composite)) {

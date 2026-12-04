@@ -1,0 +1,148 @@
+//! The snapshot guard both nested paint passes share: it restores the live frame's emissive
+//! outputs and per-node scratch when an isolated subtree capture or in-app drag preview ends.
+
+use std::ops::{Deref, DerefMut};
+
+use crate::runtime::RuntimeCore;
+use crate::runtime::paint::cache_layer::AnotherFrame;
+
+/// Snapshot of everything a nested paint pass (`prepare_subtree_capture`, an in-app drag
+/// preview) can append to: the emissive outputs, their presence flags, and the per-node scratch
+/// vectors indexed by node. Create one with [`RuntimeCore::carry_paint`] before the nested walk;
+/// dropping it puts the live frame's paint state back exactly, including on an early return. The
+/// guard borrows the core for the whole pass and derefs to it, so every write the nested walk makes
+/// goes through the same `&mut RuntimeCore`; it also turns the native-material modes off for the
+/// duration so an isolated pass never asks the shell to show material views.
+pub(in crate::runtime) struct PaintCarry<'a> {
+    core: &'a mut RuntimeCore,
+    native_materials: bool,
+    wayland_blur_materials: bool,
+    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+    windows_acrylic_materials: bool,
+    materials_len: usize,
+    material_fallbacks_len: usize,
+    wayland_material_blurs_len: usize,
+    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+    windows_material_draws_len: usize,
+    web_images_len: usize,
+    element_shaders_len: usize,
+    shader_clocks_active: bool,
+    icon_aprons_len: usize,
+    scale_frame: Option<AnotherFrame>,
+    /// Whether the nested pass's instances stay in the live frame: `true` for an in-app drag
+    /// preview, which appends its layers and primitives to `instances`, and `false` for an
+    /// isolated subtree capture, which swaps them back out.
+    keep_live_instances: bool,
+    has_materials: bool,
+    has_compositor_markers: bool,
+    videos_active: bool,
+    animated_icons: bool,
+    animated_icons_shown: bool,
+    node_animated_icon: bool,
+    icon_anim_wake: Option<f64>,
+    inh_cold_len: usize,
+    turn_scratch_len: usize,
+    offset_snap_now: Vec<Option<[f32; 2]>>,
+    unturned_drawn: Vec<([f32; 4], [f32; 4])>,
+    self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+}
+
+impl Deref for PaintCarry<'_> {
+    type Target = RuntimeCore;
+
+    #[inline]
+    fn deref(&self) -> &RuntimeCore {
+        self.core
+    }
+}
+
+impl DerefMut for PaintCarry<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut RuntimeCore {
+        self.core
+    }
+}
+
+impl Drop for PaintCarry<'_> {
+    fn drop(&mut self) {
+        let paint = &mut self.core.paint;
+        paint.native_materials = self.native_materials;
+        paint.wayland_blur_materials = self.wayland_blur_materials;
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        {
+            paint.windows_acrylic_materials = self.windows_acrylic_materials;
+            paint.windows_material_draws.truncate(self.windows_material_draws_len);
+        }
+        paint.materials.truncate(self.materials_len);
+        paint.material_fallbacks.truncate(self.material_fallbacks_len);
+        paint.wayland_material_blurs.truncate(self.wayland_material_blurs_len);
+        paint.web_images.truncate(self.web_images_len);
+        // A drag preview's layers stay in `instances`, so its element shaders, shader-clock wake,
+        // icon aprons and compositor markers stay paired with them, and a preview still settling a
+        // scale keeps the frame it asked for. An isolated capture's instances are gone, so the
+        // draws, markers and wakes only they justify go with them: no `El::shader` layer marker
+        // outlives its `ElementShaderDraw`, no `El::effect` slot is claimed without its instance,
+        // and no offscreen icon or scale settle keeps a wake or an apron.
+        if !self.keep_live_instances {
+            paint.element_shaders.truncate(self.element_shaders_len);
+            paint.shader_clocks_active = self.shader_clocks_active;
+            paint.icon_aprons.truncate(self.icon_aprons_len);
+            paint.scale_frame = self.scale_frame;
+            paint.has_compositor_markers = self.has_compositor_markers;
+        }
+        paint.has_materials = self.has_materials;
+        paint.videos_active = self.videos_active;
+        paint.animated_icons = self.animated_icons;
+        paint.animated_icons_shown = self.animated_icons_shown;
+        paint.node_animated_icon = self.node_animated_icon;
+        paint.icon_anim_wake = self.icon_anim_wake;
+        paint.inh_cold.truncate(self.inh_cold_len);
+        paint.turn_scratch.truncate(self.turn_scratch_len);
+        paint.offset_snap_now = std::mem::take(&mut self.offset_snap_now);
+        paint.unturned_drawn = std::mem::take(&mut self.unturned_drawn);
+        paint.self_origin_delta = std::mem::take(&mut self.self_origin_delta);
+    }
+}
+
+impl RuntimeCore {
+    /// Snapshots every emissive output and per-node scratch vector a nested paint pass can append
+    /// to, and disables the native-material modes, returning a guard that restores all of it when
+    /// dropped. Both the isolated subtree capture and the in-app drag preview paint through this.
+    /// `keep_live_instances` says whether the nested pass's instances stay in the live frame: a
+    /// drag preview's do (`true`), so the element shaders, shader-clock wake, icon aprons and
+    /// compositor markers they justify stay too; an isolated subtree capture's are swapped out
+    /// (`false`), so all of that comes back with the live frame's own.
+    #[inline]
+    pub(in crate::runtime) fn carry_paint(&mut self, keep_live_instances: bool) -> PaintCarry<'_> {
+        PaintCarry {
+            native_materials: std::mem::replace(&mut self.paint.native_materials, false),
+            wayland_blur_materials: std::mem::replace(&mut self.paint.wayland_blur_materials, false),
+            #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+            windows_acrylic_materials: std::mem::replace(&mut self.paint.windows_acrylic_materials, false),
+            materials_len: self.paint.materials.len(),
+            material_fallbacks_len: self.paint.material_fallbacks.len(),
+            wayland_material_blurs_len: self.paint.wayland_material_blurs.len(),
+            #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+            windows_material_draws_len: self.paint.windows_material_draws.len(),
+            web_images_len: self.paint.web_images.len(),
+            element_shaders_len: self.paint.element_shaders.len(),
+            shader_clocks_active: self.paint.shader_clocks_active,
+            icon_aprons_len: self.paint.icon_aprons.len(),
+            scale_frame: self.paint.scale_frame,
+            keep_live_instances,
+            has_materials: self.paint.has_materials,
+            has_compositor_markers: self.paint.has_compositor_markers,
+            videos_active: self.paint.videos_active,
+            animated_icons: self.paint.animated_icons,
+            animated_icons_shown: self.paint.animated_icons_shown,
+            node_animated_icon: self.paint.node_animated_icon,
+            icon_anim_wake: self.paint.icon_anim_wake,
+            inh_cold_len: self.paint.inh_cold.len(),
+            turn_scratch_len: self.paint.turn_scratch.len(),
+            offset_snap_now: std::mem::take(&mut self.paint.offset_snap_now),
+            unturned_drawn: std::mem::take(&mut self.paint.unturned_drawn),
+            self_origin_delta: std::mem::take(&mut self.paint.self_origin_delta),
+            core: self,
+        }
+    }
+}

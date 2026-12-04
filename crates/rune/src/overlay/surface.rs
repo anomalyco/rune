@@ -359,10 +359,14 @@ impl OverlayCore {
                             != crate::gpu::fallback::Decision::MoveOn
                         {
                             if err.kind == crate::gpu::fallback::Failure::DeviceLost {
+                                // Only evict the shared pool's entry when it is this failed GPU;
+                                // another overlay may have published a healthy one since.
+                                if self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu)) {
+                                    *self.gpu_pool.borrow_mut() = Weak::default();
+                                }
                                 self.gpu = None;
                                 self.renderer = None;
                                 app.release_compositor_gpu();
-                                *self.gpu_pool.borrow_mut() = Weak::default();
                             }
                             self.fail(app, err.message);
                             return None;
@@ -370,11 +374,14 @@ impl OverlayCore {
                         let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
                         let first_info = gpu.adapter.get_info();
                         let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
+                        let pool_holds = self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu));
                         drop((surface, gpu));
                         self.gpu = None;
                         self.renderer = None;
                         app.release_compositor_gpu();
-                        *self.gpu_pool.borrow_mut() = Weak::default();
+                        if pool_holds {
+                            *self.gpu_pool.borrow_mut() = Weak::default();
+                        }
                         let (gpu, surface, configured) = match Gpu::for_surface_setup_excluding(
                             instance, excluded, first_info, err.kind, err.message, features, true, make_surface,
                             |gpu, surface| setup_surface(gpu, surface, None),

@@ -8,7 +8,7 @@
 
 use serde_json::{Value, json};
 
-use super::{A11yFont, A11yItem, A11yRun, MirrorAria, round1};
+use super::{A11yItem, round1};
 use crate::runtime::HashMap;
 
 #[inline]
@@ -37,196 +37,73 @@ pub(crate) fn item_key(item: &A11yItem) -> String {
     }
 }
 
+/// An [`A11yItem`] as it was last sent, in the coordinates a patch carries: `rect` and `scroll`
+/// are parent-relative (and rounded to 0.1 px), and `parent` is cleared because a patch upserts
+/// into a parent's child order instead of restating it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SentItem {
-    pub kind: &'static str,
-    pub path: String,
-    /// `[rel_x, rel_y, w, h]` relative to its parent container's origin, rounded to 0.1 px.
-    pub rect: [f32; 4],
-    pub font_size: f32,
-    pub level: Option<u32>,
-    pub expanded: Option<bool>,
-    pub text: String,
-    pub runs: Vec<A11yRun>,
-    pub tag: Option<&'static str>,
-    pub role: Option<&'static str>,
-    pub id: Option<String>,
-    pub href: Option<String>,
-    pub font: Option<A11yFont>,
-    pub selectable: bool,
-    pub description: String,
-    pub value: String,
-    pub pressed: Option<&'static str>,
-    pub selected: Option<bool>,
-    pub checked: Option<&'static str>,
-    pub set: Option<(usize, Option<usize>)>,
-    pub live: Option<&'static str>,
-    pub range: Option<[f64; 3]>,
-    pub value_text: String,
-    pub disabled: bool,
-    pub busy: bool,
-    /// App-mode scroll viewport translation `[tx, ty]` in CSS pixels.
-    pub scroll: Option<[f32; 2]>,
-    pub aria: MirrorAria,
-    pub dir: Option<&'static str>,
-    pub custom_action: Option<String>,
-    pub test_id: Option<String>,
-    pub secure: bool,
-}
+pub(crate) struct SentItem(A11yItem);
 
 impl SentItem {
     pub(crate) fn from_item(item: &A11yItem, parent_origin: [f32; 2]) -> Self {
-        Self {
-            kind: item.kind,
-            path: item.path.clone(),
-            rect: [
-                clean_zero(round1(item.rect[0] - parent_origin[0])),
-                clean_zero(round1(item.rect[1] - parent_origin[1])),
-                clean_zero(item.rect[2]),
-                clean_zero(item.rect[3]),
-            ],
-            font_size: item.font_size,
-            level: item.level,
-            expanded: item.expanded,
-            text: item.text.clone(),
-            runs: item.runs.clone(),
-            tag: item.tag,
-            role: item.role,
-            id: item.id.clone(),
-            href: item.href.clone(),
-            font: item.font.clone(),
-            selectable: item.selectable,
-            description: item.description.clone(),
-            value: item.value.clone(),
-            pressed: item.pressed,
-            selected: item.selected,
-            checked: item.checked,
-            set: item.set,
-            live: item.live,
-            range: item.range,
-            value_text: item.value_text.clone(),
-            disabled: item.disabled,
-            busy: item.busy,
-            scroll: item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]),
-            aria: item.aria.clone(),
-            dir: item.dir,
-            custom_action: item.custom_action.clone(),
-            test_id: item.test_id.clone(),
-            secure: item.secure,
-        }
+        let mut item = item.clone();
+        item.rect = [
+            clean_zero(round1(item.rect[0] - parent_origin[0])),
+            clean_zero(round1(item.rect[1] - parent_origin[1])),
+            clean_zero(item.rect[2]),
+            clean_zero(item.rect[3]),
+        ];
+        item.scroll = item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]);
+        item.parent = None;
+        Self(item)
     }
 
     pub(crate) fn to_patch_json(&self) -> Value {
-        Value::Object(item_json_fields(
-            self.kind,
-            &self.path,
-            self.rect,
-            self.font_size,
-            self.level,
-            self.expanded,
-            &self.text,
-            &self.runs,
-            self.tag,
-            self.role,
-            None,
-            self.id.as_deref(),
-            self.href.as_deref(),
-            self.font.as_ref(),
-            self.selectable,
-            &self.description,
-            &self.value,
-            self.pressed,
-            self.selected,
-            self.checked,
-            self.set,
-            self.live,
-            self.range,
-            &self.value_text,
-            self.disabled,
-            self.busy,
-            self.scroll,
-            &self.aria,
-            self.dir,
-            self.custom_action.as_deref(),
-            self.test_id.as_deref(),
-            self.secure,
-        ))
+        Value::Object(item_json_fields(&self.0, None))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn item_json_fields(
-    kind: &'static str,
-    path: &str,
-    rect: [f32; 4],
-    font_size: f32,
-    level: Option<u32>,
-    expanded: Option<bool>,
-    text: &str,
-    runs: &[A11yRun],
-    tag: Option<&'static str>,
-    role: Option<&'static str>,
-    parent: Option<usize>,
-    id: Option<&str>,
-    href: Option<&str>,
-    font: Option<&A11yFont>,
-    selectable: bool,
-    description: &str,
-    value: &str,
-    pressed: Option<&'static str>,
-    selected: Option<bool>,
-    checked: Option<&'static str>,
-    set: Option<(usize, Option<usize>)>,
-    live: Option<&'static str>,
-    range: Option<[f64; 3]>,
-    value_text: &str,
-    disabled: bool,
-    busy: bool,
-    scroll: Option<[f32; 2]>,
-    aria: &MirrorAria,
-    dir: Option<&'static str>,
-    custom_action: Option<&str>,
-    test_id: Option<&str>,
-    secure: bool,
-) -> serde_json::Map<String, Value> {
+/// The JSON fields `bridge.js` reads for one item; `parent` overrides the item's own `parent` for
+/// the full-tree dump (a patch upsert clears it, since it stands in its parent's child order).
+pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_json::Map<String, Value> {
     let mut obj = serde_json::Map::new();
-    obj.insert("k".into(), json!(kind));
-    obj.insert("p".into(), json!(path));
-    obj.insert("r".into(), json!(rect));
-    if font_size != 0.0 { obj.insert("s".into(), json!(font_size)); }
-    if let Some(l) = level { obj.insert("l".into(), json!(l)); }
-    if let Some(x) = expanded { obj.insert("x".into(), json!(x)); }
-    if !text.is_empty() { obj.insert("t".into(), json!(text)); }
-    if !description.is_empty() { obj.insert("d".into(), json!(description)); }
-    if !value.is_empty() { obj.insert("v".into(), json!(value)); }
-    if let Some(pr) = pressed { obj.insert("pr".into(), json!(pr)); }
-    if let Some(s) = selected { obj.insert("se".into(), json!(s)); }
-    if let Some(c) = checked { obj.insert("c".into(), json!(c)); }
-    if let Some((pos, size)) = set {
+    let aria = &it.aria;
+    obj.insert("k".into(), json!(it.kind));
+    obj.insert("p".into(), json!(it.path));
+    obj.insert("r".into(), json!(it.rect));
+    if it.font_size != 0.0 { obj.insert("s".into(), json!(it.font_size)); }
+    if let Some(l) = it.level { obj.insert("l".into(), json!(l)); }
+    if let Some(x) = it.expanded { obj.insert("x".into(), json!(x)); }
+    if !it.text.is_empty() { obj.insert("t".into(), json!(it.text)); }
+    if !it.description.is_empty() { obj.insert("d".into(), json!(it.description)); }
+    if !it.value.is_empty() { obj.insert("v".into(), json!(it.value)); }
+    if let Some(pr) = it.pressed { obj.insert("pr".into(), json!(pr)); }
+    if let Some(s) = it.selected { obj.insert("se".into(), json!(s)); }
+    if let Some(c) = it.checked { obj.insert("c".into(), json!(c)); }
+    if let Some((pos, size)) = it.set {
         obj.insert("n".into(), match size {
             Some(n) => json!([pos, n]),
             None => json!([pos, -1]),
         });
     }
-    if let Some(lv) = live { obj.insert("lv".into(), json!(lv)); }
-    if let Some([min, max, val]) = range { obj.insert("rg".into(), json!([min, max, val])); }
-    if !value_text.is_empty() { obj.insert("vt".into(), json!(value_text)); }
-    if disabled { obj.insert("dis".into(), json!(true)); }
-    if busy { obj.insert("b".into(), json!(true)); }
-    if let Some(g) = tag { obj.insert("g".into(), json!(g)); }
-    if let Some(o) = role { obj.insert("o".into(), json!(o)); }
+    if let Some(lv) = it.live { obj.insert("lv".into(), json!(lv)); }
+    if let Some([min, max, val]) = it.range { obj.insert("rg".into(), json!([min, max, val])); }
+    if !it.value_text.is_empty() { obj.insert("vt".into(), json!(it.value_text)); }
+    if it.disabled { obj.insert("dis".into(), json!(true)); }
+    if it.busy { obj.insert("b".into(), json!(true)); }
+    if let Some(g) = it.tag { obj.insert("g".into(), json!(g)); }
+    if let Some(o) = it.role { obj.insert("o".into(), json!(o)); }
     if let Some(a) = parent { obj.insert("a".into(), json!(a)); }
-    if let Some(id) = id { obj.insert("i".into(), json!(id)); }
-    if let Some(h) = href { obj.insert("h".into(), json!(h)); }
-    if let Some(f) = font {
+    if let Some(id) = it.id.as_deref() { obj.insert("i".into(), json!(id)); }
+    if let Some(h) = it.href.as_deref() { obj.insert("h".into(), json!(h)); }
+    if let Some(f) = it.font.as_ref() {
         let arr = match f.text_transform {
             Some(tt) => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align, tt]),
             None => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]),
         };
         obj.insert("f".into(), arr);
     }
-    if selectable { obj.insert("e".into(), json!(true)); }
-    if let Some([sx, sy]) = scroll {
+    if it.selectable { obj.insert("e".into(), json!(true)); }
+    if let Some([sx, sy]) = it.scroll {
         obj.insert("sc".into(), json!([clean_zero(sx), clean_zero(sy)]));
     }
     if aria.multiselectable { obj.insert("ms".into(), json!(true)); }
@@ -247,20 +124,20 @@ pub(super) fn item_json_fields(
     if let Some(ri) = aria.row_index { obj.insert("ri".into(), json!(ri)); }
     if let Some(ci) = aria.column_index { obj.insert("ci".into(), json!(ci)); }
     if let Some(st) = aria.list_start { obj.insert("st".into(), json!(st)); }
-    if let Some(dir) = dir {
+    if let Some(dir) = it.dir {
         obj.insert("dir".into(), json!(dir));
     }
-    if let Some(ca) = custom_action {
+    if let Some(ca) = it.custom_action.as_deref() {
         obj.insert("ca".into(), json!(ca));
     }
-    if let Some(ti) = test_id {
+    if let Some(ti) = it.test_id.as_deref() {
         obj.insert("ti".into(), json!(ti));
     }
-    if secure {
+    if it.secure {
         obj.insert("sec".into(), json!(true));
     }
-    if !runs.is_empty() {
-        let out: Vec<Value> = runs.iter().map(|r| {
+    if !it.runs.is_empty() {
+        let out: Vec<Value> = it.runs.iter().map(|r| {
             let mut ro = serde_json::Map::new();
             ro.insert("t".into(), json!(r.text));
             if let Some(h) = &r.href { ro.insert("h".into(), json!(h)); }

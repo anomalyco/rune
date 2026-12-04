@@ -2,6 +2,7 @@
 //! the sampled textures the CPU fills, and the bind group the uber shader reads.
 
 pub(super) mod cache;
+pub(super) mod fullscreen;
 
 use super::{
     ATLAS_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,

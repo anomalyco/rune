@@ -39,6 +39,47 @@ pub(crate) enum LinkState {
     Running,
 }
 
+/// The environment preferences the UIKit host reports into the runtime: appearance, tint,
+/// motion, Dynamic Type, safe-area insets and the software keyboard's overlap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SystemPrefs {
+    pub(crate) dark: bool,
+    pub(crate) accent: SystemAccent,
+    pub(crate) reduced_motion: bool,
+    pub(crate) text_scale: f32,
+    /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
+    pub(crate) safe_area: [f32; 4],
+    /// Software keyboard bottom overlap in logical points, separate from `safe_area`.
+    pub(crate) keyboard_inset: f32,
+}
+
+impl Default for SystemPrefs {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            accent: SystemAccent::DEFAULT,
+            reduced_motion: false,
+            text_scale: lifecycle::DEFAULT_TEXT_SCALE,
+            safe_area: [0.0; 4],
+            keyboard_inset: 0.0,
+        }
+    }
+}
+
+impl SystemPrefs {
+    /// Replays every environment preference as effects, in the order the host applies them.
+    /// Both a fresh surface attach and a re-attach to an existing surface do this, so no
+    /// preference (the keyboard inset included) is left stale.
+    pub(crate) fn push_env(&self, out: &mut Effects<Effect>) {
+        out.push(Effect::SetDark(self.dark));
+        out.push(Effect::SetAccent(self.accent));
+        out.push(Effect::SetReduceMotion(self.reduced_motion));
+        out.push(Effect::SetTextScale(self.text_scale));
+        out.push(Effect::SetSafeArea(self.safe_area));
+        out.push(Effect::SetKeyboardInset(self.keyboard_inset));
+    }
+}
+
 /// Complete host lifecycle state for one `RuneView` instance.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct State {
@@ -51,14 +92,7 @@ pub(crate) struct State {
     pub(crate) pending_wake: bool,
     pub(crate) wake_timer: Option<Attempt>,
     wake_seq: Seq,
-    pub(crate) dark: bool,
-    pub(crate) accent: SystemAccent,
-    pub(crate) reduced_motion: bool,
-    pub(crate) text_scale: f32,
-    /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
-    pub(crate) safe_area: [f32; 4],
-    /// Software keyboard bottom overlap in logical points, separate from `safe_area`.
-    pub(crate) keyboard_inset: f32,
+    pub(crate) prefs: SystemPrefs,
     pub(crate) touches: TouchTracker,
     pub(crate) key_repeat: RepeatState,
     repeat_seq: Seq,
@@ -81,12 +115,7 @@ impl Default for State {
             pending_wake: false,
             wake_timer: None,
             wake_seq: Seq::default(),
-            dark: true,
-            accent: SystemAccent::DEFAULT,
-            reduced_motion: false,
-            text_scale: lifecycle::DEFAULT_TEXT_SCALE,
-            safe_area: [0.0; 4],
-            keyboard_inset: 0.0,
+            prefs: SystemPrefs::default(),
             touches: TouchTracker::default(),
             key_repeat: RepeatState::default(),
             repeat_seq: Seq::default(),
@@ -107,6 +136,52 @@ impl State {
             && self.window_attached
             && matches!(self.surface, Surface::Attached { .. })
     }
+
+    /// Applies one reported environment preference, and on an attached surface tells the host
+    /// about it and keeps frames coming. Unchanged values are ignored.
+    fn set_pref(&mut self, effects: &mut Effects<Effect>, next: Pref) {
+        let changed = match next {
+            Pref::Dark(v) => std::mem::replace(&mut self.prefs.dark, v) != v,
+            Pref::Accent(v) => std::mem::replace(&mut self.prefs.accent, v) != v,
+            Pref::ReduceMotion(v) => std::mem::replace(&mut self.prefs.reduced_motion, v) != v,
+            Pref::TextScale(v) => {
+                let old = std::mem::replace(&mut self.prefs.text_scale, v);
+                old.to_bits() != v.to_bits()
+            }
+            Pref::SafeArea(v) => std::mem::replace(&mut self.prefs.safe_area, v) != v,
+            Pref::KeyboardInset(v) => std::mem::replace(&mut self.prefs.keyboard_inset, v) != v,
+        };
+        if !changed || !matches!(self.surface, Surface::Attached { .. }) {
+            return;
+        }
+        effects.push(match next {
+            Pref::Dark(v) => Effect::SetDark(v),
+            Pref::Accent(v) => Effect::SetAccent(v),
+            Pref::ReduceMotion(v) => Effect::SetReduceMotion(v),
+            Pref::TextScale(v) => Effect::SetTextScale(v),
+            Pref::SafeArea(v) => Effect::SetSafeArea(v),
+            Pref::KeyboardInset(v) => Effect::SetKeyboardInset(v),
+        });
+        ensure_link_running(self, effects);
+    }
+}
+
+/// One environment preference reported by the host (see [`SystemPrefs`]).
+#[derive(Clone, Copy)]
+enum Pref {
+    Dark(bool),
+    Accent(SystemAccent),
+    ReduceMotion(bool),
+    TextScale(f32),
+    SafeArea([f32; 4]),
+    KeyboardInset(f32),
+}
+
+// Host code reads the environment preferences straight off the state (`state.dark`,
+// `state.safe_area`, `state.keyboard_inset`), so field access forwards to [`SystemPrefs`].
+impl std::ops::Deref for State {
+    type Target = SystemPrefs;
+    fn deref(&self) -> &SystemPrefs { &self.prefs }
 }
 
 /// Input events delivered by `RuneView`, `CADisplayLink`, `NSNotificationCenter`, timers,
@@ -285,6 +360,62 @@ fn cancel_hardware_keys(state: &mut State, effects: &mut Effects<Effect>) {
     }
 }
 
+/// Why a view is being torn down, selecting the extra effects [`detach_everything`] emits.
+#[derive(Clone, Copy)]
+enum Detach {
+    /// It left its window.
+    Window,
+    /// The app went to the background.
+    Background { was_active: bool, was_foreground: bool },
+    /// It is being destroyed.
+    Destroy,
+}
+
+/// Tears down what a view holds on screen: in-flight touches and keys, the display link's parked
+/// wake, its visibility, and its surface. Callers set their own lifecycle flags first.
+fn detach_everything(state: &mut State, effects: &mut Effects<Effect>, why: Detach) {
+    cancel_active_touches(state, effects);
+    cancel_hardware_keys(state, effects);
+    if !matches!(why, Detach::Destroy) && (state.link == LinkState::Running || state.wake_timer.is_some()) {
+        state.pending_wake = true;
+    }
+    state.wake_timer = None;
+    ensure_link_stopped(state, effects);
+    let attached = matches!(state.surface, Surface::Attached { .. });
+    match why {
+        // Leaving the window hides the view whenever it was shown and drops its surface.
+        Detach::Window => {
+            if state.visible {
+                state.visible = false;
+                effects.push(Effect::SetVisible(false));
+            }
+        }
+        // Backgrounding keeps the surface (foregrounding reuses it) and trims caches.
+        Detach::Background { was_active, was_foreground } => {
+            if !attached {
+                return;
+            }
+            if was_active {
+                effects.push(Effect::SetActive(false));
+            }
+            if state.visible {
+                state.visible = false;
+                effects.push(Effect::SetVisible(false));
+            }
+            if was_foreground {
+                effects.push(Effect::TrimMemory { all: true, memory_warning: false });
+            }
+            return;
+        }
+        // Destruction hides without notifying the host, then drops the surface.
+        Detach::Destroy => state.visible = false,
+    }
+    if attached {
+        state.surface = Surface::Detached;
+        effects.push(Effect::DetachSurface);
+    }
+}
+
 fn attach_surface(
     state: &mut State,
     viewport: (f32, f32),
@@ -293,12 +424,7 @@ fn attach_surface(
 ) {
     state.surface = Surface::Attached { viewport, scale };
     effects.push(Effect::AttachSurface { viewport, scale });
-    effects.push(Effect::SetDark(state.dark));
-    effects.push(Effect::SetAccent(state.accent));
-    effects.push(Effect::SetReduceMotion(state.reduced_motion));
-    effects.push(Effect::SetTextScale(state.text_scale));
-    effects.push(Effect::SetSafeArea(state.safe_area));
-    effects.push(Effect::SetKeyboardInset(state.keyboard_inset));
+    state.prefs.push_env(effects);
     if state.foreground {
         state.visible = true;
         effects.push(Effect::SetVisible(true));
@@ -323,8 +449,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             safe_area,
         } => {
             state.window_attached = true;
-            state.dark = dark;
-            state.safe_area = safe_area.map(insets::sanitize_inset);
+            state.prefs.dark = dark;
+            state.prefs.safe_area = safe_area.map(insets::sanitize_inset);
             let scale = insets::sanitize_scale(scale);
             if let Some(vp) = insets::sanitize_viewport(viewport.0, viewport.1) {
                 match state.surface {
@@ -337,11 +463,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                             state.surface = Surface::Attached { viewport: vp, scale };
                             effects.push(Effect::ResizeSurface { viewport: vp, scale });
                         }
-                        effects.push(Effect::SetDark(state.dark));
-                        effects.push(Effect::SetAccent(state.accent));
-                        effects.push(Effect::SetReduceMotion(state.reduced_motion));
-                        effects.push(Effect::SetTextScale(state.text_scale));
-                        effects.push(Effect::SetSafeArea(state.safe_area));
+                        state.prefs.push_env(&mut effects);
                         if state.foreground && !state.visible {
                             state.visible = true;
                             effects.push(Effect::SetVisible(true));
@@ -355,21 +477,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::WindowDetached => {
             state.window_attached = false;
-            cancel_active_touches(state, &mut effects);
-            cancel_hardware_keys(state, &mut effects);
-            if state.link == LinkState::Running || state.wake_timer.is_some() {
-                state.pending_wake = true;
-            }
-            state.wake_timer = None;
-            ensure_link_stopped(state, &mut effects);
-            if state.visible {
-                state.visible = false;
-                effects.push(Effect::SetVisible(false));
-            }
-            if matches!(state.surface, Surface::Attached { .. }) {
-                state.surface = Surface::Detached;
-                effects.push(Effect::DetachSurface);
-            }
+            detach_everything(state, &mut effects, Detach::Window);
         }
         Event::ResignActive => {
             if state.active {
@@ -413,28 +521,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let was_active = state.active;
             state.foreground = false;
             state.active = false;
-            cancel_active_touches(state, &mut effects);
-            cancel_hardware_keys(state, &mut effects);
-            if state.link == LinkState::Running || state.wake_timer.is_some() {
-                state.pending_wake = true;
-            }
-            state.wake_timer = None;
-            ensure_link_stopped(state, &mut effects);
-            if matches!(state.surface, Surface::Attached { .. }) {
-                if was_active {
-                    effects.push(Effect::SetActive(false));
-                }
-                if state.visible {
-                    state.visible = false;
-                    effects.push(Effect::SetVisible(false));
-                }
-                if was_foreground {
-                    effects.push(Effect::TrimMemory {
-                        all: true,
-                        memory_warning: false,
-                    });
-                }
-            }
+            detach_everything(state, &mut effects, Detach::Background { was_active, was_foreground });
         }
         Event::MemoryWarning => {
             effects.push(Effect::TrimMemory {
@@ -480,61 +567,18 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::SafeAreaChanged(raw) => {
-            let next = raw.map(insets::sanitize_inset);
-            if next != state.safe_area {
-                state.safe_area = next;
-                if matches!(state.surface, Surface::Attached { .. }) {
-                    effects.push(Effect::SetSafeArea(next));
-                    ensure_link_running(state, &mut effects);
-                }
-            }
+            state.set_pref(&mut effects, Pref::SafeArea(raw.map(insets::sanitize_inset)));
         }
         Event::KeyboardInsetChanged(raw) => {
-            let next = insets::sanitize_keyboard_inset(raw);
-            if next != state.keyboard_inset {
-                state.keyboard_inset = next;
-                if matches!(state.surface, Surface::Attached { .. }) {
-                    effects.push(Effect::SetKeyboardInset(next));
-                    ensure_link_running(state, &mut effects);
-                }
-            }
+            state.set_pref(&mut effects, Pref::KeyboardInset(insets::sanitize_keyboard_inset(raw)));
         }
-        Event::TraitDarkChanged(dark) => {
-            if dark != state.dark {
-                state.dark = dark;
-                if matches!(state.surface, Surface::Attached { .. }) {
-                    effects.push(Effect::SetDark(dark));
-                    ensure_link_running(state, &mut effects);
-                }
-            }
-        }
-        Event::TintChanged(accent) => {
-            if accent != state.accent {
-                state.accent = accent;
-                if matches!(state.surface, Surface::Attached { .. }) {
-                    effects.push(Effect::SetAccent(accent));
-                    ensure_link_running(state, &mut effects);
-                }
-            }
-        }
+        Event::TraitDarkChanged(dark) => state.set_pref(&mut effects, Pref::Dark(dark)),
+        Event::TintChanged(accent) => state.set_pref(&mut effects, Pref::Accent(accent)),
         Event::ReduceMotionChanged(reduced) => {
-            if reduced != state.reduced_motion {
-                state.reduced_motion = reduced;
-                if matches!(state.surface, Surface::Attached { .. }) {
-                    effects.push(Effect::SetReduceMotion(reduced));
-                    ensure_link_running(state, &mut effects);
-                }
-            }
+            state.set_pref(&mut effects, Pref::ReduceMotion(reduced));
         }
         Event::TextScaleChanged(raw) => {
-            let next = lifecycle::sanitize_text_scale(raw);
-            if next.to_bits() != state.text_scale.to_bits() {
-                state.text_scale = next;
-                if matches!(state.surface, Surface::Attached { .. }) {
-                    effects.push(Effect::SetTextScale(next));
-                    ensure_link_running(state, &mut effects);
-                }
-            }
+            state.set_pref(&mut effects, Pref::TextScale(lifecycle::sanitize_text_scale(raw)));
         }
         Event::ScrollToTop => {
             if state.can_draw() {
@@ -722,16 +766,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             state.destroyed = true;
             state.foreground = false;
             state.active = false;
-            state.visible = false;
             state.window_attached = false;
-            state.wake_timer = None;
-            cancel_active_touches(state, &mut effects);
-            cancel_hardware_keys(state, &mut effects);
-            ensure_link_stopped(state, &mut effects);
-            if matches!(state.surface, Surface::Attached { .. }) {
-                state.surface = Surface::Detached;
-                effects.push(Effect::DetachSurface);
-            }
+            detach_everything(state, &mut effects, Detach::Destroy);
             effects.push(Effect::Shutdown);
         }
     }

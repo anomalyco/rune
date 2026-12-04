@@ -45,6 +45,55 @@ fn find_layer_opacity(instances: &[Instance], expected: f32) -> bool {
         .any(|inst| inst.kind() == Some(Kind::Layer) && (inst.fill[3] - expected).abs() < 0.01)
 }
 
+#[derive(Default)]
+struct MaterialPreviewApp {
+    dragging: bool,
+}
+
+fn material_preview_view(s: &MaterialPreviewApp, _: &mut Cx<MaterialPreviewApp>) -> El {
+    let src = el()
+        .key("mat-row")
+        .absolute(20.0, 40.0)
+        .size(200.0, 60.0)
+        .radius(12.0)
+        .system_material(crate::SystemMaterial::Glass)
+        .opacity(if s.dragging { 0.5 } else { 1.0 })
+        .drag_payload(RowId(9))
+        .drag_threshold(4.0)
+        .on_payload_drag_start(|s: &mut MaterialPreviewApp, _, _| s.dragging = true)
+        .on_payload_drag_end(|s: &mut MaterialPreviewApp, _, _| s.dragging = false);
+    col().w_full().h_full().child(src)
+}
+
+#[test]
+fn drag_preview_with_system_material_does_not_leak_materials_into_live_frame() {
+    let _g = DragTestGuard::acquire();
+    let mut rt = Runtime::new(MaterialPreviewApp::default(), material_preview_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.paint.set_native_materials(false);
+    rt.frame(0.0);
+    rt.frame(0.5 / 60.0);
+    let baseline = rt.system_materials().to_vec();
+    assert_eq!(baseline.len(), 1, "the live source row records exactly one material");
+
+    rt.pointer_down(60.0, 60.0);
+    rt.pointer_move(160.0, 160.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.is_app_dragging());
+    assert!(rt.app_drag_preview_rect().is_some(), "material ghost preview drawn");
+    assert_eq!(
+        rt.system_materials().len(),
+        baseline.len(),
+        "drag preview must not append its ghost material draws to the live window frame"
+    );
+    assert_eq!(rt.system_materials()[0].rect, baseline[0].rect, "the live material's rect is unchanged");
+
+    rt.pointer_up(160.0, 160.0);
+    rt.frame(2.0 / 60.0);
+    assert!(!rt.is_app_dragging());
+    assert_eq!(rt.system_materials().len(), baseline.len(), "no material draws linger after the drop");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
 fn find_rect_at(instances: &[Instance], expected: [f32; 4]) -> bool {
     instances.iter().any(|inst| {
         inst.kind() == Some(Kind::Rect)

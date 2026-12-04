@@ -121,15 +121,12 @@ impl Pipeline {
         let make = |vertex: &wgpu::ShaderModule, fragments: &[&wgpu::ShaderModule; 5], overrides: bool| std::array::from_fn(|i| {
             let (mode, additive) = MODES[i];
             let constants = [(shader_consts::LAYER_BLUR_OVERRIDE_MODE, mode), (shader_consts::LAYER_BLUR_OVERRIDE_ADDITIVE, additive)];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("layer gaussian"), layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState { module: vertex, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState { module: fragments[i], entry_point: Some("fs"),
-                    compilation_options: wgpu::PipelineCompilationOptions { constants: if overrides { &constants } else { &[] }, ..Default::default() },
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-                multiview_mask: None, cache: None,
-            })
+            super::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                super::pipelines::fullscreen::FullscreenPipeline::new(
+                    "layer gaussian", &pipeline_layout, vertex, fragments[i], format,
+                ).constants(if overrides { constants.as_slice() } else { &[] }),
+            )
         });
         #[cfg(target_os = "windows")]
         let precompiled = super::dxbc::layer_blur(device, WGSL, |m| make(&m[0], &[&m[1], &m[2], &m[3], &m[4], &m[5]], false));

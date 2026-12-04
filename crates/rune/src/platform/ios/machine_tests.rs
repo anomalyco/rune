@@ -623,3 +623,43 @@ fn wake_timer_attempts_use_seq_and_ignore_superseded_timers() {
         vec![Effect::StartDisplayLink]
     );
 }
+
+#[test]
+fn window_reattach_replays_every_environment_preference_including_keyboard_inset() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    let _ = collect(&mut s, Event::KeyboardInsetChanged(301.0));
+    let _ = collect(&mut s, Event::TraitDarkChanged(false));
+    let _ = collect(&mut s, Event::SafeAreaChanged([59.0, 0.0, 34.0, 0.0]));
+
+    // A second attach to the already-attached surface replays the stored environment, the
+    // keyboard inset included, instead of leaving the host's last value in place.
+    let fx = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: false,
+            safe_area: [59.0, 0.0, 34.0, 0.0],
+        },
+    );
+    assert_eq!(
+        fx,
+        vec![
+            Effect::SetDark(false),
+            Effect::SetAccent(SystemAccent::DEFAULT),
+            Effect::SetReduceMotion(false),
+            Effect::SetTextScale(1.0),
+            Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
+            Effect::SetKeyboardInset(301.0),
+        ]
+    );
+}

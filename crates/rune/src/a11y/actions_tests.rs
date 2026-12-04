@@ -2,7 +2,7 @@
 
 use accesskit::{Action as Ak, ActionData, ActionRequest, TreeId};
 
-use crate::{Cx, El, Env, Runtime, TextEdit, col, el, text_input};
+use crate::{Cx, El, Env, Runtime, TextEdit, col, el, row, text_input};
 
 struct Slider {
     value: f64,
@@ -839,4 +839,37 @@ fn indexed_a11y_actions_resolve_click_caret_browse_and_scroll_without_touching_e
         target_node: sc0_node,
         data: None,
     }));
+}
+
+#[test]
+fn scroll_actions_match_the_axes_a_viewport_can_actually_scroll() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(240.0, 120.0)
+            .child(row().key("strip").size(200.0, 40.0).scroll_x().child(el().w(600.0).h(40.0)))
+            .child(el().key("fixed").role("group").label("Fixed").size(200.0, 40.0))
+    }
+    let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // The scroll step lands the viewport limits after the first layout.
+    rt.frame(0.5 / 60.0);
+    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).expect("strip").id;
+    assert!(rt.scroll.scrolls[&id].x.max > 0.0, "fixture must overflow horizontally");
+    assert_eq!(rt.scroll.scrolls[&id].max, 0.0, "fixture must not overflow vertically");
+
+    let item = || Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Item));
+    // Nothing to reveal vertically: the strip takes neither vertical action.
+    assert!(!rt.accessibility_action("strip", Ak::ScrollDown, item()));
+    assert!(!rt.accessibility_action("strip", Ak::ScrollUp, item()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll.scrolls[&id].offset, 0.0);
+
+    // A viewport with no scroll at all takes neither axis.
+    assert!(!rt.accessibility_action("fixed", Ak::ScrollDown, item()));
+    assert!(!rt.accessibility_action("fixed", Ak::ScrollRight, item()));
+
+    // The overflowing horizontal axis still scrolls.
+    assert!(rt.accessibility_action("strip", Ak::ScrollRight, item()));
+    rt.frame(2.0 / 60.0);
+    assert!(rt.scroll.scrolls[&id].x.offset > 0.0, "ScrollRight reveals the right of the strip");
 }

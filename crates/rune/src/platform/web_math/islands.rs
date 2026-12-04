@@ -66,8 +66,6 @@ impl<S: 'static> SharedStateCell<S> {
     }
 }
 
-
-
 /// Inherited font and mirror defaults copied from a primary web app to its shared-state islands.
 #[derive(Clone)]
 pub(crate) struct SharedIslandDefaults {
@@ -342,10 +340,6 @@ impl IslandRegistry {
         self.primary_canvas = None;
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn active_island_count(&self) -> usize {
-        self.islands.len()
-    }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn primary_alive(&self) -> bool {

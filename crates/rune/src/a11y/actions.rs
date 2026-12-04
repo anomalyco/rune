@@ -102,6 +102,10 @@ impl RuntimeCore {
             enabled && n.input.as_ref().is_some_and(|inp| inp.access.is_some()),
         );
         let editable = has_access && !read_only;
+        // How far each axis can actually travel; a scroll view with nothing to move offers no
+        // action for that axis (see `a11y_node`, which advertises `ScrollLeft`/`ScrollRight`
+        // only for an overflowing horizontal axis).
+        let scroll_axes = self.scroll.scrolls.get(&n.id).map(|st| (st.max, st.x.max));
         let (expanded, steps, sets_value, scrolls) = (
             n.a11y.expanded,
             enabled && n.focus.step.is_some(),
@@ -226,6 +230,9 @@ impl RuntimeCore {
                     Ak::ScrollLeft => (-1, 0),
                     _ => (1, 0),
                 };
+                // Only an axis that can actually scroll takes the action.
+                let can_scroll = scroll_axes.is_some_and(|(ymax, xmax)| if y != 0 { ymax > 0.0 } else { xmax > 0.0 });
+                if !can_scroll { return false; }
                 self.queue_a11y(path, A11yAct::Scroll { x, y, pages });
             }
             (Ak::SetScrollOffset, None) if scrolls => match request.data {

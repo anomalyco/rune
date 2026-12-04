@@ -213,8 +213,7 @@ impl Browser {
                     web_math::gpu_recovery::WebTerminalEffect::Latch => {}
                 }
             }
-            r.apply_frame_requests(window);
-            r.clipboard.flush_core(r.app.rt_mut());
+            r.commit_requests(window);
             r.app.rt_mut().shell_request.take().is_some()
         } else {
             false

@@ -84,8 +84,7 @@ impl Running {
         if self.app.rt().files_held() {
             self.app.frame(0.0);
         }
-        self.apply_frame_requests(window);
-        self.clipboard.flush_core(self.app.rt_mut());
+        self.commit_requests(window);
         self.sync_input(false);
     }
 

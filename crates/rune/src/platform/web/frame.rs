@@ -114,7 +114,14 @@ impl Running {
         self.web_images.sync(&self.input.handle, self.app.rt().paint.web_images());
     }
 
-    pub(super) fn apply_frame_requests(&mut self, window: &Window) {
+    /// Applies the window and host requests a frame owes, then flushes the clipboard work they
+    /// queued. Every path that lands a frame's requests goes through here.
+    pub(super) fn commit_requests(&mut self, window: &Window) {
+        self.apply_frame_requests(window);
+        self.clipboard.flush_core(self.app.rt_mut());
+    }
+
+    fn apply_frame_requests(&mut self, window: &Window) {
         let rt = self.app.rt_mut();
         super::file_dialog::flush(rt, &self.input.handle);
         crate::haptics::flush_live(rt, false);
@@ -188,6 +195,17 @@ enum PreparedWeb {
     Cpu,
     HandingOver { gpu: Option<gpu::PreparedGpu>, flipping: bool },
     Gpu(gpu::PreparedGpu),
+}
+
+impl<'a> WebFrameHost<'a> {
+    fn new(r: &'a mut Running, window: &'a Arc<Window>, proxy: &'a EventLoopProxy<Wake>) -> Self {
+        Self {
+            r, window, proxy, first_presented_at: None, non_ambient_drawn_at: None, now: None,
+            commits: 0, had_input: false, tick: false, reblend_tried: None, drawn: false,
+            handover_completed: false, retry_handover: false, cpu_needs_gpu_at: None,
+            fatal_error: None, should_end: false, try_gpu_came: false,
+        }
+    }
 }
 
 struct WebFrameHost<'a> {
@@ -357,8 +375,7 @@ impl FrameHost for WebFrameHost<'_> {
     fn sync_after_step(&mut self, info: &mut StepInfo) {
         let now = self.now.unwrap_or_else(Instant::now);
         info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
-        self.r.apply_frame_requests(self.window);
-        self.r.clipboard.flush_core(self.r.app.rt_mut());
+        self.r.commit_requests(self.window);
         // A menu asked for opens as the page's own elements (bridge.js `showMenu`), once the frame
         // that asked has laid out what it anchors to.
         if !self.r.app.rt().popup_waits_for_layout() {
@@ -702,12 +719,7 @@ pub(super) fn redraw_island(
     let seq = r.frame_seq;
     let _stage_scope = r.observability.scope_stages(Some(seq));
     let _redraw = StageGuard::enter(FrameStage::Redraw);
-    let mut host = WebFrameHost {
-        r, window, proxy, first_presented_at: None, non_ambient_drawn_at: None, now: None,
-        commits: 0, had_input: false, tick: false, reblend_tried: None, drawn: false,
-        handover_completed: false, retry_handover: false, cpu_needs_gpu_at: None,
-        fatal_error: None, should_end: false, try_gpu_came: false,
-    };
+    let mut host = WebFrameHost::new(r, window, proxy);
     let outcome = host_step::run(&mut host);
     if !matches!(outcome, host_step::Outcome::Skipped) {
         host.r.frame_seq += 1;
@@ -733,25 +745,7 @@ impl Browser {
             let seq = r.frame_seq;
             let _stage_scope = r.observability.scope_stages(Some(seq));
             let _redraw = StageGuard::enter(FrameStage::Redraw);
-            let mut host = WebFrameHost {
-                r,
-                window,
-                proxy: &self.proxy,
-                first_presented_at: None,
-                non_ambient_drawn_at: None,
-                now: None,
-                commits: 0,
-                had_input: false,
-                tick: false,
-                reblend_tried: None,
-                drawn: false,
-                handover_completed: false,
-                retry_handover: false,
-                cpu_needs_gpu_at: None,
-                fatal_error: None,
-                should_end: false,
-                try_gpu_came: false,
-            };
+            let mut host = WebFrameHost::new(r, window, &self.proxy);
             let outcome = host_step::run(&mut host);
             if !matches!(outcome, host_step::Outcome::Skipped) {
                 host.r.frame_seq += 1;

@@ -26,27 +26,12 @@ pub(super) struct FillBindings<'a> {
 
 impl FillPass {
     pub(super) fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("atlas fill"),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: &shader.vertex,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(metallib::uber_vertex_layout())],
-            },
-            primitive: metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader.fragment,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        super::pipelines::fullscreen::fullscreen_pipeline(
+            device,
+            super::pipelines::fullscreen::FullscreenPipeline::new(
+                "atlas fill", layout, &shader.vertex, &shader.fragment, wgpu::TextureFormat::R8Unorm,
+            ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
+        )
     }
 
     pub(super) fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders, bindings: FillBindings<'_>) -> FillPass {

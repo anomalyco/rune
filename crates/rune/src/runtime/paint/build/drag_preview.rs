@@ -16,6 +16,8 @@ use crate::app_drag::{ActiveAppDragInfo, AppDragId, DEFAULT_DRAG_PREVIEW_OPACITY
 use crate::el::{El, el, text as el_text};
 use crate::runtime::commit::{flatten, inline, memo_reuse, relayout, text_layout};
 
+pub(in crate::runtime) mod paint_carry;
+
 /// Default opacity for the built-in `El::drag_preview_label` pill when no explicit
 /// `El::drag_preview_opacity` override is configured.
 const DEFAULT_LABEL_PREVIEW_OPACITY: f32 = 0.95;
@@ -433,17 +435,12 @@ impl RuntimeCore {
         let saved_has_sticky = std::mem::replace(&mut self.tree.has_sticky, false);
         let saved_has_dissolve = std::mem::replace(&mut self.tree.has_dissolve, false);
         let saved_inh = std::mem::replace(&mut self.paint.inh_scratch, vec![root_inh; n_nodes]);
-        let saved_inh_cold_len = self.paint.inh_cold.len();
         let saved_drawn = std::mem::replace(&mut self.paint.drawn, vec![[0.0; 4]; n_nodes]);
         let saved_drawn_scale = std::mem::replace(&mut self.paint.drawn_scale, vec![1.0; n_nodes]);
         let saved_seen = std::mem::replace(&mut self.paint.seen, vec![false; n_nodes]);
-        let saved_turn_len = self.paint.turn_scratch.len();
-        let saved_unturned = std::mem::take(&mut self.paint.unturned_drawn);
-        let saved_self_origin = std::mem::take(&mut self.paint.self_origin_delta);
         let saved_row_dy = std::mem::take(&mut self.paint.row_dy);
         let saved_row_h = std::mem::take(&mut self.paint.row_h);
         let saved_row_mask = std::mem::take(&mut self.paint.row_mask);
-        let saved_native_materials = std::mem::replace(&mut self.paint.native_materials, false);
 
         let (outer_start, outer_surfaces, wrap_layer) = (self.instances.len(), self.surfaces.len(), prepared.opacity < 1.0);
         if wrap_layer {
@@ -453,18 +450,18 @@ impl RuntimeCore {
             ));
         }
 
-        self.paint_preview_nodes(origin, s);
+        // Emissive outputs and per-node scratch are restored when the guard drops at the end of this
+        // statement, so a preview with material content can't leak draws into the live window frame.
+        // The preview's layers stay in `instances`, so its element shaders, shader-clock wake, icon
+        // aprons and compositor markers stay paired with them.
+        self.carry_paint(true).paint_preview_nodes(origin, s);
 
         if wrap_layer {
             crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, outer_start, outer_surfaces);
         }
 
-        self.paint.native_materials = saved_native_materials;
         (self.paint.row_mask, self.paint.row_h, self.paint.row_dy) = (saved_row_mask, saved_row_h, saved_row_dy);
-        (self.paint.self_origin_delta, self.paint.unturned_drawn) = (saved_self_origin, saved_unturned);
-        self.paint.turn_scratch.truncate(saved_turn_len);
         (self.paint.seen, self.paint.drawn_scale, self.paint.drawn) = (saved_seen, saved_drawn_scale, saved_drawn);
-        self.paint.inh_cold.truncate(saved_inh_cold_len);
         self.paint.inh_scratch = saved_inh;
         (self.tree.has_dissolve, self.tree.has_sticky) = (saved_has_dissolve, saved_has_sticky);
         prepared.scene = std::mem::replace(&mut self.scene, saved_scene);

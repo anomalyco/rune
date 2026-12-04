@@ -101,7 +101,9 @@ impl Blit {
             base
         });
         let pipeline = cache.as_ref().and_then(|c| c.get_damage_blit(format)).unwrap_or_else(|| {
-            let p = fullscreen_pipeline(device, "damage blit", &base.pipeline_layout, &base.module, format);
+            let p = super::pipelines::fullscreen::fullscreen_pipeline(device, super::pipelines::fullscreen::FullscreenPipeline::new(
+                "damage blit", &base.pipeline_layout, &base.module, &base.module, format,
+            ));
             if let Some(c) = &cache { c.put_damage_blit(format, p.clone()); }
             p
         });
@@ -127,24 +129,6 @@ struct Clear {
     format: wgpu::TextureFormat,
 }
 
-fn fullscreen_pipeline(
-    device: &wgpu::Device,
-    label: &str,
-    layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label), layout: Some(layout),
-        vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-        primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module, entry_point: Some("fs"), compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        multiview_mask: None, cache: None,
-    })
-}
 
 impl Clear {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -161,7 +145,9 @@ impl Clear {
                 if let Some(c) = &cache { c.put_damage_clear_base(base.clone()); }
                 base
             });
-            let p = fullscreen_pipeline(device, "damage clear transparent", &base.pipeline_layout, &base.module, format);
+            let p = super::pipelines::fullscreen::fullscreen_pipeline(device, super::pipelines::fullscreen::FullscreenPipeline::new(
+                "damage clear transparent", &base.pipeline_layout, &base.module, &base.module, format,
+            ));
             if let Some(c) = &cache { c.put_damage_clear(format, p.clone()); }
             p
         });
@@ -282,8 +268,12 @@ impl Renderer {
     /// most `MAX_RECTS`) of a `size` drawable of `format`, cleared to `clear`. `copy_dst` is
     /// whether the presentation target supports `COPY_DST`; when false, a fullscreen exact-texel
     /// blit pipeline is prepared instead.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn arm_damage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) {
+        self.arm_damage_target(device, queue, rects, DamageTarget { clear, size, format, copy_dst });
+    }
+
+    fn arm_damage_target(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], target: DamageTarget) {
+        let DamageTarget { clear, size, format, copy_dst } = target;
         let mut d = lock(&self.damage);
         if !supports_clear(clear) {
             d.armed.clear();
@@ -382,7 +372,7 @@ impl Renderer {
         if !supports_clear(target.clear) { return Err("clear"); }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
-        self.arm_damage(device, queue, draw, target.clear, target.size, target.format, target.copy_dst);
+        self.arm_damage_target(device, queue, draw, target);
         let mut d = lock(&self.damage);
         d.runs = Some(std::sync::Arc::clone(runs));
         d.layers_reached = *layers;

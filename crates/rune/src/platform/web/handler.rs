@@ -248,8 +248,7 @@ impl ApplicationHandler<Wake> for Browser {
                 if !had_updates { r.app.rt_mut().invalidate(); }
                 if web_math::web_wake_covered(!self.shared.is_visible(), r.suspended) {
                     r.app.covered_wake();
-                    r.apply_frame_requests(window);
-                    r.clipboard.flush_core(r.app.rt_mut());
+                    r.commit_requests(window);
                     should_end = r.app.rt_mut().shell_request.take().is_some();
                 } else {
                     window.request_redraw();
