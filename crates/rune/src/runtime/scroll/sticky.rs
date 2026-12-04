@@ -362,6 +362,7 @@ impl RuntimeCore {
         }
         let mut ancestor = n.parent;
         let mut viewport = None;
+        let mut growth_parent = true;
         while let Some(a) = ancestor {
             let nd = &self.tree.nodes[a];
             if nd.scroll.is_some() && if horizontal { nd.scroll_axes.x() } else { nd.scroll_axes.y() } {
@@ -372,6 +373,19 @@ impl RuntimeCore {
             // bottom, not its descendants' final layout height. Only sticky nodes
             // need this ancestor walk; ordinary painting keeps its existing fast path.
             if !horizontal && self.paint.row_h[a] >= 0.0 {
+                // A closing fold lays its contents out at their final (short) height while
+                // its row still presents the old height. The nearest row owns that missing
+                // space: bound its sticky descendants by the presented bottom, otherwise
+                // their parent's final box ejects them above the viewport on the press frame.
+                if growth_parent && self.tree.nodes[a].growth.is_none() {
+                    if self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
+                        && let Some(p) = n.parent
+                    {
+                        let bottom = |k: usize| self.tree.nodes[k].target[3] - self.tree.nodes[k].inset[3];
+                        frame[3] = self.scroll.sticky_frame[a][3] - (bottom(a) - bottom(p));
+                    }
+                    growth_parent = false;
+                }
                 frame[2] = frame[2].max(self.scroll.sticky_frame[a][2]);
                 frame[3] = frame[3].min(self.scroll.sticky_frame[a][3]);
             }

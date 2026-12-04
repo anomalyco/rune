@@ -1,0 +1,1 @@
+- Keep nested disclosures continuous at the end of a scrolling list: expanding a thought inside an open activity group no longer lifts its content twice or drops sticky headers out of view before they reappear.

@@ -189,7 +189,14 @@ impl RuntimeCore {
         // Only an opening from rest is capped: one reopened mid-shut has contents still riding
         // its edge in view, and landing the rest at once would jump them.
         let already_lifted = g.lift() > 1.0 / 64.0;
-        let sweep = if already_lifted { f32::INFINITY } else { shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
+        // A nested growth stack has its own presented extent and clip. Capping both it and
+        // its containing row lifts the same content twice, then restores it on different
+        // frames. Only a single growth owner can land an offscreen remainder atomically
+        // with the viewport offset; nested folds must traverse their full spring instead.
+        let nested = nodes[j + 1..end].iter().any(|n| n.growth.is_some())
+            || std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+                .take_while(|&p| p != s).any(|p| nodes[p].growth.is_some());
+        let sweep = if already_lifted || nested { f32::INFINITY } else { shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
         let consumed = if already_lifted { 0.0 } else { (g.target - g.h).max(0.0).min(spare) };
         g.ride_up_within(shown + below, sweep, spare);
         consumed
