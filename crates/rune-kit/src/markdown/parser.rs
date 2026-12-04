@@ -113,6 +113,8 @@ enum SkipMode {
 
 /// [`parse_doc_with`], and what the source ends inside.
 pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (ParsedDoc, Tail) {
+    #[cfg(test)]
+    PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
     let mut b = Builder::new(autolink);
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     #[cfg(feature = "math")]
@@ -523,6 +525,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
 #[cfg(test)]
 thread_local! {
     static BACKWARD_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
+    pub(in crate::markdown) static PARSED_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]

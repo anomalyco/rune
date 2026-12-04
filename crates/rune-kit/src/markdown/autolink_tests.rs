@@ -222,3 +222,245 @@ fn autolinks_in_headings_lists_quotes_tables_and_halfwidth_cjk() {
     let Block::Para(sp) = &blocks[4] else { panic!("{blocks:?}") };
     assert_eq!(sp.links.iter().map(|(a, z, u)| (&sp.text[*a..*z], u.as_str())).collect::<Vec<_>>(), [("https://strong.example/a", "https://strong.example/a")]);
 }
+
+#[test]
+fn streaming_autolink_false_appends_parse_only_tail_and_keep_settled_blocks_memoised() {
+    use rune::{Cx, Env, Runtime};
+
+    let kit = Kit::neutral(true);
+    let measure = |autolink: bool, para: &str| -> ((usize, usize), usize, usize) {
+        let mut src = para.repeat(4096);
+        src.push_str("Tail");
+        std::hint::black_box(Markdown::new(src.as_str()).streaming(true).autolink(autolink).build(&kit));
+
+        let p0 = PARSES.get();
+        let rb0 = REPARSED_BLOCKS.get();
+        let b0 = parser::PARSED_BYTES.get();
+        for _ in 0..5 {
+            src.push('x');
+            std::hint::black_box(Markdown::new(src.as_str()).streaming(true).autolink(autolink).build(&kit));
+        }
+        let p1 = PARSES.get();
+        ((p1.0 - p0.0, p1.1 - p0.1), REPARSED_BLOCKS.get() - rb0, parser::PARSED_BYTES.get() - b0)
+    };
+
+    let (parses_on, blocks_on, bytes_on) = measure(true, "Stable plain paragraph.\n\n");
+    let (parses_off, blocks_off, bytes_off) = measure(false, "Stable other paragraph.\n\n");
+
+    assert_eq!(parses_on, (0, 5), "autolink(true): 0 whole parses, 5 incremental tail parses");
+    assert_eq!(parses_off, (0, 5), "autolink(false): 0 whole parses, 5 incremental tail parses");
+    assert_eq!(blocks_off, blocks_on, "autolink(false) reparses the same number of blocks as autolink(true)");
+    assert_eq!(bytes_off, bytes_on, "autolink(false) passes the same tail byte count as autolink(true)");
+    assert!(bytes_off <= 256, "five 1-byte appends should parse only the trailing tail, got {bytes_off} bytes");
+
+    // In a live streaming Runtime with autolink(false), settled earlier blocks stay memoised,
+    // bare URLs stay plain, and explicit links still render as links.
+    struct StreamState {
+        src: String,
+    }
+    let base = concat!(
+        "See https://bare-settled.example and [explicit](https://explicit.example).\n\n",
+        "Second paragraph with www.plain-settled.example.\n\n",
+        "Tail with https://bare-tail.example and [tail link](https://tail.example)\n",
+    );
+    let mut rt = Runtime::new(
+        StreamState { src: base.into() },
+        |s: &StreamState, _: &mut Cx<StreamState>| {
+            col().w(480.0).child(
+                Markdown::new(s.src.clone())
+                    .streaming(true)
+                    .autolink(false)
+                    .on_link(|_: &mut StreamState, _| {})
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (480.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let p0 = PARSES.get();
+    let b0 = parser::PARSED_BYTES.get();
+    reset_block_builds();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.src.push_str("more tail words");
+    });
+    rt.frame(1.0 / 60.0);
+    let p1 = PARSES.get();
+    assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (0, 1), "append uses incremental tail parse");
+    assert!(parser::PARSED_BYTES.get() - b0 < base.len(), "append reparses only the tail");
+    assert_eq!(block_builds(), 0, "settled earlier blocks stay memoised under autolink(false)");
+
+    assert!(rt.find("https://explicit.example").is_some(), "explicit settled link remains active");
+    assert!(rt.find("https://tail.example").is_some(), "explicit tail link remains active");
+    assert!(rt.find("https://bare-settled.example").is_none(), "bare settled URL stays plain");
+    assert!(rt.find("http://www.plain-settled.example").is_none(), "bare settled www URL stays plain");
+    assert!(rt.find("https://bare-tail.example").is_none(), "bare tail URL stays plain");
+}
+
+#[test]
+fn cached_doc_and_stream_match_uncached_across_all_option_combinations() {
+    use rune::{Cx, Env, Runtime};
+
+    let doc = concat!(
+        "Visit https://bare.example\nand [explicit](https://explicit.example) or <https://angle.example>.\n\n",
+        "- item www.list.example\n  line two\n\n",
+        "> quote https://quote.example\n> continued\n\n",
+        "| Col |\n|---|\n| https://table.example |\n\n",
+        "tail *open https://tail.example",
+    );
+
+    let combos = [(true, false), (true, true), (false, false), (false, true)];
+
+    // Prefix-by-prefix streaming and settled parses, alternating option combinations on the same text.
+    for end in (1..=doc.len()).filter(|&i| doc.is_char_boundary(i)) {
+        let src = &doc[..end];
+        for (autolink, hard_breaks) in combos {
+            let ((s_blocks, s_sources, s_tasks, s_starts, s_maps), _) = stream_cached_with_meta(src, autolink, hard_breaks);
+            let (ws_blocks, ws_sources, ws_tasks, _, ws_starts, ws_maps) = parse_streaming_with(src, autolink, hard_breaks);
+            assert_eq!(*s_blocks, ws_blocks, "stream blocks mismatch ({autolink}, {hard_breaks}) for {src:?}");
+            assert_eq!(
+                (&*s_sources, &*s_tasks, &*s_starts, &*s_maps),
+                (&ws_sources[..], &ws_tasks[..], &ws_starts[..], &ws_maps[..]),
+                "stream metadata/maps mismatch ({autolink}, {hard_breaks}) for {src:?}"
+            );
+
+            let ((d_blocks, d_sources, d_tasks, d_starts, d_maps), _) = doc_cached_with_meta(src, autolink, hard_breaks);
+            let (wd_blocks, wd_sources, wd_tasks, _, wd_starts, wd_maps) = parse_doc_with(src, autolink, hard_breaks);
+            assert_eq!(*d_blocks, wd_blocks, "doc blocks mismatch ({autolink}, {hard_breaks}) for {src:?}");
+            assert_eq!(
+                (&*d_sources, &*d_tasks, &*d_starts, &*d_maps),
+                (&wd_sources[..], &wd_tasks[..], &wd_starts[..], &wd_maps[..]),
+                "doc metadata/maps mismatch ({autolink}, {hard_breaks}) for {src:?}"
+            );
+        }
+    }
+
+    // Bare URLs stay plain when autolink is off, while explicit links and angle-bracket links still work.
+    for hard_breaks in [false, true] {
+        let ((blocks_off, ..), _) = doc_cached_with_meta(doc, false, hard_breaks);
+        let Block::Para(p0) = &blocks_off[0] else { panic!("{blocks_off:?}") };
+        let urls: Vec<&str> = p0.links.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, ["https://explicit.example", "https://angle.example"]);
+        let ((blocks_on, ..), _) = doc_cached_with_meta(doc, true, hard_breaks);
+        let Block::Para(p0_on) = &blocks_on[0] else { panic!("{blocks_on:?}") };
+        let urls_on: Vec<&str> = p0_on.links.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls_on, ["https://bare.example", "https://explicit.example", "https://angle.example"]);
+    }
+
+    // Both CACHE and STREAMS keep all four option keys distinct and separate from each other.
+    CACHE.with_borrow(|c| {
+        for (autolink, hard_breaks) in combos {
+            assert!(c.peek(doc, autolink, hard_breaks).is_some(), "CACHE missing ({autolink}, {hard_breaks})");
+        }
+    });
+    STREAMS.with_borrow(|c| {
+        for (autolink, hard_breaks) in combos {
+            assert!(c.peek(doc, autolink, hard_breaks).is_some(), "STREAMS missing ({autolink}, {hard_breaks})");
+        }
+    });
+
+    // Toggling autolink on a live stream while appending triggers a fresh full parse (never reuses
+    // prefix blocks parsed under the other autolink mode) and updates earlier settled blocks.
+    struct LiveToggle {
+        src: String,
+        autolink: bool,
+    }
+    let mut live = Runtime::new(
+        LiveToggle {
+            src: "Settled https://toggle-live.example here.\n\nTail line 1\n".into(),
+            autolink: true,
+        },
+        |s: &LiveToggle, _: &mut Cx<LiveToggle>| {
+            col().w(480.0).child(
+                Markdown::new(s.src.clone())
+                    .streaming(true)
+                    .autolink(s.autolink)
+                    .on_link(|_: &mut LiveToggle, _| {})
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (480.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    live.frame(0.0);
+    assert!(live.find("https://toggle-live.example").is_some(), "autolink(true) links bare URL");
+
+    let p0 = PARSES.get();
+    reset_block_builds();
+    live.update(|s, tx| {
+        tx.instant();
+        s.autolink = false;
+        s.src.push_str("Tail line 2\n");
+    });
+    live.frame(1.0 / 60.0);
+    let p1 = PARSES.get();
+    assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (1, 0), "toggling autolink forces a fresh full parse");
+    assert!(block_builds() > 0, "settled earlier block rebuilds under new autolink mode");
+    assert!(live.find("https://toggle-live.example").is_none(), "toggling autolink(false) unlinks bare URL");
+
+    // Non-streaming autolink(false) with on_link (skips whole-doc El memo) hits CACHE on redraw.
+    struct Redraw {
+        tick: usize,
+    }
+    const SETTLED_SRC: &str = "Redraw cache check https://cached-settled.example and [ok](https://ok.example).";
+    let mut redraw = Runtime::new(
+        Redraw { tick: 0 },
+        |_: &Redraw, _: &mut Cx<Redraw>| {
+            col().w(480.0).child(
+                Markdown::new(SETTLED_SRC)
+                    .autolink(false)
+                    .on_link(|_: &mut Redraw, _| {})
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (480.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    redraw.frame(0.0);
+    let p0 = PARSES.get();
+    let b0 = parser::PARSED_BYTES.get();
+    redraw.update(|s, tx| {
+        tx.instant();
+        s.tick += 1;
+    });
+    redraw.frame(1.0 / 60.0);
+    assert_eq!(PARSES.get(), p0, "settled autolink(false) redraw hits CACHE without reparsing");
+    assert_eq!(parser::PARSED_BYTES.get(), b0, "settled autolink(false) redraw parses 0 bytes");
+}
+
+#[test]
+fn autolink_false_late_reference_definition_falls_back_to_full_parse() {
+    let prefix = "See [guide] and https://plain-ref.example.\n\nMiddle paragraph.\n\nTail paragraph.";
+    let full = format!("{prefix}\n\n[guide]: https://resolved.example");
+
+    // Streaming: appending a reference definition must fall back to a whole parse and resolve [guide].
+    let _ = stream_cached_with_meta(prefix, false, false);
+    let p0 = PARSES.get();
+    let ((s_blocks, s_sources, s_tasks, s_starts, s_maps), _) = stream_cached_with_meta(&full, false, false);
+    let p1 = PARSES.get();
+    assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (1, 0), "late reference definition triggers whole parse in STREAMS");
+    let (ws_blocks, ws_sources, ws_tasks, _, ws_starts, ws_maps) = parse_streaming_with(&full, false, false);
+    assert_eq!(*s_blocks, ws_blocks);
+    assert_eq!((&*s_sources, &*s_tasks, &*s_starts, &*s_maps), (&ws_sources[..], &ws_tasks[..], &ws_starts[..], &ws_maps[..]));
+    let Block::Para(p) = &s_blocks[0] else { panic!("{s_blocks:?}") };
+    assert_eq!(
+        p.links.iter().map(|(a, z, u)| (&p.text[*a..*z], u.as_str())).collect::<Vec<_>>(),
+        [("guide", "https://resolved.example")],
+        "reference link resolves while bare URL stays plain"
+    );
+
+    // Settled: same fallback and resolution in CACHE.
+    let _ = doc_cached_with_meta(prefix, false, false);
+    let p0 = PARSES.get();
+    let ((d_blocks, d_sources, d_tasks, d_starts, d_maps), _) = doc_cached_with_meta(&full, false, false);
+    let p1 = PARSES.get();
+    assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (1, 0), "late reference definition triggers whole parse in CACHE");
+    let (wd_blocks, wd_sources, wd_tasks, _, wd_starts, wd_maps) = parse_doc_with(&full, false, false);
+    assert_eq!(*d_blocks, wd_blocks);
+    assert_eq!((&*d_sources, &*d_tasks, &*d_starts, &*d_maps), (&wd_sources[..], &wd_tasks[..], &wd_starts[..], &wd_maps[..]));
+}
