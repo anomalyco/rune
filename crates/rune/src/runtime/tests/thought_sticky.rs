@@ -134,3 +134,36 @@ fn nested_thought_sticky_motion_gate() {
         .map(ToString::to_string).collect();
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// Nested rows track the same analytic spring; their displacements do not add.
+/// The enclosing row's acceleration is that of one 1,400-point spring.
+#[test]
+fn nested_thought_follows_one_spring() {
+    let mut rt = Runtime::new(Timeline { phase: Phase::Closed, virtualized: true, body: 1400.0 }, timeline, (400.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..30 { rt.frame(1.0 / 120.0); }
+    let mut max_nested_error = 0.0_f32;
+    let mut max_analytic_error = 0.0_f32;
+    let mut max_step = 0.0_f32;
+    for phase in [Phase::Open, Phase::Closing] {
+        rt.update(|s, _| s.phase = phase);
+        let (from, to) = if phase == Phase::Open { (156.0, 1556.0) } else { (1556.0, 156.0) };
+        let mut previous = from;
+        for f in 0..120 {
+            rt.frame(1.0 / 120.0);
+            let elements = rt.elements();
+            let id = |key| rt.node(&elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().path).unwrap().id;
+            let outer = &rt.motion.grows[&id("group-row")];
+            let inner = &rt.motion.grows[&id("thought-row")];
+            max_nested_error = max_nested_error.max((outer.h - inner.h - 128.0).abs());
+            let (h, _) = rune_motion::Spring::new(0.18, 0.0).sample(from, 0.0, to, (f + 1) as f32 / 120.0);
+            max_analytic_error = max_analytic_error.max((outer.h - h).abs());
+            max_step = max_step.max((outer.h - previous).abs());
+            previous = outer.h;
+        }
+    }
+    println!("nested-error={max_nested_error:.6} analytic-error={max_analytic_error:.6} max-step={max_step:.3}");
+    assert!(max_nested_error < 0.01, "nested tracks compound: {max_nested_error}");
+    // A staged opening lands its final sub-point instead of sampling the infinite tail.
+    assert!(max_analytic_error < 1.0, "not one analytic spring: {max_analytic_error}");
+}
