@@ -19,6 +19,12 @@ fn num(v: f32) -> String {
     if r == r.trunc() { format!("{}", r as i64) } else { format!("{r}") }
 }
 
+/// Formats a flex factor so small positive weights (e.g. `0.001`) stay non-zero in CSS rather
+/// than rounding to `0` and disabling flexing.
+fn flex_num(v: f32) -> String {
+    if v > 0.0 && v < 0.01 { format!("{v}") } else { num(v) }
+}
+
 fn px(v: f32) -> String {
     if v == 0.0 { "0".into() } else { format!("{}px", num(v)) }
 }
@@ -134,8 +140,8 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     }
     push_len(&mut d, "row-gap", s.gap.height.into_raw(), "0");
     push_len(&mut d, "column-gap", s.gap.width.into_raw(), "0");
-    if s.flex_grow != 0.0 { d.push(("flex-grow", num(s.flex_grow))); }
-    if s.flex_shrink != 1.0 { d.push(("flex-shrink", num(s.flex_shrink))); }
+    if s.flex_grow != 0.0 { d.push(("flex-grow", flex_num(s.flex_grow))); }
+    if s.flex_shrink != 1.0 { d.push(("flex-shrink", flex_num(s.flex_shrink))); }
     push_len(&mut d, "flex-basis", s.flex_basis.into_raw(), "auto");
     if matches!(s.position, Position::Absolute | Position::Fixed) {
         d.push(("position", "absolute".into()));

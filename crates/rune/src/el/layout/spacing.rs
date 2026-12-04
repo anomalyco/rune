@@ -336,9 +336,9 @@ impl El {
         self.style.set_justify_content(JustifyContent::SPACE_EVENLY);
         self
     }
-    /// Minimum width in points. Preserved by [`El::shrink`] and the single-line truncation
-    /// builders in either call order; pass `.min_w(0.0)` after an earlier explicit minimum to
-    /// override it down to zero.
+    /// Minimum width in points. Preserved by [`El::shrink`], [`El::shrink_by`], and the
+    /// single-line truncation builders in either call order; pass `.min_w(0.0)` after an earlier
+    /// explicit minimum to override it down to zero.
     #[inline]
     pub fn min_w(mut self, w: f32) -> Self {
         self.set_min_w(w);

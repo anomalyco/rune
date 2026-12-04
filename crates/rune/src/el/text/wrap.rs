@@ -178,7 +178,9 @@ impl El {
             t.max_lines = 0;
             cut(t);
         }
-        self.style.set_flex_shrink(1.0);
+        if self.style.flex_shrink() == 0.0 {
+            self.style.set_flex_shrink(1.0);
+        }
         if self.style.min_size().width.is_auto() {
             self.style.set_min_width(length(0.0));
         }
