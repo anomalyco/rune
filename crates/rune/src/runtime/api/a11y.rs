@@ -103,15 +103,13 @@ impl<S: 'static> Runtime<S> {
     #[cfg(target_arch = "wasm32")]
     #[inline(always)]
     pub(crate) fn web_focus_field(&mut self) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.web_focus_field(&mut app)
+        self.with_scoped_driver(|core, app| core.web_focus_field(app))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_edit_context(&mut self, mirror: &mut web_runtime::Mirror) -> Option<bool> {
-        let (core, mut app) = self.split_mut();
-        core.web_edit_context(&mut app, mirror)
+        self.with_scoped_driver(|core, app| core.web_edit_context(app, mirror))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
@@ -121,8 +119,7 @@ impl<S: 'static> Runtime<S> {
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_key(&mut self, event: &serde_json::Value) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.web_key(&mut app, event)
+        self.with_scoped_driver(|core, app| core.web_key(app, event))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
@@ -132,21 +129,18 @@ impl<S: 'static> Runtime<S> {
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_secure_replace(&mut self, key: &str, text: String) {
-        let (core, mut app) = self.split_mut();
-        core.web_secure_replace(&mut app, key, text);
+        self.with_scoped_driver(|core, app| core.web_secure_replace(app, key, text));
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_autofill(&mut self, key: &str, text: String, secure: bool) {
-        let (core, mut app) = self.split_mut();
-        core.web_autofill(&mut app, key, text, secure);
+        self.with_scoped_driver(|core, app| core.web_autofill(app, key, text, secure));
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_edit(&mut self, event: &serde_json::Value, mirror: &mut web_runtime::Mirror) {
-        let (core, mut app) = self.split_mut();
-        core.web_edit(&mut app, event, mirror);
+        self.with_scoped_driver(|core, app| core.web_edit(app, event, mirror));
     }
 }

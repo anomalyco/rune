@@ -41,14 +41,16 @@ impl<S: 'static> HeadlessSharedState<S> {
 /// Secondary shared windows owned by a headless primary [`Runtime<S>`].
 pub(crate) struct HeadlessSharedWindows<S: 'static> {
     defaults: SharedWindowDefaults,
+    turn_scope: Option<crate::app::TurnScope<S>>,
     revision: u64,
     windows: Vec<HeadlessSecondaryWindow<S>>,
 }
 
 impl<S: 'static> HeadlessSharedWindows<S> {
-    fn new(defaults: SharedWindowDefaults) -> Self {
+    fn new(defaults: SharedWindowDefaults, turn_scope: Option<crate::app::TurnScope<S>>) -> Self {
         Self {
             defaults,
+            turn_scope,
             revision: 0,
             windows: Vec::new(),
         }
@@ -87,6 +89,7 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         spec: SharedWindowSpec<S>,
         handle: WindowHandle,
         defaults: &SharedWindowDefaults,
+        turn_scope: Option<crate::app::TurnScope<S>>,
         env: Env,
         revision: u64,
     ) -> Self {
@@ -98,6 +101,7 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         let (mut core, mut hooks) = shared_window_parts(
             &spec,
             defaults,
+            turn_scope,
             size,
             env,
             Arc::new(|| {}),
@@ -203,14 +207,14 @@ impl<S: 'static> Runtime<S> {
         startup: Vec<(SharedWindowSpec<S>, WindowHandle)>,
     ) {
         let primary_key = self.core().window_key().unwrap_or("main").to_owned();
-        let mut host = HeadlessSharedWindows::new(defaults);
+        let mut host = HeadlessSharedWindows::new(defaults, self.hooks.turn_scope);
         for (spec, handle) in startup {
             if spec.key.is_empty() || spec.key == primary_key || host.has_key(&spec.key) {
                 #[cfg(debug_assertions)]
                 eprintln!("rune: skipping invalid or duplicate shared window key {:?}", spec.key);
                 continue;
             }
-            let win = HeadlessSecondaryWindow::from_spec(spec, handle, &host.defaults, env, host.revision);
+            let win = HeadlessSecondaryWindow::from_spec(spec, handle, &host.defaults, host.turn_scope, env, host.revision);
             host.windows.push(win);
         }
         self.hooks.shared_windows = Some(Box::new(HeadlessSharedState::Host(host)));
@@ -351,7 +355,7 @@ impl<S: 'static> Runtime<S> {
                 eprintln!("rune: skipping invalid or duplicate shared window key {:?}", spec.key);
                 continue;
             }
-            let win = HeadlessSecondaryWindow::from_spec(spec, handle, &host.defaults, env, host.revision);
+            let win = HeadlessSecondaryWindow::from_spec(spec, handle, &host.defaults, host.turn_scope, env, host.revision);
             host.windows.push(win);
             added = true;
         }

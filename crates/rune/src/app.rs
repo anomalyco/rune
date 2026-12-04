@@ -56,7 +56,6 @@ pub(crate) use web_island::IslandControl;
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeConfig};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use dev_state::DevState;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::QuitRequestHook;
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
@@ -107,8 +106,6 @@ pub struct App<S: 'static> {
     pub(crate) on_quit_request: Option<QuitRequestHook<S>>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) turn_scope: Option<TurnScope<S>>,
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
@@ -237,8 +234,6 @@ impl<S: 'static> App<S> {
             on_quit_request: None,
             on_close: None,
             on_quit: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            turn_scope: None,
             on_rest: None,
             on_memory_warning: None,
             on_reopen: None,

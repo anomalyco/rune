@@ -99,7 +99,7 @@ impl MockWindowFrame {
             on_open_args: None,
         on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-            turn_scope: None,
+            turn_scope: None, turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -322,7 +322,7 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
         on_open_args: None,
         on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -692,7 +692,7 @@ fn window_app_forwards_release_compositor_gpu() {
         on_open_args: None,
         on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -797,7 +797,7 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
         on_open_args: None,
         on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]

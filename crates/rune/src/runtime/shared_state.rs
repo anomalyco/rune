@@ -16,6 +16,9 @@ use std::rc::{Rc, Weak};
 
 mod headless;
 pub(crate) use headless::HeadlessSharedState;
+#[cfg(test)]
+#[path = "shared_state/turn_scope_tests.rs"]
+mod turn_scope_tests;
 
 use super::{AppDriver, AppRefMut, Env, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker};
 use crate::SharedWindowSpec;
@@ -113,6 +116,7 @@ pub(crate) struct SharedState<S: 'static> {
     peers: RefCell<Vec<SharedPeer>>,
     next_peer_id: Cell<u64>,
     defaults: RefCell<Option<SharedWindowDefaults>>,
+    turn_scope: Cell<Option<crate::app::TurnScope<S>>>,
 }
 
 impl<S: 'static> SharedState<S> {
@@ -124,6 +128,7 @@ impl<S: 'static> SharedState<S> {
             peers: RefCell::new(Vec::new()),
             next_peer_id: Cell::new(1),
             defaults: RefCell::new(None),
+            turn_scope: Cell::new(None),
         })
     }
 
@@ -135,6 +140,7 @@ impl<S: 'static> SharedState<S> {
             peers: RefCell::new(Vec::new()),
             next_peer_id: Cell::new(1),
             defaults: RefCell::new(None),
+            turn_scope: Cell::new(None),
         })
     }
 
@@ -149,6 +155,14 @@ impl<S: 'static> SharedState<S> {
 
     pub(crate) fn defaults(&self) -> SharedWindowDefaults {
         self.defaults.borrow().clone().unwrap_or_default()
+    }
+
+    pub(crate) fn set_turn_scope(&self, scope: Option<crate::app::TurnScope<S>>) {
+        self.turn_scope.set(scope);
+    }
+
+    pub(crate) fn turn_scope(&self) -> Option<crate::app::TurnScope<S>> {
+        self.turn_scope.get()
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -347,7 +361,60 @@ impl<S: 'static> SharedRuntime<S> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_turn_scope(&mut self) -> Option<crate::app::TurnScope<S>> {
+        self.hooks.as_mut().and_then(|h| h.turn_scope.take())
+    }
+
+    #[inline(always)]
+    fn in_turn_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.hooks.as_ref().is_none_or(|h| h.turn_scope.is_none() || h.turn_scope_open) {
+            return f(self);
+        }
+        self.in_turn_scope_cold(f)
+    }
+
+    #[cold]
+    fn in_turn_scope_cold<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(scope) = self.hooks.as_ref().and_then(|h| h.turn_scope) else { return f(self); };
+        let key = self.core.window_key_rc();
+        self.run_turn_scope_hook(scope, key.as_deref(), true);
+        struct Guard<'a, S: 'static> {
+            rt: &'a mut SharedRuntime<S>,
+            scope: crate::app::TurnScope<S>,
+            key: Option<Rc<str>>,
+        }
+        impl<S: 'static> Drop for Guard<'_, S> {
+            fn drop(&mut self) {
+                if let Some(h) = self.rt.hooks.as_mut() { h.turn_scope_open = false; }
+                self.rt.run_turn_scope_hook(self.scope, self.key.as_deref(), false);
+            }
+        }
+        if let Some(h) = self.hooks.as_mut() { h.turn_scope_open = true; }
+        let guard = Guard { rt: self, scope, key };
+        f(guard.rt)
+    }
+
+    fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
+        let invoke = |state: &mut S| if enter { scope.enter(state, key) } else { scope.leave(state, key) };
+        if self.core.panic_recovery_enabled() {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(&mut *self.shared.borrow_mut())));
+            if let Err(payload) = res {
+                let mut payload = Some(payload);
+                self.with_driver_unscoped(&mut |core, driver| {
+                    if let Some(p) = payload.take() { core.handle_caught_panic(driver, crate::PanicPhase::Update, p); }
+                });
+            }
+        } else {
+            invoke(&mut *self.shared.borrow_mut());
+        }
+    }
+
     pub(crate) fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        self.in_turn_scope(|rt| rt.with_driver_unscoped(f));
+    }
+
+    fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         self.sync_shared_revision();
         let (poll, on_key) = (self.poll, self.on_key);
         let mut mutated = false;
@@ -382,6 +449,14 @@ impl<S: 'static> SharedRuntime<S> {
     }
 
     fn update_inner(
+        &mut self,
+        f: impl FnOnce(&mut S, &mut Tx) -> bool,
+        ordered: bool,
+    ) -> (bool, Option<NonZeroU64>) {
+        self.in_turn_scope(|rt| rt.update_inner_unscoped(f, ordered))
+    }
+
+    fn update_inner_unscoped(
         &mut self,
         f: impl FnOnce(&mut S, &mut Tx) -> bool,
         ordered: bool,
@@ -448,15 +523,17 @@ impl<S: 'static> SharedRuntime<S> {
         let hooks = self.hooks.take().expect("shared runtime hooks are already lent");
         let rt = Runtime::from_parts(core, state, self.poll, self.on_key, hooks);
         let mut guard = Guard { slot: self, rt: Some(rt) };
-        f(guard.rt.as_mut().expect("temporary runtime present"))
+        guard.rt.as_mut().expect("temporary runtime present").in_turn_scope(f)
     }
 }
 
 /// Builds the per-window [`RuntimeCore`] and [`RuntimeHooks<S>`] for a shared secondary window
 /// described by `spec`, applying app-level `defaults` and window-level overrides.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shared_window_parts<S: 'static>(
     spec: &SharedWindowSpec<S>,
     defaults: &SharedWindowDefaults,
+    turn_scope: Option<crate::app::TurnScope<S>>,
     size: (f32, f32),
     env: Env,
     waker: Waker,
@@ -508,6 +585,7 @@ pub(crate) fn shared_window_parts<S: 'static>(
     hooks.on_mods = spec.on_mods;
     hooks.on_visibility = spec.on_visibility;
     hooks.on_ime = spec.on_ime;
+    hooks.turn_scope = turn_scope;
 
     (core, hooks)
 }
@@ -526,6 +604,7 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     let (core, hooks) = shared_window_parts(
         spec,
         &defaults,
+        shared.turn_scope(),
         size,
         env,
         waker.clone(),
@@ -569,6 +648,7 @@ impl<S: 'static> HostRuntime<S> {
         let (core, state, poll, on_key, hooks) = rt.into_parts();
         shared.install(state);
         shared.set_defaults(defaults);
+        shared.set_turn_scope(hooks.turn_scope);
         let peer = shared.subscribe(waker);
         Self::Shared(SharedRuntime::new(core, shared, peer, poll, on_key, hooks))
     }
@@ -590,11 +670,28 @@ impl<S: 'static> HostRuntime<S> {
                 if let Some(d) = defaults {
                     shared.set_defaults(d.clone());
                 }
+                shared.set_turn_scope(hooks.turn_scope);
                 let peer = shared.subscribe(waker);
                 *self = Self::Shared(SharedRuntime::new(core, Rc::clone(&shared), peer, poll, on_key, hooks));
                 shared
             }
             Self::Transitioning => unreachable!("HostRuntime::Transitioning is transient"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_turn_scope(&mut self) -> Option<crate::app::TurnScope<S>> {
+        match self {
+            Self::Owned(rt) => rt.hooks.turn_scope.take(),
+            Self::Shared(rt) => rt.take_turn_scope(),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_shared_turn_scope(&mut self, scope: crate::app::TurnScope<S>) {
+        if let Self::Shared(rt) = self {
+            rt.shared.set_turn_scope(Some(scope));
         }
     }
 
@@ -639,10 +736,7 @@ impl<S: 'static> HostRuntime<S> {
 
     pub(crate) fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         match self {
-            Self::Owned(rt) => {
-                let (core, mut driver) = rt.split_mut();
-                f(core, &mut driver);
-            }
+            Self::Owned(rt) => rt.with_scoped_driver(|core, driver| f(core, driver)),
             Self::Shared(rt) => rt.with_driver(f),
             Self::Transitioning => unreachable!(),
         }
@@ -676,6 +770,7 @@ impl<S: 'static> HostRuntime<S> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn with_state_ref<R>(&self, f: impl FnOnce(&S) -> R) -> R {
         match self {
             Self::Owned(rt) => f(&rt.state),
@@ -683,6 +778,14 @@ impl<S: 'static> HostRuntime<S> {
                 let state = rt.shared.borrow();
                 f(&*state)
             }
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    pub(crate) fn with_scoped_state_ref<R>(&mut self, f: impl FnOnce(&S) -> R) -> R {
+        match self {
+            Self::Owned(rt) => rt.in_turn_scope(|rt| f(&rt.state)),
+            Self::Shared(rt) => rt.in_turn_scope(|rt| f(&*rt.shared.borrow())),
             Self::Transitioning => unreachable!(),
         }
     }
@@ -715,7 +818,7 @@ impl<S: 'static> HostRuntime<S> {
 
     pub(crate) fn with_runtime_mut<R>(&mut self, f: impl FnOnce(&mut Runtime<S>) -> R) -> R {
         match self {
-            Self::Owned(rt) => f(rt),
+            Self::Owned(rt) => rt.in_turn_scope(f),
             Self::Shared(rt) => rt.with_runtime_temporarily(f),
             Self::Transitioning => unreachable!(),
         }

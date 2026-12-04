@@ -324,6 +324,10 @@ impl RuntimeCore {
         self.host.window_key()
     }
 
+    pub(crate) fn window_key_rc(&self) -> Option<Rc<str>> {
+        self.host.window_key.clone()
+    }
+
     /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report; a change re-runs the view
     /// and its memos.
     #[inline]
