@@ -127,6 +127,30 @@ fn flags_metadata_invariants() {
 }
 
 #[test]
+fn experimental_flags_are_identified_in_metadata_and_help() {
+    let experimental = [
+        "--stage-only", "--seekable", "--video-fps", "--until-idle",
+        "--max-duration", "--clip-out", "--json", "--list-stories",
+    ];
+    let all = flags_for(true);
+    for name in experimental {
+        assert!(all.iter().any(|spec| spec.name == name), "missing experimental flag {name}");
+    }
+    let (regular_help, experimental_help) = HELP.split_once("Experimental flags (subject to change):")
+        .expect("help must label experimental flags as subject to change");
+    let listed: Vec<_> = experimental_help.lines()
+        .filter_map(|line| line.split_whitespace().next().filter(|word| word.starts_with("--")))
+        .collect();
+    assert_eq!(listed, experimental);
+    for spec in all {
+        assert_eq!(spec.experimental, experimental.contains(&spec.name), "incorrect status for {}", spec.name);
+        if spec.experimental {
+            assert!(!regular_help.contains(spec.name), "{} appears outside experimental help", spec.name);
+        }
+    }
+}
+
+#[test]
 fn flags_and_parser_stay_synchronized() {
     struct TempFile(PathBuf);
     impl Drop for TempFile {
@@ -159,6 +183,11 @@ fn flags_and_parser_stay_synchronized() {
             "--script" => (vec![], Some("script.json")),
             "--frames" | "--every" | "--cols" | "--cpu-boot-threads" => (vec![], Some("4")),
             "--fps" => (vec![], Some("60")),
+            "--video-fps" => (vec!["--video", "out.mp4"], Some("60")),
+            "--seekable" => (vec!["--video", "out.mp4"], None),
+            "--until-idle" | "--max-duration" => (vec![], Some("0.5")),
+            "--clip-out" | "--list-stories" => (vec![], Some("clip.json")),
+            "--stage-only" => (vec!["--playground", "--video", "out.mp4"], None),
             "--out" => (vec![], Some("frames")),
             "--video" => (vec![], Some("out.mp4")),
             "--duration" => (vec![], Some("auto")),

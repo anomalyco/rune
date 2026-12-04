@@ -39,20 +39,42 @@ impl Timeline {
                 Err(format!("no mark {spec:?} in the script (marks: {known})"))
             }
         };
-        let fps = args.fps.max(1.0);
+        let fps = if args.fps > 0.0 { args.fps } else { 1.0 };
         let dt = 1.0 / fps;
         let start = args.start_mark.as_ref().map_or(Ok(args.start), resolve)?;
         let at = args.at_mark.as_ref().map(resolve).transpose()?.or(args.at);
         let start_frame = (start * fps).round() as usize;
+        let tree_times = args.tree_at.iter().map(|spec| match spec {
+            TreeTime::Seconds(s) => Ok(*s),
+            TreeTime::Mark(m) => resolve(m),
+        }).collect::<Result<Vec<_>, String>>()?;
+        let tree_frames: Vec<_> = tree_times.iter().enumerate()
+            .map(|(i, t)| ((t * fps).round() as usize, i)).collect();
+        let max_tree = tree_frames.iter().map(|&(f, _)| f).max().unwrap_or(0);
+        let required = start_frame.max(at.map_or(0, |t| (t * fps).round() as usize)).max(max_tree);
+        let cap_frame = if let Some(cap) = args.max_duration {
+            let frame = (cap * fps).floor() as usize;
+            if start > cap { return Err("--max-duration is earlier than --start".into()); }
+            if at.is_some_and(|t| t > cap) { return Err("--max-duration is earlier than --at".into()); }
+            if tree_times.iter().any(|t| *t > cap) { return Err("--max-duration is earlier than --tree-at".into()); }
+            if required > frame { return Err("--max-duration excludes a requested capture frame at this --fps".into()); }
+            Some(frame)
+        } else {
+            args.until_idle.map(|_| ((30.0 * fps).floor() as usize).max(required))
+        };
         let script_end = script.last().map_or(0.0, |e| e.t);
         // Output without a length runs to the `end` mark, or one second after the script.
         let until = |t: f64| ((t * fps).round() as usize).saturating_sub(start_frame) + 1;
         let auto = || until(mark("end").unwrap_or(script_end + 1.0));
-        let frames = args.frames.unwrap_or_else(|| match (args.duration, args.video.is_some() || args.out.is_some()) {
+        let mut frames = args.frames.unwrap_or_else(|| match (args.duration, args.video.is_some() || args.out.is_some() || args.strip.is_some() || args.clip_out.is_some()) {
             (Some(Length::Seconds(d)), _) => (d * fps).round().max(1.0) as usize,
             (Some(Length::Auto), _) | (None, true) => auto(),
             (None, false) => 0,
         });
+        if let Some(cap) = cap_frame && args.frames.is_none()
+            && (args.duration.is_none() || args.until_idle.is_some() && args.duration == Some(Length::Auto)) {
+            frames = cap.saturating_sub(start_frame) + 1;
+        }
         let snap_t = at.unwrap_or(if frames > 0 {
             (start_frame + frames - 1) as f64 * dt
         } else if script.is_empty() {
@@ -60,13 +82,16 @@ impl Timeline {
         } else {
             script_end + 1.0
         });
-        let snap_frame = (snap_t * fps).round() as usize;
-        let tree_frames: Vec<(usize, usize)> = args.tree_at.iter().enumerate().map(|(i, spec)| {
-            let t = match spec { TreeTime::Seconds(s) => *s, TreeTime::Mark(m) => resolve(m)? };
-            Ok(((t * fps).round() as usize, i))
-        }).collect::<Result<Vec<_>, String>>()?;
-        let max_tree = tree_frames.iter().map(|&(f, _)| f).max().unwrap_or(0);
-        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1).max(max_tree);
+        let mut snap_frame = (snap_t * fps).round() as usize;
+        let mut last_frame = snap_frame.max(start_frame + frames.max(1) - 1).max(max_tree);
+        if let Some(cap) = cap_frame {
+            last_frame = last_frame.min(cap);
+            frames = frames.min((last_frame + 1).saturating_sub(start_frame));
+        }
+        if at.is_none() { snap_frame = snap_frame.min(last_frame); }
+        if args.video.is_some() && frames == 0 {
+            return Err("--video needs at least one frame in the capture range".into());
+        }
         Ok(Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame })
     }
 }

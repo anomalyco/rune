@@ -63,6 +63,8 @@ pub struct FlagSpec {
     pub feature: Option<&'static str>,
     /// Whether the flag may be passed more than once (for example `--crop`).
     pub repeatable: bool,
+    /// Whether this flag is experimental and subject to change.
+    pub experimental: bool,
 }
 
 macro_rules! define_flags {
@@ -74,6 +76,7 @@ macro_rules! define_flags {
             value: $value:expr,
             $(feature: $feature:expr,)?
             $(repeatable: $repeatable:expr,)?
+            $(experimental: $experimental:expr,)?
             description: $description:expr $(,)?
         }
     ),* $(,)?) => {
@@ -99,6 +102,7 @@ macro_rules! define_flags {
                     description: $description,
                     feature: define_flags!(@opt $($feature)?),
                     repeatable: define_flags!(@bool $($repeatable)?),
+                    experimental: define_flags!(@bool $($experimental)?),
                 },
             )*
         ];
@@ -141,6 +145,54 @@ define_flags! {
         value: FlagValue::Required("NAME"),
         description: "start from a named scene (--list-scenes)",
     },
+    VideoFps => {
+        name: "--video-fps",
+        value: FlagValue::Required("N"),
+        experimental: true,
+        description: "encoded frame rate (default --fps)",
+    },
+    Seekable => {
+        name: "--seekable",
+        value: FlagValue::None,
+        experimental: true,
+        description: "encode all-intra H.264 or VP9 for frame-accurate seeking",
+    },
+    UntilIdle => {
+        name: "--until-idle",
+        value: FlagValue::Required("SECS"),
+        experimental: true,
+        description: "stop after continuous idle with no remaining events or scheduled wakes",
+    },
+    MaxDuration => {
+        name: "--max-duration",
+        value: FlagValue::Required("SECS"),
+        experimental: true,
+        description: "cap total virtual capture time",
+    },
+    ClipOut => {
+        name: "--clip-out",
+        value: FlagValue::Required("PATH.json"),
+        experimental: true,
+        description: "write machine-readable clip metadata",
+    },
+    StageOnly => {
+        name: "--stage-only",
+        value: FlagValue::None,
+        experimental: true,
+        description: "crop playground pixel outputs to the stage",
+    },
+    Json => {
+        name: "--json",
+        value: FlagValue::None,
+        experimental: true,
+        description: "list scenes as JSON",
+    },
+    ListStories => {
+        name: "--list-stories",
+        value: FlagValue::Optional("PATH.json"),
+        experimental: true,
+        description: "list story metadata as JSON without a window (default stdout)",
+    },
     ListScenes => {
         name: "--list-scenes",
         value: FlagValue::None,
@@ -159,7 +211,7 @@ define_flags! {
     WholeWindow => {
         name: "--whole-window",
         value: FlagValue::None,
-        description: "capture the whole window instead of only the stage with --playground and --snap",
+        description: "capture the whole window; keyed crops can search outside the playground stage",
     },
     Settle => {
         name: "--settle",
@@ -260,7 +312,7 @@ define_flags! {
         name: "--crop",
         value: FlagValue::Required("x,y,w,h|KEY"),
         repeatable: true,
-        description: "crop --snap to a key/path or stack x,y,w,h regions in --strip (repeatable)",
+        description: "crop pixel outputs to a key/path or stack x,y,w,h regions in --strip (repeatable)",
     },
     Every => {
         name: "--every",

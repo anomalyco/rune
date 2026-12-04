@@ -43,3 +43,27 @@ pub(crate) fn crop(px: &[u8], w: u32, [x, y, cw, ch]: [u32; 4]) -> Vec<u8> {
     };
     (0..ch).flat_map(row).copied().collect()
 }
+
+/// A clip crop is fixed after the first layout. Playground videos remain whole-window
+/// unless explicitly cropped. Pad the right/bottom by a pixel for 4:2:0 codecs.
+pub(crate) fn clip_rect(rt: &crate::runtime::RuntimeCore, args: &Args, scale: f32, size: (u32, u32)) -> Option<[u32; 4]> {
+    if !args.capture_crop_requested() || (args.video.is_none() && args.out.is_none() && args.strip.is_none()) { return None; }
+    snap_rect(rt, args, scale, size).map(even)
+}
+
+pub(crate) fn even([x, y, w, h]: [u32; 4]) -> [u32; 4] {
+    [x, y, w + w % 2, h + h % 2]
+}
+
+/// Keeps the locked clip rectangle through resizes, padding any pixels outside the frame.
+pub(crate) fn padded(px: &[u8], size: (u32, u32), [x, y, w, h]: [u32; 4]) -> Vec<u8> {
+    let mut out = vec![0; w as usize * h as usize * 4];
+    let width = w.min(size.0.saturating_sub(x)) as usize * 4;
+    for row in 0..h.min(size.1.saturating_sub(y)) {
+        if width == 0 { break; }
+        let src = ((y + row) as usize * size.0 as usize + x as usize) * 4;
+        let dst = row as usize * w as usize * 4;
+        out[dst..dst + width].copy_from_slice(&px[src..src + width]);
+    }
+    out
+}

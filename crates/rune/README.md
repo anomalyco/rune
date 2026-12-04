@@ -294,6 +294,52 @@ $S --window KEY --list-windows                 # select a secondary window or ov
   with `--playground` to browse stories across themes, scales, and reduced motion, or snapshot
   them headlessly by story ID.
 
+### Recording clips
+
+The new capture and discovery flags (`--stage-only`, `--seekable`, `--video-fps`,
+`--until-idle`, `--max-duration`, `--clip-out`, `--json` and `--list-stories`) are
+experimental and subject to change. CLI integrations can read `FlagSpec::experimental`.
+
+Use the real app's scenes and fixture arguments alongside Rune's script and capture flags:
+
+```sh
+$S --list-scenes --json
+$S --list-stories stories.json                 # omit the path for stdout
+$S --scene light --script examples/settings/scripts/demo.json \
+   --video clip.mp4 --fps 120 --seekable \
+   --until-idle 0.4 --max-duration 8 --clip-out clip.json
+$S --playground 'Controls/Button' --stage-only --video button.mp4 --fps 240 --video-fps 60
+```
+
+- `--crop KEY` crops `--video`, `--out` and `--strip` to the element's laid-out
+  rectangle at the first captured frame (`--start`, after scripted setup),
+  locked for the run and padded to even pixel dimensions. Pixels outside the window
+  are transparent black. Strip coordinate crops are relative to this cropped frame.
+- Playground videos, frame dumps and strips still capture the whole window by default.
+  `--stage-only` opts into the stage; `--whole-window` also lets a keyed crop find elements
+  outside the stage. Snapshots retain their existing stage-by-default behavior.
+- `--seekable` makes every H.264/VP9 frame a keyframe. `--video-fps N` sets the container's
+  rate, defaulting to `--fps`; virtual time still advances by `1 / fps`. Thus 240/60
+  records 4× slow motion without duplicated frames.
+- `--until-idle SECS` requires uninterrupted rest after all script events and scheduled wakes
+  (including `Play::after`) finish. Frame zero cannot stop the run. `--max-duration SECS`
+  caps virtual time, including time before `--start`; idle-stop defaults to a 30-second cap,
+  extended to include explicit start, snapshot and tree checkpoints. An explicit cap before
+  those checkpoints is an error, as is a video capture with no frames in range.
+  Explicit frame counts and numeric durations remain upper bounds. Implicit end snapshots
+  follow an early stop; explicit snapshot and tree checkpoints keep the run alive until reached.
+- `--clip-out PATH.json` writes scene/story/variant, point and pixel sizes, crop, both rates,
+  frames written, playback duration, script marks, final idle-span start, animation-frame count
+  and CPU-time p50/p95 (milliseconds). Frame indices in marks and `idleAtFrame` use the virtual
+  clock's frame zero. `durationSec` is written-frame count divided by playback rate.
+  `--trace` headers include `cropPx` and `cropOriginPt` when the clip is cropped; translate
+  trace rectangles with `point * scale - cropPx.origin`. Cropped traces begin at `--start`,
+  retaining global virtual timestamps so the header can include the resolved crop.
+- Scene/story discovery creates neither app state nor a GPU/window. Story JSON includes path,
+  group, name, layout, frame, triggers, variants, side-key and live-page metadata.
+  Keyed crops, idle-stop and clip sidecars operate on single-window captures (including
+  `--window KEY`), not the `--desktop` compositor.
+
 ## Live Rust editing
 
 Use [`rune-cli`](../rune-cli/README.md) (`rune dev`) for cross-platform hot-patching and

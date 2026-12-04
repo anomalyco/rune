@@ -1,0 +1,1 @@
+- Headless captures can crop videos, frame dumps and strips to an element or playground stage, encode seekable all-intra clips at a separate playback rate, stop after sustained idle with a duration cap, and export clip metadata and GPU-free scene/story manifests. The new flags are experimental and subject to change, labeled in help and exposed through `FlagSpec::experimental`.

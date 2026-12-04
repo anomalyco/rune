@@ -221,6 +221,11 @@ impl RuntimeCore {
         self.logical_wake_deadline()
     }
 
+    /// Includes wakes queued by handlers that have not yet been scheduled on the clock.
+    pub(crate) fn has_pending_wakes(&self) -> bool {
+        !self.frame.pending.wakes.is_empty() || self.wake_deadline().is_some()
+    }
+
     /// The native window or overlay's frame counts; `None` headless.
     pub fn surface_stats(&self) -> Option<crate::SurfaceStats> {
         self.host.surface_stats.as_deref().map(crate::frame::surface_stats::read)

@@ -20,6 +20,14 @@ pub struct Args {
     pub frames: Option<usize>,
     pub start: f64,
     pub fps: f64,
+    pub(crate) video_fps: Option<f64>,
+    pub(crate) seekable: bool,
+    pub(crate) until_idle: Option<f64>,
+    pub(crate) max_duration: Option<f64>,
+    pub(crate) clip_out: Option<PathBuf>,
+    pub(crate) stage_only: bool,
+    pub(crate) json: bool,
+    pub(crate) list_stories: Option<Option<PathBuf>>,
     pub out: Option<PathBuf>,
     pub tree: Option<PathBuf>,
     /// `--tree-at T1,T2,...`: additional virtual times (seconds or `mark:NAME±S`) to write
@@ -60,10 +68,10 @@ pub struct Args {
     pub(crate) playground: Option<Option<String>>,
     /// `--variant N|NAME`: the variant `--playground` opens its story on.
     pub(crate) variant: Option<String>,
-    /// `--crop KEY`: crop `--snap` to the element with this key or path; with `--playground`,
+    /// `--crop KEY`: crop pixel outputs to the element with this key or path; with `--playground`,
     /// on the stage unless `whole_window`.
     pub(crate) crop_key: Option<String>,
-    /// `--whole-window`: `--snap` with `--playground` takes the whole window, not just the stage.
+    /// `--whole-window`: snapshots include the playground chrome; keyed crops search the whole window.
     pub(crate) whole_window: bool,
     /// `--settle`: run up to 3 zero-dt passes at the `--snap`/`--tree` capture frame so layout
     /// callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`, `on_drawn_layout`,
@@ -238,6 +246,14 @@ impl Args {
                     if a.start_mark.is_none() { a.start = num(&v); }
                 }
                 Some(FlagId::Fps) => a.fps = num(&val(&mut i)),
+                Some(FlagId::VideoFps) => a.video_fps = Some(num(&val(&mut i))),
+                Some(FlagId::Seekable) => a.seekable = true,
+                Some(FlagId::UntilIdle) => a.until_idle = Some(num(&val(&mut i))),
+                Some(FlagId::MaxDuration) => a.max_duration = Some(num(&val(&mut i))),
+                Some(FlagId::ClipOut) => a.clip_out = Some(val(&mut i).into()),
+                Some(FlagId::StageOnly) => a.stage_only = true,
+                Some(FlagId::Json) => a.json = true,
+                Some(FlagId::ListStories) => a.list_stories = Some(crate::playground::arg(&argv, &mut i).map(Into::into)),
                 Some(FlagId::Out) => a.out = Some(val(&mut i).into()),
                 Some(FlagId::Video) => a.video = Some(val(&mut i).into()),
                 Some(FlagId::Duration) => {
@@ -308,14 +324,28 @@ impl Args {
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
-        if self.crop_key.is_some() && self.snap.is_none() { return Err("--crop KEY needs --snap"); }
-        if self.whole_window && (self.playground.is_none() || self.snap.is_none()) { return Err("--whole-window needs --playground and --snap"); }
+        let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
+        if self.crop_key.is_some() && !pixels { return Err("--crop KEY needs --snap, --video, --out or --strip"); }
+        if self.whole_window && !pixels { return Err("--whole-window needs --snap, --video, --out or --strip"); }
+        if self.stage_only && (self.playground.is_none() || !pixels) { return Err("--stage-only needs --playground and pixel output"); }
+        if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
+        if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
+        if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
+        if (self.seekable || self.video_fps.is_some()) && self.video.is_none() { return Err("--seekable and --video-fps need --video"); }
+        if self.until_idle.is_some_and(|v| !v.is_finite() || v < 0.0) { return Err("--until-idle must be finite and non-negative"); }
+        if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
+        if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some()) { return Err("clip capture flags require a headless run"); }
+        if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some()) { return Err("keyed crop, idle stop, clip metadata and story listing require a single-window capture; drop --desktop"); }
         if self.settle && self.snap.is_none() && self.tree.is_none() { return Err("--settle needs --snap or --tree"); }
         if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
         Ok(())
     }
+
+    pub(crate) fn video_rate(&self) -> f64 { self.video_fps.unwrap_or(self.fps) }
+
+    pub(crate) fn capture_crop_requested(&self) -> bool { self.crop_key.is_some() || self.stage_only }
 
     pub fn headless(&self) -> bool {
         #[cfg(feature = "hot")]
@@ -328,6 +358,10 @@ impl Args {
             || self.video.is_some()
             || self.strip.is_some()
             || self.list_scenes
+            || self.list_stories.is_some()
+            || self.until_idle.is_some()
+            || self.max_duration.is_some()
+            || self.clip_out.is_some()
             || self.first_pixels
             || self.list_windows
             || self.desktop.is_some()
@@ -374,8 +408,8 @@ pub(super) const HELP: &str = "usage: <app> [window]
   --variant N|NAME      open --playground's story on a variant (1 is the first)
                         (--snap with --playground takes only the story's stage by default;
                         --out, --video and --strip frames are the whole window)
-  --whole-window        --snap with --playground takes the whole window: list, stage and side
-  --crop KEY            crop --snap to the element with that key or path (with --playground,
+  --whole-window        capture the whole window; --crop KEY searches outside the stage too
+  --crop KEY            crop snapshots, videos, frame dumps and strips to the element with that key or path (with --playground,
                         one on the stage, or anywhere in the window with --whole-window)
   --at SECONDS          virtual time of the snapshot/tree (default: end of frames or script);
                         mark:NAME or mark:NAME+0.5 for a script mark's time (also --start)
@@ -441,6 +475,17 @@ pub(super) const HELP: &str = "usage: <app> [window]
   --cpu-boot DIR        also paint the --snap frame on the CPU, as a window's first frame before
                         its GPU: DIR gets draw.bin, cpu.png and gpu.png, and the run prints
                         rune-cpu-boot {json} (stage times, drift); --cpu-boot-threads N (6)
+
+Experimental flags (subject to change):
+  --stage-only          crop --playground video, frame dumps and strips to the stage
+  --seekable            all-intra H.264/VP9 for frame-accurate seeking
+  --video-fps N         encoded rate (default --fps); virtual time still steps at --fps
+  --until-idle SECS     stop after continuous idle, script done and no scheduled wakes
+  --max-duration SECS   cap total virtual time (idle-stop default: 30 seconds)
+  --clip-out PATH.json  write clip dimensions, rates, marks and frame timing summary
+  --json                list scene names as JSON with --list-scenes (no GPU/window)
+  --list-stories [PATH] list story metadata as JSON (default stdout), without a GPU/window
+
   other arguments are passed to the app (rune::tooling::extra_args)";
 
 pub(crate) fn die(msg: &str) -> ! {

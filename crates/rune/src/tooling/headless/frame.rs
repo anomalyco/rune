@@ -92,6 +92,8 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) placed: Option<Value>,
     pub(super) wake: super::HeadlessWake,
     pub(super) settle_outcome: Option<SettleReadyOutcome>,
+    pub(super) crop_locked: bool,
+    pub(super) clip_crop: &'a Cell<Option<[u32; 4]>>,
     pub(super) snap_crop: &'a Cell<Option<[u32; 4]>>,
     pub(super) cpu_boot: &'a RefCell<Option<crate::render::cpu_boot::tool::Tool>>,
     pub(super) loop_check: loop_check::Tally,
@@ -404,6 +406,11 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         if let Some(alpha) = &s.alpha {
             alpha.draw(&mut prepared.encoder, &s.target.view);
         }
+        if !s.crop_locked && self.k >= s.start_frame {
+            s.clip_crop.set(crop::clip_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)));
+            if let Some(trace) = &mut s.trace { trace.crop(s.clip_crop.get(), s.scale); }
+            s.crop_locked = true;
+        }
         if prepared.shot.shot.snap {
             s.snap_crop.set(crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)));
         }
@@ -467,6 +474,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 cpu_ms,
             });
         }
+        s.idle &= !info.animating;
         s.cpu_ms.push(ms);
         if self.k > 0 {
             if info.animating { s.anim_ms.push(ms) } else { s.rest_ms.push(ms) }
@@ -476,7 +484,8 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             rune_gpu::health::poll(&s.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
             s.in_flight.clear();
         }
-        if let Some(tr) = s.trace.as_mut() {
+        // Cropped traces begin with the captured range so their header has the locked crop.
+        if let Some(tr) = s.trace.as_mut() && (!s.args.capture_crop_requested() || s.crop_locked) {
             tr.frame_timed_core(self.app.rt_mut(), self.real_t * 1000.0, ms, FrameTiming::default());
         }
         if let Some(g) = s.gate.as_mut() { self.app.gate_frame(g, info.animating); }

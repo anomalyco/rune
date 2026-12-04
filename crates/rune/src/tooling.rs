@@ -268,6 +268,7 @@ pub(crate) fn runtime_for_configured<S: 'static>(
 mod args;
 #[path = "tooling/crop.rs"]
 mod crop;
+mod discovery;
 #[path = "tooling/eased_input.rs"]
 mod eased_input;
 pub(crate) use eased_input::step_resize;
@@ -456,6 +457,7 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
         && windows.iter().any(crate::AnyWindowSpec::is_shared)
         && args.html.is_none()
         && !args.list_scenes
+        && args.list_stories.is_none()
     {
         return run_headless_windows_selected(windows, index, args, scale);
     }
