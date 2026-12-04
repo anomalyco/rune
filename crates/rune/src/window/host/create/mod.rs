@@ -41,6 +41,8 @@ mod a11y;
 mod first_frame;
 mod gpu;
 mod plan;
+pub(in crate::window) mod presented;
+pub(in crate::window) mod setup;
 mod surface;
 
 #[cfg(test)]

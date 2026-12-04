@@ -149,10 +149,6 @@ pub(in crate::overlay) fn on_missed(overlay: &mut OverlayFrame<'_>, missed: crat
 pub(in crate::overlay) fn sync_after_step(overlay: &mut OverlayFrame<'_>, info: &mut StepInfo) {
     let now = overlay.now.unwrap_or_else(crate::time::now);
     info.update_ms = if overlay.app.has_compositor() { now.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
-    if let Some(backdrop) = overlay.app.rt_mut().host.window_backdrop_request.take() {
-        overlay.core.window_backdrop = backdrop;
-        overlay.core.sync_window_backdrop(overlay.app.rt_mut(), false);
-    }
     overlay.core.take_window_requests(overlay.app.rt_mut());
     overlay.core.sync_drop_feedback(overlay.app.rt_mut());
     overlay.core.clipboard.flush_core(overlay.app.rt_mut());
@@ -299,6 +295,18 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
 
 
 #[inline]
+/// Fails any pending capture and drops the frame (with its encoder and view when unsubmitted)
+/// strictly before the surface is told its texture is gone, recording no presented frame.
+fn abandon_frame(overlay: &mut OverlayFrame<'_>, capture: &mut Option<crate::frame::capture::GpuCaptureBatch>, after_presented_ids: Vec<u64>, drop_first: impl Sized) -> Instant {
+    if let Some(batch) = capture.take() {
+        batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
+    }
+    drop(drop_first);
+    overlay.core.note_frame_texture_released(overlay.app);
+    overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
+    crate::time::now()
+}
+
 pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, prepared: PreparedOverlayFrame, _info: &StepInfo) -> Instant {
     let PreparedOverlayFrame {
         frame,
@@ -317,13 +325,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     if overlay.core.poll_device_for_terminal_loss(overlay.app)
         || overlay.core.gpu.as_ref().is_none_or(|gpu| gpu.is_lost())
     {
-        if let Some(batch) = capture.take() {
-            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
-        }
-        drop((encoder, view, frame));
-        overlay.core.note_frame_texture_released(overlay.app);
-        overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
-        return crate::time::now();
+        return abandon_frame(overlay, &mut capture, after_presented_ids, (encoder, view, frame));
     }
     let terminal = overlay.core.is_terminal_gpu_policy();
     drop(view);
@@ -336,9 +338,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
             overlay.core.renderer.as_mut(),
             overlay.core.gpu.as_ref(),
         ) else {
-            drop((encoder, frame));
-            overlay.core.note_frame_texture_released(overlay.app);
-            return crate::time::now();
+            return abandon_frame(overlay, &mut capture, after_presented_ids, (encoder, frame));
         };
         frame::try_submit_on_macos_worker(live, renderer, gpu, overlay.app.rt(), encoder, frame, overlay.prewarm, terminal, &mut overlay.core.on_materials)
     } else {
@@ -355,39 +355,21 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     };
     {
         let (Some(renderer), Some(gpu)) = (overlay.core.renderer.as_mut(), overlay.core.gpu.as_ref()) else {
-            if let Some(batch) = capture.take() {
-                batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
-            }
-            drop((encoder, frame));
-            overlay.core.note_frame_texture_released(overlay.app);
-            overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
-            return crate::time::now();
+            return abandon_frame(overlay, &mut capture, after_presented_ids, (encoder, frame));
         };
         renderer.submit(&gpu.queue, encoder);
     }
     let terminal_lost = overlay.core.poll_device_for_terminal_loss(overlay.app);
     let gpu_lost = overlay.core.gpu.as_ref().is_none_or(|gpu| gpu.is_lost());
     if !crate::render::loss_latch::should_present_after_submit(gpu_lost, terminal_lost) {
-        if let Some(batch) = capture.take() {
-            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
-        }
-        drop(frame);
-        overlay.core.note_frame_texture_released(overlay.app);
-        overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
-        return crate::time::now();
+        return abandon_frame(overlay, &mut capture, after_presented_ids, frame);
     }
     let (Some(live), Some(renderer), Some(gpu)) = (
         overlay.core.surface.live_mut(),
         overlay.core.renderer.as_mut(),
         overlay.core.gpu.as_ref(),
     ) else {
-        if let Some(batch) = capture.take() {
-            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
-        }
-        drop(frame);
-        overlay.core.note_frame_texture_released(overlay.app);
-        overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
-        return crate::time::now();
+        return abandon_frame(overlay, &mut capture, after_presented_ids, frame);
     };
     if let Some(batch) = capture.take() {
         batch.spawn_native(gpu.clone(), overlay.core.frame_capture.sink());
@@ -396,10 +378,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     if let Backing::Layer(layer) = &live.backing
         && !layer.can_present()
     {
-        drop(frame);
-        overlay.core.note_frame_texture_released(overlay.app);
-        overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
-        return crate::time::now();
+        return abandon_frame(overlay, &mut capture, after_presented_ids, frame);
     }
     let frame::PresentSubmitted { materials_ok, after_presented_wait } = frame::present_submitted(
         live,
@@ -457,9 +436,44 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
     }
     crate::haptics::flush_live(overlay.app.rt_mut(), !overlay.prewarm);
     if !overlay.prewarm { overlay.core.meter.presented(); overlay.core.note_presented(submitted); }
-    overlay.core.dirty = false;
-
     let gpu_live = overlay.core.gpu.as_ref().is_some_and(|g| !g.is_lost());
+    if overlay.core.surface.live().is_none() {
+        overlay.core.settle_idle(
+            overlay.app.rt(),
+            info.animating,
+            overlay.prewarm || info.runtime_animating,
+            None,
+        );
+        overlay.more = false;
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let next_tick = overlay.core.surface.live()
+        .and_then(|live| live.pacing.as_ref())
+        .filter(|p| !overlay.prewarm && p.paced())
+        .map(|p| submitted + Duration::from_secs_f64(1.0 / p.refresh_hz()));
+    #[cfg(not(target_os = "macos"))]
+    let next_tick = None;
+    let resolved = if gpu_live && overlay.app.rt().has_pending_subtree_captures()
+        && let (Some(gpu), Some(renderer)) = (overlay.core.gpu.as_deref(), overlay.core.renderer.as_mut())
+    {
+        let shared = overlay.core.shared.clone();
+        overlay.core.subtree_readbacks.submit(gpu, renderer, overlay.app.rt_mut(), move || {
+            shared.wake();
+        })
+    } else {
+        if !gpu_live {
+            overlay.core.subtree_readbacks.fail_all(overlay.app.rt_mut(), "GPU device lost");
+        }
+        false
+    };
+    overlay.core.settle_idle(
+        overlay.app.rt(),
+        info.animating,
+        overlay.prewarm || info.runtime_animating,
+        next_tick,
+    );
+    if resolved { overlay.core.dirty = true; }
     let Some(live) = overlay.core.surface.live_mut() else {
         overlay.more = false;
         return;
@@ -467,23 +481,6 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
     if !overlay.prewarm && gpu_live {
         live.presented_once = true;
     }
-    if gpu_live && overlay.app.rt().has_pending_subtree_captures()
-        && let (Some(gpu), Some(renderer)) = (overlay.core.gpu.as_deref(), overlay.core.renderer.as_mut())
-    {
-        let shared = overlay.core.shared.clone();
-        let resolved = overlay.core.subtree_readbacks.submit(gpu, renderer, overlay.app.rt_mut(), move || {
-            shared.wake();
-        });
-        if resolved { overlay.core.dirty = true; }
-    } else if !gpu_live {
-        overlay.core.subtree_readbacks.fail_all(overlay.app.rt_mut(), "GPU device lost");
-    }
-    #[cfg(target_os = "macos")]
-    let next_tick = live.pacing.as_ref().filter(|p| !overlay.prewarm && p.paced()).map(|p| submitted + Duration::from_secs_f64(1.0 / p.refresh_hz()));
-    #[cfg(not(target_os = "macos"))]
-    let next_tick = None;
-    overlay.core.idle = idle_after(overlay.app.rt(), info.animating, next_tick);
-    overlay.core.runtime_idle = !overlay.prewarm && idle_after(overlay.app.rt(), info.runtime_animating, next_tick);
     let surfaces_pending = overlay.core.renderer.as_ref().is_some_and(crate::render::Renderer::surfaces_pending);
     let rt = overlay.app.rt();
     overlay.core.quiet.presented_frame(!overlay.prewarm && overlay.core.idle && !overlay.app.has_compositor() && !surfaces_pending, |slot| {

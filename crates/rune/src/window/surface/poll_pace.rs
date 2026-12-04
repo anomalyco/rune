@@ -387,6 +387,43 @@ pub(crate) fn pick_refresh_mhz(
     }
 }
 
+/// Samples the display vblank grid a window-backed surface paces on at `now`: DWM composition
+/// timing plus the window's monitor refresh rate on Windows, the monitor's own rate on Linux/BSD
+/// (preserving `previous`'s phase across re-samples, and anchoring a fresh grid to `polled`).
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+pub(crate) fn sample_grid(
+    now: Instant,
+    window: &winit::window::Window,
+    previous: Option<VSyncGrid>,
+    polled: Instant,
+) -> Option<VSyncGrid> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = polled;
+        sample_optional_grid(now, Some(window), previous)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = now;
+        monitor_grid(window_refresh_mhz(window), previous, polled)
+    }
+}
+
+/// Windows: the same grid for an overlay whose native window may be absent (a layer or
+/// XWayland surface has none, and paces on the monitor grid instead).
+#[cfg(target_os = "windows")]
+pub(crate) fn sample_optional_grid(
+    now: Instant,
+    window: Option<&winit::window::Window>,
+    previous: Option<VSyncGrid>,
+) -> Option<VSyncGrid> {
+    let mhz = window.and_then(|w| w.current_monitor()).and_then(|m| m.refresh_rate_millihertz());
+    crate::platform::win32::vsync_grid(now, mhz, previous)
+}
+
 /// Reads the refresh rate in millihertz of `window`'s current monitor without querying
 /// `available_monitors` unless `current_monitor` is `None`.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

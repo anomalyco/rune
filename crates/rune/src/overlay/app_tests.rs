@@ -576,14 +576,7 @@ fn an_overlay_added_through_the_handle_is_built_later_for_the_handle_already_giv
 
     let defaults = super::OverlayDefaults::from_spec(
         &app.spec,
-        super::AppOverlayDefaults {
-            font_smoothing: app.runtime.font_smoothing,
-            wheel_glide: app.runtime.wheel_glide,
-            wheel_curve: app.runtime.wheel_curve,
-            wheel_line: app.runtime.wheel_line,
-            trackpad_momentum: app.runtime.trackpad_momentum,
-            in_window_popup_menus: app.runtime.in_window_popup_menus,
-        },
+        super::OverlayPreferences::from_runtime(&app.runtime),
         app.runtime.emoji_family.clone(),
         app.prewarm_effects,
         app.gpu_loss_latch.clone(),
@@ -625,7 +618,7 @@ fn a_closed_overlay_is_finished_for_the_loop_to_drop_and_its_handle_wakes_nothin
 
     fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
     let app = AppSpec::new("close-overlay", (120.0, 80.0), || (), view);
-    let (mut host, handle) = OverlayHost::new(OverlaySpec::new("bar", app.size, view), (), &app, super::AppOverlayDefaults::default());
+    let (mut host, handle) = OverlayHost::new(OverlaySpec::new("bar", app.size, view), (), &app, super::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()));
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = wakes.clone();
@@ -708,14 +701,7 @@ fn an_overlay_closed_before_build_is_skipped_and_drops_its_builder() {
 
     let defaults = super::OverlayDefaults::from_spec(
         &app.spec,
-        super::AppOverlayDefaults {
-            font_smoothing: app.runtime.font_smoothing,
-            wheel_glide: app.runtime.wheel_glide,
-            wheel_curve: app.runtime.wheel_curve,
-            wheel_line: app.runtime.wheel_line,
-            trackpad_momentum: app.runtime.trackpad_momentum,
-            in_window_popup_menus: app.runtime.in_window_popup_menus,
-        },
+        super::OverlayPreferences::from_runtime(&app.runtime),
         app.runtime.emoji_family.clone(),
         app.prewarm_effects,
         app.gpu_loss_latch.clone(),
@@ -859,7 +845,7 @@ fn overlay_host_drop_and_terminate_close_updates_queue() {
         OverlaySpec::new("term", app.size, view),
         (),
         &app,
-        super::AppOverlayDefaults::default(),
+        super::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()),
     );
     let queued_dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(queued_dropped.clone());
@@ -882,7 +868,7 @@ fn overlay_host_drop_and_terminate_close_updates_queue() {
         OverlaySpec::new("drop", app.size, view),
         (),
         &app,
-        super::AppOverlayDefaults::default(),
+        super::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()),
     );
     let queued_dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(queued_dropped.clone());
@@ -898,4 +884,31 @@ fn overlay_host_drop_and_terminate_close_updates_queue() {
     assert!(late_dropped.load(Ordering::Acquire), "late update after host drop must drop immediately");
     assert!(handle.shared.updates.lock().unwrap().is_empty());
     assert_eq!(Arc::strong_count(&handle.shared), 1);
+}
+
+#[test]
+fn overlay_preferences_inherit_only_what_the_overlay_leaves_unset() {
+    let app = super::OverlayPreferences {
+        wheel_glide: Some(false),
+        wheel_line: Some(Some(60.0)),
+        trackpad_momentum: Some(true),
+        ..Default::default()
+    };
+    let own = super::OverlayPreferences {
+        wheel_glide: Some(true),
+        wheel_curve: Some(crate::WheelCurve::FastStart),
+        ..Default::default()
+    };
+
+    let resolved = own.resolve(app);
+    assert_eq!(resolved.wheel_glide, Some(true), "an explicit overlay preference wins");
+    assert_eq!(resolved.wheel_curve, Some(crate::WheelCurve::FastStart));
+    assert_eq!(resolved.wheel_line, Some(Some(60.0)), "unset preferences inherit the app's");
+    assert_eq!(resolved.trackpad_momentum, Some(true));
+    assert_eq!(resolved.font_smoothing, None, "nothing to inherit leaves the platform default");
+
+    let app_defaults = super::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default());
+    assert_eq!(app_defaults.wheel_glide, Some(true));
+    assert_eq!(app_defaults.wheel_line, Some(None), "an app's wheel_line None is an explicit platform default");
+    assert_eq!(app_defaults.trackpad_momentum, None);
 }

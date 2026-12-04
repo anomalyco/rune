@@ -1,5 +1,5 @@
 KaTeX font files (KaTeX_*.ttf)
-================================
+--------------------------------
 
 These TrueType fonts are taken from the KaTeX project:
   https://github.com/KaTeX/KaTeX

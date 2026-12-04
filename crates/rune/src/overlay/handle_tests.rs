@@ -198,7 +198,7 @@ fn pending_overlay_preserves_pre_build_set_inhibit_idle_override() {
     };
     let defaults = app::OverlayDefaults::from_spec(
         &app,
-        app::AppOverlayDefaults::default(),
+        app::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()),
         None,
         crate::PrewarmEffects::NONE,
         None,
@@ -272,7 +272,7 @@ fn pending_overlay_preserves_pre_build_set_inhibit_shortcuts_override() {
     };
     let defaults = app::OverlayDefaults::from_spec(
         &app,
-        app::AppOverlayDefaults::default(),
+        app::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()),
         None,
         crate::PrewarmEffects::NONE,
         None,

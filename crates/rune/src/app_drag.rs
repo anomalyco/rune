@@ -11,7 +11,6 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::el::{El, PointerEvent, Tx};
 use crate::states::{States, StatesRef, downcast};
@@ -75,10 +74,7 @@ impl DragPayload {
     }
 
     /// Returns the `TypeId` of the inner value.
-    #[inline]
-    pub fn type_id(&self) -> TypeId {
-        self.type_id
-    }
+    #[inline] pub fn type_id(&self) -> TypeId { self.type_id }
 
     /// Returns the optional string tag or MIME label attached to this payload.
     #[inline]
@@ -87,10 +83,7 @@ impl DragPayload {
     }
 
     /// Returns `true` if both payloads point to the same underlying allocation.
-    #[inline]
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data)
-    }
+    #[inline] pub fn ptr_eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.data, &other.data) }
 }
 
 impl std::fmt::Debug for DragPayload {
@@ -104,7 +97,7 @@ impl std::fmt::Debug for DragPayload {
 
 /// Monotonic identifier for a single in-app payload drag session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AppDragId(NonZeroU64);
+pub struct AppDragId(pub(crate) NonZeroU64);
 
 impl AppDragId {
     /// Raw monotonic non-zero integer value of this drag identifier.
@@ -154,16 +147,10 @@ impl AppDragPreview {
     }
 
     /// Preview label text, if set.
-    #[inline]
-    pub fn text(&self) -> Option<&str> {
-        self.label.as_deref()
-    }
+    #[inline] pub fn text(&self) -> Option<&str> { self.label.as_deref() }
 
     /// Ghost offset from the pointer in logical points.
-    #[inline]
-    pub fn offset(&self) -> [f32; 2] {
-        self.ghost_offset
-    }
+    #[inline] pub fn offset(&self) -> [f32; 2] { self.ghost_offset }
 
     /// Explicit preview opacity override (`0.0..=1.0`), if set.
     #[inline]
@@ -237,41 +224,23 @@ impl PayloadHover {
     }
 
     /// Monotonic identifier of the active in-app drag session.
-    #[inline]
-    pub fn drag_id(&self) -> AppDragId {
-        self.id
-    }
+    #[inline] pub fn drag_id(&self) -> AppDragId { self.id }
 
     /// Whether the drag entered, moved over, or left this target.
-    #[inline]
-    pub fn phase(&self) -> PayloadHoverPhase {
-        self.phase
-    }
+    #[inline] pub fn phase(&self) -> PayloadHoverPhase { self.phase }
 
     /// `true` on [`PayloadHoverPhase::Enter`].
-    #[inline]
-    pub fn entered(&self) -> bool {
-        self.phase == PayloadHoverPhase::Enter
-    }
+    #[inline] pub fn entered(&self) -> bool { self.phase == PayloadHoverPhase::Enter }
 
     /// `true` while the drag is over this target (`Enter` or `Over`).
-    #[inline]
-    pub fn over(&self) -> bool {
-        matches!(self.phase, PayloadHoverPhase::Enter | PayloadHoverPhase::Over)
-    }
+    #[inline] pub fn over(&self) -> bool { matches!(self.phase, PayloadHoverPhase::Enter | PayloadHoverPhase::Over) }
 
     /// `true` on [`PayloadHoverPhase::Leave`].
-    #[inline]
-    pub fn left(&self) -> bool {
-        self.phase == PayloadHoverPhase::Leave
-    }
+    #[inline] pub fn left(&self) -> bool { self.phase == PayloadHoverPhase::Leave }
 
     /// Pointer coordinates local to this target and in window points (`Some` on `Enter`/`Over`,
     /// `None` on `Leave`).
-    #[inline]
-    pub fn point(&self) -> Option<PointerEvent> {
-        self.point
-    }
+    #[inline] pub fn point(&self) -> Option<PointerEvent> { self.point }
 
     /// The active dragged [`DragPayload`].
     #[inline]
@@ -597,9 +566,9 @@ impl El {
 /// Unique runtime-instance identifier used to route cross-window drag outcomes back to the
 /// originating window and clean up on window close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct AppDragWindowId(NonZeroU64);
+pub(crate) struct AppDragWindowId(pub(crate) NonZeroU64);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ActiveAppDrag {
     pub id: AppDragId,
     pub payload: DragPayload,
@@ -609,6 +578,9 @@ pub(crate) struct ActiveAppDrag {
     pub grab_offset: [f32; 2],
     pub source_size: [f32; 2],
     pub prepared: Rc<RefCell<Option<crate::runtime::PreparedDragPreview>>>,
+    /// The source element's `on_payload_drag_end`, kept with the session so a second drag can
+    /// never replace it while this one is still in flight.
+    pub end_handler: Option<PayloadDragEndFn>,
 }
 
 impl ActiveAppDrag {
@@ -625,139 +597,71 @@ impl ActiveAppDrag {
     }
 }
 
-struct GlobalAppDrag {
-    active: Option<ActiveAppDrag>,
-    pending_ends: Vec<(AppDragWindowId, AppDragId, PayloadDragOutcome)>,
+/// One cross-window finish waiting for delivery to the window that started the drag.
+///
+/// The global slot owns the session while it runs, so once another window drops it the source
+/// path has to travel with the outcome: the source window no longer has a session to read it from.
+#[derive(Clone)]
+pub(crate) struct PendingAppDragEnd {
+    pub source_window: AppDragWindowId,
+    pub id: AppDragId,
+    pub outcome: PayloadDragOutcome,
+    pub source_path: String,
+    pub end_handler: Option<PayloadDragEndFn>,
 }
 
-impl GlobalAppDrag {
-    const fn new() -> Self {
-        Self { active: None, pending_ends: Vec::new() }
+/// A cross-window drop queued in the window that received the release.
+///
+/// The session left the global slot when it was taken, so if that window closes before its next
+/// frame runs the queued action, the outcome would vanish with the queue and the source window
+/// would sit in `Dragging` forever. Dropping the guard undelivered cancels the end instead.
+pub(crate) struct CrossWindowDrop {
+    source_window: AppDragWindowId,
+    id: AppDragId,
+    source_path: String,
+    end_handler: Option<PayloadDragEndFn>,
+    armed: bool,
+}
+
+impl CrossWindowDrop {
+    pub(crate) fn new(drag: &ActiveAppDrag) -> Self {
+        Self {
+            source_window: drag.source_window,
+            id: drag.id,
+            source_path: drag.source_path.clone(),
+            end_handler: drag.end_handler.clone(),
+            armed: true,
+        }
+    }
+
+    /// The action reached its handler; the outcome now travels as a `PendingAppDragEnd`.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
     }
 }
 
-static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_DRAG_ID: AtomicU64 = AtomicU64::new(1);
-
-// All windows in a Rune event loop share the UI thread, so thread-local storage shares drags
-// across every window of the app without mutexes and isolates parallel test threads completely.
-thread_local! {
-    static APP_DRAG: RefCell<GlobalAppDrag> = const { RefCell::new(GlobalAppDrag::new()) };
-}
-
-pub(crate) fn alloc_window_id() -> AppDragWindowId {
-    let raw = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
-    AppDragWindowId(NonZeroU64::new(raw).expect("app drag window id exhausted"))
-}
-
-pub(crate) fn alloc_drag_id() -> AppDragId {
-    let raw = NEXT_DRAG_ID.fetch_add(1, Ordering::Relaxed);
-    AppDragId(NonZeroU64::new(raw).expect("app drag id exhausted"))
-}
-
-/// Fast lock-free check used by pointer hot paths on the UI thread.
-#[inline]
-pub(crate) fn is_globally_active() -> bool {
-    APP_DRAG.with(|slot| slot.borrow().active.is_some())
-}
-
-/// Fast lock-free check for cross-window end outcomes awaiting delivery to their source window.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[inline]
-pub(crate) fn has_pending_ends() -> bool {
-    APP_DRAG.with(|slot| !slot.borrow().pending_ends.is_empty())
-}
-
-pub(crate) fn publish_global(drag: ActiveAppDrag) {
-    let prev = APP_DRAG.with(|slot| slot.borrow_mut().active.replace(drag));
-    drop(prev);
-}
-
-pub(crate) fn peek_global() -> Option<ActiveAppDrag> {
-    APP_DRAG.with(|slot| slot.borrow().active.clone())
-}
-
-pub(crate) fn active_info_at(pointer: Option<[f32; 2]>) -> Option<ActiveAppDragInfo> {
-    peek_global().map(|d| d.info_at(pointer))
-}
-
-#[inline]
-pub(crate) fn global_id() -> Option<AppDragId> {
-    APP_DRAG.with(|slot| slot.borrow().active.as_ref().map(|d| d.id))
-}
-
-pub(crate) fn is_global_id(id: AppDragId) -> bool {
-    APP_DRAG.with(|slot| slot.borrow().active.as_ref().is_some_and(|d| d.id == id))
-}
-
-pub(crate) fn take_global() -> Option<ActiveAppDrag> {
-    APP_DRAG.with(|slot| slot.borrow_mut().active.take())
-}
-
-pub(crate) fn take_global_if_id(id: AppDragId) -> Option<ActiveAppDrag> {
-    APP_DRAG.with(|slot| {
-        let mut g = slot.borrow_mut();
-        if g.active.as_ref().is_some_and(|d| d.id == id) {
-            g.active.take()
-        } else {
-            None
+impl Drop for CrossWindowDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
         }
-    })
+        push_pending_end(PendingAppDragEnd {
+            source_window: self.source_window,
+            id: self.id,
+            outcome: PayloadDragOutcome::Cancelled,
+            source_path: std::mem::take(&mut self.source_path),
+            end_handler: self.end_handler.take(),
+        });
+    }
 }
 
-pub(crate) fn clear_global_if_owner(window: AppDragWindowId, id: AppDragId) -> bool {
-    let cleared = APP_DRAG.with(|slot| {
-        let mut g = slot.borrow_mut();
-        if g.active.as_ref().is_some_and(|d| d.source_window == window && d.id == id) {
-            g.active.take()
-        } else {
-            None
-        }
-    });
-    cleared.is_some()
-}
-
-pub(crate) fn push_pending_end(
-    source_window: AppDragWindowId,
-    id: AppDragId,
-    outcome: PayloadDragOutcome,
-) {
-    APP_DRAG.with(|slot| slot.borrow_mut().pending_ends.push((source_window, id, outcome)));
-}
-
-pub(crate) fn drain_pending_ends(
-    source_window: AppDragWindowId,
-) -> Vec<(AppDragId, PayloadDragOutcome)> {
-    APP_DRAG.with(|slot| {
-        let mut g = slot.borrow_mut();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < g.pending_ends.len() {
-            if g.pending_ends[i].0 == source_window {
-                let (_, id, outcome) = g.pending_ends.remove(i);
-                out.push((id, outcome));
-            } else {
-                i += 1;
-            }
-        }
-        out
-    })
-}
-
-pub(crate) fn has_pending_ends_for(source_window: AppDragWindowId) -> bool {
-    APP_DRAG.with(|slot| slot.borrow().pending_ends.iter().any(|(w, _, _)| *w == source_window))
-}
-
-pub(crate) fn clear_pending_ends_for(source_window: AppDragWindowId) {
-    APP_DRAG.with(|slot| slot.borrow_mut().pending_ends.retain(|(w, _, _)| *w != source_window));
-}
-
+// The session all of this app's windows share is UI-thread shared state, so it lives beside the
+// rest of that state; these names are the drag API the crate reaches it by.
+pub(crate) use crate::runtime::shared_state::app_drag_session::{
+    active_info_at, alloc_drag_id, alloc_window_id, clear_global_if_owner, clear_pending_ends_for,
+    drain_pending_ends, global_id, has_pending_ends, has_pending_ends_for, is_global_id,
+    is_globally_active, peek_global, publish_global, push_pending_end, take_global,
+    take_global_if_id, unregister_window,
+};
 #[cfg(test)]
-pub(crate) fn reset_global_for_test() {
-    let prev = APP_DRAG.with(|slot| {
-        let mut g = slot.borrow_mut();
-        g.pending_ends.clear();
-        g.active.take()
-    });
-    drop(prev);
-}
+pub(crate) use crate::runtime::shared_state::app_drag_session::reset_global_for_test;

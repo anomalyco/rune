@@ -664,6 +664,47 @@ impl Gpu {
         }
     }
 
+    /// Whether a device the caller already holds may be left for another adapter after its
+    /// surface setup failed with `err` (`GpuLossPolicy::Terminal` passes `false`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn may_move_on(err: &SurfaceSetupError, allow_fallback: bool) -> bool {
+        allow_fallback
+            && crate::gpu::fallback::decide(Gpu::env_fallback_policy(), err.kind)
+                == crate::gpu::fallback::Decision::MoveOn
+    }
+
+    /// Continues the shared fallback ladder after `gpu` — a device the caller already holds —
+    /// failed to set up `surface`, excluding that device's adapter so it is never tried again.
+    /// Both go before the replacement surface is made (a DX12 surface takes the window's one
+    /// DirectComposition target).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn move_on_from<'w, T>(
+        gpu: std::sync::Arc<Gpu>,
+        surface: wgpu::Surface<'w>,
+        err: SurfaceSetupError,
+        wanted: wgpu::Features,
+        translucent: bool,
+        mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        let instance = Self::current_instance_or(gpu.instance.clone(), wanted);
+        let first_info = gpu.adapter.get_info();
+        let excluded = Self::candidate_info(0, &gpu.adapter, Some(&surface));
+        drop((surface, gpu));
+        Self::for_surface_setup_excluding(
+            instance,
+            excluded,
+            first_info,
+            err.kind,
+            err.message,
+            wanted,
+            translucent,
+            &mut make_surface,
+            setup,
+        )
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn log_surface_gpu(gpu: &Gpu) {
         if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") {

@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::app::TypedWindowApp;
+use super::create::setup::{HostFrameParts, HostGpu, HostLook, HostPlacement, HostRun};
 use super::{Host, HostInit, HostWaker, SpecGeometry};
 use crate::SharedWindowSpec;
 use crate::app::Shared;
@@ -143,22 +144,6 @@ impl Host {
         let on_ready_erased: Option<crate::app::OnWindow> =
             on_ready.map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
         let hooks = crate::window::geometry::WindowHooks::new(on_created_erased, None, None, on_ready_erased);
-        let overlay_defaults = crate::overlay::OverlayDefaults {
-            fonts: defaults.fonts,
-            families: defaults.families,
-            poll: None,
-            app: crate::overlay::AppOverlayDefaults {
-                font_smoothing: defaults.font_smoothing,
-                wheel_glide: defaults.wheel_glide,
-                wheel_curve: defaults.wheel_curve,
-                wheel_line: defaults.wheel_line,
-                trackpad_momentum: defaults.trackpad_momentum,
-                in_window_popup_menus: defaults.in_window_popup_menus,
-            },
-            emoji_family: defaults.emoji_family.clone(),
-            prewarm_effects: defaults.prewarm_effects,
-            gpu_loss_latch: defaults.gpu_loss_latch.clone(),
-        };
         let geometry = SpecGeometry {
             title: "",
             size,
@@ -190,66 +175,41 @@ impl Host {
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state: None,
         });
-        Self::from_app(
+        Self::setup(
             typed,
             HostInit {
                 prepared,
                 shared: shared_core,
-                overlay_defaults,
-                chrome,
-                titlebar,
                 options,
-                logical_position,
-                initial_placement,
-                centered,
-                macos_window,
-                windows_window,
-                exclude_from_capture: None,
-                keep_awake: false,
-                color_scheme,
-                window_backdrop,
-                resize_anchor,
-                aspect_ratio,
-                frame_latency: None,
-                wide_color: false,
-                vsync,
+                defaults,
                 native_handle,
                 hooks,
-                on_frame_encoded,
-                observability,
-                on_frame_presented,
-                #[cfg(target_os = "macos")]
-                ambient_period: None,
-                #[cfg(target_os = "macos")]
-                unfocused_period: None,
                 geometry,
                 args,
-                keep_running,
-                release_gpu: false,
-                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-                cpu_first: crate::CpuFirst::Auto,
-                keyboard_dispatch: crate::KeyboardDispatch::Batched,
-                pointer_dispatch: crate::PointerDispatch::Batched,
-                #[cfg(target_os = "windows")]
-                resize_sync: crate::ResizeSync::Auto,
-                gpu_loss_policy: defaults.gpu_loss_policy,
-                gpu_loss_latch: defaults.gpu_loss_latch,
-                prewarm_effects: defaults.prewarm_effects,
-                open_at_start: true,
-                fit_height: fit_content_height,
-                float_on_open: false,
-                app_id: None,
-                transient,
-                open_inactive,
-                open_as,
+                frame: HostFrameParts { on_frame_encoded, on_frame_presented, observability, vsync },
+                look: HostLook {
+                    chrome,
+                    titlebar,
+                    macos_window,
+                    windows_window,
+                    color_scheme,
+                    window_backdrop,
+                    resize_anchor,
+                    aspect_ratio,
+                },
+                placement: HostPlacement {
+                    logical_position,
+                    initial_placement,
+                    centered,
+                    transient,
+                    open_inactive,
+                    open_as,
+                },
+                run: HostRun { keep_running, fit_height: fit_content_height, keep_awake: false },
+                gpu: HostGpu { gpu_pool, wayland },
                 shortcuts,
                 menus,
                 slot,
-                initial_gpu: None,
-                gpu_pool,
-                wayland,
-                keeps_loop: false,
-                incoming: crate::open_url::incoming::Listeners::default(),
             },
         )
     }

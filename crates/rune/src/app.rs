@@ -320,14 +320,8 @@ impl<S: 'static> App<S> {
             if configured.runtime.script_fallbacks.is_empty() {
                 configured.runtime.script_fallbacks = self.runtime.script_fallbacks.clone();
             }
-            let defaults = crate::overlay::AppOverlayDefaults {
-                font_smoothing: self.runtime.font_smoothing,
-                wheel_glide: self.runtime.wheel_glide,
-                wheel_curve: self.runtime.wheel_curve,
-                wheel_line: self.runtime.wheel_line,
-                trackpad_momentum: self.runtime.trackpad_momentum,
-                in_window_popup_menus: self.runtime.in_window_popup_menus,
-            };
+            let defaults =
+                crate::runtime::shared_state::OverlayPreferences::from_runtime(&self.runtime);
             let (mut overlay, handle) = crate::overlay::OverlayHost::new(configured, state, &self.spec, defaults);
             overlay.set_prewarm_effects(self.prewarm_effects);
             if let Some(latch) = &self.gpu_loss_latch {

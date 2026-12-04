@@ -19,6 +19,7 @@ use super::requests::Update;
 use super::{OverlayCore, OverlayHandle, Placement, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
+pub(crate) use crate::runtime::shared_state::OverlayPreferences;
 use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
 use crate::window::DriverBridge;
 use crate::text::TextSystem;
@@ -330,37 +331,20 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
     }
 }
 
-/// App-wide runtime defaults inherited by overlays unless overridden on `ConfiguredOverlay`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AppOverlayDefaults {
-    pub(crate) font_smoothing: crate::FontSmoothing,
-    pub(crate) wheel_glide: bool,
-    pub(crate) wheel_curve: crate::WheelCurve,
-    pub(crate) wheel_line: Option<f32>,
-    pub(crate) trackpad_momentum: Option<bool>,
-    pub(crate) in_window_popup_menus: bool,
-}
-
-impl Default for AppOverlayDefaults {
-    fn default() -> Self {
-        Self {
-            font_smoothing: crate::FontSmoothing::default(),
-            wheel_glide: true,
-            wheel_curve: crate::WheelCurve::Chromium,
-            wheel_line: None,
-            trackpad_momentum: None,
-            in_window_popup_menus: false,
-        }
-    }
-}
-
+/// App-wide overlay defaults: the [`OverlayPreferences`] an app's runtime settings project to.
+///
+/// One type, so a host passing a whole default set and an overlay inheriting one setting speak the
+/// same language. Only tests name it: every production host now passes `OverlayPreferences`
+/// directly, so an ungated alias would be dead code in a release build.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) type AppOverlayDefaults = OverlayPreferences;
 /// App-level defaults inherited by overlays added dynamically through `AppHandle::overlay`.
 #[derive(Clone)]
 pub(crate) struct OverlayDefaults {
     pub fonts: &'static [&'static [u8]],
     pub families: (&'static str, &'static str),
     pub poll: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    pub app: AppOverlayDefaults,
+    pub app: OverlayPreferences,
     pub emoji_family: Option<String>,
     pub prewarm_effects: crate::PrewarmEffects,
     pub gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
@@ -369,7 +353,7 @@ pub(crate) struct OverlayDefaults {
 impl OverlayDefaults {
     pub(crate) fn from_spec<S: 'static>(
         spec: &AppSpec<S>,
-        app: AppOverlayDefaults,
+        app: impl Into<OverlayPreferences>,
         emoji_family: Option<String>,
         prewarm_effects: crate::PrewarmEffects,
         gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
@@ -378,7 +362,7 @@ impl OverlayDefaults {
             fonts: spec.fonts,
             families: spec.families,
             poll: spec.poll.map(|f| Arc::new(f) as Arc<dyn std::any::Any + Send + Sync>),
-            app,
+            app: app.into(),
             emoji_family,
             prewarm_effects,
             gpu_loss_latch,
@@ -409,21 +393,12 @@ pub(crate) fn make_pending_overlay<T: 'static, C: Into<ConfiguredOverlay<T>>>(
     (builder, handle)
 }
 
-#[derive(Clone, Copy)]
-struct InheritedOverlaySettings {
-    font_smoothing: bool,
-    wheel_glide: bool,
-    wheel_curve: bool,
-    wheel_line: bool,
-    trackpad_momentum: bool,
-    in_window_popup_menus: bool,
-}
-
 /// Non-generic overlay host stored in `App::overlays` and `Windows::hosts`.
 pub(crate) struct OverlayHost {
     pub(super) core: OverlayCore,
     pub(super) app: Box<dyn OverlayApp>,
-    inherited: InheritedOverlaySettings,
+    /// What this overlay itself chose; unset preferences keep inheriting from its app.
+    prefs: OverlayPreferences,
     /// Requests snapshotted before polling the session lock for a `WaylandSurface::SessionLock`
     /// overlay so a concurrent `lock_session` + `show` cannot race across the two queues.
     pub(super) staged_requests: Option<super::requests::Requests>,
@@ -440,38 +415,33 @@ fn build_parts<T: 'static>(
     state: T,
     defaults: &OverlayDefaults,
     shared: Arc<Shared<T>>,
-) -> (OverlayCore, TypedOverlayApp<T>, InheritedOverlaySettings) {
+) -> (OverlayCore, TypedOverlayApp<T>, OverlayPreferences) {
     if configured.runtime.emoji_family.is_none() {
         configured.runtime.emoji_family = defaults.emoji_family.clone();
     }
     let ConfiguredOverlay {
-        spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
+        spec, options, on_key, on_created, on_availability, poll, compositor, setup, runtime, font_smoothing,
         wheel_glide, wheel_curve, wheel_line, trackpad_momentum, in_window_popup_menus, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
         outside_namespace, on_outside_press, wayland_layer, wayland_surface,
     } = configured;
-    let inherited = InheritedOverlaySettings {
-        font_smoothing: font_smoothing.is_none(),
-        wheel_glide: wheel_glide.is_none(),
-        wheel_curve: wheel_curve.is_none(),
-        wheel_line: wheel_line.is_none(),
-        trackpad_momentum: trackpad_momentum.is_none(),
-        in_window_popup_menus: in_window_popup_menus.is_none(),
+    let prefs = OverlayPreferences {
+        font_smoothing,
+        wheel_glide,
+        wheel_curve,
+        wheel_line,
+        trackpad_momentum,
+        in_window_popup_menus,
     };
-    runtime.font_smoothing = font_smoothing.unwrap_or(defaults.app.font_smoothing);
-    runtime.wheel_glide = wheel_glide.unwrap_or(defaults.app.wheel_glide);
-    runtime.wheel_curve = wheel_curve.unwrap_or(defaults.app.wheel_curve);
-    runtime.wheel_line = wheel_line.unwrap_or(defaults.app.wheel_line);
-    runtime.trackpad_momentum = Some(
-        trackpad_momentum
-            .or(defaults.app.trackpad_momentum)
-            .unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
-    );
-    runtime.in_window_popup_menus = in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
     let shared_core = shared.core.clone();
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut rt = Runtime::with_text(state, spec.view, spec.size, Env::default(), text);
     rt.configure(runtime);
+    // The runtime exists now, so resolve what this overlay left unset against its app and apply it
+    // to the core; handlers can still change any of it later.
+    let mut resolved = prefs.resolve(defaults.app);
+    resolved.trackpad_momentum = Some(resolved.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
+    resolved.apply(rt.core_mut());
     rt.track_marks = compositor.is_some();
     rt.on_key = on_key;
     // App and overlay may use different state types. Downcast the function pointer
@@ -518,7 +488,7 @@ fn build_parts<T: 'static>(
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let after_presented_slot = AfterPresentedSlot::new(shared.clone());
     let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot };
-    (core, typed, inherited)
+    (core, typed, prefs)
 }
 
 impl OverlayHost {
@@ -526,7 +496,7 @@ impl OverlayHost {
         configured: impl Into<ConfiguredOverlay<T>>,
         state: T,
         app: &AppSpec<S>,
-        app_defaults: AppOverlayDefaults,
+        app_defaults: OverlayPreferences,
     ) -> (Self, OverlayHandle<T>) {
         let defaults = OverlayDefaults::from_spec(app, app_defaults, None, crate::PrewarmEffects::NONE, None);
         let (shared, handle) = OverlayHandle::<T>::pending();
@@ -540,44 +510,13 @@ impl OverlayHost {
         defaults: &OverlayDefaults,
         shared: Arc<Shared<T>>,
     ) -> Self {
-        let (core, typed, inherited) = build_parts(configured, state, defaults, shared);
-        OverlayHost { core, app: Box::new(typed), inherited, staged_requests: None }
+        let (core, typed, prefs) = build_parts(configured, state, defaults, shared);
+        OverlayHost { core, app: Box::new(typed), prefs, staged_requests: None }
     }
 
-    pub(super) fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing) {
-        if self.inherited.font_smoothing {
-            self.app.rt_mut().set_font_smoothing(mode);
-        }
-    }
-
-    pub(super) fn inherit_wheel_glide(&mut self, on: bool) {
-        if self.inherited.wheel_glide {
-            self.app.rt_mut().set_wheel_glide(on);
-        }
-    }
-
-    pub(super) fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve) {
-        if self.inherited.wheel_curve {
-            self.app.rt_mut().set_wheel_curve(curve);
-        }
-    }
-
-    pub(super) fn inherit_wheel_line(&mut self, points: Option<f32>) {
-        if self.inherited.wheel_line {
-            self.app.rt_mut().set_wheel_line(points);
-        }
-    }
-
-    pub(super) fn inherit_trackpad_momentum(&mut self, on: bool) {
-        if self.inherited.trackpad_momentum {
-            self.app.rt_mut().set_trackpad_momentum(on);
-        }
-    }
-
-    pub(super) fn inherit_in_window_popup_menus(&mut self, enabled: bool) {
-        if self.inherited.in_window_popup_menus {
-            self.app.rt_mut().set_in_window_popup_menus(enabled);
-        }
+    /// Applies one app-level change to every preference this overlay still inherits.
+    pub(super) fn inherit_preferences(&mut self, app: OverlayPreferences) {
+        self.prefs.inherited_from(app).apply(self.app.rt_mut());
     }
 
     pub(crate) fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects) {
@@ -737,7 +676,7 @@ macro_rules! with_app {
 #[cfg(test)]
 impl<T: 'static> Overlay<T> {
     pub(super) fn new<S: 'static>(configured: impl Into<ConfiguredOverlay<T>>, state: T, app: &AppSpec<S>) -> (Self, OverlayHandle<T>) {
-        let defaults = OverlayDefaults::from_spec(app, AppOverlayDefaults::default(), None, crate::PrewarmEffects::NONE, None);
+        let defaults = OverlayDefaults::from_spec(app, OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()), None, crate::PrewarmEffects::NONE, None);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let (core, typed, _) = build_parts(configured.into(), state, &defaults, shared);
         let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot } = typed;
@@ -799,8 +738,7 @@ impl<T: 'static> Overlay<T> {
     pub(super) fn sync_after_presented(&mut self) {
         with_app!(self, |core, app| {
             if app.take_after_presented() && core.presence.drawing() {
-                core.dirty = true;
-                core.release_frame_hold();
+                core.mark_dirty();
             }
         })
     }
@@ -895,9 +833,7 @@ impl<T: 'static> Overlay<T> {
                 core.dirty,
                 only_loops,
             );
-            core.dirty = false;
-            core.idle = super::frame::idle_after(app.rt(), stepped.animating, None);
-            core.runtime_idle = !prewarm && core.idle;
+            core.settle_idle(app.rt(), stepped.animating, prewarm || stepped.animating, None);
             stepped
         })
     }

@@ -167,8 +167,7 @@ impl OverlayCore {
         }
         if self.presence.drawing() {
             self.quiet.step(frame::QuietEvent::TimerDue { resting: self.idle && !self.dirty });
-            self.dirty = true;
-            self.release_frame_hold();
+            self.mark_dirty();
         } else {
             self.dirty = true;
             if self.retained() && app.rt().needs_commit() {

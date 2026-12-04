@@ -30,9 +30,8 @@ impl OverlayCore {
         #[cfg(target_os = "windows")]
         if let Some(cpu) = self.cpu.as_mut() {
             let window = cpu.window.clone();
-            cpu.poll_pace.sync_with(rt, now, active, |previous, _polled| {
-                let mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
-                crate::platform::win32::vsync_grid(now, mhz, previous)
+            cpu.poll_pace.sync_with(rt, now, active, |previous, polled| {
+                crate::window::poll_pace::sample_grid(now, &window, previous, polled)
             });
             return;
         }
@@ -42,18 +41,14 @@ impl OverlayCore {
             #[cfg(target_os = "windows")]
             {
                 let _ = polled;
-                let mhz = backing.window().and_then(|w| w.current_monitor()).and_then(|m| m.refresh_rate_millihertz());
-                crate::platform::win32::vsync_grid(now, mhz, previous)
+                crate::window::poll_pace::sample_optional_grid(now, backing.window().map(|w| &**w), previous)
             }
             #[cfg(not(target_os = "windows"))]
-            {
-                let mhz = match backing {
-                    Backing::Window(w) => crate::window::poll_pace::window_refresh_mhz(w),
-                    Backing::Layer(layer) => layer.refresh_rate_millihertz(),
-                    #[cfg(x11)]
-                    Backing::Xwayland(_) => None,
-                };
-                crate::window::poll_pace::monitor_grid(mhz, previous, polled)
+            match backing {
+                Backing::Window(w) => crate::window::poll_pace::sample_grid(now, &**w, previous, polled),
+                Backing::Layer(layer) => crate::window::poll_pace::monitor_grid(layer.refresh_rate_millihertz(), previous, polled),
+                #[cfg(x11)]
+                Backing::Xwayland(_) => None,
             }
         });
     }

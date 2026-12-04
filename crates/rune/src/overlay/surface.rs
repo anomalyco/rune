@@ -147,6 +147,23 @@ impl Surface {
 }
 
 impl OverlayCore {
+    /// Drops this overlay's own device and renderer, and the GPU pool entry still pointing at
+    /// it: another overlay must not adopt the device this one is giving up.
+    ///
+    /// `failed` is a device this overlay used but never stored (a pooled one it upgraded for a
+    /// surface that then refused it); the pool entry is evicted for either.
+    fn release_own_device(&mut self, app: &mut dyn OverlayApp, failed: Option<&Arc<Gpu>>) {
+        let own = self.gpu.take();
+        let evict = [own.as_ref(), failed].into_iter().flatten().any(|gone| {
+            self.gpu_pool.borrow().upgrade().is_some_and(|pooled| Arc::ptr_eq(&pooled, gone))
+        });
+        if evict {
+            *self.gpu_pool.borrow_mut() = Weak::default();
+        }
+        self.renderer = None;
+        app.release_compositor_gpu();
+    }
+
     /// Creates the wgpu surface (and the GPU device, if this is the first surface).
     #[allow(unsafe_code)]
     pub(super) fn attach(&mut self, app: &mut dyn OverlayApp, backing: Backing, scale: f32) -> Option<Live> {
@@ -238,9 +255,7 @@ impl OverlayCore {
                 self.latch_terminal_loss_latch(app, crate::render::loss_latch::GpuFailureKind::DeviceLost, "its GPU device was lost");
                 return None;
             }
-            self.gpu = None;
-            self.renderer = None;
-            app.release_compositor_gpu();
+            self.release_own_device(app, None);
         }
         // The overlay's own device was already the best for its surface, translucent or not; a
         // device shared from another overlay must composite this one's translucent pixels.
@@ -355,35 +370,16 @@ impl OverlayCore {
                             self.latch_terminal_loss_latch(app, kind, err.message);
                             return None;
                         }
-                        if crate::gpu::fallback::decide(Gpu::env_fallback_policy(), err.kind)
-                            != crate::gpu::fallback::Decision::MoveOn
-                        {
+                        if !Gpu::may_move_on(&err, true) {
                             if err.kind == crate::gpu::fallback::Failure::DeviceLost {
-                                // Only evict the shared pool's entry when it is this failed GPU;
-                                // another overlay may have published a healthy one since.
-                                if self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu)) {
-                                    *self.gpu_pool.borrow_mut() = Weak::default();
-                                }
-                                self.gpu = None;
-                                self.renderer = None;
-                                app.release_compositor_gpu();
+                                self.release_own_device(app, Some(&gpu));
                             }
                             self.fail(app, err.message);
                             return None;
                         }
-                        let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
-                        let first_info = gpu.adapter.get_info();
-                        let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
-                        let pool_holds = self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu));
-                        drop((surface, gpu));
-                        self.gpu = None;
-                        self.renderer = None;
-                        app.release_compositor_gpu();
-                        if pool_holds {
-                            *self.gpu_pool.borrow_mut() = Weak::default();
-                        }
-                        let (gpu, surface, configured) = match Gpu::for_surface_setup_excluding(
-                            instance, excluded, first_info, err.kind, err.message, features, true, make_surface,
+                        self.release_own_device(app, Some(&gpu));
+                        let (gpu, surface, configured) = match Gpu::move_on_from(
+                            gpu, surface, err, features, true, make_surface,
                             |gpu, surface| setup_surface(gpu, surface, None),
                         ) {
                             Ok(made) => made,
@@ -411,9 +407,7 @@ impl OverlayCore {
                     return None;
                 }
                 if self.gpu.is_some() {
-                    self.gpu = None;
-                    self.renderer = None;
-                    app.release_compositor_gpu();
+                    self.release_own_device(app, None);
                 }
                 let made = Gpu::for_surface_setup_with_latch(
                     self.terminal_loss.latch(),

@@ -167,6 +167,24 @@ impl PendingLayer {
 }
 
 impl OverlayCore {
+    /// The live Wayland layer surface, else the one still waiting for its first `configure`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn layer_mut(&mut self) -> Option<&mut crate::platform::layer_shell::LayerSurface> {
+        match self.surface.live_mut() {
+            Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_mut()),
+            _ => self.pending_layer.layer_mut(),
+        }
+    }
+
+    /// The live Wayland layer surface, else the one still waiting for its first `configure`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn layer(&self) -> Option<&crate::platform::layer_shell::LayerSurface> {
+        match self.surface.live() {
+            Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_ref()),
+            _ => self.pending_layer.layer(),
+        }
+    }
+
     pub(super) fn has_pending_layer(&self) -> bool {
         self.pending_layer.is_pending()
     }

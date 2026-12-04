@@ -390,31 +390,13 @@ impl Host {
         let effective_srgb_blend = if wide_active { false } else { srgb_blend };
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         let alpha = self.gpu.as_ref().and_then(|(gpu, _)| alpha_pass(gpu, transparent, &config, target_format));
-        #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);
-        #[cfg(target_os = "macos")]
-        let present = self.win.as_ref()
-            .and_then(|w| w.native.present_log.clone())
-            .and_then(|log| crate::frame::present_time::metal::LayerHook::attach(&surface, log));
-        let Some(w) = self.win.as_mut() else { return false };
-        w.surface = Some(surface);
-        w.config = config;
-        w.surface_ok = true;
-        w.alpha = alpha;
-        w.backoff_step(BackoffEvent::Lapsed);
-        w.damage.reset();
-        #[cfg(target_os = "windows")]
-        {
-            let vendor = self.gpu.as_ref().map_or(0, |(gpu, _)| gpu.adapter.get_info().vendor);
-            w.native.video_layers.hold_premultiplied(
-                crate::window::win32::handover::hold_premultiplied(transparent, vendor, w.config.alpha_mode),
-            );
-            w.native.slot.reset();
-            w.native.dxgi_present.reset();
-            w.native.mode.rebind();
+        let Some(gpu) = self.gpu.as_ref().map(|(gpu, _)| Arc::clone(gpu)) else { return false };
+        if !self.adopt_surface(surface, config, alpha, &gpu) {
+            return false;
         }
-        #[cfg(target_os = "macos")]
-        { w.native.present = present; w.native.prime.stop(); w.reset_launch_display(); w.note_surface_configured(); }
+        if let Some(w) = self.win.as_mut() {
+            w.backoff_step(BackoffEvent::Lapsed);
+        }
         self.sync_window_backdrop(true);
         true
     }

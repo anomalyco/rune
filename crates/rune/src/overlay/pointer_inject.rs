@@ -316,8 +316,7 @@ impl OverlayCore {
                 if app.rt().pointer_captured() || in_bounds(x, y) {
                     let (vx, vy) = to_view(x, y);
                     if app.observe_pointer(vx, vy) {
-                        self.dirty = true;
-                        self.release_frame_hold();
+                        self.mark_dirty();
                     }
                     if source == InputSource::Native {
                         self.take_titlebar_action(app);
@@ -327,8 +326,7 @@ impl OverlayCore {
                     }
                 } else if app.rt().pointer().is_some() {
                     app.rt_mut().pointer_leave();
-                    self.dirty = true;
-                    self.release_frame_hold();
+                    self.mark_dirty();
                 }
             }
             PointerInput::Down { x, y, button, mods } => {
@@ -365,14 +363,12 @@ impl OverlayCore {
                 if host_events::wheel_from_delta(app.rt_mut(), winit_delta, phase, 1.0, mods)
                     != host_events::WheelOutcome::Ignored
                 {
-                    self.dirty = true;
-                    self.release_frame_hold();
+                    self.mark_dirty();
                 }
             }
             PointerInput::Leave => {
                 app.rt_mut().pointer_leave();
-                self.dirty = true;
-                self.release_frame_hold();
+                self.mark_dirty();
             }
             PointerInput::Cancel => {
                 app.rt_mut().cancel_pointer();
@@ -462,8 +458,7 @@ impl OverlayCore {
     pub(super) fn native_pointer_leave(&mut self, app: &mut dyn OverlayApp) {
         if self.pointer_owner.step(OwnershipEvent::Leave(InputSource::Native)).is_empty() { return; }
         app.rt_mut().pointer_leave();
-        self.dirty = true;
-        self.release_frame_hold();
+        self.mark_dirty();
     }
 
     /// Native non-primary button routed through `PointerOwnership` and the shared button seam.
@@ -487,8 +482,7 @@ impl OverlayCore {
         if self.pointer_owner.step(OwnershipEvent::Wheel(InputSource::Native)).is_empty() { return; }
         let scale = self.live_scale().unwrap_or(1.0);
         host_events::wheel(app.rt_mut(), delta, host_events::gesture_phase(phase), scale, self.mods);
-        self.dirty = true;
-        self.release_frame_hold();
+        self.mark_dirty();
     }
 
     /// Wayland/XWayland `Input::Wheel` routed through `PointerOwnership` and `wheel_core`.
@@ -505,8 +499,7 @@ impl OverlayCore {
         if self.pointer_owner.step(OwnershipEvent::Move(InputSource::Native)).is_empty() { return; }
         let zoom = app.rt().zoom();
         if app.observe_pointer(x / zoom, y / zoom) {
-            self.dirty = true;
-            self.release_frame_hold();
+            self.mark_dirty();
         }
         self.begin_drag_out(app.rt_mut());
     }

@@ -126,37 +126,8 @@ impl Host {
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         rebuild_renderer_core(&gpu.device, &mut renderer, target_format, self.app.rt_mut());
         let alpha = alpha_pass(&gpu, transparent, &config, target_format);
-        #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);
-        // The new surface reports presents where the old one did, to the log the window kept
-        // (`try_create`): the shadow built on that log keeps re-sampling.
-        #[cfg(target_os = "macos")]
-        let present = self.win.as_ref()
-            .and_then(|w| w.native.present_log.clone())
-            .and_then(|log| crate::frame::present_time::metal::LayerHook::attach(&surface, log));
-        let Some(w) = self.win.as_mut() else { return Err(ReattachError::other("the window closed while it made a new surface")) };
-        w.surface = Some(surface);
-        w.config = config;
-        w.surface_ok = true;
-        w.alpha = alpha;
-        w.damage.reset();
-        #[cfg(target_os = "windows")]
-        {
-            w.native.video_layers.hold_premultiplied(handover::hold_premultiplied(
-                transparent,
-                gpu.adapter.get_info().vendor,
-                w.config.alpha_mode,
-            ));
-            w.native.slot.reset();
-            w.native.dxgi_present.reset();
-            w.native.mode.rebind();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            w.native.present = present;
-            w.native.prime.stop();
-            w.reset_launch_display();
-            w.note_surface_configured();
+        if !self.adopt_surface(surface, config, alpha, &gpu) {
+            return Err(ReattachError::other("the window closed while it made a new surface"));
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
@@ -200,14 +171,14 @@ impl Host {
         let mut config = w.config.clone();
         config.alpha_mode = alpha;
         configure(&surface, gpu, &config)?;
+        let gpu = Arc::clone(gpu);
         self.meter.configured();
-        w.surface = Some(surface);
-        w.config = config;
-        w.surface_ok = true;
-        w.presented = None;
-        w.damage.reset();
-        w.native.slot.reset();
-        w.native.mode.rebind();
+        if !self.adopt_surface(surface, config, None, &gpu) {
+            return Err("the window closed while it rebound its swap chain".into());
+        }
+        if let Some(w) = self.win.as_mut() {
+            w.presented = None;
+        }
         Ok(true)
     }
 
@@ -389,6 +360,65 @@ pub(in crate::window) fn evict_stale_gpu_pool(
         *gpu_pool.borrow_mut() = Weak::default();
     }
     should_clear
+}
+
+impl Host {
+    /// Installs a re-made `surface` and its `config` on the live window, resetting the platform
+    /// owners a swap chain carries in the order they must go: Windows' swap-chain room, DXGI
+    /// present tracking and DirectComposition rebind, macOS' layer hook and launch drawable.
+    ///
+    /// Every place that remakes a surface on a live window ends here — a lost device
+    /// (`reattach`), a lost surface on a healthy device (`recreate_surface_same_device`), and a
+    /// clip's alpha (`rebind_alpha`) — so a new swap chain never keeps a stale owner. False when
+    /// the window closed while its surface was being made.
+    pub(in crate::window) fn adopt_surface(
+        &mut self,
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+        alpha: Option<crate::render::surface_alpha::AlphaSurface>,
+        gpu: &Gpu,
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        let transparent = self.options.transparent;
+        #[cfg(not(target_os = "windows"))]
+        let _ = (gpu, self.options.transparent);
+        let wide_active = is_wide_color_config(&config);
+        #[cfg(not(target_os = "macos"))]
+        let _ = wide_active;
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);
+        // The new surface reports presents where the old one did, to the log the window kept
+        // (`try_create`): the shadow built on that log keeps re-sampling.
+        #[cfg(target_os = "macos")]
+        let present = self.win.as_ref()
+            .and_then(|w| w.native.present_log.clone())
+            .and_then(|log| crate::frame::present_time::metal::LayerHook::attach(&surface, log));
+        let Some(w) = self.win.as_mut() else { return false };
+        w.surface = Some(surface);
+        w.config = config;
+        w.surface_ok = true;
+        w.alpha = alpha;
+        w.damage.reset();
+        #[cfg(target_os = "windows")]
+        {
+            w.native.video_layers.hold_premultiplied(handover::hold_premultiplied(
+                transparent,
+                gpu.adapter.get_info().vendor,
+                w.config.alpha_mode,
+            ));
+            w.native.slot.reset();
+            w.native.dxgi_present.reset();
+            w.native.mode.rebind();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            w.native.present = present;
+            w.native.prime.stop();
+            w.reset_launch_display();
+            w.note_surface_configured();
+        }
+        true
+    }
 }
 
 /// Installs a freshly made device as the window's GPU, attaching the window's terminal latch to it

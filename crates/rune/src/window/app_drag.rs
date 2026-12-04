@@ -257,6 +257,57 @@ pub(in crate::window) fn route_cross_window_app_drag(
     }
 }
 
+/// The OS's frontmost native window under a screen point, or `Unsupported` where the platform
+/// has no z-order hit-test and the caller must fall back to focus order.
+pub(in crate::window) fn os_top_window(
+    win: Option<&crate::window::surface::Win>,
+    screen: (i32, i32),
+    local_pt: (f32, f32),
+) -> OsTopWindow {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (win, local_pt);
+        match crate::platform::win32::top_window_at(screen.0, screen.1) {
+            Some(hwnd) => OsTopWindow::Window(hwnd),
+            None => OsTopWindow::None,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = screen;
+        let Some(l) = win else { return OsTopWindow::Unsupported };
+        crate::platform::macos::top_window_at_local_point(
+            &l.window,
+            (f64::from(local_pt.0), f64::from(local_pt.1)),
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (win, screen, local_pt);
+        OsTopWindow::Unsupported
+    }
+}
+
+/// The native identifier a drag target reports for the OS probe's answer: an `HWND` on Windows,
+/// an `NSWindow.windowNumber` on macOS, and nothing where neither exists.
+pub(in crate::window) fn native_window_id(window: &winit::window::Window) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::win32::hwnd(window)
+            .map(|h| h as usize as u64)
+            .filter(|&h| h != 0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::window_number(window)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 #[cfg(test)]
 #[path = "app_drag_tests.rs"]
 mod tests;

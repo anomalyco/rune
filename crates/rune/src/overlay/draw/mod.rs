@@ -130,16 +130,14 @@ impl OverlayCore {
             Input::Pinch { delta, phase } => {
                 if self.pointer_owner.is_injected() { return; }
                 if crate::input::host_events::magnify(app.rt_mut(), delta, phase) {
-                    self.dirty = true;
-                    self.release_frame_hold();
+                    self.mark_dirty();
                 }
                 return;
             }
             Input::Rotate { degrees, phase } => {
                 if self.pointer_owner.is_injected() { return; }
                 if crate::input::host_events::rotate(app.rt_mut(), degrees, phase) {
-                    self.dirty = true;
-                    self.release_frame_hold();
+                    self.mark_dirty();
                 }
                 return;
             }
@@ -226,14 +224,12 @@ impl OverlayCore {
             }
             Input::FileDrop(step) => {
                 if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None) {
-                    self.dirty = true;
-                    self.release_frame_hold();
+                    self.mark_dirty();
                 }
                 return;
             }
         }
-        self.dirty = true;
-        self.release_frame_hold();
+        self.mark_dirty();
     }
 
     /// Opens the pop-up menu a handler asked for over the overlay's panel. A hidden or occluded
@@ -249,13 +245,8 @@ impl OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::overlay) fn sync_layer_secure_focus(&mut self, rt: &RuntimeCore) {
         let secure = rt.has_secure_focus();
-        match self.surface.live_mut() {
-            Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_secure_focus(secure),
-            _ => {
-                if let Some(layer) = self.pending_layer.layer_mut() {
-                    layer.set_secure_focus(secure);
-                }
-            }
+        if let Some(layer) = self.layer_mut() {
+            layer.set_secure_focus(secure);
         }
     }
 
@@ -391,8 +382,7 @@ impl OverlayCore {
             app.set_live_visible(false);
             self.rest_step(app, crate::window::RestEvent::Unseen, crate::time::now());
         } else if self.presence.drawing() {
-            self.dirty = true;
-            self.release_frame_hold();
+            self.mark_dirty();
             self.backoff_step(crate::window::BackoffEvent::Revealed);
             app.set_live_visible(true);
             self.ensure_pacing();

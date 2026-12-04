@@ -2,7 +2,7 @@
 //! default draw, whether anything asks for another frame, and the submit and present.
 
 use super::app::OverlayApp;
-use super::{Backing, Live};
+use super::{Backing, Live, OverlayCore};
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::machine::Effects;
@@ -22,6 +22,25 @@ pub(super) type OverlayRenderArgs<'a> = crate::frame::compositor::CompositorArgs
 /// waits a frame in `wake_deadline` and never keeps the loop turning.
 pub(super) fn idle_after(rt: &RuntimeCore, animating: bool, next_tick: Option<Instant>) -> bool {
     !(animating || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.has_pending_subtree_captures() || rt.has_pending_after_presented() || crate::window::timer_wants_frame_core(rt, next_tick))
+}
+
+impl OverlayCore {
+    /// Settles a finished frame: the dirty flag that frame consumed, then its idle state, for
+    /// painting (`animating`) and for the runtime's own loops (`runtime_animating`).
+    ///
+    /// Called before this frame's subtree captures resolve, so a capture that needs another
+    /// frame sets `dirty` afterwards instead of having it cleared here.
+    pub(in crate::overlay) fn settle_idle(
+        &mut self,
+        rt: &RuntimeCore,
+        animating: bool,
+        runtime_animating: bool,
+        next_tick: Option<Instant>,
+    ) {
+        self.dirty = false;
+        self.idle = idle_after(rt, animating, next_tick);
+        self.runtime_idle = idle_after(rt, runtime_animating, next_tick);
+    }
 }
 
 /// Host conditions that allow an overlay frame woken only by its own loops to run

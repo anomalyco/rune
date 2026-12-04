@@ -63,7 +63,7 @@ impl<S: 'static> App<S> {
         self.runtime.font_smoothing = mode;
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
-            overlay.inherit_font_smoothing(mode);
+            overlay.inherit_preferences(crate::runtime::shared_state::OverlayPreferences { font_smoothing: Some(mode), ..Default::default() });
         }
         self
     }

@@ -35,6 +35,17 @@ pub(super) struct PreparedWindowFrame {
     pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
+/// Fails any pending capture and drops the frame (with its encoder and view when unsubmitted)
+/// strictly before the surface is told its texture is gone, so teardown never races a `SurfaceTexture`.
+fn abandon_frame(host: &mut Host, capture: &mut Option<crate::frame::capture::GpuCaptureBatch>, drop_first: impl Sized) -> Instant {
+    if let Some(batch) = capture.take() {
+        batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+    }
+    drop(drop_first);
+    host.note_frame_texture_released();
+    crate::time::now()
+}
+
 /// Optional `frame-profile` timestamps and diagnostics carried across one window frame.
 #[derive(Default)]
 pub(in crate::window) struct FrameProfile {
@@ -448,32 +459,17 @@ pub(super) fn submit_and_present_window(
         ..
     } = prepared;
     if host.poll_device_for_terminal_loss() || host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
-        if let Some(batch) = capture.take() {
-            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
-        }
-        drop((encoder, view, frame));
-        host.note_frame_texture_released();
-        return crate::time::now();
+        return abandon_frame(host, &mut capture, (encoder, view, frame));
     }
     #[cfg(target_os = "linux")]
     let readback = {
         let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
-            if let Some(batch) = capture.take() {
-                batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
-            }
-            drop((encoder, view, frame));
-            host.note_frame_texture_released();
-            return crate::time::now();
+            return abandon_frame(host, &mut capture, (encoder, view, frame));
         };
         crate::window::linux::handover::readback(l, gpu, &mut encoder, &frame)
     };
     let Some((gpu, renderer)) = host.gpu.as_mut() else {
-        if let Some(batch) = capture.take() {
-            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
-        }
-        drop((encoder, view, frame));
-        host.note_frame_texture_released();
-        return crate::time::now();
+        return abandon_frame(host, &mut capture, (encoder, view, frame));
     };
     {
         let _submit = StageGuard::enter(FrameStage::Submit);
@@ -486,20 +482,10 @@ pub(super) fn submit_and_present_window(
     let terminal_lost = host.poll_device_for_terminal_loss();
     let gpu_lost = host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
     if !crate::render::loss_latch::should_present_after_submit(gpu_lost, terminal_lost) {
-        if let Some(batch) = capture.take() {
-            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
-        }
-        drop(frame);
-        host.note_frame_texture_released();
-        return crate::time::now();
+        return abandon_frame(host, &mut capture, frame);
     }
     let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
-        if let Some(batch) = capture.take() {
-            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
-        }
-        drop(frame);
-        host.note_frame_texture_released();
-        return crate::time::now();
+        return abandon_frame(host, &mut capture, frame);
     };
     if let Some(batch) = capture.take() {
         batch.spawn_native(gpu.clone(), host.frame_capture.sink());

@@ -4,6 +4,7 @@
 
 use crate::el::Tx;
 use crate::runtime::Runtime;
+use crate::runtime::shared_state::CoreSettings;
 
 /// Normalizes an opt-in frame-rate cap (Hz): positive finite values clamp to at least `1.0` Hz,
 /// while zero, negative, NaN and infinite values normalize to `0.0` (uncapped display rate).
@@ -41,6 +42,8 @@ pub(crate) fn normalize_wheel_line(points: f32) -> Option<f32> {
 pub(crate) type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
 
 pub(crate) struct RuntimeConfig<S: 'static> {
+    /// Every non-generic setting; the fields below are this app's or overlay's own callbacks.
+    pub(crate) core: CoreSettings,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
@@ -50,25 +53,6 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
-    pub(crate) in_window_popup_menus: bool,
-    pub(crate) modifier_keys: bool,
-    pub(crate) media_keys: bool,
-    pub(crate) tab_visits_controls: bool,
-    pub(crate) srgb_blend: bool,
-    pub(crate) font_smoothing: crate::FontSmoothing,
-    pub(crate) respect_user_font_smoothing: bool,
-    pub(crate) emoji_family: Option<String>,
-    pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
-    pub(crate) max_native_materials: usize,
-    pub(crate) reveal_fps: f32,
-    pub(crate) wheel_glide: bool,
-    pub(crate) wheel_curve: crate::WheelCurve,
-    pub(crate) wheel_line: Option<f32>,
-    pub(crate) trackpad_momentum: Option<bool>,
-    pub(crate) test_id_attribute: Option<String>,
-    pub(crate) dev_stats: Option<fn() -> String>,
-    pub(crate) scene_setup: Option<crate::SceneSetup>,
-    pub(crate) recover_panics: bool,
     #[allow(clippy::type_complexity)]
     pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>>,
     #[allow(clippy::type_complexity)]
@@ -89,9 +73,28 @@ impl<S: 'static> RuntimeConfig<S> {
     }
 }
 
+// A field access through `runtime.wheel_line` reaches the embedded [`CoreSettings`].
+impl<S: 'static> std::ops::Deref for RuntimeConfig<S> {
+    type Target = CoreSettings;
+    #[inline]
+    fn deref(&self) -> &CoreSettings {
+        &self.core
+    }
+}
+
+impl<S: 'static> std::ops::DerefMut for RuntimeConfig<S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut CoreSettings {
+        &mut self.core
+    }
+}
+
+// The callbacks are `Rc`s of closures over `S`, so deriving `Clone` would demand `S: Clone`;
+// the scalar bundle clones on its own.
 impl<S: 'static> Clone for RuntimeConfig<S> {
     fn clone(&self) -> Self {
         Self {
+            core: self.core.clone(),
             on_focus: self.on_focus,
             on_key_capture: self.on_key_capture,
             on_mods: self.on_mods,
@@ -101,25 +104,6 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
             turn_scope: self.turn_scope,
-            in_window_popup_menus: self.in_window_popup_menus,
-            modifier_keys: self.modifier_keys,
-            media_keys: self.media_keys,
-            tab_visits_controls: self.tab_visits_controls,
-            srgb_blend: self.srgb_blend,
-            font_smoothing: self.font_smoothing,
-            respect_user_font_smoothing: self.respect_user_font_smoothing,
-            emoji_family: self.emoji_family.clone(),
-            script_fallbacks: self.script_fallbacks.clone(),
-            max_native_materials: self.max_native_materials,
-            reveal_fps: self.reveal_fps,
-            wheel_glide: self.wheel_glide,
-            wheel_curve: self.wheel_curve,
-            wheel_line: self.wheel_line,
-            trackpad_momentum: self.trackpad_momentum,
-            test_id_attribute: self.test_id_attribute.clone(),
-            dev_stats: self.dev_stats,
-            scene_setup: self.scene_setup.clone(),
-            recover_panics: self.recover_panics,
             panic_fallback: self.panic_fallback.clone(),
             on_panic: self.on_panic.clone(),
         }
@@ -129,6 +113,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
 impl<S: 'static> Default for RuntimeConfig<S> {
     fn default() -> Self {
         Self {
+            core: CoreSettings::default(),
             on_focus: None,
             on_key_capture: None,
             on_mods: None,
@@ -138,55 +123,15 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
-            in_window_popup_menus: false,
-            modifier_keys: false,
-            media_keys: false,
-            tab_visits_controls: false,
-            srgb_blend: true,
-            font_smoothing: crate::FontSmoothing::default(),
-            respect_user_font_smoothing: true,
-            emoji_family: None,
-            script_fallbacks: crate::text::ScriptFallbackMap::new(),
-            max_native_materials: crate::MAX_NATIVE_MATERIALS,
-            reveal_fps: 0.0,
-            wheel_glide: true,
-            wheel_curve: crate::WheelCurve::Chromium,
-            wheel_line: None,
-            trackpad_momentum: None,
-            test_id_attribute: None,
-            dev_stats: None,
-            scene_setup: None,
-            recover_panics: false,
             panic_fallback: None,
             on_panic: None,
         }
     }
 }
 
-pub(crate) struct CoreConfig {
-    pub(crate) in_window_popup_menus: bool,
-    pub(crate) modifier_keys: bool,
-    pub(crate) media_keys: bool,
-    pub(crate) tab_visits_controls: bool,
-    pub(crate) srgb_blend: bool,
-    pub(crate) font_smoothing: crate::FontSmoothing,
-    pub(crate) respect_user_font_smoothing: bool,
-    pub(crate) emoji_family: Option<String>,
-    pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
-    pub(crate) max_native_materials: usize,
-    pub(crate) wheel_glide: bool,
-    pub(crate) wheel_curve: crate::WheelCurve,
-    pub(crate) wheel_line: Option<f32>,
-    pub(crate) trackpad_momentum: Option<bool>,
-    pub(crate) test_id_attribute: Option<String>,
-    pub(crate) dev_stats: Option<fn() -> String>,
-    pub(crate) scene_setup: Option<crate::SceneSetup>,
-    pub(crate) recover_panics: bool,
-}
-
 impl crate::runtime::RuntimeCore {
-    pub(crate) fn configure_core(&mut self, core: CoreConfig) {
-        let CoreConfig {
+    pub(crate) fn configure_core(&mut self, core: CoreSettings) {
+        let CoreSettings {
             in_window_popup_menus,
             modifier_keys,
             media_keys,
@@ -197,6 +142,7 @@ impl crate::runtime::RuntimeCore {
             emoji_family,
             script_fallbacks,
             max_native_materials,
+            reveal_fps,
             wheel_glide,
             wheel_curve,
             wheel_line,
@@ -214,6 +160,7 @@ impl crate::runtime::RuntimeCore {
         self.set_srgb_blend(srgb_blend);
         self.set_respect_user_font_smoothing(respect_user_font_smoothing);
         self.set_font_smoothing(font_smoothing);
+        self.set_reveal_fps(reveal_fps);
         if let Some(emoji) = emoji_family {
             self.set_emoji_family(Some(&emoji));
         }
@@ -245,6 +192,7 @@ impl<S: 'static> Runtime<S> {
     /// Applies every runtime-level setting and callback collected by `App` or `ConfiguredOverlay`.
     pub(crate) fn configure(&mut self, config: RuntimeConfig<S>) {
         let RuntimeConfig {
+            core,
             on_focus,
             on_key_capture,
             on_mods,
@@ -254,29 +202,9 @@ impl<S: 'static> Runtime<S> {
             on_field_menu,
             on_popup_menu,
             turn_scope,
-            in_window_popup_menus,
-            modifier_keys,
-            media_keys,
-            tab_visits_controls,
-            srgb_blend,
-            font_smoothing,
-            respect_user_font_smoothing,
-            emoji_family,
-            script_fallbacks,
-            max_native_materials,
-            reveal_fps,
-            wheel_glide,
-            wheel_curve,
-            wheel_line,
-            trackpad_momentum,
-            test_id_attribute,
-            dev_stats,
-            scene_setup,
-            recover_panics,
             panic_fallback,
             on_panic,
         } = config;
-        self.core_mut().set_reveal_fps(reveal_fps);
         self.hooks.on_focus = on_focus;
         self.hooks.on_key_capture = on_key_capture;
         self.hooks.on_mods = on_mods;
@@ -290,29 +218,9 @@ impl<S: 'static> Runtime<S> {
         self.hooks.turn_scope = turn_scope;
         self.hooks.panic_fallback = panic_fallback;
         self.hooks.on_panic = on_panic;
-        self.core_mut().configure_core(CoreConfig {
-            in_window_popup_menus,
-            modifier_keys,
-            media_keys,
-            tab_visits_controls,
-            srgb_blend,
-            font_smoothing,
-            respect_user_font_smoothing,
-            emoji_family,
-            script_fallbacks,
-            max_native_materials,
-            wheel_glide,
-            wheel_curve,
-            wheel_line,
-            trackpad_momentum,
-            test_id_attribute,
-            dev_stats,
-            scene_setup,
-            recover_panics,
-        });
+        self.core_mut().configure_core(core);
     }
 }
-
 impl<S: 'static> crate::App<S> {
     /// In-window handler for pop-up and context menus on platforms where
     /// [`crate::popup_menu_supported`] is `false` (such as Linux), or on macOS and Windows when
@@ -369,7 +277,7 @@ impl<S: 'static> crate::App<S> {
         self.runtime.in_window_popup_menus = enabled;
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
-            overlay.inherit_in_window_popup_menus(enabled);
+            overlay.inherit_preferences(crate::runtime::shared_state::OverlayPreferences { in_window_popup_menus: Some(enabled), ..Default::default() });
         }
         self
     }
@@ -453,7 +361,7 @@ impl<S: 'static> crate::App<S> {
         self.runtime.wheel_glide = on;
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
-            overlay.inherit_wheel_glide(on);
+            overlay.inherit_preferences(crate::runtime::shared_state::OverlayPreferences { wheel_glide: Some(on), ..Default::default() });
         }
         self
     }
@@ -484,7 +392,7 @@ impl<S: 'static> crate::App<S> {
         self.runtime.trackpad_momentum = Some(on);
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
-            overlay.inherit_trackpad_momentum(on);
+            overlay.inherit_preferences(crate::runtime::shared_state::OverlayPreferences { trackpad_momentum: Some(on), ..Default::default() });
         }
         self
     }
@@ -507,7 +415,7 @@ impl<S: 'static> crate::App<S> {
         self.runtime.wheel_curve = curve;
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
-            overlay.inherit_wheel_curve(curve);
+            overlay.inherit_preferences(crate::runtime::shared_state::OverlayPreferences { wheel_curve: Some(curve), ..Default::default() });
         }
         self
     }
@@ -535,7 +443,7 @@ impl<S: 'static> crate::App<S> {
         self.runtime.wheel_line = points;
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
-            overlay.inherit_wheel_line(points);
+            overlay.inherit_preferences(crate::runtime::shared_state::OverlayPreferences { wheel_line: Some(points), ..Default::default() });
         }
         self
     }
@@ -665,6 +573,23 @@ mod tests {
         assert_eq!(rt.wheel_line(), Some(45.0));
         rt.set_wheel_line(None);
         assert_eq!(rt.wheel_line(), None);
+    }
+
+    #[test]
+    fn core_settings_are_the_one_runtime_bundle() {
+        let core = super::CoreSettings::default();
+        assert!(core.srgb_blend && core.respect_user_font_smoothing && core.wheel_glide);
+        assert_eq!(core.max_native_materials, crate::MAX_NATIVE_MATERIALS);
+        assert_eq!(core.wheel_curve, crate::WheelCurve::Chromium);
+        assert_eq!(core.reveal_fps, 0.0);
+        assert!(core.script_fallbacks.is_empty());
+
+        // RuntimeConfig derefs to the bundle, and the bundle is what children inherit.
+        let mut cfg = super::RuntimeConfig::<()>::default();
+        assert_eq!(cfg.core, core, "a default config carries default settings");
+        cfg.wheel_line = Some(24.0);
+        assert_eq!(cfg.core.wheel_line, Some(24.0));
+        assert_eq!(super::CoreSettings::from_runtime(&cfg).wheel_line, Some(24.0));
     }
 
     #[test]

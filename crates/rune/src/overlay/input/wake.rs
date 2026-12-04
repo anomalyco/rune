@@ -93,10 +93,6 @@ impl OverlayCore {
         self.quiet.step(frame::QuietEvent::Forget);
         self.dirty = true;
         self.idle = false;
-        if let Some(backdrop) = app.rt_mut().host.window_backdrop_request.take() {
-            self.window_backdrop = backdrop;
-            self.sync_window_backdrop(app.rt_mut(), false);
-        }
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);

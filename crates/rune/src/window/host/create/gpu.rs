@@ -186,39 +186,24 @@ impl Host {
                 match setup_surface(&gpu, &surface, Some(renderer)) {
                     Ok(configured) => (gpu, surface, configured),
                     Err(err) => {
-                        use crate::gpu::fallback::Decision;
-                        match crate::gpu::fallback::decide(Gpu::env_fallback_policy(), err.kind) {
-                            Decision::Stop => {
-                                drop((surface, gpu));
-                                self.app.release_compositor_gpu();
-                                if err.kind == crate::gpu::fallback::Failure::DeviceLost {
-                                    *self.gpu_pool.borrow_mut() = Weak::default();
-                                }
-                                return Err(format_window_setup_error(err));
+                        if !Gpu::may_move_on(&err, true) || self.is_terminal_gpu_policy() {
+                            if err.kind == crate::gpu::fallback::Failure::DeviceLost || self.is_terminal_gpu_policy() {
+                                evict_stale_gpu_pool(&self.gpu_pool, Some(&gpu));
                             }
-                            Decision::MoveOn => {
-                                if self.is_terminal_gpu_policy() {
-                                    drop((surface, gpu));
-                                    self.app.release_compositor_gpu();
-                                    *self.gpu_pool.borrow_mut() = Weak::default();
-                                    return Err(format_window_setup_error(err));
-                                }
-                                let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
-                                let first_info = gpu.adapter.get_info();
-                                let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
-                                drop((surface, gpu));
-                                self.app.release_compositor_gpu();
-                                *self.gpu_pool.borrow_mut() = Weak::default();
-                                let (gpu, surface, configured) = Gpu::for_surface_setup_excluding(
-                                    instance, excluded, first_info, err.kind, err.message, features, transparent, make_surface,
-                                    |gpu, surface| setup_surface(gpu, surface, None),
-                                ).map_err(format_window_setup_error)?;
-                                let gpu = Arc::new(gpu);
-                                *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
-                                crate::render::surface_gpu(&gpu);
-                                (gpu, surface, configured)
-                            }
+                            drop((surface, gpu));
+                            self.app.release_compositor_gpu();
+                            return Err(format_window_setup_error(err));
                         }
+                        evict_stale_gpu_pool(&self.gpu_pool, Some(&gpu));
+                        self.app.release_compositor_gpu();
+                        let (gpu, surface, configured) = Gpu::move_on_from(
+                            gpu, surface, err, features, transparent, make_surface,
+                            |gpu, surface| setup_surface(gpu, surface, None),
+                        ).map_err(format_window_setup_error)?;
+                        let gpu = Arc::new(gpu);
+                        *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
+                        crate::render::surface_gpu(&gpu);
+                        (gpu, surface, configured)
                     }
                 }
             }
@@ -260,35 +245,22 @@ impl Host {
                             (gpu, surface, configured)
                         }
                         Err(err) => {
-                            use crate::gpu::fallback::Decision;
-                            match crate::gpu::fallback::decide(Gpu::env_fallback_policy(), err.kind) {
-                                Decision::Stop => {
-                                    if err.kind == crate::gpu::fallback::Failure::DeviceLost {
-                                        *self.gpu_pool.borrow_mut() = Weak::default();
-                                    }
-                                    return Err(format_window_setup_error(err));
+                            if !Gpu::may_move_on(&err, true) || self.is_terminal_gpu_policy() {
+                                if err.kind == crate::gpu::fallback::Failure::DeviceLost || self.is_terminal_gpu_policy() {
+                                    evict_stale_gpu_pool(&self.gpu_pool, Some(&gpu));
                                 }
-                                Decision::MoveOn => {
-                                    if self.is_terminal_gpu_policy() {
-                                        drop((surface, gpu));
-                                        *self.gpu_pool.borrow_mut() = Weak::default();
-                                        return Err(format_window_setup_error(err));
-                                    }
-                                    let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
-                                    let first_info = gpu.adapter.get_info();
-                                    let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
-                                    drop((surface, gpu));
-                                    *self.gpu_pool.borrow_mut() = Weak::default();
-                                    let (gpu, surface, configured) = Gpu::for_surface_setup_excluding(
-                                        instance, excluded, first_info, err.kind, err.message, features, transparent, make_surface,
-                                        |gpu, surface| setup_surface(gpu, surface, None),
-                                    ).map_err(format_window_setup_error)?;
-                                    let gpu = Arc::new(gpu);
-                                    *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
-                                    crate::render::surface_gpu(&gpu);
-                                    (gpu, surface, configured)
-                                }
+                                drop((surface, gpu));
+                                return Err(format_window_setup_error(err));
                             }
+                            evict_stale_gpu_pool(&self.gpu_pool, Some(&gpu));
+                            let (gpu, surface, configured) = Gpu::move_on_from(
+                                gpu, surface, err, features, transparent, make_surface,
+                                |gpu, surface| setup_surface(gpu, surface, None),
+                            ).map_err(format_window_setup_error)?;
+                            let gpu = Arc::new(gpu);
+                            *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
+                            crate::render::surface_gpu(&gpu);
+                            (gpu, surface, configured)
                         }
                     }
                 } else {

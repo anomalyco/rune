@@ -267,9 +267,7 @@ impl OverlayCore {
         let submitted = crate::time::now();
         self.meter.presented();
         self.note_presented(submitted);
-        self.dirty = false;
-        self.idle = frame::idle_after(app.rt(), animating, None);
-        self.runtime_idle = self.idle;
+        self.settle_idle(app.rt(), animating, animating, None);
         self.pace_cpu_after_present(submitted);
         true
     }
@@ -304,8 +302,7 @@ impl OverlayCore {
         cpu.engine.invalidate_full();
         app.rt_mut().set_viewport(self.at.size, scale);
         self.publish_screen_transform(app.rt());
-        self.dirty = true;
-        self.release_frame_hold();
+        self.mark_dirty();
     }
 
     /// Resizes a live CPU overlay window and refreshes placement/origin/scale.
@@ -332,10 +329,6 @@ impl OverlayCore {
     }
 
     fn sync_cpu_after_step(&mut self, app: &mut dyn OverlayApp) {
-        if let Some(backdrop) = app.rt_mut().host.window_backdrop_request.take() {
-            self.window_backdrop = backdrop;
-            self.sync_window_backdrop(app.rt_mut(), false);
-        }
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         if self.options.keys.takes_keys() && let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) {
@@ -442,6 +435,7 @@ impl OverlayCore {
         }
         let submitted = crate::time::now();
         crate::haptics::flush_live(app.rt_mut(), true);
+        let mut capture_dirty = false;
         if presented {
             let after_ids = app.rt_mut().take_after_presented();
             self.record_overlay_presented(app, after_ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
@@ -461,12 +455,14 @@ impl OverlayCore {
                         rt.resolve_subtree_capture(id, res);
                     }
                 }
-                self.dirty = true;
+                capture_dirty = true;
             }
         }
-        self.dirty = false;
-        self.idle = frame::idle_after(app.rt(), animating, None);
-        self.runtime_idle = self.idle;
+        // Settle after captures resolve: a capture that needs another frame sets `dirty`.
+        self.settle_idle(app.rt(), animating, animating, None);
+        if capture_dirty {
+            self.dirty = true;
+        }
         self.pace_cpu_after_present(submitted);
         self.open_popup(app);
         false

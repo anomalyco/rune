@@ -318,13 +318,13 @@ fn overlay_teardown_debug_asserts_while_frame_texture_is_alive() {
 #[test]
 fn closing_an_overlay_unregisters_its_wake_hook_and_only_live_overlays_wake_on_loss() {
     use std::rc::Rc;
-    use crate::overlay::{AppOverlayDefaults, OverlayHost, PendingOverlay};
+    use crate::overlay::{OverlayHost, PendingOverlay};
 
     let latch = GpuLossLatch::new();
     let app = AppSpec::new("ov-wake-cleanup", (80.0, 40.0), State::default, view);
     let spec = || OverlaySpec::new("ov-wake-cleanup", app.size, view).options(OverlayOptions::default());
 
-    let (mut host_closed, handle_closed) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+    let (mut host_closed, handle_closed) = OverlayHost::new(spec(), State::default(), &app, crate::runtime::shared_state::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()));
     host_closed.set_gpu_loss_latch(Some(Arc::clone(&latch)));
     let closed_shared = Arc::downgrade(&host_closed.core.shared);
     let closed_wakes = Arc::new(AtomicUsize::new(0));
@@ -336,7 +336,7 @@ fn closing_an_overlay_unregisters_its_wake_hook_and_only_live_overlays_wake_on_l
         Rc::default(),
     );
 
-    let (mut host_live, _handle_live) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+    let (mut host_live, _handle_live) = OverlayHost::new(spec(), State::default(), &app, crate::runtime::shared_state::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()));
     host_live.set_gpu_loss_latch(Some(Arc::clone(&latch)));
     let live_wakes = Arc::new(AtomicUsize::new(0));
     let live_wakes_cb = Arc::clone(&live_wakes);
@@ -369,7 +369,7 @@ fn closing_an_overlay_unregisters_its_wake_hook_and_only_live_overlays_wake_on_l
 #[test]
 fn opening_and_closing_many_overlays_leaves_zero_stale_hooks_on_latch() {
     use std::rc::Rc;
-    use crate::overlay::{AppOverlayDefaults, OverlayHost, PendingOverlay};
+    use crate::overlay::{OverlayHost, PendingOverlay};
 
     let latch = GpuLossLatch::new();
     let app = AppSpec::new("ov-many-cleanup", (80.0, 40.0), State::default, view);
@@ -377,7 +377,7 @@ fn opening_and_closing_many_overlays_leaves_zero_stale_hooks_on_latch() {
     let mut weak_cores = Vec::new();
 
     for i in 0..16 {
-        let (mut host, handle) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+        let (mut host, handle) = OverlayHost::new(spec(), State::default(), &app, crate::runtime::shared_state::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()));
         host.set_gpu_loss_latch(Some(Arc::clone(&latch)));
         weak_cores.push(Arc::downgrade(&host.core.shared));
         host.connect(Arc::new(|| {}), Arc::new(|| {}), Arc::new(|| {}), Rc::default());
@@ -398,7 +398,7 @@ fn opening_and_closing_many_overlays_leaves_zero_stale_hooks_on_latch() {
     );
 
     // An overlay closed before connect never registers a hook.
-    let (mut preclosed, preclosed_handle) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+    let (mut preclosed, preclosed_handle) = OverlayHost::new(spec(), State::default(), &app, crate::runtime::shared_state::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()));
     preclosed.set_gpu_loss_latch(Some(Arc::clone(&latch)));
     preclosed_handle.close();
     preclosed.connect(Arc::new(|| {}), Arc::new(|| {}), Arc::new(|| {}), Rc::default());
@@ -406,7 +406,7 @@ fn opening_and_closing_many_overlays_leaves_zero_stale_hooks_on_latch() {
 
     // An overlay connected after the latch has already failed wakes immediately and stores 0 hooks.
     assert!(latch.record_device_lost(false, "already lost"));
-    let (mut late, _late_handle) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+    let (mut late, _late_handle) = OverlayHost::new(spec(), State::default(), &app, crate::runtime::shared_state::OverlayPreferences::from_runtime(&crate::app::RuntimeConfig::<()>::default()));
     late.set_gpu_loss_latch(Some(Arc::clone(&latch)));
     let late_wakes = Arc::new(AtomicUsize::new(0));
     let late_wakes_cb = Arc::clone(&late_wakes);

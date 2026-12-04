@@ -14,8 +14,15 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::num::NonZeroU64;
 use std::rc::{Rc, Weak};
 
+pub(crate) mod app_drag_session;
+mod core_settings;
 mod headless;
+#[cfg(not(target_arch = "wasm32"))]
+mod overlay_preferences;
+pub(crate) use core_settings::CoreSettings;
 pub(crate) use headless::HeadlessSharedState;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use overlay_preferences::OverlayPreferences;
 #[cfg(test)]
 #[path = "shared_state/turn_scope_tests.rs"]
 mod turn_scope_tests;
@@ -25,30 +32,23 @@ use crate::SharedWindowSpec;
 use crate::text::TextSystem;
 
 /// App-level defaults inherited by shared secondary windows from the primary [`App<S>`](crate::App).
+///
+/// The settings themselves live in [`CoreSettings`] (shared with `RuntimeConfig`, which the
+/// app's window and overlays boot from); this adds the app's fonts and the process-level GPU and
+/// prewarm choices a secondary window needs.
 #[derive(Clone)]
 pub(crate) struct SharedWindowDefaults {
     pub(crate) fonts: &'static [&'static [u8]],
     pub(crate) families: (&'static str, &'static str),
-    pub(crate) emoji_family: Option<String>,
-    pub(crate) font_smoothing: crate::FontSmoothing,
-    pub(crate) srgb_blend: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
-    pub(crate) wheel_glide: bool,
-    pub(crate) wheel_curve: crate::WheelCurve,
-    pub(crate) wheel_line: Option<f32>,
-    pub(crate) trackpad_momentum: Option<bool>,
-    pub(crate) in_window_popup_menus: bool,
-    pub(crate) tab_visits_controls: bool,
-    pub(crate) max_native_materials: usize,
-    pub(crate) reveal_fps: f32,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) prewarm_effects: crate::PrewarmEffects,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) gpu_loss_policy: crate::GpuLossPolicy,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<std::sync::Arc<crate::render::loss_latch::GpuLossLatch>>,
-    pub(crate) recover_panics: bool,
+    pub(crate) core: CoreSettings,
 }
 
 impl Default for SharedWindowDefaults {
@@ -56,24 +56,28 @@ impl Default for SharedWindowDefaults {
         Self {
             fonts: &[],
             families: ("", ""),
-            emoji_family: None,
-            font_smoothing: crate::FontSmoothing::default(),
-            srgb_blend: true,
             vsync: true,
-            wheel_glide: true,
-            wheel_curve: crate::WheelCurve::Chromium,
-            wheel_line: None,
-            trackpad_momentum: None,
-            in_window_popup_menus: false,
-            tab_visits_controls: false,
-            max_native_materials: crate::MAX_NATIVE_MATERIALS,
-            reveal_fps: 0.0,
             prewarm_effects: crate::PrewarmEffects::NONE,
             gpu_loss_policy: crate::GpuLossPolicy::Recover,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
-            recover_panics: false,
+            core: CoreSettings::default(),
         }
+    }
+}
+
+impl std::ops::Deref for SharedWindowDefaults {
+    type Target = CoreSettings;
+    #[inline]
+    fn deref(&self) -> &CoreSettings {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for SharedWindowDefaults {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut CoreSettings {
+        &mut self.core
     }
 }
 
@@ -82,23 +86,12 @@ impl SharedWindowDefaults {
         Self {
             fonts: app.spec.fonts,
             families: app.spec.families,
-            emoji_family: app.runtime.emoji_family.clone(),
-            font_smoothing: app.runtime.font_smoothing,
-            srgb_blend: app.runtime.srgb_blend,
             vsync: app.vsync,
-            wheel_glide: app.runtime.wheel_glide,
-            wheel_curve: app.runtime.wheel_curve,
-            wheel_line: app.runtime.wheel_line,
-            trackpad_momentum: app.runtime.trackpad_momentum,
-            in_window_popup_menus: app.runtime.in_window_popup_menus,
-            tab_visits_controls: app.runtime.tab_visits_controls,
-            max_native_materials: app.runtime.max_native_materials,
-            reveal_fps: app.runtime.reveal_fps,
             prewarm_effects: app.prewarm_effects,
             gpu_loss_policy: app.gpu_loss_policy,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: app.gpu_loss_latch.clone(),
-            recover_panics: app.runtime.recover_panics,
+            core: CoreSettings::from_runtime(&app.runtime),
         }
     }
 }
@@ -396,9 +389,9 @@ impl<S: 'static> SharedRuntime<S> {
     }
 
     fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
-        let invoke = |state: &mut S| if enter { scope.enter(state, key) } else { scope.leave(state, key) };
+        let enter_or_leave = |state: &mut S| if enter { scope.enter(state, key) } else { scope.leave(state, key) };
         if self.core.panic_recovery_enabled() {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(&mut *self.shared.borrow_mut())));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enter_or_leave(&mut *self.shared.borrow_mut())));
             if let Err(payload) = res {
                 let mut payload = Some(payload);
                 self.with_driver_unscoped(&mut |core, driver| {
@@ -406,7 +399,7 @@ impl<S: 'static> SharedRuntime<S> {
                 });
             }
         } else {
-            invoke(&mut *self.shared.borrow_mut());
+            enter_or_leave(&mut *self.shared.borrow_mut());
         }
     }
 
@@ -558,26 +551,21 @@ pub(crate) fn shared_window_parts<S: 'static>(
     }
     #[cfg(not(feature = "hot"))]
     let _ = waker;
-    core.set_srgb_blend(spec.srgb_blend.unwrap_or(defaults.srgb_blend));
-    let smoothing = font_smoothing_override
+    // One path for every non-generic setting, so a shared window inherits exactly what its
+    // primary window does (script fallbacks and panic recovery included) instead of drifting.
+    let mut settings = defaults.core.clone();
+    settings.srgb_blend = spec.srgb_blend.unwrap_or(defaults.srgb_blend);
+    settings.font_smoothing = font_smoothing_override
         .or(spec.font_smoothing)
         .unwrap_or(defaults.font_smoothing);
-    core.set_respect_user_font_smoothing(respect_user_font_smoothing);
-    core.set_font_smoothing(smoothing);
-    if let Some(emoji) = defaults.emoji_family.as_deref() {
-        core.set_emoji_family(Some(emoji));
-    }
-    core.set_wheel_glide(defaults.wheel_glide);
-    core.set_wheel_curve(defaults.wheel_curve);
-    core.set_wheel_line(defaults.wheel_line);
-    if let Some(on) = defaults.trackpad_momentum {
-        core.set_trackpad_momentum(on);
-    }
-    core.set_in_window_popup_menus(defaults.in_window_popup_menus);
-    core.set_tab_visits_controls(defaults.tab_visits_controls);
-    core.set_max_native_materials(defaults.max_native_materials);
-    core.set_reveal_fps(defaults.reveal_fps);
-    core.commit.panic.set_enabled(defaults.recover_panics);
+    settings.respect_user_font_smoothing = respect_user_font_smoothing;
+    // A secondary window has no app-level statistics, scene setup or test id of its own.
+    settings.modifier_keys = false;
+    settings.media_keys = false;
+    settings.test_id_attribute = None;
+    settings.dev_stats = None;
+    settings.scene_setup = None;
+    core.configure_core(settings);
 
     let mut hooks = RuntimeHooks::new(spec.view);
     hooks.on_key_capture = spec.on_key_capture;

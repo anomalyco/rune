@@ -5,6 +5,75 @@ use super::*;
 use crate::window::DriverBridge;
 
 impl OverlayCore {
+    /// Whether the native window follows the pointer (a macOS panel, a Windows or X11 window).
+    pub(in crate::overlay) fn set_native_follow_pointer(&mut self, follow: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel { panel.set_follow_pointer(follow); }
+        #[cfg(target_os = "windows")]
+        if let Some(native) = &mut self.native { native.set_follow_pointer(follow); }
+        #[cfg(x11)]
+        if let Some(x11) = &self.x11 { x11.set_follow_pointer(follow); }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
+        let _ = follow;
+    }
+
+    /// Asks the native window for key focus, on the platform that hands it one.
+    pub(in crate::overlay) fn request_native_keys(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel { panel.request_keys(); }
+        #[cfg(target_os = "windows")]
+        if let Some(native) = &self.native { native.request_keys(); }
+        #[cfg(x11)]
+        if let Some(x11) = &self.x11 { x11.request_keys(); }
+    }
+
+    /// Publishes the native window's global pointer for the outside-area hit test.
+    pub(in crate::overlay) fn publish_native_pointer(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = panel.global_pointer(); }
+        #[cfg(target_os = "windows")]
+        if let Some(native) = &self.native { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = native.global_pointer(); }
+        #[cfg(x11)]
+        if let Some(x11) = &self.x11 { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = x11.global_pointer(); }
+    }
+
+    /// Sets the native level a macOS panel floats at.
+    pub(in crate::overlay) fn set_native_level(&mut self, level: isize) {
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel { panel.set_level(level); }
+        #[cfg(not(target_os = "macos"))]
+        let _ = level;
+    }
+
+    /// The OS move loop or a captured press consumed the release: let go of native capture now,
+    /// rather than after a missed-release grace.
+    pub(in crate::overlay) fn native_pointer_released(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel { panel.pointer_released(); }
+        #[cfg(target_os = "windows")]
+        if let Some(native) = &self.native { native.pointer_released(); }
+    }
+
+    /// Re-reads the native window's geometry after a move, resize or scale change.
+    pub(in crate::overlay) fn update_native_geometry(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(native) = &self.native { native.update_geometry(); }
+        #[cfg(x11)]
+        if let Some(x11) = &self.x11 { x11.update_geometry(); }
+    }
+
+    /// Tells the native window which input regions take clicks.
+    pub(in crate::overlay) fn set_native_input(&mut self, input: OverlayInput) {
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel { panel.set_input(input); }
+        #[cfg(target_os = "windows")]
+        if let Some(native) = &mut self.native { native.set_input(input); }
+        #[cfg(x11)]
+        if let Some(x11) = &mut self.x11 { x11.set_input(input); }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
+        let _ = input;
+    }
+
     /// The runtime's cursor while the pointer is over a hit area of a shown overlay that takes
     /// input; the arrow once when it leaves, so `Cursor::Hidden` never outlives the overlay or
     /// the hover, and a click-through area leaves the cursor to the window under it. A Wayland
@@ -39,14 +108,12 @@ impl OverlayCore {
         }
         if app.rt().pointer_captured() || (x >= 0.0 && y >= 0.0 && x < self.at.size.0 && y < self.at.size.1) {
             if app.observe_pointer(x, y) {
-                self.dirty = true;
-                self.release_frame_hold();
+                self.mark_dirty();
             }
             self.begin_drag_out(app.rt_mut());
         } else if app.rt().pointer().is_some() {
             app.rt_mut().pointer_leave();
-            self.dirty = true;
-            self.release_frame_hold();
+            self.mark_dirty();
         }
     }
 
@@ -92,8 +159,7 @@ impl OverlayCore {
         // The system drag swallows the button release, so let go of capture now rather than after
         // a missed-release grace: the overlay turns click-through outside its regions (so drops
         // land on windows below), pointer ownership releases, and deferred input changes apply.
-        #[cfg(target_os = "macos")]
-        if let Some(panel) = &self.panel { panel.pointer_released(); }
+        self.native_pointer_released();
         let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Up {
             source: pointer_inject::InputSource::Native,
             button: crate::PointerButton::Primary,
@@ -134,8 +200,7 @@ impl OverlayCore {
             if queued { crate::input::time::record_last(now); }
         }
         if queued {
-            self.dirty = true;
-            self.release_frame_hold();
+            self.mark_dirty();
         }
     }
 
@@ -171,10 +236,7 @@ impl OverlayCore {
         self.start_native_window_drag(app, &window);
         // The OS move loop consumes mouse-up, so release native pointer capture now rather than
         // waiting for a missed-release grace or leaving input regions stuck captured.
-        #[cfg(target_os = "macos")]
-        if let Some(panel) = &self.panel { panel.pointer_released(); }
-        #[cfg(target_os = "windows")]
-        if let Some(native) = &self.native { native.pointer_released(); }
+        self.native_pointer_released();
         let rt = app.rt();
         self.apply_input(rt);
         self.apply_cursor(rt);
@@ -229,8 +291,7 @@ impl OverlayCore {
             return;
         }
         if app.observe_pointer(x, y) {
-            self.dirty = true;
-            self.release_frame_hold();
+            self.mark_dirty();
         }
         self.take_titlebar_action(app);
         self.begin_drag_out(app.rt_mut());
@@ -336,14 +397,9 @@ impl OverlayCore {
         let resolved = input.resolved(self.interactive);
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let _ = resolved;
-        #[cfg(target_os = "macos")]
-        if let Some(panel) = &self.panel { panel.set_input(resolved); }
-        #[cfg(target_os = "windows")]
-        if let Some(native) = &mut self.native { native.set_input(resolved); }
+        self.set_native_input(resolved);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            #[cfg(x11)]
-            if let Some(x11) = &mut self.x11 { x11.set_input(resolved); }
             match self.surface.live_mut() {
                 Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_input(resolved),
                 #[cfg(x11)]

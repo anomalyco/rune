@@ -32,6 +32,13 @@ impl OverlayCore {
         }
     }
 
+    /// Marks the overlay for a new frame and releases any frame hold, so a change made outside
+    /// the frame loop (a handle request, an accessibility action, a drop) is never swallowed.
+    pub(in crate::overlay) fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.release_frame_hold();
+    }
+
     pub(in crate::overlay) fn release_frame_hold(&mut self) {
         for effect in crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Release) {
             match effect {

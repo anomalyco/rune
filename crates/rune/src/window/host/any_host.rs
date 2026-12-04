@@ -16,6 +16,7 @@ use crate::window::surface::{BackoffEvent, Redraw, RedrawEffect, RedrawEvent, Wi
 #[cfg(target_os = "windows")]
 use crate::window::win32::covered_draw::CoveredDrawEvent;
 use crate::window::{AnyHost, WakeEvent};
+use super::create::presented::{dxgi_present_deadline, look_deadline, wayland_activation_deadline, wayland_drop_deadline};
 
 impl AnyHost for Host {
     fn owns(&self, id: WindowId) -> bool {
@@ -208,14 +209,112 @@ impl AnyHost for Host {
         if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
-    fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_screen(pos) }
-    fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_last_screen() }
-    fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> { self.host_app_drag_target_candidate(slot, sx, sy) }
-    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.in_turn(|h| h.host_deliver_cross_window_app_drag(sx, sy, release)) }
-    fn clear_cross_window_app_drag_hover(&mut self) { self.host_clear_cross_window_app_drag_hover() }
-    fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) { self.host_track_covered_app_drag_move(pos) }
-    fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool { self.host_finish_covered_app_drag_release(outside, screen) }
-    fn wake_if_app_drag_pending(&mut self) { self.host_wake_if_app_drag_pending() }
+    fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> {
+        let rt = self.app.rt();
+        let s = rt.input_scale();
+        let (x, y) = (pos.x as f32 / s, pos.y as f32 / s);
+        let screen = rt.app_drag_screen_point(x, y)?;
+        let os_top = crate::window::app_drag::os_top_window(self.win.as_ref(), screen, (x * rt.zoom(), y * rt.zoom()));
+        Some(crate::window::app_drag::AppDragScreenPoint { screen, os_top })
+    }
+
+    fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> {
+        let rt = self.app.rt();
+        #[cfg(target_os = "windows")]
+        let (x, y) = if let Some(l) = self.win.as_ref()
+            && let Some((px, py)) = crate::platform::win32::press_point::current(&l.window)
+        {
+            let s = rt.input_scale();
+            (px as f32 / s, py as f32 / s)
+        } else {
+            rt.pointer()?
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (x, y) = rt.pointer()?;
+        let screen = rt.app_drag_screen_point(x, y)?;
+        let os_top = crate::window::app_drag::os_top_window(self.win.as_ref(), screen, (x * rt.zoom(), y * rt.zoom()));
+        Some(crate::window::app_drag::AppDragScreenPoint { screen, os_top })
+    }
+
+    fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> {
+        if self.life.finished() { return None; }
+        let win = self.win.as_ref()?;
+        let click_through = self.native_handle.native.click_through.load(Ordering::Acquire);
+        let concealed = self.native_handle.native.concealed.load(Ordering::Acquire);
+        let visible = crate::window::app_drag::drag_target_visible(
+            self.life.shown(),
+            win.is_minimized_native(),
+            click_through,
+            concealed,
+        );
+        let contains_point = visible && self.app.rt().window_point_from_screen(sx, sy).is_some();
+        Some(crate::window::app_drag::DragTargetCandidate {
+            slot,
+            native_id: crate::window::app_drag::native_window_id(&win.window),
+            visible,
+            always_on_top: self.options.always_on_top,
+            contains_point,
+        })
+    }
+
+    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool {
+        // Delivering a move or release runs the app's pointer handlers, so it opens a turn.
+        self.in_turn(|h| {
+            let click_through = h.native_handle.native.click_through.load(Ordering::Acquire);
+            let concealed = h.native_handle.native.concealed.load(Ordering::Acquire);
+            if !crate::window::app_drag::drag_target_visible(
+                h.life.shown(),
+                h.win.as_ref().is_none_or(Win::is_minimized_native),
+                click_through,
+                concealed,
+            ) {
+                return false;
+            }
+            let Some((ox, oy)) = h.app.rt().window_point_from_screen(sx, sy) else { return false };
+            if release {
+                h.app.pointer_up(ox, oy);
+            } else {
+                h.app.pointer_move(ox, oy);
+            }
+            if let Some(w) = h.shown_win() { w.request_redraw(); }
+            true
+        })
+    }
+
+    fn clear_cross_window_app_drag_hover(&mut self) {
+        if self.app.rt().has_app_drag_hover() || self.app.rt().drag_edge_scroll_active() {
+            self.app.rt_mut().pointer_leave();
+            if let Some(w) = self.shown_win() { w.request_redraw(); }
+        }
+    }
+
+    fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) {
+        let rt = self.app.rt_mut();
+        let s = rt.input_scale();
+        if rt.track_covered_app_drag_move(pos.x as f32 / s, pos.y as f32 / s)
+            && let Some(w) = self.shown_win()
+        {
+            w.request_redraw();
+        }
+    }
+
+    fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool {
+        self.control_click = false;
+        if !self.app.rt_mut().finish_covered_app_drag_release(outside, screen) {
+            return false;
+        }
+        self.reset_frame_hold();
+        if let Some(w) = self.shown_win() {
+            w.request_redraw();
+        }
+        true
+    }
+
+    fn wake_if_app_drag_pending(&mut self) {
+        if self.app.rt().has_app_drag_pending() && let Some(w) = self.shown_win() {
+            w.request_redraw();
+        }
+    }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn parked_gpu_info(&self) -> Option<crate::window::ParkedGpuInfo> {
         self.parked_gpu.as_ref().map(|(gpu, _)| crate::window::ParkedGpuInfo {
@@ -317,16 +416,20 @@ impl Host {
             }
         }
         // Guard: never let the event loop rest with user input still queued for a drawable
-        // window when neither a redraw nor an active display link is already on its way.
-        if let Some(w) = self.shown_win()
-            && queued_input_needs_redraw(
-                self.app.rt().has_input_waiting(),
+        // window when neither a redraw nor an active display link is already on its way. A
+        // cross-window drag end parks in TLS rather than the frame queue, so it counts too.
+        let needs_redraw = self.shown_win().is_some_and(|w| {
+            queued_input_needs_redraw(
+                self.app.rt().has_input_waiting() || self.app.rt().drag_ends_pending(),
                 self.life.uncovered() && !w.minimized() && !w.backing_off(now) && !w.waits_for_slot(),
                 w.paced(),
                 w.redraw.get(),
             )
-        {
-            w.request_redraw();
+        });
+        if needs_redraw {
+            // A hold from the last frame would otherwise swallow the redraw this end needs.
+            self.reset_frame_hold();
+            if let Some(w) = self.shown_win() { w.request_redraw(); }
         }
         #[cfg(any(
             target_os = "windows",
@@ -359,17 +462,7 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return };
         let window = &w.window;
         w.native.poll_pace.sync_with(rt, now, active, |previous, polled| {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = polled;
-                let mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
-                crate::platform::win32::vsync_grid(now, mhz, previous)
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let mhz = crate::window::poll_pace::window_refresh_mhz(window);
-                crate::window::poll_pace::monitor_grid(mhz, previous, polled)
-            }
+            crate::window::poll_pace::sample_grid(now, window, previous, polled)
         });
     }
 
@@ -700,101 +793,4 @@ pub(in crate::window) fn quit_hook_core(app: &mut dyn WindowApp, clipboard: &mut
     // Before the loop ends or the session does: a lock or clear must reach the worker.
     clipboard.flush_core(app.rt_mut());
     life.shown()
-}
-
-/// When a covered window looks again whether it's still covered (`look`).
-fn look_deadline(win: Option<&Win>, life: Life) -> Option<Instant> {
-    #[cfg(target_os = "windows")]
-    return win.and_then(|w| w.native.look.deadline(life));
-    #[cfg(not(target_os = "windows"))]
-    { let _ = (win, life); None }
-}
-
-/// When a Wayland window's lazy `wl_data_device` teardown grace timer expires.
-fn wayland_drop_deadline(win: Option<&Win>) -> Option<Instant> {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    return win.and_then(|w| w.native.drop_binding.deadline());
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-    { let _ = win; None }
-}
-
-/// When a Wayland window's in-flight `xdg_activation_token_v1` request times out.
-fn wayland_activation_deadline(win: Option<&Win>) -> Option<Instant> {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    return win.and_then(|w| w.native.activator.deadline());
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-    { let _ = win; None }
-}
-
-/// When a Windows window polls DXGI `GetFrameStatistics` for an in-flight `on_frame_presented` frame.
-fn dxgi_present_deadline(win: Option<&Win>, has_pending: bool) -> Option<Instant> {
-    #[cfg(target_os = "windows")]
-    return has_pending.then(|| win.and_then(|w| w.native.dxgi_present.next_deadline())).flatten();
-    #[cfg(not(target_os = "windows"))]
-    { let _ = (win, has_pending); None }
-}
-
-impl Host {
-    /// Drains any landed presentation timestamps on the active platform without blocking.
-    pub(in crate::window) fn drain_frame_presented(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            let mut comps = Vec::new();
-            self.frame_presented.drain_with(|seq, at| {
-                comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
-            });
-            self.apply_drawable_after_presented(&comps);
-            if self.after_presented.has_pending_drawable() && !self.frame_presented.has_pending() {
-                self.drain_macos_after_presented_only();
-            }
-        }
-        #[cfg(target_os = "windows")]
-        self.poll_dxgi_present();
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.poll_wayland_present();
-        self.poll_window_after_presented_next_turn();
-    }
-
-    /// Drains landed completions, then drops orphaned in-flight presentation tracking after a
-    /// surface replacement, hide, release, or device loss.
-    pub(in crate::window) fn reset_frame_presented(&mut self) {
-        self.drain_frame_presented();
-        self.frame_presented.reset();
-        #[cfg(target_os = "windows")]
-        if let Some(w) = self.win.as_mut() {
-            w.native.dxgi_present.reset();
-        }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) {
-            wp.reset();
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(in crate::window) fn poll_dxgi_present(&mut self) {
-        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() {
-            if let Some(w) = self.win.as_mut() { w.native.dxgi_present.clear_waiting(); }
-            return;
-        }
-        let Some(w) = self.win.as_mut() else { return };
-        let Some(surface) = w.surface.as_ref() else { return };
-        let hz = super::draw::display_hz(w);
-        let mut after_comps = Vec::new();
-        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
-        let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, crate::PresentedOutcome::Presented(at))).collect();
-        self.apply_drawable_after_presented(&outcomes);
-        if stopped { self.resolve_dxgi_after_presented_without_clock(); }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(in crate::window) fn poll_wayland_present(&mut self) {
-        if !self.wayland || (!self.frame_presented.wanted() && !self.after_presented.has_pending_wayland_presentation()) { return; }
-        let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) else { return };
-        let mut outcomes = Vec::new();
-        wp.poll_outcomes(&mut outcomes);
-        if !outcomes.is_empty() {
-            self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
-            self.apply_wayland_after_presented(&outcomes);
-        }
-    }
 }

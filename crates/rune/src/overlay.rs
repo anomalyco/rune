@@ -84,8 +84,10 @@ mod frame;
 #[path = "overlay/gpu_loss.rs"]
 mod gpu_loss;
 mod handle;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use frame::idle_after;
 #[cfg(not(target_arch = "wasm32"))]
-use frame::{OverlayRenderArgs, idle_after, render_frame};
+use frame::{OverlayRenderArgs, render_frame};
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/input/mod.rs"]
 mod input;
@@ -131,7 +133,9 @@ mod toplevel;
 pub(crate) mod xwayland;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use app::{AppOverlayDefaults, OverlayBuilder, OverlayDefaults, OverlayHost, make_pending_overlay};
+pub(crate) use app::{OverlayBuilder, OverlayDefaults, OverlayHost, make_pending_overlay};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use app::AppOverlayDefaults;
 #[cfg(not(target_arch = "wasm32"))]
 use app::OverlayApp;
 pub use handle::OverlayHandle;
@@ -200,12 +204,8 @@ pub(crate) struct Placement {
 pub(crate) trait PendingOverlay: AnyHost {
     fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate);
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>);
-    fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing);
-    fn inherit_wheel_glide(&mut self, on: bool);
-    fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve);
-    fn inherit_wheel_line(&mut self, points: Option<f32>);
-    fn inherit_trackpad_momentum(&mut self, on: bool);
-    fn inherit_in_window_popup_menus(&mut self, enabled: bool);
+    /// Applies one app-level change to every preference the overlay still inherits.
+    fn inherit_preferences(&mut self, prefs: crate::runtime::shared_state::OverlayPreferences);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
     #[cfg(test)]
@@ -630,11 +630,7 @@ impl OverlayCore {
             return;
         }
         let area = self.presence.shown().then(|| self.outside_area.clone()).flatten();
-        let layer = match self.surface.live_mut() {
-            Some(Live { backing: Backing::Layer(layer), .. }) => Some(&mut **layer),
-            _ => self.pending_layer.layer_mut(),
-        };
-        if let Some(layer) = layer {
+        if let Some(layer) = self.layer_mut() {
             layer.set_outside(area);
             let supported = layer.supports_outside();
             crate::sync::lock_unpoisoned(&self.shared.native).1.outside = if supported {

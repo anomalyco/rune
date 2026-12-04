@@ -21,7 +21,7 @@ pub(crate) enum KeyHold {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyHoldEvent {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Take,
     Release,
 }
@@ -33,6 +33,7 @@ impl KeyHold {
 
     pub(crate) fn step(&mut self, event: KeyHoldEvent) {
         *self = match event {
+            #[cfg(test)]
             KeyHoldEvent::Take => KeyHold::Held,
             KeyHoldEvent::Release => KeyHold::Released,
         };
