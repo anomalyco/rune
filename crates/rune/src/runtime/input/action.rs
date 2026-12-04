@@ -134,12 +134,18 @@ pub(in crate::runtime) struct WheelRepost {
 
 impl RuntimeCore {
     /// Runs `action`'s handlers; debug builds warn when they block the main thread.
-    pub(in crate::runtime) fn run_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
+    pub(in crate::runtime) fn run_action(
+        &mut self,
+        app: &mut dyn AppDriver,
+        action: Action,
+        press_activation: Option<crate::PressActivation>,
+        tx: &mut Tx,
+    ) -> ActionResult {
         #[cfg(debug_assertions)]
         let (name, path, at) = (handler_name(&action), stall_path(&action).map(str::to_owned), self.handler_location(&action));
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
-        let res = self.dispatch_action(app, action, tx);
+        let res = self.dispatch_action(app, action, press_activation, tx);
         if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
         #[cfg(debug_assertions)]
         if res.ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
@@ -169,11 +175,18 @@ impl RuntimeCore {
         }
     }
 
-    fn dispatch_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
+    fn dispatch_action(
+        &mut self,
+        app: &mut dyn AppDriver,
+        action: Action,
+        press_activation: Option<crate::PressActivation>,
+        tx: &mut Tx,
+    ) -> ActionResult {
         // A caret key or a press reads the field's layout where it lands: a long paste's
         // paragraphs still waiting there are shaped first. Typing at the caret needs none.
         if !self.paint.text_rows.is_empty() && reads_text_layout(&action) { self.fill_text_near(); }
         let mut one = self.transaction(app);
+        one.press_activation = press_activation;
         // Debug builds name the element too, for the stale-view warning.
         #[cfg(debug_assertions)]
         let live_label = live_only_handler(&action).map(|h| match action_path(&action) {

@@ -172,7 +172,7 @@ impl RuntimeCore {
         if !matches!(self.frame.queue.iter().nth(pos), Some(Action::Focus(..))) { return false; }
         let mut tx = self.transaction(app);
         let action = self.frame.queue.remove(pos);
-        let res = self.run_action(app, action, &mut tx);
+        let res = self.run_action(app, action, None, &mut tx);
         self.commit.dirty |= res.ran;
         if res.shared {
             app.notify_state_changed();

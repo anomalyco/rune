@@ -5,6 +5,19 @@ use std::time::Duration;
 
 use crate::Tx;
 
+/// Whether the mouse press that started a gesture brought an inactive window to the front
+/// ([`Tx::press_activation`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PressActivation {
+    /// The window was already in front.
+    Ordinary,
+    /// This press brought the window forward.
+    Activating,
+    /// The window took focus just before this press, and the platform does not say whether this
+    /// press gave it.
+    Unknown,
+}
+
 impl Tx {
     /// Whether any mouse button is held down anywhere in the window, matching
     /// [`PointerEvent::pressing`](crate::PointerEvent::pressing). In
@@ -66,6 +79,54 @@ impl Tx {
     /// # assert_eq!((p.x, p.y, p.window_x, p.window_y), (30.0, 15.0, 30.0, 15.0));
     /// ```
     pub fn press_point(&self) -> Option<crate::PointerEvent> { self.press_point }
+
+    /// Whether the mouse press that started this gesture brought an inactive window to the front.
+    ///
+    /// Readable in every handler that a mouse press's gesture runs: button-down handlers
+    /// ([`El::on_drag`](crate::El::on_drag) at [`Phase::Down`](crate::Phase::Down),
+    /// [`El::on_any_press`](crate::El::on_any_press), [`El::on_button`](crate::El::on_button),
+    /// [`El::press_on_down`](crate::El::press_on_down)), the drag's moves and repeats, and the
+    /// release's handlers ([`El::on_press_tx`](crate::El::on_press_tx),
+    /// [`El::on_double_press_tx`](crate::El::on_double_press_tx),
+    /// [`El::on_middle_press`](crate::El::on_middle_press),
+    /// [`El::on_secondary_press`](crate::El::on_secondary_press),
+    /// [`El::on_link`](crate::El::on_link), [`El::on_link_secondary`](crate::El::on_link_secondary),
+    /// and [`Phase::Up`](crate::Phase::Up)).
+    ///
+    /// Returns `None` in handlers that no mouse press runs (keys, touches, timers, `poll`,
+    /// `update`, accessibility actions, and pointer moves with no button held).
+    ///
+    /// ```
+    /// # use rune::{Cx, Drag, El, Env, Phase, PressActivation, Runtime, col, el};
+    /// # #[derive(Default)] struct Canvas { focus_click: bool, vertices: Vec<(f32, f32)> }
+    /// # fn view(_: &Canvas, _: &mut Cx<Canvas>) -> El {
+    /// col().size(200.0, 100.0).child(
+    ///     el().key("canvas").size(200.0, 100.0).on_drag(|c: &mut Canvas, d: &mut Drag, tx| match d.phase {
+    ///         Phase::Down => c.focus_click = tx.press_activation() == Some(PressActivation::Activating),
+    ///         Phase::Up if !c.focus_click => c.vertices.push((d.x, d.y)),
+    ///         _ => {}
+    ///     }),
+    /// )
+    /// # }
+    /// # let mut rt = Runtime::new(Canvas::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # // First click while unfocused activates the window without placing a vertex.
+    /// # rt.pointer_down(40.0, 30.0);
+    /// # rt.pointer_up(40.0, 30.0);
+    /// # rt.frame(0.0);
+    /// # assert!(rt.state.focus_click);
+    /// # assert!(rt.state.vertices.is_empty());
+    /// # // Once focused, subsequent clicks draw as usual.
+    /// # rt.window_focus(true);
+    /// # rt.pointer_down(10.0, 10.0);
+    /// # rt.pointer_up(10.0, 10.0);
+    /// # rt.pointer_down(60.0, 50.0);
+    /// # rt.pointer_up(60.0, 50.0);
+    /// # rt.frame(0.0);
+    /// # assert!(!rt.state.focus_click);
+    /// # assert_eq!(rt.state.vertices, vec![(10.0, 10.0), (60.0, 50.0)]);
+    /// ```
+    pub fn press_activation(&self) -> Option<PressActivation> { self.press_activation }
 
     /// In [`El::on_link`](crate::El::on_link) (including `rune_kit::Markdown::on_link_tx`):
     /// the activated link's first drawn line box `[left, top, width, height]` in window points,

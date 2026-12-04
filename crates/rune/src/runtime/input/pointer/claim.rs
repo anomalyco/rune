@@ -232,7 +232,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(at) = self.pointer.press.held().map(|h| h.at) else { return false };
+        let Some((at, activation)) = self.pointer.press.held().map(|h| (h.at, h.activation)) else { return false };
         let Some(handler) = self.tree.nodes[ai].handlers.on_drag.clone() else { return false };
         let path = self.tree.nodes[ai].path.clone();
         let down = self.down_drag(ai, at.0, at.1, 1);
@@ -248,7 +248,7 @@ impl RuntimeCore {
         held.claim = DragClaim::Settled;
         self.pointer.hover_dirty = true;
         self.pointer.end_press_repeat();
-        self.frame.queue.push(Action::Drag(path, down, crate::PointerButton::Primary));
+        self.frame.queue.push_press(Action::Drag(path, down, crate::PointerButton::Primary), activation);
         true
     }
 }

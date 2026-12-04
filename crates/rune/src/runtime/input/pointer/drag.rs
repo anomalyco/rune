@@ -79,7 +79,7 @@ impl RuntimeCore {
         if held.button == crate::PointerButton::Secondary { self.pointer.clear_secondary(); }
         let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped, window: [x, y], screen, ..held.drag };
         self.pointer.push_drag_gone(held.path.clone(), handler);
-        self.frame.queue.push(Action::Drag(held.path, d, held.button));
+        self.frame.queue.push_press(Action::Drag(held.path, d, held.button), held.activation);
         self.pointer.end_press_repeat();
         true
     }
@@ -142,7 +142,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn start_drag_out(&mut self, app: &dyn ViewDriver, path: String) -> bool {
         let Some(held) = self.pointer.press.held_mut() else { return false };
         held.drag_out = None;
-        let press = held.at;
+        let (press, activation) = (held.at, held.activation);
         let Some(i) = self.live_index(&path) else { return false };
         let Some(f) = self.tree.nodes[i].handlers.drag_out.clone() else { return false };
         let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
@@ -153,7 +153,7 @@ impl RuntimeCore {
         let rect = [x0, y0, ((r[0] + r[2]).min(clip[2]) - x0).max(0.0), ((r[1] + r[3]).min(clip[3]) - y0).max(0.0)];
         log_event!(self, "drag-out {path}");
         self.drop_drag_out_request();
-        self.frame.queue.push(Action::DragStart(path.clone()));
+        self.frame.queue.push_press(Action::DragStart(path.clone()), activation);
         self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart { path, item, rect, bounds: r, press });
         self.drop_press();
         self.pointer_leave();

@@ -461,6 +461,10 @@ impl AnyHost for OverlayHost {
                     crate::platform::wayland::serial::wire::drain_all();
                 }
                 let pressed = state.is_pressed();
+                let _activation = pressed
+                    .then(|| core.live_window().map(|w| crate::input::press_activation::for_window(w)))
+                    .flatten()
+                    .map(crate::input::press_activation::scope);
                 if pressed {
                     core.control_click = cfg!(target_os = "macos") && core.mods.control_key();
                 }
@@ -495,11 +499,19 @@ impl AnyHost for OverlayHost {
                 core.apply_input(app.rt());
             }
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Right, .. } if input_enabled => {
+                let _activation = state.is_pressed()
+                    .then(|| core.live_window().map(|w| crate::input::press_activation::for_window(w)))
+                    .flatten()
+                    .map(crate::input::press_activation::scope);
                 core.native_button(app, crate::PointerButton::Secondary, state.is_pressed());
                 if !core.dispatch_immediate_pointer(app) { core.release_frame_hold(); }
                 core.apply_input(app.rt());
             }
             WindowEvent::MouseInput { state, button, .. } if input_enabled => {
+                let _activation = state.is_pressed()
+                    .then(|| core.live_window().map(|w| crate::input::press_activation::for_window(w)))
+                    .flatten()
+                    .map(crate::input::press_activation::scope);
                 let button = crate::window::pointer_button(button);
                 core.native_button(app, button, state.is_pressed());
                 if !core.dispatch_immediate_pointer(app) { core.release_frame_hold(); }

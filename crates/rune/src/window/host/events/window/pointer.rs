@@ -171,6 +171,8 @@ impl Host {
             crate::marks::input_arrived(false);
             self.control_click = cfg!(target_os = "macos") && self.mods.control_key();
         }
+        let _activation = (state == ElementState::Pressed)
+            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         let mut dispatched = false;
         if let Some((x, y)) = button_at(app, &l.window) {
             dispatched = true;
@@ -210,6 +212,8 @@ impl Host {
         if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
             crate::platform::wayland::serial::wire::drain_window(&l.window);
         }
+        let _activation = (state == ElementState::Pressed)
+            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         let mut dispatched = false;
         if let Some((x, y)) = button_at(app, &l.window) {
             dispatched = true;
@@ -237,6 +241,8 @@ impl Host {
         if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
             crate::platform::wayland::serial::wire::drain_window(&l.window);
         }
+        let _activation = (state == ElementState::Pressed)
+            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         let mut dispatched = false;
         if let Some((x, y)) = button_at(app, &l.window) {
             dispatched = true;
