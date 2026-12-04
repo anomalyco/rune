@@ -251,7 +251,8 @@ mod data_control_keep_alive_tests {
                 let mut managers = HashSet::new();
                 let mut devices = HashSet::new();
                 let mut offers = HashSet::new();
-                let mut next_offer_id: u32 = 0xff00_0001;
+                // Server-allocated Wayland IDs must start at WL_SERVER_ID_START (0xff00_0000).
+                let mut next_offer_id: u32 = 0xff00_0000;
                 let sfd = server.as_raw_fd();
                 let wfd = wake.poll_fd();
 
