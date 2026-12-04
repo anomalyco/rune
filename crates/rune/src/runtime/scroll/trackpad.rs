@@ -20,8 +20,7 @@ pub(crate) const NATIVE_DEFAULT: bool =
 
 /// Rolling window (seconds) over which release velocity is measured before finger lift.
 const VELOCITY_WINDOW: f64 = 0.06;
-/// Fingers held still this long (seconds) before lifting release with zero momentum, matching
-/// `runtime/input/touch_machine.rs::FLING_HOLD`.
+/// Fingers held still this long (seconds) before lifting release with zero momentum.
 const FLING_HOLD: f64 = 0.10;
 /// Minimum release speed (points per second) required to engage momentum coasting.
 const MIN_COAST_VELOCITY: f32 = 40.0;
@@ -30,27 +29,13 @@ const MAX_COAST_VELOCITY: f32 = 8000.0;
 /// Capacity of the fixed inline velocity sample buffer.
 const SAMPLES: usize = 16;
 
-/// Rubber-band resistance coefficient and asymptote dimension, matching `TouchEffect::Pan`.
-const RUBBER_COEFF: f64 = 0.55;
-const RUBBER_DIM: f64 = 300.0;
+#[cfg(test)]
+use super::scroll_touch::{RUBBER_COEFF, RUBBER_DIM};
+pub(in crate::runtime) use super::scroll_touch::inv_rubber_band;
 
-/// Inverse of `TouchEffect::Pan`'s rubber-band curve (`edge + over * c / (1 + |over| * c / d)`),
-/// so catching an overscrolled viewport mid-bounce starts panning from its current visual offset
-/// with zero jump.
-pub(in crate::runtime) fn inv_rubber_band(offset: f64, max: f64) -> f64 {
-    let edge = offset.clamp(0.0, max);
-    let pulled = offset - edge;
-    if pulled == 0.0 {
-        return offset;
-    }
-    let abs_p = pulled.abs().min(RUBBER_DIM * 0.99);
-    let over = abs_p / (RUBBER_COEFF * (1.0 - abs_p / RUBBER_DIM));
-    edge + pulled.signum() * over
-}
-
-/// Fixed-capacity inline rolling history of `(time, cumulative_travel)` samples for a trackpad
-/// pan. Resets its anchor when travel reverses direction so a quick back-and-forth flings in the
-/// final direction.
+/// Fixed-capacity inline rolling history of `(time, cumulative_travel)` samples for touch and
+/// trackpad pans. Resets its anchor when travel reverses direction so a quick back-and-forth
+/// flings in the final direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::runtime) struct VelocityTrack {
     buf: [(f64, f32); SAMPLES],
@@ -60,14 +45,18 @@ pub(in crate::runtime) struct VelocityTrack {
 
 impl VelocityTrack {
     /// Starts a velocity history anchored at `(at, pos)`.
-    fn new(at: f64, pos: f32) -> Self {
+    pub(in crate::runtime) fn new(at: f64, pos: f32) -> Self {
         let mut buf = [(0.0, 0.0); SAMPLES];
         buf[0] = (at, pos);
         Self { buf, len: 1, dir: 0 }
     }
 
     /// Records a movement of `delta` arriving at `at` reaching cumulative `pos`.
-    fn record(&mut self, at: f64, delta: f32, pos: f32) {
+    pub(in crate::runtime) fn record(&mut self, at: f64, delta: f32, pos: f32) {
+        let n = self.len as usize;
+        if n > 0 && at < self.buf[n - 1].0 - 1e-9 {
+            return;
+        }
         let sign = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
         if sign != 0 && self.dir != 0 && sign != self.dir && self.len > 0 {
             let anchor = self.buf[self.len as usize - 1];
