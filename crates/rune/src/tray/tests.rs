@@ -634,3 +634,40 @@ fn tray_icon_from_png_rejects_invalid_bytes_and_out_of_range_sizes() {
         Err(TrayError::Backend(_))
     ));
 }
+
+#[test]
+fn tray_spec_menu_on_primary_click_defaults_false_and_toggles() {
+    let icon = TrayIcon::rgba(1, 1, vec![255; 4]);
+    let spec = TraySpec::new("dev.rune.app", "App", icon);
+    assert!(!spec.menu_on_primary_click);
+    let enabled = spec.menu_on_primary_click(true);
+    assert!(enabled.menu_on_primary_click);
+    let disabled = enabled.menu_on_primary_click(false);
+    assert!(!disabled.menu_on_primary_click);
+}
+
+#[test]
+fn primary_click_opens_menu_truth_table() {
+    assert!(!primary_click_opens_menu(false, false));
+    assert!(!primary_click_opens_menu(false, true));
+    assert!(!primary_click_opens_menu(true, false));
+    assert!(primary_click_opens_menu(true, true));
+}
+
+#[test]
+fn win32_resolved_tip_prefers_tooltip_and_falls_back_to_accessibility_label() {
+    assert_eq!(win32_resolved_tip("Tooltip", "Label"), "Tooltip");
+    assert_eq!(win32_resolved_tip("Tooltip", ""), "Tooltip");
+    assert_eq!(win32_resolved_tip("", "Agent unavailable"), "Agent unavailable");
+    assert_eq!(win32_resolved_tip("", ""), "");
+}
+
+#[test]
+fn dbusmenu_is_empty_tracks_updates() {
+    let mut menu = DbusMenu::new(Vec::new());
+    assert!(menu.is_empty());
+    menu.update(vec![TrayItem::action("quit", "Quit")]);
+    assert!(!menu.is_empty());
+    menu.update(Vec::new());
+    assert!(menu.is_empty());
+}

@@ -40,7 +40,8 @@ fn menu_updates_preserve_item_ids_and_dispatch_clicks_by_assigned_id() {
     let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
     let model = Arc::new(Mutex::new(Model {
         id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
-        pixmaps, menu: DbusMenu::new(spec.menu), token: None,
+        pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
+        token: None,
     }));
     let events = Arc::new(Mutex::new(Vec::new()));
     let seen = events.clone();
@@ -99,7 +100,7 @@ fn item(icon_name: &str) -> Item {
     let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4])).icon_name(icon_name);
     let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
     let model = Model { id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
-        pixmaps, menu: DbusMenu::new(spec.menu), token: None };
+        pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click, token: None };
     Item { model: Arc::new(Mutex::new(model)), on_event: Arc::new(|_| {}) }
 }
 
@@ -145,7 +146,8 @@ fn check_items_emit_toggle_properties_and_dispatch_clicks() {
     let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
     let model = Arc::new(Mutex::new(Model {
         id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
-        pixmaps, menu: DbusMenu::new(spec.menu), token: None,
+        pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
+        token: None,
     }));
     let events = Arc::new(Mutex::new(Vec::new()));
     let seen = events.clone();
@@ -184,4 +186,39 @@ fn remove_all_closes_live_channels_immediately() {
     remove_all();
     assert!(tx.is_closed(), "remove_all must close live SNI channels so D-Bus disconnects at once");
     assert!(rx.is_closed());
+}
+
+#[test]
+fn item_is_menu_tracks_flag_and_non_empty_menu() {
+    let make_item = |flag: bool, menu: Vec<TrayItem>| {
+        let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4]))
+            .menu_on_primary_click(flag)
+            .menu(menu);
+        let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+        let model = Model {
+            id: spec.id,
+            title: spec.title,
+            tooltip: spec.tooltip,
+            icon_name: spec.icon_name,
+            pixmaps,
+            menu: DbusMenu::new(spec.menu),
+            menu_on_primary_click: spec.menu_on_primary_click,
+            token: None,
+        };
+        Item { model: Arc::new(Mutex::new(model)), on_event: Arc::new(|_| {}) }
+    };
+
+    // Flag off: always false even with menu items.
+    let off = make_item(false, vec![TrayItem::action("quit", "Quit")]);
+    assert!(!off.item_is_menu());
+
+    // Flag on with empty menu: false until items are added.
+    let on = make_item(true, Vec::new());
+    assert!(!on.item_is_menu());
+
+    on.model.lock().unwrap().menu.update(vec![TrayItem::action("quit", "Quit")]);
+    assert!(on.item_is_menu());
+
+    on.model.lock().unwrap().menu.update(Vec::new());
+    assert!(!on.item_is_menu());
 }

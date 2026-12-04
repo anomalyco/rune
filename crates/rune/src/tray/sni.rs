@@ -22,7 +22,21 @@ type Pixmaps = Vec<(i32, i32, Vec<u8>)>;
 /// One dbusmenu node, `(ia{sv}av)`; children are variants holding the same shape.
 type Layout = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 
-struct Model { id: String, title: String, tooltip: String, icon_name: String, pixmaps: Pixmaps, menu: DbusMenu, token: Option<String> }
+struct Model {
+    id: String,
+    title: String,
+    tooltip: String,
+    icon_name: String,
+    pixmaps: Pixmaps,
+    menu: DbusMenu,
+    menu_on_primary_click: bool,
+    token: Option<String>,
+}
+impl Model {
+    fn item_is_menu(&self) -> bool {
+        super::primary_click_opens_menu(self.menu_on_primary_click, !self.menu.is_empty())
+    }
+}
 type Shared = Arc<Mutex<Model>>;
 
 enum Command {
@@ -121,7 +135,7 @@ impl Item {
         (String::new(), Vec::new(), self.model.lock().unwrap().tooltip.clone(), String::new())
     }
     #[zbus(property)]
-    fn item_is_menu(&self) -> bool { false }
+    fn item_is_menu(&self) -> bool { self.model.lock().unwrap_or_else(|e| e.into_inner()).item_is_menu() }
     #[zbus(property)]
     fn menu(&self) -> OwnedObjectPath { OwnedObjectPath::try_from(MENU_PATH).expect("MENU_PATH is an object path") }
     #[zbus(signal)]
@@ -190,8 +204,16 @@ async fn register(conn: &Connection) {
 impl Native {
     pub(super) fn new(spec: TraySpec, on_event: Handler) -> Result<Self, TrayError> {
         let pixmaps = pixmaps_from_icon(&spec.icon)?;
-        let model = Arc::new(Mutex::new(Model { pixmaps, id: spec.id, title: spec.title, tooltip: spec.tooltip,
-            icon_name: spec.icon_name, menu: DbusMenu::new(spec.menu), token: None }));
+        let model = Arc::new(Mutex::new(Model {
+            pixmaps,
+            id: spec.id,
+            title: spec.title,
+            tooltip: spec.tooltip,
+            icon_name: spec.icon_name,
+            menu: DbusMenu::new(spec.menu),
+            menu_on_primary_click: spec.menu_on_primary_click,
+            token: None,
+        }));
         let (commands, receiver) = unbounded();
         let (ready, result) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("rune-tray".into()).spawn(move || {
@@ -221,8 +243,21 @@ impl Native {
                         .await;
                     match next {
                         Wake::Command(Some(Command::Menu(menu))) => {
-                            let revision = model.lock().unwrap().menu.update(menu);
-                            if let Ok(emitter) = SignalEmitter::new(&conn, MENU_PATH) { Menu::layout_updated(&emitter, revision, ROOT).await.ok(); }
+                            let (revision, item_is_menu_changed) = {
+                                let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
+                                let was_menu = m.item_is_menu();
+                                let revision = m.menu.update(menu);
+                                let is_menu = m.item_is_menu();
+                                (revision, was_menu != is_menu)
+                            };
+                            if let Ok(emitter) = SignalEmitter::new(&conn, MENU_PATH) {
+                                Menu::layout_updated(&emitter, revision, ROOT).await.ok();
+                            }
+                            if item_is_menu_changed
+                                && let Ok(iface_ref) = conn.object_server().interface::<_, Item>(ITEM_PATH).await
+                            {
+                                iface_ref.get().await.item_is_menu_changed(iface_ref.signal_emitter()).await.ok();
+                            }
                         }
                         Wake::Command(Some(Command::Tooltip(tooltip))) => {
                             model.lock().unwrap().tooltip = tooltip;
@@ -267,6 +302,7 @@ impl Native {
     pub(super) fn set_tooltip(&self, tooltip: String) {
         if let Some(c) = &self.commands { c.try_send(Command::Tooltip(tooltip)).ok(); }
     }
+    pub(super) fn set_accessibility_label(&self, _label: String) {}
     pub(super) fn set_icon(&self, icon: TrayIcon) -> Result<(), TrayError> {
         let pixmaps = pixmaps_from_icon(&icon)?;
         if let Some(c) = &self.commands { c.try_send(Command::Icon(pixmaps)).ok(); }

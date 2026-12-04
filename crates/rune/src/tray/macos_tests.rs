@@ -6,9 +6,11 @@ struct FakeStatusItem {
     image: RefCell<Option<Retained<NSImage>>>,
     titles: RefCell<Vec<String>>,
     tooltips: RefCell<Vec<Option<String>>>,
+    accessibility: RefCell<Vec<(Option<String>, Option<String>)>>,
     highlights: RefCell<Vec<bool>>,
     pending_main: RefCell<VecDeque<Box<dyn FnOnce() + Send>>>,
     rect: Cell<Option<[i32; 4]>>,
+    attached_menus: RefCell<Vec<Option<Retained<NSMenu>>>>,
     popped_menus: RefCell<Vec<Retained<NSMenu>>>,
     removed: Cell<bool>,
     #[allow(clippy::type_complexity)]
@@ -21,9 +23,11 @@ impl FakeStatusItem {
             image: RefCell::new(None),
             titles: RefCell::new(Vec::new()),
             tooltips: RefCell::new(Vec::new()),
+            accessibility: RefCell::new(Vec::new()),
             highlights: RefCell::new(Vec::new()),
             pending_main: RefCell::new(VecDeque::new()),
             rect: Cell::new(Some([2400, 0, 56, 48])),
+            attached_menus: RefCell::new(Vec::new()),
             popped_menus: RefCell::new(Vec::new()),
             removed: Cell::new(false),
             on_pop_up: RefCell::new(None),
@@ -55,12 +59,22 @@ impl StatusItemHost for FakeStatusItem {
         self.tooltips.borrow_mut().push(tooltip.map(str::to_owned));
     }
 
+    fn set_accessibility(&self, identifier: Option<&str>, label: Option<&str>) {
+        self.accessibility
+            .borrow_mut()
+            .push((identifier.map(str::to_owned), label.map(str::to_owned)));
+    }
+
     fn set_highlighted(&self, highlighted: bool) {
         self.highlights.borrow_mut().push(highlighted);
     }
 
     fn screen_rect(&self, _mtm: MainThreadMarker) -> Option<[i32; 4]> {
         if self.removed.get() { None } else { self.rect.get() }
+    }
+
+    fn set_menu(&self, menu: Option<&NSMenu>) {
+        self.attached_menus.borrow_mut().push(menu.map(Retained::from));
     }
 
     fn pop_up_menu(&self, menu: &NSMenu) {
@@ -90,12 +104,14 @@ fn new_with_fake(
     let image = make_image(&spec.icon, thickness, &label)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let model = Arc::new(Mutex::new(Model {
+        id: spec.id,
         accessibility_label: label,
         title: String::new(),
         tooltip: spec.tooltip,
         icon: spec.icon,
         thickness,
         menu: spec.menu,
+        menu_on_primary_click: spec.menu_on_primary_click,
         rect: None,
         highlighted: false,
     }));
@@ -257,11 +273,16 @@ fn fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main(mtm: MainThreadMarke
     })
     .unwrap();
 
-    // Image & initial tooltip applied.
+    // Image, initial accessibility metadata, and initial tooltip applied; no attached menu.
     let img = fake.image.borrow().clone().expect("image set");
     assert_eq!(img.size(), NSSize::new(22.0, 22.0));
     assert!(img.isTemplate());
     assert_eq!(img.accessibilityDescription().map(|s| s.to_string()), Some("Test Tray".into()));
+    assert_eq!(
+        *fake.accessibility.borrow(),
+        vec![(Some("dev.rune.test".into()), Some("Test Tray".into()))]
+    );
+    assert!(fake.attached_menus.borrow().is_empty(), "default tray attaches no menu");
     assert_eq!(*fake.tooltips.borrow(), vec![Some("Initial tip".into())]);
 
     // Tooltip updates including clearing to empty -> None.
@@ -613,6 +634,178 @@ fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_return
     assert!(target.ivars().last_menu.borrow().is_none());
 }
 
+#[test]
+fn menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight() {
+    crate::testing::on_main();
+}
+
+fn menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight_on_main(
+    mtm: MainThreadMarker,
+) {
+    let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let spec = TraySpec::new("dev.rune.menu", "Menu Tray", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
+        .menu_on_primary_click(true)
+        .menu(vec![
+            TrayItem::action("status", "Status: OK").enabled(false),
+            TrayItem::Separator,
+            TrayItem::action("quit", "Quit"),
+        ]);
+
+    let (native, fake, target) = new_with_fake(mtm, spec, 22.0, move |ev| {
+        sink.lock().unwrap().push(ev);
+    })
+    .unwrap();
+
+    // Attached menu is installed immediately with target as NSMenuDelegate.
+    assert_eq!(fake.attached_menus.borrow().len(), 1);
+    let menu = fake.attached_menus.borrow()[0].clone().expect("attached menu");
+    assert!(menu.delegate().is_some());
+
+    // Updating items keeps the attached menu; menuNeedsUpdate: refills from latest items.
+    native.set_menu(vec![
+        TrayItem::action("open", "Open"),
+        TrayItem::action("disabled", "Disabled").enabled(false),
+        TrayItem::check("mute", "Mute", true),
+    ]);
+    assert_eq!(fake.attached_menus.borrow().len(), 1);
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe { let _: () = msg_send![&*target, menuNeedsUpdate: &*menu]; }
+    assert_eq!(menu.numberOfItems(), 3);
+    let open = menu.itemAtIndex(0).unwrap();
+    let disabled = menu.itemAtIndex(1).unwrap();
+    let mute = menu.itemAtIndex(2).unwrap();
+    assert_eq!(open.title().to_string(), "Open");
+    assert_eq!(mute.state(), 1);
+
+    // Picking an enabled item fires TrayEvent::Menu; disabled does not.
+    // SAFETY: invoking target/action installed on the main-thread test menu items.
+    unsafe {
+        let open_target = open.target().unwrap();
+        let _: () = msg_send![&*open_target, runeTrayMenuPick: &*open];
+        let disabled_target = disabled.target().unwrap();
+        let _: () = msg_send![&*disabled_target, runeTrayMenuPick: &*disabled];
+        let mute_target = mute.target().unwrap();
+        let _: () = msg_send![&*mute_target, runeTrayMenuPick: &*mute];
+    }
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![TrayEvent::Menu("open".into()), TrayEvent::Menu("mute".into())]
+    );
+
+    // menuDidClose: does nothing when not highlighted, and reapplies when highlighted.
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe { let _: () = msg_send![&*target, menuDidClose: &*menu]; }
+    assert_eq!(fake.drain_main(), 0);
+
+    native.set_highlighted(true);
+    assert_eq!(fake.drain_main(), 1);
+    fake.highlights.borrow_mut().clear();
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe { let _: () = msg_send![&*target, menuDidClose: &*menu]; }
+    assert!(fake.highlights.borrow().is_empty());
+    assert_eq!(fake.drain_main(), 1);
+    assert_eq!(*fake.highlights.borrow(), vec![true]);
+
+    // Clearing the menu detaches it, clears delegate & old item targets, and restores Activate.
+    native.set_menu(Vec::new());
+    assert_eq!(fake.attached_menus.borrow().len(), 2);
+    assert!(fake.attached_menus.borrow()[1].is_none());
+    assert!(menu.delegate().is_none());
+    assert!(open.target().is_none());
+
+    target.handle_click(mtm, MacClickAction::Activate);
+    assert_eq!(events.lock().unwrap().last(), Some(&TrayEvent::Activate { token: None }));
+
+    // Restoring items reattaches a menu; Drop clears its delegate and item targets.
+    native.set_menu(vec![TrayItem::action("again", "Again")]);
+    assert_eq!(fake.attached_menus.borrow().len(), 3);
+    let reattached = fake.attached_menus.borrow()[2].clone().expect("reattached menu");
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe { let _: () = msg_send![&*target, menuNeedsUpdate: &*reattached]; }
+    let again = reattached.itemAtIndex(0).unwrap();
+    assert!(again.target().is_some());
+    drop(native);
+    assert!(fake.removed.get());
+    assert!(reattached.delegate().is_none());
+    assert!(again.target().is_none());
+}
+
+#[test]
+fn set_accessibility_label_updates_host_with_spec_id_and_subsequent_icons() {
+    crate::testing::on_main();
+}
+
+fn set_accessibility_label_updates_host_with_spec_id_and_subsequent_icons_on_main(
+    mtm: MainThreadMarker,
+) {
+    let spec = TraySpec::new("dev.rune.a11y", "Initial", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
+    let (native, fake, _) = new_with_fake(mtm, spec, 22.0, |_| {}).unwrap();
+    assert_eq!(
+        *fake.accessibility.borrow(),
+        vec![(Some("dev.rune.a11y".into()), Some("Initial".into()))]
+    );
+
+    native.set_accessibility_label("Agent unavailable".into());
+    assert_eq!(
+        *fake.accessibility.borrow(),
+        vec![
+            (Some("dev.rune.a11y".into()), Some("Initial".into())),
+            (Some("dev.rune.a11y".into()), Some("Agent unavailable".into())),
+        ]
+    );
+    native.set_icon(TrayIcon::rgba(16, 16, vec![128; 16 * 16 * 4])).unwrap();
+    assert_eq!(
+        fake.image.borrow().as_ref().unwrap().accessibilityDescription().map(|s| s.to_string()),
+        Some("Agent unavailable".into())
+    );
+
+    // Clearing to empty passes None to the host and omits image accessibilityDescription.
+    native.set_accessibility_label(String::new());
+    assert_eq!(
+        fake.accessibility.borrow().last(),
+        Some(&(Some("dev.rune.a11y".into()), None))
+    );
+    native.set_icon(TrayIcon::rgba(16, 16, vec![64; 16 * 16 * 4])).unwrap();
+    assert!(fake.image.borrow().as_ref().unwrap().accessibilityDescription().is_none());
+    drop(native);
+}
+
+#[test]
+fn tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns() {
+    crate::testing::on_main();
+}
+
+fn tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns_on_main(
+    mtm: MainThreadMarker,
+) {
+    let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
+    let spec = TraySpec::new("dev.rune.drop-attached", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
+        .menu_on_primary_click(true)
+        .menu(vec![TrayItem::action("a", "A")]);
+    let on_event = drop_tray_then_check::<MenuTarget>(&tray, &watch, &seen);
+    let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
+    let menu = fake.attached_menus.borrow()[0].clone().expect("attached menu");
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe { let _: () = msg_send![&*target, menuNeedsUpdate: &*menu]; }
+    *tray.lock().unwrap() = Some(native);
+    let item = menu.itemAtIndex(0).unwrap();
+    let raw = objc2::rc::autoreleasepool(|_| {
+        // SAFETY: the item's target is the `MenuTarget` `populate_menu` installed.
+        let held: Retained<MenuTarget> = unsafe { Retained::cast_unchecked(item.target().unwrap()) };
+        *watch.lock().unwrap() = Some(OnMain(objc2::rc::Weak::from_retained(&held)));
+        Retained::as_ptr(&held)
+    });
+    // SAFETY: `attached_menu` keeps the target alive until the callback drops the tray.
+    unsafe { let _: () = msg_send![&*raw, runeTrayMenuPick: &*item]; }
+    assert_eq!(*seen.lock().unwrap(), [true], "menu target outlives the callback that dropped the tray");
+    assert!(fake.removed.get());
+    let freed = watch.lock().unwrap().take().is_some_and(|w| w.0.load().is_none());
+    assert!(freed, "menu target is released once the pick returns");
+    assert!(menu.delegate().is_none());
+    assert!(target.ivars().attached_menu.borrow().is_none());
+}
+
 crate::testing::register_main_thread_tests! {
     fake_host_lifecycle_menu_tooltip_clicks_and_drop => fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main,
     callback_panic_is_caught_and_reentrant_menu_click_is_ignored => callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main,
@@ -620,4 +813,7 @@ crate::testing::register_main_thread_tests! {
     set_highlighted_survives_icon_title_and_menu_updates => set_highlighted_survives_icon_title_and_menu_updates_on_main,
     tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns => tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns_on_main,
     tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns => tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns_on_main,
+    menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight => menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight_on_main,
+    set_accessibility_label_updates_host_with_spec_id_and_subsequent_icons => set_accessibility_label_updates_host_with_spec_id_and_subsequent_icons_on_main,
+    tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns => tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns_on_main,
 }
