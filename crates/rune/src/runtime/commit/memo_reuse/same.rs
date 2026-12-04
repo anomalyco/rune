@@ -326,6 +326,7 @@ fn same_handlers(
         selection_copy_html,
         on_selection_change,
         cursor,
+        no_disabled_cursor,
         press_scale,
         press_offset,
         local_only,
@@ -410,6 +411,7 @@ fn same_handlers(
         && opt_rc_eq(&a.selection_copy_html, selection_copy_html)
         && opt_rc_eq(&a.on_selection_change, on_selection_change)
         && a.cursor == *cursor
+        && a.no_disabled_cursor == *no_disabled_cursor
         && a.press_scale == *press_scale
         && a.press_offset == *press_offset
         && a.local_only == *local_only

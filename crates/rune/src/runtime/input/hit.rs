@@ -523,28 +523,74 @@ impl RuntimeCore {
 
     /// The element under (x, y) that chooses the pointer's cursor: the topmost live, allowed hit
     /// target painted above any primary target that sets a cursor (itself or on an ancestor not
-    /// also enclosing the primary target), else the topmost primary target.
+    /// also enclosing the primary target), else the topmost primary target—or a live, visible
+    /// disabled control painted above it when [`Cx::disabled_cursor`] applies or the control sets
+    /// an explicit [`El::cursor`].
     pub(in crate::runtime) fn cursor_target(&self, x: f32, y: f32) -> Option<usize> {
         if self.modal_blocking_point(x, y).is_some() { return None; }
         let primary = self.top_target(x, y);
         let shared_ancestor = |a: usize| primary.is_some_and(|p| self.node_holds(a, p));
+        let mut hit_target = primary;
         for &(id, r) in self.hit.hits().iter().rev() {
             if !self.hit_contains(id, r, x, y) { continue; }
             let Some(&i) = self.tree.node_index.get(&id) else { continue };
             if self.subtree_exiting(i) || !self.allowed(i) { continue; }
-            if Some(i) == primary { return primary; }
+            if Some(i) == primary {
+                hit_target = primary;
+                break;
+            }
             if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent)
                 .take_while(|&k| !shared_ancestor(k))
-                .any(|k| {
-                    self.tree.nodes[k].handlers.cursor.is_some()
-                        && !(self.tree.nodes[k].text.as_ref().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
-                            && !self.is_selectable(k))
-                })
+                .any(|k| self.explicit_cursor(k).is_some())
             {
+                hit_target = Some(i);
+                break;
+            }
+        }
+        if !self.tree.has_disabled
+            || !self.tree.built
+            || self.paint.drawn.len() != self.tree.nodes.len()
+            || self.paint.inh_scratch.len() != self.tree.nodes.len()
+        {
+            return hit_target;
+        }
+        let order = self.paint.layer_paint_order();
+        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+        for k in (0..count).rev() {
+            let i = if order.is_empty() { k } else { order[k] };
+            if Some(i) == hit_target { break; }
+            if self.subtree_exiting(i) || !self.allowed(i) || !self.is_disabled_control(i) {
+                continue;
+            }
+            let wants_default = self.commit.defaults.disabled_cursor.is_some()
+                && !self.disabled_cursor_suppressed(i);
+            if !wants_default && self.disabled_control_explicit_cursor(i).is_none() {
+                continue;
+            }
+            if self.disabled_node_visible_at(i, x, y) {
                 return Some(i);
             }
         }
-        primary
+        hit_target
+    }
+
+    /// Whether node `i` is drawn, visible (or hover-group-revealed at `(x, y)`), and contains
+    /// window point `(x, y)` after ancestor clips and turned layers.
+    fn disabled_node_visible_at(&self, i: usize, x: f32, y: f32) -> bool {
+        let Some(h) = self.paint.inh_scratch.get(i) else { return false };
+        if h.anchor_hidden() {
+            return false;
+        }
+        if h.opacity <= 0.001 {
+            if h.hit_opacity <= 0.001 {
+                return false;
+            }
+            let c = self.paint.inh_cold_of(h);
+            if c.group_hidden && !contains(c.group_rect, x, y) {
+                return false;
+            }
+        }
+        self.node_contains(i, x, y)
     }
 
     /// The element a press, hover or drag at (x, y) goes to. Selectable text passes them to the
