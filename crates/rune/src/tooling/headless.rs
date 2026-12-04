@@ -644,7 +644,7 @@ fn run_headless_pool(
             return Err(pool.missing_window_error());
         }
         let idle = pool.capture.is_some() && pool.windows.iter().filter(|w| !w.finished())
-            .all(|w| w.idle && w.app.rt().wake_deadline().is_none() && !w.app.rt().needs_commit());
+            .all(clip::window_idle);
         let can_stop = stop.frame(k, dt, idle, next_ev == script.len(), args.until_idle);
         // Explicit snapshots/tree checkpoints are obligations even if motion already stopped.
         let checkpoints_done = (args.at.is_none() && args.at_mark.is_none() || k >= snap_frame)
@@ -660,8 +660,12 @@ fn run_headless_pool(
     for (shot, px) in state.readback.finish(&gpu.device) { sink.deliver(shot, px); }
     for w in &mut pool.windows { w.app.rt_mut().interaction_flush(); }
     let written = sink.frames_written;
+    let video_started = sink.writer.has_video();
     if let Some(video) = sink.writer.finish().unwrap_or_else(|e| die(&e)) {
         eprintln!("rune: wrote {} ({written} frames at {fps} fps)", video.display());
+    }
+    if args.video.is_some() && !video_started {
+        return Err("--video captured no frames; check --start, --frames and the capture window's lifetime".into());
     }
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
 

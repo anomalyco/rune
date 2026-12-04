@@ -2,7 +2,12 @@
 use serde_json::{Value, json};
 
 use crate::tooling::{Args, Ev, Kind};
-use super::{frame::HeadlessLoop, windows::WindowPool};
+use super::{frame::HeadlessLoop, windows::{HostedWindow, WindowPool}};
+
+pub(super) fn window_idle(window: &HostedWindow) -> bool {
+    let rt = window.app.rt();
+    window.idle && !rt.has_pending_wakes() && !rt.stale() && !window.pending()
+}
 
 #[derive(Default)]
 pub(super) enum IdleStop {
@@ -67,7 +72,13 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
         let mut encoder = state.gpu.device.create_command_encoder(&Default::default());
         state.target.copy(&mut encoder);
         state.gpu.queue.submit([encoder.finish()]);
-        let px = state.target.read(&state.gpu.device);
+        let mut px = state.target.read(&state.gpu.device);
+        if state.args.chrome_overlay
+            && let Some(lights) = rt.headless_chrome_current().traffic_light_rects_in(state.size.0, crate::labels::rtl())
+        {
+            super::paint_traffic_lights(&mut px, state.wp, state.hp, state.scale, &lights);
+            super::chrome::report_traffic_light_overlaps(rt, &lights);
+        }
         let rect = crate::tooling::crop::snap_rect(rt, state.args, state.scale, (state.wp, state.hp))
             .unwrap_or([0, 0, state.wp, state.hp]);
         crate::render::write_png(path, rect[2], rect[3], &crate::tooling::crop::crop(&px, state.wp, rect))
@@ -75,8 +86,9 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
     }
     if let Some(path) = &state.args.tree {
         let mut tree = crate::tooling::tree_json_core(rt, k as f64 * state.dt);
+        if let Some(placed) = &state.placed { tree["placed"] = placed.clone(); }
         crate::tooling::apply_tree_hook(&mut tree);
-        std::fs::write(path, tree.to_string()).unwrap_or_else(|e| crate::tooling::die(&format!("{}: {e}", path.display())));
+        crate::tooling::write_tree_file(path, &tree.to_string());
     }
 }
 

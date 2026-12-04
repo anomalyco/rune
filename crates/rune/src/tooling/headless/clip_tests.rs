@@ -104,7 +104,7 @@ fn catalog_capture_listing_never_initializes_app_state_or_gpu() {
     let mut definition = spec();
     definition.init = || panic!("listing initialized state");
     assert_eq!(discovery::scenes(&definition), json!(["Test/Delayed"]));
-    let app = crate::App::new(definition).playground(crate::Playground::new()
+    let app = crate::App::new(definition).playground(crate::Playground::new().enabled(true)
         .variant("Delayed", "Small", |_| {})
         .trigger("Delayed", 'r', "Replay", |_, _| {}));
     let dir = dir("list");
@@ -214,4 +214,147 @@ fn catalog_capture_video_has_even_crop_all_keyframes_and_requested_container_rat
         assert_eq!(meta["pixelSize"], json!([expected.0, expected.1]));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalog_capture_listing_omits_absent_and_disabled_playgrounds_and_creates_parents() {
+    for (name, playground) in [("absent", None), ("disabled", Some(crate::Playground::new().enabled(false)))] {
+        let mut definition = spec();
+        definition.init = || panic!("listing initialized state");
+        let mut app = crate::App::new(definition);
+        if let Some(playground) = playground { app = app.playground(playground); }
+        let dir = dir(name);
+        let file = dir.join("nested/stories.json");
+        headless(app, args(&["--list-stories", file.to_str().unwrap()]));
+        let listed: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(listed, json!([]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn catalog_capture_caps_respect_explicit_checkpoints_and_reject_empty_video() {
+    let timeline = |v: &[&str]| super::super::Timeline::of(&args(v), &[]);
+    let at = timeline(&["--until-idle", "0", "--at", "40", "--fps", "10"]).unwrap();
+    assert_eq!((at.snap_frame, at.last_frame), (400, 400));
+    let tree = timeline(&["--until-idle", "0", "--tree", "tree.json", "--tree-at", "45", "--fps", "10"]).unwrap();
+    assert_eq!((tree.tree_frames[0].0, tree.last_frame), (450, 450));
+    let start = timeline(&["--until-idle", "0", "--start", "40", "--video", "clip.mp4", "--fps", "10"]).unwrap();
+    assert_eq!((start.start_frame, start.last_frame, start.frames), (400, 400, 1));
+    for (flag, extra) in [("--start", vec![]), ("--at", vec![]), ("--tree-at", vec!["--tree", "tree.json"])] {
+        let mut input = vec!["--max-duration", "1", flag, "2"];
+        input.extend(extra);
+        assert!(timeline(&input).unwrap_err().contains(flag));
+    }
+    assert!(timeline(&["--video", "clip.mp4", "--frames", "0"]).unwrap_err().contains("at least one frame"));
+    assert!(timeline(&["--video", "clip.mp4", "--max-duration", "1", "--start", "2"]).is_err());
+    let capped = timeline(&["--max-duration", "0.5", "--frames", "100", "--fps", "10"]).unwrap();
+    assert_eq!((capped.frames, capped.snap_frame, capped.last_frame), (6, 5, 5));
+    let script = crate::tooling::parse_script(json!([{"t": 40, "type": "mark", "name": "late"}]));
+    let marked = args(&["--until-idle", "0", "--at", "mark:late", "--fps", "10"]);
+    assert_eq!(super::super::Timeline::of(&marked, &script).unwrap().snap_frame, 400);
+    let marked = args(&["--max-duration", "30", "--start", "mark:late"]);
+    assert!(super::super::Timeline::of(&marked, &script).unwrap_err().contains("--start"));
+}
+
+#[test]
+fn catalog_capture_start_waits_for_scripted_target_and_keeps_trace_crop_header() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+    fn dynamic_view(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = crate::el().w_full().h_full()
+            .child(crate::el().key("open").size(30.0, 30.0).on_press(|s: &mut bool| *s = true));
+        if *open {
+            root = root.child(crate::el().key("target").absolute(40.0, 20.0).size(21.0, 13.0).fill(crate::Color::WHITE));
+        }
+        root
+    }
+    let dir = dir("late-crop");
+    let out = dir.join("frames");
+    let trace = dir.join("trace.jsonl");
+    let clip = dir.join("clip.json");
+    let script = dir.join("script.json");
+    std::fs::write(&script, r#"[{"t":0.2,"type":"tap","key":"open"}]"#).unwrap();
+    headless(crate::App::new(AppSpec::new("late crop", (100.0, 60.0), || false, dynamic_view)),
+        args(&["--start", "0.4", "--frames", "2", "--fps", "10", "--scale", "1",
+            "--script", script.to_str().unwrap(), "--crop", "target", "--out", out.to_str().unwrap(),
+            "--trace", trace.to_str().unwrap(), "--clip-out", clip.to_str().unwrap()]));
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+    assert_eq!(image::image_dimensions(out.join("frame_0000.png")).unwrap(), (22, 14));
+    let info: Value = serde_json::from_slice(&std::fs::read(clip).unwrap()).unwrap();
+    assert_eq!(info["cropPx"], json!([40, 20, 22, 14]));
+    let text = std::fs::read_to_string(trace).unwrap();
+    let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines[0]["cropPx"], info["cropPx"]);
+    assert_eq!(lines[0]["cropOriginPt"], json!([40.0, 20.0]));
+    let times: Vec<_> = lines.iter().filter_map(|line| line["t"].as_f64()).collect();
+    assert_eq!(times, [400.0, 500.0]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalog_capture_early_snapshot_preserves_chrome_and_nested_tree_placement() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+    let dir = dir("early-snapshot");
+    let mut captures = Vec::new();
+    for (name, timing) in [("early", vec!["--until-idle", "0"]), ("fixed", vec!["--at", "0.1"])] {
+        let snap = dir.join(format!("{name}.png"));
+        let tree = dir.join(format!("{name}/sub/tree.json"));
+        let app = crate::App::new(AppSpec::new("chrome", (120.0, 60.0), || (), |_, _| {
+            crate::el().w_full().h_full().fill(crate::Color::BLACK)
+        })).chrome(crate::Chrome { full_size_content: true, traffic_lights: Some((16.0, 12.0)), drag_regions: true });
+        app.handle().place(crate::DisplayTarget::Primary,
+            crate::OverlayPlacement::Rect { x: 30.0, y: 40.0, width: 120.0, height: 60.0 });
+        let mut input = vec!["--snap", snap.to_str().unwrap(), "--tree", tree.to_str().unwrap(),
+            "--scale", "1", "--fps", "10", "--chrome"];
+        input.extend(timing);
+        headless(app, args(&input));
+        let tree: Value = serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
+        assert_eq!(tree["placed"]["frame"], json!([30.0, 40.0, 120.0, 60.0]));
+        assert!(tree["t"].as_f64().unwrap() < 1.0);
+        captures.push(image::open(snap).unwrap().into_rgba8());
+    }
+    assert_eq!(captures[0], captures[1], "early snapshots use the normal chrome overlay");
+    assert!(captures[0].pixels().any(|p| p.0[0] > 200 && p.0[1] < 120 && p.0[2] < 120));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalog_capture_idle_waits_for_chained_layout_actions() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+    fn chained(s: &usize, _: &mut Cx<usize>) -> El {
+        let mut root = crate::el().w_full().h_full();
+        for i in 0..=(*s).min(3) {
+            root = root.child(crate::el().key(format!("step-{i}")).size(10.0, 10.0)
+                .on_drawn_layout(move |s: &mut usize, _| *s = (*s).max(i + 1)));
+        }
+        root
+    }
+    let dir = dir("layout-idle");
+    let tree = dir.join("tree.json");
+    headless(crate::App::new(AppSpec::new("layout chain", (100.0, 60.0), || 0, chained)),
+        args(&["--until-idle", "0", "--max-duration", "2", "--fps", "10", "--scale", "1",
+            "--tree", tree.to_str().unwrap()]));
+    let tree: Value = serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
+    assert!(tree["elements"].as_array().unwrap().iter().any(|el| el["key"] == "step-3"));
+    assert!(tree["t"].as_f64().unwrap() < 2.0, "the chain settles before the cap");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn catalog_capture_idle_includes_queued_handle_updates() {
+    let app = crate::App::new(spec());
+    let handle = app.handle();
+    let mut win = super::super::windows::HostedWindow::from_app(
+        "main".into(), app, Default::default(), None, false, &Args::defaults(),
+        true, true, 1.0, true, super::super::HeadlessWake::default());
+    for _ in 0..3 { win.app.frame(0.0); }
+    win.idle = true;
+    assert!(window_idle(&win));
+    handle.update(|state, _| *state = true);
+    assert!(!win.app.rt().stale(), "queued updates have not yet reached the runtime");
+    assert!(win.pending());
+    assert!(!window_idle(&win), "a quiet runtime with an undrained handle update is not idle");
 }

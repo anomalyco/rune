@@ -127,6 +127,30 @@ fn flags_metadata_invariants() {
 }
 
 #[test]
+fn experimental_flags_are_identified_in_metadata_and_help() {
+    let experimental = [
+        "--stage-only", "--seekable", "--video-fps", "--until-idle",
+        "--max-duration", "--clip-out", "--json", "--list-stories",
+    ];
+    let all = flags_for(true);
+    for name in experimental {
+        assert!(all.iter().any(|spec| spec.name == name), "missing experimental flag {name}");
+    }
+    let (regular_help, experimental_help) = HELP.split_once("Experimental flags (subject to change):")
+        .expect("help must label experimental flags as subject to change");
+    let listed: Vec<_> = experimental_help.lines()
+        .filter_map(|line| line.split_whitespace().next().filter(|word| word.starts_with("--")))
+        .collect();
+    assert_eq!(listed, experimental);
+    for spec in all {
+        assert_eq!(spec.experimental, experimental.contains(&spec.name), "incorrect status for {}", spec.name);
+        if spec.experimental {
+            assert!(!regular_help.contains(spec.name), "{} appears outside experimental help", spec.name);
+        }
+    }
+}
+
+#[test]
 fn flags_and_parser_stay_synchronized() {
     struct TempFile(PathBuf);
     impl Drop for TempFile {

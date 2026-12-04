@@ -7,9 +7,13 @@ pub(crate) fn scenes<S>(spec: &AppSpec<S>) -> serde_json::Value {
 
 pub(crate) fn list<S: 'static>(app: &mut crate::App<S>, args: &Args) -> Result<bool, String> {
     if let Some(path) = &args.list_stories {
-        let stories = crate::playground::manifest(app.playground.take().unwrap_or_default(), &app.spec);
+        let stories = app.playground.take().filter(crate::Playground::is_enabled)
+            .map_or_else(|| serde_json::json!([]), |playground| crate::playground::manifest(playground, &app.spec));
         let text = serde_json::to_string_pretty(&stories).map_err(|e| e.to_string())?;
         if let Some(path) = path {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
             std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
         } else {
             println!("{text}");

@@ -408,7 +408,6 @@ pub(super) const HELP: &str = "usage: <app> [window]
   --variant N|NAME      open --playground's story on a variant (1 is the first)
                         (--snap with --playground takes only the story's stage by default;
                         --out, --video and --strip frames are the whole window)
-  --stage-only          crop --playground video, frame dumps and strips to the stage
   --whole-window        capture the whole window; --crop KEY searches outside the stage too
   --crop KEY            crop snapshots, videos, frame dumps and strips to the element with that key or path (with --playground,
                         one on the stage, or anywhere in the window with --whole-window)
@@ -433,13 +432,6 @@ pub(super) const HELP: &str = "usage: <app> [window]
   --video out.mp4       stream frames into ffmpeg (.mp4 H.264, .mov ProRes 4444, .webm VP9);
                         --frames N or --duration SECONDS|auto long (default auto: to the
                         script's \"end\" mark, or 1 s after its last event)
-  --seekable            all-intra H.264/VP9 for frame-accurate seeking
-  --video-fps N         encoded rate (default --fps); virtual time still steps at --fps
-  --until-idle SECS     stop after continuous idle, script done and no scheduled wakes
-  --max-duration SECS   cap total virtual time (idle-stop default: 30 seconds)
-  --clip-out PATH.json  write clip dimensions, rates, marks and frame timing summary
-  --list-scenes --json  list scene names as JSON without a GPU/window
-  --list-stories [PATH] list story metadata as JSON (default stdout), without a GPU/window
   --keys [CORNER]       draw keycaps for script keys and chords on frames (bottom-left default;
                         bottom, bottom-right, top-left, top, top-right); never in --tree
   --keys-theme auto|light|dark   cap colours (default auto: match the app's background)
@@ -483,6 +475,17 @@ pub(super) const HELP: &str = "usage: <app> [window]
   --cpu-boot DIR        also paint the --snap frame on the CPU, as a window's first frame before
                         its GPU: DIR gets draw.bin, cpu.png and gpu.png, and the run prints
                         rune-cpu-boot {json} (stage times, drift); --cpu-boot-threads N (6)
+
+Experimental flags (subject to change):
+  --stage-only          crop --playground video, frame dumps and strips to the stage
+  --seekable            all-intra H.264/VP9 for frame-accurate seeking
+  --video-fps N         encoded rate (default --fps); virtual time still steps at --fps
+  --until-idle SECS     stop after continuous idle, script done and no scheduled wakes
+  --max-duration SECS   cap total virtual time (idle-stop default: 30 seconds)
+  --clip-out PATH.json  write clip dimensions, rates, marks and frame timing summary
+  --json                list scene names as JSON with --list-scenes (no GPU/window)
+  --list-stories [PATH] list story metadata as JSON (default stdout), without a GPU/window
+
   other arguments are passed to the app (rune::tooling::extra_args)";
 
 pub(crate) fn die(msg: &str) -> ! {
