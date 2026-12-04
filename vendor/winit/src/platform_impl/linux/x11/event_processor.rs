@@ -487,6 +487,24 @@ impl EventProcessor {
             return;
         }
 
+        if xev.message_type == atoms[WM_PROTOCOLS] as c_ulong
+            && xev.format == 32
+            && xev.data.get_long(0) as xproto::Atom == wt.net_wm_sync_request
+        {
+            let timestamp = xev.data.get_long(1) as xproto::Timestamp;
+            if timestamp != 0 {
+                wt.xconn.set_timestamp(timestamp);
+            }
+            let lo = xev.data.get_long(2) as u32;
+            let hi = xev.data.get_long(3) as i32;
+            if hi != 0 || lo != 0 {
+                self.with_window(window, |window| {
+                    window.note_sync_request(x11rb::protocol::sync::Int64 { hi, lo });
+                });
+            }
+            return;
+        }
+
         if xev.message_type == atoms[XdndEnter] as c_ulong {
             self.dnd.reset();
             let source_window = xev.data.get_long(0) as xproto::Window;
@@ -818,6 +836,10 @@ impl EventProcessor {
         if hittest.unwrap_or(false) {
             let _ = window.set_cursor_hittest(true);
         }
+
+        // Pair any pending `_NET_WM_SYNC_REQUEST` with this `ConfigureNotify` before
+        // emitting `Resized` so post-present or end-of-turn ack can update the counter.
+        window.note_sync_configure();
 
         if resized {
             callback(&self.target, Event::WindowEvent {

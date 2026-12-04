@@ -7305,3 +7305,465 @@ index 16be23e6b..fa8dd3ddd 100644
              if let Ok(ref path_list) = parse_result {
                  for path in path_list {
                      let event = Event::WindowEvent {
+diff --git a/Cargo.toml b/Cargo.toml
+index 4bfded8a0..b3eb69b06 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -303,6 +303,7 @@ features = [
+     "dl-libxcb",
+     "randr",
+     "resource_manager",
++    "sync",
+     "xinput",
+     "xkb",
+ ]
+diff --git a/src/platform/x11.rs b/src/platform/x11.rs
+index 416c6dc20..3e301d82b 100644
+--- a/src/platform/x11.rs
++++ b/src/platform/x11.rs
+@@ -142,6 +142,12 @@ pub trait WindowExtX11 {
+     /// `_NET_WM_ALLOWED_ACTIONS`, `_GTK_EDGE_CONSTRAINTS`, or `_NET_FRAME_EXTENTS`) changed on
+     /// this window since the last call. Always `false` on Wayland.
+     fn take_wm_state_changed(&self) -> bool;
++
++    /// Rune: acknowledges a configured EWMH `_NET_WM_SYNC_REQUEST` by updating
++    /// `_NET_WM_SYNC_REQUEST_COUNTER` and flushing the XCB connection. Call right after
++    /// presenting a resized frame. Returns `true` if a pending sync request was acknowledged.
++    /// Always `false` on Wayland or when XSync is unavailable.
++    fn ack_sync_request(&self) -> bool;
+ }
+ 
+ impl WindowExtX11 for Window {
+@@ -155,6 +161,17 @@ impl WindowExtX11 for Window {
+             crate::platform_impl::Window::Wayland(_) => false,
+         }
+     }
++
++    #[inline]
++    fn ack_sync_request(&self) -> bool {
++        #[allow(clippy::single_match)]
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(window) => window.ack_sync_request(),
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(_) => false,
++        }
++    }
+ }
+ 
+ /// Additional methods on [`WindowAttributes`] that are specific to X11.
+diff --git a/src/platform_impl/linux/x11/atoms.rs b/src/platform_impl/linux/x11/atoms.rs
+index cc6248e75..db81482e3 100644
+--- a/src/platform_impl/linux/x11/atoms.rs
++++ b/src/platform_impl/linux/x11/atoms.rs
+@@ -55,6 +55,8 @@ atom_manager! {
+     _NET_WM_STATE_HIDDEN,
+     _NET_WM_STATE_MAXIMIZED_HORZ,
+     _NET_WM_STATE_MAXIMIZED_VERT,
++    _NET_WM_SYNC_REQUEST,
++    _NET_WM_SYNC_REQUEST_COUNTER,
+     _NET_WM_WINDOW_TYPE,
+ 
+     // Activation atoms.
+diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
+index fa8dd3ddd..f0608830e 100644
+--- a/src/platform_impl/linux/x11/event_processor.rs
++++ b/src/platform_impl/linux/x11/event_processor.rs
+@@ -487,6 +487,24 @@ impl EventProcessor {
+             return;
+         }
+ 
++        if xev.message_type == atoms[WM_PROTOCOLS] as c_ulong
++            && xev.format == 32
++            && xev.data.get_long(0) as xproto::Atom == wt.net_wm_sync_request
++        {
++            let timestamp = xev.data.get_long(1) as xproto::Timestamp;
++            if timestamp != 0 {
++                wt.xconn.set_timestamp(timestamp);
++            }
++            let lo = xev.data.get_long(2) as u32;
++            let hi = xev.data.get_long(3) as i32;
++            if hi != 0 || lo != 0 {
++                self.with_window(window, |window| {
++                    window.note_sync_request(x11rb::protocol::sync::Int64 { hi, lo });
++                });
++            }
++            return;
++        }
++
+         if xev.message_type == atoms[XdndEnter] as c_ulong {
+             self.dnd.reset();
+             let source_window = xev.data.get_long(0) as xproto::Window;
+@@ -819,6 +837,10 @@ impl EventProcessor {
+             let _ = window.set_cursor_hittest(true);
+         }
+ 
++        // Pair any pending `_NET_WM_SYNC_REQUEST` with this `ConfigureNotify` before
++        // emitting `Resized` so post-present or end-of-turn ack can update the counter.
++        window.note_sync_configure();
++
+         if resized {
+             callback(&self.target, Event::WindowEvent {
+                 window_id,
+diff --git a/src/platform_impl/linux/x11/mod.rs b/src/platform_impl/linux/x11/mod.rs
+index d52539a48..b0658e0ba 100644
+--- a/src/platform_impl/linux/x11/mod.rs
++++ b/src/platform_impl/linux/x11/mod.rs
+@@ -129,6 +129,7 @@ pub struct ActiveEventLoop {
+     xconn: Arc<XConnection>,
+     wm_delete_window: xproto::Atom,
+     net_wm_ping: xproto::Atom,
++    net_wm_sync_request: xproto::Atom,
+     ime_sender: ImeSender,
+     control_flow: Cell<ControlFlow>,
+     exit: Cell<Option<i32>>,
+@@ -178,6 +179,7 @@ impl<T: 'static> EventLoop<T> {
+ 
+         let wm_delete_window = atoms[WM_DELETE_WINDOW];
+         let net_wm_ping = atoms[_NET_WM_PING];
++        let net_wm_sync_request = atoms[_NET_WM_SYNC_REQUEST];
+ 
+         let dnd = Dnd::new(Arc::clone(&xconn))
+             .expect("Failed to call XInternAtoms when initializing drag and drop");
+@@ -294,6 +296,7 @@ impl<T: 'static> EventLoop<T> {
+             xconn,
+             wm_delete_window,
+             net_wm_ping,
++            net_wm_sync_request,
+             redraw_sender: WakeSender {
+                 sender: redraw_sender, // not used again so no clone
+                 waker: waker.clone(),
+@@ -573,6 +576,11 @@ impl<T: 'static> EventLoop<T> {
+             }
+         }
+ 
++        // Acknowledge any configured `_NET_WM_SYNC_REQUEST` that was not already acknowledged
++        // right after presenting (e.g. same-size configure, minimized/occluded skip, or no redraw
++        // queued), and age `PendingConfigure` requests by one turn so a WM never stalls.
++        self.finish_sync_turn();
++
+         // Apply IME requests queued during UserEvent / RedrawRequested immediately so the
+         // replacement XIC is created, focused, and flushed before the loop sleeps in poll.
+         self.drain_ime(callback);
+@@ -587,6 +595,13 @@ impl<T: 'static> EventLoop<T> {
+         self.event_processor.process_ime_requests();
+     }
+ 
++    fn finish_sync_turn(&self) {
++        let wt = EventProcessor::window_target(&self.event_processor.target);
++        for window in wt.windows.borrow().values().filter_map(Weak::upgrade) {
++            window.finish_sync_turn();
++        }
++    }
++
+     fn drain_ime<F>(&mut self, callback: &mut F)
+     where
+         F: FnMut(Event<T>, &RootAEL),
+@@ -826,6 +841,8 @@ impl Drop for Window {
+         let window = self.deref();
+         let xconn = &window.xconn;
+ 
++        window.destroy_sync_counter();
++
+         if let Ok(c) = xconn.xcb_connection().destroy_window(window.id().0 as xproto::Window) {
+             c.ignore_error();
+         }
+diff --git a/src/platform_impl/linux/x11/window.rs b/src/platform_impl/linux/x11/window.rs
+index 3cdcecfd3..273032da5 100644
+--- a/src/platform_impl/linux/x11/window.rs
++++ b/src/platform_impl/linux/x11/window.rs
+@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
+ use x11rb::connection::Connection;
+ use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
+ use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
++use x11rb::protocol::sync::{self, ConnectionExt as _};
+ use x11rb::protocol::xproto::{self, ClipOrdering, ConnectionExt as _, Rectangle};
+ use x11rb::protocol::{randr, xinput};
+ 
+@@ -66,6 +67,25 @@ pub struct SharedState {
+     pub cursor_hittest: Option<bool>,
+ }
+ 
++#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
++enum SyncRequestState {
++    #[default]
++    Idle,
++    /// `_NET_WM_SYNC_REQUEST` arrived; waiting for its paired `ConfigureNotify`.
++    PendingConfigure {
++        value: sync::Int64,
++        waited_turn: bool,
++    },
++    /// `ConfigureNotify` arrived; waiting for post-present ack or end of the redraw turn.
++    ReadyToAck(sync::Int64),
++}
++
++#[derive(Debug)]
++struct SyncCounter {
++    counter: sync::Counter,
++    state: SyncRequestState,
++}
++
+ #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+ pub enum Visibility {
+     No,
+@@ -126,6 +146,7 @@ pub struct UnownedWindow {
+     redraw_sender: WakeSender<WindowId>,
+     activation_sender: WakeSender<super::ActivationToken>,
+     wm_state_changed: AtomicBool,
++    sync_counter: Mutex<Option<SyncCounter>>,
+ }
+ 
+ macro_rules! leap {
+@@ -354,6 +375,7 @@ impl UnownedWindow {
+             redraw_sender: event_loop.redraw_sender.clone(),
+             activation_sender: event_loop.activation_sender.clone(),
+             wm_state_changed: AtomicBool::new(false),
++            sync_counter: Mutex::new(None),
+         };
+ 
+         // Title must be set before mapping. Some tiling window managers (i.e. i3) use the window
+@@ -477,18 +499,71 @@ impl UnownedWindow {
+                 leap!(window.set_icon_inner(icon.inner)).ignore_error();
+             }
+ 
+-            // Opt into handling window close
++            // Create an XSync counter for EWMH §6.2 `_NET_WM_SYNC_REQUEST` before mapping when
++            // XSync >= 3.0 is available; otherwise omit the property and protocol atom.
++            let sync_counter = if xconn.sync_supported() {
++                match xconn.xcb_connection().generate_id() {
++                    Ok(counter) => match xconn
++                        .xcb_connection()
++                        .sync_create_counter(counter, sync::Int64 { hi: 0, lo: 0 })
++                    {
++                        Ok(cookie) => {
++                            cookie.ignore_error();
++                            match xconn.xcb_connection().change_property(
++                                xproto::PropMode::REPLACE,
++                                window.xwindow,
++                                atoms[_NET_WM_SYNC_REQUEST_COUNTER],
++                                xproto::AtomEnum::CARDINAL,
++                                32,
++                                1,
++                                bytemuck::cast_slice::<sync::Counter, u8>(&[counter]),
++                            ) {
++                                Ok(prop_cookie) => {
++                                    prop_cookie.ignore_error();
++                                    Some(SyncCounter { counter, state: SyncRequestState::Idle })
++                                },
++                                Err(err) => {
++                                    warn!("Failed to set _NET_WM_SYNC_REQUEST_COUNTER: {err}");
++                                    if let Ok(c) =
++                                        xconn.xcb_connection().sync_destroy_counter(counter)
++                                    {
++                                        c.ignore_error();
++                                    }
++                                    None
++                                },
++                            }
++                        },
++                        Err(err) => {
++                            warn!("Failed to create XSync counter: {err}");
++                            None
++                        },
++                    },
++                    Err(err) => {
++                        warn!("Failed to allocate XSync counter XID: {err}");
++                        None
++                    },
++                }
++            } else {
++                None
++            };
++            let has_sync = sync_counter.is_some();
++            *window.sync_counter.get_mut().unwrap() = sync_counter;
++
++            // Opt into handling window close, ping, and (when available) resize sync.
++            let mut protocols = Vec::with_capacity(3);
++            protocols.push(atoms[WM_DELETE_WINDOW]);
++            protocols.push(atoms[_NET_WM_PING]);
++            if has_sync {
++                protocols.push(atoms[_NET_WM_SYNC_REQUEST]);
++            }
+             let result = xconn.xcb_connection().change_property(
+                 xproto::PropMode::REPLACE,
+                 window.xwindow,
+                 atoms[WM_PROTOCOLS],
+                 xproto::AtomEnum::ATOM,
+                 32,
+-                2,
+-                bytemuck::cast_slice::<xproto::Atom, u8>(&[
+-                    atoms[WM_DELETE_WINDOW],
+-                    atoms[_NET_WM_PING],
+-                ]),
++                protocols.len() as u32,
++                bytemuck::cast_slice::<xproto::Atom, u8>(&protocols),
+             );
+             leap!(result).ignore_error();
+ 
+@@ -842,6 +917,97 @@ impl UnownedWindow {
+         self.wm_state_changed.swap(false, Ordering::AcqRel)
+     }
+ 
++    /// Rune: records a `_NET_WM_SYNC_REQUEST` value received from the window manager.
++    pub(crate) fn note_sync_request(&self, value: sync::Int64) {
++        if let Some(sync) = self.sync_counter.lock().unwrap().as_mut() {
++            sync.state = SyncRequestState::PendingConfigure { value, waited_turn: false };
++        }
++    }
++
++    /// Rune: marks a pending `_NET_WM_SYNC_REQUEST` ready to acknowledge once its paired
++    /// `ConfigureNotify` has been received.
++    pub(crate) fn note_sync_configure(&self) {
++        let mut guard = self.sync_counter.lock().unwrap();
++        let Some(sync) = guard.as_mut() else {
++            return;
++        };
++        if let SyncRequestState::PendingConfigure { value, .. } = sync.state {
++            sync.state = SyncRequestState::ReadyToAck(value);
++        }
++    }
++
++    /// Rune: acknowledges a configured `_NET_WM_SYNC_REQUEST` immediately after presenting
++    /// the resized frame (`WindowExtX11::ack_sync_request`).
++    pub fn ack_sync_request(&self) -> bool {
++        let ack = {
++            let mut guard = self.sync_counter.lock().unwrap();
++            match guard.as_mut() {
++                Some(sync) => match sync.state {
++                    SyncRequestState::ReadyToAck(value) => {
++                        sync.state = SyncRequestState::Idle;
++                        Some((sync.counter, value))
++                    },
++                    SyncRequestState::Idle | SyncRequestState::PendingConfigure { .. } => None,
++                },
++                None => None,
++            }
++        };
++        match ack {
++            Some((counter, value)) => {
++                self.send_sync_counter(counter, value);
++                true
++            },
++            None => false,
++        }
++    }
++
++    /// Rune: safety net at the end of an event-loop redraw turn so same-size configures,
++    /// skipped/occluded frames, or non-compliant WMs never leave the counter unacknowledged.
++    pub(crate) fn finish_sync_turn(&self) {
++        let ack = {
++            let mut guard = self.sync_counter.lock().unwrap();
++            match guard.as_mut() {
++                Some(sync) => match sync.state {
++                    SyncRequestState::ReadyToAck(value) => {
++                        sync.state = SyncRequestState::Idle;
++                        Some((sync.counter, value))
++                    },
++                    SyncRequestState::PendingConfigure { value, waited_turn: true } => {
++                        sync.state = SyncRequestState::Idle;
++                        Some((sync.counter, value))
++                    },
++                    SyncRequestState::PendingConfigure { value, waited_turn: false } => {
++                        sync.state = SyncRequestState::PendingConfigure { value, waited_turn: true };
++                        None
++                    },
++                    SyncRequestState::Idle => None,
++                },
++                None => None,
++            }
++        };
++        if let Some((counter, value)) = ack {
++            self.send_sync_counter(counter, value);
++        }
++    }
++
++    fn send_sync_counter(&self, counter: sync::Counter, value: sync::Int64) {
++        let xcb = self.xconn.xcb_connection();
++        if let Ok(cookie) = xcb.sync_set_counter(counter, value) {
++            cookie.ignore_error();
++            let _ = xcb.flush();
++        }
++    }
++
++    /// Rune: destroys the window's XSync counter on window teardown.
++    pub(crate) fn destroy_sync_counter(&self) {
++        let Some(counter) = self.sync_counter.lock().unwrap().take().map(|sync| sync.counter) else {
++            return;
++        };
++        if let Ok(cookie) = self.xconn.xcb_connection().sync_destroy_counter(counter) {
++            cookie.ignore_error();
++        }
++    }
++
+     // Called by EventProcessor when a VisibilityNotify event is received
+     pub(crate) fn visibility_notify(&self) {
+         let mut shared_state = self.shared_state_lock();
+diff --git a/src/platform_impl/linux/x11/xdisplay.rs b/src/platform_impl/linux/x11/xdisplay.rs
+index 79da0d1fa..417c2e530 100644
+--- a/src/platform_impl/linux/x11/xdisplay.rs
++++ b/src/platform_impl/linux/x11/xdisplay.rs
+@@ -9,8 +9,9 @@ use crate::window::CursorIcon;
+ use super::atoms::Atoms;
+ use super::ffi;
+ use super::monitor::MonitorHandle;
+-use x11rb::connection::Connection;
++use x11rb::connection::{Connection, RequestConnection};
+ use x11rb::protocol::randr::ConnectionExt as _;
++use x11rb::protocol::sync::{self, ConnectionExt as _};
+ use x11rb::protocol::xproto::{self, ConnectionExt};
+ use x11rb::resource_manager;
+ use x11rb::xcb_ffi::XCBConnection;
+@@ -52,6 +53,9 @@ pub struct XConnection {
+     /// RandR version.
+     randr_version: (u32, u32),
+ 
++    /// Whether XSync >= 3.0 is available for `_NET_WM_SYNC_REQUEST`.
++    sync_supported: bool,
++
+     /// Atom for the XSettings screen.
+     xsettings_screen: Option<xproto::Atom>,
+ 
+@@ -113,6 +117,22 @@ impl XConnection {
+             .reply()
+             .expect("failed to query XRandR version");
+ 
++        // Probe XSync >= 3.0 gracefully for EWMH `_NET_WM_SYNC_REQUEST`; fall back to unsynced
++        // resizing when the X server lacks the SYNC extension.
++        let sync_supported = xcb
++            .extension_information(sync::X11_EXTENSION_NAME)
++            .ok()
++            .flatten()
++            .is_some_and(|ext| ext.present)
++            && xcb
++                .sync_initialize(3, 1)
++                .ok()
++                .and_then(|cookie| cookie.reply().ok())
++                .is_some_and(|reply| reply.major_version >= 3);
++        if !sync_supported {
++            tracing::debug!("XSync >= 3.0 unavailable; disabling _NET_WM_SYNC_REQUEST resize sync");
++        }
++
+         let xsettings_screen = Self::new_xsettings_screen(&xcb, default_screen);
+         if xsettings_screen.is_none() {
+             tracing::warn!("error setting XSETTINGS; Xft options won't reload automatically")
+@@ -138,6 +158,7 @@ impl XConnection {
+             database: RwLock::new(database),
+             cursor_cache: Default::default(),
+             randr_version: (randr_version.major_version, randr_version.minor_version),
++            sync_supported,
+             xsettings_screen,
+         })
+     }
+@@ -184,6 +205,12 @@ impl XConnection {
+         self.randr_version
+     }
+ 
++    /// Whether the X server supports XSync >= 3.0 counters for `_NET_WM_SYNC_REQUEST`.
++    #[inline]
++    pub fn sync_supported(&self) -> bool {
++        self.sync_supported
++    }
++
+     /// Get the underlying XCB connection.
+     #[inline]
+     pub fn xcb_connection(&self) -> &XCBConnection {

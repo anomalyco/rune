@@ -436,6 +436,10 @@ impl FrameHost for CpuWindowFrame<'_> {
         // winit asks the compositor for the next frame's time with what is committed now.
         if owed || !rects.is_empty() { l.window.pre_present_notify(); }
         self.sent = cpu.frames.present(put);
+        #[cfg(x11)]
+        if !self.host.wayland && self.sent {
+            crate::platform::x11::resize_sync::ack_after_present(&l.window);
+        }
         false
     }
 

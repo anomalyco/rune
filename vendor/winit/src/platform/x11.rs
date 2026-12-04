@@ -142,6 +142,12 @@ pub trait WindowExtX11 {
     /// `_NET_WM_ALLOWED_ACTIONS`, `_GTK_EDGE_CONSTRAINTS`, or `_NET_FRAME_EXTENTS`) changed on
     /// this window since the last call. Always `false` on Wayland.
     fn take_wm_state_changed(&self) -> bool;
+
+    /// Rune: acknowledges a configured EWMH `_NET_WM_SYNC_REQUEST` by updating
+    /// `_NET_WM_SYNC_REQUEST_COUNTER` and flushing the XCB connection. Call right after
+    /// presenting a resized frame. Returns `true` if a pending sync request was acknowledged.
+    /// Always `false` on Wayland or when XSync is unavailable.
+    fn ack_sync_request(&self) -> bool;
 }
 
 impl WindowExtX11 for Window {
@@ -151,6 +157,17 @@ impl WindowExtX11 for Window {
         match &self.window {
             #[cfg(x11_platform)]
             crate::platform_impl::Window::X(window) => window.take_wm_state_changed(),
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(_) => false,
+        }
+    }
+
+    #[inline]
+    fn ack_sync_request(&self) -> bool {
+        #[allow(clippy::single_match)]
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(window) => window.ack_sync_request(),
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(_) => false,
         }
