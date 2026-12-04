@@ -1,0 +1,260 @@
+use crate::{Cx, Drag, El, Env, Phase, Runtime, Tx, col, el, memo, row};
+
+#[derive(Default)]
+struct S {
+    boxed: bool,
+    keyed: bool,
+    downs: Vec<&'static str>,
+}
+
+fn down(name: &'static str) -> impl Fn(&mut S, &mut Drag, &mut Tx) + 'static {
+    move |s: &mut S, d: &mut Drag, _: &mut Tx| {
+        if d.phase == Phase::Down {
+            s.downs.push(name);
+        }
+    }
+}
+
+// A tool button, then a mark at (100, 100) 80 x 60 and a handle at (250, 20). The tool inserts a
+// knob at (300, 200) ahead of the mark. Nothing moves the mark.
+fn view(s: &S, _: &mut Cx<S>) -> El {
+    let k = |e: El, key: &str| if s.keyed { e.key(key) } else { e };
+    let mut root = el().size(400.0, 300.0);
+    root = root.child(k(el().absolute(0.0, 0.0).size(60.0, 30.0).on_press(|s: &mut S| s.boxed = true), "tool"));
+    if s.boxed {
+        root = root.child(k(el().absolute(300.0, 200.0).size(20.0, 20.0).on_drag(down("knob")), "knob"));
+    }
+    root = root.child(k(el().absolute(100.0, 100.0).size(80.0, 60.0).on_drag(down("mark")), "mark"));
+    root.child(k(el().absolute(250.0, 20.0).size(20.0, 30.0).on_drag(down("handle")), "handle"))
+}
+
+/// Clicks the tool, runs `frames` frames, then presses the middle of the mark.
+fn press_mark_after(keyed: bool, frames: usize) -> Vec<&'static str> {
+    let mut rt = Runtime::new(S { keyed, ..S::default() }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    for _ in 0..frames {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_down(140.0, 130.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(140.0, 130.0);
+    rt.frame(1.0 / 60.0);
+    std::mem::take(&mut rt.state.downs)
+}
+
+#[test]
+fn a_press_on_an_unmoved_element_after_an_unkeyed_insert_reaches_it() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    for frames in [1, 2, 3] {
+        assert_eq!(press_mark_after(false, frames), ["mark"], "unkeyed, {frames} frames after the click");
+    }
+}
+
+#[test]
+fn keyed_siblings_take_the_press_where_they_are() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    for frames in [1, 2, 3] {
+        assert_eq!(press_mark_after(true, frames), ["mark"], "keyed, {frames} frames after the click");
+    }
+}
+
+#[test]
+fn unkeyed_remove_ahead_of_absolute_siblings_snaps_and_reaches_mark() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    for frames in [1, 2, 3] {
+        let mut rt = Runtime::new(
+            S { boxed: true, keyed: false, downs: Vec::new() },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.boxed = false);
+        for _ in 0..frames {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_down(140.0, 130.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(140.0, 130.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.downs, ["mark"], "unkeyed removal, {frames} frames after");
+    }
+}
+
+#[test]
+fn in_flow_unkeyed_siblings_still_spring_on_insert() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    fn flex_view(show_top: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col().size(200.0, 300.0);
+        if *show_top {
+            root = root.child(el().size(100.0, 60.0));
+        }
+        root = root.child(el().size(100.0, 40.0));
+        root.child(el().size(100.0, 40.0))
+    }
+    let mut rt = Runtime::new(false, flex_view, (200.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| *s = true);
+    // One 60 Hz frame after inserting a 60pt in-flow sibling ahead of the two 40pt siblings:
+    // `#0/#1` reused old `#0/#1` (y: 40 -> 60), and must still spring rather than snap.
+    rt.frame(1.0 / 60.0);
+    let second = rt.elements().into_iter().find(|e| e.path == "#0/#1").unwrap();
+    assert!(
+        second.rect[1] > 40.0 && second.rect[1] < 60.0,
+        "expected in-flow sibling y to spring between 40 and 60, got {}",
+        second.rect[1],
+    );
+}
+
+#[test]
+fn key_warning_fires_once_per_parent_on_unkeyed_mid_list_insert() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    let mut rt = Runtime::new(S { keyed: false, ..S::default() }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    assert!(rt.commit.key_warnings().unwrap().is_empty());
+
+    rt.update(|s, _| s.boxed = true);
+    rt.frame(1.0 / 60.0);
+    let warnings = rt.commit.key_warnings().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("\"#0\""), "expected parent path in warning: {}", warnings[0]);
+    assert!(warnings[0].contains(".key("), "expected .key(...) hint in warning: {}", warnings[0]);
+    #[cfg(debug_assertions)]
+    {
+        assert!(super::warned_at("#0"));
+        assert_eq!(super::warn_count(), 1);
+    }
+
+    // Subsequent shifts under the same parent must not re-emit the debug stderr warning.
+    rt.update(|s, _| s.boxed = false);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.boxed = true);
+    rt.frame(1.0 / 60.0);
+    #[cfg(debug_assertions)]
+    assert_eq!(super::warn_count(), 1, "debug warning fires only once per parent");
+    // An unrelated commit with no unkeyed count change clears per-commit key_warnings.
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.key_warnings().unwrap().is_empty());
+}
+
+#[test]
+fn key_warning_does_not_fire_on_keyed_lists() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    let mut rt = Runtime::new(S { keyed: true, ..S::default() }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    rt.update(|s, _| s.boxed = true);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.boxed = false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.key_warnings().unwrap().is_empty(), "{:?}", rt.commit.key_warnings());
+    #[cfg(debug_assertions)]
+    assert!(!super::warned_at("#0"));
+}
+
+#[test]
+fn key_warning_does_not_fire_on_benign_trailing_append_or_removal() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    fn bar_view(show_clear: &bool, _: &mut Cx<bool>) -> El {
+        let mut bar = row().size(300.0, 40.0)
+            .child(el().size(80.0, 30.0).on_press(|_: &mut bool| {}))
+            .child(el().size(80.0, 30.0).on_press(|_: &mut bool| {}));
+        if *show_clear {
+            bar = bar.child(el().size(60.0, 30.0).on_press(|_: &mut bool| {}));
+        }
+        bar
+    }
+    let mut rt = Runtime::new(false, bar_view, (300.0, 40.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| *s = false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.key_warnings().unwrap().is_empty(), "{:?}", rt.commit.key_warnings());
+    #[cfg(debug_assertions)]
+    assert!(!super::warned_at("#0"));
+}
+
+#[test]
+fn key_warning_fires_on_handler_or_role_change_even_without_rect_move() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    fn stacked_view(inserted: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = el().size(200.0, 100.0);
+        if *inserted {
+            // Same box as the button it displaces, but no handler and role "group" instead of "button".
+            root = root.child(el().absolute(10.0, 10.0).size(80.0, 30.0));
+        }
+        root.child(el().absolute(10.0, 10.0).size(80.0, 30.0).on_press(|_: &mut bool| {}))
+    }
+    let mut rt = Runtime::new(false, stacked_view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+    let warnings = rt.commit.key_warnings().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("\"#0\""));
+    #[cfg(debug_assertions)]
+    assert!(super::warned_at("#0"));
+}
+
+#[test]
+fn key_warning_does_not_fire_for_non_interactive_unkeyed_siblings() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    fn decorative_view(inserted: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = el().size(300.0, 200.0);
+        if *inserted {
+            root = root.child(el().absolute(10.0, 10.0).size(20.0, 20.0));
+        }
+        root.child(el().absolute(100.0, 100.0).size(40.0, 40.0))
+    }
+    let mut rt = Runtime::new(false, decorative_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.key_warnings().unwrap().is_empty(), "{:?}", rt.commit.key_warnings());
+    #[cfg(debug_assertions)]
+    assert!(!super::warned_at("#0"));
+}
+
+#[test]
+fn key_warning_handles_mixed_keyed_memo_and_unkeyed_siblings() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    fn mixed_view(inserted: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = el().size(400.0, 300.0)
+            .child(memo("header", 0u32, || el().absolute(0.0, 0.0).size(60.0, 30.0)));
+        if *inserted {
+            root = root.child(el().absolute(300.0, 200.0).size(20.0, 20.0).on_press(|_: &mut bool| {}));
+        }
+        root.child(el().absolute(100.0, 100.0).size(80.0, 60.0).on_press(|_: &mut bool| {}))
+    }
+    let mut rt = Runtime::new(false, mixed_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+    let warnings = rt.commit.key_warnings().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("\"#0\""));
+    #[cfg(debug_assertions)]
+    assert!(super::warned_at("#0"));
+}

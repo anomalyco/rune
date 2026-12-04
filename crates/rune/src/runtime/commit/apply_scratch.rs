@@ -19,6 +19,11 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) parent_dh: Vec<f32>,
     /// Per node: held at its landing width this commit (`El::hold_landing_width`).
     pub(in crate::runtime) held: Vec<bool>,
+    /// Per parent node: unkeyed direct child counts in the previous and current commits.
+    pub(in crate::runtime) old_unkeyed: Vec<u32>,
+    pub(in crate::runtime) new_unkeyed: Vec<u32>,
+    /// Per node: reused unkeyed `Position::Absolute` sibling whose frame must snap this commit.
+    pub(in crate::runtime) unkeyed_snap: Vec<bool>,
     pub(in crate::runtime) old_ids: Vec<NodeId>,
     pub(in crate::runtime) moved_spans: Vec<(usize, usize)>,
     pub(in crate::runtime) remap: Vec<Option<usize>>,
@@ -44,6 +49,9 @@ impl ApplyScratch {
         shrink_clear(&mut self.rides_y, 64);
         shrink_clear(&mut self.parent_dh, 64);
         shrink_clear(&mut self.held, 64);
+        shrink_clear(&mut self.old_unkeyed, 64);
+        shrink_clear(&mut self.new_unkeyed, 64);
+        shrink_clear(&mut self.unkeyed_snap, 64);
         shrink_clear(&mut self.old_ids, 64);
         shrink_clear(&mut self.moved_spans, 64);
         shrink_clear(&mut self.remap, 64);
