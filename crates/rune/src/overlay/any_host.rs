@@ -573,7 +573,10 @@ impl AnyHost for OverlayHost {
         }
         core.poll_activation_tokens(crate::time::now());
         core.apply_cursor(app.rt());
-        core.a11y_turn(app.rt_mut()) || more
+        let a11y = core.a11y_turn(app.rt_mut());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        core.sync_layer_secure_focus(app.rt());
+        a11y || more
     }
 
     fn has_live_wayland_layer(&self) -> bool {

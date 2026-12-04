@@ -5,16 +5,19 @@
 //! holding exclusive keys, the rest of the desktop loses keyboard input.
 //!
 //! The watchdog pairs a pure state machine (`State` / `Event` / `Effect` / `step`) with a
-//! background thread spawned lazily on the first exclusive hold:
+//! background thread spawned lazily on the first exclusive hold (unless opted out via
+//! `OverlayOptions::release_keys_on_stall`):
 //! - `Disarmed`: parked on a condition variable until armed or stopped.
-//! - `Monitoring { turn }`: waits half of `STALL_TIMEOUT`. If the event-loop heartbeat advanced,
-//!   refreshes `turn` and keeps monitoring; otherwise transitions to `Probing { turn }` and wakes
-//!   the loop so an idle-but-healthy loop turns once and keeps the keys.
-//! - `Probing { turn }`: waits the remaining half of `STALL_TIMEOUT`. If the loop turned, returns
-//!   to `Monitoring`; otherwise transitions to `Released`, runs the release callback under the
-//!   watchdog mutex (ordered against `request_keys`, `release_keys`, and surface `Drop`), sets a
-//!   lock-free `released_pending` flag, and wakes the loop once so resuming reconciles focus even
-//!   on compositors that emit no `wl_keyboard.leave`.
+//! - `Monitoring { turn }`: blocks in `poll(2)` for `POLLIN` on the display connection's fd
+//!   without reading from it (plus a wakeup signal fd for immediate disarm/stop). While the
+//!   overlay is idle and no unread input arrives, neither the watchdog nor the event loop wakes.
+//! - `Timing { turn }`: unread input arrived at heartbeat `turn`; waits `STALL_TIMEOUT` on the
+//!   condition variable. If the loop turned, or the connection is no longer readable, or a secure
+//!   (password) field currently holds keyboard focus, returns to `Monitoring` without releasing.
+//!   Otherwise transitions to `Released`, runs the release callback under the watchdog mutex
+//!   (ordered against `request_keys`, `release_keys`, and surface `Drop`), sets a lock-free
+//!   `released_pending` flag, and wakes the loop once so resuming reconciles focus even on
+//!   compositors that emit no `wl_keyboard.leave`.
 //! - `Released`: disarmed until `LayerSurface::turn` acknowledges the release, `request_keys`
 //!   re-arms, `release_keys` disarms, or the surface stops.
 //! - `Stopped`: terminal; the watchdog thread exits and `Drop` joins it before any Wayland proxy
@@ -26,6 +29,8 @@ use crate::machine::Effects;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use std::sync::atomic::AtomicUsize;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult};
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,8 +39,9 @@ use std::thread::JoinHandle;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime::Waker;
 
-/// Maximum time an overlay's event loop may stop turning while holding `KeyPolicy::Exclusive`
-/// before Rune releases exclusive keyboard interactivity back to the compositor.
+/// Maximum time unread input may wait on the connection without an event-loop turn while holding
+/// `KeyPolicy::Exclusive` before Rune releases exclusive keyboard interactivity back to the
+/// compositor.
 #[cfg_attr(
     not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))),
     allow(dead_code)
@@ -48,15 +54,15 @@ pub(crate) enum State {
     /// Not monitoring: the surface does not currently hold exclusive keyboard interactivity.
     #[default]
     Disarmed,
-    /// Monitoring an exclusive hold starting from heartbeat `turn` (first half-interval).
+    /// Armed and waiting for unread input on the display connection starting from heartbeat `turn`.
     Monitoring { turn: u64 },
-    /// First half-interval elapsed with no heartbeat progress; the loop was woken to probe
-    /// liveness while waiting the second half-interval.
-    Probing { turn: u64 },
-    /// Full stall timeout elapsed with no progress: the watchdog released exclusive keyboard
-    /// interactivity and disarmed, pending focus reconciliation on resume.
+    /// Unread input arrived at heartbeat `turn`; waiting `STALL_TIMEOUT` before releasing.
+    Timing { turn: u64 },
+    /// Full stall timeout elapsed with unread input, no progress, and no secure field focused: the
+    /// watchdog released exclusive keyboard interactivity and disarmed, pending focus
+    /// reconciliation on resume.
     Released,
-    /// Surface closed or dropping; the watchdog thread must exit.
+    /// Surface closed, connection hung up, or dropping; the watchdog thread must exit.
     Stopped,
 }
 
@@ -67,21 +73,29 @@ pub(crate) enum Event {
     Arm { turn: u64 },
     /// Exclusive keyboard interactivity was released or replaced by a non-exclusive mode.
     Disarm,
-    /// A half-interval wait ended (or was checked after waking) observing heartbeat `turn`.
-    WaitElapsed { turn: u64, timed_out: bool },
+    /// The display connection became readable while monitoring, observing heartbeat `turn`.
+    InputReadable { turn: u64 },
+    /// The `STALL_TIMEOUT` wait ended (or was checked after waking) observing heartbeat `turn`,
+    /// whether unread input is still waiting on the connection, and whether a secure field holds
+    /// keyboard focus.
+    WaitElapsed {
+        turn: u64,
+        timed_out: bool,
+        input_readable: bool,
+        secure_focus: bool,
+    },
     /// `LayerSurface::turn` resumed and checked whether the watchdog had released keys.
     AcknowledgeRelease,
-    /// The surface closed or is dropping.
+    /// The surface closed, the connection hung up, or the surface is dropping.
     Stop,
 }
 
 /// Action the watchdog driver performs for a transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
-    /// Notify the watchdog condition variable so its thread re-evaluates its wait.
+    /// Wake the watchdog thread (both its condition variable and input wait) so it re-evaluates
+    /// its state immediately.
     NotifyWatchdog,
-    /// Wake the overlay event loop outside the watchdog mutex to probe liveness.
-    ProbeLoop,
     /// Release exclusive keyboard interactivity on the surface under the watchdog mutex, log once,
     /// then wake the loop outside the mutex so resume reconciles focus.
     ReleaseExclusive,
@@ -98,14 +112,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             Effects::one(Effect::NotifyWatchdog)
         }
         (
-            State::Disarmed | State::Monitoring { .. } | State::Probing { .. } | State::Released,
+            State::Disarmed | State::Monitoring { .. } | State::Timing { .. } | State::Released,
             Event::Arm { turn },
         ) => {
             *state = State::Monitoring { turn };
             Effects::one(Effect::NotifyWatchdog)
         }
         (State::Disarmed, Event::Disarm) => Effects::none(),
-        (State::Monitoring { .. } | State::Probing { .. } | State::Released, Event::Disarm) => {
+        (State::Monitoring { .. } | State::Timing { .. } | State::Released, Event::Disarm) => {
             *state = State::Disarmed;
             Effects::one(Effect::NotifyWatchdog)
         }
@@ -113,49 +127,194 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             *state = State::Disarmed;
             Effects::one(Effect::SyncFocusReleased)
         }
-        (State::Disarmed | State::Monitoring { .. } | State::Probing { .. }, Event::AcknowledgeRelease) => {
+        (State::Disarmed | State::Monitoring { .. } | State::Timing { .. }, Event::AcknowledgeRelease) => {
             Effects::none()
         }
-        (State::Monitoring { turn: started }, Event::WaitElapsed { turn, timed_out }) => {
+        (State::Monitoring { turn: started }, Event::InputReadable { turn }) => {
             if turn != started {
                 *state = State::Monitoring { turn };
-                Effects::none()
-            } else if timed_out {
-                *state = State::Probing { turn };
-                Effects::one(Effect::ProbeLoop)
             } else {
-                Effects::none()
+                *state = State::Timing { turn };
             }
+            Effects::none()
         }
-        (State::Probing { turn: started }, Event::WaitElapsed { turn, timed_out }) => {
+        (State::Disarmed | State::Timing { .. } | State::Released, Event::InputReadable { .. }) => {
+            Effects::none()
+        }
+        (
+            State::Timing { turn: started },
+            Event::WaitElapsed { turn, timed_out, input_readable, secure_focus },
+        ) => {
             if turn != started {
                 *state = State::Monitoring { turn };
                 Effects::none()
-            } else if timed_out {
+            } else if !timed_out {
+                Effects::none()
+            } else if !input_readable || secure_focus {
+                *state = State::Monitoring { turn };
+                Effects::none()
+            } else {
                 *state = State::Released;
                 Effects::one(Effect::ReleaseExclusive)
-            } else {
-                Effects::none()
             }
         }
-        (State::Disarmed | State::Released, Event::WaitElapsed { .. }) => Effects::none(),
+        (State::Disarmed | State::Monitoring { .. } | State::Released, Event::WaitElapsed { .. }) => {
+            Effects::none()
+        }
+    }
+}
+
+/// Outcome of blocking until the display connection has unread input without reading from it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputPoll {
+    /// Unread bytes are waiting on the connection (`POLLIN`).
+    Readable,
+    /// Interrupted by a state-change signal (`Arm`/`Disarm`/`Stop`) or fallback timeout.
+    Woken,
+    /// Connection hung up, errored, or became invalid; stop monitoring.
+    Closed,
+}
+
+/// Non-reading input-readiness wait source for [`KeyWatchdog`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait InputSource: Send + Sync + 'static {
+    /// Drains any prior wakeup signal while the caller holds the watchdog state mutex so any
+    /// subsequent `wake()` is guaranteed to wake the following `wait_readable()`.
+    fn clear_wake(&self);
+    /// Wakes a blocked `wait_readable()` immediately.
+    fn wake(&self);
+    /// Blocks until unread input is present (`Readable`), `wake()` fired (`Woken`), or the
+    /// connection closed/errored (`Closed`).
+    fn wait_readable(&self) -> InputPoll;
+    /// Non-blocking check whether unread input is still waiting on the connection right now.
+    fn is_readable_now(&self) -> bool;
+}
+
+/// Unix `poll(2)` input source watching a Wayland connection fd for `POLLIN` without reading it,
+/// paired with a `StopSignal` so `arm`, `disarm`, and `Drop` wake `poll(2)` immediately with zero
+/// idle wakeups.
+#[cfg(unix)]
+struct FdInputSource {
+    fd: std::os::fd::RawFd,
+    wake_signal: Option<crate::platform::wayland::pipe::unix::StopSignal>,
+}
+
+#[cfg(unix)]
+impl FdInputSource {
+    fn new(fd: std::os::fd::RawFd) -> Self {
+        Self {
+            fd,
+            wake_signal: crate::platform::wayland::pipe::unix::StopSignal::new(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl InputSource for FdInputSource {
+    fn clear_wake(&self) {
+        if let Some(signal) = &self.wake_signal {
+            signal.drain();
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(signal) = &self.wake_signal {
+            signal.signal();
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn wait_readable(&self) -> InputPoll {
+        loop {
+            let mut pfds = [
+                libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd {
+                    fd: self.wake_signal.as_ref().map_or(-1, |signal| signal.poll_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let (nfds, timeout): (libc::nfds_t, libc::c_int) =
+                if self.wake_signal.is_some() { (2, -1) } else { (1, 250) };
+            // SAFETY: `self.fd` belongs to the display connection and stays open until
+            // `KeyWatchdog::drop` joins the watchdog thread; when `nfds == 2`, `wake_signal` is
+            // owned by `self` for the thread's lifetime.
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
+            if ret < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return InputPoll::Closed;
+            }
+            if ret == 0 {
+                return InputPoll::Woken;
+            }
+            if nfds == 2 && pfds[1].revents != 0 {
+                return InputPoll::Woken;
+            }
+            if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return InputPoll::Closed;
+            }
+            if pfds[0].revents & libc::POLLIN != 0 {
+                return InputPoll::Readable;
+            }
+            return InputPoll::Woken;
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn is_readable_now(&self) -> bool {
+        loop {
+            let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `self.fd` stays open until `KeyWatchdog::drop` joins the watchdog thread.
+            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ret < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            return ret > 0
+                && (pfd.revents & libc::POLLIN != 0)
+                && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0);
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     /// Monotonic event-loop turn counter incremented lock-free on every `LayerSurface::turn`.
     turns: AtomicU64,
+    /// Lock-free mirror of whether keyboard focus is inside a secure (password) field. Checked
+    /// under `state` before releasing exclusive keys so typed secrets are never handed to another
+    /// client mid-word.
+    secure_focus: AtomicBool,
     /// Lock-free mirror of `matches!(state, State::Released)` so healthy turns never lock `state`.
     /// Always updated under `state`.
     released_pending: AtomicBool,
+    input: Arc<dyn InputSource>,
+    #[cfg(test)]
+    poll_returns: AtomicUsize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Shared {
+    fn new(input: Arc<dyn InputSource>, secure_focus: bool) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            turns: AtomicU64::new(0),
+            secure_focus: AtomicBool::new(secure_focus),
+            released_pending: AtomicBool::new(false),
+            input,
+            #[cfg(test)]
+            poll_returns: AtomicUsize::new(0),
+        }
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, State> {
         crate::sync::lock_unpoisoned(&self.state)
     }
@@ -164,6 +323,11 @@ impl Shared {
         let effects = step(state, event);
         self.released_pending.store(matches!(*state, State::Released), Ordering::Release);
         effects
+    }
+
+    fn notify_watchdog(&self) {
+        self.changed.notify_all();
+        self.input.wake();
     }
 
     fn wait_while<'a>(
@@ -195,71 +359,139 @@ pub(crate) struct KeyWatchdog {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl KeyWatchdog {
-    /// Spawns a watchdog thread that wakes the event loop after `stall / 2` without a turn and
-    /// invokes `release` under the watchdog mutex after `stall` without a turn, then disarms.
-    pub(crate) fn spawn(
+    /// Spawns a watchdog thread monitoring `fd` via `poll(2)` without reading from it.
+    #[cfg(unix)]
+    pub(crate) fn spawn_fd(
+        fd: std::os::fd::RawFd,
         stall: Duration,
+        secure_focus: bool,
+        wake: Waker,
+        release: impl FnMut() + Send + 'static,
+    ) -> Option<Self> {
+        Self::spawn_with_source(Arc::new(FdInputSource::new(fd)), stall, secure_focus, wake, release)
+    }
+
+    /// Spawns a watchdog thread that blocks on `input` until unread data arrives, waits `stall`,
+    /// and invokes `release` under the watchdog mutex if the loop neither turned nor focused a
+    /// secure field and input is still waiting.
+    pub(crate) fn spawn_with_source(
+        input: Arc<dyn InputSource>,
+        stall: Duration,
+        secure_focus: bool,
         wake: Waker,
         mut release: impl FnMut() + Send + 'static,
     ) -> Option<Self> {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new(input, secure_focus));
         let bg = shared.clone();
         let thread = std::thread::Builder::new()
             .name("rune-layer-key-watchdog".into())
             .spawn(move || {
-                let first_half = stall / 2;
-                let second_half = stall.saturating_sub(first_half);
                 let mut guard = bg.lock_state();
                 loop {
                     guard = bg.wait_while(guard, |s| matches!(*s, State::Disarmed | State::Released));
-                    let (snapshot, started_turn, wait_dur) = match *guard {
+                    match *guard {
                         State::Stopped => return,
-                        State::Monitoring { turn } => (State::Monitoring { turn }, turn, first_half),
-                        State::Probing { turn } => (State::Probing { turn }, turn, second_half),
                         State::Disarmed | State::Released => continue,
-                    };
-
-                    let current = bg.turns.load(Ordering::Acquire);
-                    if current != started_turn {
-                        let effects = bg.apply_locked(
-                            &mut guard,
-                            Event::WaitElapsed { turn: current, timed_out: false },
-                        );
-                        debug_assert!(effects.is_empty());
-                        continue;
-                    }
-
-                    let (next_guard, wait_res) = bg.wait_timeout_while(guard, wait_dur, |s| *s == snapshot);
-                    guard = next_guard;
-                    if *guard != snapshot {
-                        continue;
-                    }
-
-                    let observed = bg.turns.load(Ordering::Acquire);
-                    let effects = bg.apply_locked(
-                        &mut guard,
-                        Event::WaitElapsed { turn: observed, timed_out: wait_res.timed_out() },
-                    );
-                    let mut wake_loop = false;
-                    for effect in effects {
-                        match effect {
-                            Effect::ProbeLoop => {
-                                wake_loop = true;
+                        State::Monitoring { turn: started_turn } => {
+                            let snapshot = State::Monitoring { turn: started_turn };
+                            let current = bg.turns.load(Ordering::Acquire);
+                            if current != started_turn {
+                                let effects = bg.apply_locked(
+                                    &mut guard,
+                                    Event::InputReadable { turn: current },
+                                );
+                                debug_assert!(effects.is_empty());
+                                continue;
                             }
-                            Effect::ReleaseExclusive => {
-                                // Run under the watchdog mutex so release is strictly ordered
-                                // against `request_keys`, `release_keys`, and surface `Drop`.
-                                release();
-                                wake_loop = true;
+                            bg.input.clear_wake();
+                            drop(guard);
+
+                            let poll = bg.input.wait_readable();
+                            #[cfg(test)]
+                            bg.poll_returns.fetch_add(1, Ordering::Relaxed);
+
+                            guard = bg.lock_state();
+                            if *guard != snapshot {
+                                continue;
                             }
-                            Effect::NotifyWatchdog | Effect::SyncFocusReleased => {}
+                            match poll {
+                                InputPoll::Readable => {
+                                    let observed = bg.turns.load(Ordering::Acquire);
+                                    let effects = bg.apply_locked(
+                                        &mut guard,
+                                        Event::InputReadable { turn: observed },
+                                    );
+                                    debug_assert!(effects.is_empty());
+                                }
+                                InputPoll::Woken => {}
+                                InputPoll::Closed => {
+                                    let _ = bg.apply_locked(&mut guard, Event::Stop);
+                                    return;
+                                }
+                            }
                         }
-                    }
-                    if wake_loop {
-                        // Never invoke the event-loop waker while holding the watchdog mutex.
-                        drop(guard);
-                        wake();
-                        guard = bg.lock_state();
+                        State::Timing { turn: started_turn } => {
+                            let snapshot = State::Timing { turn: started_turn };
+                            let current = bg.turns.load(Ordering::Acquire);
+                            if current != started_turn {
+                                let effects = bg.apply_locked(
+                                    &mut guard,
+                                    Event::WaitElapsed {
+                                        turn: current,
+                                        timed_out: false,
+                                        input_readable: false,
+                                        secure_focus: false,
+                                    },
+                                );
+                                debug_assert!(effects.is_empty());
+                                continue;
+                            }
+
+                            let (next_guard, wait_res) =
+                                bg.wait_timeout_while(guard, stall, |s| *s == snapshot);
+                            guard = next_guard;
+                            if *guard != snapshot {
+                                continue;
+                            }
+
+                            let observed = bg.turns.load(Ordering::Acquire);
+                            let timed_out = wait_res.timed_out();
+                            let (input_readable, secure_focus) = if timed_out && observed == started_turn {
+                                (
+                                    bg.input.is_readable_now(),
+                                    bg.secure_focus.load(Ordering::Acquire),
+                                )
+                            } else {
+                                (false, false)
+                            };
+                            let effects = bg.apply_locked(
+                                &mut guard,
+                                Event::WaitElapsed {
+                                    turn: observed,
+                                    timed_out,
+                                    input_readable,
+                                    secure_focus,
+                                },
+                            );
+                            let mut wake_loop = false;
+                            for effect in effects {
+                                match effect {
+                                    Effect::ReleaseExclusive => {
+                                        // Run under the watchdog mutex so release is strictly ordered
+                                        // against `request_keys`, `release_keys`, and surface `Drop`.
+                                        release();
+                                        wake_loop = true;
+                                    }
+                                    Effect::NotifyWatchdog | Effect::SyncFocusReleased => {}
+                                }
+                            }
+                            if wake_loop {
+                                // Never invoke the event-loop waker while holding the watchdog mutex.
+                                drop(guard);
+                                wake();
+                                guard = bg.lock_state();
+                            }
+                        }
                     }
                 }
             })
@@ -280,7 +512,7 @@ impl KeyWatchdog {
                 .any(|effect| effect == Effect::NotifyWatchdog)
         };
         if notify {
-            self.shared.changed.notify_all();
+            self.shared.notify_watchdog();
         }
     }
 
@@ -296,7 +528,7 @@ impl KeyWatchdog {
                 .any(|effect| effect == Effect::NotifyWatchdog)
         };
         if notify {
-            self.shared.changed.notify_all();
+            self.shared.notify_watchdog();
         }
     }
 
@@ -305,10 +537,22 @@ impl KeyWatchdog {
         self.shared.turns.fetch_add(1, Ordering::Release);
     }
 
+    /// Publishes whether keyboard focus is inside a secure (password) field without locking.
+    pub(crate) fn set_secure_focus(&self, secure: bool) {
+        self.shared.secure_focus.store(secure, Ordering::Release);
+    }
+
     /// Non-destructive check used by tests to wait until a stall release has completed.
     #[cfg(test)]
     pub(crate) fn is_released_pending(&self) -> bool {
         self.shared.released_pending.load(Ordering::Acquire)
+    }
+
+    /// Number of times `InputSource::wait_readable` returned; used by tests to prove zero idle
+    /// wakeups while no input arrives.
+    #[cfg(test)]
+    pub(crate) fn poll_returns(&self) -> usize {
+        self.shared.poll_returns.load(Ordering::Relaxed)
     }
 
     /// Returns `true` once after the watchdog released exclusive keys during a stall, so the
@@ -334,7 +578,7 @@ impl Drop for KeyWatchdog {
             let mut state = self.shared.lock_state();
             drop(self.shared.apply_locked(&mut state, Event::Stop));
         }
-        self.shared.changed.notify_all();
+        self.shared.notify_watchdog();
         if let Some(handle) = self.thread.take()
             && handle.thread().id() != std::thread::current().id()
         {

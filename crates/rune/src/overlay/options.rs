@@ -114,9 +114,10 @@ pub enum KeyPolicy {
     /// interactivity, so the overlay keeps the keys wherever the pointer goes until
     /// `OverlayHandle::release_keys` or a hide. Works on every layer-shell version. While it
     /// holds them no other surface gets keys, so release them as soon as input ends. As a
-    /// safety net, if the overlay's event loop stops turning for about 2 s while holding
-    /// exclusive keys, Rune releases keyboard interactivity back to the compositor and delivers
-    /// a blur once the loop resumes. Other hosts treat it as `OnDemand`.
+    /// safety net (controlled by [`OverlayOptions::release_keys_on_stall`], on by default), if
+    /// unread input waits for about 2 s without an event-loop turn while holding exclusive keys
+    /// and no secure field holds focus, Rune releases keyboard interactivity back to the
+    /// compositor and delivers a blur once the loop resumes. Other hosts treat it as `OnDemand`.
     Exclusive,
 }
 
@@ -150,7 +151,7 @@ impl OverlayInput {
 /// area (with [`OverlayInput::Regions`], a hit region). On macOS that works for a non-key
 /// overlay only while its app is frontmost, unless `rune` is built with the
 /// `macos-background-cursor` feature, which uses private API (an App Store review risk).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct OverlayOptions {
     /// None preserves the spec's edge, margin, alignment and inset.
     pub placement: Option<OverlayPlacement>,
@@ -190,6 +191,31 @@ pub struct OverlayOptions {
     /// Requires a key-taking [`KeyPolicy`]; off by default. `OverlayHandle::set_inhibit_shortcuts`
     /// changes it later.
     pub inhibit_shortcuts: bool,
+    /// Wayland layer-shell with [`KeyPolicy::Exclusive`]: release exclusive keyboard interactivity
+    /// if unread input waits for about 2 s without an event-loop turn (never while a secure field
+    /// holds keyboard focus). On by default (`true`). Set to `false` for prompts that must never
+    /// hand keyboard focus back to another client while shown; when `false`, no watchdog thread is
+    /// spawned.
+    pub release_keys_on_stall: bool,
+}
+
+impl Default for OverlayOptions {
+    fn default() -> Self {
+        Self {
+            placement: None,
+            display: DisplayTarget::default(),
+            follow_pointer: false,
+            level: OverlayLevel::default(),
+            exclude_from_capture: false,
+            keys: KeyPolicy::default(),
+            input: OverlayInput::default(),
+            prewarm: false,
+            xwayland_input: false,
+            inhibit_idle: false,
+            inhibit_shortcuts: false,
+            release_keys_on_stall: true,
+        }
+    }
 }
 
 /// Wayland surface role requested by an overlay (`ConfiguredOverlay::wayland`).
