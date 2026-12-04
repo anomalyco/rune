@@ -398,3 +398,67 @@ fn repeated_unclosed_display_math_with_equals_scans_linearly() {
     assert!(display(&hostile).is_empty());
     assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
 }
+
+#[test]
+fn single_line_trailing_double_dollars_without_opener_stay_prose() {
+    // Regression test for #3508: a single-line paragraph ending in `$$` without an opening `$$`
+    // previously passed `display_at`, misclassifying ASCII prose and panicking on multibyte UTF-8
+    // at `t.start + 2`.
+    for src in [
+        "你好$$",
+        "公式：$$",
+        "—$$",
+        "€$$",
+        "🎉$$",
+        "a🎉$$",
+        "hello$$",
+        "abc$$",
+        "  你好$$  ",
+    ] {
+        assert!(display(src).is_empty(), "{src:?}: {:?}", display(src));
+        assert!(maths(src).is_empty(), "{src:?}: {:?}", maths(src));
+        assert_eq!(para(src).text, src.trim(), "{src:?}");
+    }
+    // Escaped opening dollar stays literal text, not display math.
+    assert!(display(r"\$x$$").is_empty());
+    assert_eq!(para(r"\$x$$").text, "$x$$");
+    // Same inside containers (quotes and list items).
+    assert!(display("> 你好$$\n").is_empty());
+    assert!(display("- 你好$$\n").is_empty());
+    // Valid single-line display math (ASCII and multibyte UTF-8) still works.
+    assert_eq!(display("$$x^2$$"), vec![("x^2".to_owned(), Some("math".to_owned()))]);
+    assert_eq!(display("$$φ + ∫$$"), vec![("φ + ∫".to_owned(), Some("math".to_owned()))]);
+    assert_eq!(display("  $$x^2$$  "), vec![("x^2".to_owned(), Some("math".to_owned()))]);
+    assert_eq!(display("> $$x^2$$\n"), vec![("x^2".to_owned(), Some("math".to_owned()))]);
+    // Delimiter helpers respect `end` bounds and verify their own opening delimiter.
+    assert_eq!(display_at("你好$$".as_bytes(), 0, "你好$$".len()), None);
+    assert_eq!(display_at(b"$$x$$", 0, 4), None);
+    assert_eq!(display_at(b"$$x$$", 0, 2), None);
+    assert_eq!(paren_at(b"\\(a\\)", 0, 4), Err(4));
+    assert_eq!(inline_at(b"$a$", 0, 2), None);
+}
+
+#[test]
+fn streaming_unicode_prefixes_around_display_math_never_panic() {
+    for full in [
+        "公式：$$x^2 + y^2$$",
+        "你好$$\nφ_2(x)\n=\n∫ ∂P/∂y\n$$\n",
+        "$$φ + ∫$$\n",
+        "> 中文：$$a + b$$\n",
+    ] {
+        for (i, _) in full.char_indices().skip(1) {
+            let prefix = &full[..i];
+            let _ = parse_doc(prefix, true);
+            let _ = crate::markdown::stream::parse_streaming(prefix, true);
+            let _ = crate::markdown::cache::stream_cached(prefix);
+        }
+        let _ = crate::markdown::stream::parse_streaming(full, true);
+        let _ = crate::markdown::cache::stream_cached(full);
+    }
+    assert_eq!(
+        display("公式：$$x^2 + y^2$$"),
+        Vec::<(String, Option<String>)>::new()
+    );
+    assert_eq!(maths("公式：$$x^2 + y^2$$"), ["$$x^2 + y^2$$"]);
+    assert_eq!(para("公式：$$x^2 + y^2$$").text, "公式：$$x^2 + y^2$$");
+}
