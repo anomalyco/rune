@@ -280,10 +280,10 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         current_block_key: _, code_frame: _, trailing_last_line: _, flow: _,
     } = r;
     let Markdown {
-        src: _, style: _, block_keys: _, highlights, autolink: _, reveal, streaming,
+        src: _, style: _, block_keys: _, highlights, dialect, reveal, streaming,
         on_link, on_link_secondary, on_link_hover, link_menu, link_look: _, link_help: _,
         on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, selectable, copy_source: _,
-        scroll_wide, wrap_code: _, wrap_anywhere, hard_breaks, tentative: _, highlighter: _,
+        scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
         #[cfg(feature = "mermaid")]
         diagram_frame: _,
         #[cfg(feature = "mermaid")]
@@ -293,7 +293,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         trailing_last_line: _, justify, reveal_lines,
     } = *cfg;
     let mut h = PairHasher::new();
-    (s, highlights, reveal.to_bits(), [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *hard_breaks, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image,
+    (s, highlights, reveal.to_bits(), [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, dialect.hard_breaks, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image,
         on_link.as_ref().map(|w| w.1), on_link_secondary.as_ref().map(|w| w.1), on_link_hover.as_ref().map(|w| w.1)).hash(&mut h);
     h.finish128()
 }

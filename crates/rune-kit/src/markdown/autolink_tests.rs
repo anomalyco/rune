@@ -312,39 +312,42 @@ fn cached_doc_and_stream_match_uncached_across_all_option_combinations() {
         "tail *open https://tail.example",
     );
 
-    let combos = [(true, false), (true, true), (false, false), (false, true)];
+    let combos: Vec<Dialect> = [true, false]
+        .into_iter()
+        .flat_map(|autolink| [false, true].into_iter().map(move |hard_breaks| Dialect { autolink, hard_breaks, html_as_text: false }))
+        .collect();
 
     // Prefix-by-prefix streaming and settled parses, alternating option combinations on the same text.
     for end in (1..=doc.len()).filter(|&i| doc.is_char_boundary(i)) {
         let src = &doc[..end];
-        for (autolink, hard_breaks) in combos {
-            let ((s_blocks, s_sources, s_tasks, s_starts, s_maps), _) = stream_cached_with_meta(src, autolink, hard_breaks);
-            let (ws_blocks, ws_sources, ws_tasks, _, ws_starts, ws_maps) = parse_streaming_with(src, autolink, hard_breaks);
-            assert_eq!(*s_blocks, ws_blocks, "stream blocks mismatch ({autolink}, {hard_breaks}) for {src:?}");
+        for &dialect in &combos {
+            let ((s_blocks, s_sources, s_tasks, s_starts, s_maps), _) = stream_cached_with_meta(src, dialect);
+            let (ws_blocks, ws_sources, ws_tasks, _, ws_starts, ws_maps) = parse_streaming_with(src, dialect);
+            assert_eq!(*s_blocks, ws_blocks, "stream blocks mismatch ({dialect:?}) for {src:?}");
             assert_eq!(
                 (&*s_sources, &*s_tasks, &*s_starts, &*s_maps),
                 (&ws_sources[..], &ws_tasks[..], &ws_starts[..], &ws_maps[..]),
-                "stream metadata/maps mismatch ({autolink}, {hard_breaks}) for {src:?}"
+                "stream metadata/maps mismatch ({dialect:?}) for {src:?}"
             );
 
-            let ((d_blocks, d_sources, d_tasks, d_starts, d_maps), _) = doc_cached_with_meta(src, autolink, hard_breaks);
-            let (wd_blocks, wd_sources, wd_tasks, _, wd_starts, wd_maps) = parse_doc_with(src, autolink, hard_breaks);
-            assert_eq!(*d_blocks, wd_blocks, "doc blocks mismatch ({autolink}, {hard_breaks}) for {src:?}");
+            let ((d_blocks, d_sources, d_tasks, d_starts, d_maps), _) = doc_cached_with_meta(src, dialect);
+            let (wd_blocks, wd_sources, wd_tasks, _, wd_starts, wd_maps) = parse_doc_with(src, dialect);
+            assert_eq!(*d_blocks, wd_blocks, "doc blocks mismatch ({dialect:?}) for {src:?}");
             assert_eq!(
                 (&*d_sources, &*d_tasks, &*d_starts, &*d_maps),
                 (&wd_sources[..], &wd_tasks[..], &wd_starts[..], &wd_maps[..]),
-                "doc metadata/maps mismatch ({autolink}, {hard_breaks}) for {src:?}"
+                "doc metadata/maps mismatch ({dialect:?}) for {src:?}"
             );
         }
     }
 
     // Bare URLs stay plain when autolink is off, while explicit links and angle-bracket links still work.
     for hard_breaks in [false, true] {
-        let ((blocks_off, ..), _) = doc_cached_with_meta(doc, false, hard_breaks);
+        let ((blocks_off, ..), _) = doc_cached_with_meta(doc, Dialect { autolink: false, hard_breaks, html_as_text: false });
         let Block::Para(p0) = &blocks_off[0] else { panic!("{blocks_off:?}") };
         let urls: Vec<&str> = p0.links.iter().map(|(_, _, u)| u.as_str()).collect();
         assert_eq!(urls, ["https://explicit.example", "https://angle.example"]);
-        let ((blocks_on, ..), _) = doc_cached_with_meta(doc, true, hard_breaks);
+        let ((blocks_on, ..), _) = doc_cached_with_meta(doc, Dialect { autolink: true, hard_breaks, html_as_text: false });
         let Block::Para(p0_on) = &blocks_on[0] else { panic!("{blocks_on:?}") };
         let urls_on: Vec<&str> = p0_on.links.iter().map(|(_, _, u)| u.as_str()).collect();
         assert_eq!(urls_on, ["https://bare.example", "https://explicit.example", "https://angle.example"]);
@@ -352,13 +355,13 @@ fn cached_doc_and_stream_match_uncached_across_all_option_combinations() {
 
     // Both CACHE and STREAMS keep all four option keys distinct and separate from each other.
     CACHE.with_borrow(|c| {
-        for (autolink, hard_breaks) in combos {
-            assert!(c.peek(doc, autolink, hard_breaks).is_some(), "CACHE missing ({autolink}, {hard_breaks})");
+        for &dialect in &combos {
+            assert!(c.peek(doc, dialect).is_some(), "CACHE missing ({dialect:?})");
         }
     });
     STREAMS.with_borrow(|c| {
-        for (autolink, hard_breaks) in combos {
-            assert!(c.peek(doc, autolink, hard_breaks).is_some(), "STREAMS missing ({autolink}, {hard_breaks})");
+        for &dialect in &combos {
+            assert!(c.peek(doc, dialect).is_some(), "STREAMS missing ({dialect:?})");
         }
     });
 
@@ -438,13 +441,14 @@ fn autolink_false_late_reference_definition_falls_back_to_full_parse() {
     let prefix = "See [guide] and https://plain-ref.example.\n\nMiddle paragraph.\n\nTail paragraph.";
     let full = format!("{prefix}\n\n[guide]: https://resolved.example");
 
+    let no_auto = Dialect { autolink: false, ..Dialect::default() };
     // Streaming: appending a reference definition must fall back to a whole parse and resolve [guide].
-    let _ = stream_cached_with_meta(prefix, false, false);
+    let _ = stream_cached_with_meta(prefix, no_auto);
     let p0 = PARSES.get();
-    let ((s_blocks, s_sources, s_tasks, s_starts, s_maps), _) = stream_cached_with_meta(&full, false, false);
+    let ((s_blocks, s_sources, s_tasks, s_starts, s_maps), _) = stream_cached_with_meta(&full, no_auto);
     let p1 = PARSES.get();
     assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (1, 0), "late reference definition triggers whole parse in STREAMS");
-    let (ws_blocks, ws_sources, ws_tasks, _, ws_starts, ws_maps) = parse_streaming_with(&full, false, false);
+    let (ws_blocks, ws_sources, ws_tasks, _, ws_starts, ws_maps) = parse_streaming_with(&full, no_auto);
     assert_eq!(*s_blocks, ws_blocks);
     assert_eq!((&*s_sources, &*s_tasks, &*s_starts, &*s_maps), (&ws_sources[..], &ws_tasks[..], &ws_starts[..], &ws_maps[..]));
     let Block::Para(p) = &s_blocks[0] else { panic!("{s_blocks:?}") };
@@ -455,12 +459,12 @@ fn autolink_false_late_reference_definition_falls_back_to_full_parse() {
     );
 
     // Settled: same fallback and resolution in CACHE.
-    let _ = doc_cached_with_meta(prefix, false, false);
+    let _ = doc_cached_with_meta(prefix, no_auto);
     let p0 = PARSES.get();
-    let ((d_blocks, d_sources, d_tasks, d_starts, d_maps), _) = doc_cached_with_meta(&full, false, false);
+    let ((d_blocks, d_sources, d_tasks, d_starts, d_maps), _) = doc_cached_with_meta(&full, no_auto);
     let p1 = PARSES.get();
     assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (1, 0), "late reference definition triggers whole parse in CACHE");
-    let (wd_blocks, wd_sources, wd_tasks, _, wd_starts, wd_maps) = parse_doc_with(&full, false, false);
+    let (wd_blocks, wd_sources, wd_tasks, _, wd_starts, wd_maps) = parse_doc_with(&full, no_auto);
     assert_eq!(*d_blocks, wd_blocks);
     assert_eq!((&*d_sources, &*d_tasks, &*d_starts, &*d_maps), (&wd_sources[..], &wd_tasks[..], &wd_starts[..], &wd_maps[..]));
 }
