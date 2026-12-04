@@ -270,28 +270,32 @@ impl DxgiPresentTracker {
         &mut self,
         surface: &wgpu::Surface<'_>,
         reports: &mut crate::frame::presented::FramePresentReports,
+        after: &crate::frame::after_presented::AfterPresentedTracker,
         now: Instant,
         refresh_hz: Option<f64>,
-    ) {
-        if !reports.has_pending() {
+        after_out: &mut Vec<(u64, Option<Instant>)>,
+    ) -> bool {
+        after_out.clear();
+        if !reports.has_pending() && !after.has_pending_drawable() {
             if matches!(self.state, State::Waiting { .. }) {
                 self.state = State::Idle;
             }
-            return;
+            return false;
         }
         if matches!(self.state, State::Unsupported) {
             reports.drop_pending();
-            return;
+            return true;
         }
         // SAFETY: borrows the live DX12 swap chain only for the duration of `GetFrameStatistics`.
         let Some(swap_chain) =
             (unsafe { surface.as_hal::<wgpu::hal::api::Dx12>().and_then(|h| h.swap_chain()) })
         else {
-            return;
+            return false;
         };
         let mut pending = std::mem::take(&mut self.pending_scratch);
         let mut completions = std::mem::take(&mut self.completions_scratch);
         reports.waiting_drawables(&mut pending);
+        after.extend_waiting_drawables(&mut pending);
         completions.clear();
         let action = self.poll_with(
             &SwapChainSeam(&swap_chain),
@@ -300,17 +304,21 @@ impl DxgiPresentTracker {
             &pending,
             &mut completions,
         );
+        let mut stopped = false;
         match action {
             PollAction::Completed => {
+                after_out.extend(completions.iter().copied());
                 reports.apply_completions(completions.drain(..));
             }
             PollAction::StopWaiting => {
                 reports.drop_pending();
+                stopped = true;
             }
             PollAction::KeepWaiting => {}
         }
         self.pending_scratch = pending;
         self.completions_scratch = completions;
+        stopped
     }
 
     /// Testable core of [`Self::poll_surface`].

@@ -1,0 +1,404 @@
+//! One-shot presentation callbacks: [`Tx::after_presented`] and
+//! [`OverlayHandle::after_presented`](crate::OverlayHandle::after_presented).
+//!
+//! Callers queue a closure on [`Tx`] (stored cold so `size_of::<Tx>()` does not grow) or on an
+//! [`OverlayHandle`](crate::OverlayHandle). Ordinary frames pay nothing: no Wayland
+//! `wp_presentation_feedback` object is requested, and identical-frame skipping remains active.
+//! Only a frame with at least one queued callback bypasses identical-frame skip and arms platform
+//! presentation feedback:
+//!
+//! - Wayland: `wp_presentation_feedback.presented` (`Presented(Some(at))`) or `discarded`
+//!   (`Discarded`), falling back to `wl_surface.frame` done (`Presented(None)`) on layer-shell
+//!   surfaces when the compositor does not advertise `wp_presentation`.
+//! - macOS / Windows windows: existing Metal / DXGI presentation feedback when active, else the
+//!   event-loop turn after present (`Presented(None)`).
+//! - Other hosts (X11, non-Wayland overlays, CPU renderers, web, headless): next turn after
+//!   present (`Presented(None)`).
+//!
+//! Hiding, closing, or losing the surface or GPU device while a frame is waiting reports
+//! [`PresentedOutcome::Discarded`]. Callbacks queued on an already-hidden overlay wait for its
+//! next `show()`.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::fmt;
+use std::rc::Rc;
+
+use crate::Tx;
+use crate::time::Instant;
+
+/// Maximum in-flight presentation-callback batches tracked per surface, matching
+/// [`crate::frame::presented::MAX_PENDING`].
+pub(crate) const MAX_PENDING: usize = 64;
+
+/// Whether a frame registered with [`Tx::after_presented`] or
+/// [`OverlayHandle::after_presented`](crate::OverlayHandle::after_presented) reached the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentedOutcome {
+    /// The frame was presented by the display system.
+    ///
+    /// Carries the actual scanout [`Instant`] when the platform provides one (Wayland
+    /// `wp_presentation_feedback.presented`, macOS Metal drawable presentation timestamp, or
+    /// Windows DXGI frame statistics), or `None` when presentation was confirmed without a
+    /// scanout clock (Wayland `wl_surface.frame` fallback, X11, CPU renderers, web, or headless).
+    Presented(Option<Instant>),
+    /// The frame was discarded by the compositor (`wp_presentation_feedback.discarded`), or the
+    /// overlay or window hid, closed, or lost its surface or GPU device before the frame could
+    /// present.
+    Discarded,
+}
+
+impl PresentedOutcome {
+    /// True when the frame was presented (with or without a scanout timestamp).
+    #[inline]
+    pub fn is_presented(self) -> bool {
+        matches!(self, Self::Presented(_))
+    }
+
+    /// True when the frame was discarded or its surface hid, closed, or failed before presenting.
+    #[inline]
+    pub fn is_discarded(self) -> bool {
+        matches!(self, Self::Discarded)
+    }
+
+    /// The actual display scanout timestamp, when the platform reported one.
+    #[inline]
+    pub fn presented_at(self) -> Option<Instant> {
+        match self {
+            Self::Presented(at) => at,
+            Self::Discarded => None,
+        }
+    }
+}
+
+/// Type-erased one-shot callback run on the UI thread when a frame's presentation resolves.
+pub(crate) type AfterPresentedFn =
+    Box<dyn FnOnce(crate::states::States<'_>, PresentedOutcome, &mut Tx)>;
+
+/// A queued [`Tx::after_presented`] request. `Tx` is `Clone`; clones share the callback slot and
+/// the runtime takes it once when latching.
+#[derive(Clone)]
+pub(crate) struct AfterPresentedRequest {
+    callback: Rc<Cell<Option<AfterPresentedFn>>>,
+}
+
+impl AfterPresentedRequest {
+    pub(crate) fn new(callback: AfterPresentedFn) -> Self {
+        Self { callback: Rc::new(Cell::new(Some(callback))) }
+    }
+
+    pub(crate) fn take(&self) -> Option<AfterPresentedFn> {
+        self.callback.take()
+    }
+}
+
+impl fmt::Debug for AfterPresentedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AfterPresentedRequest").finish_non_exhaustive()
+    }
+}
+
+impl Tx {
+    /// Runs `on_presented` once on the UI thread after the next frame drawn by this window or
+    /// overlay has been shown by the display system.
+    ///
+    /// On Wayland, uses `wp_presentation_feedback` when the compositor offers it (reporting
+    /// [`PresentedOutcome::Presented(Some(at))`](PresentedOutcome::Presented) or
+    /// [`PresentedOutcome::Discarded`]) and falls back to `wl_surface.frame` done on layer-shell
+    /// surfaces (`Presented(None)`). Off Wayland, uses existing Metal or DXGI presentation
+    /// feedback when active and the event-loop turn after present (`Presented(None)`) otherwise.
+    ///
+    /// Frames with no queued callback pay zero cost (no feedback object is requested and
+    /// identical-frame skipping stays active). A frame with a queued callback bypasses
+    /// identical-frame skipping so `on_presented` always observes a real present.
+    ///
+    /// If the overlay or window hides, closes, or loses its surface or GPU device while waiting
+    /// for the frame to present, `on_presented` receives [`PresentedOutcome::Discarded`]. Queued
+    /// on an already-hidden overlay, it waits for the next `show()`.
+    ///
+    /// ```
+    /// # use rune::{PresentedOutcome, Tx};
+    /// # struct App { last: Option<PresentedOutcome> }
+    /// # fn _notify(tx: &mut Tx) {
+    /// tx.after_presented(|s: &mut App, outcome, _| {
+    ///     s.last = Some(outcome);
+    /// });
+    /// # }
+    /// ```
+    pub fn after_presented<S: 'static>(
+        &mut self,
+        on_presented: impl FnOnce(&mut S, PresentedOutcome, &mut Tx) + 'static,
+    ) {
+        let f: AfterPresentedFn = Box::new(move |states, outcome, tx| {
+            if let Some(s) = states.cast::<S>() {
+                on_presented(s, outcome, tx);
+            }
+        });
+        self.cold_mut().after_presented.push(AfterPresentedRequest::new(f));
+    }
+}
+
+/// Per-runtime queue of pending and in-flight `after_presented` callbacks owned by `HostState`.
+#[derive(Default)]
+pub(crate) struct AfterPresentedQueue {
+    next_id: u64,
+    pending: Vec<u64>,
+    callbacks: Vec<(u64, AfterPresentedFn)>,
+}
+
+impl AfterPresentedQueue {
+    pub(crate) fn enqueue(&mut self, request: AfterPresentedRequest) {
+        let Some(f) = request.take() else { return };
+        self.enqueue_fn(f);
+    }
+
+    pub(crate) fn enqueue_fn(&mut self, f: AfterPresentedFn) {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.pending.push(id);
+        self.callbacks.push((id, f));
+    }
+
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Claims all pending callback IDs for the frame about to be presented.
+    pub(crate) fn take_pending(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn take_callback(&mut self, id: u64) -> Option<AfterPresentedFn> {
+        let pos = self.callbacks.iter().position(|(cb_id, _)| *cb_id == id)?;
+        Some(self.callbacks.remove(pos).1)
+    }
+
+    /// Drains all unpresented pending entries and returns the IDs of every still-unanswered
+    /// callback (pending and in-flight) so teardown answers every one once.
+    pub(crate) fn take_all_unanswered_ids(&mut self) -> Vec<u64> {
+        self.pending.clear();
+        self.callbacks.iter().map(|(id, _)| *id).collect()
+    }
+
+    pub(crate) fn len_callbacks(&self) -> usize {
+        self.callbacks.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+        self.callbacks.clear();
+    }
+}
+
+/// How one committed frame's `after_presented` callbacks wait for presentation confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum WaitKind {
+    /// Waiting for Wayland `wp_presentation_feedback` sequence `seq`.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    WaylandPresentation(u64),
+    /// Waiting for Wayland layer-shell `wl_surface.frame` callback `id` (`Presented(None)`).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    WaylandFrame(u64),
+    /// Waiting for a platform drawable sequence (macOS Metal or Windows DXGI).
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
+    Drawable(u64),
+    /// Waiting for the next event-loop turn after `present` returned (`Presented(None)`).
+    NextTurn { ready: bool },
+}
+
+/// Chooses the Wayland presentation wait strategy for one committed frame: `wp_presentation`
+/// when available, otherwise `wl_surface.frame`, or `None` (discard immediately) when neither
+/// could be requested.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn wayland_layer_wait(wp_seq: Option<u64>, wl_frame_id: Option<u64>) -> Option<WaitKind> {
+    if let Some(seq) = wp_seq {
+        Some(WaitKind::WaylandPresentation(seq))
+    } else {
+        wl_frame_id.map(WaitKind::WaylandFrame)
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct InFlight {
+    wait: WaitKind,
+    ids: Vec<u64>,
+}
+
+/// Host-owned tracker mapping committed frames to their pending `after_presented` callback IDs.
+///
+/// Empty by default with zero heap allocation when no callbacks are registered.
+#[derive(Default)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct AfterPresentedTracker {
+    in_flight: VecDeque<InFlight>,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl AfterPresentedTracker {
+    /// Records `ids` as waiting on `wait`. If the queue exceeds [`MAX_PENDING`], evicts the oldest
+    /// batch and returns its IDs so the caller can report [`PresentedOutcome::Discarded`].
+    pub(crate) fn push(&mut self, wait: WaitKind, ids: Vec<u64>) -> Vec<u64> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let evicted = if self.in_flight.len() >= MAX_PENDING {
+            self.in_flight.pop_front().map_or_else(Vec::new, |old| old.ids)
+        } else {
+            Vec::new()
+        };
+        self.in_flight.push_back(InFlight { wait, ids });
+        evicted
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn has_pending_wayland_presentation(&self) -> bool {
+        self.in_flight.iter().any(|entry| matches!(entry.wait, WaitKind::WaylandPresentation(_)))
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_drawable(&self) -> bool {
+        self.in_flight.iter().any(|entry| matches!(entry.wait, WaitKind::Drawable(_)))
+    }
+
+    /// Marks every in-flight `NextTurn` entry ready to deliver once a new event-loop turn begins.
+    pub(crate) fn on_new_turn(&mut self) {
+        for entry in &mut self.in_flight {
+            if let WaitKind::NextTurn { ready } = &mut entry.wait {
+                *ready = true;
+            }
+        }
+    }
+
+    /// Drains all `NextTurn { ready: true }` entries as `Presented(None)`.
+    pub(crate) fn take_ready_next_turn(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
+        let mut i = 0;
+        while i < self.in_flight.len() {
+            if matches!(self.in_flight[i].wait, WaitKind::NextTurn { ready: true }) {
+                if let Some(entry) = self.in_flight.remove(i) {
+                    out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Completes any batch waiting on Wayland `wp_presentation_feedback` sequence `seq`.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn complete_wayland_presentation(
+        &mut self,
+        seq: u64,
+        outcome: PresentedOutcome,
+        out: &mut Vec<(u64, PresentedOutcome)>,
+    ) {
+        let mut i = 0;
+        while i < self.in_flight.len() {
+            if self.in_flight[i].wait == WaitKind::WaylandPresentation(seq) {
+                if let Some(entry) = self.in_flight.remove(i) {
+                    out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Completes any batch waiting on Wayland layer-shell `wl_surface.frame` callback `frame_id`
+    /// with `Presented(None)`.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn complete_wayland_frame(
+        &mut self,
+        frame_id: u64,
+        out: &mut Vec<(u64, PresentedOutcome)>,
+    ) {
+        let mut i = 0;
+        while i < self.in_flight.len() {
+            if self.in_flight[i].wait == WaitKind::WaylandFrame(frame_id) {
+                if let Some(entry) = self.in_flight.remove(i) {
+                    out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Completes any batch waiting on platform drawable sequence `drawable_seq`.
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub(crate) fn complete_drawable(
+        &mut self,
+        drawable_seq: u64,
+        outcome: PresentedOutcome,
+        out: &mut Vec<(u64, PresentedOutcome)>,
+    ) {
+        let mut i = 0;
+        while i < self.in_flight.len() {
+            if self.in_flight[i].wait == WaitKind::Drawable(drawable_seq) {
+                if let Some(entry) = self.in_flight.remove(i) {
+                    out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Appends every currently waiting `Drawable(seq)` sequence number to `out` (deduplicated).
+    #[cfg(any(test, target_os = "windows"))]
+    pub(crate) fn extend_waiting_drawables(&self, out: &mut Vec<u64>) {
+        for entry in &self.in_flight {
+            if let WaitKind::Drawable(seq) = entry.wait
+                && !out.contains(&seq)
+            {
+                out.push(seq);
+            }
+        }
+    }
+
+    /// Resolves any remaining `Drawable` entries as `Presented(None)` when a platform tracker
+    /// reports unsupported statistics or stops waiting after a frame was already submitted.
+    #[cfg(any(test, target_os = "windows"))]
+    pub(crate) fn resolve_drawables_without_clock(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
+        let mut i = 0;
+        while i < self.in_flight.len() {
+            if matches!(self.in_flight[i].wait, WaitKind::Drawable(_)) {
+                if let Some(entry) = self.in_flight.remove(i) {
+                    out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Drains every in-flight batch with [`PresentedOutcome::Discarded`] (for hide, close,
+    /// surface loss, or GPU device loss).
+    pub(crate) fn discard_all(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
+        for entry in self.in_flight.drain(..) {
+            out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Discarded)));
+        }
+    }
+
+    /// Clears in-flight tracking without emitting completions (used when teardown cancels all
+    /// callbacks directly through [`AfterPresentedQueue::take_all_unanswered_ids`]).
+    pub(crate) fn clear(&mut self) {
+        self.in_flight.clear();
+    }
+}
+
+#[cfg(test)]
+#[path = "after_presented_tests.rs"]
+mod tests;

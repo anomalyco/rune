@@ -427,6 +427,7 @@ impl Host {
             wayland_present: (self.wayland && self.frame_presented.wanted())
                 .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
                 .flatten(),
+            wayland_present_probed: self.frame_presented.wanted(),
             wayland_transient,
             #[cfg(x11)]
             x11_drag_window: (!self.wayland)

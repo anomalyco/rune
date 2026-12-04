@@ -91,6 +91,7 @@ pub(crate) struct TxCold {
     pub(crate) clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) primary_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) frame_captures: Vec<crate::frame::capture::CaptureRequest>,
+    pub(crate) after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
     pub(crate) pick_reads: Vec<PickRead>,
     /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
     pub(crate) subtree_captures: Vec<SubtreeCaptureRequest>,
@@ -239,6 +240,7 @@ impl TxCold {
         self.clipboard_format_reads.extend(one.clipboard_format_reads);
         self.primary_format_reads.extend(one.primary_format_reads);
         self.frame_captures.extend(one.frame_captures);
+        self.after_presented.extend(one.after_presented);
         if let Some(one) = one.trace {
             let trace = self.trace.get_or_insert_with(Default::default);
             trace.events.extend(one.events);

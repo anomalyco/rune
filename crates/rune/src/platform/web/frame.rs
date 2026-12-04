@@ -221,6 +221,7 @@ impl FrameHost for WebFrameHost<'_> {
                     && !side.renderer.checking_gpu()
                     && !self.r.app.compositor_draws_own()
                     && !self.r.app.rt().has_pending_frame_captures()
+                    && !self.r.app.rt().has_pending_after_presented()
                     && side.renderer.srgb_blend() == self.r.app.rt().srgb_blend()
             }
             _ => false,
@@ -677,7 +678,11 @@ impl FrameHost for WebFrameHost<'_> {
                 comp_animating,
             )
         };
-        if wants_frame || self.r.app.rt().has_pending_frame_captures() || self.retry_handover || self.handover_completed || self.r.full_redraw {
+        if self.drawn {
+            let rt = self.r.app.rt_mut();
+            for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
+        }
+        if wants_frame || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented() || self.r.app.rt().has_pending_input() || self.retry_handover || self.handover_completed || self.r.full_redraw {
             self.window.request_redraw();
         }
         self.try_gpu_came = (self.r.presented || self.r.cpu_blocked_on_gpu) && !handing;

@@ -51,6 +51,10 @@ pub(super) trait OverlayApp {
     fn drop_after_hidden(&mut self);
     /// Closes the `after_hidden` queue and drops all pending callbacks unrun.
     fn close_after_hidden(&mut self);
+    /// Moves newly queued `OverlayHandle::after_presented` callbacks into `rt`.
+    fn take_after_presented(&mut self) -> bool;
+    /// Closes the `after_presented` queue and moves any queued callbacks into `rt`.
+    fn close_after_presented(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn compositor_animating(&self) -> bool;
@@ -160,6 +164,61 @@ impl<T: 'static> Drop for AfterHiddenSlot<T> {
     }
 }
 
+/// Moves `OverlayHandle::after_presented` callbacks from `Shared<T>` into `RuntimeCore` and
+/// closes the shared queue on drop.
+pub(super) struct AfterPresentedSlot<T: 'static> {
+    shared: Arc<Shared<T>>,
+}
+
+impl<T: 'static> AfterPresentedSlot<T> {
+    pub(super) fn new(shared: Arc<Shared<T>>) -> Self {
+        Self { shared }
+    }
+
+    fn enqueue_all(rt: &mut RuntimeCore, callbacks: Vec<super::requests::AfterPresented<T>>) -> bool {
+        let any = !callbacks.is_empty();
+        for f in callbacks {
+            rt.enqueue_after_presented_fn(Box::new(move |states, outcome, tx| {
+                if let Some(s) = states.cast::<T>() {
+                    f(s, outcome, tx);
+                }
+            }));
+        }
+        any
+    }
+
+    pub(super) fn take_into(&mut self, rt: &mut RuntimeCore) -> bool {
+        let newly = self
+            .shared
+            .after_presented
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Self::enqueue_all(rt, newly)
+    }
+
+    pub(super) fn close_into(&mut self, rt: &mut RuntimeCore) -> bool {
+        let queued = self
+            .shared
+            .after_presented
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close();
+        Self::enqueue_all(rt, queued)
+    }
+}
+
+impl<T: 'static> Drop for AfterPresentedSlot<T> {
+    fn drop(&mut self) {
+        let queued = self
+            .shared
+            .after_presented
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close();
+        drop(queued);
+    }
+}
 /// The only per-state-type structure owned by a live overlay host.
 pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) rt: Runtime<T>,
@@ -169,6 +228,7 @@ pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
+    pub(super) after_presented_slot: AfterPresentedSlot<T>,
 }
 
 impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
@@ -244,6 +304,10 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
     fn drop_after_hidden(&mut self) { self.after_hidden_slot.drop_all(); }
 
     fn close_after_hidden(&mut self) { self.after_hidden_slot.close(); }
+
+    fn take_after_presented(&mut self) -> bool { self.after_presented_slot.take_into(self.rt.core_mut()) }
+
+    fn close_after_presented(&mut self) -> bool { self.after_presented_slot.close_into(self.rt.core_mut()) }
 
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
 
@@ -447,7 +511,8 @@ fn build_parts<T: 'static>(
     core.outside_namespace = outside_namespace;
     core.wayland_surface = wayland_surface;
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
-    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot };
+    let after_presented_slot = AfterPresentedSlot::new(shared.clone());
+    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot };
     (core, typed, inherited)
 }
 
@@ -533,6 +598,7 @@ pub(super) struct Overlay<T: 'static> {
     pub(super) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
+    pub(super) after_presented_slot: AfterPresentedSlot<T>,
 }
 
 #[cfg(test)]
@@ -555,6 +621,7 @@ struct BorrowOverlayApp<'a, T: 'static> {
     on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     shared: &'a Arc<Shared<T>>,
     after_hidden_slot: &'a mut AfterHiddenSlot<T>,
+    after_presented_slot: &'a mut AfterPresentedSlot<T>,
 }
 
 #[cfg(test)]
@@ -617,6 +684,8 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
     fn run_after_hidden(&mut self) -> bool { self.after_hidden_slot.run(self.rt) }
     fn drop_after_hidden(&mut self) { self.after_hidden_slot.drop_all(); }
     fn close_after_hidden(&mut self) { self.after_hidden_slot.close(); }
+    fn take_after_presented(&mut self) -> bool { self.after_presented_slot.take_into(self.rt.core_mut()) }
+    fn close_after_presented(&mut self) -> bool { self.after_presented_slot.close_into(self.rt.core_mut()) }
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
     fn compositor_features(&self) -> wgpu::Features {
         self.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
@@ -648,6 +717,7 @@ macro_rules! with_app {
             on_outside_press: $self.on_outside_press,
             shared: &$self.shared,
             after_hidden_slot: &mut $self.after_hidden_slot,
+            after_presented_slot: &mut $self.after_presented_slot,
         };
         $body
     }};
@@ -659,8 +729,8 @@ impl<T: 'static> Overlay<T> {
         let defaults = OverlayDefaults::from_spec(app, AppOverlayDefaults::default(), None, crate::PrewarmEffects::NONE, None);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let (core, typed, _) = build_parts(configured.into(), state, &defaults, shared);
-        let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot } = typed;
-        (Overlay { core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot }, handle)
+        let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot } = typed;
+        (Overlay { core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot }, handle)
     }
 
     pub(super) fn deliver_outside_press(&mut self, button: crate::PointerButton) {
@@ -715,6 +785,22 @@ impl<T: 'static> Overlay<T> {
     pub(super) fn poll_after_hidden(&mut self) { with_app!(self, |core, app| core.poll_after_hidden(&mut app)) }
     pub(super) fn cancel_after_hidden(&mut self) { with_app!(self, |core, app| core.cancel_after_hidden(&mut app)) }
     pub(super) fn close_after_hidden(&mut self) { with_app!(self, |core, app| core.close_after_hidden(&mut app)) }
+    pub(super) fn sync_after_presented(&mut self) {
+        with_app!(self, |core, app| {
+            if app.take_after_presented() && core.presence.drawing() {
+                core.dirty = true;
+                core.release_frame_hold();
+            }
+        })
+    }
+    pub(super) fn record_overlay_presented(&mut self, ids: Vec<u64>, wait: Option<crate::frame::after_presented::WaitKind>) {
+        with_app!(self, |core, app| core.record_overlay_presented(&mut app, ids, wait))
+    }
+    pub(super) fn after_presented_new_turn(&mut self) { self.core.after_presented_new_turn(); }
+    pub(super) fn poll_after_presented(&mut self) { with_app!(self, |core, app| core.poll_after_presented(&mut app)) }
+    pub(super) fn on_layer_frames_done(&mut self, done_ids: &[u64]) { with_app!(self, |core, app| core.on_layer_frames_done(&mut app, done_ids)) }
+    pub(super) fn close_after_presented(&mut self) { with_app!(self, |core, app| core.close_after_presented(&mut app)) }
+    pub(super) fn close_host(&mut self) { with_app!(self, |core, app| core.close_host(&mut app)) }
     pub(super) fn accent_changed(&mut self, accent: crate::SystemAccent) { self.core.accent_changed(self.rt.core_mut(), accent) }
     pub(super) fn scroll_bars_changed(&mut self, bars: crate::platform::scroll_bars::SystemScrollBars) { self.core.scroll_bars_changed(self.rt.core_mut(), bars) }
     pub(super) fn theme_changed(&mut self, dark: bool) { self.core.theme_changed(self.rt.core_mut(), dark) }

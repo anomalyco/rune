@@ -88,6 +88,12 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             }
             return Gate::Skip;
         }
+        if !changes.frame_done.is_empty() {
+            overlay.core.on_layer_frames_done(overlay.app, &changes.frame_done);
+            if overlay.core.surface.live().is_none() || !overlay.core.presence.drawing() {
+                return Gate::Skip;
+            }
+        }
         for input in changes.input {
             if overlay.core.surface.live().is_none() { break; }
             overlay.core.surface_input(overlay.app, input);
@@ -140,6 +146,8 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     overlay.core.poll_wayland_backdrop(overlay.app.rt_mut());
+    overlay.core.poll_after_presented(overlay.app);
+    if !overlay.prewarm && !overlay.core.presence.drawing() { return Gate::Skip; }
     #[cfg(x11)]
     if let Some(Live { backing: Backing::Xwayland(surface), .. }) = overlay.core.surface.live_mut() {
         let input = surface.dispatch();
@@ -164,7 +172,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         prewarm: overlay.prewarm,
         occluded: cfg!(target_os = "macos") && overlay.core.presence.occluded(),
         awaiting_frame: overlay.core.awaiting_layer_frame() || overlay.core.wayland_resize.is_pending(),
-        dirty: overlay.core.dirty || overlay.app.rt().has_input_waiting(),
+        dirty: overlay.core.dirty || overlay.app.rt().has_input_waiting() || (!overlay.prewarm && overlay.app.rt().has_pending_after_presented()),
         idle: overlay.core.idle,
         retry: overlay.core.backoff.deadline(),
         missed_this_turn: overlay.core.turn_frame.missed(),
@@ -219,6 +227,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     let quiet = overlay.core.quiet.presented().is_some()
         && timer && !overlay.prewarm && !overlay.app.has_compositor()
         && !overlay.app.rt().has_pending_input()
+        && !overlay.app.rt().has_pending_after_presented()
         && renderer.srgb_blend() == overlay.app.rt().srgb_blend();
     #[cfg(target_os = "macos")]
     let quiet = quiet && live.pacing.as_ref().is_none_or(|p| p.defers_start(crate::time::now()));

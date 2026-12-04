@@ -129,6 +129,7 @@ impl Host {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
+            self.cancel_window_after_presented();
             self.app.rt_mut().cancel_pointer();
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -260,6 +261,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
+        self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); }

@@ -226,6 +226,9 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.frame_captures) {
             self.host.frame_captures.enqueue(request);
         }
+        for request in tx.take_cold(|cold| &mut cold.after_presented) {
+            self.host.after_presented.enqueue(request);
+        }
         for request in tx.take_cold(|cold| &mut cold.subtree_captures) {
             self.request_subtree_capture(request);
         }

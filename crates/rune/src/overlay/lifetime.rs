@@ -119,7 +119,7 @@ impl OverlayCore {
             self.sync_layer_outside();
             self.hidden_pace.reset();
             self.backoff_step(crate::window::BackoffEvent::Revealed);
-            if !self.retained() { self.dirty = true; }
+            if !self.retained() || app.rt().has_pending_after_presented() { self.dirty = true; }
             self.idle &= !(app.rt().animating || app.compositor_animating());
             return;
         }
@@ -174,7 +174,7 @@ impl OverlayCore {
             self.sync_occlusion(app);
             if !self.presence.occluded() { self.ensure_pacing(); }
         }
-        if !self.retained() { self.dirty = true; }
+        if !self.retained() || app.rt().has_pending_after_presented() { self.dirty = true; }
         self.idle &= !(app.rt().animating || app.compositor_animating());
     }
 
@@ -386,16 +386,24 @@ impl OverlayCore {
         self.start_queued_tokens(crate::time::now());
         // Only macOS and Windows fade the window; elsewhere it goes at once, and so does drawing.
         let fade = if cfg!(any(target_os = "macos", target_os = "windows")) { fade } else { Duration::ZERO };
+        let was_drawing = self.presence.drawing();
         let effects = self.presence.step(presence::Event::Hide { fade, now: crate::time::now() }, self.release);
         self.carry_out(app, effects);
+        if was_drawing && !self.presence.drawing() {
+            self.discard_after_presented_on_hide(app);
+        }
     }
 
     /// A fade-out's end, or a hidden surface's release, may be due. Ending the fade finishes
     /// native hiding too: AppKit's completion may stall while displays sleep. On Windows, steps
     /// a fading window's alpha until then.
     pub(super) fn presence_due(&mut self, app: &mut dyn OverlayApp, now: Instant) {
+        let was_drawing = self.presence.drawing();
         let effects = self.presence.step(presence::Event::Due { now }, self.release);
         self.carry_out(app, effects);
+        if was_drawing && !self.presence.drawing() {
+            self.discard_after_presented_on_hide(app);
+        }
         #[cfg(target_os = "windows")]
         if let Presence::FadingOut { until, length, .. } = self.presence {
             let alpha = fade_alpha(until, length, now);

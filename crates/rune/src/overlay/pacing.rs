@@ -178,6 +178,7 @@ impl OverlayCore {
         self.drop_injected_pointers();
         app.popup_cancel(&mut self.popup);
         app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
+        self.close_after_presented(app);
         self.hide(app);
         self.release();
         self.set_availability(Availability::Unavailable);

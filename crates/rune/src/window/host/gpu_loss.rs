@@ -191,6 +191,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.frame_capture_cancel(crate::CaptureError::DeviceLost);
+        self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win {
@@ -212,6 +213,9 @@ impl Host {
         let (requests, _, _) = self.app.drain_window(&self.shortcuts, &mut self.menus);
         if self.app.rt().has_pending_frame_captures() {
             self.app.frame_capture_cancel(crate::CaptureError::DeviceLost);
+        }
+        if self.app.rt().has_pending_after_presented() || !self.after_presented.is_empty() {
+            self.cancel_window_after_presented();
         }
         let _ = self.app.rt_mut().take_hold_frame();
         self.reset_frame_hold();

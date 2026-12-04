@@ -1,0 +1,183 @@
+//! One-shot `Tx::after_presented` and `OverlayHandle::after_presented` coordination inside
+//! [`OverlayCore`].
+//!
+//! Ordinary overlay frames pay zero cost: `wp_presentation` is probed lazily only on the first
+//! frame that actually registered a callback, and `wp_presentation_feedback` is requested only
+//! on frames with pending callbacks. On Wayland layer-shell surfaces without `wp_presentation`,
+//! the existing `wl_surface.frame` callback serves as fallback (`Presented(None)`). Off Wayland
+//! (and on Wayland toplevels without `wp_presentation`), callbacks run in the event-loop turn
+//! after present (`Presented(None)`). Hiding, closing, or losing the surface or GPU while waiting
+//! reports [`PresentedOutcome::Discarded`]. Callbacks queued while already hidden wait for the
+//! next `show()`.
+
+use super::*;
+use crate::PresentedOutcome;
+use crate::frame::after_presented::WaitKind;
+use crate::window::DriverBridge;
+
+impl OverlayCore {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn has_live_wayland_present(&self) -> bool {
+        self.surface
+            .live()
+            .and_then(|l| l.wayland_present.as_ref())
+            .is_some_and(crate::platform::wayland::presentation::SurfacePresentation::needs_wake_on_read)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn has_pending_wayland_present_events(&self) -> bool {
+        self.surface
+            .live()
+            .and_then(|l| l.wayland_present.as_ref())
+            .is_some_and(crate::platform::wayland::presentation::SurfacePresentation::has_pending_events)
+    }
+
+    /// Advances non-Wayland next-turn-after-present waits at the start of a new event-loop turn.
+    pub(super) fn after_presented_new_turn(&mut self) {
+        self.after_presented.on_new_turn();
+    }
+
+    /// Records `ids` claimed by a just-presented visible frame with `wait`, or immediately
+    /// reports `Discarded` when `wait` is `None`.
+    pub(super) fn record_overlay_presented(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        ids: Vec<u64>,
+        wait: Option<WaitKind>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        match wait {
+            Some(kind) => {
+                let wake_next = matches!(kind, WaitKind::NextTurn { .. });
+                let evicted = self.after_presented.push(kind, ids);
+                if wake_next {
+                    self.shared.wake();
+                }
+                if !evicted.is_empty() {
+                    let discarded = evicted
+                        .into_iter()
+                        .map(|id| (id, PresentedOutcome::Discarded))
+                        .collect();
+                    self.deliver_after_presented(app, discarded);
+                }
+            }
+            None => {
+                let discarded = ids
+                    .into_iter()
+                    .map(|id| (id, PresentedOutcome::Discarded))
+                    .collect();
+                self.deliver_after_presented(app, discarded);
+            }
+        }
+    }
+
+    /// Polls Wayland `wp_presentation_feedback` (when active) and ready next-turn waits,
+    /// running completed callbacks on the UI thread.
+    pub(super) fn poll_after_presented(&mut self, app: &mut dyn OverlayApp) {
+        if self.after_presented.is_empty() {
+            return;
+        }
+        let mut completed = Vec::new();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.after_presented.has_pending_wayland_presentation()
+            && let Some(wp) = self.surface.live_mut().and_then(|l| l.wayland_present.as_mut())
+        {
+            let mut outcomes = Vec::new();
+            wp.poll_outcomes(&mut outcomes);
+            for (seq, outcome) in outcomes {
+                self.after_presented.complete_wayland_presentation(seq, outcome, &mut completed);
+            }
+        }
+        self.after_presented.take_ready_next_turn(&mut completed);
+        if !completed.is_empty() {
+            self.deliver_after_presented(app, completed);
+        }
+    }
+
+    /// Completes any Wayland layer-shell `wl_surface.frame` fallback callbacks whose `done`
+    /// arrived in `done_ids`.
+    #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    pub(super) fn on_layer_frames_done(&mut self, app: &mut dyn OverlayApp, done_ids: &[u64]) {
+        if done_ids.is_empty() || self.after_presented.is_empty() {
+            return;
+        }
+        let mut completed = Vec::new();
+        for &frame_id in done_ids {
+            self.after_presented.complete_wayland_frame(frame_id, &mut completed);
+        }
+        if !completed.is_empty() {
+            self.deliver_after_presented(app, completed);
+        }
+    }
+
+    /// Reports `Discarded` for every in-flight or shown-pending `after_presented` callback when
+    /// a shown overlay finishes hiding or loses its surface.
+    pub(super) fn discard_after_presented_on_hide(&mut self, app: &mut dyn OverlayApp) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(wp) = self.surface.live_mut().and_then(|l| l.wayland_present.as_mut()) {
+            wp.reset();
+        }
+        let mut completed = Vec::new();
+        self.after_presented.discard_all(&mut completed);
+        for id in app.rt_mut().take_after_presented() {
+            completed.push((id, PresentedOutcome::Discarded));
+        }
+        if !completed.is_empty() {
+            self.deliver_after_presented(app, completed);
+        }
+    }
+
+    /// Closes `OverlayHandle::after_presented` and reports `Discarded` for every unanswered
+    /// callback (in-flight, pending, or still in the handle queue) before the host tears down.
+    pub(super) fn close_after_presented(&mut self, app: &mut dyn OverlayApp) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(wp) = self.surface.live_mut().and_then(|l| l.wayland_present.as_mut()) {
+            wp.reset();
+        }
+        self.after_presented.clear();
+        let _ = app.close_after_presented();
+        app.driver(|rt, app| rt.cancel_after_presented(app));
+    }
+
+    /// Runs `completed` callbacks on the UI thread in order and flushes any `Tx` requests they
+    /// made. When the overlay is shown and resting, triggers a quiet check so callbacks that do
+    /// not change the view skip a redundant GPU draw while callbacks that mutate state repaint.
+    pub(super) fn deliver_after_presented(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        completed: Vec<(u64, PresentedOutcome)>,
+    ) {
+        let mut any = false;
+        for (id, outcome) in completed {
+            any |= app.driver(|rt, app| rt.deliver_after_presented(app, id, outcome));
+        }
+        if !any {
+            return;
+        }
+        self.clipboard.flush_core(app.rt_mut());
+        self.open_popup(app);
+        app.rt_mut().schedule_pending_wakes();
+        let close_requested = matches!(app.rt_mut().shell_request.take(), Some(crate::el::Shell::Close));
+        self.take_window_requests(app.rt_mut());
+        if close_requested && self.presence.drawing() {
+            self.hide(app);
+            return;
+        }
+        if self.presence.drawing() {
+            self.quiet.step(frame::QuietEvent::TimerDue { resting: self.idle && !self.dirty });
+            self.dirty = true;
+            self.release_frame_hold();
+        } else {
+            self.dirty = true;
+            if self.retained() && app.rt().needs_commit() {
+                self.hidden_pace.changed(crate::time::now());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "after_presented_tests.rs"]
+mod tests;

@@ -387,6 +387,10 @@ impl FrameHost for DesktopFrame<'_> {
                 self.window.app.rt_mut().answer_frame_capture(id, res);
             }
         }
+        let rt = self.window.app.rt_mut();
+        for id in rt.take_after_presented() {
+            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+        }
         self.encoded_stamp = self.window.reports.stamp();
         crate::time::now()
     }

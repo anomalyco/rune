@@ -243,6 +243,7 @@ pub use frame::capture::CaptureError;
 pub use frame::capture::FramePixels;
 pub use frame::encoded::FrameEncoded;
 pub use frame::encoded::FrameOutcome;
+pub use frame::after_presented::PresentedOutcome;
 pub use frame::presented::FramePresented;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]

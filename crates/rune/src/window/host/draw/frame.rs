@@ -184,6 +184,7 @@ impl FrameHost for WindowFrame<'_> {
             && self.host.app.rt().live_visible()
             && self.host.app.rt().host.window_frame.is_none() && !FrameMove::moving(&self.host.frame_move)
             && !self.host.app.rt().has_pending_frame_captures()
+            && !self.host.app.rt().has_pending_after_presented()
             && renderer.srgb_blend() == self.host.app.rt().srgb_blend();
         #[cfg(target_os = "macos")]
         let quiet = quiet && self.state.shown.is_none() && !l.native.materials.native();
@@ -571,6 +572,7 @@ impl FrameHost for WindowFrame<'_> {
             #[cfg(target_os = "windows")]
             self.host.on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
             self.host.reset_frame_presented();
+            self.host.cancel_window_after_presented();
             let outcome = if let Some(l) = self.host.win.as_mut() {
                 #[cfg(target_os = "windows")]
                 l.native.slot.reset();
@@ -614,21 +616,41 @@ impl FrameHost for WindowFrame<'_> {
         let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, now, info.update_ms, self.state.urgent_admitted);
         self.host.app.inspect_frame();
         let drawable = self.state.drawable;
+        let after_ids = if self.state.hidden { Vec::new() } else { self.host.app.rt_mut().take_after_presented() };
+        if !after_ids.is_empty() {
+            let wait = {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                { drawable.filter(|_| self.host.wayland).map_or(crate::frame::after_presented::WaitKind::NextTurn { ready: false }, crate::frame::after_presented::WaitKind::WaylandPresentation) }
+                #[cfg(target_os = "macos")]
+                { drawable.filter(|_| self.host.frame_presented.wanted()).map_or(crate::frame::after_presented::WaitKind::NextTurn { ready: false }, crate::frame::after_presented::WaitKind::Drawable) }
+                #[cfg(target_os = "windows")]
+                { drawable.map_or(crate::frame::after_presented::WaitKind::NextTurn { ready: false }, crate::frame::after_presented::WaitKind::Drawable) }
+                #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+                { crate::frame::after_presented::WaitKind::NextTurn { ready: false } }
+            };
+            self.host.record_window_presented(after_ids, Some(wait));
+        }
         if let (Some(frame_seq), Some(drawable_seq)) = (frame_seq, drawable) {
             #[cfg(target_os = "macos")]
-            self.host.frame_presented.push_and_drain(drawable_seq, frame_seq);
+            {
+                let mut comps = Vec::new();
+                self.host.frame_presented.push_and_drain_with(drawable_seq, frame_seq, |seq, at| comps.push((seq, at)));
+                self.host.apply_drawable_after_presented(&comps);
+            }
             #[cfg(target_os = "windows")]
-            {
-                self.host.frame_presented.push_pending(drawable_seq, frame_seq);
-                self.host.poll_dxgi_present();
-            }
+            self.host.frame_presented.push_pending(drawable_seq, frame_seq);
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            {
-                self.host.frame_presented.push_pending(drawable_seq, frame_seq);
-                self.host.poll_wayland_present();
-            }
+            self.host.frame_presented.push_pending(drawable_seq, frame_seq);
             #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
             let _ = (frame_seq, drawable_seq);
+        }
+        #[cfg(target_os = "windows")]
+        if self.host.frame_presented.has_pending() || self.host.after_presented.has_pending_drawable() {
+            self.host.poll_dxgi_present();
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.host.frame_presented.has_pending() || self.host.after_presented.has_pending_wayland_presentation() {
+            self.host.poll_wayland_present();
         }
         let trace_drawable = if cfg!(target_os = "macos") { drawable } else { None };
         if record_trace_frame(self.host, now, submitted, self.state.target, trace_drawable) {

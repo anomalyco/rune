@@ -21,7 +21,7 @@ pub(super) type OverlayRenderArgs<'a> = crate::frame::compositor::CompositorArgs
 /// at the display's rate instead of the link stopping after each frame. Unpaced, the timer
 /// waits a frame in `wake_deadline` and never keeps the loop turning.
 pub(super) fn idle_after(rt: &RuntimeCore, animating: bool, next_tick: Option<Instant>) -> bool {
-    !(animating || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.has_pending_subtree_captures() || crate::window::timer_wants_frame_core(rt, next_tick))
+    !(animating || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.has_pending_subtree_captures() || rt.has_pending_after_presented() || crate::window::timer_wants_frame_core(rt, next_tick))
 }
 
 /// Host conditions that allow an overlay frame woken only by its own loops to run
@@ -424,6 +424,14 @@ pub(super) fn try_submit_on_macos_worker(
     Err((encoder, frame))
 }
 
+/// Outcome of [`present_submitted`]: whether native material presentation succeeded, plus
+/// the [`WaitKind`](crate::frame::after_presented::WaitKind) to await when the frame had queued
+/// `after_presented` callbacks (`None` when none were requested or presentation failed).
+pub(super) struct PresentSubmitted {
+    pub(super) materials_ok: bool,
+    pub(super) after_presented_wait: Option<crate::frame::after_presented::WaitKind>,
+}
+
 /// Presents a frame whose command buffer has already been submitted on a healthy device.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn present_submitted(
@@ -433,10 +441,11 @@ pub(super) fn present_submitted(
     window_backdrop: crate::WindowBackdrop,
     frame: wgpu::SurfaceTexture,
     prewarm: bool,
+    want_present_feedback: bool,
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     present_input: Option<crate::window::damage::PresentInput>,
     on_materials: &mut Option<crate::system_material::OnMaterials>,
-) -> bool {
+) -> PresentSubmitted {
     crate::system_material::announce(on_materials, rt);
     #[allow(irrefutable_let_patterns)]
     if let Backing::Window(w) = &live.backing {
@@ -447,13 +456,17 @@ pub(super) fn present_submitted(
         let _ = (prewarm, window_backdrop);
         let (draws, scale) = crate::system_material::present_draws(rt);
         live.materials.present(draws, scale, || gpu.queue.present(frame));
-        true
+        let after_presented_wait = (want_present_feedback && !gpu.is_lost())
+            .then_some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
+        PresentSubmitted { materials_ok: true, after_presented_wait }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (prewarm, window_backdrop);
         #[cfg(not(any(all(target_os = "windows", feature = "windows-system-material"), all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let _ = rt;
+        #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+        let mut after_presented_wait = None;
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         if !gpu.is_lost() {
             if let Some(blur) = live.wayland_backdrop.as_mut() {
@@ -469,16 +482,54 @@ pub(super) fn present_submitted(
                     true,
                 );
             }
-            if let Backing::Layer(layer) = &mut live.backing {
-                #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-                if let (Some(planner), Some(input)) = (live.present_damage.as_mut(), present_input) {
-                    if let Some(rects) = planner.plan_and_commit(&rt.instances, input) {
-                        crate::window::damage::vulkan_present::set_present_rects(&live.surface, &rects);
+            match &mut live.backing {
+                Backing::Layer(layer) => {
+                    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+                    if let (Some(planner), Some(input)) = (live.present_damage.as_mut(), present_input) {
+                        if let Some(rects) = planner.plan_and_commit(&rt.instances, input) {
+                            crate::window::damage::vulkan_present::set_present_rects(&live.surface, &rects);
+                        }
+                    } else if let Some(planner) = live.present_damage.as_mut() {
+                        planner.reset();
                     }
-                } else if let Some(planner) = live.present_damage.as_mut() {
-                    planner.reset();
+                    let wp_seq = if want_present_feedback {
+                        if !live.wayland_present_probed {
+                            live.wayland_present_probed = true;
+                            let (display, window) = layer.raw_handles();
+                            live.wayland_present = crate::platform::wayland::presentation::SurfacePresentation::from_raw_handles(display, window);
+                        }
+                        live.wayland_present.as_mut().and_then(crate::platform::wayland::presentation::SurfacePresentation::request_feedback)
+                    } else {
+                        None
+                    };
+                    let wl_frame = layer.request_frame();
+                    if want_present_feedback {
+                        after_presented_wait = crate::frame::after_presented::wayland_layer_wait(wp_seq, wl_frame);
+                    }
                 }
-                layer.request_frame();
+                Backing::Window(window) => {
+                    if want_present_feedback {
+                        let wp_seq = if super::toplevel::is_toplevel(window) {
+                            if !live.wayland_present_probed {
+                                live.wayland_present_probed = true;
+                                live.wayland_present = crate::platform::wayland::presentation::SurfacePresentation::for_window(window);
+                            }
+                            live.wayland_present.as_mut().and_then(crate::platform::wayland::presentation::SurfacePresentation::request_feedback)
+                        } else {
+                            None
+                        };
+                        after_presented_wait = Some(wp_seq.map_or(
+                            crate::frame::after_presented::WaitKind::NextTurn { ready: false },
+                            crate::frame::after_presented::WaitKind::WaylandPresentation,
+                        ));
+                    }
+                }
+                #[cfg(x11)]
+                Backing::Xwayland(_) => {
+                    if want_present_feedback {
+                        after_presented_wait = Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
+                    }
+                }
             }
         }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -494,10 +545,16 @@ pub(super) fn present_submitted(
         if gpu.is_lost() && let Some(planner) = live.present_damage.as_mut() {
             planner.reset();
         }
-        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        { materials_ok }
+        #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+        if gpu.is_lost() {
+            after_presented_wait = None;
+        }
+        #[cfg(not(all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+        let after_presented_wait = (want_present_feedback && !gpu.is_lost())
+            .then_some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
-        { true }
+        let materials_ok = true;
+        PresentSubmitted { materials_ok, after_presented_wait }
     }
 }
 

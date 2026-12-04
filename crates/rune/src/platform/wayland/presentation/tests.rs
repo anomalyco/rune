@@ -116,3 +116,28 @@ fn reset_ignores_late_compositor_events_and_queue_stays_bounded() {
     }
     assert_eq!(state.in_flight_len(), MAX_PENDING);
 }
+
+#[test]
+fn drain_outcomes_distinguishes_presented_none_from_discarded() {
+    let base = crate::time::now() + Duration::from_secs(10);
+    let mut state = SurfacePresentationState::default();
+    let s0 = state.request_feedback(true).unwrap();
+    let s1 = state.request_feedback(true).unwrap();
+    let s2 = state.request_feedback(true).unwrap();
+
+    state.on_presented(s0, Some(base));
+    state.on_presented(s1, None);
+    state.on_discarded(s2);
+
+    let mut out = Vec::new();
+    state.drain_outcomes(&mut out);
+    assert_eq!(
+        out,
+        vec![
+            (s0, crate::PresentedOutcome::Presented(Some(base))),
+            (s1, crate::PresentedOutcome::Presented(None)),
+            (s2, crate::PresentedOutcome::Discarded),
+        ]
+    );
+    assert!(!state.needs_wake());
+}

@@ -171,12 +171,13 @@ pub(in crate::overlay) struct Shared<T> {
     pub(in crate::overlay) core: Arc<SharedCore>,
     pub(in crate::overlay) updates: Mutex<requests::UpdateQueue<T>>,
     pub(in crate::overlay) after_hidden: Mutex<requests::AfterHiddenQueue<T>>,
+    pub(in crate::overlay) after_presented: Mutex<requests::AfterPresentedQueue<T>>,
 }
 
 #[cfg(test)]
 impl<T> Default for Shared<T> {
     fn default() -> Self {
-        Self { core: Arc::default(), updates: Mutex::default(), after_hidden: Mutex::default() }
+        Self { core: Arc::default(), updates: Mutex::default(), after_hidden: Mutex::default(), after_presented: Mutex::default() }
     }
 }
 
@@ -198,6 +199,7 @@ impl<T: 'static> OverlayHandle<T> {
             core: Arc::default(),
             updates: Mutex::default(),
             after_hidden: Mutex::default(),
+            after_presented: Mutex::default(),
         });
         (shared.clone(), Self { shared })
     }
@@ -212,6 +214,7 @@ impl<T: 'static> OverlayHandle<T> {
                 core,
                 updates: Mutex::new(requests::UpdateQueue::Closed),
                 after_hidden: Mutex::new(requests::AfterHiddenQueue::Closed),
+                after_presented: Mutex::new(requests::AfterPresentedQueue::Closed),
             }),
         }
     }
@@ -464,6 +467,45 @@ impl<T: 'static> OverlayHandle<T> {
         }
     }
 
+    /// Runs `f` once on the UI thread after the next frame this overlay draws has been shown by
+    /// the compositor, or with [`PresentedOutcome::Discarded`](crate::PresentedOutcome::Discarded)
+    /// if that frame is discarded or the overlay hides, closes, or loses its surface first.
+    ///
+    /// Designed to pair with [`show`](Self::show) without an extra [`update`](Self::update):
+    /// calling `overlay.show(); overlay.after_presented(f)` binds `f` to the show's frame. Queued
+    /// while the overlay is already hidden (with no `show` in the same turn), `f` waits for the
+    /// next `show()`. Queued while shown, it forces a present even if the frame's pixels are
+    /// unchanged. Ordinary frames with no callback pay zero cost.
+    ///
+    /// ```no_run
+    /// # fn reveal(overlay: &rune::OverlayHandle<()>) {
+    /// overlay.show();
+    /// overlay.after_presented(|_state, outcome, _tx| {
+    ///     if outcome.is_presented() {
+    ///         // Safe to start a screen capture or answer a waiting peer process.
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    pub fn after_presented(
+        &self,
+        f: impl FnOnce(&mut T, crate::PresentedOutcome, &mut Tx) + Send + 'static,
+    ) {
+        if self.shared.core.is_closed() {
+            return;
+        }
+        let rejected = self
+            .shared
+            .after_presented
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::new(f));
+        if let Some(f) = rejected {
+            drop(f);
+        } else {
+            self.shared.core.wake();
+        }
+    }
     /// Like `show`, fading the window's alpha in from zero over `duration` on macOS
     /// (AppKit's default ease). Elsewhere the overlay appears at once.
     #[inline(always)]

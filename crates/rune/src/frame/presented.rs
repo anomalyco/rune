@@ -201,13 +201,23 @@ impl FramePresentReports {
     /// `PresentSource` (macOS Metal) and immediately drains any completions that have landed.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn push_and_drain(&mut self, drawable_seq: u64, frame_seq: u64) {
+        self.push_and_drain_with(drawable_seq, frame_seq, |_, _| {});
+    }
+
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn push_and_drain_with(
+        &mut self,
+        drawable_seq: u64,
+        frame_seq: u64,
+        on_completion: impl FnMut(u64, Option<Instant>),
+    ) {
         let Some(t) = self.0.as_mut() else { return };
         if t.source.is_none() { return; }
         if t.pending.len() >= MAX_PENDING {
             t.pending.pop_front();
         }
         t.pending.push_back(Pending { drawable_seq, frame_seq, status: Status::Waiting });
-        self.drain();
+        self.drain_with(on_completion);
     }
 
     /// Records a `Drawn` frame's `(drawable_seq, frame_seq)` correlation for a UI-thread
@@ -260,6 +270,12 @@ impl FramePresentReports {
     /// submission order and clears the source watch automatically once the queue empties so idle
     /// windows never wake.
     pub(crate) fn drain(&mut self) {
+        self.drain_with(|_, _| {});
+    }
+
+    /// Like [`drain`](Self::drain), also forwarding each raw `(drawable_seq, presented_at)`
+    /// completion read from the attached `PresentSource` to `on_completion`.
+    pub(crate) fn drain_with(&mut self, mut on_completion: impl FnMut(u64, Option<Instant>)) {
         let Some(t) = self.0.as_mut() else { return };
         if t.pending.is_empty() { return; }
         let Some(source) = t.source.as_ref() else { return };
@@ -267,6 +283,7 @@ impl FramePresentReports {
         t.scratch.clear();
         source.poll_and_watch(&mut t.scratch, true);
         for (drawable_seq, presented_at) in t.scratch.drain(..) {
+            on_completion(drawable_seq, presented_at);
             if let Some(p) = t.pending.iter_mut().find(|p| p.drawable_seq == drawable_seq && p.status == Status::Waiting) {
                 p.status = Status::Ready(presented_at);
             }

@@ -187,6 +187,7 @@ impl Browser {
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
             r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
+    r.app.cancel_after_presented();
             r.teardown_terminal_input(window.as_ref());
         }
         self.proxy.send_event(Wake::App).ok();

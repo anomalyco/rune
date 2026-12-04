@@ -545,11 +545,12 @@ pub(super) fn submit_and_present_window(
         );
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if host.wayland
-        && host.frame_presented.wanted()
-        && let Some(wp) = l.native.wayland_present.as_mut()
-    {
-        *drawable = wp.request_feedback();
+    if host.wayland && (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented()) {
+        if l.native.wayland_present.is_none() && !l.native.wayland_present_probed {
+            l.native.wayland_present_probed = true;
+            l.native.wayland_present = crate::platform::wayland::presentation::SurfacePresentation::for_window(&l.window);
+        }
+        if let Some(wp) = l.native.wayland_present.as_mut() { *drawable = wp.request_feedback(); }
     }
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = drawable;
@@ -583,7 +584,7 @@ pub(super) fn submit_and_present_window(
     #[cfg(target_os = "windows")]
     l.native.slot.presented();
     #[cfg(target_os = "windows")]
-    if host.frame_presented.wanted()
+    if (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented())
         && !gpu.is_lost()
         && let Some(surface) = l.surface.as_ref()
     {

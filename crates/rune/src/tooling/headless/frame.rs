@@ -428,6 +428,10 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 self.app.rt_mut().answer_frame_capture(id, res);
             }
         }
+        let rt = self.app.rt_mut();
+        for id in rt.take_after_presented() {
+            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+        }
         crate::time::now()
     }
 

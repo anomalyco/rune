@@ -507,9 +507,11 @@ impl LayerSurface {
     }
 
     /// Requests a `wl_surface.frame` callback on this surface's private queue without committing,
-    /// so it commits alongside the buffer in the immediately following `queue.present`.
-    pub fn request_frame(&mut self) {
-        if self.state.readiness.closed() || self.state.readiness.closing() { return; }
+    /// so it commits alongside the buffer in the immediately following `queue.present`, returning
+    /// its callback id when requested.
+    pub fn request_frame(&mut self) -> Option<u64> {
+        if self.state.readiness.closed() || self.state.readiness.closing() { return None; }
+        let mut requested = None;
         for effect in frame_callback::step(&mut self.state.frame, frame_callback::Event::Request) {
             let frame_callback::Effect::Request(id) = effect;
             if let Some((_, prev)) = self.state.frame_callback.take() {
@@ -517,7 +519,9 @@ impl LayerSurface {
             }
             let cb = self.surface.frame(&self.queue.handle(), id);
             self.state.frame_callback = Some((id, cb));
+            requested = Some(id);
         }
+        requested
     }
 
     /// True when acquiring and presenting a buffer is still permitted on this surface.
@@ -637,6 +641,7 @@ impl LayerSurface {
             input: std::mem::take(&mut self.state.input),
             scale: self.state.readiness.take_scale(),
             closed: self.state.readiness.close_kind(),
+            frame_done: std::mem::take(&mut self.state.frame_done),
         }
     }
 
@@ -654,6 +659,7 @@ impl LayerSurface {
             self.flush_checked();
         }
         self.state.input.clear();
+        self.state.frame_done.clear();
         self.state.readiness.close_kind()
     }
 
@@ -729,6 +735,7 @@ impl LayerSurface {
         if let Some((_, cb)) = self.state.frame_callback.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         }
+        self.state.frame_done.clear();
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         } else {
