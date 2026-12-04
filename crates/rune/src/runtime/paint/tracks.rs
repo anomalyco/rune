@@ -110,42 +110,109 @@ pub(in crate::runtime) struct LiveColors {
     pub(in crate::runtime) gradient: [bool; 2],
 }
 
-pub(in crate::runtime) fn live_colors(n: &Node) -> LiveColors {
-    let mut c = LiveColors::default();
-    for b in n.live.iter() { c.add(b.property); }
-    c
-}
+/// Every live binding a node holds, as one bitmask: each `live::Property` owns a bit, so a
+/// commit reads a node's bindings once instead of once per property.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct LiveOwned(u32);
 
-impl LiveColors {
-    pub(in crate::runtime) fn add(&mut self, p: crate::live::Property) {
+impl LiveOwned {
+    /// Every variant, so a test can prove each owns its own bit.
+    #[cfg(test)]
+    pub(in crate::runtime) const ALL: [crate::live::Property; 17] = [
+        crate::live::Property::Opacity,
+        crate::live::Property::Offset,
+        crate::live::Property::Scale,
+        crate::live::Property::Rotation,
+        crate::live::Property::Fill,
+        crate::live::Property::Rect,
+        crate::live::Property::Blur,
+        crate::live::Property::Trim,
+        crate::live::Property::TextColor,
+        crate::live::Property::Border,
+        crate::live::Property::Shadow,
+        crate::live::Property::GradientTop,
+        crate::live::Property::GradientBottom,
+        crate::live::Property::RangeValue,
+        crate::live::Property::IconProgress,
+        crate::live::Property::WidthFrac,
+        crate::live::Property::HeightFrac,
+    ];
+
+    /// The bit one property owns. Matching every variant (no `_` arm) makes a new binding pick
+    /// a bit instead of silently sharing one.
+    const fn bit(p: crate::live::Property) -> u32 {
         use crate::live::Property;
         match p {
-            Property::Fill => self.fill = true,
-            Property::TextColor => self.text = true,
-            Property::Border => self.border = true,
-            Property::Shadow => self.shadow = true,
-            Property::GradientTop => self.gradient[0] = true,
-            Property::GradientBottom => self.gradient[1] = true,
-            _ => {}
+            Property::Opacity => 1 << 0,
+            Property::Offset => 1 << 1,
+            Property::Scale => 1 << 2,
+            Property::Rotation => 1 << 3,
+            Property::Fill => 1 << 4,
+            Property::Rect => 1 << 5,
+            Property::Blur => 1 << 6,
+            Property::Trim => 1 << 7,
+            Property::TextColor => 1 << 8,
+            Property::Border => 1 << 9,
+            Property::Shadow => 1 << 10,
+            Property::GradientTop => 1 << 11,
+            Property::GradientBottom => 1 << 12,
+            Property::RangeValue => 1 << 13,
+            Property::IconProgress => 1 << 14,
+            Property::WidthFrac => 1 << 15,
+            Property::HeightFrac => 1 << 16,
+        }
+    }
+
+    /// The bindings of one node, read once. A node with no cold state holds none, so the
+    /// common case never materialises `NodeCold::EMPTY`.
+    #[inline]
+    pub(in crate::runtime) fn of(n: &Node) -> Self {
+        n.cold.get().map_or(Self(0), |c| Self::of_bindings(&c.live))
+    }
+
+    /// The bindings of one list, read once.
+    #[inline]
+    pub(in crate::runtime) fn of_bindings(live: &[crate::live::Bound]) -> Self {
+        let mut bits = 0;
+        for b in live { bits |= Self::bit(b.property); }
+        Self(bits)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has(self, p: crate::live::Property) -> bool { self.0 & Self::bit(p) != 0 }
+
+    pub(in crate::runtime) fn add(&mut self, p: crate::live::Property) { self.0 |= Self::bit(p); }
+
+    /// The colour bindings, for the paint commit.
+    #[inline]
+    pub(in crate::runtime) fn colors(self) -> LiveColors {
+        use crate::live::Property;
+        LiveColors {
+            fill: self.has(Property::Fill),
+            text: self.has(Property::TextColor),
+            border: self.has(Property::Border),
+            shadow: self.has(Property::Shadow),
+            gradient: [self.has(Property::GradientTop), self.has(Property::GradientBottom)],
         }
     }
 
     /// Puts back on `new` the colours `old` last latched for the bindings it kept, since the
     /// view authored its own placeholder colour.
     pub(in crate::runtime) fn carry(self, old: &Node, new: &mut Node) {
-        if self.fill { new.vis.fill = old.vis.fill; }
-        if self.border { new.vis.set_border_color(old.vis.border()); }
-        if self.text && let Some(c) = text_color(old) {
+        let colors = self.colors();
+        if colors.fill { new.vis.fill = old.vis.fill; }
+        if colors.border { new.vis.set_border_color(old.vis.border()); }
+        if colors.text && let Some(c) = text_color(old) {
             if let Some(spec) = &mut new.text { if spec.color != c { spec.color = c; } }
             else if new.vis.icon.is_some_and(|(_, ic)| ic != c) && let Some((_, ic)) = &mut new.vis.cold_mut().icon { *ic = c; }
         }
-        if self.shadow && let Some(c) = old.vis.shadows.first().map(|s| s.color)
+        if colors.shadow && let Some(c) = old.vis.shadows.first().map(|s| s.color)
             && new.vis.shadows.first().is_some_and(|s| s.color != c)
         {
             new.vis.cold_mut().shadows[0].color = c;
         }
         for k in 0..2 {
-            if self.gradient[k] && let Some(c) = old.vis.gradient.as_deref().map(|g| g[k])
+            if colors.gradient[k] && let Some(c) = old.vis.gradient.as_deref().map(|g| g[k])
                 && new.vis.gradient.as_deref().is_some_and(|g| g[k] != c)
                 && let Some(g) = new.vis.cold_mut().gradient.as_deref_mut()
             {
@@ -154,6 +221,9 @@ impl LiveColors {
         }
     }
 }
+
+#[cfg(debug_assertions)]
+pub(in crate::runtime) fn live_colors(n: &Node) -> LiveColors { LiveOwned::of(n).colors() }
 
 /// Readies `p` (hover, press, press scale), which reads `rest` without a track, to move to
 /// `to`: false when it has no track and `to` is `rest`, so there's nothing to do; otherwise it
@@ -328,6 +398,48 @@ pub(in crate::runtime) fn unchanged_node_resting(
         && (motion.stacks.is_empty()
             || n.parent.is_none_or(|p| nodes[p].growth.is_none())
             || reorder_jump() == 0.0)
+}
+
+#[cfg(test)]
+mod live_owned_tests {
+    use super::*;
+    use crate::live::{Bound, Live, Property};
+
+    #[test]
+    fn every_live_property_owns_its_own_bit() {
+        let mut seen = 0u32;
+        for (k, p) in LiveOwned::ALL.into_iter().enumerate() {
+            let one = LiveOwned::of_bindings(&[Bound::new(&Live::new(0.0f32), p)]);
+            assert!(one.has(p), "property {k} must own a bit");
+            assert_eq!(one.0.count_ones(), 1, "property {k} must own exactly one bit");
+            assert_eq!(seen & one.0, 0, "property {k} reuses another property's bit");
+            seen |= one.0;
+        }
+        assert_eq!(seen.count_ones() as usize, LiveOwned::ALL.len(), "every property has a distinct bit");
+    }
+
+    #[test]
+    fn the_mask_reads_every_binding_of_a_list() {
+        let owned = LiveOwned::of_bindings(&[
+            Bound::new(&Live::new(0.0f32), Property::Opacity),
+            Bound::new(&Live::new(0.0f32), Property::Offset),
+            Bound::new(&Live::new(0.0f32), Property::Border),
+        ]);
+        assert!(owned.has(Property::Opacity) && owned.has(Property::Offset) && owned.has(Property::Border));
+        assert!(!owned.has(Property::Scale) && !owned.has(Property::TextColor));
+    }
+
+    #[test]
+    fn colours_report_only_the_bindings_that_own_them() {
+        let owned = LiveOwned::of_bindings(&[
+            Bound::new(&Live::new(0.0f32), Property::Border),
+            Bound::new(&Live::new(0.0f32), Property::GradientBottom),
+        ]);
+        let colors = owned.colors();
+        assert!(colors.border && colors.gradient[1]);
+        assert!(!colors.fill && !colors.text && !colors.shadow && !colors.gradient[0]);
+        assert_eq!(LiveOwned::default().colors().gradient, [false; 2], "no bindings own no colour");
+    }
 }
 
 #[cfg(test)]

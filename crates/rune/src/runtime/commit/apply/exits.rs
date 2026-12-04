@@ -61,23 +61,51 @@ fn collapse_container(
     Some(FlexCollapse { horizontal, reverse, virtual_before })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_hold_layout_collapses(
-    node_index: &NodeIndex,
-    scene: &Scene,
-    taffy: &LayoutEngine,
-    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    flying: &[(NodeId, MRect)],
-    reduced_motion: bool,
-    nodes: &[Node],
-    old_nodes: &[Node],
-    old_ids: &[NodeId],
-    present_len: usize,
-    tx: &Tx,
+/// What a leaving node's exit does this commit.
+#[derive(Clone, Copy)]
+struct RemovedTiming {
+    /// Its layout change lands at once.
     instant: bool,
-    drew_nothing: &[bool],
-    exit_parents: &HashSet<NodeId>,
-) -> HashMap<usize, CollapsePlan> {
+    /// Its exit rides its parent's, which carries it.
+    rides_parent: bool,
+    /// It is already fading out.
+    is_exiting: bool,
+}
+
+impl RemovedTiming {
+    /// Reads `old`, whose parent sits at `parent_now` in this commit's `nodes` when it stayed
+    /// present.
+    fn of(old: &Node, parent_now: Option<usize>, nodes: &[Node], exit_parents: &HashSet<NodeId>, scene: &Scene, instant: bool) -> Self {
+        let kept_its_exit = old.animated_changes && !old.instant_changes;
+        let parent_instant = parent_now.is_some_and(|p| nodes[p].instant_changes);
+        Self {
+            instant: instant || (parent_instant && !kept_its_exit),
+            rides_parent: parent_now.is_some_and(|p| exit_parents.contains(&nodes[p].id)),
+            is_exiting: matches!(scene.phase(old.id), Some(PresencePhase::Exiting { .. })),
+        }
+    }
+}
+
+/// What a collapse plan reads: this commit's nodes and index, the scene, and the commit's flags.
+struct CollapsePlanInput<'a> {
+    node_index: &'a NodeIndex,
+    scene: &'a Scene,
+    taffy: &'a LayoutEngine,
+    virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
+    flying: &'a [(NodeId, MRect)],
+    reduced_motion: bool,
+    nodes: &'a [Node],
+    old_nodes: &'a [Node],
+    old_ids: &'a [NodeId],
+    present_len: usize,
+    tx: &'a Tx,
+    instant: bool,
+    drew_nothing: &'a [bool],
+    exit_parents: &'a HashSet<NodeId>,
+}
+
+fn plan_hold_layout_collapses(input: CollapsePlanInput<'_>) -> HashMap<usize, CollapsePlan> {
+    let CollapsePlanInput { node_index, scene, taffy, virtuals, flying, reduced_motion, nodes, old_nodes, old_ids, present_len, tx, instant, drew_nothing, exit_parents } = input;
     let mut plans = HashMap::default();
     if tx.commit.lands() || reduced_motion {
         return plans;
@@ -94,11 +122,7 @@ fn plan_hold_layout_collapses(
         let Some(&old_parent_id) = old_ids.get(old_parent_idx) else { continue };
         let Some(&parent_idx) = node_index.get(&old_parent_id).filter(|&&p| p < present_len) else { continue };
         let Some(flex) = collapse_container(parent_idx, nodes, taffy, virtuals) else { continue };
-        let parent_now_instant = nodes[parent_idx].instant_changes;
-        let kept_its_exit = old.animated_changes && !old.instant_changes;
-        let node_instant = instant || (parent_now_instant && !kept_its_exit);
-        let rides_parent = exit_parents.contains(&old_parent_id);
-        let is_exiting = matches!(scene.phase(old.id), Some(PresencePhase::Exiting { .. }));
+        let RemovedTiming { instant: node_instant, rides_parent, is_exiting } = RemovedTiming::of(old, Some(parent_idx), nodes, exit_parents, scene, instant);
         if ((node_instant || tx.unprompted) && !rides_parent && !is_exiting)
             || drew_nothing.get(oi).copied().unwrap_or(false)
         {
@@ -235,29 +259,28 @@ pub(super) fn carry_live_bindings(
     for old in old_nodes {
         if old.cold.get().is_none_or(|c| c.live.is_empty()) { continue; }
         if let Some(&i) = node_index.get(&old.id) {
-            let mut kept = paint_tracks::LiveColors::default();
-            let mut kept_range = false;
+            let mut kept = paint_tracks::LiveOwned::default();
             if let Some(cold) = nodes[i].cold.get_mut_if_some() {
                 for bound in &mut cold.live {
                     if let Some(previous) = old.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
                         bound.seen = if tx.commit.lands() { None } else { previous.seen };
                         kept.add(bound.property);
-                        kept_range |= bound.property == crate::live::Property::RangeValue;
                     }
                 }
             }
             // A kept colour binding keeps the colour it last latched until it publishes again.
             kept.carry(old, &mut nodes[i]);
             // So does a kept live range value, over the number the view built with.
-            if kept_range
+            if kept.has(crate::live::Property::RangeValue)
                 && let Some(v) = old.a11y.more.as_deref().and_then(|m| m.range).map(|r| r.value)
                 && let Some(r) = nodes[i].cold.get_mut_if_some().and_then(|c| c.a11y.more.as_deref_mut()).and_then(|m| m.range.as_mut())
             {
                 r.value = v;
             }
             // Removing a binding restores the normal property, including transform defaults.
+            let now = paint_tracks::LiveOwned::of(&nodes[i]);
             for previous in &old.live {
-                if !nodes[i].live.iter().any(|b| b.property == previous.property) {
+                if !now.has(previous.property) {
                     match previous.property {
                         crate::live::Property::Offset => scene.set(old.id, prop::OFFSET, rune_motion::Vec2::ZERO),
                         crate::live::Property::Scale => scene.set(old.id, prop::SCALE, 1.0),
@@ -273,33 +296,38 @@ pub(super) fn carry_live_bindings(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What retiring this commit's removed nodes reads and writes.
+pub(super) struct Retirement<'a> {
+    pub(super) node_index: &'a mut NodeIndex,
+    pub(super) scene: &'a mut Scene,
+    pub(super) taffy: &'a LayoutEngine,
+    pub(super) virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
+    pub(super) flying: &'a [(NodeId, MRect)],
+    pub(super) text: &'a mut TextSystem,
+    pub(super) scale: f32,
+    pub(super) reduced_motion: bool,
+    pub(super) present_len: usize,
+    pub(super) tx: &'a Tx,
+    pub(super) instant: bool,
+    pub(super) exit_parents: &'a HashSet<NodeId>,
+}
+
 pub(super) fn retire_removed_nodes(
-    node_index: &mut NodeIndex,
-    scene: &mut Scene,
-    taffy: &LayoutEngine,
-    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    flying: &[(NodeId, MRect)],
-    text: &mut TextSystem,
-    scale: f32,
-    reduced_motion: bool,
+    r: Retirement<'_>,
     nodes: &mut Vec<Node>,
     old_nodes: &mut Vec<Node>,
-    present_len: usize,
-    tx: &Tx,
-    instant: bool,
     drew_nothing: &[bool],
-    exit_parents: &HashSet<NodeId>,
     scratch: &mut apply_scratch::ApplyScratch,
     pruned: &mut Vec<Node>,
 ) {
+    let Retirement { node_index, scene, taffy, virtuals, flying, text, scale, reduced_motion, present_len, tx, instant, exit_parents } = r;
     scratch.old_ids.clear();
     scratch.old_ids.extend(old_nodes.iter().map(|n| n.id));
     let old_ids = &scratch.old_ids;
-    let collapses = plan_hold_layout_collapses(
-        node_index, scene, taffy, virtuals, flying, reduced_motion,
-        nodes, old_nodes, old_ids, present_len, tx, instant, drew_nothing, exit_parents,
-    );
+    let collapses = plan_hold_layout_collapses(CollapsePlanInput {
+        node_index: &*node_index, scene: &*scene, taffy, virtuals, flying, reduced_motion,
+        nodes: &nodes[..], old_nodes: &old_nodes[..], old_ids, present_len, tx, instant, drew_nothing, exit_parents,
+    });
     // Only the nodes that left are moved out; the rest drop where they are.
     for (oi, mut old) in old_nodes.drain(..).enumerate() {
         if old.is_moved_stub() {
@@ -318,11 +346,8 @@ pub(super) fn retire_removed_nodes(
             old_parent_id.is_none_or(|pid| node_index.get(&pid).is_some_and(|&i| i < present_len));
         let mut collapse = None;
         if parent_remained_present {
-            let parent_now_instant = old_parent_id.and_then(|pid| node_index.get(&pid)).is_some_and(|&p| nodes[p].instant_changes);
-            let kept_its_exit = old.animated_changes && !old.instant_changes;
-            let instant = instant || (parent_now_instant && !kept_its_exit);
-            let rides_parent = old_parent_id.is_some_and(|p| exit_parents.contains(&p));
-            let is_exiting = matches!(scene.phase(old.id), Some(PresencePhase::Exiting { .. }));
+            let parent_now = old_parent_id.and_then(|pid| node_index.get(&pid)).copied();
+            let RemovedTiming { instant, rides_parent, is_exiting } = RemovedTiming::of(&old, parent_now, &nodes[..], exit_parents, &*scene, instant);
             if tx.commit.lands() || ((instant || tx.unprompted) && !rides_parent && !is_exiting) || drew_nothing.get(oi).copied().unwrap_or(false) {
                 scene.unmount(old.id);
             } else {
@@ -349,7 +374,7 @@ pub(super) fn retire_removed_nodes(
         // Exit visuals outlive their model. Never call an accessor captured by
         // a deleted row while normalizing a later focus change.
         if let Some(input) = &mut old.input {
-            let was_revealed = input.edit.masking() == crate::edit::Masking::Shown;
+            let secure = SecureText::of_input(&input.edit);
             input.access = None;
             input.key = None;
             input.change = None;
@@ -360,7 +385,7 @@ pub(super) fn retire_removed_nodes(
             input.edit.focused = false;
             input.edit.cancel_composition();
             input.edit.conceal();
-            if was_revealed && let Some(spec) = &mut old.text {
+            if secure.is_revealed() && let Some(spec) = &mut old.text {
                 spec.replace_content(input.edit.display().0);
                 if input.edit.is_hidden_multiline() { spec.wrap = false; }
                 let w = (old.local.w - old.inset[0] - old.inset[2]).max(0.0);
@@ -370,8 +395,7 @@ pub(super) fn retire_removed_nodes(
                 old.text_epoch = text.text_epoch();
             }
         } else if let Some(spec) = &mut old.text
-            && spec.redacted
-            && spec.cold.secure_revealed
+            && SecureText::of_text(spec).is_revealed()
         {
             spec.conceal();
             let w = (old.local.w - old.inset[0] - old.inset[2]).max(0.0);

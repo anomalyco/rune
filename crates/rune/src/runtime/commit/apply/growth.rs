@@ -2,54 +2,40 @@
 //! `GrowTrack`s, closing/reopening folds, reorder jumps and live-growth row tracking.
 use super::*;
 
-impl RuntimeCore {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_growth_stacks(
-        &mut self,
-        start: usize,
-        nodes: &[Node],
-        taffy: &LayoutEngine,
-        tx: &Tx,
-        scratch: &mut apply_scratch::ApplyScratch,
-        held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
-        first: bool,
-        concealing: bool,
-        instant: bool,
-        cut: bool,
-        now: f64,
-        scale: f32,
-        live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
-        exit_parents: &mut HashSet<NodeId>,
-    ) {
-        for c in start..nodes.len() {
-            if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
-            self.apply_growth_stack(
-                c, nodes, taffy, tx, scratch, held, unseen_ids,
-                first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
-            );
-        }
-    }
+/// What a commit's growth reconciliation reads and writes beyond the runtime, its nodes and the
+/// new layout.
+pub(super) struct GrowthPass<'a> {
+    pub(super) landing: Landing,
+    /// Per node: held at its landing width this commit (`El::hold_landing_width`).
+    pub(super) held: &'a [bool],
+    /// The `unseen` nodes a virtual list may re-enter.
+    pub(super) unseen_ids: &'a HashSet<NodeId>,
+    /// Live rows this commit's stacks report, by node id.
+    pub(super) live_by_id: &'a mut HashMap<NodeId, row_reorder::LiveRow>,
+    /// Nodes whose exits ride their parent's: an inked live row carries its contents' exits.
+    pub(super) exit_parents: &'a mut HashSet<NodeId>,
+    pub(super) now: f64,
+    pub(super) scale: f32,
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_growth_stack(
+impl RuntimeCore {
+    /// Reconciles one growth stack: merges row order, retargets `GrowTrack`s, closes and
+    /// reopens folds, and reports the rows a live tail moves.
+    pub(super) fn apply_growth_stack(
         &mut self,
         c: usize,
         nodes: &[Node],
         taffy: &LayoutEngine,
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
-        held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
-        first: bool,
-        concealing: bool,
-        instant: bool,
-        cut: bool,
-        now: f64,
-        scale: f32,
-        live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
-        exit_parents: &mut HashSet<NodeId>,
+        pass: &mut GrowthPass<'_>,
     ) {
+        let Landing { first, concealing, instant, cut } = pass.landing;
+        let (now, scale) = (pass.now, pass.scale);
+        let held = pass.held;
+        let unseen_ids = pass.unseen_ids;
+        let live_by_id = &mut *pass.live_by_id;
+        let exit_parents = &mut *pass.exit_parents;
         let cid = nodes[c].id;
         if self.commit.virtuals.get(&nodes[c].path).is_some_and(|v| !v.uses_growth_rows()) {
             self.motion.stacks.remove(&cid);
