@@ -435,8 +435,10 @@ impl El {
         self
     }
     /// A slider's or progress bar's number, between `min` and `max` (ARIA `aria-valuenow`,
-    /// `aria-valuemin` and `aria-valuemax`). Assistive technology sets it through
-    /// [`El::on_set_value`] and increments or decrements it through [`El::on_step`].
+    /// `aria-valuemin` and `aria-valuemax`). A non-finite `value` (such as `f64::NAN`) omits the
+    /// numeric value while keeping `min`, `max`, `step`, and [`El::a11y_value`] for mixed or
+    /// indeterminate ranges. Assistive technology sets it through [`El::on_set_value`] and
+    /// increments or decrements it through [`El::on_step`].
     pub fn range_value(mut self, value: f64, min: f64, max: f64) -> Self {
         let step = self.cold.a11y.more.as_ref().and_then(|m| m.range).and_then(|r| r.step);
         self.cold_mut().a11y.more().range = Some(Range { value, min, max, step });

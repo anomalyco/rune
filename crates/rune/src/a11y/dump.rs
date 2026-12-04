@@ -54,8 +54,12 @@ impl Tree<'_> {
         if n.role() != Role::Label && let Some(value) = n.value() { v["value"] = value.into(); }
         if let Some(d) = n.description() { v["description"] = d.into(); }
         if let Some(p) = n.placeholder() { v["placeholder"] = p.into(); }
-        if let Some(x) = n.numeric_value() {
-            v["range"] = json!([x, n.min_numeric_value(), n.max_numeric_value(), n.numeric_value_step()]);
+        if n.numeric_value().is_some()
+            || n.min_numeric_value().is_some()
+            || n.max_numeric_value().is_some()
+            || n.numeric_value_step().is_some()
+        {
+            v["range"] = json!([n.numeric_value(), n.min_numeric_value(), n.max_numeric_value(), n.numeric_value_step()]);
         }
         if let Some(l) = n.level() { v["level"] = (l + 1).into(); }
         if let Some(p) = n.position_in_set() { v["position"] = (p + 1).into(); }
