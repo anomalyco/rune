@@ -203,14 +203,24 @@ fn target_shift(
 impl requests::ScrollTables {
     /// Read prior scene targets before this commit applies new frames. A section borrows
     /// only the height it actually lost, never height lost by its siblings or ancestors.
-    pub(in crate::runtime) fn capture_fold_sections(&mut self, nodes: &[Node], row: usize, scene: &Scene) {
+    pub(in crate::runtime) fn capture_fold_sections(&mut self, nodes: &[Node], row: usize, prev_remaining: f32, scene: &Scene) {
+        let mut captured = HashSet::default();
         for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent.is_some_and(|p| p >= row)) {
             if nodes[i].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Top)) { continue; }
             let Some(p) = nodes[i].parent else { continue };
+            if !captured.insert(nodes[p].id) { continue; }
             let key = (nodes[row].id, nodes[p].id);
-            let old_h = scene.store().target(nodes[p].id, prop::FRAME).map_or(nodes[p].local.h, |r| r.h);
-            let lost = (old_h - nodes[p].local.h).max(0.0);
-            if lost > 0.0 {
+            // An unchanged scene target can still have uncollapsed height in flight.
+            // Carry it once per section, and subtract any height this commit restores.
+            let prev = if prev_remaining > 0.0 {
+                self.fold_sections.get(&key).copied().unwrap_or(0.0).min(prev_remaining)
+            } else { 0.0 };
+            // Static sections may have no property track yet; their scene base is the
+            // prior frame until the commit applies the new layout.
+            let old_h = scene.store().target(nodes[p].id, prop::FRAME)
+                .or_else(|| scene.get(nodes[p].id, prop::FRAME)).map_or(nodes[p].local.h, |r| r.h);
+            let lost = (old_h + prev - nodes[p].local.h).max(0.0);
+            if lost > 0.5 {
                 self.fold_sections.insert(key, lost);
             } else {
                 self.fold_sections.remove(&key);

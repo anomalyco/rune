@@ -294,3 +294,71 @@ fn nested_thought_sticky_section_does_not_borrow_a_removed_siblings_height() {
 fn nested_thought_sticky_section_does_not_borrow_a_preview_slots_height() {
     check_section_collapse(CollapseShape::Preview);
 }
+
+#[derive(Clone, Copy)]
+struct RetargetSections { first: f32, second: f32 }
+
+fn retarget_sections(s: &RetargetSections, _: &mut Cx<RetargetSections>) -> El {
+    let section = |key, header, height| col().key(key).w_full()
+        .child(el().key(header).w_full().h(28.0).fill(Color::WHITE).sticky_top(0.0))
+        .child(col().w_full().h(height).child(el().w_full().h(1500.0)))
+        // Shared parents must be measured once, even when they own multiple headers.
+        .child(el().w_full().h(0.0).sticky_top(0.0));
+    col().key("scroll").size(400.0, 600.0).scroll(ScrollSpec { stick_bottom: true })
+        .child(col().key("stack").w_full().growth(GrowthSpec::default())
+            .child(col().w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0))
+                .child(col().w_full().growth(GrowthSpec::default())
+                    .child(col().key("outer-row").w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0))
+                        .child(section("first-section", "first-header", s.first))
+                        .child(section("second-section", "second-header", s.second))))))
+}
+
+#[test]
+fn nested_thought_sticky_retarget_second_shrink_keeps_in_flight_section_height() {
+    let mut rt = Runtime::new(RetargetSections { first: 1000.0, second: 1000.0 }, retarget_sections, (400.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..120 { rt.frame(1.0 / 120.0); }
+    rt.update(|s, _| { s.first = 0.0; s.second = 500.0; });
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    let header = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("first-header")).unwrap();
+    assert!(header.rect[1].abs() < 0.5 && header.visible[3] > 27.5, "header must already be pinned: {:?}", header.rect);
+    // An independent sibling retarget must not erase the first section's unfinished close.
+    rt.update(|s, _| s.second = 0.0);
+    for frame in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let header = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("first-header")).unwrap();
+        assert!(header.rect[1].abs() < 0.5 && header.visible[3] > 27.5,
+            "frame {frame}: a second shrink ejected the first header: {:?}", header.rect);
+    }
+    assert!(rt.scroll.fold_sections.is_empty());
+}
+
+#[test]
+fn nested_thought_sticky_retarget_partial_reopen_does_not_keep_stale_section_shrink() {
+    let mut rt = Runtime::new(RetargetSections { first: 500.0, second: 1500.0 }, retarget_sections, (400.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..120 { rt.frame(1.0 / 120.0); }
+    rt.update(|s, _| { s.first = 0.0; s.second = 0.0; });
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    // Restore the first section while the outer row is still taller than its new target.
+    // Only the lower section now has height left to lose.
+    rt.update(|s, _| s.first = 500.0);
+    let mut saw_closing = false;
+    for frame in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let els = rt.elements();
+        let header = els.iter().find(|e| e.key.as_deref() == Some("first-header")).unwrap();
+        let i = rt.core().node_index(&header.path).unwrap();
+        let p = rt.tree.nodes[i].parent.unwrap();
+        let outer = els.iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap();
+        let a = rt.core().node_index(&outer.path).unwrap();
+        saw_closing |= rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold();
+        let bound = rt.scroll.sticky_frame[p][3].min(rt.scroll.sticky_frame[a][3]);
+        let (sticky, _) = rt.core().sticky_frame_of(i, crate::el::StickyEdge::Top);
+        assert!(sticky[3] <= bound + 0.5,
+            "frame {frame}: restored section borrowed its sibling's shrink: {} > {bound}", sticky[3]);
+        if bound <= 0.0 { assert!(header.visible[3] < 0.5, "an offscreen section must not reappear"); }
+    }
+    assert!(saw_closing, "partial reopening must leave the outer fold shutting");
+    assert!(rt.scroll.fold_sections.is_empty());
+}
