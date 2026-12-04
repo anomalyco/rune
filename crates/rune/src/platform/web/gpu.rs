@@ -74,9 +74,10 @@ pub(super) async fn try_webgpu(
     let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
         .await.map_err(|e| e.to_string())?;
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    let required_limits = Gpu::webgpu_required_limits(&adapter.limits());
+    let required_features = adapter.features() & features;
+    let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("rune web"), required_features: adapter.features() & features,
+        label: Some("rune web"), required_features,
         required_limits, experimental_features: Default::default(),
         memory_hints: Default::default(), trace: Default::default(),
     }).await.map_err(|e| format!("GPU device: {e}"))?;
@@ -118,9 +119,10 @@ pub(super) async fn try_webgl2(
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
     super::yield_turn().await;
     if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
-    let required_limits = Gpu::webgl2_required_limits(&adapter.limits());
+    let required_features = adapter.features() & features;
+    let required_limits = Gpu::webgl2_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("rune web"), required_features: adapter.features() & features,
+        label: Some("rune web"), required_features,
         required_limits, experimental_features: Default::default(),
         memory_hints: Default::default(), trace: Default::default(),
     }).await.map_err(|e| format!("GPU device: {e}"))?;

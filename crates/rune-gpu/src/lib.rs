@@ -16,6 +16,7 @@ pub mod health;
 mod indirect;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod lazy_init;
+pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;

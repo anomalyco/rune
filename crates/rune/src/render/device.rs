@@ -248,17 +248,13 @@ impl Gpu {
         }
     }
 
-    /// Chooses the `wgpu::Limits` to request for `adapter_limits`: full `Limits::default()` on
-    /// desktop GPUs, falling back to `Limits::downlevel_defaults()` when the adapter falls short
-    /// on inter-stage variables, color attachments, compute workgroup storage, or uniform buffer
-    /// binding size (16 KiB on Android GLES drivers), while taking the adapter's texture
-    /// resolution, buffer alignment, and buffer size limits.
+    /// Rune's baseline `wgpu::Limits` for a native adapter: desktop defaults (or downlevel when
+    /// the adapter falls short on inter-stage variables, color attachments, workgroup storage, or
+    /// 16 KiB Android GLES UBOs), taking adapter resolution, alignment, and buffer sizes, and
+    /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (16,384) to limit D3D12 heap commit.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn required_device_limits(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
+    fn required_device_limits_baseline(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
         let defaults = wgpu::Limits::default();
-        // Views and buffers bound at once (D3D12's static shader-visible descriptor heap).
-        // wgpu's 1,000,000 default commits tens of MB on Windows; `MAX_VIEWS` (16,384) clears
-        // 1,024-layer Windfoil bursts (~8–10 descriptors/target across 2 bind groups) with headroom.
         let views = MAX_VIEWS.min(adapter_limits.max_non_sampler_bindings);
         let base = if adapter_limits.max_inter_stage_shader_variables < defaults.max_inter_stage_shader_variables
             || adapter_limits.max_color_attachments < defaults.max_color_attachments
@@ -274,35 +270,55 @@ impl Gpu {
             max_non_sampler_bindings: views,
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-            ..base
-                .using_resolution(adapter_limits.clone())
-                .using_alignment(adapter_limits.clone())
+            ..base.using_resolution(adapter_limits.clone()).using_alignment(adapter_limits.clone())
         }
     }
 
-    /// Chooses the `wgpu::Limits` to request for a browser WebGPU adapter: `Limits::default()`
-    /// with the adapter's texture resolution and buffer size limits.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn required_device_limits(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
+        let features = if max_immediate_size > 0 { wgpu::Features::IMMEDIATES } else { wgpu::Features::empty() };
+        crate::gpu::limits::apply(Self::required_device_limits_baseline(adapter_limits, max_immediate_size), adapter_limits, features)
+    }
+
+    /// Chooses `wgpu::Limits` for a native adapter, applying any `set_gpu_limits` modifier.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn required_device_limits_for(adapter_limits: &wgpu::Limits, required_features: wgpu::Features) -> wgpu::Limits {
+        let max_immediate_size = if required_features.contains(wgpu::Features::IMMEDIATES) { adapter_limits.max_immediate_size } else { 0 };
+        crate::gpu::limits::apply(Self::required_device_limits_baseline(adapter_limits, max_immediate_size), adapter_limits, required_features)
+    }
+
+    #[cfg(test)]
     pub(crate) fn webgpu_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
-        wgpu::Limits {
+        Self::webgpu_required_limits_for(adapter_limits, wgpu::Features::empty())
+    }
+
+    /// Chooses `wgpu::Limits` for a browser WebGPU adapter, applying any `set_gpu_limits` modifier.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn webgpu_required_limits_for(adapter_limits: &wgpu::Limits, required_features: wgpu::Features) -> wgpu::Limits {
+        let base = wgpu::Limits {
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             ..wgpu::Limits::default().using_resolution(adapter_limits.clone())
-        }
+        };
+        crate::gpu::limits::apply(base, adapter_limits, required_features)
     }
 
-    /// Chooses the `wgpu::Limits` to request for a browser WebGL2 adapter:
-    /// `Limits::downlevel_webgl2_defaults()` with the adapter's texture resolution, buffer
-    /// alignment, and buffer size limits.
-    #[cfg_attr(not(any(all(target_arch = "wasm32", feature = "webgl"), test)), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn webgl2_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
-        wgpu::Limits {
+        Self::webgl2_required_limits_for(adapter_limits, wgpu::Features::empty())
+    }
+
+    /// Chooses `wgpu::Limits` for a browser WebGL2 adapter, applying any `set_gpu_limits` modifier.
+    #[cfg_attr(not(any(all(target_arch = "wasm32", feature = "webgl"), test)), allow(dead_code))]
+    pub(crate) fn webgl2_required_limits_for(adapter_limits: &wgpu::Limits, required_features: wgpu::Features) -> wgpu::Limits {
+        let base = wgpu::Limits {
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             ..wgpu::Limits::downlevel_webgl2_defaults()
                 .using_resolution(adapter_limits.clone())
                 .using_alignment(adapter_limits.clone())
-        }
+        };
+        crate::gpu::limits::apply(base, adapter_limits, required_features)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -314,9 +330,7 @@ impl Gpu {
         let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
         let required_features = adapter.features() & optional_features;
         let adapter_limits = adapter.limits();
-        // A compositor that asks for immediates (`Compositor::features`) gets all the adapter has.
-        let max_immediate_size = if required_features.contains(wgpu::Features::IMMEDIATES) { adapter_limits.max_immediate_size } else { 0 };
-        let required_limits = Self::required_device_limits(&adapter_limits, max_immediate_size);
+        let required_limits = Self::required_device_limits_for(&adapter_limits, required_features);
         let made = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rune"),
             required_features,
@@ -730,6 +744,33 @@ pub(super) fn apply_gpu_memory_policy(
     if choose(policy) {
         invalidate();
     }
+}
+
+/// Customizes the `wgpu::Limits` requested for GPU devices created from now on, process-wide.
+///
+/// `modify(adapter, limits)` receives the adapter's limits and a mutable copy of Rune's baseline
+/// limits. Results are clamped to `[runes_own, adapter]` and feature-gated limits (such as
+/// `max_immediate_size`) remain disabled unless their feature is enabled, so raising limits
+/// cannot fail device creation or drop Rune's own minimums. Call before [`prewarm_gpu`],
+/// [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or [`crate::App::run`] (or use
+/// [`crate::App::gpu_limits`]); any prewarmed or parked GPU is restarted (macOS) or discarded
+/// (Windows/Linux). Live devices keep their existing limits; devices recreated after loss use
+/// the new modifier.
+///
+/// ```no_run
+/// rune::set_gpu_limits(|adapter, limits| {
+///     limits.max_texture_array_layers = adapter.max_texture_array_layers;
+/// });
+/// ```
+pub fn set_gpu_limits(modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static) {
+    apply_gpu_limits(modify, crate::gpu::limits::set, invalidate_prewarm_for_policy);
+}
+
+/// Installs the modifier before invalidating any prewarmed or parked GPU so a restarted thread
+/// always reads the new modifier.
+pub(super) fn apply_gpu_limits<F>(modify: F, install: impl FnOnce(F), invalidate: impl FnOnce()) {
+    install(modify);
+    invalidate();
 }
 
 fn invalidate_prewarm_for_policy() {
