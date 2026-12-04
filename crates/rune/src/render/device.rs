@@ -29,10 +29,11 @@ pub struct Gpu {
 static DIRECT_VULKAN_BYPASSED: AtomicBool = AtomicBool::new(false);
 
 /// The most views and buffers a device binds at once (`Limits::max_non_sampler_bindings`).
-/// D3D12 sizes its shader-visible heap from it and can't grow it: each layer target holds about
-/// five of these, so 4,096 ran out at 1,024 layers in one frame.
+/// D3D12 sizes its shader-visible heap from it and can't grow it: each layer target holds 8–10
+/// descriptors (2 bind groups, 4–5 each), so 1,024 layers need ~10,240+ on Windfoil; 16,384 clears
+/// that with headroom while cutting static heap commit ~75% vs 65,536.
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_VIEWS: u32 = 65_536;
+pub(super) const MAX_VIEWS: u32 = 16_384;
 
 /// Vulkan loaders crash when two threads create instances or devices at once (seen with
 /// parallel GPU tests on lavapipe), so Rune creates them one at a time.
@@ -255,10 +256,9 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn required_device_limits(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
         let defaults = wgpu::Limits::default();
-        // Views and buffers bound at once (D3D12's shader-visible descriptor heap, which wgpu sizes from
-        // this limit when it makes the device). wgpu's default, a million, is a 32-64 MB heap on
-        // Windows; 65,536 is far more than Rune binds and keeps it to a few MB (a bare wgpu window:
-        // 82.0 MB private bytes with a million, 24.8 MB with 65,536; a bare D3D12 window, 14.1 MB).
+        // Views and buffers bound at once (D3D12's static shader-visible descriptor heap).
+        // wgpu's 1,000,000 default commits tens of MB on Windows; `MAX_VIEWS` (16,384) clears
+        // 1,024-layer Windfoil bursts (~8–10 descriptors/target across 2 bind groups) with headroom.
         let views = MAX_VIEWS.min(adapter_limits.max_non_sampler_bindings);
         let base = if adapter_limits.max_inter_stage_shader_variables < defaults.max_inter_stage_shader_variables
             || adapter_limits.max_color_attachments < defaults.max_color_attachments
@@ -800,3 +800,6 @@ fn report_gpu_allocations(device: wgpu::Device) {
 #[cfg(test)]
 #[path = "device_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "device_limits_tests.rs"]
+mod limits_tests;

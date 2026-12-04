@@ -50,7 +50,7 @@ fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapter
     let desktop = Gpu::required_device_limits(&full, 128);
     assert_eq!(desktop.max_uniform_buffer_binding_size, wgpu::Limits::default().max_uniform_buffer_binding_size);
     assert_eq!(desktop.max_immediate_size, 128);
-    assert!(desktop.max_non_sampler_bindings <= 65_536);
+    assert!(desktop.max_non_sampler_bindings <= super::MAX_VIEWS);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
