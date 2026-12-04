@@ -141,6 +141,46 @@ define_flags! {
         value: FlagValue::Required("NAME"),
         description: "start from a named scene (--list-scenes)",
     },
+    VideoFps => {
+        name: "--video-fps",
+        value: FlagValue::Required("N"),
+        description: "encoded frame rate (default --fps)",
+    },
+    Seekable => {
+        name: "--seekable",
+        value: FlagValue::None,
+        description: "encode all-intra H.264 or VP9 for frame-accurate seeking",
+    },
+    UntilIdle => {
+        name: "--until-idle",
+        value: FlagValue::Required("SECS"),
+        description: "stop after continuous idle with no remaining events or scheduled wakes",
+    },
+    MaxDuration => {
+        name: "--max-duration",
+        value: FlagValue::Required("SECS"),
+        description: "cap total virtual capture time",
+    },
+    ClipOut => {
+        name: "--clip-out",
+        value: FlagValue::Required("PATH.json"),
+        description: "write machine-readable clip metadata",
+    },
+    StageOnly => {
+        name: "--stage-only",
+        value: FlagValue::None,
+        description: "crop playground pixel outputs to the stage",
+    },
+    Json => {
+        name: "--json",
+        value: FlagValue::None,
+        description: "list scenes as JSON",
+    },
+    ListStories => {
+        name: "--list-stories",
+        value: FlagValue::Optional("PATH.json"),
+        description: "list story metadata as JSON without a window (default stdout)",
+    },
     ListScenes => {
         name: "--list-scenes",
         value: FlagValue::None,
@@ -159,7 +199,7 @@ define_flags! {
     WholeWindow => {
         name: "--whole-window",
         value: FlagValue::None,
-        description: "capture the whole window instead of only the stage with --playground and --snap",
+        description: "capture the whole window; keyed crops can search outside the playground stage",
     },
     Settle => {
         name: "--settle",
@@ -260,7 +300,7 @@ define_flags! {
         name: "--crop",
         value: FlagValue::Required("x,y,w,h|KEY"),
         repeatable: true,
-        description: "crop --snap to a key/path or stack x,y,w,h regions in --strip (repeatable)",
+        description: "crop pixel outputs to a key/path or stack x,y,w,h regions in --strip (repeatable)",
     },
     Every => {
         name: "--every",

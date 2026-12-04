@@ -9,6 +9,7 @@ use super::*;
 
 pub(crate) struct Trace {
     out: Out,
+    header: Option<Value>,
     next_id: u32,
     ids: HashMap<String, u32>,
     described: HashMap<u32, (String, &'static str, &'static str)>,
@@ -149,15 +150,25 @@ impl Trace {
             std::fs::create_dir_all(d).ok();
         }
         let file = std::fs::File::create(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        let mut out = Out::new(file);
+        let out = Out::new(file);
         let mut header = json!({
             "type": "header", "launch": "rune", "width": size.0, "height": size.1,
             "hz": fps, "scale": scale, "platform": "rune", "units": "pt", "clock": clock,
         });
         if clock == "wall" { header["timestamp"] = "cpu-submit".into(); }
-        writeln!(out, "{header}").ok();
-        Trace { out, next_id: 1, ids: HashMap::new(), described: HashMap::new(), states: HashMap::new(), scrolled: HashMap::new(), effects: HashMap::new(),
+        Trace { out, header: Some(header), next_id: 1, ids: HashMap::new(), described: HashMap::new(), states: HashMap::new(), scrolled: HashMap::new(), effects: HashMap::new(),
             goals: HashMap::new(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) }
+    }
+
+    pub(crate) fn crop(&mut self, rect: Option<[u32; 4]>, scale: f32) {
+        if let (Some(header), Some(rect)) = (&mut self.header, rect) {
+            header["cropPx"] = json!(rect);
+            header["cropOriginPt"] = json!([rect[0] as f64 / f64::from(scale), rect[1] as f64 / f64::from(scale)]);
+        }
+    }
+
+    fn write_header(&mut self) {
+        if let Some(header) = self.header.take() { writeln!(self.out, "{header}").ok(); }
     }
 
     /// Holds each frame's line until its present time arrives from `source`, then writes
@@ -215,6 +226,7 @@ impl Trace {
     }
 
     pub(crate) fn frame_timed_core(&mut self, rt: &mut crate::runtime::RuntimeCore, t_ms: f64, cpu_ms: f64, timing: FrameTiming) {
+        self.write_header();
         let els = rt.elements();
         let settled = rt.settled;
         let mut metas = Vec::new();
@@ -445,6 +457,7 @@ impl Trace {
 
 impl Drop for Trace {
     fn drop(&mut self) {
+        self.write_header();
         if let Some((stats, app)) = &self.surface {
             eprintln!("rune: frames {}", crate::frame::surface_stats::read(stats).summary());
             if let Some(app) = app { eprintln!("rune: app {}", app()); }

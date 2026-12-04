@@ -19,6 +19,7 @@ pub(super) struct OutputSink<'a> {
     pub(super) strip: Vec<Vec<u8>>,
     pub(super) crops_px: Vec<[u32; 4]>,
     pub(super) frames_written: usize,
+    pub(super) clip_crop: &'a std::cell::Cell<Option<[u32; 4]>>,
     pub(super) snap_crop: &'a std::cell::Cell<Option<[u32; 4]>>,
     pub(super) cpu_boot: &'a std::cell::RefCell<Option<crate::render::cpu_boot::tool::Tool>>,
 }
@@ -32,6 +33,19 @@ impl OutputSink<'_> {
         {
             paint_traffic_lights(&mut px, wp, hp, self.scale, &lights);
         }
+        if shot.snap && let (Some(path), Some(r)) = (&self.args.snap, self.snap_crop.get()) {
+            crate::render::write_png(path, r[2], r[3], &crate::tooling::crop::crop(&px, wp, r))
+                .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+        } else if shot.snap {
+            self.writer.set_size((wp, hp));
+            self.writer.png(self.args.snap.clone().unwrap(), px.clone()).unwrap_or_else(|e| die(&e));
+        }
+        let (wp, hp) = if let Some(r) = self.clip_crop.get() {
+            px = crate::tooling::crop::padded(&px, (wp, hp), r);
+            (r[2], r[3])
+        } else { (wp, hp) };
+        self.writer.set_size((wp, hp));
+        self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, (wp, hp)).unwrap_or_else(|e| die(&e));
         if shot.dump {
             if self.args.strip.is_some() {
                 self.strip.push(crate::tooling::tile(&px, wp, hp, &self.crops_px, self.gap));
@@ -43,27 +57,21 @@ impl OutputSink<'_> {
                     .unwrap_or_else(|e| die(&e));
             }
         }
-        if shot.snap && let (Some(path), Some(r)) = (&self.args.snap, self.snap_crop.get()) {
-            crate::render::write_png(path, r[2], r[3], &crate::tooling::crop::crop(&px, wp, r))
-                .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        } else if shot.snap {
-            self.writer.set_size((wp, hp));
-            self.writer.png(self.args.snap.clone().unwrap(), px.clone()).unwrap_or_else(|e| die(&e));
-        }
+        if shot.dump || shot.video { self.frames_written += 1; }
         if shot.video {
-            self.frames_written += 1;
+            if !self.writer.has_video() && let Some(path) = &self.args.video {
+                self.writer.video(path, self.args.video_rate(), self.args.seekable)
+                    .unwrap_or_else(|e| die(&e));
+            }
             self.writer.frame(px).unwrap_or_else(|e| die(&e));
         }
     }
 
-    pub(super) fn rebind(&mut self, px: (u32, u32), fps: f64) -> bool {
+    pub(super) fn rebind(&mut self, px: (u32, u32)) -> bool {
         self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, px)
             .unwrap_or_else(|e| die(&e));
         self.writer.set_size(px);
-        if let Some(path) = &self.args.video && !self.writer.has_video() {
-            self.writer.video(path, fps).unwrap_or_else(|e| die(&e));
-        }
-        self.writer.has_video()
+        self.args.video.is_some()
     }
 }
 
@@ -114,7 +122,7 @@ pub(super) fn rebind_capture_target(
         ov.set_srgb_blend(new_srgb);
         ui.set_format(&state.gpu.device, new_format);
     }
-    state.has_video = sink.rebind((new_wp, new_hp), fps);
+    state.has_video = sink.rebind((new_wp, new_hp));
     if state.trace.is_none() && let Some(p) = &args.trace {
         let mut tr = Trace::open(p, win.size, fps, scale);
         tr.all = args.trace_all;

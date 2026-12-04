@@ -11,6 +11,8 @@ use super::*;
 mod app;
 #[path = "headless/capture.rs"]
 mod capture;
+#[path = "headless/clip.rs"]
+mod clip;
 #[path = "headless/chrome.rs"]
 mod chrome;
 #[path = "headless/frame.rs"]
@@ -139,16 +141,13 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
         if args.html.is_some() {
             return crate::tooling::html::export(app, &key, &args).map_err(StartError::Window);
         }
-        if args.list_scenes {
-            for (n, _) in app.spec.scenes { println!("{n}"); }
-            return Ok(());
-        }
+        if super::discovery::list(&mut app, &args).map_err(StartError::Headless)? { return Ok(()); }
         #[cfg(feature = "hot")]
         if args.snap_on_patch.is_some() {
             crate::hot::snap_window(app, args);
             return Ok(());
         }
-    } else if args.html.is_some() || args.list_scenes {
+    } else if args.html.is_some() || args.list_scenes || args.list_stories.is_some() {
         return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
     }
     let initial_size = args.size.unwrap_or(app.spec.size);
@@ -162,7 +161,7 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
 /// a window opened dynamically via `rune::open_window`.
 pub(crate) fn run_headless_windows(windows: Vec<crate::AnyWindowSpec>, args: Args, scale: f32) -> Result<(), StartError> {
     let _opened = OpenedGuard::new();
-    if args.html.is_some() || args.list_scenes {
+    if args.html.is_some() || args.list_scenes || args.list_stories.is_some() {
         return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
     }
     let initial_size = args.size.unwrap_or((800.0, 600.0));
@@ -281,10 +280,7 @@ fn run_headless_pool(
         publish_run(&args, &script, &timeline, scale, size);
     }
     let (wp, hp) = dims_px(size, scale);
-    let mut writer = crate::tooling::record::Writer::new((wp, hp));
-    if pool.capture.is_some() && let Some(path) = &args.video {
-        writer.video(path, timeline.fps).unwrap_or_else(|e| die(&e));
-    }
+    let writer = crate::tooling::record::Writer::new((wp, hp));
 
     let Timeline { fps, dt, start_frame, frames, snap_frame, ref tree_frames, last_frame } = timeline;
     let t0 = crate::time::now();
@@ -357,7 +353,8 @@ fn run_headless_pool(
     let gap = (4.0 * scale) as u32;
     let wall = crate::time::now();
     let mut next_ev = 0;
-    let has_video = writer.has_video();
+    let has_video = args.video.is_some();
+    let clip_crop = std::cell::Cell::new(None::<[u32; 4]>);
     let snap_crop = std::cell::Cell::new(None::<[u32; 4]>);
     let cpu_boot = std::cell::RefCell::new(args.cpu_boot.clone().map(|dir| {
         crate::render::cpu_boot::tool::Tool::new(dir, args.cpu_boot_threads, gpu.adapter.get_info().vendor)
@@ -372,6 +369,7 @@ fn run_headless_pool(
         crops_px,
         frames_written: 0,
         snap_crop: &snap_crop,
+        clip_crop: &clip_crop,
         cpu_boot: &cpu_boot,
     };
 
@@ -414,7 +412,9 @@ fn run_headless_pool(
         wake,
         settle_outcome: None,
         snap_crop: &snap_crop,
+        clip_crop: &clip_crop,
         cpu_boot: &cpu_boot,
+        crop_locked: false,
         loop_check: super::loop_check::Tally::default(),
         cpu_ms: Vec::new(),
         anim_ms: Vec::new(),
@@ -434,7 +434,10 @@ fn run_headless_pool(
         pool.drain_opened(&args, &desktop, None, false);
     }
 
+    let mut stop = clip::IdleStop::default();
+    let mut last_rendered = 0;
     for k in 0..=last_frame {
+        last_rendered = k;
         let real_t = k as f64 * dt;
         #[cfg(not(target_arch = "wasm32"))]
         if args.realtime {
@@ -640,12 +643,20 @@ fn run_headless_pool(
         {
             return Err(pool.missing_window_error());
         }
+        let idle = pool.capture.is_some() && pool.windows.iter().filter(|w| !w.finished())
+            .all(|w| w.idle && w.app.rt().wake_deadline().is_none() && !w.app.rt().needs_commit());
+        let can_stop = stop.frame(k, dt, idle, next_ev == script.len(), args.until_idle);
+        // Explicit snapshots/tree checkpoints are obligations even if motion already stopped.
+        let checkpoints_done = (args.at.is_none() && args.at_mark.is_none() || k >= snap_frame)
+            && tree_frames.iter().all(|&(f, _)| k >= f);
+        if can_stop && k >= start_frame && checkpoints_done { break; }
     }
 
     if pool.capture.is_none() {
         return Err(pool.missing_window_error());
     }
 
+    clip::finish_snapshot(&mut state, &mut pool, last_rendered);
     for (shot, px) in state.readback.finish(&gpu.device) { sink.deliver(shot, px); }
     for w in &mut pool.windows { w.app.rt_mut().interaction_flush(); }
     let written = sink.frames_written;
@@ -654,14 +665,16 @@ fn run_headless_pool(
     }
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
 
-    if let Some(p) = &args.strip { write_strip(p, &sink.strip, (state.wp, state.hp), &sink.crops_px, gap, args.cols); }
+    let pixel_size = clip_crop.get().map_or((state.wp, state.hp), |r| (r[2], r[3]));
+    if let Some(p) = &args.strip { write_strip(p, &sink.strip, pixel_size, &sink.crops_px, gap, args.cols); }
+    clip::write(&args, &state, &script[..next_ev], pixel_size, written, stop.idle_at())?;
     if let (Some(g), Some(p)) = (state.gate.take(), &gate_out) {
         crate::motion_gate::evidence("", &g.rec, Some(p.display().to_string()));
         let text: String = crate::motion_gate::check(&g.rec).iter().map(|f| format!("{f}\n")).collect();
         std::fs::write(p, text).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
     }
 
-    if !report_run_summary(&mut state, &mut pool, fps, frames, last_frame, wall) {
+    if !report_run_summary(&mut state, &mut pool, fps, frames, last_rendered, wall) {
         std::process::exit(3);
     }
     Ok(())

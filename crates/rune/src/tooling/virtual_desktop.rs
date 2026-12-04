@@ -448,7 +448,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let comp = Composite::new(&gpu, &backdrop, (wp, hp));
     let mut writer = crate::tooling::record::Writer::new((wp, hp));
     if let Some(path) = &args.video {
-        writer.video(path, fps).unwrap_or_else(|e| die(&e));
+        writer.video(path, args.video_rate(), args.seekable).unwrap_or_else(|e| die(&e));
     }
     let target = Offscreen::with_format(&gpu.device, wp, hp, OFFSCREEN_FORMAT_LINEAR);
     let mut readback = crate::tooling::record::Readback::new(&gpu.device, &target, crate::tooling::record::DEPTH);
