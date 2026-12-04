@@ -7469,7 +7469,7 @@ index d52539a48..b0658e0ba 100644
              c.ignore_error();
          }
 diff --git a/src/platform_impl/linux/x11/window.rs b/src/platform_impl/linux/x11/window.rs
-index 3cdcecfd3..273032da5 100644
+index 3cdcecfd3..a4b6b9808 100644
 --- a/src/platform_impl/linux/x11/window.rs
 +++ b/src/platform_impl/linux/x11/window.rs
 @@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
@@ -7484,7 +7484,7 @@ index 3cdcecfd3..273032da5 100644
      pub cursor_hittest: Option<bool>,
  }
  
-+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
++#[derive(Copy, Clone, Debug, Default)]
 +enum SyncRequestState {
 +    #[default]
 +    Idle,
@@ -7699,7 +7699,7 @@ index 3cdcecfd3..273032da5 100644
      pub(crate) fn visibility_notify(&self) {
          let mut shared_state = self.shared_state_lock();
 diff --git a/src/platform_impl/linux/x11/xdisplay.rs b/src/platform_impl/linux/x11/xdisplay.rs
-index 79da0d1fa..417c2e530 100644
+index 79da0d1fa..0866c2ab3 100644
 --- a/src/platform_impl/linux/x11/xdisplay.rs
 +++ b/src/platform_impl/linux/x11/xdisplay.rs
 @@ -9,8 +9,9 @@ use crate::window::CursorIcon;
@@ -7733,7 +7733,7 @@ index 79da0d1fa..417c2e530 100644
 +            .extension_information(sync::X11_EXTENSION_NAME)
 +            .ok()
 +            .flatten()
-+            .is_some_and(|ext| ext.present)
++            .is_some()
 +            && xcb
 +                .sync_initialize(3, 1)
 +                .ok()

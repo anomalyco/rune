@@ -123,7 +123,7 @@ impl XConnection {
             .extension_information(sync::X11_EXTENSION_NAME)
             .ok()
             .flatten()
-            .is_some_and(|ext| ext.present)
+            .is_some()
             && xcb
                 .sync_initialize(3, 1)
                 .ok()

@@ -67,7 +67,7 @@ pub struct SharedState {
     pub cursor_hittest: Option<bool>,
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Default)]
 enum SyncRequestState {
     #[default]
     Idle,
