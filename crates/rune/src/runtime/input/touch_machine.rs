@@ -24,8 +24,6 @@ pub(super) const SPAN_SLOP: f32 = TOUCH_SLOP * 2.0;
 pub(super) const MIN_SPAN: f32 = 16.0;
 /// Angular turn (degrees) before two-finger rotation emits `Began` (subtracted on activation).
 pub(super) const ROTATE_SLOP_DEG: f32 = 8.0;
-/// A finger held this long (seconds) before lifting throws nothing.
-pub(super) const FLING_HOLD: f64 = 0.1;
 
 /// One active finger on a touchscreen: its platform id and latest window-point position.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,12 +92,10 @@ pub(super) struct Finger {
     pub(super) origin: (f32, f32),
     /// Latest window-point position, used as the anchor if a second finger joins.
     pub(super) pos: (f32, f32),
-    /// Travel along the pan's axis (vertical until a pan picks horizontal) at the last event,
-    /// and that event's time.
-    pub(super) last: f32,
+    /// Timestamp of the latest down or move event.
     pub(super) at: f64,
-    /// Points per second along the pan's axis.
-    pub(super) velocity: f32,
+    /// Rolling window of `(time, travel)` along the pan's axis (vertical until a pan picks horizontal).
+    pub(super) vel: crate::runtime::scroll_trackpad::VelocityTrack,
     pub(super) mode: Mode,
 }
 
@@ -192,6 +188,7 @@ impl TwoFinger {
 }
 
 /// Whole touchscreen contact lifecycle, stepped by [`step_touch`].
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum TouchState {
     #[default]
@@ -270,7 +267,7 @@ pub(super) struct SlopResolution {
 /// Events fed into [`step_touch`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum TouchInput {
-    StartSingle(Finger),
+    StartSingle { id: u64, pos: (f32, f32), time: f64, mode: Mode },
     SecondDown { id: u64, pos: (f32, f32), targets: TwoFingerTargets },
     Move { id: u64, pos: (f32, f32), time: f64, slop: Option<SlopResolution> },
     End { id: u64, pos: (f32, f32), time: f64, cancelled: bool },
@@ -334,8 +331,9 @@ pub(super) fn wrap_deg(deg: f32) -> f32 {
 /// Pure transition function for touchscreen contact state.
 pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<TouchEffect> {
     match (*state, input) {
-        (TouchState::Idle, TouchInput::StartSingle(f)) => {
-            *state = TouchState::Single(f);
+        (TouchState::Idle, TouchInput::StartSingle { id, pos, time, mode }) => {
+            let vel = crate::runtime::scroll_trackpad::VelocityTrack::new(time, 0.0);
+            *state = TouchState::Single(Finger { id, origin: pos, pos, at: time, vel, mode });
             Effects::none()
         }
         (TouchState::Single(f), TouchInput::SecondDown { id, pos, targets })
@@ -415,6 +413,7 @@ fn step_single_move(
     time: f64,
     slop: Option<SlopResolution>,
 ) -> Effects<TouchEffect> {
+    let (prev_pos, prev_at, was_horizontal) = (f.pos, f.at, f.mode.horizontal());
     f.pos = pos;
     let (dx, dy) = (pos.0 - f.origin.0, pos.1 - f.origin.1);
     let mut effects = Effects::none();
@@ -479,12 +478,16 @@ fn step_single_move(
         }
         effects.push(TouchEffect::CancelHold);
     }
-    let along = if f.mode.horizontal() { dx } else { dy };
-    let dt = time - f.at;
-    if dt > 0.0 {
-        f.velocity = (along - f.last) / dt as f32;
+    let horizontal = f.mode.horizontal();
+    let along = if horizontal { dx } else { dy };
+    let prev_along = if horizontal { prev_pos.0 - f.origin.0 } else { prev_pos.1 - f.origin.1 };
+    if horizontal != was_horizontal {
+        f.vel = crate::runtime::scroll_trackpad::VelocityTrack::new(prev_at, prev_along);
     }
-    (f.last, f.at) = (along, time);
+    f.vel.record(time, along - prev_along, along);
+    if time >= f.at {
+        f.at = time;
+    }
     match f.mode {
         Mode::Pan { scroll, .. } => effects.push(TouchEffect::PanMove { scroll, along }),
         Mode::Drag => effects.push(TouchEffect::PointerMove(pos)),
@@ -510,7 +513,7 @@ fn step_single_end(
     let mut effects = Effects::none();
     effects.push(TouchEffect::CancelHold);
     let pan = matches!(f.mode, Mode::Pan { .. });
-    let velocity = if pan && !cancelled && time - f.at < FLING_HOLD { f.velocity } else { 0.0 };
+    let velocity = if pan && !cancelled { f.vel.release_velocity(time) } else { 0.0 };
     effects.push(TouchEffect::EndScroll { scroll: f.mode.scroll(), velocity });
     if let Mode::Edge { node, edge } = f.mode {
         effects.push(TouchEffect::EdgeDrag {

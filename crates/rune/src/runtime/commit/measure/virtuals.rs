@@ -61,17 +61,16 @@ impl Measurement<'_> {
                 let end = children(nodes, si).map(|c| if v.horizontal { nodes[c].target[0] + nodes[c].local.w } else { nodes[c].target[1] + nodes[c].local.h }).fold(0.0f32, f32::max);
                 v.tail = (end - c_pos - c_ext).max(0.0);
             }
-            let st = self.scrolls.get_mut(&scroll.id);
             let sticky = !v.horizontal && scroll_spec.stick_bottom;
             let kept = self.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
-            let held = !v.horizontal && ((pin_bottom && sticky) || (!kept && st.as_ref().map_or(sticky, |s| s.pinned())));
+            let held = !v.horizontal && ((pin_bottom && sticky) || (!kept && self.scrolls.get(&scroll.id).map_or(sticky, |s| s.pinned())));
             let owned = self.scroll_requests.owns(&v.scroll_path);
-            let offset = if let Some(st) = st {
-                if !held && !owned {
-                    if v.horizontal { st.shift_anchor_x(v.anchor_delta()); } else { st.shift_anchor(v.anchor_delta()); }
-                }
+            if !held && !owned {
+                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll.id, v.horizontal, v.anchor_delta());
+            }
+            let offset = self.scrolls.get(&scroll.id).map_or(0.0, |st| {
                 if v.horizontal { st.x.offset as f32 } else { st.offset as f32 }
-            } else { 0.0 };
+            });
             let (offset, pinned) = v.locate(offset, held);
             retry |= v.viewport_uncovered(offset, pinned);
         }
@@ -408,9 +407,9 @@ impl Measurement<'_> {
         let delta = if held || owned { 0.0 } else { v.anchor_delta() };
         offset = (offset + delta).max(0.0);
         if !held && !owned
-            && let Some(st) = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get_mut(id))
+            && let Some(&scroll_id) = self.path_ids.get(scroll_path)
         {
-            if horizontal { st.shift_anchor_x(delta); } else { st.shift_anchor(delta); }
+            scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
         }
         // Rows new since the last commit spread over frames, unless this pass is a retry to
         // fill the viewport or a settle. A list's first showing is all new rows: it mounts
