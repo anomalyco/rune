@@ -103,6 +103,8 @@ pub(in crate::runtime) enum Action {
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
     FrameCaptured(u64, Result<crate::FramePixels, crate::CaptureError>),
+    /// A `Tx::after_presented` or `OverlayHandle::after_presented` callback's id and outcome.
+    AfterPresented(u64, crate::PresentedOutcome),
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
     SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
@@ -528,6 +530,7 @@ impl RuntimeCore {
                 true
             }
             Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
+            Action::AfterPresented(id, outcome) => self.run_after_presented(app, id, outcome, one),
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
             Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
@@ -598,6 +601,98 @@ impl RuntimeCore {
         );
         self.host.frame_captures.clear();
         self.frame.queue.retain(|a| !matches!(a, Action::FrameCaptured(..)));
+    }
+
+    /// Whether any `Tx::after_presented` or `OverlayHandle::after_presented` callback waits for
+    /// the next drawn frame.
+    #[inline]
+    pub(crate) fn has_pending_after_presented(&self) -> bool {
+        self.host.after_presented.has_pending()
+    }
+
+    /// Takes the `after_presented` callback IDs waiting for the frame about to present.
+    pub(crate) fn take_after_presented(&mut self) -> Vec<u64> {
+        self.host.after_presented.take_pending()
+    }
+
+    /// Enqueues a pre-boxed callback (used by `OverlayHandle::after_presented`) for the next
+    /// visible frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn enqueue_after_presented_fn(&mut self, f: crate::frame::after_presented::AfterPresentedFn) {
+        self.host.after_presented.enqueue_fn(f);
+    }
+
+    /// Queues an `after_presented` outcome for the next frame's action drain (used by headless,
+    /// offscreen, and web hosts).
+    pub(crate) fn answer_after_presented(&mut self, id: u64, outcome: crate::PresentedOutcome) {
+        self.frame.queue.push(Action::AfterPresented(id, outcome));
+    }
+
+    pub(in crate::runtime) fn run_after_presented(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: u64,
+        outcome: crate::PresentedOutcome,
+        one: &mut Tx,
+    ) -> bool {
+        let Some(f) = self.host.after_presented.take_callback(id) else { return false };
+        f(app.states(), outcome, one);
+        true
+    }
+
+    /// Runs one `after_presented` callback immediately on the UI thread inside an update
+    /// transaction, latching all `Tx` requests it makes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn deliver_after_presented(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: u64,
+        outcome: crate::PresentedOutcome,
+    ) -> bool {
+        let Some(f) = self.host.after_presented.take_callback(id) else { return false };
+        let (mut one, stall) = self.begin_update(app);
+        if self.panic_recovery_enabled() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f(app.states(), outcome, &mut one);
+            })) {
+                Ok(()) => {
+                    self.finish_update(app, stall, one, true, false);
+                }
+                Err(payload) => {
+                    drop(one);
+                    stall.end_named("an `after_presented` callback");
+                    self.handle_caught_panic(app, crate::PanicPhase::Update, payload);
+                }
+            }
+        } else {
+            f(app.states(), outcome, &mut one);
+            self.finish_update(app, stall, one, true, false);
+        }
+        true
+    }
+
+    /// Answers every pending or in-flight `after_presented` callback with
+    /// [`PresentedOutcome::Discarded`] while app state is still alive. Bounded against callbacks
+    /// that keep registering new callbacks during teardown.
+    pub(crate) fn cancel_after_presented(&mut self, app: &mut dyn AppDriver) {
+        for _ in 0..64 {
+            for id in self.host.after_presented.take_all_unanswered_ids() {
+                self.frame.queue.push(Action::AfterPresented(id, crate::PresentedOutcome::Discarded));
+            }
+            let Some(pos) = self.frame.queue.iter().position(|a| matches!(a, Action::AfterPresented(..))) else { return };
+            let Action::AfterPresented(id, outcome) = self.frame.queue.remove(pos) else { unreachable!() };
+            let mut one = self.transaction(app);
+            self.run_after_presented(app, id, outcome, &mut one);
+            self.latch_requests(app, &mut one);
+            merge(&mut self.frame.pending, one);
+            self.commit.dirty = true;
+        }
+        eprintln!(
+            "rune: after_presented callbacks kept re-registering during teardown; dropping {}",
+            self.host.after_presented.len_callbacks()
+        );
+        self.host.after_presented.clear();
+        self.frame.queue.retain(|a| !matches!(a, Action::AfterPresented(..)));
     }
 
     pub(crate) fn queue_a11y_press(&mut self, path: String) {

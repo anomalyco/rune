@@ -1,0 +1,247 @@
+use std::time::Duration;
+
+use super::{
+    AfterPresentedQueue, AfterPresentedTracker, MAX_PENDING, PresentedOutcome, WaitKind,
+    wayland_layer_wait,
+};
+use crate::window::Presented;
+use crate::{Cx, El, Env, Runtime, Tx, el};
+
+#[derive(Default)]
+struct State {
+    outcomes: Vec<PresentedOutcome>,
+}
+
+fn view(_: &State, _: &mut Cx<State>) -> El {
+    el().size(40.0, 20.0)
+}
+
+fn surface_config() -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        width: 40,
+        height: 20,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        view_formats: vec![],
+        color_space: Default::default(),
+    }
+}
+
+#[test]
+fn tx_after_presented_is_cold_dedupes_clones_and_marks_frame_work() {
+    let mut tx = Tx::default();
+    assert!(tx.cold().is_none(), "unused Tx must not allocate TxCold");
+    assert!(!tx.frame_work());
+
+    tx.after_presented(|s: &mut State, outcome, _| s.outcomes.push(outcome));
+    assert!(tx.cold().is_some());
+    assert!(tx.frame_work(), "after_presented must count as frame work so update_if(false) still draws");
+
+    // Clones share the callback slot and only the first take succeeds.
+    let cloned = tx.clone();
+    let mut queue = AfterPresentedQueue::default();
+    for req in tx.take_cold(|cold| &mut cold.after_presented) {
+        queue.enqueue(req);
+    }
+    for req in cloned.cold().unwrap().after_presented.iter().cloned() {
+        queue.enqueue(req);
+    }
+    assert_eq!(queue.take_pending().len(), 1);
+    assert_eq!(queue.len_callbacks(), 1);
+}
+
+#[test]
+fn presented_outcome_distinguishes_fallback_from_discarded() {
+    let at = crate::time::now();
+    let timed = PresentedOutcome::Presented(Some(at));
+    let fallback = PresentedOutcome::Presented(None);
+    let discarded = PresentedOutcome::Discarded;
+
+    assert!(timed.is_presented());
+    assert!(!timed.is_discarded());
+    assert_eq!(timed.presented_at(), Some(at));
+
+    assert!(fallback.is_presented());
+    assert!(!fallback.is_discarded());
+    assert_eq!(fallback.presented_at(), None);
+    assert_ne!(fallback, discarded, "wl_surface.frame fallback must never conflate with Discarded");
+
+    assert!(!discarded.is_presented());
+    assert!(discarded.is_discarded());
+    assert_eq!(discarded.presented_at(), None);
+}
+
+#[test]
+fn wayland_layer_wait_prefers_wp_presentation_then_wl_frame_then_none() {
+    assert_eq!(wayland_layer_wait(Some(7), Some(3)), Some(WaitKind::WaylandPresentation(7)));
+    assert_eq!(wayland_layer_wait(None, Some(3)), Some(WaitKind::WaylandFrame(3)));
+    assert_eq!(wayland_layer_wait(None, None), None);
+}
+
+#[test]
+fn tracker_handles_wp_presentation_presented_and_discarded_without_conflation() {
+    let base = crate::time::now() + Duration::from_secs(5);
+    let mut tracker = AfterPresentedTracker::default();
+    assert!(tracker.is_empty());
+
+    assert!(tracker.push(WaitKind::WaylandPresentation(10), vec![1, 2]).is_empty());
+    assert!(tracker.push(WaitKind::WaylandPresentation(11), vec![3]).is_empty());
+    assert!(tracker.push(WaitKind::WaylandPresentation(12), vec![4]).is_empty());
+    assert!(tracker.has_pending_wayland_presentation());
+
+    let mut out = Vec::new();
+    // Unrelated wl_surface.frame done must not prematurely fire wp_presentation waits.
+    tracker.complete_wayland_frame(10, &mut out);
+    assert!(out.is_empty());
+
+    // Frame 10 presented with a real scanout Instant.
+    tracker.complete_wayland_presentation(10, PresentedOutcome::Presented(Some(base)), &mut out);
+    assert_eq!(
+        out,
+        vec![
+            (1, PresentedOutcome::Presented(Some(base))),
+            (2, PresentedOutcome::Presented(Some(base))),
+        ]
+    );
+    out.clear();
+
+    // Frame 11 discarded by compositor.
+    tracker.complete_wayland_presentation(11, PresentedOutcome::Discarded, &mut out);
+    assert_eq!(out, vec![(3, PresentedOutcome::Discarded)]);
+    out.clear();
+
+    // Frame 12 presented when clock_gettime failed: Presented(None), NOT Discarded.
+    tracker.complete_wayland_presentation(12, PresentedOutcome::Presented(None), &mut out);
+    assert_eq!(out, vec![(4, PresentedOutcome::Presented(None))]);
+    assert!(tracker.is_empty());
+    assert!(!tracker.has_pending_wayland_presentation());
+}
+
+#[test]
+fn tracker_handles_wl_surface_frame_fallback_as_presented_none() {
+    let mut tracker = AfterPresentedTracker::default();
+    assert!(tracker.push(WaitKind::WaylandFrame(42), vec![9, 10]).is_empty());
+    assert!(!tracker.has_pending_wayland_presentation());
+
+    let mut out = Vec::new();
+    tracker.complete_wayland_frame(41, &mut out);
+    assert!(out.is_empty(), "non-matching callback id must be ignored");
+
+    tracker.complete_wayland_frame(42, &mut out);
+    assert_eq!(
+        out,
+        vec![
+            (9, PresentedOutcome::Presented(None)),
+            (10, PresentedOutcome::Presented(None)),
+        ]
+    );
+    assert!(tracker.is_empty());
+}
+
+#[test]
+fn tracker_next_turn_waits_for_new_turn_before_firing_presented_none() {
+    let mut tracker = AfterPresentedTracker::default();
+    assert!(tracker.push(WaitKind::NextTurn { ready: false }, vec![5]).is_empty());
+
+    let mut out = Vec::new();
+    tracker.take_ready_next_turn(&mut out);
+    assert!(out.is_empty(), "must not fire during the present's own turn");
+
+    tracker.on_new_turn();
+    tracker.take_ready_next_turn(&mut out);
+    assert_eq!(out, vec![(5, PresentedOutcome::Presented(None))]);
+    assert!(tracker.is_empty());
+}
+
+#[test]
+fn tracker_discard_all_and_max_pending_eviction_report_discarded() {
+    let mut tracker = AfterPresentedTracker::default();
+    for i in 1..=(MAX_PENDING as u64) {
+        assert!(tracker.push(WaitKind::WaylandPresentation(i), vec![i]).is_empty());
+    }
+    assert_eq!(tracker.len(), MAX_PENDING);
+
+    // Exceeding MAX_PENDING evicts the oldest batch so callbacks never silently disappear.
+    let evicted = tracker.push(WaitKind::WaylandPresentation(999), vec![999]);
+    assert_eq!(evicted, vec![1]);
+    assert_eq!(tracker.len(), MAX_PENDING);
+
+    let mut out = Vec::new();
+    tracker.discard_all(&mut out);
+    assert_eq!(out.len(), MAX_PENDING);
+    assert!(out.iter().all(|&(_, outcome)| outcome == PresentedOutcome::Discarded));
+    assert!(tracker.is_empty());
+}
+
+#[test]
+fn tracker_drawable_completions_and_clockless_fallback() {
+    let at = crate::time::now();
+    let mut tracker = AfterPresentedTracker::default();
+    assert!(tracker.push(WaitKind::Drawable(7), vec![1]).is_empty());
+    assert!(tracker.push(WaitKind::Drawable(8), vec![2]).is_empty());
+    assert!(tracker.has_pending_drawable());
+
+    let mut waiting = Vec::new();
+    tracker.extend_waiting_drawables(&mut waiting);
+    assert_eq!(waiting, vec![7, 8]);
+
+    let mut out = Vec::new();
+    tracker.complete_drawable(7, PresentedOutcome::Presented(Some(at)), &mut out);
+    assert_eq!(out, vec![(1, PresentedOutcome::Presented(Some(at)))]);
+    out.clear();
+
+    tracker.resolve_drawables_without_clock(&mut out);
+    assert_eq!(out, vec![(2, PresentedOutcome::Presented(None))]);
+    assert!(!tracker.has_pending_drawable());
+}
+
+#[test]
+fn zero_overhead_when_unused_leaves_tracker_and_queue_empty() {
+    let mut tracker = AfterPresentedTracker::default();
+    assert!(tracker.push(WaitKind::WaylandPresentation(1), Vec::new()).is_empty());
+    assert!(tracker.is_empty());
+    assert!(!tracker.has_pending_wayland_presentation());
+    assert!(!tracker.has_pending_drawable());
+}
+
+#[test]
+fn identical_frame_skip_is_bypassed_while_after_presented_is_pending_and_resumes_after_take() {
+    let mut rt = Runtime::new(State::default(), view, (40.0, 20.0), Env::default());
+    rt.frame(0.0);
+
+    let cfg = surface_config();
+    let mut presented = None;
+    assert!(Presented::settle_core(&mut presented, rt.core(), &cfg, false, None, true, false));
+    let snap = presented.as_ref().expect("resting frame recorded");
+    assert!(snap.unchanged(&rt, &cfg, false, None), "ordinary resting frame skips identical redraw");
+
+    // Registering Tx::after_presented without changing any view state must bypass identical-frame skip.
+    let stale = rt.update_if(|_, tx| {
+        tx.after_presented(|s: &mut State, outcome, _| s.outcomes.push(outcome));
+        false
+    });
+    assert!(stale, "Tx::after_presented must mark the frame stale even when update_if returns false");
+    assert!(rt.core().has_pending_after_presented());
+    assert!(!rt.core().rests(), "runtime must not rest while after_presented is pending");
+
+    // Rebuild the identical view: unchanged() must return false while after_presented is pending!
+    rt.frame(0.0);
+    assert!(
+        !snap.unchanged(&rt, &cfg, false, None),
+        "identical-frame skip must be bypassed when after_presented is pending"
+    );
+    let mut settled = None;
+    assert!(
+        !Presented::settle_core(&mut settled, rt.core(), &cfg, false, None, true, false),
+        "settle must not go idle while after_presented is still pending"
+    );
+
+    // Once the frame takes the pending callbacks to present them, identical-frame skip resumes.
+    let taken = rt.core_mut().take_after_presented();
+    assert_eq!(taken.len(), 1);
+    assert!(!rt.core().has_pending_after_presented());
+    assert!(snap.unchanged(&rt, &cfg, false, None), "identical-frame skip resumes once no callback is pending");
+}

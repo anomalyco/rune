@@ -351,6 +351,9 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
             Err(reason) => return self.handle_non_degradable(name, reason),
         };
         self.active_degraded = degraded;
+        if rt.has_pending_after_presented() {
+            self.presenter.invalidate_full();
+        }
         match self.presenter.present_frame(hwnd, origin, size, alpha, &painted.rects) {
             Ok(true) => CpuPaintOutcome::Presented { degraded, newly_logged },
             Ok(false) => CpuPaintOutcome::Unchanged { degraded },

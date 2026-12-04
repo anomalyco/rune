@@ -191,6 +191,7 @@ impl OverlayCore {
         if self.poll_terminal_gpu_loss(app) {
             self.close_tokens();
             self.close_after_hidden(app);
+            self.close_after_presented(app);
             return;
         }
         self.record_wayland_display(event_loop);
@@ -414,6 +415,10 @@ impl OverlayCore {
         }
         if new_after_hidden {
             self.after_hidden_queued(app);
+        }
+        if app.take_after_presented() && self.presence.drawing() {
+            self.dirty = true;
+            self.release_frame_hold();
         }
         if requests.refollow && self.presence.shown() && let Some(point) = Self::sample_pointer(event_loop) {
             self.refollow(app, event_loop, point);

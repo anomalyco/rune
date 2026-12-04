@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::PresentedOutcome;
 use crate::frame::presented::MAX_PENDING;
 use crate::time::Instant;
 
@@ -50,7 +51,7 @@ pub(crate) fn timespec_to_instant(
 pub(crate) struct SurfacePresentationState {
     next_seq: u64,
     in_flight: VecDeque<u64>,
-    completed: VecDeque<(u64, Option<Instant>)>,
+    completed: VecDeque<(u64, PresentedOutcome)>,
 }
 
 impl SurfacePresentationState {
@@ -70,6 +71,15 @@ impl SurfacePresentationState {
 
     /// Records a compositor `presented` event for `seq`.
     pub(crate) fn on_presented(&mut self, seq: u64, at: Option<Instant>) {
+        self.record_outcome(seq, PresentedOutcome::Presented(at));
+    }
+
+    /// Records a compositor `discarded` event for `seq`.
+    pub(crate) fn on_discarded(&mut self, seq: u64) {
+        self.record_outcome(seq, PresentedOutcome::Discarded);
+    }
+
+    fn record_outcome(&mut self, seq: u64, outcome: PresentedOutcome) {
         let Some(pos) = self.in_flight.iter().position(|&s| s == seq) else {
             return;
         };
@@ -77,17 +87,20 @@ impl SurfacePresentationState {
         if self.completed.len() >= MAX_PENDING {
             self.completed.pop_front();
         }
-        self.completed.push_back((seq, at));
+        self.completed.push_back((seq, outcome));
     }
 
-    /// Records a compositor `discarded` event for `seq`.
-    pub(crate) fn on_discarded(&mut self, seq: u64) {
-        self.on_presented(seq, None);
-    }
-
-    /// Drains ready `(feedback_seq, presented_at)` pairs into `out`.
-    pub(crate) fn drain(&mut self, out: &mut Vec<(u64, Option<Instant>)>) {
+    /// Drains ready `(feedback_seq, outcome)` pairs into `out` without conflating `Presented(None)`
+    /// and `Discarded`.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn drain_outcomes(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
         out.extend(self.completed.drain(..));
+    }
+
+    /// Drains ready `(feedback_seq, presented_at)` pairs into `out` for `App::on_frame_presented`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn drain(&mut self, out: &mut Vec<(u64, Option<Instant>)>) {
+        out.extend(self.completed.drain(..).map(|(seq, outcome)| (seq, outcome.presented_at())));
     }
 
     /// Whether any feedback objects are still awaiting `presented` or `discarded`.

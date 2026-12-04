@@ -183,6 +183,9 @@ impl super::Renderer {
                 rt.answer_frame_capture(id, res);
             }
         }
+        for id in rt.take_after_presented() {
+            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+        }
     }
 }
 

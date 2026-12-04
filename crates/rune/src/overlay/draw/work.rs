@@ -306,6 +306,11 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         mut capture,
         ..
     } = prepared;
+    let after_presented_ids = if overlay.prewarm {
+        Vec::new()
+    } else {
+        overlay.app.rt_mut().take_after_presented()
+    };
     if overlay.core.poll_device_for_terminal_loss(overlay.app)
         || overlay.core.gpu.as_ref().is_none_or(|gpu| gpu.is_lost())
     {
@@ -314,6 +319,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         }
         drop((encoder, view, frame));
         overlay.core.note_frame_texture_released(overlay.app);
+        overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
         return crate::time::now();
     }
     let terminal = overlay.core.is_terminal_gpu_policy();
@@ -321,7 +327,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     // Submit synchronously first so any submit-time device loss is detected BEFORE
     // `pre_present_notify()`, `layer.request_frame()`, or `queue.present()`, and so `frame`
     // is dropped strictly before any surface teardown.
-    let submitted_on_worker = if capture.is_none() {
+    let submitted_on_worker = if capture.is_none() && after_presented_ids.is_empty() {
         let (Some(live), Some(renderer), Some(gpu)) = (
             overlay.core.surface.live_mut(),
             overlay.core.renderer.as_mut(),
@@ -351,6 +357,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
             }
             drop((encoder, frame));
             overlay.core.note_frame_texture_released(overlay.app);
+            overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
             return crate::time::now();
         };
         renderer.submit(&gpu.queue, encoder);
@@ -363,6 +370,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         }
         drop(frame);
         overlay.core.note_frame_texture_released(overlay.app);
+        overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
         return crate::time::now();
     }
     let (Some(live), Some(renderer), Some(gpu)) = (
@@ -375,6 +383,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         }
         drop(frame);
         overlay.core.note_frame_texture_released(overlay.app);
+        overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
         return crate::time::now();
     };
     if let Some(batch) = capture.take() {
@@ -386,15 +395,17 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     {
         drop(frame);
         overlay.core.note_frame_texture_released(overlay.app);
+        overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
         return crate::time::now();
     }
-    let materials_ok = frame::present_submitted(
+    let frame::PresentSubmitted { materials_ok, after_presented_wait } = frame::present_submitted(
         live,
         gpu,
         overlay.app.rt(),
         overlay.core.window_backdrop,
         frame,
         overlay.prewarm,
+        !after_presented_ids.is_empty(),
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         present_input,
         &mut overlay.core.on_materials,
@@ -412,6 +423,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     }
     // `frame` was consumed by `queue.present`: release texture tracking before post-present poll.
     overlay.core.note_frame_texture_released(overlay.app);
+    overlay.core.record_overlay_presented(overlay.app, after_presented_ids, after_presented_wait);
     if terminal {
         let _ = overlay.core.poll_device_for_terminal_loss(overlay.app);
     }

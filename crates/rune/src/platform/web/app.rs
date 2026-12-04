@@ -163,6 +163,10 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.cancel_frame_captures(app, error));
     }
 
+    pub(super) fn cancel_after_presented(&mut self) {
+        self.driver(|rt, app| rt.cancel_after_presented(app));
+    }
+
     pub(super) fn apply_init(
         &mut self,
         shared: &SharedCore,

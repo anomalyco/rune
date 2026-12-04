@@ -1,0 +1,137 @@
+//! One-shot `Tx::after_presented` coordination on native windows ([`Host`]).
+
+use super::Host;
+use crate::PresentedOutcome;
+use crate::frame::after_presented::WaitKind;
+use crate::window::DriverBridge;
+
+impl Host {
+    /// Records `ids` claimed by a just-presented visible window frame, waking the loop when
+    /// using the next-turn-after-present fallback.
+    pub(in crate::window) fn record_window_presented(&mut self, ids: Vec<u64>, wait: Option<WaitKind>) {
+        if ids.is_empty() {
+            return;
+        }
+        match wait {
+            Some(kind) => {
+                let wake_next = matches!(kind, WaitKind::NextTurn { .. });
+                let evicted = self.after_presented.push(kind, ids);
+                if wake_next {
+                    (self.wake)();
+                }
+                if !evicted.is_empty() {
+                    let discarded = evicted
+                        .into_iter()
+                        .map(|id| (id, PresentedOutcome::Discarded))
+                        .collect();
+                    self.deliver_window_after_presented(discarded);
+                }
+            }
+            None => {
+                let discarded = ids
+                    .into_iter()
+                    .map(|id| (id, PresentedOutcome::Discarded))
+                    .collect();
+                self.deliver_window_after_presented(discarded);
+            }
+        }
+    }
+
+    /// Advances next-turn-after-present waits at the start of a new event-loop turn.
+    pub(in crate::window) fn after_presented_new_turn(&mut self) {
+        self.after_presented.on_new_turn();
+    }
+
+    /// Drains ready next-turn-after-present callbacks and delivers them on the UI thread.
+    pub(in crate::window) fn poll_window_after_presented_next_turn(&mut self) {
+        if self.after_presented.is_empty() {
+            return;
+        }
+        let mut completed = Vec::new();
+        self.after_presented.take_ready_next_turn(&mut completed);
+        if !completed.is_empty() {
+            self.deliver_window_after_presented(completed);
+        }
+    }
+
+    /// Applies completed Wayland `wp_presentation_feedback` outcomes to any waiting window
+    /// `after_presented` callbacks.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn apply_wayland_after_presented(&mut self, outcomes: &[(u64, PresentedOutcome)]) {
+        if outcomes.is_empty() || self.after_presented.is_empty() {
+            return;
+        }
+        let mut completed = Vec::new();
+        for &(seq, outcome) in outcomes {
+            self.after_presented.complete_wayland_presentation(seq, outcome, &mut completed);
+        }
+        if !completed.is_empty() {
+            self.deliver_window_after_presented(completed);
+        }
+    }
+
+    /// Applies completed platform drawable timestamps (macOS Metal / Windows DXGI) to any waiting
+    /// window `after_presented` callbacks.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(in crate::window) fn apply_drawable_after_presented(
+        &mut self,
+        completions: &[(u64, Option<crate::time::Instant>)],
+    ) {
+        if completions.is_empty() || self.after_presented.is_empty() {
+            return;
+        }
+        let mut completed = Vec::new();
+        for &(seq, at) in completions {
+            self.after_presented.complete_drawable(seq, PresentedOutcome::Presented(at), &mut completed);
+        }
+        if !completed.is_empty() {
+            self.deliver_window_after_presented(completed);
+        }
+    }
+
+    /// Resolves any waiting DXGI drawable entries as `Presented(None)` when DXGI stops waiting
+    /// (for example `DXGI_ERROR_UNSUPPORTED`).
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn resolve_dxgi_after_presented_without_clock(&mut self) {
+        if !self.after_presented.has_pending_drawable() {
+            return;
+        }
+        let mut completed = Vec::new();
+        self.after_presented.resolve_drawables_without_clock(&mut completed);
+        if !completed.is_empty() {
+            self.deliver_window_after_presented(completed);
+        }
+    }
+
+    /// Answers every in-flight and pending `after_presented` callback with
+    /// [`PresentedOutcome::Discarded`] (used on window hide, close, or GPU/surface loss).
+    pub(in crate::window) fn cancel_window_after_presented(&mut self) {
+        self.after_presented.clear();
+        self.app.driver(|rt, app| rt.cancel_after_presented(app));
+    }
+
+    /// Delivers completed `after_presented` callbacks on the UI thread, flushing requests and
+    /// arming a quiet redraw check on the live window if shown.
+    pub(in crate::window) fn deliver_window_after_presented(&mut self, completed: Vec<(u64, PresentedOutcome)>) {
+        let mut any = false;
+        for (id, outcome) in completed {
+            any |= self.app.driver(|rt, app| rt.deliver_after_presented(app, id, outcome));
+        }
+        if !any {
+            return;
+        }
+        self.clipboard.flush_core(self.app.rt_mut());
+        self.app.rt_mut().schedule_pending_wakes();
+        if let Some(w) = self.win.as_mut()
+            && self.life.shown()
+        {
+            if w.presented.is_some() && !self.app.rt().has_pending_after_presented() && !self.app.rt().has_pending_frame_captures() {
+                w.timer_frame.quiet();
+            } else {
+                w.timer_frame.no_longer_quiet();
+            }
+            w.loop_frame.touched();
+            w.request_redraw();
+        }
+    }
+}

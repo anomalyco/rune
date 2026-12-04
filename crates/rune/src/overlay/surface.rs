@@ -531,6 +531,10 @@ impl OverlayCore {
             poll_pace: crate::window::poll_pace::PollPace::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_backdrop: None,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            wayland_present: None,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            wayland_present_probed: false,
             #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
             present_damage,
             a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,
@@ -655,6 +659,7 @@ impl OverlayCore {
     pub(super) fn surface_refused(&mut self, app: &mut dyn OverlayApp, reason: String) {
         self.drain_tokens_none();
         self.hide(app);
+        self.discard_after_presented_on_hide(app);
         self.release();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         app.rt_mut().clear_wayland_backdrop();
@@ -683,6 +688,8 @@ impl OverlayCore {
                 let Live {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     wayland_backdrop,
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    wayland_present,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                     materials,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -691,9 +698,9 @@ impl OverlayCore {
                 } = live;
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 drop(materials);
-                // Destroy per-surface Wayland blur proxy strictly before `backing`'s `wl_surface`.
+                // Destroy per-surface Wayland proxies strictly before `backing`'s `wl_surface`.
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                drop(wayland_backdrop);
+                drop((wayland_present, wayland_backdrop));
                 drop(alpha);
                 drop(surface);
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

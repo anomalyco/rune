@@ -478,7 +478,7 @@ impl Host {
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
-        let file_dialog = crate::file_dialog::Presenter::new(waker);
+        let file_dialog = crate::file_dialog::Presenter::new(waker.clone());
         native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "windows")]
         {
@@ -575,6 +575,8 @@ impl Host {
             files: FileDrop::default(),
             clipboard,
             frame_capture,
+            after_presented: Default::default(),
+            wake: waker,
             subtree_readbacks: Default::default(),
             secure_input: Default::default(),
             ime_waits: false,

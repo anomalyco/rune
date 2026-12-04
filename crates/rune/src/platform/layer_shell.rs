@@ -128,6 +128,8 @@ pub(in crate::platform) struct State {
     /// Pending `wl_surface.frame` callback proxy, kept so it can be destroyed on replacement,
     /// close, or drop instead of retaining a `QueueHandle` reference to the event queue.
     frame_callback: Option<(u64, WlCallback)>,
+    /// Frame callback IDs answered by `wl_callback.done` since the last `dispatch()`.
+    frame_done: Vec<u64>,
     input: Vec<Input>,
     surface: Option<WlSurface>,
     over: Over,
@@ -212,6 +214,7 @@ impl State {
             if let Some((_, cb)) = self.frame_callback.take() {
                 conn.backend().destroy_object(&cb.id()).ok();
             }
+            self.frame_done.clear();
             self.step_repeat(repeat::Event::Stop);
             self.reset_compose();
         }
@@ -484,7 +487,11 @@ impl Dispatch<WlCallback, u64> for State {
             if state.frame_callback.as_ref().is_some_and(|(pending, _)| pending == id) {
                 state.frame_callback = None;
             }
+            let was_pending = !state.frame.ready();
             frame_callback::step(&mut state.frame, frame_callback::Event::Done(*id));
+            if was_pending && state.frame.ready() {
+                state.frame_done.push(*id);
+            }
         }
     }
 }
@@ -562,6 +569,7 @@ pub(crate) struct Changes {
     pub input: Vec<Input>,
     pub scale: Option<scale_machine::SurfaceScale>,
     pub closed: Option<CloseKind>,
+    pub frame_done: Vec<u64>,
 }
 
 pub(crate) struct LayerSurface {

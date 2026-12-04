@@ -893,3 +893,52 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
     server_thread.join().unwrap();
     Ok(())
 }
+
+#[test]
+fn request_frame_reports_done_id_in_changes_only_after_compositor_answers() -> std::io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    use std::ptr::NonNull;
+    use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
+    use wayland_client::{Connection, Proxy};
+
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let (_shell_destroyed, server_thread) = spawn_mock_compositor(server);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = crate::overlay::Placement {
+        edge: crate::ScreenEdge::Top,
+        margin: 0.0,
+        align: crate::Align::Center,
+        inset: 0.0,
+        size: (120.0, 40.0),
+    };
+    let options = crate::OverlayOptions::default();
+    let mut layer = super::LayerSurface::new(display, "test-frame-done", placement, false, &options, None, false)
+        .expect("layer surface");
+    while !layer.is_configured() && layer.is_live() {
+        host_read_once(&host);
+        let _ = layer.dispatch();
+    }
+
+    let frame_id = layer.request_frame().expect("request_frame returns callback id");
+    assert!(!layer.frame_ready());
+    // Before wl_callback.done arrives, Changes::frame_done is empty.
+    assert!(layer.dispatch().frame_done.is_empty());
+
+    let cb_proto_id = layer.state.frame_callback.as_ref().unwrap().1.id().protocol_id();
+    send_msg(&mut server_tx, cb_proto_id, 0, &99u32.to_ne_bytes())?;
+    host_read_once(&host);
+    let changes = layer.dispatch();
+    assert!(layer.frame_ready());
+    assert_eq!(changes.frame_done, vec![frame_id]);
+    assert!(layer.dispatch().frame_done.is_empty(), "frame_done drains once");
+
+    drop(layer);
+    drop(host);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}

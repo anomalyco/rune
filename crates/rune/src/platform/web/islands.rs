@@ -84,6 +84,7 @@ impl IslandSlot {
         self.control.mark_mounted(false);
         if let Some(mut r) = self.running.borrow_mut().take() {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+        r.app.cancel_after_presented();
             r.close();
         }
         if let Some(Ok(ready)) = self.pending_gpu.borrow_mut().take() {

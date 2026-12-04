@@ -373,6 +373,7 @@ impl Browser {
     fn end(&self, event_loop: &ActiveEventLoop) {
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+            r.app.cancel_after_presented();
         }
         self.shared.quitting.store(true, Ordering::Release);
         event_loop.exit();
@@ -391,6 +392,7 @@ impl Browser {
         }
         if let Some(mut r) = self.running.borrow_mut().take() {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+            r.app.cancel_after_presented();
             r.close();
         }
         if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() {

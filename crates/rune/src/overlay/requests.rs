@@ -15,6 +15,9 @@ pub(super) type Update<T> = Box<dyn FnOnce(&mut T, &mut Tx) -> bool + Send>;
 /// One-shot callback queued through `OverlayHandle::after_hidden`.
 pub(super) type AfterHidden<T> = Box<dyn FnOnce(&mut T, &mut Tx) + Send>;
 
+/// One-shot callback queued through `OverlayHandle::after_presented`.
+pub(super) type AfterPresented<T> = Box<dyn FnOnce(&mut T, crate::PresentedOutcome, &mut Tx) + Send>;
+
 /// Takes the answer to `OverlayHandle::activation_token`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) type TokenReply = Box<dyn FnOnce(Option<String>) + Send>;
@@ -83,6 +86,7 @@ impl<F> Queue<F> {
 
 pub(super) type UpdateQueue<T> = Queue<Update<T>>;
 pub(super) type AfterHiddenQueue<T> = Queue<AfterHidden<T>>;
+pub(super) type AfterPresentedQueue<T> = Queue<AfterPresented<T>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) type TokenQueue = Queue<TokenReply>;
 

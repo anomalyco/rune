@@ -34,6 +34,7 @@ impl AnyHost for OverlayHost {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if self.core.closed || self.core.poll_terminal_gpu_loss(&mut *self.app) { return; }
         self.core.after_hidden_new_turn(&mut *self.app);
+        self.core.after_presented_new_turn();
         self.core.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         self.core.turn_frame.step(frame::TurnEvent::NewEvents);
         #[cfg(target_os = "macos")]
@@ -93,6 +94,7 @@ impl AnyHost for OverlayHost {
         self.core.close_tokens();
         self.app.close_updates();
         self.core.close_after_hidden(&mut *self.app);
+        self.core.close_after_presented(&mut *self.app);
     }
 
     #[cfg(target_os = "macos")]
@@ -143,6 +145,7 @@ impl AnyHost for OverlayHost {
         if self.core.poll_terminal_gpu_loss(&mut *self.app) {
             self.core.close_tokens();
             self.core.close_after_hidden(&mut *self.app);
+            self.core.close_after_presented(&mut *self.app);
             return;
         }
         self.core.meter.waited();
@@ -537,6 +540,7 @@ impl AnyHost for OverlayHost {
         core.drag_ends_due(app);
         // A fading-out overlay takes no input; it only draws its exit.
         if !core.presence.shown() {
+            core.poll_after_presented(app);
             core.hidden_input(app);
             #[cfg(target_os = "windows")]
             let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
@@ -576,6 +580,7 @@ impl AnyHost for OverlayHost {
             }
         }
         core.flush_files(app);
+        core.poll_after_presented(app);
         #[cfg(target_os = "windows")]
         let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
         #[cfg(not(target_os = "windows"))]
@@ -595,7 +600,8 @@ impl AnyHost for OverlayHost {
             || self.core.has_live_pending_layer()
             || self.core.has_live_wayland_backdrop_watch()
             || self.core.has_live_wayland_hide_sync()
-            || self.core.has_live_wayland_activation_tokens();
+            || self.core.has_live_wayland_activation_tokens()
+            || self.core.has_live_wayland_present();
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
     }
@@ -606,7 +612,8 @@ impl AnyHost for OverlayHost {
             || self.core.has_pending_layer_events()
             || self.core.has_pending_wayland_backdrop_events()
             || self.core.has_pending_wayland_hide_sync_events()
-            || self.core.has_pending_wayland_activation_token_events();
+            || self.core.has_pending_wayland_activation_token_events()
+            || self.core.has_pending_wayland_present_events();
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
     }
