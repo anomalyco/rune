@@ -439,19 +439,21 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
     run.step();
     run.act("open", |rt| rt.update(|open, tx| { tx.color_motion(Spring::NONE); *open = true; }));
 
-    let mut card_ys = Vec::new();
+    let mut card_pos = Vec::new();
     for _ in 0..30 {
         run.step();
         let card = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
-        let y0 = run.rt.instances.iter()
+        let g = run.rt.instances.iter()
             .find(|i| i.params[1] == KIND_GLYPH)
-            .expect("centered label draws glyphs")
-            .rect[1];
-        card_ys.push((card.scale, card.moving, y0));
+            .expect("centered label draws glyphs");
+        card_pos.push((card.scale, card.moving, [g.rect[0], g.rect[1]]));
     }
-    let rest_y = card_ys.last().unwrap().2;
-    for &(sc, moving, y) in card_ys.iter().filter(|&&(sc, _, _)| (sc - 1.0).abs() <= 1e-5) {
-        assert!((y - rest_y).abs() < 0.02, "centered label jumped near settle (sc={sc}, moving={moving}): {y} vs rest {rest_y}");
+    let rest_p = card_pos.last().unwrap().2;
+    for &(sc, moving, p) in card_pos.iter().filter(|&&(sc, _, _)| (sc - 1.0).abs() <= 1e-5) {
+        assert!(
+            (p[0] - rest_p[0]).abs() < 0.02 && (p[1] - rest_p[1]).abs() < 0.02,
+            "centered label jumped near settle (sc={sc}, moving={moving}): {p:?} vs rest {rest_p:?}",
+        );
     }
     let findings = run.finish();
     assert!(!findings.iter().any(|f| f.element.ends_with("(pixels)")), "unexpected pixel findings: {findings:#?}");
@@ -491,6 +493,78 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
     let min = offsets.iter().copied().fold(f32::INFINITY, f32::min);
     let max = offsets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     assert!(max - min <= 1.01, "static scaled scroll drifted glyph against row: {offsets:?}");
+
+    // Dropdown popover with monochrome icons, checkmarks, dividers, shapes and text labels
+    // (like Settings > Preferences) must keep every icon, shape and glyph locked across settle.
+    static MENU_ICON: crate::Icon = crate::Icon { name: "menu-item", view: 16.0, body: r#"<path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-width="1.5"/>"# };
+    static CHECK_ICON: crate::Icon = crate::Icon { name: "menu-check", view: 16.0, body: r#"<path d="M3 8l3 3 7-7" stroke="currentColor" stroke-width="1.5" fill="none"/>"# };
+    fn menu_view(open: &bool, _: &mut Cx<bool>) -> El {
+        let ui = TextStyle::new(13.0, 500.0).lh(16.0);
+        let trigger = row().key("trigger").absolute(140.3, 20.6).size(110.0, 28.0).center_y().px(10.0)
+            .fill(oklch(0.22, 0.01, 260.0)).child(text("Preferences").font(ui).color(Color::WHITE));
+        let mut root = col().w_full().h_full().fill(oklch(0.14, 0.01, 260.0)).child(trigger);
+        if *open {
+            let mut menu = col().key("menu").anchored("trigger", crate::Side::Bottom, Align::End, 6.0).w(200.0).padding(4.0).radius(10.0)
+                .fill(oklch(0.20, 0.01, 260.0))
+                .transition(
+                    Transition::asymmetric(
+                        Transition::scale_anchor(0.96, Vec2::new(1.0, 0.0)),
+                        Transition::identity(),
+                    )
+                    .springs(SpringPair::new(Spring::new(0.12, 0.0), Spring::NONE)),
+                );
+            for (k, name) in ["Preferences", "Appearance", "Notifications", "Providers", "Models"].iter().enumerate() {
+                if k == 3 {
+                    menu = menu.child(el().w_full().h(1.0).hairline().fill(oklch(0.35, 0.01, 260.0)));
+                }
+                let mut r = row().key(format!("m{k}")).w_full().h(28.0).px(8.0).gap(8.0).center_y()
+                    .hover(oklch(0.26, 0.01, 260.0))
+                    .child(crate::icon(&MENU_ICON, 15.0).color(Color::WHITE))
+                    .child(text(*name).font(ui).color(Color::WHITE).grow(1.0));
+                if k == 0 {
+                    r = r.child(crate::icon(&CHECK_ICON, 14.0).color(Color::WHITE));
+                }
+                menu = menu.child(r);
+            }
+            root = root.child(menu);
+        }
+        root
+    }
+    for scale in [1.0f32, 1.5, 2.0] {
+        let mut rt = Runtime::new(false, menu_view, (300.0, 260.0), Env::new(true, scale));
+        rt.set_srgb_blend(true);
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.1);
+        run.step();
+        let base_glyphs = run.rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        run.act("open menu", |rt| rt.update(|open, tx| { tx.color_motion(Spring::NONE); *open = true; }));
+        let mut frames = Vec::new();
+        for _ in 0..30 {
+            run.step();
+            let menu = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("menu")).unwrap();
+            let items: Vec<[f32; 4]> = run.rt.instances.iter()
+                .filter(|i| i.params[1] == KIND_GLYPH)
+                .skip(base_glyphs)
+                .map(|i| i.rect)
+                .collect();
+            frames.push((menu.scale, menu.moving, items));
+        }
+        let rest = &frames.last().unwrap().2;
+        for (fi, (sc, moving, items)) in frames.iter().enumerate() {
+            assert_eq!(items.len(), rest.len(), "scale={scale} f={fi}: icon/glyph count changed");
+            if (sc - 1.0).abs() <= 1e-5 {
+                for (ii, (&cur, &r)) in items.iter().zip(rest.iter()).enumerate() {
+                    assert!(
+                        (cur[0] - r[0]).abs() < 0.02 && (cur[1] - r[1]).abs() < 0.02
+                            && (cur[2] - r[2]).abs() < 0.02 && (cur[3] - r[3]).abs() < 0.02,
+                        "scale={scale} f={fi} item={ii} (sc={sc}, moving={moving}) jumped at settle: cur={cur:?} rest={r:?}",
+                    );
+                }
+            }
+        }
+        let findings = run.finish();
+        assert!(!findings.iter().any(|f| f.element.ends_with("(pixels)")), "scale={scale}: menu pixel findings: {findings:#?}");
+    }
 }
 
 impl Run<S> {

@@ -59,6 +59,7 @@ impl RuntimeCore {
         cover: Option<(f32, [f32; 2])>,
         scale_motion: ScaleMotion,
         rest: f32,
+        moving_to_one: bool,
         gliding: bool,
         shown: [f32; 2],
     ) {
@@ -70,9 +71,7 @@ impl RuntimeCore {
         let zk = match cover { Some((k, _)) => k, None => sc };
         let raster = if cover.is_some() { 1.0 } else { scale_motion.raster(sc, rest) };
         let still = scale_motion == ScaleMotion::Still;
-        let exact_dy = if cover.is_none()
-            && ((sc - 1.0).abs() <= 1e-5 || (scale_motion == ScaleMotion::Moving && (rest - 1.0).abs() <= 1e-5))
-        {
+        let exact_dy = if cover.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
             exact_off[1]
         } else {
             0.0

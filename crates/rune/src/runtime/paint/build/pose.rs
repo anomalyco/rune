@@ -397,6 +397,7 @@ impl crate::runtime::tracks::MotionState {
         pcold.cover = [0.0; 2];
         pcold.outer = None;
         pcold.scale_target = scale;
+        pcold.scale_lands_at_one = (scale - 1.0).abs() <= 1e-5;
         pcold.press_off_by = [0.0; 2];
         pcold.snap_layer = 0;
         pcold.snap_parent = None;

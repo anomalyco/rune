@@ -245,13 +245,22 @@ impl RuntimeCore {
             } else if tracked_scale != 1.0 || has_live_scale || self.paint.static_scales.contains_key(&n.id) {
                 pose::step_static_scale(&mut self.paint.static_scales, &mut self.paint.scale_frame, n.id, tracked_scale, self.t, self.settled, has_live_scale)
             } else { false };
-            let own_scale_anim = (has_press_scale && store.is_animating(n.id, P_PRESS_SCALE))
-                || p_scale_anim
-                || (loop_scale.is_some() && track.is_some_and(|l| !self.reduced_motion && l.active(lnow)));
+            let own_loop_scaling = loop_scale.is_some() && track.is_some_and(|l| !self.reduced_motion && l.active(lnow));
+            let press_scale_anim = has_press_scale && store.is_animating(n.id, P_PRESS_SCALE);
+            let own_scale_anim = press_scale_anim || p_scale_anim || own_loop_scaling;
             let presence_anim = store.is_animating(n.id, prop::PRESENCE);
             let presence_scales = presence_anim && self.scene.presence_scales(n.id);
-            let scale_animating = store.is_animating(n.id, prop::SCALE) || presence_scales || own_scale_anim;
+            let prop_scale_anim = store.is_animating(n.id, prop::SCALE);
+            let scale_animating = prop_scale_anim || presence_scales || own_scale_anim;
             let own_scale_moving = presence_scales || own_scale_anim;
+            let own_scale_lands_at_one = !own_loop_scaling
+                && !scale_settling
+                && (!press_scale_anim || (store.target(n.id, P_PRESS_SCALE).unwrap_or(press_k) - 1.0).abs() <= 1e-5)
+                && (!p_scale_anim || (p_scale_target.unwrap_or(static_k) - 1.0).abs() <= 1e-5)
+                && (!presence_scales || !matches!(p.phase, rune_motion::Phase::Exiting { .. }))
+                && (!prop_scale_anim || (store.target(n.id, prop::SCALE).unwrap_or(p.transform.scale.x) - 1.0).abs() <= 1e-5)
+                && (scale_animating || (own_sc - 1.0).abs() <= 1e-5);
+            let scale_lands_at_one = pcold.scale_lands_at_one && own_scale_lands_at_one;
             let scale_motion = pinh.scale_motion.max(
                 if !has_live_scale && (scale_animating || scale_settling) {
                     ScaleMotion::Moving
@@ -746,7 +755,7 @@ impl RuntimeCore {
                     effective_opacity, base_opacity,
                     draw: p.draw,
                     m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
-                    effect_emitted, cover, scale_motion,
+                    effect_emitted, cover, scale_motion, scale_lands_at_one,
                     snap_rest: snap_rest.as_ref(),
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
                     loop_vis, gliding, un_snapped_offset, turn_index, direct_shape_turn,
@@ -765,7 +774,7 @@ impl RuntimeCore {
             self.finish_node_paint(finish::NodeFinish {
                 i, n_nodes, s, p: &p, pinh: &pinh, pcold: &pcold, parent_cold, first_instance,
                 primitive_start, surface_start, faded_slot, text_start, glyphs_clear, r, r_exact,
-                r_paint_exact, rect_pt, screen_r, sc, scale_target, p_scale_tracked, unscaled,
+                r_paint_exact, rect_pt, screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled,
                 can_snap, gliding, steps, snap_disabled, opens_snap_layer, snap_layer, snap_rest,
                 off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded,
                 hit_clip, hit_fade, hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,

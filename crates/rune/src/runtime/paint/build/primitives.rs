@@ -35,6 +35,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) effect_emitted: bool,
     pub(super) cover: Option<(f32, [f32; 2])>,
     pub(super) scale_motion: ScaleMotion,
+    pub(super) scale_lands_at_one: bool,
     pub(super) snap_rest: Option<&'a pixel_snap::Parent>,
     pub(super) next: Option<usize>,
     pub(super) default_ring: Option<usize>,
@@ -91,7 +92,7 @@ impl RuntimeCore {
         let NodePaint {
             i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
             radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
-            vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion,
+            vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
             loop_vis, gliding, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
             video_signature, glyph_count,
@@ -570,7 +571,7 @@ impl RuntimeCore {
             && !n.vis_flags.hit() && n.help.is_none();
         let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
         let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
-        let moving_to_one = scale_motion == ScaleMotion::Moving && (pcold.still.0 - 1.0).abs() <= 1e-5;
+        let moving_to_one = scale_motion == ScaleMotion::Moving && scale_lands_at_one && (pcold.still.0 - 1.0).abs() <= 1e-5;
         let contain_px = pcold.snap_contain.map(|v| v * s);
         let contain_shift = [(contain_px[0] + 0.5).floor() - contain_px[0], (contain_px[1] + 0.5).floor() - contain_px[1]];
         let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
@@ -599,10 +600,11 @@ impl RuntimeCore {
             None
         };
         let effective_unsnapped_offset = un_snapped_offset && own_off_will_snap.is_none();
+        let unscaled_here = (sc - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
         let exact_off = if pinh.snap_shifted() || effective_unsnapped_offset {
             [0.0; 2]
         } else {
-            match snap_rest {
+            match snap_rest.filter(|_| unscaled_here) {
                 Some(p) => {
                     let o = p.exact_off(pcold.snap_steady.map(|v| v * s));
                     [o[0] + contain_shift[0], o[1] + contain_shift[1]]
@@ -620,60 +622,57 @@ impl RuntimeCore {
                 None => contain_shift,
             }
         };
-        let still_r = (scale_motion == ScaleMotion::Moving
-            && cover.is_none()
-            && n.text.is_some()
-            && (1.0 / 16.0..=4.0).contains(&pcold.still.0))
-        .then(|| {
-            let (sk, sa, sat) = pcold.still;
-            let rest_is_one = (sk - 1.0).abs() <= 1e-5;
-            let still_exact = if (sc - sk).abs() <= 1e-5 && pcold.anchor == sa && pcold.anchor_to == sat && own_off_will_snap.is_none() {
-                r_exact
+        let has_leaf = n.text.is_some() || n.vis.icon.is_some() || n.vis.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some());
+        let still_exact = (moving_to_one && cover.is_none() && has_leaf).then(|| {
+            let (_, sa, sat) = pcold.still;
+            if (sc - 1.0).abs() <= 1e-5 && pcold.anchor == sa && pcold.anchor_to == sat && own_off_will_snap.is_none() {
+                return r_exact;
+            }
+            let mut sr_pt = if sa != sat {
+                [
+                    sat[0] + (raw_edges[0] - sa[0]),
+                    sat[1] + (raw_edges[1] - sa[1]),
+                    sat[0] + (raw_edges[2] - sa[0]),
+                    sat[1] + (raw_edges[3] - sa[1]),
+                ]
             } else {
-                let mut sr_pt = if !rest_is_one || sa != sat {
-                    [
-                        sat[0] + (raw_edges[0] - sa[0]) * sk,
-                        sat[1] + (raw_edges[1] - sa[1]) * sk,
-                        sat[0] + (raw_edges[2] - sa[0]) * sk,
-                        sat[1] + (raw_edges[3] - sa[1]) * sk,
-                    ]
-                } else {
-                    raw_edges
-                };
-                if !snap_disabled && rest_is_one {
-                    for (axis, target) in [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]].into_iter().enumerate() {
-                        let target = grid(target, s);
-                        if ((sr_pt[axis + 2] - sr_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
-                            sr_pt[axis + 2] = sr_pt[axis] + target;
-                        }
-                    }
-                }
-                if snap_disabled {
-                    sr_pt.map(|v| v * s)
-                } else {
-                    let mut sx = sr_pt.map(|v| grid(v, s) * s);
-                    let mut od = if n.above.is_none() { pcold.snap_offset } else { [0.0; 2] };
-                    if let Some(own) = own_off_will_snap {
-                        od[0] += own[0];
-                        od[1] += own[1];
-                    }
-                    if od != [0.0; 2] {
-                        sx[0] += od[0];
-                        sx[1] += od[1];
-                        sx[2] += od[0];
-                        sx[3] += od[1];
-                    }
-                    sx
-                }
+                raw_edges
             };
-            let still_snapped = if snap_rest.is_some() && still_exact == r_exact {
+            if !snap_disabled {
+                for (axis, target) in [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]].into_iter().enumerate() {
+                    let target = grid(target, s);
+                    if ((sr_pt[axis + 2] - sr_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
+                        sr_pt[axis + 2] = sr_pt[axis] + target;
+                    }
+                }
+            }
+            if snap_disabled {
+                sr_pt.map(|v| v * s)
+            } else {
+                let mut sx = sr_pt.map(|v| grid(v, s) * s);
+                let mut od = if n.above.is_none() { pcold.snap_offset } else { [0.0; 2] };
+                if let Some(own) = own_off_will_snap {
+                    od[0] += own[0];
+                    od[1] += own[1];
+                }
+                if od != [0.0; 2] {
+                    sx[0] += od[0];
+                    sx[1] += od[1];
+                    sx[2] += od[0];
+                    sx[3] += od[1];
+                }
+                sx
+            }
+        });
+        let still_r = still_exact.filter(|_| n.text.is_some()).map(|still_exact| {
+            let still_snapped = if unscaled_here && snap_rest.is_some() && still_exact == r_exact {
                 r
             } else if snaps && !snap_disabled {
                 pixel_snap::snap(still_exact, [0.0; 4], rigid, pcold.snap_parent.map(|p| p.rest()), |_, c| c).0
             } else {
                 still_exact
             };
-            if n.input.is_some() || pinh.snap_shifted() || effective_unsnapped_offset || !rest_is_one {
+            if n.input.is_some() || pinh.snap_shifted() || effective_unsnapped_offset {
                 still_snapped
             } else if !snaps || snap_disabled {
                 [
@@ -718,7 +717,9 @@ impl RuntimeCore {
                 cover,
                 scale_motion,
                 rest: pcold.still.0,
+                still_exact,
                 still_r,
+                moving_to_one,
                 gliding,
                 rot_in_layer,
                 rot_eligible,

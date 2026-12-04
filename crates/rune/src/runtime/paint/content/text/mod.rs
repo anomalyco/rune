@@ -65,7 +65,7 @@ impl RuntimeCore {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
             r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
-            cover, scale_motion, rest, still_r, gliding, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
+            cover, scale_motion, rest, still_r, moving_to_one, gliding, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
         let (node_id, color, tk, raster, zk, zr) = {
@@ -103,10 +103,7 @@ impl RuntimeCore {
             };
             let flow = laid.view();
             let ins = n.inset.map(|v| v * zk * s);
-            let zr = if cover.is_none()
-                && n.input.is_none()
-                && ((sc - 1.0).abs() <= 1e-5 || (scale_motion == ScaleMotion::Moving && (rest - 1.0).abs() <= 1e-5))
-            {
+            let zr = if cover.is_none() && n.input.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
                 [zr[0] + exact_off[0], zr[1] + exact_off[1], zr[2] + exact_off[0], zr[3] + exact_off[1]]
             } else {
                 zr
@@ -175,7 +172,7 @@ impl RuntimeCore {
             text_fades = self.tree.nodes[i].text.as_ref().is_some_and(|sp| sp.truncate_fade) && overflows;
         }
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
-        let resting_image = snaps && cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && (tk - 1.0).abs() < 1e-5;
+        let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding) || moving_to_one) && (tk - 1.0).abs() < 1e-5;
         let mut leaf = TextLeaf {
             i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, resting_image, place_masks, direct,
             ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades,
