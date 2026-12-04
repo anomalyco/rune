@@ -166,6 +166,38 @@ pub(crate) fn bypass_for_test() -> bool {
     { false }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+std::thread_local! {
+    static BYPASS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn is_bypassed() -> bool {
+    #[cfg(any(target_arch = "wasm32", test))]
+    { BYPASS_DEPTH.with(|d| d.get() > 0) }
+    #[cfg(not(any(target_arch = "wasm32", test)))]
+    { false }
+}
+
+/// Runs `f` with the per-device pipeline cache bypassed on the current thread so throwaway or
+/// diverted renderers (such as web WebGPU async pipeline warming in `platform::web::pipelines`)
+/// neither read from nor populate the shared device cache.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn without_cache<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BYPASS_DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    let prev = BYPASS_DEPTH.with(|d| {
+        let prev = d.get();
+        d.set(prev + 1);
+        prev
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Immutable uber shader layouts and modules cached per `(DeviceId, UberKey)`.
 #[derive(Clone)]
 pub(crate) struct CachedUber {
@@ -599,9 +631,9 @@ pub(crate) fn evict_by_id(id: Option<DeviceId>) {
 }
 
 /// Returns the active, non-evicted per-device built-in pipeline cache for `device`, if `device`
-/// belongs to a live registered `Gpu` and test-only bypass hooks are inactive.
+/// belongs to a live registered `Gpu` and no bypass scope is active.
 pub(crate) fn for_device(device: &wgpu::Device) -> Option<CacheHandle> {
-    if bypass_for_test() {
+    if bypass_for_test() || is_bypassed() {
         return None;
     }
     let id = DeviceId::of(device)?;
