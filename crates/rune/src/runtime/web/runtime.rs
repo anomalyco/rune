@@ -325,9 +325,7 @@ impl RuntimeCore {
         let flag = |key: &str| event[key].as_bool().unwrap_or(false);
         let mods = crate::input::key_table::web_mods(flag("shift"), flag("ctrl"), flag("alt"), flag("meta"));
         let name = event["key"].as_str().unwrap_or_default();
-        let code = event["code"].as_str().filter(|c| !c.is_empty() && !c.contains('+'))
-            .and_then(|c| c.parse::<crate::Shortcut>().ok())
-            .map(|s| s.physical_key());
+        let code = event["code"].as_str().and_then(crate::input::key_table::physical_key_from_dom);
         let key = match crate::input::key_table::named_key_from_str(name) {
             Some(crate::Key::Media(_)) if !self.kbd.media_keys => return false,
             Some(key) => key,
