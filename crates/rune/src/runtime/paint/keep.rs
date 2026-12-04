@@ -408,10 +408,11 @@ impl RuntimeCore {
         }
         let k = &mut self.paint.keep;
         k.open.clear();
-        for i in (1..n).rev() {
-            if !k.clean[i] && let Some(p) = self.tree.nodes[i].parent {
-                k.clean[p] = false;
+        for i in (0..n).rev() {
+            if k.clean[i] && { let o = k.old[i]; k.prev[o as usize].end - o != k.end[i] - i as u32 } {
+                k.clean[i] = false;
             }
+            if !k.clean[i] && let Some(p) = self.tree.nodes[i].parent { k.clean[p] = false; }
         }
     }
 
@@ -841,3 +842,6 @@ mod modal_tests;
 #[cfg(test)]
 #[path = "keep_pixels_tests.rs"]
 mod pixels_tests;
+#[cfg(test)]
+#[path = "keep_rebuilt_tests.rs"]
+mod rebuilt_tests;

@@ -54,7 +54,17 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
             _ => false,
         }
         && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint && opt_rc_eq(&a.web_image, web_image) && a.image_filter == *image_filter && opt_rc_eq(&a.image_menu, image_menu) && a.effect == *effect && a.backdrop_blur == *backdrop_blur
-        && opt_rc_eq(&a.hover_motion, hover_motion) && a.hover_motion_default == *hover_motion_default && opt_rc_eq(&a.hover_within, hover_within)
+        && match (&a.hover_motion, hover_motion) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+            _ => false,
+        }
+        && a.hover_motion_default == *hover_motion_default
+        && match (&a.hover_within, hover_within) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+            _ => false,
+        }
         && match (&a.press_motion, press_motion) {
             (None, None) => true,
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,

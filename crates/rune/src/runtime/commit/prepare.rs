@@ -69,6 +69,7 @@ impl RuntimeCore {
         let scroll_requests = scroll::requests::Requests::default();
         let mut touch_scroll = None;
         let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_warnings) = (HashSet::default(), HashMap::default(), FrameStats::default(), None);
+        let mut released_layouts = Vec::new();
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
         let m = measurement!(self, {
@@ -113,6 +114,7 @@ impl RuntimeCore {
             hold_windows: false,
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
+            released_layouts: &mut released_layouts,
             panic: &mut panic,
         });
         drop(m.finish(&mut self.text, &Tx::default()));
