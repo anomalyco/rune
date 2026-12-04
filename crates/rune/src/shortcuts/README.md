@@ -217,7 +217,9 @@ prevents its descendants from firing.
 (`orderFrontStandardAboutPanel:`) at index 0. At most one About replacement may appear
 in a snapshot, and it must stay in the app menu (cannot use `menu`, `dock`, `after`, or
 `alternate`). Clearing custom items (or handing the menu bar to another window without a
-custom About item) restores AppKit's standard About item.
+custom About item) restores AppKit's standard About item. To keep AppKit's standard About
+panel while supplying app-owned values (such as a localized version line, copyright, credits,
+or custom icon), call `AboutPanel::new()...show()` from the `MenuItem::about` action.
 
 `MenuItem::separator()` is a separator line (`NSMenuItem.separatorItem` on macOS), placed
 with `menu`, `dock`, or inside a submenu in list order like any item. It needs no id, takes no
