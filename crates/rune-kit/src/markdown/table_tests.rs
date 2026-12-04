@@ -692,16 +692,17 @@ fn nested_tables_stay_inside_their_quote_or_list_under_a_prose_measure() {
         assert!(card[0] > list[0] + 1.0, "center={center}: listed table starts after the marker, got {card:?} in {list:?}");
         assert!(card[0] + card[2] <= list[0] + list[2] + 0.5, "center={center}: listed table stays in the list, got {card:?} in {list:?}");
 
-        // Overflowing in a quote: scrolls inside the quote with the scroll bar's strip under it.
+        // Overflowing in a quote: scrolls inside the quote with an overlay scroll bar that adds no bottom height.
         let quoted_mega = nest("> ", MEGA_TABLE);
         let rt = run_table(&quoted_mega, style.clone(), 1200.0, true);
         let card = table_cards(&rt)[0];
         let viewport = find_by_suffix(&rt, "/scroll").rect;
         assert!(card[0] + card[2] <= left + 696.5, "center={center}: wide quoted table stays in the quote, got {card:?}");
         assert!(viewport[0] + viewport[2] <= left + 696.5, "center={center}: its viewport too, got {viewport:?}");
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("scroll-bar")), "center={center}: overflowing, it mounts the scroll bar");
         let no_bar = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(center).table_full_width(true);
         let bare = table_cards(&run_table(&quoted_mega, no_bar, 1200.0, true))[0];
-        assert!(card[3] > bare[3] + 4.0, "center={center}: overflowing, it keeps the scroll bar: {card:?} vs {bare:?}");
+        assert!((card[3] - bare[3]).abs() < 0.01, "center={center}: overlay bar adds zero bottom strip height: {card:?} vs {bare:?}");
     }
 }
 
@@ -766,4 +767,174 @@ fn code_frame_overflows_against_the_prose_measure_that_caps_it() {
     assert_eq!(code_overflows(&fence, base.clone()), [false], "uncentred, a top-level block keeps the column");
     assert_eq!(code_overflows(&nest("> ", &fence), base.clone()), [true], "in a quote, the measure caps it");
     assert_eq!(code_overflows(&fence, MarkdownStyle::neutral(true).text_width(1200.0).prose_center(true)), [false], "no measure, no cap");
+}
+
+#[test]
+fn wide_table_card_keeps_body_card_stationary_and_unmasked_across_themes_and_scroll() {
+    for dark in [true, false] {
+        let k = crate::Kit::neutral(dark);
+        let style = MarkdownStyle::from_kit(&k)
+            .table_card(&k)
+            .text_width(600.0)
+            .table_scroll_bar(k.c.border_muted, k.c.border_strong);
+        let mut rt = run_table(MEGA_TABLE, style.clone(), 600.0, true);
+        let raised: Vec<_> = k.shadow_layers(&k.elevation.raised).collect();
+
+        // Zero added bottom height compared to the same table without `table_scroll_bar`.
+        let no_bar = MarkdownStyle::from_kit(&k).table_card(&k).text_width(600.0);
+        let rt_no_bar = run_table(MEGA_TABLE, no_bar, 600.0, true);
+        let decor0 = table_cards(&rt)[0];
+        let decor_bare = table_cards(&rt_no_bar)[0];
+        assert!((decor0[3] - decor_bare[3]).abs() < 0.01, "dark={dark}: overlay bar adds 0 pt bottom height: {decor0:?} vs {decor_bare:?}");
+
+        let th0 = rect_of(&rt, "th");
+        let tb0 = find_by_suffix(&rt, "/tb");
+        assert_eq!((tb0.radius, tb0.fill), (4.0, k.c.bg_base), "dark={dark}: raised inner card uses bg_base and 4pt corners");
+        assert_eq!(rt.presented_pose("tb").unwrap().shadows(), &raised[..], "dark={dark}: inner card keeps raised shadow");
+        assert!((tb0.rect[0] - (decor0[0] + 2.0)).abs() < 0.02, "dark={dark}: left inset 2pt");
+        assert!((tb0.rect[1] - (th0[1] + th0[3])).abs() < 0.02, "dark={dark}: starts right below header");
+        assert!((decor0[0] + decor0[2] - (tb0.rect[0] + tb0.rect[2]) - 2.0).abs() < 0.02, "dark={dark}: right inset 2pt");
+        assert!((decor0[1] + decor0[3] - (tb0.rect[1] + tb0.rect[3]) - 2.0).abs() < 0.02, "dark={dark}: bottom inset 2pt (0pt strip)");
+
+        // The stationary `tb` rect instance never carries a horizontal edge fade, so `bg_base` never
+        // fades out to reveal `decor`'s `layer_01` fill underneath.
+        let want_bg = k.c.bg_base.premul(1.0);
+        let tb_unmasked = |rt: &Runtime<(String, MarkdownStyle, f32, bool)>| {
+            let inst = rt.instances.iter().find(|i| {
+                i.params[1] == rune::render::KIND_RECT
+                    && i.fill.iter().zip(want_bg).all(|(a, b)| (a - b).abs() < 1e-3)
+                    && (i.rect[0] - tb0.rect[0]).abs() < 0.5
+                    && (i.rect[1] - tb0.rect[1]).abs() < 0.5
+                    && (i.rect[2] - tb0.rect[2]).abs() < 0.5
+            }).expect("stationary tb KIND_RECT instance present");
+            assert_eq!(rune::render::unpack_fade(inst.fade).0, [0.0; 4], "stationary tb fill must never be edge-faded");
+            assert_eq!(inst.radii, [4.0; 4], "stationary tb keeps all four 4pt corners");
+        };
+        tb_unmasked(&rt);
+        assert!(!right_fades(&rt).is_empty(), "dark={dark}: overflowing cell ink/rows fade at right edge");
+
+        // Scroll partway sideways: `tb` stays put while `th` and `r0` move left and both edges fade.
+        rt.wheel_xy(300.0, tb0.rect[1] + 10.0, -240.0, 0.0);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let tb_mid = rect_of(&rt, "tb");
+        let th_mid = rect_of(&rt, "th");
+        assert_eq!(tb_mid, tb0.rect, "dark={dark}: stationary inner card rect never scrolls");
+        assert!(th_mid[0] < th0[0] - 100.0, "dark={dark}: rows scrolled left inside viewport");
+        tb_unmasked(&rt);
+        let left_fades: Vec<f32> = rt.instances.iter().map(|i| rune::render::unpack_fade(i.fade).0[0]).filter(|w| *w > 0.0).collect();
+        assert!(!left_fades.is_empty() && !right_fades(&rt).is_empty(), "dark={dark}: both edges fade mid-scroll");
+
+        // Scroll all the way to the right end: `tb` still stays put, right edge becomes hard.
+        rt.wheel_xy(300.0, tb0.rect[1] + 10.0, -4000.0, 0.0);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rect_of(&rt, "tb"), tb0.rect, "dark={dark}: inner card still stationary at right end");
+        tb_unmasked(&rt);
+        assert!(right_fades(&rt).is_empty(), "dark={dark}: right edge is hard at the end");
+    }
+}
+
+#[test]
+fn wide_table_card_aligns_wrapped_header_clips_hover_streams_and_overlays_bar_without_blocking_clicks() {
+    let k = crate::Kit::neutral(true);
+    let hover = Color { r: 0.2, g: 0.5, b: 0.9, a: 0.5 };
+    // Column 0 has short min-width words that wrap to multiple lines once `MEGA_TABLE`-wide siblings
+    // force every column down to its fit width; header also carries an inline icon link, and last
+    // row carries a clickable link along the bottom edge where the overlay bar track sits.
+    let wrapped_src = concat!(
+        "| Multi line wrapped heading [docs](https://example.com/a) | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n",
+        "|---|---|---|---|---|\n",
+        "| first row | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n",
+        "| last row | Pneumonoultramicroscopic | [bottom-link](https://example.com/bottom) | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n",
+    );
+
+    type WrapApp = (String, MarkdownStyle, bool, Vec<String>);
+    fn wrap_view((doc, st, stream, _): &WrapApp, _: &mut Cx<WrapApp>) -> El {
+        col().w(480.0).child(
+            Markdown::new(doc.as_str())
+                .streaming(*stream)
+                .scroll_wide(true)
+                .on_link(|app: &mut WrapApp, url| app.3.push(url.to_owned()))
+                .render(st)
+                .key("md"),
+        )
+    }
+
+    for (scale, streaming) in [(1.0f32, false), (2.0, false), (2.0, true)] {
+        let style = MarkdownStyle::from_kit(&k)
+            .table_card(&k)
+            .table_cell_padding(12.0, 2.0)
+            .text_width(480.0)
+            .link_icons(14.0, 4.0)
+            .table_row_hover(Some(hover))
+            .table_scroll_bar(k.c.border_muted, k.c.border_strong);
+        let mut rt = Runtime::new(
+            (wrapped_src.to_owned(), style, streaming, Vec::new()),
+            wrap_view,
+            (520.0, 600.0),
+            Env::new(true, scale),
+        );
+        rt.set_srgb_blend(false);
+        rt.frame(0.0);
+
+        let th = rect_of(&rt, "th");
+        let tb = rect_of(&rt, "tb");
+        assert!(th[3] > 40.0, "scale={scale}: header wrapped onto multiple lines: {th:?}");
+        assert!(
+            (tb[1] - (th[1] + th[3])).abs() < 0.05,
+            "scale={scale} streaming={streaming}: stationary tb starts cleanly below wrapped header: tb={tb:?} th={th:?}"
+        );
+
+        if !streaming {
+            // Overlay bar starts hidden at rest, eases up on hover, and does not block bottom-row link clicks.
+            let bar_opacity = |rt: &Runtime<WrapApp>| find_by_suffix(rt, "/scroll-bar").opacity;
+            assert_eq!(bar_opacity(&rt), 0.0, "scale={scale}: overlay bar hidden at rest");
+
+            let r1 = rect_of(&rt, "r1");
+            rt.pointer_move(r1[0] + 24.0, r1[1] + r1[3] * 0.5);
+            for _ in 0..20 { rt.frame(1.0 / 60.0); }
+            assert!(bar_opacity(&rt) > 0.9, "scale={scale}: overlay bar reveals on table hover");
+
+            // Row hover on last body row clips to the 4 pt bottom corners of the card.
+            let want = hover.premul(1.0);
+            let r1_hover = rt.instances.iter().find(|i| {
+                i.params[1] == rune::render::KIND_RECT
+                    && i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
+                    && (i.rect[1] - r1[1] * scale).abs() < 2.0
+            }).expect("hovered last row paints overlay");
+            let clip_r = rune::render::unpack_clip_radii(r1_hover.fade[3]);
+            assert!((clip_r[2] - 4.0 * scale).abs() < 0.01 && (clip_r[3] - 4.0 * scale).abs() < 0.01, "bottom hover corners clip to 4pt: {clip_r:?}");
+
+            // Clicking the link in the bottom row (away from the thumb, overlapping the bar strip) works while the overlay bar is shown.
+            let (lx, ly) = rt.find("https://example.com/bottom").expect("bottom-row link present");
+            rt.pointer_move(lx, ly);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_down(lx, ly);
+            rt.pointer_up(lx, ly);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.3.as_slice(), ["https://example.com/bottom"], "scale={scale}: bottom-row link click not swallowed by overlay bar");
+
+            // Dragging the overlay thumb itself scrolls the table while keeping `tb` stationary.
+            let slot = find_by_suffix(&rt, "/thumb-slot").rect;
+            let (tx, ty) = (slot[0] + slot[2] * 0.5, slot[1] + slot[3] * 0.5);
+            rt.pointer_move(tx, ty);
+            rt.pointer_down(tx, ty);
+            rt.pointer_move(tx + 80.0, ty);
+            rt.pointer_up(tx + 80.0, ty);
+            rt.frame(1.0 / 60.0);
+            assert!(rect_of(&rt, "th")[0] < th[0] - 40.0, "scale={scale}: dragging overlay thumb scrolls rows");
+            assert_eq!(rect_of(&rt, "tb"), tb, "scale={scale}: stationary tb never moves during thumb drag");
+        }
+    }
+
+    // Non-overflowing card table mounts no scroll bar and keeps edges hard; borderless table stays square.
+    let fit_style = MarkdownStyle::from_kit(&k).table_card(&k).text_width(600.0).table_scroll_bar(k.c.border_muted, k.c.border_strong);
+    let rt_fit = run_table(NARROW_TABLE, fit_style, 600.0, true);
+    assert!(!rt_fit.elements().iter().any(|e| e.key.as_deref() == Some("scroll-bar")), "fitting card table mounts no scroll bar");
+    assert!(right_fades(&rt_fit).is_empty(), "fitting card table has hard edges");
+    assert_eq!(rect_of(&rt_fit, "tb"), rect_of(&rt_fit, "tbc"));
+
+    let flat_style = MarkdownStyle::neutral(true).table_outline(None).text_width(600.0);
+    let rt_flat = run_table(MEGA_TABLE, flat_style, 600.0, true);
+    assert!(!rt_flat.elements().iter().any(|e| e.key.as_deref() == Some("tb")), "borderless table emits no tb card");
+    assert!(rt_flat.elements().iter().any(|e| e.key.as_deref() == Some("s-end")), "borderless table keeps bottom rule");
 }

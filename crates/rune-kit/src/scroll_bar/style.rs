@@ -378,6 +378,31 @@ impl ScrollBarStyle {
         }
     }
 
+    /// Floating overlay pill for wide Markdown tables: a 4 point `thumb` pill on an 8 point strip
+    /// (2 points in from the edge, 4 points in from the ends, 24 long at least), hidden at rest
+    /// and eased in over 200 ms while the pointer is over the table or the viewport scrolls (held
+    /// 800 ms after), turning `thumb_hover` under the pointer or held, without capturing presses
+    /// outside the thumb.
+    #[cfg(feature = "markdown")]
+    pub(crate) fn table_overlay(thumb: Color, thumb_hover: Color) -> Self {
+        Self {
+            thumb,
+            thumb_hover,
+            track_fill: None,
+            track_hover: None,
+            arrows: None,
+            width: 4.0,
+            hover_width: 4.0,
+            track: Track {
+                strip: 8.0,
+                edge: 2.0,
+                inset: 4.0,
+                min_thumb: 24.0,
+                ..SCROLL_VIEW_TRACK
+            },
+        }
+    }
+
     /// Windows 11's scroll bar (`SysListView32`): an always-shown 17 point strip with a 17 point
     /// arrow button at each end, a centred 6 point thumb at least 17 points long with 2 point
     /// rounded corners, repeating track paging, 40 point arrow line steps, and Shift+click jump.
