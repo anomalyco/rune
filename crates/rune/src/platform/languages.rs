@@ -10,6 +10,33 @@ static CACHED: OnceLock<Vec<String>> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static LANG_SETTING_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// The OS's preferred user languages as normalized BCP 47 tags (RFC 5646), most preferred first
+/// (for example `["en-US", "de-AT"]`), with empty and duplicate entries dropped.
+///
+/// Queries the platform directly: `HKCU\Control Panel\International\User Profile\Languages`
+/// (falling back to `GetUserPreferredUILanguages`) on Windows, `NSLocale.preferredLanguages` on
+/// macOS and iOS, `navigator.languages` (falling back to `navigator.language`) on web, and POSIX
+/// `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere. Safe to call before any window or
+/// [`Cx`](crate::Cx) exists and from background threads; because each call reads the current OS
+/// list directly, it stays consistent across live locale updates (such as Windows
+/// `WM_SETTINGCHANGE` `"Intl"` or browser `languagechange`).
+///
+/// Inside a view, prefer [`Cx::system_languages`](crate::Cx::system_languages) or
+/// [`Cx::locale`](crate::Cx::locale), which avoid per-frame OS queries, honor
+/// [`Runtime::set_languages`](crate::Runtime::set_languages) overrides, and re-run the view and
+/// its memos when OS languages change.
+///
+/// ```
+/// let langs = rune::system_languages();
+/// for tag in &langs {
+///     assert!(!tag.is_empty());
+///     assert_eq!(tag.trim(), tag);
+/// }
+/// ```
+pub fn system_languages() -> Vec<String> {
+    platform()
+}
+
 /// Lazily queried, process-cached platform preferred languages (most preferred first).
 pub(crate) fn cached() -> &'static [String] {
     CACHED.get_or_init(platform).as_slice()
@@ -19,13 +46,6 @@ pub(crate) fn cached() -> &'static [String] {
 #[cfg(target_os = "windows")]
 pub(crate) fn is_cached() -> bool {
     CACHED.get().is_some()
-}
-
-/// Queries the platform preferred languages directly (used when Windows broadcasts a
-/// `WM_SETTINGCHANGE` `"Intl"` update).
-#[cfg(target_os = "windows")]
-pub(crate) fn current() -> Vec<String> {
-    platform()
 }
 
 /// Whether a `WM_SETTINGCHANGE` area string (`lParam`) announces a Windows locale/language change.

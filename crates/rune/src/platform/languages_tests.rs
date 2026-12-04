@@ -75,6 +75,25 @@ fn cached_platform_languages_contains_only_non_empty_trimmed_tags() {
     }
 }
 
+#[test]
+fn public_system_languages_returns_normalized_tags_without_cx_or_main_thread() {
+    let langs = crate::system_languages();
+    for (i, tag) in langs.iter().enumerate() {
+        assert!(!tag.is_empty());
+        assert_eq!(tag.trim(), tag);
+        assert!(
+            !langs[..i].iter().any(|prev| prev == tag),
+            "duplicate language tag returned: {tag:?}"
+        );
+    }
+    assert_eq!(langs.as_slice(), cached());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let worker = std::thread::spawn(crate::system_languages).join().unwrap();
+        assert_eq!(worker, langs);
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_preferred_languages_queries_profile_and_ui_apis() {
@@ -92,6 +111,6 @@ fn windows_preferred_languages_queries_profile_and_ui_apis() {
     let worker = std::thread::spawn(windows_profile_languages).join().unwrap();
     assert_eq!(worker, profile);
     let expected = profile.unwrap_or(ui);
-    assert_eq!(current(), expected);
+    assert_eq!(system_languages(), expected);
     assert_eq!(cached(), expected.as_slice());
 }

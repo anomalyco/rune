@@ -657,8 +657,9 @@ impl<S> Cx<S> {
     /// `GetUserPreferredUILanguages` fallback and live `WM_SETTINGCHANGE` `"Intl"` updates on
     /// Windows, `NSLocale.preferredLanguages` on macOS/iOS, `navigator.languages` on web, and
     /// POSIX `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere), performing no work before the
-    /// first frame. Tests and hosts can override
-    /// the list with [`Runtime::set_languages`](crate::Runtime::set_languages).
+    /// first frame. To read the OS list before a `Cx` or window exists (or on a background
+    /// thread), call [`rune::system_languages`](crate::system_languages). Tests and hosts can
+    /// override the list with [`Runtime::set_languages`](crate::Runtime::set_languages).
     ///
     /// ```
     /// use std::cell::RefCell;
