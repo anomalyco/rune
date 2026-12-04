@@ -159,6 +159,7 @@ impl RuntimeCore {
                 if let Some(b) = p.bare.as_deref().filter(|b| b.label.is_some()) { (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h); }
             }
             if !secure {
+                t.cold.uncopied.hash(&mut h);
                 t.cold.blocks.hash(&mut h);
                 t.cold.soft_breaks.hash(&mut h);
             }

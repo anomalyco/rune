@@ -7,8 +7,8 @@ use crate::text::TextFlow;
 /// One laid-out run or visual line: its bytes in the drawn text and each character's place in points.
 pub(crate) struct Line {
     pub range: std::ops::Range<usize>,
-    /// Substituted spoken text when this run contains labelled replaced inline images (`None`
-    /// means use `&content[self.range]` directly).
+    /// Substituted spoken text when this run contains labelled replaced inline images or omits
+    /// `El::uncopied` bytes (`None` means use `&content[self.range]` directly).
     pub text: Option<String>,
     /// Raw byte offsets in `content` for each character index (`lengths.len() + 1` entries),
     /// populated only when `text.is_some()` so caret/selection mapping stays on char boundaries.

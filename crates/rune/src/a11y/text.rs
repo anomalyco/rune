@@ -16,6 +16,7 @@ mod positioned;
 pub(crate) mod runs;
 #[cfg(test)]
 mod tests;
+mod uncopied;
 
 pub(super) use runs::{Line, byte_at, lines};
 
@@ -368,7 +369,10 @@ impl RuntimeCore {
                 [r[0], r[1], r[0] + r[2], r[1] + r[3]],
                 z,
             );
-            let lines = positioned::positioned_lines(pt, tf)?;
+            let mut lines = positioned::positioned_lines(pt, tf)?;
+            if n.input.is_none() && !spec.cold.uncopied.is_empty() {
+                uncopied::strip_lines(pt.text(), spec, &mut lines);
+            }
             return Some((Cow::Borrowed(pt.text()), lines));
         }
         let tl = n.text_layout.as_ref()?;
@@ -394,13 +398,16 @@ impl RuntimeCore {
             return None;
         }
         let (origin, px) = self.a11y_text_origin(i, spec, layout);
-        let lines = lines(layout, &content, &spec.cold.pills, px, origin);
+        let mut lines = lines(layout, &content, &spec.cold.pills, px, origin);
         // `line_id` holds up to `LINK_BASE - 2` (`32,766`) runs per node; if a block exceeds that
         // or its runs don't cover `content`, publish its whole value/label without `TextRun`s.
         if lines.len() > (LINK_BASE as usize - 2)
             || lines.iter().map(|l| l.range.len()).sum::<usize>() != content.len()
         {
             return None;
+        }
+        if n.input.is_none() && !spec.cold.uncopied.is_empty() {
+            uncopied::strip_lines(&content, spec, &mut lines);
         }
         Some((content, lines))
     }
