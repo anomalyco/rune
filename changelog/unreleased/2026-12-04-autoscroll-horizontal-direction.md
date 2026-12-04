@@ -1,0 +1,1 @@
+- **Middle-click horizontal autoscroll direction**: fixed inverted horizontal scrolling during middle-click autoscroll so moving the pointer right scrolls the viewport right and moving it left scrolls left (matching the pan cursor and vertical autoscroll, in both LTR and RTL viewports), including room detection when content grows while stuck at an edge.

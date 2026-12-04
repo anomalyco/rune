@@ -212,6 +212,89 @@ fn autoscroll_resumes_when_content_appends_at_bottom_and_stays_idle_in_deadzone(
 }
 
 #[test]
+fn autoscroll_horizontal_direction_matches_pointer_ltr_and_rtl() {
+    if !ENABLED { return; }
+    struct Strip {
+        dir: Direction,
+    }
+    fn view(s: &Strip, _: &mut Cx<Strip>) -> El {
+        row()
+            .key("strip")
+            .dir(s.dir)
+            .size(200.0, 100.0)
+            .scroll_x()
+            .child(el().key("wide").w(800.0).h_full())
+    }
+
+    let pan_east = Some(crate::el::Cursor::Image(crate::cursor::pan((true, false), (1.0, 0.0))));
+    let pan_west = Some(crate::el::Cursor::Image(crate::cursor::pan((true, false), (-1.0, 0.0))));
+
+    // LTR: offset=0 is the left edge; moving pointer RIGHT increases offset (scrolls viewport right),
+    // moving pointer LEFT decreases offset (scrolls viewport left).
+    {
+        let mut rt = Runtime::new(Strip { dir: Direction::Ltr }, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(scroll_x(&rt, "strip"), (0.0, 600.0));
+
+        rt.button_down(100.0, 50.0, PointerButton::Middle);
+        rt.button_up(100.0, 50.0, PointerButton::Middle);
+
+        // Pointer LEFT at offset 0 cannot scroll further left and stops waking.
+        rt.pointer_move(20.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_west, "LTR pointer left shows pan_west cursor");
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(scroll_x(&rt, "strip").0, 0.0, "LTR pointer left at left edge stays at 0");
+        assert_eq!(rt.wake_deadline(), None, "LTR stuck at left edge arms no wake");
+
+        // Move pointer RIGHT: scrolls viewport right (increases x.offset).
+        rt.pointer_move(180.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_east, "LTR pointer right shows pan_east cursor");
+        for _ in 0..15 { rt.frame(1.0 / 60.0); }
+        let after_right = scroll_x(&rt, "strip").0;
+        assert!(after_right > 10.0, "LTR pointer right must increase x.offset: {after_right}");
+
+        // Move pointer LEFT: scrolls viewport left (decreases x.offset back toward 0).
+        rt.pointer_move(20.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_west);
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let after_left = scroll_x(&rt, "strip").0;
+        assert!(after_left < after_right - 1.0, "LTR pointer left must decrease x.offset: {after_right} -> {after_left}");
+    }
+
+    // RTL: offset=0 is the right edge; moving pointer LEFT increases offset (scrolls viewport left
+    // toward further content), moving pointer RIGHT decreases offset (scrolls viewport right back toward 0).
+    {
+        let mut rt = Runtime::new(Strip { dir: Direction::Rtl }, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(scroll_x(&rt, "strip"), (0.0, 600.0));
+
+        rt.button_down(100.0, 50.0, PointerButton::Middle);
+        rt.button_up(100.0, 50.0, PointerButton::Middle);
+
+        // Pointer RIGHT at offset 0 (right edge) cannot scroll further right and stops waking.
+        rt.pointer_move(180.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_east, "RTL pointer right shows pan_east cursor");
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(scroll_x(&rt, "strip").0, 0.0, "RTL pointer right at right edge stays at 0");
+        assert_eq!(rt.wake_deadline(), None, "RTL stuck at right edge arms no wake");
+
+        // Move pointer LEFT: scrolls viewport left (increases x.offset).
+        rt.pointer_move(20.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_west, "RTL pointer left shows pan_west cursor");
+        for _ in 0..15 { rt.frame(1.0 / 60.0); }
+        let after_left = scroll_x(&rt, "strip").0;
+        assert!(after_left > 10.0, "RTL pointer left must increase x.offset: {after_left}");
+
+        // Move pointer RIGHT: scrolls viewport right (decreases x.offset back toward 0).
+        rt.pointer_move(180.0, 50.0);
+        assert_eq!(rt.core().autoscroll_cursor(), pan_east);
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let after_right = scroll_x(&rt, "strip").0;
+        assert!(after_right < after_left - 1.0, "RTL pointer right must decrease x.offset: {after_left} -> {after_right}");
+    }
+}
+
+#[test]
 fn autoscroll_resumes_horizontal_ltr_and_rtl() {
     if !ENABLED { return; }
     struct Strip {
@@ -227,11 +310,11 @@ fn autoscroll_resumes_horizontal_ltr_and_rtl() {
             .child(el().key("wide").w(s.width).h_full())
     }
 
-    for (dir, pointer_x) in [(Direction::Ltr, 20.0_f32), (Direction::Rtl, 180.0_f32)] {
+    // Move pointer toward the scroll end (right in LTR, left in RTL) so x.offset increases toward max.
+    for (dir, pointer_x) in [(Direction::Ltr, 180.0_f32), (Direction::Rtl, 20.0_f32)] {
         let mut rt = Runtime::new(Strip { width: 500.0, dir }, view, (200.0, 100.0), Env::new(true, 1.0));
         rt.frame(0.0);
 
-        // Start autoscroll toward increasing x.offset (in LTR toward(vx) > 0 when vx < 0; in RTL when vx > 0).
         rt.button_down(100.0, 50.0, PointerButton::Middle);
         rt.button_up(100.0, 50.0, PointerButton::Middle);
         rt.pointer_move(pointer_x, 50.0);
@@ -245,7 +328,7 @@ fn autoscroll_resumes_horizontal_ltr_and_rtl() {
         assert_eq!(scroll_x(&rt, "strip"), (300.0, 300.0), "dir={dir:?}: reached initial x end");
         assert_eq!(rt.wake_deadline(), None, "dir={dir:?}: idle at x end");
 
-        // Grow horizontal content without moving pointer -> resumes.
+        // Grow horizontal content without moving pointer -> autoscroll_has_room re-arms in that direction.
         rt.update(|s, _| s.width = 900.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.wake_deadline().is_some(), "dir={dir:?}: re-arms when x extent grows");

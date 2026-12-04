@@ -296,7 +296,8 @@ impl RuntimeCore {
         let x_room = views.0.is_some_and(|id| {
             v.0 != 0.0
                 && self.scroll.scrolls.get(&id).is_some_and(|st| {
-                    let dx = st.x.toward(f64::from(v.0));
+                    // Positive `v.0` points right: viewport moves right (content moves left).
+                    let dx = st.x.toward(-f64::from(v.0));
                     st.x.max > 0.0 && ((dx < 0.0 && st.x.offset > 0.0) || (dx > 0.0 && st.x.offset < st.x.max))
                 })
         });
@@ -315,15 +316,15 @@ impl RuntimeCore {
         self.pointer.autoscroll_cursor()
     }
 
-    /// Scrolls `views` by `by` (horizontal, vertical) points, as the wheel does. True when one
-    /// moved.
+    /// Scrolls `views` by `by` (horizontal, vertical) points toward the pointer (positive moves the
+    /// viewport right and down, shifting content left and up). True when one moved.
     fn autoscroll_by(&mut self, views: Viewports, by: (f64, f64)) -> bool {
         let mut moved = false;
         if let Some(id) = views.0
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
         {
             let before = st.x.offset;
-            st.x.offset = (st.x.offset + st.x.toward(by.0)).clamp(0.0, st.x.max);
+            st.x.offset = (st.x.offset + st.x.toward(-by.0)).clamp(0.0, st.x.max);
             st.x.motion = XMotion::Rest;
             st.moved();
             if st.x.offset != before {
