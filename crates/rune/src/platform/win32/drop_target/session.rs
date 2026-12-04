@@ -390,7 +390,7 @@ pub(crate) fn resolve_effect_bits(
         return EFFECT_NONE;
     }
     match feedback {
-        Some(fb) => effect_bits_for_operation(fb.operation(), allowed),
+        Some(fb) => effect_bits_for_operation(fb.resolved_operation(crate::Mods::default()), allowed),
         None => EFFECT_COPY & allowed,
     }
 }

@@ -42,7 +42,13 @@ impl Host {
     pub(super) fn on_modifiers_changed(&mut self, m: winit::event::Modifiers) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
-        if app.modifiers(&mut self.mods, m.state()) {
+        #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_mut))]
+        let mut redraw = app.modifiers(&mut self.mods, m.state());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.wayland && app.rt().dragging_files() {
+            redraw |= app.rt_mut().update_drag_mods(crate::window::map_mods(self.mods));
+        }
+        if redraw {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }

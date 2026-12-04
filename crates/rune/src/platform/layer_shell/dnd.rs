@@ -361,12 +361,17 @@ impl DndState {
 }
 
 impl State {
-    fn push_file_step(&mut self, step: FileStep) {
-        if let FileStep::Move(pos) = step
-            && let Some(Input::FileDrop(FileStep::Move(prev))) = self.input.last_mut()
-        {
-            *prev = pos;
-            return;
+    fn push_file_step(&mut self, mut step: FileStep) {
+        let live_mods = self.xkb.as_ref().map(|xkb| super::key_mods(xkb, self.xkb_mod_masks)).unwrap_or_default();
+        match &mut step {
+            FileStep::EnterWith { mods, .. } | FileStep::MoveWith { mods, .. } | FileStep::DropWith { mods, .. }
+                if *mods == crate::Mods::default() => { *mods = live_mods; }
+            _ => {}
+        }
+        match (&step, self.input.last_mut()) {
+            (FileStep::Move(pos), Some(Input::FileDrop(FileStep::Move(prev)))) => { *prev = *pos; return; }
+            (FileStep::MoveWith { .. }, Some(Input::FileDrop(prev @ FileStep::MoveWith { .. }))) => { *prev = step; return; }
+            _ => {}
         }
         self.input.push(Input::FileDrop(step));
     }
@@ -380,12 +385,11 @@ impl State {
                         wl_offer.accept(serial, mime.map(str::to_owned));
                     }
                 }
-                DropEffect::SetActions { offer, copy } => {
+                DropEffect::SetActions { offer, actions, preferred } => {
                     if let Some(wl_offer) = self.dnd.offers.get(&offer)
                         && wl_offer.version() >= 3
                     {
-                        let action = if copy { DndAction::Copy } else { DndAction::None };
-                        wl_offer.set_actions(action, action);
+                        wl_offer.set_actions(DndAction::from_bits_truncate(actions), DndAction::from_bits_truncate(preferred));
                     }
                 }
                 DropEffect::StartRead { offer, attempt, phase } => {
@@ -535,7 +539,16 @@ impl Dispatch<WlDataOffer, ()> for State {
                 state.dnd.pending_offers.set_action(offer_id, action);
                 state.step_drop(DropEvent::OfferAction { offer: offer_id, action });
             }
-            wl_data_offer::Event::SourceActions { .. } | _ => {}
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                let bits = match source_actions {
+                    WEnum::Value(a) => a.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                let actions = drop_machine::drag_operations_from_wayland_mask(bits);
+                state.dnd.pending_offers.set_source_actions(offer_id, actions);
+                state.step_drop(DropEvent::OfferSourceActions { offer: offer_id, actions });
+            }
+            _ => {}
         }
     }
 }
@@ -619,6 +632,23 @@ impl LayerSurface {
             self.state.dnd.needs_flush = false;
             self.flush_checked();
         }
+    }
+
+    /// Syncs this layer surface's hovered [`crate::DropFeedback`] to `wl_data_offer.accept` / `set_actions`.
+    pub(crate) fn set_drop_feedback(&mut self, feedback: Option<&crate::DropFeedback>) {
+        let Some(fb) = feedback else { return };
+        let (actions, preferred) = drop_machine::wayland_actions_from_feedback(fb);
+        let accepted = !fb.accepted_operations().is_empty();
+        let surface = self.surface.id().protocol_id();
+        self.state.step_drop(DropEvent::SetFeedback { surface, token: LAYER_SURFACE_TOKEN, accepted, actions, preferred });
+        if self.state.dnd.needs_flush { self.state.dnd.needs_flush = false; self.flush_checked(); }
+    }
+
+    /// Resolves or cancels a pending Wayland v3 `Ask` drop on this layer surface (`Tx::finish_drop`).
+    pub(crate) fn finish_drop(&mut self, action: Option<crate::DragOperation>) {
+        let surface = self.surface.id().protocol_id();
+        self.state.step_drop(DropEvent::FinishAsk { surface, token: LAYER_SURFACE_TOKEN, action });
+        if self.state.dnd.needs_flush { self.state.dnd.needs_flush = false; self.flush_checked(); }
     }
 
     /// Cancels all active DnD resources (called on connection failure and `Drop`).

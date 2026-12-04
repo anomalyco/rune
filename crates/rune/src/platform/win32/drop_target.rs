@@ -625,7 +625,7 @@ impl IDropTarget_Impl for Target_Impl {
         write_effect(out, chosen);
 
         if let Some(at) = at {
-            push(self.hwnd, self.token, FileStep::EnterWith { paths: files, at, mods, allowed: allowed_ops });
+            push(self.hwnd, self.token, FileStep::EnterWith { paths: files, at, mods, allowed: allowed_ops, operation: None });
         }
 
         if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
@@ -697,7 +697,7 @@ impl IDropTarget_Impl for Target_Impl {
                 dest.session.commit_over_move(plan.attempt, next_key)
             });
             if changed {
-                push(self.hwnd, self.token, FileStep::MoveWith { at, mods, allowed: allowed_ops });
+                push(self.hwnd, self.token, FileStep::MoveWith { at, mods, allowed: allowed_ops, operation: None });
             }
         }
         Ok(())

@@ -151,6 +151,37 @@ pub(crate) fn has_active_drag(window: &winit::window::Window) -> bool {
     }).unwrap_or(false)
 }
 
+/// Syncs `window`'s hovered [`crate::DropFeedback`] to `wl_data_offer.accept` / `set_actions`.
+pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::DropFeedback>) {
+    let Some(fb) = feedback else { return };
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
+    let (actions, preferred) = machine::wayland_actions_from_feedback(fb);
+    let accepted = !fb.accepted_operations().is_empty();
+    CONTROLLERS.with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(c) = map.get_mut(&display_ptr) else { return };
+        let Some(token) = c.state.windows.token(surface_id) else { return };
+        for seat in c.state.seats.keys().copied().collect::<Vec<_>>() {
+            c.state.step_seat(seat, Event::SetFeedback { surface: surface_id, token, accepted, actions, preferred });
+        }
+        if c.state.needs_flush { c.state.needs_flush = false; c.queue.flush().ok(); }
+    });
+}
+
+/// Resolves or cancels a pending Wayland v3 `Ask` drop on `window` (`Tx::finish_drop`).
+pub(crate) fn finish_drop(window: &winit::window::Window, action: Option<crate::DragOperation>) {
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
+    CONTROLLERS.with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(c) = map.get_mut(&display_ptr) else { return };
+        let Some(token) = c.state.windows.token(surface_id) else { return };
+        for seat in c.state.seats.keys().copied().collect::<Vec<_>>() {
+            c.state.step_seat(seat, Event::FinishAsk { surface: surface_id, token, action });
+        }
+        if c.state.needs_flush { c.state.needs_flush = false; c.queue.flush().ok(); }
+    });
+}
+
 /// Pumps the display's shared Wayland data-device queue and worker replies, then drains any
 /// `FileStep`s queued for `window`, plus whether the display connection failed. Returns empty off
 /// Wayland or when no controller is bound.
@@ -301,12 +332,11 @@ impl QueueState {
                         wl_offer.accept(serial, mime.map(str::to_owned));
                     }
                 }
-                Effect::SetActions { offer, copy } => {
+                Effect::SetActions { offer, actions, preferred } => {
                     if let Some(wl_offer) = self.offers.get(&offer)
                         && wl_offer.version() >= 3
                     {
-                        let action = if copy { DndAction::Copy } else { DndAction::None };
-                        wl_offer.set_actions(action, action);
+                        wl_offer.set_actions(DndAction::from_bits_truncate(actions), DndAction::from_bits_truncate(preferred));
                     }
                 }
                 Effect::StartRead { offer, attempt, phase } => {
@@ -545,7 +575,18 @@ impl Dispatch<WlDataOffer, ()> for QueueState {
                 }
                 state.step_seat(seat_name, Event::OfferAction { offer: offer_id, action });
             }
-            wl_data_offer::Event::SourceActions { .. } | _ => {}
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                let bits = match source_actions {
+                    WEnum::Value(a) => a.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                let actions = machine::drag_operations_from_wayland_mask(bits);
+                if let Some(seat_dev) = state.seats.get_mut(&seat_name) {
+                    seat_dev.pending.set_source_actions(offer_id, actions);
+                }
+                state.step_seat(seat_name, Event::OfferSourceActions { offer: offer_id, actions });
+            }
+            _ => {}
         }
     }
 }

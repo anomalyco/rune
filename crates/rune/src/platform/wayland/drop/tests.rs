@@ -10,15 +10,20 @@ use crate::machine::{Attempt, Seq};
 use crate::time::Instant;
 use crate::window::FileStep;
 
+use crate::drag_out::{DragOperation, DragOperations};
+use crate::Mods;
+
 #[path = "pipe_tests.rs"]
 mod pipe;
+#[path = "action_tests.rs"]
+mod actions;
 
 fn uri_offer(id: u32, version: u32) -> OfferInfo {
-    OfferInfo { id, version, has_uri_list: true, selected_action: SelectedAction::None }
+    OfferInfo { id, version, has_uri_list: true, source_actions: None, selected_action: SelectedAction::None }
 }
 
 fn non_uri_offer(id: u32, version: u32) -> OfferInfo {
-    OfferInfo { id, version, has_uri_list: false, selected_action: SelectedAction::None }
+    OfferInfo { id, version, has_uri_list: false, source_actions: None, selected_action: SelectedAction::None }
 }
 
 fn step_vec(seq: &mut Seq, state: &mut State, event: Event) -> Vec<Effect> {
@@ -39,7 +44,7 @@ fn enter_accepts_uri_list_copy_only_and_starts_eager_read() {
     });
     assert_eq!(effects, vec![
         Effect::AcceptOffer { offer: 99, serial: 7, mime: Some("text/uri-list") },
-        Effect::SetActions { offer: 99, copy: true },
+        Effect::SetActions { offer: 99, actions: DND_ACTION_COPY, preferred: DND_ACTION_COPY },
         Effect::StartRead { offer: 99, attempt: Attempt(1), phase: ReadPhase::Enter },
         Effect::Flush,
     ]);
@@ -86,14 +91,25 @@ fn enter_motion_drop_delivers_latest_position_and_finishes_v3_offer() {
     assert_eq!(effects, vec![Effect::EnqueueStep {
         surface: 10,
         token: 1,
-        step: FileStep::Enter(vec![PathBuf::from("/tmp/photo.png")], Some((30.0, 40.0))),
+        step: FileStep::EnterWith {
+            paths: vec![PathBuf::from("/tmp/photo.png")],
+            at: (30.0, 40.0),
+            mods: Mods::default(),
+            allowed: DragOperations::COPY,
+            operation: Some(DragOperation::Copy),
+        },
     }]);
 
     let effects = step_vec(&mut seq, &mut state, Event::Motion { x: 64.0, y: 72.0 });
     assert_eq!(effects, vec![Effect::EnqueueStep {
         surface: 10,
         token: 1,
-        step: FileStep::Move((64.0, 72.0)),
+        step: FileStep::MoveWith {
+            at: (64.0, 72.0),
+            mods: Mods::default(),
+            allowed: DragOperations::COPY,
+            operation: Some(DragOperation::Copy),
+        },
     }]);
 
     let effects = step_vec(&mut seq, &mut state, Event::Drop);
@@ -101,7 +117,13 @@ fn enter_motion_drop_delivers_latest_position_and_finishes_v3_offer() {
         Effect::EnqueueStep {
             surface: 10,
             token: 1,
-            step: FileStep::Drop(vec![PathBuf::from("/tmp/photo.png")], Some((64.0, 72.0))),
+            step: FileStep::DropWith {
+                paths: vec![PathBuf::from("/tmp/photo.png")],
+                at: (64.0, 72.0),
+                mods: Mods::default(),
+                allowed: DragOperations::COPY,
+                operation: Some(DragOperation::Copy),
+            },
         },
         Effect::FinishOffer(50),
         Effect::DestroyOffer(50),
@@ -214,7 +236,10 @@ fn protocol_version_and_action_matrix_table() {
         let enter_eff = step_vec(&mut seq, &mut state, Event::Enter {
             serial: 1, surface: 10, target: Some(1), x: 5.0, y: 6.0, offer: Some(uri_offer(offer, version)),
         });
-        assert_eq!(enter_eff.iter().any(|e| matches!(e, Effect::SetActions { copy: true, .. })), version >= 3);
+        assert_eq!(
+            enter_eff.iter().any(|e| matches!(e, Effect::SetActions { actions: DND_ACTION_COPY, preferred: DND_ACTION_COPY, .. })),
+            version >= 3,
+        );
         if let Some(action) = first {
             assert!(step_vec(&mut seq, &mut state, Event::OfferAction { offer, action }).is_empty());
         }
@@ -223,13 +248,25 @@ fn protocol_version_and_action_matrix_table() {
         });
         let _ = step_vec(&mut seq, &mut state, Event::Motion { x: 22.0, y: 33.0 });
         if let Some(action) = after_motion {
-            assert!(step_vec(&mut seq, &mut state, Event::OfferAction { offer, action }).is_empty());
+            let eff = step_vec(&mut seq, &mut state, Event::OfferAction { offer, action });
+            if first != Some(action) {
+                assert_eq!(eff.len(), 1, "case #{idx}: mid-hover action change emits MoveWith");
+            }
         }
+        let final_action = after_motion.or(first).unwrap_or(SelectedAction::None);
         let effects = step_vec(&mut seq, &mut state, Event::Drop);
         let mut expected = Vec::new();
         if expect_drop {
             expected.push(Effect::EnqueueStep {
-                surface: 10, token: 1, step: FileStep::Drop(vec![PathBuf::from("/tmp/t.txt")], Some((22.0, 33.0))),
+                surface: 10,
+                token: 1,
+                step: FileStep::DropWith {
+                    paths: vec![PathBuf::from("/tmp/t.txt")],
+                    at: (22.0, 33.0),
+                    mods: Mods::default(),
+                    allowed: DragOperations::COPY,
+                    operation: (version >= 3).then(|| final_action.to_drag_operation()).flatten(),
+                },
             });
         } else {
             expected.push(Effect::EnqueueStep { surface: 10, token: 1, step: FileStep::Leave });
@@ -324,7 +361,7 @@ fn reenter_invalidates_previous_attempt_and_discards_stale_reply() {
         Effect::DestroyOffer(70),
         Effect::Flush,
         Effect::AcceptOffer { offer: 71, serial: 2, mime: Some("text/uri-list") },
-        Effect::SetActions { offer: 71, copy: true },
+        Effect::SetActions { offer: 71, actions: DND_ACTION_COPY, preferred: DND_ACTION_COPY },
         Effect::StartRead { offer: 71, attempt: Attempt(2), phase: ReadPhase::Enter },
         Effect::Flush,
     ]);
@@ -343,7 +380,13 @@ fn reenter_invalidates_previous_attempt_and_discards_stale_reply() {
     assert_eq!(active, vec![Effect::EnqueueStep {
         surface: 20,
         token: 2,
-        step: FileStep::Enter(vec![PathBuf::from("/tmp/fresh.txt")], Some((50.0, 60.0))),
+        step: FileStep::EnterWith {
+            paths: vec![PathBuf::from("/tmp/fresh.txt")],
+            at: (50.0, 60.0),
+            mods: Mods::default(),
+            allowed: DragOperations::COPY,
+            operation: None,
+        },
     }]);
 }
 
@@ -375,7 +418,13 @@ fn drop_while_fetching_waits_ignores_post_drop_leave_and_delivers() {
         Effect::EnqueueStep {
             surface: 10,
             token: 1,
-            step: FileStep::Drop(vec![PathBuf::from("/tmp/fast-drop.txt")], Some((88.0, 99.0))),
+            step: FileStep::DropWith {
+                paths: vec![PathBuf::from("/tmp/fast-drop.txt")],
+                at: (88.0, 99.0),
+                mods: Mods::default(),
+                allowed: DragOperations::COPY,
+                operation: Some(DragOperation::Copy),
+            },
         },
         Effect::FinishOffer(80),
         Effect::DestroyOffer(80),
@@ -456,7 +505,13 @@ fn deferred_source_runs_post_drop_fallback_and_delivers() {
         Effect::EnqueueStep {
             surface: 10,
             token: 1,
-            step: FileStep::Drop(vec![PathBuf::from("/tmp/deferred.txt")], Some((120.0, 80.0))),
+            step: FileStep::DropWith {
+                paths: vec![PathBuf::from("/tmp/deferred.txt")],
+                at: (120.0, 80.0),
+                mods: Mods::default(),
+                allowed: DragOperations::COPY,
+                operation: Some(DragOperation::Copy),
+            },
         },
         Effect::FinishOffer(82),
         Effect::DestroyOffer(82),
@@ -481,7 +536,7 @@ fn rejects_non_uri_list_unregistered_surface_non_file_uris_and_oversized_payload
     });
     assert_eq!(eff, vec![
         Effect::AcceptOffer { offer: 90, serial: 3, mime: None },
-        Effect::SetActions { offer: 90, copy: false },
+        Effect::SetActions { offer: 90, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE },
         Effect::Flush,
     ]);
     assert_eq!(state, State::Rejected { offer: 90 });
@@ -498,7 +553,7 @@ fn rejects_non_uri_list_unregistered_surface_non_file_uris_and_oversized_payload
     });
     assert_eq!(eff, vec![
         Effect::AcceptOffer { offer: 91, serial: 4, mime: None },
-        Effect::SetActions { offer: 91, copy: false },
+        Effect::SetActions { offer: 91, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE },
         Effect::Flush,
     ]);
     assert_eq!(step_vec(&mut seq, &mut state, Event::Leave), vec![Effect::DestroyOffer(91), Effect::Flush]);
@@ -519,7 +574,7 @@ fn rejects_non_uri_list_unregistered_surface_non_file_uris_and_oversized_payload
     });
     assert_eq!(eff, vec![
         Effect::AcceptOffer { offer: 92, serial: 5, mime: None },
-        Effect::SetActions { offer: 92, copy: false },
+        Effect::SetActions { offer: 92, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE },
         Effect::Flush,
     ]);
     assert_eq!(state, State::Rejected { offer: 92 });
@@ -540,7 +595,7 @@ fn rejects_non_uri_list_unregistered_surface_non_file_uris_and_oversized_payload
     });
     assert_eq!(eff, vec![
         Effect::AcceptOffer { offer: 93, serial: 6, mime: None },
-        Effect::SetActions { offer: 93, copy: false },
+        Effect::SetActions { offer: 93, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE },
         Effect::Flush,
     ]);
     assert_eq!(state, State::Rejected { offer: 93 });
@@ -569,7 +624,7 @@ fn unregister_window_cancels_matching_drag_only() {
         vec![
             Effect::CancelRead(Attempt(1)),
             Effect::AcceptOffer { offer: 95, serial: 1, mime: None },
-            Effect::SetActions { offer: 95, copy: false },
+            Effect::SetActions { offer: 95, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE },
             Effect::Flush,
         ],
     );
@@ -589,7 +644,7 @@ fn unregister_window_cancels_matching_drag_only() {
         step_vec(&mut seq, &mut state, Event::UnregisterWindow { surface: 10, token: 2 }),
         vec![
             Effect::AcceptOffer { offer: 97, serial: 11, mime: None },
-            Effect::SetActions { offer: 97, copy: false },
+            Effect::SetActions { offer: 97, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE },
             Effect::Flush,
         ],
     );
@@ -621,7 +676,7 @@ fn offer_set_bounds_pending_offers() {
     assert_eq!(set.insert(999, 3), Some(1));
     set.add_mime(999, "text/uri-list");
     set.set_action(999, SelectedAction::Copy);
-    assert_eq!(set.take(999), Some(OfferInfo { id: 999, version: 3, has_uri_list: true, selected_action: SelectedAction::Copy }));
+    assert_eq!(set.take(999), Some(OfferInfo { id: 999, version: 3, has_uri_list: true, source_actions: None, selected_action: SelectedAction::Copy }));
     assert_eq!(set.drain_ids().len(), MAX_PENDING_OFFERS - 1);
     assert!(set.drain_ids().is_empty());
     assert_eq!(ReadPhase::Enter.timeout(), ENTER_READ_TIMEOUT);

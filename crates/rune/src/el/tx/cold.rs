@@ -78,6 +78,8 @@ pub(crate) struct TxCold {
     pub(crate) drop_op_set: Option<Option<crate::DragOperation>>,
     /// `Tx::set_drop_description`: `Some(desc)` overrides the hovered target's drop description.
     pub(crate) drop_desc_set: Option<Option<crate::el::DropDescription>>,
+    /// `Tx::finish_drop`: pending `(FileDragId, Option<DragOperation>)` resolutions for `Ask` drops.
+    pub(crate) drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
     pub(crate) shortcut_activation_token: Option<String>,
     pub(crate) copy: Option<crate::ClipboardWrite>,
     pub(crate) copy_image_callback: Option<CopyImageCallback>,
@@ -313,6 +315,7 @@ impl TxCold {
             self.select = one.select;
             self.select_from_change = one.select_from_change;
         }
+        self.drop_finishes.extend(one.drop_finishes);
         self.shared_windows.extend(one.shared_windows);
     }
 }

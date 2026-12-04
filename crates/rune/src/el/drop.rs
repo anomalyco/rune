@@ -92,26 +92,35 @@ impl DropDescription {
     pub fn insert_text(&self) -> &str { &self.insert }
 }
 
-/// How a drop target answers a hovering file drag: the chosen [`DragOperation`] (or `None` to
-/// refuse the drop) and an optional native [`DropDescription`] drawn under Windows' drag image.
+/// How a drop target answers a hovering file drag: the preferred [`DragOperation`] (or `None` to
+/// refuse the drop), the set of accepted [`DragOperations`] (used on Wayland
+/// `wl_data_offer.set_actions` so the compositor handles Shift/Ctrl), and an optional native
+/// [`DropDescription`] drawn under Windows' drag image.
 ///
 /// ```
-/// # use rune::{DragOperation, DropDescription, DropFeedback};
+/// # use rune::{DragOperation, DragOperations, DropDescription, DropFeedback};
 /// let fb = DropFeedback::from(DragOperation::Move)
 ///     .description(DropDescription::move_to("Archive"));
 /// assert_eq!(fb.operation(), Some(DragOperation::Move));
+/// assert_eq!(fb.accepted_operations(), DragOperations::MOVE);
 /// assert_eq!(fb.drop_description().map(DropDescription::insert_text), Some("Archive"));
+///
+/// let ask = DropFeedback::ask()
+///     .accepts(DragOperations::COPY | DragOperations::MOVE | DragOperations::ASK);
+/// assert_eq!(ask.operation(), Some(DragOperation::Ask));
+/// assert_eq!(ask.accepted_operations(), DragOperations::COPY | DragOperations::MOVE | DragOperations::ASK);
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DropFeedback {
     operation: Option<DragOperation>,
+    accepted: Option<DragOperations>,
     description: Option<DropDescription>,
 }
 
 impl DropFeedback {
     /// Feedback with an explicit `operation` (or `None` to refuse the drop) and no description.
     pub fn new(operation: Option<DragOperation>) -> Self {
-        Self { operation, description: None }
+        Self { operation, accepted: None, description: None }
     }
 
     /// Refuse the drop (`DROPEFFECT_NONE`).
@@ -122,10 +131,34 @@ impl DropFeedback {
     pub fn move_files() -> Self { Self::new(Some(DragOperation::Move)) }
     /// Accept the drop as a link (`DROPEFFECT_LINK`).
     pub fn link() -> Self { Self::new(Some(DragOperation::Link)) }
+    /// Prefer asking the user on drop (`wl_data_device_manager.dnd_action::ask` on Wayland).
+    /// Pair with [`Self::accepts`] to also accept `Copy` and `Move` when modifiers are held,
+    /// and resolve an `Ask` drop via [`Tx::finish_drop`].
+    pub fn ask() -> Self { Self::new(Some(DragOperation::Ask)) }
 
-    /// Sets or clears the chosen operation.
+    /// Sets the preferred [`DragOperation`].
+    pub fn prefers(mut self, operation: DragOperation) -> Self {
+        self.operation = Some(operation);
+        self
+    }
+
+    /// Sets or clears the preferred [`DragOperation`].
     pub fn with_operation(mut self, operation: Option<DragOperation>) -> Self {
         self.operation = operation;
+        self
+    }
+
+    /// Sets the full set of [`DragOperations`] this target accepts (sent to Wayland
+    /// `wl_data_offer.set_actions` alongside the preferred operation). When unset, accepted
+    /// operations default to the single chosen [`Self::operation`].
+    pub fn accepts(mut self, operations: DragOperations) -> Self {
+        self.accepted = Some(operations);
+        self
+    }
+
+    /// Sets or clears the explicit accepted [`DragOperations`] mask.
+    pub fn with_accepted(mut self, operations: Option<DragOperations>) -> Self {
+        self.accepted = operations;
         self
     }
 
@@ -141,11 +174,29 @@ impl DropFeedback {
         self
     }
 
+    /// Preferred (or single chosen) [`DragOperation`].
     pub fn operation(&self) -> Option<DragOperation> { self.operation }
+    /// All [`DragOperations`] accepted by this target (defaults to the single [`Self::operation`]
+    /// when [`Self::accepts`] was not called).
+    pub fn accepted_operations(&self) -> DragOperations {
+        self.accepted.unwrap_or_else(|| self.operation.map_or(DragOperations::NONE, DragOperations::from_operation))
+    }
     pub fn drop_description(&self) -> Option<&DropDescription> { self.description.as_ref() }
     pub(crate) fn constrain(mut self, allowed: DragOperations) -> Self {
-        self.operation = self.operation.filter(|&op| allowed.contains(op));
+        if let Some(accepted) = self.accepted {
+            let accepted = accepted.intersection(allowed);
+            self.accepted = Some(accepted);
+            self.operation = self.operation.filter(|&op| accepted.contains(op));
+        } else {
+            self.operation = self.operation.filter(|&op| allowed.contains(op));
+        }
         self
+    }
+    /// Resolves a concrete operation when no compositor-selected action is supplied (Windows, web,
+    /// headless): uses [`Self::operation`] if present, otherwise resolves explicit
+    /// [`Self::accepts`] with `mods`.
+    pub(crate) fn resolved_operation(&self, mods: crate::Mods) -> Option<DragOperation> {
+        self.operation.or_else(|| self.accepted.and_then(|ops| ops.resolve(mods)))
     }
 }
 
@@ -566,5 +617,19 @@ impl Tx {
     /// automatically when the drag leaves this target.
     pub fn set_drop_description(&mut self, description: Option<DropDescription>) {
         self.cold_mut().drop_desc_set = Some(description);
+    }
+
+    /// Completes or cancels a pending [`DragOperation::Ask`] file drop identified by `id` (from
+    /// [`Tx::drag_id`] inside [`El::on_drop_files`]).
+    ///
+    /// On Wayland v3+, when a target accepts [`DragOperation::Ask`] and the compositor selects
+    /// `Ask` on drop, the `wl_data_offer` stays alive after `on_drop_files` returns so the app
+    /// can show an in-window Move/Copy/Cancel menu. Call `finish_drop` with
+    /// `Some(DragOperation::Copy)` or `Some(DragOperation::Move)` to commit that final action
+    /// (`wl_data_offer.set_actions` + `finish` + `destroy`), or `None` to cancel (`destroy`
+    /// without `finish`). Unresolved offers are cancelled automatically on window close or when
+    /// the next drag enters. Calling this for a non-`Ask` drop or a stale `id` is a no-op.
+    pub fn finish_drop(&mut self, id: FileDragId, operation: Option<DragOperation>) {
+        self.cold_mut().drop_finishes.push((id, operation));
     }
 }

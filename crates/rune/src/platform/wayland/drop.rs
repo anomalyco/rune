@@ -15,8 +15,8 @@ mod wire;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) use wire::{
-    ClipboardCmd, ClipboardHold, DropTarget, begin_drag, has_active_drag, has_clipboard, hold_clipboard, install,
-    pump_clipboard, send_clipboard, shutdown, take,
+    ClipboardCmd, ClipboardHold, DropTarget, begin_drag, finish_drop, has_active_drag, has_clipboard,
+    hold_clipboard, install, pump_clipboard, send_clipboard, set_feedback, shutdown, take,
 };
 
 #[cfg(test)]

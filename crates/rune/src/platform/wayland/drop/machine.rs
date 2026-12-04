@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::drag_out::{DragOperation, DragOperations};
+use crate::el::DropFeedback;
 use crate::machine::{Attempt, Effects, Seq};
 use crate::window::FileStep;
 
@@ -50,11 +52,53 @@ impl ReadPhase {
 pub(crate) use crate::platform::wayland::pipe::ReadOutcome;
 
 /// Bit values of `wl_data_device_manager.dnd_action` from the Wayland core protocol.
-#[cfg(test)]
 pub(crate) const DND_ACTION_NONE: u32 = 0;
 pub(crate) const DND_ACTION_COPY: u32 = 1;
 pub(crate) const DND_ACTION_MOVE: u32 = 2;
 pub(crate) const DND_ACTION_ASK: u32 = 4;
+
+/// Decodes a `wl_data_offer.source_actions` bitmask into [`DragOperations`].
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn drag_operations_from_wayland_mask(bits: u32) -> DragOperations {
+    let mut ops = DragOperations::NONE;
+    if bits & DND_ACTION_COPY != 0 { ops |= DragOperations::COPY; }
+    if bits & DND_ACTION_MOVE != 0 { ops |= DragOperations::MOVE; }
+    if bits & DND_ACTION_ASK != 0 { ops |= DragOperations::ASK; }
+    ops
+}
+
+/// Encodes [`DragOperations`] into a Wayland `dnd_action` bitmask (Wayland has no Link action).
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn wayland_mask_from_drag_operations(ops: DragOperations) -> u32 {
+    let mut mask = DND_ACTION_NONE;
+    if ops.contains(DragOperation::Copy) { mask |= DND_ACTION_COPY; }
+    if ops.contains(DragOperation::Move) { mask |= DND_ACTION_MOVE; }
+    if ops.contains(DragOperation::Ask) { mask |= DND_ACTION_ASK; }
+    mask
+}
+
+/// Encodes a single [`DragOperation`] into its Wayland `dnd_action` bit (`0` for `Link`).
+pub(crate) fn wayland_bit_from_operation(op: DragOperation) -> u32 {
+    match op {
+        DragOperation::Copy => DND_ACTION_COPY,
+        DragOperation::Move => DND_ACTION_MOVE,
+        DragOperation::Ask => DND_ACTION_ASK,
+        DragOperation::Link => DND_ACTION_NONE,
+    }
+}
+
+/// Computes `(actions, preferred)` for `wl_data_offer.set_actions` from [`DropFeedback`],
+/// guaranteeing `preferred` is either `DND_ACTION_NONE` or a single bit present in `actions`.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn wayland_actions_from_feedback(feedback: &DropFeedback) -> (u32, u32) {
+    let actions = wayland_mask_from_drag_operations(feedback.accepted_operations());
+    let preferred = feedback
+        .operation()
+        .map(wayland_bit_from_operation)
+        .filter(|&bit| bit != DND_ACTION_NONE && (actions & bit) != 0)
+        .unwrap_or(DND_ACTION_NONE);
+    (actions, preferred)
+}
 
 /// Selected drag-and-drop action reported by `wl_data_offer.action` (protocol v3+).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,7 +108,7 @@ pub(crate) enum SelectedAction {
     None,
     /// Concrete `copy` action.
     Copy,
-    /// Concrete `move` action (never requested by Rune's copy-only drop target).
+    /// Concrete `move` action.
     Move,
     /// Non-final `ask` action; calling `wl_data_offer.finish` while `Ask` is selected raises a
     /// fatal `invalid_finish` protocol error under `wl_data_offer` v3+.
@@ -83,16 +127,32 @@ impl SelectedAction {
         }
     }
 
+    pub(crate) fn wayland_bit(self) -> u32 {
+        match self {
+            Self::None => DND_ACTION_NONE,
+            Self::Copy => DND_ACTION_COPY,
+            Self::Move => DND_ACTION_MOVE,
+            Self::Ask => DND_ACTION_ASK,
+        }
+    }
+
+    pub(crate) fn to_drag_operation(self) -> Option<DragOperation> {
+        match self {
+            Self::None => None,
+            Self::Copy => Some(DragOperation::Copy),
+            Self::Move => Some(DragOperation::Move),
+            Self::Ask => Some(DragOperation::Ask),
+        }
+    }
+
     /// Whether the Wayland v3+ protocol considers this a concrete final action (as opposed to
     /// `None` or `Ask`, which cannot be finished without raising `invalid_finish`).
-    #[cfg(test)]
     pub(crate) fn is_final_action(self) -> bool {
         matches!(self, Self::Copy | Self::Move)
     }
 
-    /// Whether this copy-only drop target may complete the drop and send `wl_data_offer.finish`.
-    /// Only `Copy` is accepted: `None` and `Ask` are fatal under v3+, and finishing `Move`
-    /// would tell a file manager to delete the source file.
+    /// Whether a copy-only drop target may complete the drop and send `wl_data_offer.finish`.
+    #[cfg(test)]
     pub(crate) fn allows_copy_finish(self) -> bool {
         matches!(self, Self::Copy)
     }
@@ -104,6 +164,7 @@ pub(crate) struct OfferInfo {
     pub(crate) id: OfferId,
     pub(crate) version: u32,
     pub(crate) has_uri_list: bool,
+    pub(crate) source_actions: Option<DragOperations>,
     pub(crate) selected_action: SelectedAction,
 }
 
@@ -123,6 +184,7 @@ impl OfferSet {
             id,
             version,
             has_uri_list: false,
+            source_actions: None,
             selected_action: SelectedAction::None,
         });
         evicted
@@ -134,6 +196,14 @@ impl OfferSet {
             && let Some(entry) = self.pending.iter_mut().find(|o| o.id == id)
         {
             entry.has_uri_list = true;
+        }
+    }
+
+    /// Records a `wl_data_offer.source_actions` bitmask on a pending offer.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn set_source_actions(&mut self, id: OfferId, actions: DragOperations) {
+        if let Some(entry) = self.pending.iter_mut().find(|o| o.id == id) {
+            entry.source_actions = Some(actions);
         }
     }
 
@@ -170,7 +240,11 @@ pub(crate) enum State {
         offer: OfferId,
         serial: u32,
         version: u32,
+        source_actions: Option<DragOperations>,
         selected_action: SelectedAction,
+        sent_accepted: bool,
+        sent_actions: u32,
+        sent_preferred: u32,
         surface: SurfaceId,
         token: WindowToken,
         pos: (f32, f32),
@@ -182,17 +256,25 @@ pub(crate) enum State {
         offer: OfferId,
         serial: u32,
         version: u32,
+        source_actions: Option<DragOperations>,
         selected_action: SelectedAction,
+        sent_accepted: bool,
+        sent_actions: u32,
+        sent_preferred: u32,
         surface: SurfaceId,
         token: WindowToken,
         pos: (f32, f32),
     },
-    /// Enter-time read produced non-empty local paths and `FileStep::Enter` has been enqueued.
+    /// Enter-time read produced non-empty local paths and `FileStep::EnterWith` has been enqueued.
     Hovering {
         offer: OfferId,
         serial: u32,
         version: u32,
+        source_actions: Option<DragOperations>,
         selected_action: SelectedAction,
+        sent_accepted: bool,
+        sent_actions: u32,
+        sent_preferred: u32,
         surface: SurfaceId,
         token: WindowToken,
         pos: (f32, f32),
@@ -203,12 +285,24 @@ pub(crate) enum State {
     Dropping {
         offer: OfferId,
         version: u32,
+        source_actions: Option<DragOperations>,
         selected_action: SelectedAction,
+        sent_actions: u32,
         surface: SurfaceId,
         token: WindowToken,
         pos: (f32, f32),
         attempt: Attempt,
         fallback_available: bool,
+    },
+    /// A Wayland v3+ `Ask` drop was delivered; the offer stays alive until `Event::FinishAsk`
+    /// commits `Copy`/`Move` (`set_actions` + `finish` + `destroy`) or cancels (`destroy` only),
+    /// or until the next drag / window close / seat removal auto-cancels it.
+    AwaitingFinish {
+        offer: OfferId,
+        version: u32,
+        source_actions: Option<DragOperations>,
+        surface: SurfaceId,
+        token: WindowToken,
     },
 }
 
@@ -231,8 +325,17 @@ pub(crate) enum Event {
     Leave,
     /// `wl_data_device.drop`.
     Drop,
+    /// `wl_data_offer.source_actions` reported the drag source's offered actions (v3+).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    OfferSourceActions { offer: OfferId, actions: DragOperations },
     /// `wl_data_offer.action` reported the currently selected DnD action (v3+).
     OfferAction { offer: OfferId, action: SelectedAction },
+    /// Target updated its hovered `DropFeedback`, synced to `accept` and `set_actions`.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    SetFeedback { surface: SurfaceId, token: WindowToken, accepted: bool, actions: u32, preferred: u32 },
+    /// App resolved a pending `Ask` drop via `Tx::finish_drop(id, action)`.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    FinishAsk { surface: SurfaceId, token: WindowToken, action: Option<DragOperation> },
     /// Background pipe worker finished reading for `attempt`.
     ReadComplete { attempt: Attempt, outcome: ReadOutcome },
     /// A registered window's `DropTarget` was dropped.
@@ -245,8 +348,8 @@ pub(crate) enum Event {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     AcceptOffer { offer: OfferId, serial: u32, mime: Option<&'static str> },
-    /// Calls `wl_data_offer.set_actions`: `Copy/Copy` when `copy` is true, `None/None` when false.
-    SetActions { offer: OfferId, copy: bool },
+    /// Calls `wl_data_offer.set_actions(actions, preferred)` on v3+.
+    SetActions { offer: OfferId, actions: u32, preferred: u32 },
     StartRead { offer: OfferId, attempt: Attempt, phase: ReadPhase },
     CancelRead(Attempt),
     FinishOffer(OfferId),
@@ -255,18 +358,28 @@ pub(crate) enum Effect {
     EnqueueStep { surface: SurfaceId, token: WindowToken, step: FileStep },
 }
 
-fn can_deliver_drop(version: u32, action: SelectedAction) -> bool {
-    version < 3 || action.allows_copy_finish()
+fn effective_allowed(source_actions: Option<DragOperations>) -> DragOperations {
+    source_actions.unwrap_or(DragOperations::COPY)
 }
 
-fn should_finish(version: u32, action: SelectedAction) -> bool {
-    version >= 3 && action.allows_copy_finish()
+fn can_deliver_drop(version: u32, action: SelectedAction, sent_actions: u32) -> bool {
+    if version < 3 { return true; }
+    let bit = action.wayland_bit();
+    bit != DND_ACTION_NONE && (sent_actions & bit) != 0
+}
+
+fn should_auto_finish(version: u32, action: SelectedAction) -> bool {
+    version >= 3 && action.is_final_action()
+}
+
+fn is_ask_drop(version: u32, action: SelectedAction, sent_actions: u32) -> bool {
+    version >= 3 && action == SelectedAction::Ask && (sent_actions & DND_ACTION_ASK) != 0
 }
 
 fn reject_offer(effects: &mut Effects<Effect>, offer: OfferId, serial: u32, version: u32) {
     effects.push(Effect::AcceptOffer { offer, serial, mime: None });
     if version >= 3 {
-        effects.push(Effect::SetActions { offer, copy: false });
+        effects.push(Effect::SetActions { offer, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE });
     }
     effects.push(Effect::Flush);
 }
@@ -274,7 +387,7 @@ fn reject_offer(effects: &mut Effects<Effect>, offer: OfferId, serial: u32, vers
 fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool) {
     match old {
         State::Idle => {}
-        State::Rejected { offer } | State::Deferred { offer, .. } => {
+        State::Rejected { offer } | State::Deferred { offer, .. } | State::AwaitingFinish { offer, .. } => {
             effects.push(Effect::DestroyOffer(offer));
             effects.push(Effect::Flush);
         }
@@ -300,9 +413,7 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             let mut effects = Effects::none();
             let old = std::mem::take(state);
             tear_down_active(&mut effects, old, true);
-            let Some(info) = offer else {
-                return effects;
-            };
+            let Some(info) = offer else { return effects; };
             let Some(token) = target.filter(|_| info.has_uri_list) else {
                 reject_offer(&mut effects, info.id, serial, info.version);
                 *state = State::Rejected { offer: info.id };
@@ -311,7 +422,7 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             let attempt = seq.next();
             effects.push(Effect::AcceptOffer { offer: info.id, serial, mime: Some(URI_LIST_MIME) });
             if info.version >= 3 {
-                effects.push(Effect::SetActions { offer: info.id, copy: true });
+                effects.push(Effect::SetActions { offer: info.id, actions: DND_ACTION_COPY, preferred: DND_ACTION_COPY });
             }
             effects.push(Effect::StartRead { offer: info.id, attempt, phase: ReadPhase::Enter });
             effects.push(Effect::Flush);
@@ -319,7 +430,11 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                 offer: info.id,
                 serial,
                 version: info.version,
+                source_actions: info.source_actions,
                 selected_action: info.selected_action,
+                sent_accepted: true,
+                sent_actions: DND_ACTION_COPY,
+                sent_preferred: DND_ACTION_COPY,
                 surface,
                 token,
                 pos: (x, y),
@@ -328,23 +443,25 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             effects
         }
         Event::Motion { x, y } => match state {
-            State::Fetching { pos, .. } | State::Deferred { pos, .. } => {
-                *pos = (x, y);
-                Effects::none()
-            }
-            State::Hovering { surface, token, pos, .. } => {
+            State::Fetching { pos, .. } | State::Deferred { pos, .. } => { *pos = (x, y); Effects::none() }
+            State::Hovering { surface, token, pos, source_actions, selected_action, .. } => {
                 *pos = (x, y);
                 Effects::one(Effect::EnqueueStep {
                     surface: *surface,
                     token: *token,
-                    step: FileStep::Move((x, y)),
+                    step: FileStep::MoveWith {
+                        at: (x, y),
+                        mods: crate::Mods::default(),
+                        allowed: effective_allowed(*source_actions),
+                        operation: selected_action.to_drag_operation(),
+                    },
                 })
             }
-            State::Idle | State::Rejected { .. } | State::Dropping { .. } => Effects::none(),
+            State::Idle | State::Rejected { .. } | State::Dropping { .. } | State::AwaitingFinish { .. } => Effects::none(),
         },
         Event::Leave => match state {
-            // Compositors may send `leave` immediately after `drop`; keep waiting for the read.
-            State::Idle | State::Dropping { .. } => Effects::none(),
+            // Compositors may send `leave` immediately after `drop`; keep waiting for read / Ask finish.
+            State::Idle | State::Dropping { .. } | State::AwaitingFinish { .. } => Effects::none(),
             _ => {
                 let mut effects = Effects::none();
                 let old = std::mem::take(state);
@@ -355,110 +472,164 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
         Event::Drop => match std::mem::take(state) {
             State::Idle => Effects::none(),
             State::Rejected { offer } => Effects::two(Effect::DestroyOffer(offer), Effect::Flush),
-            State::Hovering { offer, version, selected_action, surface, token, pos, paths, .. } => {
+            State::Hovering { offer, version, source_actions, selected_action, sent_accepted, sent_actions, surface, token, pos, paths, .. } => {
                 let mut effects = Effects::none();
-                if can_deliver_drop(version, selected_action) {
+                if sent_accepted && can_deliver_drop(version, selected_action, sent_actions) {
                     effects.push(Effect::EnqueueStep {
                         surface,
                         token,
-                        step: FileStep::Drop(paths, Some(pos)),
+                        step: FileStep::DropWith {
+                            paths,
+                            at: pos,
+                            mods: crate::Mods::default(),
+                            allowed: effective_allowed(source_actions),
+                            operation: (version >= 3).then(|| selected_action.to_drag_operation()).flatten(),
+                        },
                     });
-                    if should_finish(version, selected_action) {
+                    if is_ask_drop(version, selected_action, sent_actions) {
+                        *state = State::AwaitingFinish { offer, version, source_actions, surface, token };
+                        return effects;
+                    }
+                    if should_auto_finish(version, selected_action) {
                         effects.push(Effect::FinishOffer(offer));
                     }
                 } else {
-                    // Dismiss unnegotiated / Ask / Move drops on v3+ without finish() and clear hover.
                     effects.push(Effect::EnqueueStep { surface, token, step: FileStep::Leave });
                 }
                 effects.push(Effect::DestroyOffer(offer));
                 effects.push(Effect::Flush);
                 effects
             }
-            State::Fetching { offer, version, selected_action, surface, token, pos, attempt, .. } => {
-                if !can_deliver_drop(version, selected_action) {
+            State::Fetching { offer, version, source_actions, selected_action, sent_accepted, sent_actions, surface, token, pos, attempt, .. } => {
+                if !sent_accepted || !can_deliver_drop(version, selected_action, sent_actions) {
                     let mut effects = Effects::two(Effect::CancelRead(attempt), Effect::DestroyOffer(offer));
                     effects.push(Effect::Flush);
                     return effects;
                 }
-                *state = State::Dropping {
-                    offer,
-                    version,
-                    selected_action,
-                    surface,
-                    token,
-                    pos,
-                    attempt,
-                    fallback_available: true,
-                };
+                *state = State::Dropping { offer, version, source_actions, selected_action, sent_actions, surface, token, pos, attempt, fallback_available: true };
                 Effects::none()
             }
-            State::Deferred { offer, version, selected_action, surface, token, pos, .. } => {
-                if !can_deliver_drop(version, selected_action) {
+            State::Deferred { offer, version, source_actions, selected_action, sent_accepted, sent_actions, surface, token, pos, .. } => {
+                if !sent_accepted || !can_deliver_drop(version, selected_action, sent_actions) {
                     return Effects::two(Effect::DestroyOffer(offer), Effect::Flush);
                 }
                 let attempt = seq.next();
-                *state = State::Dropping {
-                    offer,
-                    version,
-                    selected_action,
-                    surface,
-                    token,
-                    pos,
-                    attempt,
-                    fallback_available: false,
-                };
-                Effects::two(
-                    Effect::StartRead { offer, attempt, phase: ReadPhase::Drop },
-                    Effect::Flush,
-                )
+                *state = State::Dropping { offer, version, source_actions, selected_action, sent_actions, surface, token, pos, attempt, fallback_available: false };
+                Effects::two(Effect::StartRead { offer, attempt, phase: ReadPhase::Drop }, Effect::Flush)
             }
-            dropping @ State::Dropping { .. } => {
-                *state = dropping;
+            other @ (State::Dropping { .. } | State::AwaitingFinish { .. }) => { *state = other; Effects::none() }
+        },
+        Event::OfferSourceActions { offer, actions } => match state {
+            State::Hovering { offer: id, source_actions, selected_action, surface, token, pos, .. } if *id == offer => {
+                if *source_actions == Some(actions) { return Effects::none(); }
+                *source_actions = Some(actions);
+                Effects::one(Effect::EnqueueStep {
+                    surface: *surface,
+                    token: *token,
+                    step: FileStep::MoveWith { at: *pos, mods: crate::Mods::default(), allowed: actions, operation: selected_action.to_drag_operation() },
+                })
+            }
+            State::Fetching { offer: id, source_actions, .. }
+            | State::Deferred { offer: id, source_actions, .. }
+            | State::Dropping { offer: id, source_actions, .. }
+            | State::AwaitingFinish { offer: id, source_actions, .. }
+                if *id == offer =>
+            {
+                *source_actions = Some(actions);
                 Effects::none()
             }
+            _ => Effects::none(),
         },
-        Event::OfferAction { offer, action } => {
-            match state {
-                State::Fetching { offer: id, selected_action, .. }
-                | State::Deferred { offer: id, selected_action, .. }
-                | State::Hovering { offer: id, selected_action, .. }
-                | State::Dropping { offer: id, selected_action, .. }
-                    if *id == offer =>
-                {
-                    *selected_action = action;
-                }
-                _ => {}
+        Event::OfferAction { offer, action } => match state {
+            State::Hovering { offer: id, source_actions, selected_action, surface, token, pos, .. } if *id == offer => {
+                if *selected_action == action { return Effects::none(); }
+                *selected_action = action;
+                Effects::one(Effect::EnqueueStep {
+                    surface: *surface,
+                    token: *token,
+                    step: FileStep::MoveWith {
+                        at: *pos,
+                        mods: crate::Mods::default(),
+                        allowed: effective_allowed(*source_actions),
+                        operation: action.to_drag_operation(),
+                    },
+                })
             }
-            Effects::none()
+            State::Fetching { offer: id, selected_action, .. }
+            | State::Deferred { offer: id, selected_action, .. }
+            | State::Dropping { offer: id, selected_action, .. }
+                if *id == offer =>
+            {
+                *selected_action = action;
+                Effects::none()
+            }
+            _ => Effects::none(),
+        },
+        Event::SetFeedback { surface, token, accepted, actions, preferred } => {
+            let State::Hovering { offer, serial, version, sent_accepted, sent_actions, sent_preferred, surface: s, token: t, .. } = state else {
+                return Effects::none();
+            };
+            if *s != surface || *t != token { return Effects::none(); }
+            let actions = actions & (DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK);
+            let preferred = if preferred != DND_ACTION_NONE && preferred.is_power_of_two() && (actions & preferred) != 0 {
+                preferred
+            } else {
+                DND_ACTION_NONE
+            };
+            let accepted = accepted && (*version < 3 || actions != DND_ACTION_NONE);
+            let mut effects = Effects::none();
+            if accepted != *sent_accepted {
+                *sent_accepted = accepted;
+                effects.push(Effect::AcceptOffer { offer: *offer, serial: *serial, mime: accepted.then_some(URI_LIST_MIME) });
+            }
+            if *version >= 3 && (actions != *sent_actions || preferred != *sent_preferred) {
+                *sent_actions = actions;
+                *sent_preferred = preferred;
+                effects.push(Effect::SetActions { offer: *offer, actions, preferred });
+            }
+            if !effects.is_empty() { effects.push(Effect::Flush); }
+            effects
         }
+        Event::FinishAsk { surface, token, action } => match std::mem::take(state) {
+            State::AwaitingFinish { offer, version, source_actions, surface: s, token: t }
+                if s == surface && t == token =>
+            {
+                let commit_bit = action
+                    .filter(|op| matches!(op, DragOperation::Copy | DragOperation::Move))
+                    .filter(|op| source_actions.is_none_or(|src| src.contains(*op)))
+                    .map(wayland_bit_from_operation)
+                    .filter(|&bit| bit != DND_ACTION_NONE);
+                let mut effects = Effects::none();
+                if version >= 3 && let Some(bit) = commit_bit {
+                    effects.push(Effect::SetActions { offer, actions: bit, preferred: bit });
+                    effects.push(Effect::FinishOffer(offer));
+                }
+                effects.push(Effect::DestroyOffer(offer));
+                effects.push(Effect::Flush);
+                effects
+            }
+            other => { *state = other; Effects::none() }
+        },
         Event::ReadComplete { attempt, outcome } => match std::mem::take(state) {
             State::Fetching {
-                offer,
-                serial,
-                version,
-                selected_action,
-                surface,
-                token,
-                pos,
-                attempt: active,
+                offer, serial, version, source_actions, selected_action, sent_accepted, sent_actions, sent_preferred, surface, token, pos, attempt: active,
             } if active == attempt => match outcome {
                 ReadOutcome::Bytes(bytes) if !bytes.is_empty() => {
                     let paths = parse_uri_list(&bytes);
                     if !paths.is_empty() {
                         *state = State::Hovering {
-                            offer,
-                            serial,
-                            version,
-                            selected_action,
-                            surface,
-                            token,
-                            pos,
-                            paths: paths.clone(),
+                            offer, serial, version, source_actions, selected_action, sent_accepted, sent_actions, sent_preferred, surface, token, pos, paths: paths.clone(),
                         };
                         Effects::one(Effect::EnqueueStep {
                             surface,
                             token,
-                            step: FileStep::Enter(paths, Some(pos)),
+                            step: FileStep::EnterWith {
+                                paths,
+                                at: pos,
+                                mods: crate::Mods::default(),
+                                allowed: effective_allowed(source_actions),
+                                operation: selected_action.to_drag_operation(),
+                            },
                         })
                     } else {
                         let mut effects = Effects::none();
@@ -474,30 +645,33 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                     effects
                 }
                 ReadOutcome::Bytes(_) | ReadOutcome::TimedOut | ReadOutcome::Error => {
-                    *state = State::Deferred { offer, serial, version, selected_action, surface, token, pos };
+                    *state = State::Deferred { offer, serial, version, source_actions, selected_action, sent_accepted, sent_actions, sent_preferred, surface, token, pos };
                     Effects::none()
                 }
             },
             State::Dropping {
-                offer,
-                version,
-                selected_action,
-                surface,
-                token,
-                pos,
-                attempt: active,
-                fallback_available,
+                offer, version, source_actions, selected_action, sent_actions, surface, token, pos, attempt: active, fallback_available,
             } if active == attempt => match outcome {
                 ReadOutcome::Bytes(bytes) if !bytes.is_empty() => {
                     let paths = parse_uri_list(&bytes);
                     let mut effects = Effects::none();
-                    if !paths.is_empty() && can_deliver_drop(version, selected_action) {
+                    if !paths.is_empty() && can_deliver_drop(version, selected_action, sent_actions) {
                         effects.push(Effect::EnqueueStep {
                             surface,
                             token,
-                            step: FileStep::Drop(paths, Some(pos)),
+                            step: FileStep::DropWith {
+                                paths,
+                                at: pos,
+                                mods: crate::Mods::default(),
+                                allowed: effective_allowed(source_actions),
+                                operation: (version >= 3).then(|| selected_action.to_drag_operation()).flatten(),
+                            },
                         });
-                        if should_finish(version, selected_action) {
+                        if is_ask_drop(version, selected_action, sent_actions) {
+                            *state = State::AwaitingFinish { offer, version, source_actions, surface, token };
+                            return effects;
+                        }
+                        if should_auto_finish(version, selected_action) {
                             effects.push(Effect::FinishOffer(offer));
                         }
                     }
@@ -506,39 +680,20 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                     effects
                 }
                 ReadOutcome::Bytes(_) | ReadOutcome::TimedOut | ReadOutcome::Error
-                    if fallback_available && can_deliver_drop(version, selected_action) =>
+                    if fallback_available && can_deliver_drop(version, selected_action, sent_actions) =>
                 {
                     let next_attempt = seq.next();
-                    *state = State::Dropping {
-                        offer,
-                        version,
-                        selected_action,
-                        surface,
-                        token,
-                        pos,
-                        attempt: next_attempt,
-                        fallback_available: false,
-                    };
-                    Effects::two(
-                        Effect::StartRead { offer, attempt: next_attempt, phase: ReadPhase::Drop },
-                        Effect::Flush,
-                    )
+                    *state = State::Dropping { offer, version, source_actions, selected_action, sent_actions, surface, token, pos, attempt: next_attempt, fallback_available: false };
+                    Effects::two(Effect::StartRead { offer, attempt: next_attempt, phase: ReadPhase::Drop }, Effect::Flush)
                 }
-                ReadOutcome::Bytes(_)
-                | ReadOutcome::TimedOut
-                | ReadOutcome::Error
-                | ReadOutcome::TooLarge => Effects::two(Effect::DestroyOffer(offer), Effect::Flush),
+                ReadOutcome::Bytes(_) | ReadOutcome::TimedOut | ReadOutcome::Error | ReadOutcome::TooLarge => {
+                    Effects::two(Effect::DestroyOffer(offer), Effect::Flush)
+                }
             },
-            other => {
-                // Stale worker reply whose attempt no longer matches the active state.
-                *state = other;
-                Effects::none()
-            }
+            other => { *state = other; Effects::none() }
         },
         Event::UnregisterWindow { surface, token } => match std::mem::take(state) {
-            State::Fetching { offer, serial, version, attempt, surface: s, token: t, .. }
-                if s == surface && t == token =>
-            {
+            State::Fetching { offer, serial, version, attempt, surface: s, token: t, .. } if s == surface && t == token => {
                 // Reject rather than destroying mid-drag (wlroots cancels the source on mid-drag destroy).
                 let mut effects = Effects::one(Effect::CancelRead(attempt));
                 reject_offer(&mut effects, offer, serial, version);
@@ -554,17 +709,15 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                 *state = State::Rejected { offer };
                 effects
             }
-            State::Dropping { offer, attempt, surface: s, token: t, .. }
-                if s == surface && t == token =>
-            {
+            State::Dropping { offer, attempt, surface: s, token: t, .. } if s == surface && t == token => {
                 let mut effects = Effects::two(Effect::CancelRead(attempt), Effect::DestroyOffer(offer));
                 effects.push(Effect::Flush);
                 effects
             }
-            other => {
-                *state = other;
-                Effects::none()
+            State::AwaitingFinish { offer, surface: s, token: t, .. } if s == surface && t == token => {
+                Effects::two(Effect::DestroyOffer(offer), Effect::Flush)
             }
+            other => { *state = other; Effects::none() }
         },
         Event::Gone => {
             let mut effects = Effects::none();
@@ -620,11 +773,10 @@ impl WindowMap {
         let Some(entry) = self.windows.get_mut(&surface).filter(|w| w.token == token) else {
             return false;
         };
-        if let FileStep::Move(pos) = step
-            && let Some(FileStep::Move(prev)) = entry.steps.last_mut()
-        {
-            *prev = pos;
-            return true;
+        match (&step, entry.steps.last_mut()) {
+            (FileStep::Move(pos), Some(FileStep::Move(prev))) => { *prev = *pos; return true; }
+            (FileStep::MoveWith { .. }, Some(prev @ FileStep::MoveWith { .. })) => { *prev = step; return true; }
+            _ => {}
         }
         entry.steps.push(step);
         true
