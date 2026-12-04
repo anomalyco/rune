@@ -753,8 +753,9 @@ fn display_at(s: &[u8], i: usize, end: usize) -> Option<usize> {
     None
 }
 
-/// `$…$` at `i`: opened before a non-space and not after a letter or digit, closed on the
-/// same line after a non-space and not before a word character, with no `$` between. Its end.
+/// `$…$` at `i`: opened before a non-space and not after an ASCII letter or digit, closed on the
+/// same line after a non-space and not before an ASCII word character (`[A-Za-z0-9_]`), with no
+/// `$` between. Its end.
 fn inline_at(s: &[u8], i: usize, end: usize) -> Option<usize> {
     let end = end.min(s.len());
     if i >= end || s[i] != b'$' || (i > 0 && s[i - 1].is_ascii_alphanumeric()) {
@@ -779,7 +780,7 @@ fn inline_at(s: &[u8], i: usize, end: usize) -> Option<usize> {
                 j += 2;
             }
             b'$' => {
-                let word = s.get(j + 1).is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80);
+                let word = s.get(j + 1).filter(|_| j + 1 < end).is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_');
                 return (solid && !word).then_some(j + 1);
             }
             c => {
