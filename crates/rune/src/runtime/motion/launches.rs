@@ -170,15 +170,17 @@ impl Launch {
 }
 
 /// A launch in the air, the offsets outside the scene it flies from (where it was started,
-/// plus how far they have since moved between frames with no commit, which it rides) and the
-/// ones its last frame drew it under (none before its first frame). Its re-aims folded
-/// `folded` of what its flight added to them into its path, when `1 - travel` was `folded_at`.
+/// plus the motion of theirs it has ridden since), the ones its last frame drew it under (none
+/// before its first frame), and how fast they last moved between frames with no commit. Its
+/// re-aims folded `folded` of what its flight added to them into its path, when
+/// `1 - travel` was `folded_at`.
 pub(super) struct Launched {
     pub(super) id: NodeId,
     pub(super) source: NodeId,
     pub(super) target: String,
     pub(super) shift: [f32; 2],
     pub(super) drawn: Option<Drawn>,
+    pub(super) drift: [f32; 2],
     pub(super) folded: [f32; 2],
     pub(super) folded_at: [f32; 2],
     /// Source screen clip `[l, t, r, b]` in logical points (the editor slot that launched it).
@@ -191,10 +193,12 @@ pub(super) struct Launched {
     pub(super) gate: Option<crate::Live<f32>>,
 }
 
-/// The offsets outside the scene a launch's frame drew it under, after commit `commit`.
+/// The offsets outside the scene a launch's frame drew it under, at scene time `at`, after
+/// commit `commit`.
 #[derive(Clone, Copy)]
 pub(super) struct Drawn {
     offset: [f32; 2],
+    at: f64,
     commit: u64,
 }
 
@@ -592,19 +596,37 @@ impl Launches {
 
     /// A launch leaves from where its source was seen and flies to where its destination is
     /// now: it starts under the offsets outside the scene it launched against and ends under
-    /// this frame's `offset`, blending by its travel. Between frames with no commit those
-    /// offsets move on their own (an animated scroll, a hand), and it rides that motion as its
-    /// destination does, so it keeps pace with a scrolling timeline instead of trailing it. A
-    /// commit's jump is what it blends away.
+    /// this frame's `offset`, blending by its travel. Those offsets also glide on their own
+    /// (an animated scroll, a hand), and it rides that motion as the rows around its
+    /// destination do, so it keeps pace with a scrolling timeline instead of trailing it:
+    /// all of their move between frames with no commit, and on a commit's frame as much as
+    /// carries on their last speed. Only the rest, a commit's jump, is blended away.
     pub(in crate::runtime) fn offset_fix(&mut self, scene: &Scene, id: NodeId, offset: [f32; 2], commit: u64) -> [f32; 2] {
         let Some(l) = self.flight_mut(id) else { return [0.0; 2] };
-        if let Some(last) = l.drawn && last.commit == commit {
-            l.shift = [0, 1].map(|k| l.shift[k] + offset[k] - last.offset[k]);
+        let now = scene.now();
+        if let Some(last) = l.drawn {
+            let dt = (now - last.at).max(0.0) as f32;
+            let moved: [f32; 2] = [0, 1].map(|k| offset[k] - last.offset[k]);
+            let ridden = if last.commit == commit {
+                if dt > 0.0 {
+                    l.drift = moved.map(|m| m / dt);
+                }
+                moved
+            } else {
+                [0, 1].map(|k| ride_on(moved[k], l.drift[k] * dt))
+            };
+            l.shift = [0, 1].map(|k| l.shift[k] + ridden[k]);
         }
-        l.drawn = Some(Drawn { offset, commit });
+        l.drawn = Some(Drawn { offset, at: now, commit });
         let travel = scene.get(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
         [(l.shift[0] - offset[0]) * (1.0 - travel.x), (l.shift[1] - offset[1]) * (1.0 - travel.y)]
     }
+}
+
+/// How much of `moved`, a commit frame's move of the offsets outside the scene, carries on
+/// `expected`, the move their last speed makes in that time: up to it, in its direction.
+fn ride_on(moved: f32, expected: f32) -> f32 {
+    if moved * expected <= 0.0 { 0.0 } else { moved.signum() * moved.abs().min(expected.abs()) }
 }
 
 impl Launched {

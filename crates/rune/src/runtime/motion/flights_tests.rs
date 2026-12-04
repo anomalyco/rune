@@ -10,6 +10,7 @@ fn flight(id: NodeId) -> Launched {
         target: "body".into(),
         shift: [0.0; 2],
         drawn: None,
+        drift: [0.0; 2],
         folded: [0.0; 2],
         folded_at: [0.0; 2],
         from_clip: None,
@@ -202,7 +203,7 @@ fn slot_clip_unrolls_hidden_top_across_x_travel_when_y_already_landed() {
 }
 
 #[test]
-fn a_launch_rides_offsets_that_move_between_frames_and_blends_away_a_commits_jump() {
+fn a_launch_rides_offsets_that_glide_under_it_and_blends_away_a_commits_jump() {
     let mut launches = Launches::default();
     launches.wait(NodeId(1), "u-1/bubble".into(), [0.0, 500.0], None, [0.0; 4], None, false);
     let asked = mounts(&mut launches);
@@ -212,22 +213,30 @@ fn a_launch_rides_offsets_that_move_between_frames_and_blends_away_a_commits_jum
     launches.take_off(asked[0].0, f);
     let mut scene = Scene::default();
     scene.insert(id, rune_motion::NodeSpec::new(MRect::new(0.0, 400.0, 200.0, 40.0)), rune_motion::Mount::Initial);
-    let mut fix = |travel: f32, offset_y: f32, commit: u64| {
+    // Frame `k` (at 100 frames a second) after commit `commit`, with the travel and the
+    // timeline's scroll offset outside the scene: what the launch adds to that offset.
+    let mut fix = |k: u32, travel: f32, offset_y: f32, commit: u64| {
+        scene.set_time(f64::from(k) / 100.0);
         scene.set(id, prop::TRAVEL, rune_motion::Vec2::new(travel, travel));
         scene.present();
-        launches.offset_fix(&scene, id, [0.0, offset_y], commit)[1]
+        let y = launches.offset_fix(&scene, id, [0.0, offset_y], commit)[1];
+        (y * 1000.0).round() / 1000.0
     };
-    // Its takeoff frame: the timeline's scroll hasn't moved yet, so it adds nothing.
-    assert_eq!(fix(0.0, -100.0, 1), 0.0);
-    // The scroll glides 20 pt up with no commit: the message rides all of it, as the rows
-    // around its destination do, rather than a quarter of it (the 15 pt it used to hold back).
-    assert_eq!(fix(0.25, -120.0, 1), 0.0, "rides the glide");
-    // A commit jumps the scroll 40 pt: that jump is blended away over the rest of its travel.
-    assert_eq!(fix(0.5, -160.0, 2), 20.0, "(-120 + 160) * (1 - 0.5)");
-    // The glide goes on 10 pt: ridden, with what's left of the jump still letting go.
-    assert_eq!(fix(0.75, -170.0, 2), 10.0, "(-130 + 170) * (1 - 0.75)");
+    // Its takeoff frame: the scroll hasn't moved yet, so it adds nothing.
+    assert_eq!(fix(0, 0.0, -100.0, 1), 0.0);
+    // The scroll glides 10 pt up with no commit: the message rides all of it, as the rows
+    // around its destination do, rather than a fifth of it (the 8 pt it used to hold back).
+    assert_eq!(fix(1, 0.2, -110.0, 1), 0.0, "rides the glide");
+    // An unrelated commit lands mid-glide and the scroll goes on 10 pt: still all ridden.
+    assert_eq!(fix(2, 0.4, -120.0, 2), 0.0, "a commit frame that carries on the glide");
+    assert_eq!(fix(3, 0.5, -130.0, 2), 0.0);
+    // A commit jumps the scroll 40 pt on top of the glide's 10: the 10 is ridden, the jump
+    // blended away over the rest of the travel.
+    assert_eq!(fix(4, 0.6, -180.0, 3), 16.0, "40 * (1 - 0.6)");
+    // The glide goes on 5 pt: ridden, with what's left of the jump letting go.
+    assert_eq!(fix(5, 0.75, -185.0, 3), 10.0, "40 * (1 - 0.75)");
     // Landed, it is drawn exactly where its destination is.
-    assert_eq!(fix(1.0, -175.0, 2), 0.0);
+    assert_eq!(fix(6, 1.0, -187.0, 3), 0.0);
 }
 
 #[test]
