@@ -212,7 +212,7 @@ impl OverlayCore {
 
     /// Creates and commits a Wayland layer surface without blocking for its initial `configure`.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(super) fn start_layer(&mut self, event_loop: &ActiveEventLoop, showing: bool) -> StartLayer {
+    pub(super) fn start_layer(&mut self, event_loop: &ActiveEventLoop, showing: bool, secure_focus: bool) -> StartLayer {
         use winit::platform::wayland::MonitorHandleExtWayland;
         use winit::raw_window_handle::HasDisplayHandle;
 
@@ -299,6 +299,7 @@ impl OverlayCore {
         if let Some(ns) = &self.outside_namespace {
             layer.configure_outside(ns.clone(), showing.then(|| self.outside_area.clone()).flatten());
         }
+        layer.set_secure_focus(secure_focus);
         if let Some(wake) = crate::sync::lock_unpoisoned(&self.shared.wake).clone() {
             layer.watch_exclusive_keys(wake, hold_keys);
         }
@@ -333,7 +334,7 @@ impl OverlayCore {
     }
 
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-    pub(super) fn start_layer(&mut self, _event_loop: &ActiveEventLoop, _showing: bool) -> StartLayer {
+    pub(super) fn start_layer(&mut self, _event_loop: &ActiveEventLoop, _showing: bool, _secure_focus: bool) -> StartLayer {
         StartLayer::Fallback
     }
 
@@ -395,6 +396,7 @@ impl OverlayCore {
                             if self.surface.live().is_none() { break; }
                             self.surface_input(app, input);
                         }
+                        self.sync_layer_secure_focus(app.rt());
                         self.dirty = true;
                         self.idle &= !(app.rt().animating || app.compositor_animating());
                     }

@@ -99,6 +99,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             overlay.core.surface_input(overlay.app, input);
         }
         if overlay.core.surface.live().is_none() { return Gate::Skip; }
+        overlay.core.sync_layer_secure_focus(overlay.app.rt());
         if let Some((w, h)) = changes.size {
             let layer_scale = changes.scale.unwrap_or_else(|| {
                 match overlay.core.surface.live().map(|l| &l.backing) {

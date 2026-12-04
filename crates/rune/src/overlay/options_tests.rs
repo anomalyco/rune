@@ -32,3 +32,17 @@ fn edge_and_rect_use_display_local_points() {
     let r = local_rect(at, None, (960.0, 540.0));
     assert_eq!((-1920 + (r[0] * 2.0) as i32, -100 + (r[1] * 2.0) as i32), (-624, 772));
 }
+
+#[test]
+fn overlay_options_default_enables_stall_release_and_allows_opt_out() {
+    let default = OverlayOptions::default();
+    assert!(default.release_keys_on_stall);
+    let exclusive = OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() };
+    assert!(exclusive.release_keys_on_stall);
+    let opted_out = OverlayOptions {
+        keys: KeyPolicy::Exclusive,
+        release_keys_on_stall: false,
+        ..Default::default()
+    };
+    assert!(!opted_out.release_keys_on_stall);
+}

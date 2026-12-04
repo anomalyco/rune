@@ -170,6 +170,7 @@ impl LayerSurface {
             seen_drain_gen,
             close_reason: None,
             wake: None,
+            secure_focus: false,
             key_watchdog: None,
             #[cfg(test)]
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
@@ -189,11 +190,23 @@ impl LayerSurface {
     pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
         self.state.dnd.set_wake(wake.clone());
         self.wake = Some(wake);
+        if !self.options.release_keys_on_stall {
+            return;
+        }
         let Some(layer) = self.role.layer() else { return };
         if keyboard::interactivity(self.options.keys, layer.version(), hold_keys)
             == keyboard::Interactivity::Exclusive
         {
             self.arm_key_watchdog(|| {});
+        }
+    }
+
+    /// Publishes whether keyboard focus is inside a secure (password) field so the watchdog never
+    /// releases exclusive keys while secrets may be typed.
+    pub(crate) fn set_secure_focus(&mut self, secure: bool) {
+        self.secure_focus = secure;
+        if let Some(watchdog) = &self.key_watchdog {
+            watchdog.set_secure_focus(secure);
         }
     }
 
@@ -204,8 +217,12 @@ impl LayerSurface {
     }
 
     /// Runs `send` and arms the exclusive-keyboard watchdog under its lock, lazily spawning the
-    /// watchdog thread on the first exclusive hold when a loop waker is attached.
+    /// watchdog thread on the first exclusive hold when enabled and a loop waker is attached.
     fn arm_key_watchdog(&mut self, send: impl FnOnce()) {
+        if !self.options.release_keys_on_stall {
+            send();
+            return;
+        }
         if self.key_watchdog.is_none()
             && !self.state.readiness.closed()
             && let Some(wake) = &self.wake
@@ -219,17 +236,24 @@ impl LayerSurface {
                 return;
             };
             let conn = self.globals.conn().clone();
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&conn));
             let surface = self.surface.clone();
             let shortcuts_inhibit = Arc::clone(&self.state.shortcuts_inhibit);
-            self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
-                crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
-                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-                surface.commit();
-                conn.flush().ok();
-                eprintln!(
-                    "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
-                );
-            });
+            self.key_watchdog = key_watchdog::KeyWatchdog::spawn_fd(
+                fd,
+                stall,
+                self.secure_focus,
+                wake.clone(),
+                move || {
+                    crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
+                    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                    surface.commit();
+                    conn.flush().ok();
+                    eprintln!(
+                        "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
+                    );
+                },
+            );
         }
         match &self.key_watchdog {
             Some(watchdog) => watchdog.arm_with(send),

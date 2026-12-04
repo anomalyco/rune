@@ -236,6 +236,21 @@ impl OverlayCore {
         if app.popup_open(&mut self.popup, window.as_ref(), true) { self.dirty = true; }
     }
 
+    /// Publishes whether keyboard focus is inside a secure field to a live or pending Wayland
+    /// layer surface so its exclusive-keyboard stall watchdog never releases keys mid-password.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::overlay) fn sync_layer_secure_focus(&mut self, rt: &RuntimeCore) {
+        let secure = rt.has_secure_focus();
+        match self.surface.live_mut() {
+            Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_secure_focus(secure),
+            _ => {
+                if let Some(layer) = self.pending_layer.layer_mut() {
+                    layer.set_secure_focus(secure);
+                }
+            }
+        }
+    }
+
     /// Syncs OS IME allowance and cursor area for overlays that accept on-demand keyboard focus.
     /// Returns true when the sync queued an immediate IME state event for the runtime.
     pub(in crate::overlay) fn sync_ime(&mut self, app: &mut dyn OverlayApp) -> bool {
@@ -252,6 +267,7 @@ impl OverlayCore {
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             Backing::Layer(layer) => {
+                layer.set_secure_focus(app.rt().has_secure_focus());
                 let focused = layer.has_keyboard_focus();
                 sync_layer_ime(app.rt_mut(), &mut self.ime, focused, |step| layer.sync_ime(step))
             }

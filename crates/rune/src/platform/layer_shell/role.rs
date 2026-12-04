@@ -236,6 +236,7 @@ impl LayerSurface {
             seen_drain_gen,
             close_reason: None,
             wake: None,
+            secure_focus: false,
             key_watchdog: None,
             #[cfg(test)]
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,

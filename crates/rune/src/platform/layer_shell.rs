@@ -591,6 +591,8 @@ pub(crate) struct LayerSurface {
     close_reason: Option<String>,
     /// Wakes the overlay event loop for the exclusive-keyboard stall watchdog.
     wake: Option<Waker>,
+    /// Whether keyboard focus in the overlay is currently inside a secure (password) field.
+    secure_focus: bool,
     /// Monitors event-loop liveness while holding `KeyboardInteractivity::Exclusive`, spawned
     /// lazily on the first exclusive hold. Declared before `globals` (and cleared first in
     /// `Drop`) so the watchdog thread stops before any Wayland proxy or connection is destroyed.
