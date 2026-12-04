@@ -75,6 +75,7 @@ use crate::Kit;
 mod autolink;
 mod bidi;
 mod cache;
+mod dialect;
 mod emoji;
 mod find;
 mod highlight;
@@ -92,7 +93,8 @@ mod style;
 mod table;
 mod task;
 
-pub use find::{Case, Rendered, find};
+pub use dialect::Dialect;
+pub use find::{Case, Rendered, find, find_with};
 pub use image::{ImageFrame, MissingImage};
 pub use style::MarkdownStyle;
 pub use table::TableShrink;
@@ -111,10 +113,8 @@ pub use parser::parse;
 
 use autolink::autolink_inline;
 #[cfg(test)]
-use cache::stream_cached;
-use cache::{doc_cached, doc_cached_with_meta, stream_cached_with_meta};
-#[cfg(test)]
-use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS};
+use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, stream_cached};
+use cache::{doc_cached_with_meta, stream_cached_with_meta};
 use task::{TaskPaint, TaskState, active_box, active_mark};
 use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
 #[cfg(test)]
@@ -286,7 +286,7 @@ pub struct Markdown {
     style: Option<MarkdownStyle>,
     block_keys: Vec<(usize, String)>,
     highlights: Vec<(Vec<Range<usize>>, Highlight)>,
-    autolink: bool,
+    dialect: Dialect,
     reveal: f32,
     streaming: bool,
     on_link: Option<LinkWire>,
@@ -305,7 +305,6 @@ pub struct Markdown {
     scroll_wide: bool,
     wrap_code: bool,
     wrap_anywhere: bool,
-    hard_breaks: bool,
     tentative: Option<rune::Direction>,
     highlighter: Highlighter,
     #[cfg(feature = "mermaid")]
@@ -335,8 +334,8 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), autolink: true, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None,
-            on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, hard_breaks: false, tentative: None, highlighter: Highlighter::builtin(),
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None,
+            on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
             #[cfg(feature = "mermaid")]
@@ -369,13 +368,6 @@ impl Markdown {
     /// when [`Highlight::key`] was not set on it.
     pub fn highlight_key(index: usize) -> String {
         format!("md-mark-{index}")
-    }
-    /// Whether bare `https://…`, `http://…` and `www.…` URLs in plain text are autolinked
-    /// (`true` by default).
-    /// This is URL-only: bare email addresses remain text; `<name@example.org>` still links.
-    pub fn autolink(mut self, on: bool) -> Self {
-        self.autolink = on;
-        self
     }
     /// Stable keys as `(source_byte_offset, key)` pairs. The offset is the start of the first
     /// source line of a rendered top-level block (including any indentation), not its ordinal.
@@ -506,27 +498,6 @@ impl Markdown {
     /// ```
     pub fn wrap_anywhere(mut self, on: bool) -> Self {
         self.wrap_anywhere = on;
-        self
-    }
-
-    /// Renders CommonMark soft line breaks (single newlines inside paragraphs, list items,
-    /// block quotes, headings and table cells) as line breaks (`'\n'`) instead of spaces
-    /// (`false` by default, following CommonMark).
-    ///
-    /// Useful for user-typed chat messages where Shift+Return inserts a single newline. Inline
-    /// code spans and code blocks are unaffected, a line break immediately after a lifted block
-    /// image is still skipped, and [`Self::copy_source`]`(true)` keeps copying the original
-    /// source unmodified.
-    ///
-    /// ```
-    /// # use rune_kit::{Kit, Markdown};
-    /// # let kit = Kit::neutral(true);
-    /// let view = Markdown::new("First line\nSecond line")
-    ///     .hard_breaks(true)
-    ///     .build(&kit);
-    /// ```
-    pub fn hard_breaks(mut self, on: bool) -> Self {
-        self.hard_breaks = on;
         self
     }
 
@@ -736,15 +707,14 @@ impl Markdown {
                 &self.block_keys,
                 &self.highlights,
                 self.reveal.to_bits(),
+                self.dialect,
                 [
-                    self.autolink,
                     self.tasks_read_only,
                     self.link_menu,
                     self.selectable,
                     self.scroll_wide,
                     self.wrap_code,
                     self.wrap_anywhere,
-                    self.hard_breaks,
                     self.justify,
                 ],
                 self.reveal_lines.map(f32::to_bits),
@@ -760,9 +730,9 @@ impl Markdown {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let ((blocks, sources, tasks, starts, maps), meta) = if self.streaming {
-            stream_cached_with_meta(&self.src, self.autolink, self.hard_breaks)
+            stream_cached_with_meta(&self.src, self.dialect)
         } else {
-            doc_cached_with_meta(&self.src, self.autolink, self.hard_breaks)
+            doc_cached_with_meta(&self.src, self.dialect)
         };
         let keys = if self.block_keys.is_empty() {
             Vec::new()
@@ -808,6 +778,8 @@ impl Markdown {
 
 #[cfg(test)]
 mod hard_breaks_tests;
+#[cfg(test)]
+mod html_as_text_tests;
 #[cfg(test)]
 mod justify_tests;
 #[cfg(test)]

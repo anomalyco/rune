@@ -25,8 +25,7 @@ pub(super) struct Parsed {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CacheKey {
     pub(super) src: Rc<str>,
-    pub(super) autolink: bool,
-    pub(super) hard_breaks: bool,
+    pub(super) dialect: Dialect,
 }
 
 impl Hash for CacheKey {
@@ -36,7 +35,7 @@ impl Hash for CacheKey {
 }
 
 pub(super) trait CacheLookup {
-    fn as_key(&self) -> (&str, bool, bool);
+    fn as_key(&self) -> (&str, Dialect);
 }
 
 impl PartialEq for dyn CacheLookup + '_ {
@@ -54,13 +53,13 @@ impl Hash for dyn CacheLookup + '_ {
 }
 
 impl CacheLookup for CacheKey {
-    fn as_key(&self) -> (&str, bool, bool) {
-        (&self.src, self.autolink, self.hard_breaks)
+    fn as_key(&self) -> (&str, Dialect) {
+        (&self.src, self.dialect)
     }
 }
 
-impl CacheLookup for (&str, bool, bool) {
-    fn as_key(&self) -> (&str, bool, bool) {
+impl CacheLookup for (&str, Dialect) {
+    fn as_key(&self) -> (&str, Dialect) {
         *self
     }
 }
@@ -89,8 +88,8 @@ impl Cache {
     }
 
     #[cfg(test)]
-    pub(super) fn peek(&self, src: &str, autolink: bool, hard_breaks: bool) -> Option<&Parsed> {
-        self.docs.peek(&(src, autolink, hard_breaks) as &dyn CacheLookup)
+    pub(super) fn peek(&self, src: &str, dialect: Dialect) -> Option<&Parsed> {
+        self.docs.peek(&(src, dialect) as &dyn CacheLookup)
     }
 
     fn remember(&mut self, key: CacheKey) {
@@ -299,62 +298,60 @@ pub fn parse_cached(src: &str) -> Rc<Vec<Block>> {
 }
 
 pub(super) fn doc_cached(src: &str) -> Doc {
-    doc_cached_with_meta(src, true, false).0
+    doc_cached_with_meta(src, Dialect::default()).0
 }
 
-pub(super) fn doc_cached_with_meta(src: &str, autolink: bool, hard_breaks: bool) -> (Doc, Meta) {
-    CACHE.with_borrow_mut(|c| cached(c, src, parse_doc_with, false, autolink, hard_breaks))
+pub(super) fn doc_cached_with_meta(src: &str, dialect: Dialect) -> (Doc, Meta) {
+    CACHE.with_borrow_mut(|c| cached(c, src, parse_doc_with, false, dialect))
 }
 
 /// [`doc_cached`] for a source still arriving.
 #[cfg(test)]
 pub(super) fn stream_cached(src: &str) -> Doc {
-    stream_cached_with_meta(src, true, false).0
+    stream_cached_with_meta(src, Dialect::default()).0
 }
 
-pub(super) fn stream_cached_with_meta(src: &str, autolink: bool, hard_breaks: bool) -> (Doc, Meta) {
-    STREAMS.with_borrow_mut(|c| cached(c, src, parse_streaming_with, true, autolink, hard_breaks))
+pub(super) fn stream_cached_with_meta(src: &str, dialect: Dialect) -> (Doc, Meta) {
+    STREAMS.with_borrow_mut(|c| cached(c, src, parse_streaming_with, true, dialect))
 }
 
 fn try_extend(
     base: &Parsed,
     base_len: usize,
     src: &str,
-    parse: fn(&str, bool, bool) -> ParsedDoc,
+    parse: fn(&str, Dialect) -> ParsedDoc,
     streaming: bool,
-    autolink: bool,
-    hard_breaks: bool,
+    dialect: Dialect,
 ) -> Option<Parsed> {
     if streaming && let Some(extended) = extend_eof_deep_tail(base, base_len, src) {
         #[cfg(test)]
         REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
         return Some(extended);
     }
-    extend(base, base_len, src, parse, autolink, hard_breaks)
+    extend(base, base_len, src, parse, dialect)
 }
 
 fn cached(
     c: &mut Cache,
     src: &str,
-    parse: fn(&str, bool, bool) -> ParsedDoc,
+    parse: fn(&str, Dialect) -> ParsedDoc,
     streaming: bool,
-    autolink: bool,
-    hard_breaks: bool,
+    dialect: Dialect,
 ) -> (Doc, Meta) {
-    if let Some(hit) = c.docs.get(&(src, autolink, hard_breaks) as &dyn CacheLookup) {
+    if let Some(hit) = c.docs.get(&(src, dialect) as &dyn CacheLookup) {
         return (hit.doc.clone(), hit.meta.clone());
     }
     // The longest recent prefix `src` grows, trying shorter ones in turn if the longest was
     // evicted from the budget: two views streaming at once each keep their own prefix.
     let mut candidates: Vec<CacheKey> = c.recent.iter()
-        .filter(|k| k.autolink == autolink && k.hard_breaks == hard_breaks && src.len() > k.src.len() && src.starts_with(&*k.src))
+        .filter(|k| k.dialect == dialect && src.len() > k.src.len() && src.starts_with(&*k.src))
         .cloned()
         .collect();
     candidates.sort_unstable_by(|a, b| b.src.len().cmp(&a.src.len()));
     let mut parsed = None;
     for last in &candidates {
         if let Some(base) = c.docs.peek(last)
-            && let Some(extended) = try_extend(base, last.src.len(), src, parse, streaming, autolink, hard_breaks)
+            && let Some(extended) = try_extend(base, last.src.len(), src, parse, streaming, dialect)
         {
             parsed = Some(extended);
             break;
@@ -363,7 +360,7 @@ fn cached(
     let parsed = parsed.unwrap_or_else(|| {
         #[cfg(test)]
         PARSES.with(|p| p.set((p.get().0 + 1, p.get().1)));
-        let (blocks, sources, tasks, cuts, starts, maps) = parse(src, autolink, hard_breaks);
+        let (blocks, sources, tasks, cuts, starts, maps) = parse(src, dialect);
         #[cfg(test)]
         REPARSED_BLOCKS.with(|n| n.set(n.get() + blocks.len()));
         let meta: Meta = blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
@@ -378,7 +375,7 @@ fn cached(
             c.recent.retain(|k| k != last);
         }
     }
-    let key = CacheKey { src: src.into(), autolink, hard_breaks };
+    let key = CacheKey { src: src.into(), dialect };
     // Parsed text is about as long as its source, plus each block's bookkeeping and nested digests.
     let meta_bytes: usize = parsed.meta.iter().map(|p| p.heap_bytes()).sum();
     let bytes = 2 * src.len() + 64 * parsed.cuts.len() + meta_bytes + 128;
@@ -398,9 +395,8 @@ fn extend(
     base: &Parsed,
     base_len: usize,
     src: &str,
-    parse: fn(&str, bool, bool) -> ParsedDoc,
-    autolink: bool,
-    hard_breaks: bool,
+    parse: fn(&str, Dialect) -> ParsedDoc,
+    dialect: Dialect,
 ) -> Option<Parsed> {
     let i = base.cuts.iter().rposition(|c| c.at <= base_len && src[c.at..base_len].contains('\n'))?;
     let cut = base.cuts[i];
@@ -410,7 +406,7 @@ fn extend(
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0, p.get().1 + 1)));
     let tail_src = &src[cut.at..];
-    let (tail, sources, tasks, cuts, starts, maps) = parse(tail_src, autolink, hard_breaks);
+    let (tail, sources, tasks, cuts, starts, maps) = parse(tail_src, dialect);
     #[cfg(test)]
     REPARSED_BLOCKS.with(|n| n.set(n.get() + tail.len()));
     let shifted_maps: Vec<BlockMap> = maps.into_iter().map(|m| m.shift_src(cut.at)).collect();
@@ -461,8 +457,8 @@ mod tests {
             at = (at + step).min(a.len().max(b.len()));
             let ea = at.min(a.len());
             let eb = at.min(b.len());
-            let (ap, _) = stream_cached_with_meta(&a[..ea], true, false);
-            let (bp, _) = stream_cached_with_meta(&b[..eb], true, false);
+            let (ap, _) = stream_cached_with_meta(&a[..ea], Dialect::default());
+            let (bp, _) = stream_cached_with_meta(&b[..eb], Dialect::default());
             if at >= a.len() {
                 assert_eq!(*ap.0, super::super::parser::parse_doc(&a, true).0, "alpha matches its whole parse");
             }
@@ -482,7 +478,7 @@ mod tests {
     #[test]
     fn the_recent_ring_keeps_only_the_newest_four_sources() {
         for i in 0..7 {
-            stream_cached_with_meta(&format!("document {i}\n\n- item"), true, false);
+            stream_cached_with_meta(&format!("document {i}\n\n- item"), Dialect::default());
         }
         STREAMS.with_borrow(|c| {
             assert_eq!(c.recent.len(), 4);

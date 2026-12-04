@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{Block, BlockMap, Highlight, HighlightItem, Markdown, PAD, Source, SpanMap, doc_cached};
+use super::{Block, BlockMap, Dialect, Highlight, HighlightItem, Markdown, PAD, Source, SpanMap, doc_cached_with_meta};
 
 /// Case sensitivity for [`find`] (and [`Markdown::find`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -61,10 +61,18 @@ impl Case {
 /// let view = Markdown::new(src).highlights(markdown::find(src, query, Case::Insensitive)).build(&kit);
 /// ```
 pub fn find(src: &str, query: &str, case: Case) -> Vec<Vec<Range<usize>>> {
+    find_with(src, query, case, Dialect::new())
+}
+
+/// [`find`] over `src` parsed under `dialect`, sharing the parse cache with [`Markdown`].
+///
+/// Use this when the view enables parse-time options such as [`Markdown::html_as_text`] or
+/// [`Markdown::hard_breaks`] so search matches the text that draws.
+pub fn find_with(src: &str, query: &str, case: Case, dialect: Dialect) -> Vec<Vec<Range<usize>>> {
     if src.is_empty() || query.is_empty() {
         return Vec::new();
     }
-    let (blocks, sources, _, _, maps) = doc_cached(src);
+    let ((blocks, sources, _, _, maps), _) = doc_cached_with_meta(src, dialect);
     let needle = Needle::new(query, case);
     let mut out = Vec::new();
     find_in_blocks(src, &blocks, &sources, &maps, &needle, &mut out);
@@ -75,6 +83,11 @@ impl Markdown {
     /// Finds non-overlapping matches of `query` in the rendered text of `src` (see [`find`]).
     pub fn find(src: &str, query: &str, case: Case) -> Vec<Vec<Range<usize>>> {
         find(src, query, case)
+    }
+
+    /// Finds non-overlapping matches of `query` in `src` parsed under `dialect` (see [`find_with`]).
+    pub fn find_with(src: &str, query: &str, case: Case, dialect: Dialect) -> Vec<Vec<Range<usize>>> {
+        find_with(src, query, case, dialect)
     }
 }
 
@@ -388,7 +401,12 @@ pub struct Rendered {
 impl Rendered {
     /// `src`'s rendered blocks, from the cached parse.
     pub fn new(src: &str) -> Self {
-        let (blocks, sources, _, _, maps) = doc_cached(src);
+        Self::new_with(src, Dialect::new())
+    }
+
+    /// `src`'s rendered blocks parsed under `dialect`, sharing the parse cache with [`Markdown`].
+    pub fn new_with(src: &str, dialect: Dialect) -> Self {
+        let ((blocks, sources, _, _, maps), _) = doc_cached_with_meta(src, dialect);
         let mut out = Vec::new();
         let mut next_source = 0usize;
         each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map| {

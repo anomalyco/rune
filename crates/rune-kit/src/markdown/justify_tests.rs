@@ -22,7 +22,7 @@ fn height(src: String, justify: bool, reveal: Option<f32>) -> f32 {
 
 #[test]
 fn atoms_keep_inline_code_with_its_padding_and_links_whole() {
-    let blocks = parse_doc_with("Run `bun run check` and read [the docs](https://example.com) first.", true, false).0;
+    let blocks = parse_doc_with("Run `bun run check` and read [the docs](https://example.com) first.", Dialect::default()).0;
     let [Block::Para(inl)] = blocks.as_slice() else { panic!("{blocks:?}") };
     let atoms = super::render::atoms_of(inl);
     assert_eq!(atoms.len(), 2, "{atoms:?} in {:?}", inl.text);

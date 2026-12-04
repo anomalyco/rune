@@ -1,0 +1,1 @@
+- Add `Markdown::html_as_text(bool)` (`false` by default) to draw raw inline HTML as styled text and HTML blocks as line-break-preserving paragraphs instead of dropping them, along with `markdown::Dialect`, `markdown::find_with` / `Markdown::find_with`, and `markdown::Rendered::new_with` so rendered-text search shares the parse cache for non-default dialects (#3535).
