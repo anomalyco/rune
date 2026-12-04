@@ -121,13 +121,21 @@ fn rtl_mirrors_positive_and_negative_indent_to_inline_start_edge() {
     assert!((p1_right - max_w).abs() < 1.5, "RTL line 1 right edge={p1_right}, expected {max_w}");
 
     // Negative RTL indent shifts line 0's right (inline-start) edge outward past `max_w` by 28 px,
-    // fitting more characters on line 0 while keeping its left edge inside `>= 0`.
+    // fitting more characters on line 0 while keeping its visible left edge inside `>= 0`
+    // (Parley hangs trailing RTL whitespace to the left by `hanging_advance`, mirroring LTR's
+    // `advance - hanging_advance` at the right edge).
     let n0 = *neg.get(0).unwrap().metrics();
     let n1 = *neg.get(1).unwrap().metrics();
     let n0_right = n0.offset + n0.advance;
+    let n0_left = n0.offset + n0.hanging_advance;
     let n1_right = n1.offset + n1.advance;
     assert!((n0_right - (max_w + 28.0)).abs() < 1.5, "RTL hanging right edge={n0_right}, expected {}", max_w + 28.0);
-    assert!(n0.offset >= -1.0, "RTL hanging line 0 left edge should stay within container: {}", n0.offset);
+    assert!(
+        n0_left >= -1.0,
+        "RTL hanging line 0 visible left edge should stay within container: {n0_left} (offset={}, hanging_advance={})",
+        n0.offset,
+        n0.hanging_advance,
+    );
     assert!((n1_right - max_w).abs() < 1.5, "RTL hanging line 1 right edge={n1_right}, expected {max_w}");
     assert!(neg.get(0).unwrap().text_range().end > pos.get(0).unwrap().text_range().end);
 }
