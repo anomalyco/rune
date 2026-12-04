@@ -497,8 +497,11 @@ impl El {
             let cold = self.cold_mut();
             cold.a11y.disabled = disabled;
             let f = &mut *cold.focus;
-            f.disabled = disabled;
-            if disabled { f.enabled = false; f.opt_out = true; }
+            if disabled {
+                f.set_mode(super::rare::FocusMode::Disabled);
+            } else {
+                f.disabled = false;
+            }
         }
         self
     }

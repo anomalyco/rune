@@ -24,8 +24,10 @@ use machine::*;
 #[derive(Default)]
 pub(in crate::runtime) struct HelpState {
     state: Tip,
-    /// The tooltip showing this frame: its text and box in points.
-    tip: Option<(String, [f32; 4])>,
+    /// The tooltip showing this frame: its rows and box in points.
+    tip: Option<(crate::runtime::types::NodeHelp, [f32; 4])>,
+    /// The open tooltip's rows, parsed once while its source holds still.
+    opened: Option<OpenedHelp>,
     /// The open tooltip as it last drew, for its fade out.
     drawn: Option<Drawn>,
     /// A closed tooltip fading out, and when (clock seconds) it closed.
@@ -39,16 +41,60 @@ pub(in crate::runtime) struct HelpState {
 /// pill's index, not one of its links.
 pub(in crate::runtime) const ICON_HELP: usize = 1 << 24;
 
-/// A tooltip as drawn: its text, per-keycap icons, the box it hangs from (window points,
-/// x0 y0 x1 y1), the side of that box it asks for, and its opacity.
+/// The open tooltip's rows and where they came from: its open time, its target's path, the
+/// link or inline icon string it parsed (when its source is a string) and the rows.
+struct OpenedHelp {
+    since: f64,
+    path: String,
+    words: Option<String>,
+    help: crate::runtime::types::NodeHelp,
+}
+
+/// A tooltip as drawn: its rows, the box it hangs from (window points, x0 y0 x1 y1), the side
+/// of that box it asks for, and its opacity.
 #[derive(Clone, Debug)]
 struct Drawn {
-    text: String,
-    icons: Vec<(u32, crate::el::HelpKeyIcon)>,
+    /// The rows it shows, shared with the committed help behind them.
+    help: crate::runtime::types::NodeHelp,
     anchor: [f32; 4],
     side: crate::Side,
     alpha: f32,
     scale: f32,
+}
+
+/// What a tooltip shows: an element's committed help rows, or a link's or inline icon's own
+/// words.
+enum HelpSource<'a> {
+    Rows(&'a crate::runtime::types::NodeHelp),
+    Words(&'a String),
+}
+
+impl HelpSource<'_> {
+    /// Its words, one line per row, each row's keycaps a space after them.
+    fn words(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            HelpSource::Rows(help) => help.words(),
+            HelpSource::Words(words) => crate::el::help_words(words),
+        }
+    }
+
+    /// Its rows for the tooltip: an element's committed rows, shared, or a link's or inline
+    /// icon's one-string help parsed once.
+    fn tooltip(&self) -> crate::runtime::types::NodeHelp {
+        match self {
+            HelpSource::Rows(help) => (*help).clone(),
+            HelpSource::Words(words) => crate::runtime::types::NodeHelp::parse(words),
+        }
+    }
+
+    /// Whether the open tooltip already holds this source's rows: the same committed help, or
+    /// the same link or inline icon string. A rebuilt help or a changed string parses again.
+    fn same_as(&self, opened: &OpenedHelp) -> bool {
+        match self {
+            HelpSource::Rows(rows) => opened.words.is_none() && rows.shares_with(&opened.help),
+            HelpSource::Words(words) => opened.words.as_deref() == Some(words.as_str()),
+        }
+    }
 }
 
 /// One laid-out keycap in a tooltip row: either shaped text or a vector icon.
@@ -105,7 +151,7 @@ impl capture::PointerState {
     /// The tooltip Rune shows now: its text and box (window points, x y w h).
     #[inline]
     pub(in crate::runtime) fn help_tooltip(&self) -> Option<(&str, [f32; 4])> {
-        self.help.tip.as_ref().map(|(t, r)| (t.as_str(), *r))
+        self.help.tip.as_ref().map(|(t, r)| (&**t, *r))
     }
 
     /// The open tooltip fades in, or a closed one fades out, so frames keep coming.
@@ -222,18 +268,21 @@ impl RuntimeCore {
     pub(in crate::runtime) fn push_icon_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
         let id = self.tree.nodes[i].id;
         for (k, r) in self.inline_icon_boxes(i, rect) {
-            if self.help_text(i, Some(ICON_HELP + k)).is_none() { continue; }
+            if self.help_source(i, Some(ICON_HELP + k)).is_none() { continue; }
             let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
             self.hit.push_help_hit(id, c, seq, Some(ICON_HELP + k));
         }
     }
 
-    /// The help text of node `i`, or of its link or inline icon `link`.
-    fn help_text(&self, i: usize, link: Option<usize>) -> Option<&String> {
+    /// What a help hit on node `i` shows, or its link or inline icon `link` shows.
+    fn help_source(&self, i: usize, link: Option<usize>) -> Option<HelpSource<'_>> {
         match link {
-            Some(k) if k >= ICON_HELP => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k - ICON_HELP)?.bare.as_deref()?.help.as_ref(),
-            Some(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_ref(),
-            None => self.tree.nodes[i].help.as_ref(),
+            Some(k) if k >= ICON_HELP => {
+                let help = self.tree.nodes[i].text.as_ref()?.cold.pills.get(k - ICON_HELP)?.bare.as_deref()?.help.as_ref()?;
+                Some(HelpSource::Words(help))
+            }
+            Some(k) => Some(HelpSource::Words(self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_ref()?)),
+            None => self.tree.nodes[i].help.as_ref().map(HelpSource::Rows),
         }
     }
 
@@ -298,7 +347,7 @@ impl RuntimeCore {
             && let Some(i) = self.focused_index()
             && self.allowed(i) && !self.subtree_exiting(i)
         {
-            let link = self.link_focus().filter(|&k| self.help_text(i, Some(k)).is_some());
+            let link = self.link_focus().filter(|&k| self.help_source(i, Some(k)).is_some());
             if link.is_some() || self.tree.nodes[i].help.is_some() {
                 return (Over::Focused(target(i, link)), Some(i));
             }
@@ -350,14 +399,15 @@ impl RuntimeCore {
             let mut regions = Vec::new();
             for &(id, r, seq, link) in self.hit.help_hits() {
                 let Some(&i) = self.tree.node_index.get(&id) else { continue };
-                let Some(text) = self.help_text(i, link) else { continue };
+                let Some(source) = self.help_source(i, link) else { continue };
                 if self.subtree_exiting(i) || !self.allowed(i) { continue; }
-                let words = crate::el::help_words(text);
+                let words = source.words();
                 regions.extend(self.unoccluded(i, r, seq).into_iter().map(|p| (p, words.clone().into_owned())));
             }
             self.pointer.help.regions = regions;
             self.pointer.help.tip = None;
             self.pointer.help.state = Tip::Idle;
+            self.pointer.help.opened = None;
             self.pointer.help.drawn = None;
             self.pointer.help.leaving = None;
             return;
@@ -371,6 +421,9 @@ impl RuntimeCore {
         let delays = self.help_delays(under, over_link, &look);
         let fade_out = look.fade[1] > 0.0 && !self.reduced_motion;
         self.pointer.step_help(Event::Frame { over, now: self.clock }, delays, self.clock, fade_out);
+        if !matches!(self.pointer.help.state, Tip::Open { .. }) {
+            self.pointer.help.opened = None;
+        }
         self.pointer.help.tip = None;
         let motion = !self.reduced_motion;
         // The closed tooltip fades out first, under the next one.
@@ -387,7 +440,28 @@ impl RuntimeCore {
         if let Tip::Open { target, since } = &self.pointer.help.state {
             let (link, since) = (target.link, *since);
             let node = under.or_else(|| self.hover_live(&target.path));
-            if let Some(i) = node && let Some(text) = self.help_text(i, link).cloned() {
+            if let Some(i) = node && let Some(source) = self.help_source(i, link) {
+                let cached = self.pointer.help.opened.as_ref()
+                    .filter(|opened| opened.since == since && opened.path == target.path && source.same_as(opened))
+                    .map(|opened| opened.help.clone());
+                let help = match cached {
+                    Some(help) => help,
+                    None => {
+                        let words = match &source {
+                            HelpSource::Words(words) => Some(words.as_str().to_owned()),
+                            HelpSource::Rows(_) => None,
+                        };
+                        let help = source.tooltip();
+                        drop(source);
+                        self.pointer.help.opened = Some(OpenedHelp {
+                            since,
+                            path: target.path.clone(),
+                            words,
+                            help: help.clone(),
+                        });
+                        help
+                    }
+                };
                 let e = self.drawn_box(i);
                 let anchor = match link {
                     Some(k) => {
@@ -413,14 +487,9 @@ impl RuntimeCore {
                         .unwrap_or_else(|| if self.tree.nodes[i].flow == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
-                    let icons = if link.is_none() {
-                        self.tree.nodes[i].cold.get().map(|c| c.help_icons.clone()).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
+                    let d = Drawn { help, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
                     let [x, y, w, h] = self.draw_tooltip(&d);
-                    self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));
+                    self.pointer.help.tip = Some((d.help.clone(), [x, y, w, h]));
                     self.pointer.help.drawn = Some(d);
                 }
             }
@@ -443,22 +512,18 @@ impl RuntimeCore {
         let (vw, vh) = self.viewport;
         let margin = look.margin;
         let wrap = look.max_w.unwrap_or(vw - 2.0 * margin - 2.0 * pad_x).max(1.0);
-        // Each row (`El::help_row`) is its words, then its keycaps.
+        // Each row is its words, then its keycaps, as authored.
         let mut rows = Vec::new();
-        let mut key_idx: u32 = 0;
-        for row in d.text.split(crate::el::HELP_ROW) {
-            let mut parts = row.split(crate::el::HELP_KEY);
-            let words = parts.next().unwrap_or_default();
-            let caps: Vec<_> = parts.map(|k| {
-                let explicit = d.icons.iter().find(|&&(idx, _)| idx == key_idx).map(|&(_, ic)| ic);
-                key_idx += 1;
-                let resolved = explicit.or_else(|| key.icon.and_then(|f| f.call(k)).map(|icon| crate::el::HelpKeyIcon { icon, size: None }));
+        for row in d.help.rows() {
+            let words = row.0.as_str();
+            let caps: Vec<_> = row.1.iter().map(|k| {
+                let resolved = k.icon.or_else(|| key.icon.and_then(|f| f.call(&k.label)).map(|icon| crate::el::HelpKeyIcon { icon, size: None }));
                 if let Some(ic) = resolved {
                     let size = ic.size.or(key.icon_size).unwrap_or_else(|| key.font.size.min(key.height));
                     let width = size.ceil().max(key.height);
                     TipCap::Icon { icon: ic.icon, size, width }
                 } else {
-                    let label = if key.upper { k.to_uppercase() } else { k.to_owned() };
+                    let label = if key.upper { k.label.to_uppercase() } else { k.label.clone() };
                     let l = self.text.layout_rich(&label, &[], key.font, s, None);
                     let w = ((l.full_width() / s).ceil() + 2.0 * key.pad_x).max(key.height);
                     TipCap::Text(l, w)

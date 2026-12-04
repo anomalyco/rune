@@ -4,8 +4,8 @@ use std::fmt::Write;
 
 use taffy::geometry::Line;
 use taffy::style::{
-    CompactLength, Display, FlexDirection, FlexWrap, GridPlacement, GridTemplateComponent, Overflow, Position, RepetitionCount,
-    Style, TrackSizingFunction,
+    AlignContentKeyword, AlignItemsKeyword, AlignmentSafety, CompactLength, Display, FlexDirection, FlexWrap, GridPlacement,
+    GridTemplateComponent, Overflow, Position, RepetitionCount, Style, TrackSizingFunction,
 };
 
 use super::escape;
@@ -84,18 +84,70 @@ fn grid_tracks<S: taffy::CheapCloneStr>(list: &[GridTemplateComponent<S>]) -> Op
     Some(parts.join(" "))
 }
 
-/// A Rust variant name in CSS's spelling: `SpaceBetween` to `space-between`.
-fn kebab(debug: String) -> String {
-    let mut out = String::new();
-    for (k, c) in debug.chars().enumerate() {
-        if c.is_ascii_uppercase() {
-            if k > 0 { out.push('-'); }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
-        }
+/// CSS's spelling of a flex direction, matched exhaustively so a new Taffy variant is a
+/// compile error here rather than a silently wrong declaration in the exported page.
+const fn flex_direction(d: FlexDirection) -> &'static str {
+    match d {
+        FlexDirection::Row => "row",
+        FlexDirection::Column => "column",
+        FlexDirection::RowReverse => "row-reverse",
+        FlexDirection::ColumnReverse => "column-reverse",
     }
-    out
+}
+
+/// CSS's spelling of a flex wrap mode.
+const fn flex_wrap(w: FlexWrap) -> &'static str {
+    match w {
+        FlexWrap::NoWrap => "nowrap",
+        FlexWrap::Wrap => "wrap",
+        FlexWrap::WrapReverse => "wrap-reverse",
+        // Downstream crates can enable taffy's flexbox_balance feature, adding balanced wraps.
+        // They only change breaking, not the CSS spelling.
+        #[allow(unreachable_patterns)]
+        _ => "wrap",
+    }
+}
+
+/// CSS's spelling of an `align-items`/`align-self` keyword.
+const fn align_items(k: AlignItemsKeyword) -> &'static str {
+    match k {
+        AlignItemsKeyword::Normal => "normal",
+        AlignItemsKeyword::Start => "start",
+        AlignItemsKeyword::End => "end",
+        AlignItemsKeyword::FlexStart => "flex-start",
+        AlignItemsKeyword::FlexEnd => "flex-end",
+        AlignItemsKeyword::SelfStart => "self-start",
+        AlignItemsKeyword::SelfEnd => "self-end",
+        AlignItemsKeyword::Center => "center",
+        AlignItemsKeyword::Baseline => "baseline",
+        AlignItemsKeyword::Stretch => "stretch",
+    }
+}
+
+/// CSS's spelling of a `justify-content`/`align-content` keyword.
+const fn align_content(k: AlignContentKeyword) -> &'static str {
+    match k {
+        AlignContentKeyword::Normal => "normal",
+        AlignContentKeyword::Start => "start",
+        AlignContentKeyword::End => "end",
+        AlignContentKeyword::FlexStart => "flex-start",
+        AlignContentKeyword::FlexEnd => "flex-end",
+        AlignContentKeyword::Center => "center",
+        AlignContentKeyword::Stretch => "stretch",
+        AlignContentKeyword::SpaceBetween => "space-between",
+        AlignContentKeyword::SpaceEvenly => "space-evenly",
+        AlignContentKeyword::SpaceAround => "space-around",
+    }
+}
+
+/// The `safe`/`unsafe` prefix an alignment stance asks for; `None` for the default stance,
+/// which adds none.
+const fn alignment_safety(s: AlignmentSafety) -> Option<&'static str> {
+    match s {
+        AlignmentSafety::Default => None,
+        AlignmentSafety::Safe => Some("safe"),
+        AlignmentSafety::Unsafe => Some("unsafe"),
+    }
 }
 
 pub(super) fn color(c: Color) -> String {
@@ -124,19 +176,21 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     }
     if let Some(v) = place(&s.grid_column) { d.push(("grid-column", v)); }
     if let Some(v) = place(&s.grid_row) { d.push(("grid-row", v)); }
-    if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }
-    if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", kebab(format!("{:?}", s.flex_wrap)))); }
-    let align = |keyword: String, safe: bool| if safe { format!("safe {}", kebab(keyword)) } else { kebab(keyword) };
-    let safe = |debug: String| debug == "Safe";
-    if format!("{:?}", s.align_items.keyword) != "Normal" {
-        d.push(("align-items", align(format!("{:?}", s.align_items.keyword), safe(format!("{:?}", s.align_items.safety)))));
+    if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", flex_direction(s.flex_direction).into())); }
+    if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", flex_wrap(s.flex_wrap).into())); }
+    let align = |keyword: &'static str, safety: AlignmentSafety| match alignment_safety(safety) {
+        Some(stance) => format!("{stance} {keyword}"),
+        None => keyword.to_owned(),
+    };
+    if s.align_items.keyword != AlignItemsKeyword::Normal {
+        d.push(("align-items", align(align_items(s.align_items.keyword), s.align_items.safety)));
     }
-    if let Some(a) = s.align_self { d.push(("align-self", align(format!("{:?}", a.keyword), safe(format!("{:?}", a.safety))))); }
-    if format!("{:?}", s.justify_content.keyword) != "Normal" {
-        d.push(("justify-content", align(format!("{:?}", s.justify_content.keyword), safe(format!("{:?}", s.justify_content.safety)))));
+    if let Some(a) = s.align_self { d.push(("align-self", align(align_items(a.keyword), a.safety))); }
+    if s.justify_content.keyword != AlignContentKeyword::Normal {
+        d.push(("justify-content", align(align_content(s.justify_content.keyword), s.justify_content.safety)));
     }
-    if format!("{:?}", s.align_content.keyword) != "Normal" {
-        d.push(("align-content", align(format!("{:?}", s.align_content.keyword), false)));
+    if s.align_content.keyword != AlignContentKeyword::Normal {
+        d.push(("align-content", align(align_content(s.align_content.keyword), s.align_content.safety)));
     }
     push_len(&mut d, "row-gap", s.gap.height.into_raw(), "0");
     push_len(&mut d, "column-gap", s.gap.width.into_raw(), "0");
@@ -672,6 +726,43 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
     out.push_str(&body);
     out.push_str("</svg>");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_keyword_writes_its_css_spelling() {
+        let dirs = [FlexDirection::Row, FlexDirection::Column, FlexDirection::RowReverse, FlexDirection::ColumnReverse];
+        assert_eq!(dirs.map(flex_direction), ["row", "column", "row-reverse", "column-reverse"]);
+        let wraps = [FlexWrap::NoWrap, FlexWrap::Wrap, FlexWrap::WrapReverse];
+        assert_eq!(wraps.map(flex_wrap), ["nowrap", "wrap", "wrap-reverse"]);
+        assert_eq!(align_items(AlignItemsKeyword::Normal), "normal");
+        assert_eq!(align_items(AlignItemsKeyword::FlexStart), "flex-start");
+        assert_eq!(align_items(AlignItemsKeyword::SelfEnd), "self-end");
+        assert_eq!(align_items(AlignItemsKeyword::Baseline), "baseline");
+        assert_eq!(align_items(AlignItemsKeyword::Stretch), "stretch");
+        assert_eq!(align_content(AlignContentKeyword::SpaceBetween), "space-between");
+        assert_eq!(align_content(AlignContentKeyword::SpaceEvenly), "space-evenly");
+        assert_eq!(align_content(AlignContentKeyword::SpaceAround), "space-around");
+        assert_eq!(alignment_safety(AlignmentSafety::Default), None);
+        assert_eq!(alignment_safety(AlignmentSafety::Safe), Some("safe"));
+        assert_eq!(alignment_safety(AlignmentSafety::Unsafe), Some("unsafe"));
+    }
+
+    #[test]
+    fn a_styled_box_states_its_flex_direction() {
+        let mut s = Style::DEFAULT;
+        s.flex_direction = FlexDirection::ColumnReverse;
+        s.flex_wrap = FlexWrap::WrapReverse;
+        s.align_items.keyword = AlignItemsKeyword::Center;
+        s.align_items.safety = AlignmentSafety::Safe;
+        let d = layout(&s, false);
+        assert!(d.contains(&("flex-direction", "column-reverse".into())), "{d:?}");
+        assert!(d.contains(&("flex-wrap", "wrap-reverse".into())), "{d:?}");
+        assert!(d.contains(&("align-items", "safe center".into())), "{d:?}");
+    }
 }
 
 fn write_svg_rect(out: &mut String, [rx, ry, rw, rh]: [f32; 4], radii: [f32; 4], fill: &str) {

@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Where a paragraph's laid-out lines come from this layout.
+#[derive(Clone, Copy)]
+enum ParaSource<'a> {
+    /// The previous layout had this paragraph at this width: its lines are kept as they are.
+    Kept(&'a Paragraph),
+    /// The previous layout had it at another width: its lines break again here.
+    Rebreak(&'a Paragraph),
+    /// Nothing to break again: it is shaped from its words now.
+    Shape,
+}
+
 impl TextSystem {
     /// `spec`'s layout as a text node shows it: a by-paragraph field's paragraphs (`prev` its
     /// last layout, whose unchanged paragraphs it keeps), else one layout.
@@ -194,13 +205,17 @@ impl TextSystem {
             let kept = kept.filter(|_| !(para_rebreak && pretty_active));
             // A kept paragraph broken at another width, or this text's own paragraph at the
             // other width measuring asks for, breaks again here rather than shaping anew.
-            let again = match kept { Some(o) if para_rebreak => Some(o), Some(_) => None, None => twin };
+            let source = match kept {
+                Some(o) if para_rebreak => ParaSource::Rebreak(o),
+                Some(o) => ParaSource::Kept(o),
+                None => twin.map_or(ParaSource::Shape, ParaSource::Rebreak),
+            };
             let words = &content[a..b];
             let para_text = |isolates: &[(u32, u32)]| -> Cow<'_, str> {
                 if isolates.is_empty() { Cow::Borrowed(words) } else { Cow::Owned(with_isolates(words, isolates)) }
             };
-            let mut layout = match (kept, again) {
-                (_, Some(o)) => {
+            let mut layout = match source {
+                ParaSource::Rebreak(o) => {
                     let mut l = o.layout.clone();
                     let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
                     line_break::rebreak(Rc::make_mut(&mut l), &text, blocks, para_code, para_indent, spec.hanging_indent, style.size, scale, max_width, spec.wrap_anywhere, align);
@@ -208,8 +223,8 @@ impl TextSystem {
                     self.layout_ids.build(&l);
                     l
                 }
-                (Some(o), None) => o.layout.clone(),
-                (None, None) => {
+                ParaSource::Kept(o) => o.layout.clone(),
+                ParaSource::Shape => {
                     let text = para_text(&isolates);
                     let spans: Vec<Span> = spans_in(&layout_spans, a, b, &isolates, layout_disjoint).collect();
                     let pills: Vec<PillChip> = pills_in(spec.pills, a, b, &isolates).collect();
@@ -237,7 +252,7 @@ impl TextSystem {
                 }
             }
             let para_widgets = &sorted_widgets[para_w_start..w_cursor];
-            let reused_exact = matches!((kept, again), (Some(_), None));
+            let reused_exact = matches!(source, ParaSource::Kept(_));
             let last_li = layout.len().saturating_sub(1);
             let mut widget_lines: Vec<(usize, LineWidgetRun)> = Vec::new();
             let mut interior_gaps: Vec<(usize, f64)> = Vec::new();
@@ -273,12 +288,12 @@ impl TextSystem {
             }
             // A paragraph kept as it was keeps its measures too: touching 2,000 layouts to read
             // them again costs more than the edit.
-            let (mut height, mut widths) = match (kept, again) {
-                (Some(o), None) => (o.height, o.widths),
+            let (mut height, mut widths) = match source {
+                ParaSource::Kept(o) => (o.height, o.widths),
                 _ => (if a == b { layout.height().max(line) } else { layout.height() }, [layout.width(), layout.full_width()]),
             };
             let want_frac = if layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
-            let have_frac = match (kept, again) { (Some(o), None) => o.y_frac, _ => 0.0 };
+            let have_frac = match source { ParaSource::Kept(o) => o.y_frac, _ => 0.0 };
             if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !interior_gaps.is_empty()) {
                 let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
                 line_break::rebreak_at_y_with_gaps(Rc::make_mut(&mut layout), &text, blocks, para_code, para_indent, spec.hanging_indent, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &interior_gaps);

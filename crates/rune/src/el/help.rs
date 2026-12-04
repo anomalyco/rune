@@ -70,8 +70,8 @@ impl Eq for HelpKeyIcon {}
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelpKey {
-    label: String,
-    icon: Option<HelpKeyIcon>,
+    pub(crate) label: String,
+    pub(crate) icon: Option<HelpKeyIcon>,
 }
 
 impl HelpKey {
@@ -166,7 +166,85 @@ impl From<char> for HelpKey {
     fn from(c: char) -> Self { Self::text(c.to_string()) }
 }
 
+/// A tooltip's rows, as `El::help`, `El::help_row` and `El::help_keys` author them: each
+/// row's words, then its keycaps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HelpText {
+    rows: Vec<HelpRow>,
+}
+
+/// One tooltip row: its words, then the keycaps drawn after them. It is the pair itself so a
+/// node keeps its rows by moving this vec, never reallocating them.
+pub(crate) type HelpRow = (String, Vec<HelpKey>);
+
+impl HelpText {
+    /// The help a single string authors: a HELP_ROW starts a row and a HELP_KEY a keycap,
+    /// the one-string encoding read once here so nothing downstream splits it again.
+    pub(crate) fn new(text: String) -> Self {
+        if text.contains([HELP_KEY, HELP_ROW]) {
+            Self { rows: parse_rows(&text) }
+        } else {
+            Self { rows: vec![(text, Vec::new())] }
+        }
+    }
+
+    /// Its rows, first row first.
+    pub(crate) fn rows(&self) -> &[HelpRow] {
+        &self.rows
+    }
+
+    /// Takes its rows, moving them out without reallocating.
+    pub(crate) fn into_rows(self) -> Vec<HelpRow> {
+        self.rows
+    }
+
+    /// Starts another row under the last, with text (which may itself encode more rows).
+    fn push_row(&mut self, text: String) {
+        if text.contains([HELP_KEY, HELP_ROW]) {
+            self.rows.extend(parse_rows(&text));
+        } else {
+            self.rows.push((text, Vec::new()));
+        }
+    }
+
+    /// Gives the last row (the first, on a help with no rows yet) keys. A separator inside a
+    /// keycap label is structure, not glyphs, so it is stripped; a keycap left with neither a
+    /// label nor an icon is skipped, as the one-string encoding always did.
+    fn extend_keys(&mut self, keys: impl IntoIterator<Item = HelpKey>) {
+        if self.rows.is_empty() {
+            self.rows.push((String::new(), Vec::new()));
+        }
+        let last = self.rows.len() - 1;
+        let row = &mut self.rows[last];
+        for key in keys {
+            let label: String = if key.label.contains([HELP_KEY, HELP_ROW]) {
+                key.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW).collect()
+            } else {
+                key.label
+            };
+            if key.icon.is_none() && label.is_empty() {
+                continue;
+            }
+            row.1.push(HelpKey { label, icon: key.icon });
+        }
+    }
+}
+
+/// The rows one help string encodes: a HELP_ROW starts a row, and a HELP_KEY in it starts a
+/// keycap whose label is the text up to the next separator.
+fn parse_rows(text: &str) -> Vec<HelpRow> {
+    text.split(HELP_ROW)
+        .map(|row| {
+            let mut parts = row.split(HELP_KEY);
+            let words = parts.next().unwrap_or_default().to_owned();
+            let keys = parts.filter(|key| !key.is_empty()).map(|key| HelpKey::text(key)).collect();
+            (words, keys)
+        })
+        .collect()
+}
+
 /// A help text as words: each row's keycaps after it, a space apart, and its rows a line apart.
+/// Links and inline icons still keep their tooltips as this one string.
 pub(crate) fn help_words(help: &str) -> Cow<'_, str> {
     if !help.contains([HELP_KEY, HELP_ROW]) {
         return help.into();
@@ -209,8 +287,7 @@ impl El {
         let text = text.into();
         if !text.is_empty() || !self.cold.is_empty() {
             let cold = self.cold_mut();
-            cold.help = (!text.is_empty()).then_some(text);
-            cold.help_icons.clear();
+            cold.help = (!text.is_empty()).then(|| Box::new(HelpText::new(text)));
             cold.help_cut = false;
         }
         self
@@ -232,10 +309,7 @@ impl El {
     pub fn help_row(mut self, text: impl Into<String>) -> Self {
         let text = text.into();
         match self.cold.get_mut_if_some().and_then(|c| c.help.as_mut()) {
-            Some(h) => {
-                h.push(HELP_ROW);
-                h.push_str(&text);
-            }
+            Some(h) => h.push_row(text),
             None => {
                 self.set_help(text);
             }
@@ -249,23 +323,7 @@ impl El {
     /// keys. The element tree and assistive technology read them after the text, a space apart.
     pub fn help_keys<K: Into<HelpKey>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
         if let Some(cold) = self.cold.get_mut_if_some() && let Some(h) = cold.help.as_mut() {
-            let mut idx = h.matches(HELP_KEY).count() as u32;
-            for k in keys.into_iter().map(Into::into) {
-                let label: Cow<'_, str> = if k.label.contains([HELP_KEY, HELP_ROW]) {
-                    k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW).collect::<String>().into()
-                } else {
-                    k.label.as_str().into()
-                };
-                if k.icon.is_none() && label.is_empty() {
-                    continue;
-                }
-                h.push(HELP_KEY);
-                h.push_str(&label);
-                if let Some(icon) = k.icon {
-                    cold.help_icons.push((idx, icon));
-                }
-                idx += 1;
-            }
+            h.extend_keys(keys.into_iter().map(Into::into));
         }
         self
     }

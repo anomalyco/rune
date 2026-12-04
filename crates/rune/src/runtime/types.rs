@@ -31,117 +31,255 @@ pub(in crate::runtime) struct LivePlaceholder {
     pub(in crate::runtime) single_line_size: Option<(u32, u64, f32, f32)>,
 }
 
-/// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
-/// specs, kept behind `Cold<NodeCold>` so common nodes stay under four hundred bytes.
-#[derive(Clone)]
-pub(crate) struct NodeCold {
-    pub trace_name: Option<&'static str>,
-    pub trace_namespace: Option<(&'static str, &'static str)>,
-    pub(super) ride_bottom: Option<f32>,
-    pub label: Option<std::borrow::Cow<'static, str>>,
-    pub(super) live: Vec<crate::live::Bound>,
-    /// The run a cell measures and draws from (see `El::advance_in`).
-    pub(super) run_layout: Option<Rc<crate::text::RunLayout>>,
-    /// Verified tabular-digit glyph substitution for a single-line `LiveText` node.
-    pub(super) tabular_layout: Option<Rc<crate::text::TabularGlyphs>>,
-    pub(super) live_text_seen: Option<u128>,
-    /// Authored placeholder preserved once `LiveText` overwrites `TextSpec::content`, so layout
-    /// re-measures keep the reserved placeholder size.
-    pub(super) live_placeholder: Option<Box<LivePlaceholder>>,
-    pub(super) looping: Option<Box<rune_motion::LoopSpec>>,
-    pub(super) loop_times: Option<u32>,
-    pub(super) frame_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) opacity_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) lead: Option<(Spring, Spring)>,
-    pub(super) transition: Option<Box<Transition>>,
-    pub(super) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
-    pub(super) enter_in_instant: bool,
-    /// `El::matched` id, with the element's own (not inherited) layout spring.
-    pub(super) matched: Option<(Rc<str>, Option<Spring>)>,
-    pub(super) matched_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) above: Option<crate::el::Anchor>,
-    pub(super) above_boundary: Option<String>,
-    pub(super) resolved_anchor: Option<(crate::Side, crate::Align)>,
-    pub(crate) scroll: Option<ScrollSpec>,
-    pub(super) scroll_axes: crate::el::ScrollAxes,
-    pub(super) scroll_edges: crate::el::ScrollEdges,
-    /// `El::wheel_scrolls`: the viewport a wheel over this node scrolls, in place of what it
-    /// starts on.
-    pub(super) wheel_scrolls: Option<Box<str>>,
-    /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
-    pub(super) sticky: Option<Box<crate::el::Sticky>>,
-    pub(super) growth: Option<Box<GrowthSpec>>,
-    pub(super) glide: Option<crate::growth::FoldGlide>,
-    pub(crate) a11y: crate::el::A11y,
-    /// The image ratio this picture's layout took, when it sizes one side from its pixels.
-    pub(super) pixel_aspect: Option<f32>,
-    /// `El::aspect_fit`: the ratio and the element's own style, which the fitted size replaces.
-    pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,
-    pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
-    /// `El::help`.
-    pub(crate) help: Option<String>,
-    /// Per-keycap icons for `El::help_keys`.
-    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
-    /// `El::help_when_truncated`.
-    pub(crate) help_cut: bool,
-    /// `El::help_side`.
-    pub(super) help_side: Option<crate::Side>,
-    /// `El::help_delay`.
-    pub(super) help_delay: Option<f64>,
-    /// `El::help_anchor`.
-    pub(super) help_anchor: Option<String>,
-    /// `El::help_open`.
-    pub(super) help_open: bool,
-    /// `El::data`.
-    pub(super) data: Vec<crate::el::data::ElData>,
-    #[cfg(debug_assertions)]
-    pub(super) scroll_source: Option<&'static std::panic::Location<'static>>,
+/// What a node keeps of an element's authored tooltip after flattening: the rows and their
+/// keycaps, so the tooltip, the element tree and assistive technology read the same words.
+/// It reads as those words through `Deref`, and stays one pointer wide so `Option<NodeHelp>`
+/// costs `NodeCold` what a boxed help did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeHelp(Rc<CommittedHelp>);
+
+/// A node's help behind its pointer: the rows, and their words joined once so reading the
+/// help as a string never rebuilds them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CommittedHelp {
+    rows: Vec<(String, Vec<crate::el::HelpKey>)>,
+    text: String,
 }
 
-impl crate::cold::Empty for NodeCold {
-    const EMPTY: &'static Self = &NodeCold {
-        trace_name: None,
-        trace_namespace: None,
-        ride_bottom: None,
-        label: None,
-        live: Vec::new(),
-        run_layout: None,
-        tabular_layout: None,
-        live_text_seen: None,
-        live_placeholder: None,
-        looping: None,
-        loop_times: None,
-        frame_motion: None,
-        opacity_motion: None,
-        lead: None,
-        transition: None,
-        transition_motion: None,
-        enter_in_instant: false,
-        matched: None,
-        matched_motion: None,
-        above: None, above_boundary: None, resolved_anchor: None,
-        scroll: None,
-        scroll_axes: crate::el::ScrollAxes::Y,
-        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, drag_auto_scroll: None },
-        wheel_scrolls: None,
-        sticky: None,
-        growth: None,
-        glide: None,
-        a11y: crate::el::A11y::EMPTY,
-        pixel_aspect: None,
-        aspect_fit: None,
-        material: None,
-        help: None,
-        help_icons: Vec::new(),
-        help_cut: false,
-        help_side: None,
-        help_delay: None,
-        help_anchor: None,
-        help_open: false,
-        data: Vec::new(),
-        #[cfg(debug_assertions)]
-        scroll_source: None,
+impl std::ops::Deref for NodeHelp {
+    type Target = str;
+
+    /// A node's help reads as its words: one line per row, keycaps a space after their row's.
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0.text
+    }
+}
+
+/// The words of `rows` joined: one line per row, each row's keycaps a space after it.
+fn rows_text(rows: &[(String, Vec<crate::el::HelpKey>)]) -> String {
+    if let [row] = rows
+        && row.1.iter().all(|k| k.label.is_empty())
+    {
+        return row.0.clone();
+    }
+    let mut out = String::new();
+    for (ri, row) in rows.iter().enumerate() {
+        if ri > 0 { out.push('\n'); }
+        out.push_str(&row.0);
+        let mut wrote = !row.0.is_empty();
+        for key in &row.1 {
+            if key.label.is_empty() { continue; }
+            if wrote { out.push(' '); }
+            out.push_str(&key.label);
+            wrote = true;
+        }
+    }
+    out
+}
+
+impl NodeHelp {
+    /// Built from an element's authored rows as `(words, keycaps)` pairs.
+    pub(in crate::runtime) fn from_parts(rows: Vec<(String, Vec<crate::el::HelpKey>)>) -> Self {
+        let text = rows_text(&rows);
+        Self(Rc::new(CommittedHelp { rows, text }))
+    }
+
+    /// A link's or inline icon's help string as rows: a HELP_ROW starts a row and a
+    /// HELP_KEY a keycap, the one-string encoding read once when its tooltip opens.
+    pub(in crate::runtime) fn parse(text: &str) -> Self {
+        let rows: Vec<(String, Vec<crate::el::HelpKey>)> = text
+            .split(crate::el::HELP_ROW)
+            .map(|row| {
+                let mut parts = row.split(crate::el::HELP_KEY);
+                let words = parts.next().unwrap_or_default().to_owned();
+                let keys = parts.filter(|key| !key.is_empty()).map(|key| crate::el::HelpKey::text(key)).collect();
+                (words, keys)
+            })
+            .collect();
+        let text = rows_text(&rows);
+        Self(Rc::new(CommittedHelp { rows, text }))
+    }
+
+    /// Whether two handles share the same committed help, so a tooltip that keeps drawing one
+    /// can tell when its source was rebuilt.
+    pub(in crate::runtime) fn shares_with(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Its rows, first row first.
+    pub(in crate::runtime) fn rows(&self) -> &[(String, Vec<crate::el::HelpKey>)] {
+        &self.0.rows
+    }
+
+    /// Its words as one line per row, each row's keycaps a space after them: what the element
+    /// tree, native tooltips and assistive technology read.
+    pub(crate) fn words(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(self.0.text.as_str())
+    }
+}
+
+/// What packing a node's cold state takes from the commit around its element: the trace
+/// namespace it inherits, whether the resolved direction mirrored it, and the picture ratio
+/// and aspect its layout took.
+#[derive(Clone, Default)]
+pub(in crate::runtime) struct NodeColdMeta {
+    pub(in crate::runtime) trace_namespace: Option<(&'static str, &'static str)>,
+    pub(in crate::runtime) mirror: bool,
+    pub(in crate::runtime) pixel_aspect: Option<f32>,
+    pub(in crate::runtime) aspect_fit: Option<Box<(f32, CompactStyle)>>,
+}
+
+/// The fields of a node's cold state, each listed once with its empty value, what in an
+/// element makes it worth keeping, and where it comes from when a node packs that state. From
+/// this one table come `Empty::EMPTY`, [`NodeCold::needs`], [`NodeCold::meta_only`] and both
+/// packing forms, so a field added to `NodeCold` without a line here fails to compile in every
+/// generated literal instead of being silently dropped when an element is flattened.
+macro_rules! node_cold_table {
+    ($(
+        $(#[$fmeta:meta])*
+        $vis:vis $field:ident : $ty:ty = $empty:expr, need: $need:expr, from: $from:ident $(, cfg: $cfg:meta)?
+    );* $(;)?) => {
+        /// Rarely set per-node metadata, motion overrides, accessibility, live bindings and
+        /// container specs, kept behind Cold<NodeCold> so common nodes stay under four hundred
+        /// bytes.
+        #[derive(Clone)]
+        pub(crate) struct NodeCold {
+            $( $(#[$fmeta])* $vis $field: $ty, )*
+        }
+
+        impl crate::cold::Empty for NodeCold {
+            const EMPTY: &'static Self = &NodeCold {
+                $( $(#[cfg($cfg)])? $field: $empty, )*
+            };
+        }
+
+        impl NodeCold {
+            /// Whether an element carries anything a node keeps, so its node allocates cold
+            /// state at all; `meta` says this commit has trace or picture metadata for it.
+            #[inline]
+            pub(in crate::runtime) fn needs(el: &crate::el::ElCold, meta: bool) -> bool {
+                if meta { return true; }
+                $(
+                    $(#[cfg($cfg)])?
+                    {
+                        if element_needs(el, $need) { return true; }
+                    }
+                )*
+                false
+            }
+
+            /// A node's cold state when its only extras are the commit's metadata.
+            #[inline]
+            pub(in crate::runtime) fn meta_only(meta: NodeColdMeta) -> NodeCold {
+                NodeCold { $( $(#[cfg($cfg)])? $field: node_cold_meta_field!($from, $field, meta, $empty), )* }
+            }
+
+            /// A node's cold state, moving what it keeps out of `el`.
+            #[inline]
+            pub(in crate::runtime) fn from_owned(el: crate::el::ElCold, meta: NodeColdMeta) -> NodeCold {
+                NodeCold { $( $(#[cfg($cfg)])? $field: node_cold_from_field!(move, $from, $field, el, meta, $empty), )* }
+            }
+
+            /// A node's cold state, cloning what it keeps out of `el`.
+            #[inline]
+            pub(in crate::runtime) fn from_ref(el: &crate::el::ElCold, meta: NodeColdMeta) -> NodeCold {
+                NodeCold { $( $(#[cfg($cfg)])? $field: node_cold_from_field!(clone, $from, $field, el, meta, $empty), )* }
+            }
+        }
     };
+}
+
+/// Runs one field's predicate over an element. The closure is an argument here rather than
+/// being called where it is written, so its parameter type comes from this signature.
+#[inline(always)]
+fn element_needs<'a>(el: &'a crate::el::ElCold, need: impl FnOnce(&'a crate::el::ElCold) -> bool) -> bool {
+    need(el)
+}
+
+/// Moves or clones one field out of an element when a node packs its cold state.
+macro_rules! node_cold_take {
+    (move, $el:expr, $field:ident) => { $el.$field };
+    (clone, $el:expr, $field:ident) => { $el.$field.clone() };
+}
+
+/// An element's authored tooltip rows as its node keeps them.
+macro_rules! node_cold_help {
+    (move, $el:expr) => { $el.help.map(|h| NodeHelp::from_parts(h.into_rows())) };
+    (clone, $el:expr) => {
+        $el.help.as_deref().map(|h| NodeHelp::from_parts(h.rows().to_vec()))
+    };
+}
+
+/// Where a node field comes from when only the commit's metadata is kept.
+macro_rules! node_cold_meta_field {
+    (meta, $field:ident, $meta:expr, $empty:expr) => { $meta.$field };
+    ($from:ident, $field:ident, $meta:expr, $empty:expr) => { $empty };
+}
+
+/// Where a node field comes from when it packs an element's cold extras.
+macro_rules! node_cold_from_field {
+    ($mode:ident, copy, $field:ident, $el:expr, $meta:expr, $empty:expr) => { $el.$field };
+    ($mode:ident, take, $field:ident, $el:expr, $meta:expr, $empty:expr) => { node_cold_take!($mode, $el, $field) };
+    ($mode:ident, none, $field:ident, $el:expr, $meta:expr, $empty:expr) => { None };
+    ($mode:ident, meta, $field:ident, $el:expr, $meta:expr, $empty:expr) => { $meta.$field };
+    ($mode:ident, help, $field:ident, $el:expr, $meta:expr, $empty:expr) => { node_cold_help!($mode, $el) };
+    ($mode:ident, matched, $field:ident, $el:expr, $meta:expr, $empty:expr) => {{
+        let matched = node_cold_take!($mode, $el, matched);
+        matched.map(|id| (id, $el.motion))
+    }};
+    ($mode:ident, above, $field:ident, $el:expr, $meta:expr, $empty:expr) => {{
+        let mut above = node_cold_take!($mode, $el, above);
+        if $meta.mirror && let Some(a) = &mut above { crate::el::mirror_anchor(a); }
+        above
+    }};
+    ($mode:ident, help_side, $field:ident, $el:expr, $meta:expr, $empty:expr) => {
+        if $meta.mirror { node_cold_take!($mode, $el, help_side).map(crate::el::mirror_side) } else { node_cold_take!($mode, $el, help_side) }
+    };
+}
+
+node_cold_table! {
+    pub trace_name: Option<&'static str> = None, need: |c| c.trace_name.is_some(), from: copy;
+    pub trace_namespace: Option<(&'static str, &'static str)> = None, need: |_| false, from: meta;
+    pub(super) ride_bottom: Option<f32> = None, need: |c| c.ride_bottom.is_some(), from: copy;
+    pub label: Option<std::borrow::Cow<'static, str>> = None, need: |c| c.label.is_some(), from: take;
+    pub(super) live: Vec<crate::live::Bound> = Vec::new(), need: |c| !c.live.is_empty(), from: take;
+    pub(super) run_layout: Option<Rc<crate::text::RunLayout>> = None, need: |_| false, from: none;
+    pub(super) tabular_layout: Option<Rc<crate::text::TabularGlyphs>> = None, need: |_| false, from: none;
+    pub(super) live_text_seen: Option<u128> = None, need: |_| false, from: none;
+    pub(super) live_placeholder: Option<Box<LivePlaceholder>> = None, need: |_| false, from: none;
+    pub(super) looping: Option<Box<rune_motion::LoopSpec>> = None, need: |c| c.looping.is_some(), from: take;
+    pub(super) loop_times: Option<u32> = None, need: |c| c.loop_times.is_some(), from: copy;
+    pub(super) frame_motion: Option<Box<rune_motion::Anim>> = None, need: |c| c.frame_motion.is_some(), from: take;
+    pub(super) opacity_motion: Option<Box<rune_motion::Anim>> = None, need: |c| c.opacity_motion.is_some(), from: take;
+    pub(super) lead: Option<(Spring, Spring)> = None, need: |c| c.lead.is_some(), from: copy;
+    pub(super) transition: Option<Box<Transition>> = None, need: |c| c.transition.is_some(), from: take;
+    pub(super) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>> = None, need: |c| c.transition_motion.is_some(), from: take;
+    pub(super) enter_in_instant: bool = false, need: |c| c.enter_in_instant, from: copy;
+    pub(super) matched: Option<(Rc<str>, Option<Spring>)> = None, need: |c| c.matched.is_some(), from: matched;
+    pub(super) matched_motion: Option<Box<rune_motion::Anim>> = None, need: |c| c.matched_motion.is_some(), from: take;
+    pub(super) above: Option<crate::el::Anchor> = None, need: |c| c.above.is_some(), from: above;
+    pub(super) above_boundary: Option<String> = None, need: |c| c.above_boundary.is_some(), from: take;
+    pub(super) resolved_anchor: Option<(crate::Side, crate::Align)> = None, need: |_| false, from: none;
+    pub(crate) scroll: Option<ScrollSpec> = None, need: |c| c.scroll.is_some(), from: copy;
+    pub(super) scroll_axes: crate::el::ScrollAxes = crate::el::ScrollAxes::Y, need: |c| c.scroll_axes != crate::el::ScrollAxes::Y, from: copy;
+    pub(super) scroll_edges: crate::el::ScrollEdges = crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, drag_auto_scroll: None }, need: |c| c.scroll_edges != crate::el::ScrollEdges::default(), from: copy;
+    pub(super) wheel_scrolls: Option<Box<str>> = None, need: |c| c.wheel_scrolls.is_some(), from: take;
+    pub(super) sticky: Option<Box<crate::el::Sticky>> = None, need: |c| c.sticky.is_some(), from: take;
+    pub(super) growth: Option<Box<GrowthSpec>> = None, need: |c| c.growth.is_some(), from: take;
+    pub(super) glide: Option<crate::growth::FoldGlide> = None, need: |c| c.glide.is_some(), from: copy;
+    pub(crate) a11y: crate::el::A11y = crate::el::A11y::EMPTY, need: |c| c.a11y != crate::el::A11y::default(), from: take;
+    pub(super) pixel_aspect: Option<f32> = None, need: |_| false, from: meta;
+    pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>> = None, need: |_| false, from: meta;
+    pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)> = None, need: |c| c.material.is_some(), from: copy;
+    pub(crate) help: Option<NodeHelp> = None, need: |c| c.help.is_some(), from: help;
+    pub(crate) help_cut: bool = false, need: |c| c.help_cut, from: copy;
+    pub(super) help_side: Option<crate::Side> = None, need: |c| c.help_side.is_some(), from: help_side;
+    pub(super) help_delay: Option<f64> = None, need: |c| c.help_delay.is_some(), from: copy;
+    pub(super) help_anchor: Option<String> = None, need: |c| c.help_anchor.is_some(), from: take;
+    pub(super) help_open: bool = false, need: |c| c.help_open, from: copy;
+    pub(super) data: Vec<crate::el::data::ElData> = Vec::new(), need: |c| !c.data.is_empty(), from: take;
+    #[cfg(debug_assertions)] pub(super) scroll_source: Option<&'static std::panic::Location<'static>> = None, need: |c| c.scroll_source.is_some(), from: copy, cfg: debug_assertions;
 }
 
 #[derive(Clone)]
@@ -588,6 +726,61 @@ pub struct FrameStats {
     pub glyphs: usize,
     pub shaped: u32,
 }
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+
+    fn committed(el: crate::El) -> NodeCold {
+        NodeCold::from_owned(el.cold.into_owned(), NodeColdMeta::default())
+    }
+
+    #[test]
+    fn authored_tooltips_commit_their_rows_keys_and_icons() {
+        let el = crate::el()
+            .help("Toggle review")
+            .help_keys([crate::HelpKey::cmd(), crate::HelpKey::shift(), crate::HelpKey::text("R")])
+            .help_row("Send")
+            .help_keys(["Return"]);
+        let cold = committed(el);
+        let help = cold.help.as_ref().expect("committed help");
+        assert_eq!(help.rows().len(), 2);
+        assert_eq!(help.rows()[0].0, "Toggle review");
+        assert_eq!(help.rows()[0].1.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["⌘", "⇧", "R"]);
+        assert!(help.rows()[0].1[0].icon.is_some() && help.rows()[0].1[1].icon.is_some());
+        assert!(help.rows()[0].1[2].icon.is_none());
+        assert_eq!(help.rows()[1].0, "Send");
+        assert_eq!(help.rows()[1].1.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["Return"]);
+        // The words read exactly as the old separator encoding's words did.
+        let (key, row) = (crate::el::HELP_KEY, crate::el::HELP_ROW);
+        let legacy = format!("Toggle review{key}⌘{key}⇧{key}R{row}Send{key}Return");
+        assert_eq!(help.words(), crate::el::help_words(&legacy));
+        assert_eq!(help.words(), "Toggle review ⌘ ⇧ R\nSend Return");
+        assert_eq!(help.rows()[0].1.iter().filter(|k| k.icon.is_some()).count(), 2);
+    }
+
+    #[test]
+    fn a_single_row_reads_its_words_and_keycaps_a_space_apart() {
+        let cold = committed(crate::el().help("Canvas").help_keys(["Space"]));
+        let help = cold.help.as_ref().expect("committed help");
+        assert_eq!(help.words(), "Canvas Space");
+        assert_eq!(help.rows().len(), 1);
+        assert_eq!(help.rows()[0].1.len(), 1);
+    }
+
+    #[test]
+    fn a_keycap_holds_separators_as_text_not_marks() {
+        let cold = committed(crate::el().help("Save").help_keys([crate::HelpKey::text("\u{1f}"), crate::HelpKey::text("S")]));
+        let help = cold.help.as_ref().expect("committed help");
+        assert_eq!(help.rows()[0].1.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["S"]);
+    }
+
+    #[test]
+    fn a_help_without_a_text_keeps_nothing() {
+        let cold = committed(crate::el().help_keys(["Space"]));
+        assert!(cold.help.is_none());
+    }
+}
+
 #[cfg(test)]
 #[path = "width_hold_tests.rs"]
 mod width_hold_tests;

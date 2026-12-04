@@ -10,6 +10,9 @@ use crate::states::downcast;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PressFocus { Default, KeyboardOnly, OnPress }
 
+use super::rare::FocusMode;
+
+
 #[derive(Clone)]
 pub(crate) struct FocusSpec {
     pub physical: Option<crate::input::physical_input::Handler>,
@@ -208,8 +211,8 @@ impl El {
         // Recorded even on a bare element: under `Cx::web_focus` it keeps a pressable control
         // out of the Tab order.
         let focus = &mut self.cold_mut().focus;
-        focus.enabled = enabled && !focus.disabled;
-        focus.opt_out = !enabled || focus.disabled;
+        let disabled = focus.disabled;
+        focus.set_mode(if disabled { FocusMode::Disabled } else if enabled { FocusMode::Enabled } else { FocusMode::OptedOut });
         self
     }
     /// Reachable via Tab, modal initial focus, [`Tx::focus`](crate::Tx::focus) and assistive
@@ -508,8 +511,8 @@ impl El {
     pub fn on_step<S: 'static>(mut self, f: impl Fn(&mut S, i32, &mut Tx) + 'static) -> Self {
         let focus = &mut self.cold_mut().focus;
         focus.step = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
-        if !focus.opt_out && !focus.disabled {
-            focus.enabled = true;
+        if matches!(focus.mode(), FocusMode::Inherit | FocusMode::Enabled) {
+            focus.set_mode(FocusMode::Enabled);
         }
         if self.role == RoleTag::GROUP {
             self.role = RoleTag::SLIDER;

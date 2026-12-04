@@ -99,7 +99,7 @@ impl RuntimeCore {
         n.role.hash(&mut h);
         n.key.hash(&mut h);
         n.label.hash(&mut h);
-        n.help.hash(&mut h);
+        n.help.as_deref().hash(&mut h);
         n.help_cut.hash(&mut h);
         n.a11y.level.hash(&mut h);
         n.a11y.expanded.hash(&mut h);
@@ -695,11 +695,11 @@ impl RuntimeCore {
     }
 
     /// Tooltip words that can serve as node `i`'s fallback accessible name (HTML `title` /
-    /// AccName 1.2): non-blank `help_words(help)` when `help_cut` is not set.
+    /// AccName 1.2): non-blank `NodeHelp::words` when `help_cut` is not set.
     pub(crate) fn a11y_help_name(&self, i: usize) -> Option<std::borrow::Cow<'_, str>> {
         let n = &self.tree.nodes[i];
         if n.help_cut { return None; }
-        let words = crate::el::help_words(n.help.as_deref()?);
+        let words = n.help.as_ref()?.words();
         (!words.trim().is_empty()).then_some(words)
     }
 
@@ -708,7 +708,7 @@ impl RuntimeCore {
     pub(crate) fn a11y_help_description(&self, i: usize, name: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
         let n = &self.tree.nodes[i];
         if n.help_cut && !n.text_cut(self.env.scale) { return None; }
-        let words = crate::el::help_words(n.help.as_deref()?);
+        let words = n.help.as_ref()?.words();
         let trimmed = words.trim();
         if trimmed.is_empty() || name.is_some_and(|name| trimmed.starts_with(name.trim())) {
             return None;

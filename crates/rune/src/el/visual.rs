@@ -10,6 +10,7 @@ use crate::color::Color;
 use crate::el::{Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::Icon;
+use super::rare::{field_same, same_eq, same_optional_rc};
 
 /// Paint-time pixel-snapping containment mode (`El::paint_contained` / `El::paint_contained_self`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,268 +55,214 @@ impl ShapeBuilder {
     }
 }
 
-/// Rarely set visual extras shared behind `Cold<VisualCold>` so common boxes and text pay 8 bytes.
-#[doc(hidden)]
-#[derive(Clone, Debug)]
-pub struct VisualCold {
-    pub surface: Option<(crate::NativeSurface, crate::SurfaceFit)>,
+/// Its fields, their empty values and how two of these compare are one table, from
+/// which the struct, Empty::EMPTY and VisualCold::same all come.
+macro_rules! visual_cold_table {
+    ($(
+        $(#[$fmeta:meta])*
+        $vis:vis $field:ident : $ty:ty = $empty:expr, same: $same:expr $(, cfg: $cfg:meta)?
+    );* $(;)?) => {
+        /// Rarely set visual extras shared behind `Cold<VisualCold>` so common boxes and text pay 8 bytes.
+        #[doc(hidden)]
+        #[derive(Clone, Debug)]
+        pub struct VisualCold {
+            $( $(#[$fmeta])* $vis $field: $ty, )*
+        }
+
+        impl crate::cold::Empty for VisualCold {
+            const EMPTY: &'static Self = &VisualCold {
+                $( $(#[cfg($cfg)])? $field: $empty, )*
+            };
+        }
+
+        impl VisualCold {
+            /// Whether two of these are the same, field for field.
+            #[inline]
+            pub(crate) fn same(&self, other: &Self) -> bool {
+                $(
+                    $(#[cfg($cfg)])?
+                    {
+                        if !field_same(&self.$field, &other.$field, $same) { return false; }
+                    }
+                )*
+                true
+            }
+        }
+    };
+}
+
+visual_cold_table! {
+    pub surface: Option<(crate::NativeSurface, crate::SurfaceFit)> = None, same: same_surface;
     /// Where a surface or `pixels_fit` image sits in the rect (`El::surface_anchor`, `El::surface_unscaled`).
-    pub(crate) surface_place: crate::native_surface::place::SurfacePlace,
+    pub(crate) surface_place: crate::native_surface::place::SurfacePlace = crate::native_surface::place::SurfacePlace::CENTRED, same: same_eq;
     /// Bottom colour of a vertical border gradient whose top is `border` (`El::border_gradient`).
-    pub border_bottom: Option<Color>,
+    pub border_bottom: Option<Color> = None, same: same_eq;
     /// Per-side border widths `[top, right, bottom, left]` in points (`El::border_sides`).
-    pub(crate) border_sides: Option<[f32; 4]>,
+    pub(crate) border_sides: Option<[f32; 4]> = None, same: same_eq;
     /// The border takes room in layout, snapped to device pixels (`El::border_layout`).
-    pub(crate) border_layout: bool,
+    pub(crate) border_layout: bool = false, same: same_eq;
     /// Dash and gap lengths of a dashed border, in points (`El::border_dash`).
-    pub border_dash: Option<[f32; 2]>,
+    pub border_dash: Option<[f32; 2]> = None, same: same_eq;
     /// Points into the dash pattern where it starts (`El::border_dash_phase`).
-    pub border_dash_phase: f32,
-    pub shadows: Vec<Shadow>,
-    pub blur_motion: Option<Box<Anim>>,
+    pub border_dash_phase: f32 = 0.0, same: same_eq;
+    pub shadows: Vec<Shadow> = Vec::new(), same: same_eq;
+    pub blur_motion: Option<Box<Anim>> = None, same: same_eq;
     /// Soft clip of children to this rect: fade widths left, top, right, bottom. A negative
     /// width ramps linearly (`El::clip_fade_linear`).
-    pub clip: Option<[f32; 4]>,
+    pub clip: Option<[f32; 4]> = None, same: same_eq;
     /// Rounded clip of this element and its subtree, applied after subtree filters.
-    pub clip_radius: Option<f32>,
+    pub clip_radius: Option<f32> = None, same: same_eq;
     /// Per-corner clip radii override (`[tl, tr, br, bl]`, in points).
-    pub(crate) clip_corners: Option<[f32; 4]>,
+    pub(crate) clip_corners: Option<[f32; 4]> = None, same: same_eq;
     /// Round holes through this element and its subtree (`El::cutout_circle`,
     /// `El::cutout_circles`): centre x and y from the element's top-left, and the radii clear
     /// within and whole from, in points.
-    pub(crate) cutouts: Vec<[f32; 4]>,
-    pub icon: Option<(&'static Icon, Color)>,
+    pub(crate) cutouts: Vec<[f32; 4]> = Vec::new(), same: same_eq;
+    pub icon: Option<(&'static Icon, Color)> = None, same: same_icon;
     /// The icon's colour came from `El::color`; without it the icon takes the window's
     /// foreground (`Cx::foreground`) when the view sets one.
-    pub(crate) icon_inked: bool,
+    pub(crate) icon_inked: bool = false, same: same_eq;
     /// A colour icon draws as its silhouette in the icon's colour (`El::icon_one_color`).
-    pub(crate) icon_one_color: bool,
+    pub(crate) icon_one_color: bool = false, same: same_eq;
     /// Per-element SVG `stroke-width` multiplier (`El::icon_stroke_scale`); default `1.0`.
-    pub(crate) icon_stroke_scale: f32,
+    pub(crate) icon_stroke_scale: f32 = 1.0, same: same_eq;
     /// Per-element animated SVG icon sampling rate (`El::icon_anim_fps`); default `30.0` Hz.
-    pub(crate) icon_anim_rate: crate::AnimRate,
+    pub(crate) icon_anim_rate: crate::AnimRate = crate::AnimRate::ICON_DEFAULT, same: same_eq;
     /// Per-element animated SVG icon playback control (`El::icon_playback`); default `AUTO`.
-    pub(crate) icon_playback: crate::AnimPlayback,
+    pub(crate) icon_playback: crate::AnimPlayback = crate::AnimPlayback::AUTO, same: same_eq;
     /// Vertical linear gradient (top, bottom) painted over the fill, under hover/press overlays.
-    pub gradient: Option<Box<[Color; 2]>>,
+    pub gradient: Option<Box<[Color; 2]>> = None, same: same_eq;
     /// Radial or angled linear gradient painted over the fill, under hover/press overlays.
-    pub(crate) radial: Option<Box<RadialGradient>>,
-    pub outline: Option<Outline>,
+    pub(crate) radial: Option<Box<RadialGradient>> = None, same: same_eq;
+    pub outline: Option<Outline> = None, same: same_eq;
     /// Vector strokes and fills in the element's own points, over the fill.
-    pub shape: Option<Rc<Shape>>,
+    pub shape: Option<Rc<Shape>> = None, same: same_optional_rc;
     /// Paint-time shape builder (`El::shape_with`, `canvas_with`), evaluated with laid-out size
     /// and device scale.
-    pub(crate) shape_builder: Option<Rc<ShapeBuilder>>,
+    pub(crate) shape_builder: Option<Rc<ShapeBuilder>> = None, same: same_optional_rc;
     /// A terminal's cell grid (`grid`), painted over the fill.
-    pub(crate) grid: Option<Rc<crate::el::grid::Grid>>,
+    pub(crate) grid: Option<Rc<crate::el::grid::Grid>> = None, same: same_grid;
     /// An RGBA image scaled into the element's rect, over the fill and shape.
-    pub pixels: Option<crate::pixels::Pixels>,
+    pub pixels: Option<crate::pixels::Pixels> = None, same: same_pixels;
     /// How `pixels` keeps its aspect ratio; `None` stretches it to the rect.
-    pub pixels_fit: Option<crate::SurfaceFit>,
+    pub pixels_fit: Option<crate::SurfaceFit> = None, same: same_eq;
     /// Placed rect `[x, y, w, h]` in element-local points and wrap mode (`El::pixels_wrap`,
     /// `El::pixels_tile`); `None` uses `El::pixels` or `El::pixels_fit`.
-    pub(crate) pixels_wrap: Option<([f32; 4], crate::PixelsWrap)>,
+    pub(crate) pixels_wrap: Option<([f32; 4], crate::PixelsWrap)> = None, same: same_eq;
     /// Colour whose RGB and alpha tint `pixels`'s alpha mask (`El::pixels_tint`); `None` draws
     /// the image's own colours.
-    pub(crate) pixels_tint: Option<Color>,
+    pub(crate) pixels_tint: Option<Color> = None, same: same_eq;
     /// Display-only web `<img>` URL and fit (`El::web_image`, `El::web_image_fit`).
-    pub(crate) web_image: Option<Rc<crate::web_image::WebImage>>,
+    pub(crate) web_image: Option<Rc<crate::web_image::WebImage>> = None, same: same_optional_rc;
     /// Sampling filter for `pixels`, `native_surface`, and `web_image` (`El::image_filter`); `Linear` by default.
-    pub(crate) image_filter: crate::ImageFilter,
+    pub(crate) image_filter: crate::ImageFilter = crate::ImageFilter::Linear, same: same_eq;
     /// Opt-in image context menu (`El::image_menu`).
-    pub(crate) image_menu: Option<Rc<crate::ImageMenu>>,
+    pub(crate) image_menu: Option<Rc<crate::ImageMenu>> = None, same: same_optional_rc;
     /// An effect slot (`El::effect`).
-    pub(crate) effect: Option<crate::el::effect::EffectSlot>,
+    pub(crate) effect: Option<crate::el::effect::EffectSlot> = None, same: same_eq;
     /// A custom per-element WGSL fragment shader (`El::shader`).
-    pub(crate) shader: Option<Rc<crate::el::ElementShader>>,
+    pub(crate) shader: Option<Rc<crate::el::ElementShader>> = None, same: same_shader;
     /// Backdrop blur standard deviation in points (`El::backdrop_blur`); 0 is off.
-    pub(crate) backdrop_blur: f32,
+    pub(crate) backdrop_blur: f32 = 0.0, same: same_eq;
     /// The hover track's enter and exit curves (default: snappy spring both ways).
-    pub hover_motion: Option<Rc<(Anim, Anim)>>,
+    pub hover_motion: Option<Rc<(Anim, Anim)>> = None, same: same_optional_rc;
     /// True when `hover_motion` came from a theme/token default (`El::token_hover_motion`), so
     /// an enclosing `El::hover_motion_within` overrides it.
-    pub(crate) hover_motion_default: bool,
+    pub(crate) hover_motion_default: bool = false, same: same_eq;
     /// Hover curves for this element and the hover tracks below it without their own.
-    pub(crate) hover_within: Option<Rc<(Anim, Anim)>>,
+    pub(crate) hover_within: Option<Rc<(Anim, Anim)>> = None, same: same_optional_rc;
     /// The press tracks' down and up curves (default: instant down, snappy/pop up).
-    pub(crate) press_motion: Option<Rc<(Anim, Anim)>>,
+    pub(crate) press_motion: Option<Rc<(Anim, Anim)>> = None, same: same_motion_pair;
     /// Opacity factor (rest, hovered) following the nearest ancestor group's hover.
-    pub group_opacity: Option<[f32; 2]>,
+    pub group_opacity: Option<[f32; 2]> = None, same: same_eq;
     /// Text or icon colour while the nearest ancestor group is hovered.
-    pub group_color: Option<Color>,
+    pub group_color: Option<Color> = None, same: same_eq;
     /// `El::hover_alone`: while the pointer is on this element, the hover tracks of the
     /// elements it sits inside stay off.
-    pub hover_alone: bool,
+    pub hover_alone: bool = false, same: same_eq;
     /// `El::hover_group_shared`: the key of the elements whose hover this group shares.
-    pub(crate) hover_share: Option<Rc<str>>,
+    pub(crate) hover_share: Option<Rc<str>> = None, same: same_eq;
     /// `El::hover_group_pointer`: only the pointer lights this group, not keyboard focus in it.
-    pub(crate) hover_pointer_only: bool,
+    pub(crate) hover_pointer_only: bool = false, same: same_eq;
     /// `El::group_focus_within`: the key of the ancestor whose keyboard focus shows this
     /// element's group styles as its group's hover does.
-    pub(crate) group_focus: Option<Rc<str>>,
+    pub(crate) group_focus: Option<Rc<str>> = None, same: same_eq;
     /// `El::group_motion`: this element's own enter and exit curves for its group styles.
-    pub(crate) group_motion: Option<Rc<(Anim, Anim)>>,
+    pub(crate) group_motion: Option<Rc<(Anim, Anim)>> = None, same: same_motion_pair;
     /// `El::icon_rotation`: the icon's turn in radians, clockwise.
-    pub(crate) icon_turn: f32,
+    pub(crate) icon_turn: f32 = 0.0, same: same_eq;
     /// Optional app-supplied key mixed into the cached subtree's signature (`El::cache_key`).
-    pub(crate) cache_key: Option<u64>,
-    pub(crate) offset_motion: Option<Box<Anim>>,
+    pub(crate) cache_key: Option<u64> = None, same: same_eq;
+    pub(crate) offset_motion: Option<Box<Anim>> = None, same: same_eq;
     /// The curve `El::scale` changes on.
-    pub(crate) scale_motion: Option<Box<Anim>>,
+    pub(crate) scale_motion: Option<Box<Anim>> = None, same: same_eq;
     /// `El::origin`: the unit point scale and rotation pivot about; `None` is the centre.
-    pub(crate) origin: Option<[f32; 2]>,
+    pub(crate) origin: Option<[f32; 2]> = None, same: same_eq;
     /// The curve `El::rotate` changes on.
-    pub(crate) rotate_motion: Option<Box<Anim>>,
+    pub(crate) rotate_motion: Option<Box<Anim>> = None, same: same_eq;
     /// `El::child_exit`: how children removed in a commit leave, in place of their own.
-    pub(crate) child_exit: Option<Box<Transition>>,
+    pub(crate) child_exit: Option<Box<Transition>> = None, same: same_eq;
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
-    pub(crate) enter_delay: f32,
+    pub(crate) enter_delay: f32 = 0.0, same: same_eq;
     /// `El::motion_intent`: authored motion traits inherited by this subtree.
-    pub(crate) motion_intent: crate::el::motion::MotionIntent,
+    pub(crate) motion_intent: crate::el::motion::MotionIntent = crate::el::motion::MotionIntent::NONE, same: same_eq;
     /// `El::motion(Spring::NONE)` written on this element itself, not inherited or from a
     /// token: what that spring governs here lands at once by design.
-    pub(crate) instant_motion: bool,
+    pub(crate) instant_motion: bool = false, same: same_eq;
     /// A scroll area's wrapper (`El::wrap_scroll_area`): rectangular clips and fades set on it
     /// go to its first child, the viewport, so what it draws beside that stays whole.
-    pub(crate) clip_to_content: bool,
+    pub(crate) clip_to_content: bool = false, same: same_eq;
     /// `El::matched_crop`: a matched flight keeps the content at its own size, cropped.
-    pub(crate) flight_crop: bool,
+    pub(crate) flight_crop: bool = false, same: same_eq;
     /// `El::matched_in_place`: a matched flight stays in its destination's paint order and layers.
-    pub(crate) flight_in_place: bool,
+    pub(crate) flight_in_place: bool = false, same: same_eq;
     /// `El::hold_landing_width`: an animated width change lands its contents and slides them.
-    pub(crate) hold_landing: bool,
-    pub(crate) row_face: Option<&'static str>,
+    pub(crate) hold_landing: bool = false, same: same_eq;
+    pub(crate) row_face: Option<&'static str> = None, same: same_eq;
     /// `El::press_color`: its text and icons' colour while a press on it is held.
-    pub(crate) press_color: Option<Color>,
+    pub(crate) press_color: Option<Color> = None, same: same_eq;
     /// `El::hover_fill`: replacement fill colour while hovered.
-    pub(crate) hover_fill: Option<Color>,
+    pub(crate) hover_fill: Option<Color> = None, same: same_eq;
     /// `El::press_fill`: replacement fill colour while pressed.
-    pub(crate) press_fill: Option<Color>,
+    pub(crate) press_fill: Option<Color> = None, same: same_eq;
     /// `El::hover_border`: replacement border colour while hovered.
-    pub(crate) hover_border: Option<Color>,
+    pub(crate) hover_border: Option<Color> = None, same: same_eq;
     /// `El::press_border`: replacement border colour while pressed.
-    pub(crate) press_border: Option<Color>,
+    pub(crate) press_border: Option<Color> = None, same: same_eq;
     /// `El::brightness`: sRGB brightness multiplier for this element and its subtree (default `1.0`).
-    pub(crate) brightness: f32,
+    pub(crate) brightness: f32 = 1.0, same: same_eq;
     /// `El::hover_brightness`: target brightness multiplier while hovered.
-    pub(crate) hover_brightness: Option<f32>,
+    pub(crate) hover_brightness: Option<f32> = None, same: same_eq;
     /// `El::press_brightness`: target brightness multiplier while pressed.
-    pub(crate) press_brightness: Option<f32>,
+    pub(crate) press_brightness: Option<f32> = None, same: same_eq;
     /// `El::brightness_motion`: curve override for `El::brightness` changes.
-    pub(crate) brightness_motion: Option<Box<Anim>>,
+    pub(crate) brightness_motion: Option<Box<Anim>> = None, same: same_eq;
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
-    pub(crate) paint_contain: Option<PaintContain>,
+    pub(crate) paint_contain: Option<PaintContain> = None, same: same_eq;
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
-    pub(crate) motion_snaps: bool,
+    pub(crate) motion_snaps: bool = false, same: same_eq;
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
-    pub(crate) hairline: bool,
+    pub(crate) hairline: bool = false, same: same_eq;
     /// `El::growth_card`: clamps a bordered card's painted bottom to its enclosing streaming row's
     /// presented bottom (`[inset_bottom_pt, min_h_pt]`) so its rounded bottom border stays intact
     /// while interior rows/lines grow smoothly inside it.
-    pub(crate) growth_card: Option<[f32; 2]>,
+    pub(crate) growth_card: Option<[f32; 2]> = None, same: same_eq;
     /// `El::offset`: a visual shift in points.
-    pub(crate) offset: [f32; 2],
+    pub(crate) offset: [f32; 2] = [0.0; 2], same: same_eq;
     /// Static alpha of this element's own paint; never inherited or isolated.
-    pub paint_alpha: f32,
+    pub paint_alpha: f32 = 1.0, same: same_eq;
     /// `El::layer_opacity`: static alpha its whole subtree composites at, as one layer.
-    pub(crate) layer_opacity: f32,
-    pub blur: f32,
+    pub(crate) layer_opacity: f32 = 1.0, same: same_eq;
+    pub blur: f32 = 0.0, same: same_eq;
     /// `El::rotate`, in radians clockwise.
-    pub(crate) rotate: f32,
+    pub(crate) rotate: f32 = 0.0, same: same_eq;
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
-    pub mark: u32,
+    pub mark: u32 = 0, same: same_eq;
     /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
-    pub(crate) mirror_rtl: bool,
+    pub(crate) mirror_rtl: bool = false, same: same_eq;
     /// `El::paint_order`: where it paints among its siblings; 0 is tree order.
-    pub(crate) paint_order: i16,
-}
-
-impl Empty for VisualCold {
-    const EMPTY: &'static Self = &VisualCold {
-        surface: None,
-        surface_place: crate::native_surface::place::SurfacePlace::CENTRED,
-        border_bottom: None,
-        border_sides: None,
-        border_layout: false,
-        border_dash: None,
-        border_dash_phase: 0.0,
-        shadows: Vec::new(),
-        blur_motion: None,
-        clip: None,
-        clip_radius: None,
-        clip_corners: None,
-        cutouts: Vec::new(),
-        icon: None,
-        icon_inked: false,
-        icon_one_color: false,
-        icon_stroke_scale: 1.0,
-        icon_anim_rate: crate::AnimRate::ICON_DEFAULT,
-        icon_playback: crate::AnimPlayback::AUTO,
-        gradient: None,
-        radial: None,
-        outline: None,
-        shape: None,
-        shape_builder: None,
-        grid: None,
-        pixels: None,
-        pixels_fit: None,
-        pixels_wrap: None,
-        pixels_tint: None,
-        web_image: None,
-        image_filter: crate::ImageFilter::Linear,
-        image_menu: None,
-        effect: None,
-        shader: None,
-        backdrop_blur: 0.0,
-        hover_motion: None,
-        hover_motion_default: false,
-        hover_within: None,
-        press_motion: None,
-        group_opacity: None,
-        group_color: None,
-        hover_alone: false,
-        hover_share: None,
-        hover_pointer_only: false,
-        group_focus: None,
-        group_motion: None,
-        icon_turn: 0.0,
-        cache_key: None,
-        offset_motion: None,
-        scale_motion: None,
-        origin: None,
-        rotate_motion: None,
-        child_exit: None,
-        enter_delay: 0.0,
-        motion_intent: crate::el::motion::MotionIntent::NONE,
-        instant_motion: false,
-        clip_to_content: false,
-        flight_crop: false,
-        flight_in_place: false,
-        hold_landing: false,
-        row_face: None,
-        press_color: None,
-        hover_fill: None,
-        press_fill: None,
-        hover_border: None,
-        press_border: None,
-        brightness: 1.0,
-        hover_brightness: None,
-        press_brightness: None,
-        brightness_motion: None,
-        paint_contain: None,
-        motion_snaps: false,
-        hairline: false,
-        growth_card: None,
-        offset: [0.0; 2],
-        paint_alpha: 1.0,
-        layer_opacity: 1.0,
-        blur: 0.0,
-        rotate: 0.0,
-        mark: 0,
-        mirror_rtl: false,
-        paint_order: 0,
-    };
+    pub(crate) paint_order: i16 = 0, same: same_eq;
 }
 
 /// Border, hover and press colours and per-corner radii: interactive boxes set them, most
@@ -525,5 +472,53 @@ impl Visual {
     pub(crate) fn tracks_press(&self) -> bool {
         self.press().a > 0.0
             || self.cold.get().is_some_and(|c| c.press_color.is_some() || c.press_fill.is_some() || c.press_border.is_some() || c.press_brightness.is_some())
+    }
+}
+
+fn same_surface(
+    a: &Option<(crate::NativeSurface, crate::SurfaceFit)>,
+    b: &Option<(crate::NativeSurface, crate::SurfaceFit)>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some((sa, fa)), Some((sb, fb))) => sa.key() == sb.key() && fa == fb,
+        _ => false,
+    }
+}
+
+fn same_icon(a: &Option<(&'static Icon, Color)>, b: &Option<(&'static Icon, Color)>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some((ia, ca)), Some((ib, cb))) => std::ptr::eq(*ia, *ib) && ca == cb,
+        _ => false,
+    }
+}
+
+fn same_grid(a: &Option<Rc<crate::el::grid::Grid>>, b: &Option<Rc<crate::el::grid::Grid>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        // A grid built again from the same rows is the same grid.
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y) || (x.cols == y.cols && x.cell == y.cell && x.caret == y.caret && x.rows.len() == y.rows.len() && x.rows.iter().zip(&y.rows).all(|(p, q)| Rc::ptr_eq(p, q))),
+        _ => false,
+    }
+}
+
+fn same_pixels(a: &Option<crate::pixels::Pixels>, b: &Option<crate::pixels::Pixels>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(pa), Some(pb)) => std::sync::Arc::ptr_eq(&pa.source, &pb.source),
+        _ => false,
+    }
+}
+
+fn same_shader(a: &Option<Rc<crate::el::ElementShader>>, b: &Option<Rc<crate::el::ElementShader>>) -> bool {
+    same_optional_rc(a, b) || a == b
+}
+
+fn same_motion_pair(a: &Option<Rc<(Anim, Anim)>>, b: &Option<Rc<(Anim, Anim)>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+        _ => false,
     }
 }

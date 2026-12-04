@@ -59,6 +59,19 @@ pub(super) struct NodePaint<'a> {
     pub(super) glyph_count: &'a mut usize,
 }
 
+/// Where a box's rest fill comes from before hover and press tracks replace it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FillSource {
+    /// A native system material view draws the fill; the box itself paints nothing.
+    Native,
+    /// A Wayland blur region shows through the element's own translucent tint.
+    Wayland,
+    /// Windows 11 Acrylic shows through the element's own tint.
+    Acrylic,
+    /// The element's own fill, or a system material's colour fallback.
+    Fallback,
+}
+
 impl RuntimeCore {
     /// Whether a `system_material` element's own box (ignoring outer box-shadow bleed) reaches
     /// into its effective clip and viewport. Inside `El::cache()`, only clips inside the cache
@@ -167,62 +180,67 @@ impl RuntimeCore {
             .flatten();
         #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
         let windows_candidate: Option<(crate::system_material::MaterialDraw, f32)> = None;
-        let (resolved_fill, fill_replace_w) = if native_material.is_some() {
-            (Color::TRANSPARENT, 0.0)
-        } else if let Some((radius, hole_r, material_opacity)) = wayland_candidate {
-            let rest_fill = self.color(n.id, P_FILL, n.vis.fill);
-            let (resolved, w_rep) = paint_tracks::replace_color(
-                rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
+        // Where this box's rest fill comes from before hover and press replace it, one per way a
+        // system material can paint it, resolved once so the fill has a single replacement call.
+        let fill_source = if native_material.is_some() {
+            FillSource::Native
+        } else if wayland_candidate.is_some() {
+            FillSource::Wayland
+        } else if windows_candidate.is_some() {
+            FillSource::Acrylic
+        } else {
+            FillSource::Fallback
+        };
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        if let (FillSource::Fallback, Some((draw, _))) = (fill_source, material_draw) {
+            // Even before Windows Acrylic activates (Frame 1 or while effects are off), record
+            // non-opaque material elements so opaque-only windows stay Idle with zero DWM/WinRT
+            // calls while non-opaque materials can activate on Frame 1 or when effects return.
+            let authored = self.color(n.id, P_FILL, n.vis.fill);
+            let (authored_resolved, _) = paint_tracks::replace_color(
+                authored, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
             );
-            if resolved.a * o < 1.0 {
-                // Translucent tint or missing fill: punch the outer-shadow interior hole and
-                // add to Wayland's blur region while opacity stays at or above the threshold.
-                wayland_blur_hole = Some(hole_r);
-                if material_opacity >= crate::system_material::WAYLAND_BLUR_MIN_OPACITY {
-                    self.paint.wayland_material_blurs.push(
-                        crate::system_material::WaylandMaterialBlur {
-                            rect: [r[0], r[1], w, h], radius, clip, opacity: material_opacity,
-                        },
-                    );
-                }
-            }
-            (resolved, w_rep)
-        } else if let Some((draw, hole_r)) = windows_candidate {
-            #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
-            let _ = draw;
-            let rest_fill = self.color(n.id, P_FILL, n.vis.fill);
-            let (resolved, w_rep) = paint_tracks::replace_color(
-                rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
-            );
-            if resolved.a * o < 1.0 {
-                // Wayland-aligned fill rules for Windows 11 Acrylic: opaque fills stay opaque and
-                // unblurred; translucent fills tint above Acrylic; empty fills paint transparent so
-                // the Acrylic brush supplies the theme-aware tint.
-                windows_blur_hole = Some(hole_r);
-                #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+            if authored_resolved.a * o < 1.0 {
                 self.paint.windows_material_draws.push(draw);
             }
-            (resolved, w_rep)
-        } else {
-            #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-            if let Some((draw, _)) = material_draw {
-                // Even before Windows Acrylic activates (Frame 1 or while effects are off), record
-                // non-opaque material elements so opaque-only windows stay Idle with zero DWM/WinRT
-                // calls while non-opaque materials can activate on Frame 1 or when effects return.
-                let authored = self.color(n.id, P_FILL, n.vis.fill);
-                let (authored_resolved, _) = paint_tracks::replace_color(
-                    authored, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
-                );
-                if authored_resolved.a * o < 1.0 {
-                    self.paint.windows_material_draws.push(draw);
-                }
-            }
-            let rest_fill = match n.material {
+        }
+        let rest_fill = match fill_source {
+            FillSource::Native => Color::TRANSPARENT,
+            FillSource::Wayland | FillSource::Acrylic => self.color(n.id, P_FILL, n.vis.fill),
+            FillSource::Fallback => match n.material {
                 Some(_) => self.color(n.id, P_FILL, crate::system_material::fallback_fill(n.vis.fill, self.env.system_dark)),
                 None => self.color(n.id, P_FILL, n.vis.fill),
-            };
+            },
+        };
+        let (resolved_fill, fill_replace_w) = if matches!(fill_source, FillSource::Native) {
+            (Color::TRANSPARENT, 0.0)
+        } else {
             paint_tracks::replace_color(rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v)
         };
+        if let Some((radius, hole_r, material_opacity)) = wayland_candidate
+            && resolved_fill.a * o < 1.0
+        {
+            // Translucent tint or missing fill: punch the outer-shadow interior hole and
+            // add to Wayland's blur region while opacity stays at or above the threshold.
+            wayland_blur_hole = Some(hole_r);
+            if material_opacity >= crate::system_material::WAYLAND_BLUR_MIN_OPACITY {
+                self.paint.wayland_material_blurs.push(
+                    crate::system_material::WaylandMaterialBlur {
+                        rect: [r[0], r[1], w, h], radius, clip, opacity: material_opacity,
+                    },
+                );
+            }
+        }
+        if let Some((_draw, hole_r)) = windows_candidate
+            && resolved_fill.a * o < 1.0
+        {
+            // Wayland-aligned fill rules for Windows 11 Acrylic: opaque fills stay opaque and
+            // unblurred; translucent fills tint above Acrylic; empty fills paint transparent so
+            // the Acrylic brush supplies the theme-aware tint.
+            windows_blur_hole = Some(hole_r);
+            #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+            self.paint.windows_material_draws.push(_draw);
+        }
         let casts = !n.vis.shadows.is_empty() && native_material.is_none() && wayland_blur_hole.is_none() && windows_blur_hole.is_none() && blur_hole.is_none() && n.material.is_none();
         let fill_a = if casts { resolved_fill.a } else { 0.0 };
         let solid = casts && fill_a >= 1.0;

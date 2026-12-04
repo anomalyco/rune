@@ -119,31 +119,11 @@ fn prepare_text(
             t.conceal();
         }
     }
-    if let Some(t) = text && t.cold.live.is_some() {
-        let incompatible = input.is_some()
-            || t.redacted
-            || !t.spans.is_empty()
-            || t.reveal >= 0.0
-            || t.cold.advance_in.is_some()
-            || !t.cold.links.is_empty()
-            || !t.cold.pills.is_empty()
-            || !t.cold.isolates.is_empty()
-            || !t.cold.rings.is_empty()
-            || !t.cold.strikes.is_empty()
-            || !t.cold.overlines.is_empty()
-            || !t.cold.span_boxes.is_empty()
-            || !t.cold.no_wrap_ranges.is_empty()
-            || !t.cold.span_styles.is_empty()
-            || !t.cold.highlights.is_empty()
-            || !t.cold.line_fills.is_empty()
-            || !t.cold.blocks.is_empty()
-            || !t.cold.soft_breaks.is_empty()
-            || !t.cold.uncopied.is_empty()
-            || t.cold.trailing_last_line.is_some()
-            || !t.cold.line_widgets.is_empty();
-        if incompatible {
-            t.cold.live = None;
-        }
+    if let Some(t) = text
+        && t.cold.live.is_some()
+        && (input.is_some() || t.redacted || !t.spans.is_empty() || t.reveal >= 0.0 || !t.cold.supports_live())
+    {
+        t.cold.live = None;
     }
     if let Some(pt) = text.as_deref().and_then(TextSpec::positioned) {
         let secure_measure = text.as_ref().is_some_and(|t| t.redacted);
@@ -170,16 +150,14 @@ fn prepare_text(
     {
         t.key_shape(scale);
     }
+    // The shape key already carries the text's decorations; the layout hash adds its indents,
+    // measured run and trailing slot, all from the one table `TextCold` keeps.
     let measure = text.as_ref().map(|t| t.shape.map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
         ^ ((t.max_lines as u64) << 2)
         ^ (u64::from(input.is_some_and(|i| i.edit.is_revealed()) || t.cold.secure_revealed) << 3)
         ^ (u64::from(t.wrap_anywhere) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
         ^ ((t.elide as u64) << 7)
-        ^ if t.cold.text_indent == 0.0 { 0 } else { u64::from(t.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) }
-        ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
-        ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
-        ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets));
+        ^ t.cold.get().map_or(0, |c| c.layout_hash()));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
     let secure_measure = text.as_ref().is_some_and(|t| t.redacted);
     let measure = if secure_measure { Some(0) } else { measure };
@@ -246,86 +224,37 @@ fn inherit_hover_within_slow(
     })
 }
 
+/// The commit's cold metadata in the form a node packs from.
 #[inline(always)]
-fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
-    let base = meta.trace_namespace.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some()
-        || c.label.is_some() || c.help.is_some() || c.transition.is_some()
-        || !c.live.is_empty() || c.scroll.is_some() || c.matched.is_some()
-        || c.wheel_scrolls.is_some()
-        || c.above.is_some() || c.above_boundary.is_some() || c.growth.is_some() || c.sticky.is_some()
-        || c.trace_name.is_some() || c.ride_bottom.is_some() || c.looping.is_some() || c.loop_times.is_some() || c.frame_motion.is_some() || c.opacity_motion.is_some()
-        || c.transition_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
-        || c.lead.is_some() || c.glide.is_some() || c.material.is_some()
-        || c.help_cut || c.help_side.is_some() || c.help_delay.is_some() || c.help_anchor.is_some() || c.help_open || !c.data.is_empty()
-        || c.scroll_axes != crate::el::ScrollAxes::Y
-        || c.scroll_edges != crate::el::ScrollEdges::default()
-        || c.a11y != crate::el::A11y::default();
-    #[cfg(debug_assertions)]
-    let base = base || c.scroll_source.is_some();
-    base
-}
-
-#[inline(always)]
-fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
-    NodeCold {
-        trace_name: None, trace_namespace: meta.trace_namespace, ride_bottom: None, label: None, live: Vec::new(),
-        run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None, looping: None, loop_times: None, frame_motion: None, opacity_motion: None, lead: None,
-        transition: None, transition_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
-        scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, sticky: None, growth: None, glide: None,
-        a11y: crate::el::A11y::EMPTY, pixel_aspect: meta.pixel_aspect, aspect_fit: meta.aspect_fit,
-        material: None, help: None, help_icons: Vec::new(), help_cut: false, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
-        #[cfg(debug_assertions)]
-        scroll_source: None,
+fn node_meta(meta: ColdMeta) -> crate::runtime::types::NodeColdMeta {
+    crate::runtime::types::NodeColdMeta {
+        trace_namespace: meta.trace_namespace,
+        mirror: meta.mirror,
+        pixel_aspect: meta.pixel_aspect,
+        aspect_fit: meta.aspect_fit,
     }
 }
 
-macro_rules! take_field {
-    (move, $e:expr) => { $e };
-    (clone, $e:expr) => { $e.clone() };
-}
-
-macro_rules! node_cold_from {
-    ($mode:ident, $c:ident, $m:ident) => {{
-        let mut above = take_field!($mode, $c.above);
-        if $m.mirror && let Some(a) = &mut above { crate::el::mirror_anchor(a); }
-        let matched = take_field!($mode, $c.matched).map(|id| (id, $c.motion));
-        let help_side = if $m.mirror { $c.help_side.map(crate::el::mirror_side) } else { $c.help_side };
-        NodeCold {
-            trace_name: $c.trace_name, trace_namespace: $m.trace_namespace,
-            ride_bottom: $c.ride_bottom,
-            label: take_field!($mode, $c.label), live: take_field!($mode, $c.live),
-            run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None,
-            looping: take_field!($mode, $c.looping), loop_times: $c.loop_times, frame_motion: take_field!($mode, $c.frame_motion),
-            opacity_motion: take_field!($mode, $c.opacity_motion), lead: $c.lead,
-            transition: take_field!($mode, $c.transition), transition_motion: take_field!($mode, $c.transition_motion),
-            enter_in_instant: $c.enter_in_instant,
-            matched, matched_motion: take_field!($mode, $c.matched_motion), above, above_boundary: take_field!($mode, $c.above_boundary), resolved_anchor: None,
-            scroll: $c.scroll, scroll_axes: $c.scroll_axes, scroll_edges: $c.scroll_edges,
-            wheel_scrolls: take_field!($mode, $c.wheel_scrolls),
-            sticky: take_field!($mode, $c.sticky), growth: take_field!($mode, $c.growth),
-            glide: $c.glide, a11y: take_field!($mode, $c.a11y),
-            pixel_aspect: $m.pixel_aspect, aspect_fit: $m.aspect_fit, material: $c.material,
-            help: take_field!($mode, $c.help), help_icons: take_field!($mode, $c.help_icons), help_cut: $c.help_cut, help_side, help_delay: $c.help_delay, help_anchor: take_field!($mode, $c.help_anchor), help_open: $c.help_open,
-            data: take_field!($mode, $c.data),
-            #[cfg(debug_assertions)]
-            scroll_source: $c.scroll_source,
-        }
-    }};
+/// Whether a node keeps any cold state for `c` at all: its element's extras, or the metadata.
+#[inline(always)]
+fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
+    let meta = meta.trace_namespace.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some();
+    NodeCold::needs(c, meta)
 }
 
 #[inline(never)]
 fn pack_cold_owned(cold: crate::cold::Cold<crate::el::ElCold>, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
-    let Some(c_ref) = cold.get() else { return crate::cold::Cold::from_owned(node_cold_meta_only(meta)); };
+    let Some(c_ref) = cold.get() else { return crate::cold::Cold::from_owned(NodeCold::meta_only(node_meta(meta))); };
     if !needs_node_cold(c_ref, &meta) { return crate::cold::Cold::default(); }
     let c = cold.into_owned();
-    crate::cold::Cold::from_owned(node_cold_from!(move, c, meta))
+    crate::cold::Cold::from_owned(NodeCold::from_owned(c, node_meta(meta)))
 }
 
 #[inline(never)]
 fn pack_cold_ref(c: Option<&crate::el::ElCold>, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
-    let Some(c) = c else { return crate::cold::Cold::from_owned(node_cold_meta_only(meta)); };
+    let Some(c) = c else { return crate::cold::Cold::from_owned(NodeCold::meta_only(node_meta(meta))); };
     if !needs_node_cold(c, &meta) { return crate::cold::Cold::default(); }
-    crate::cold::Cold::from_owned(node_cold_from!(clone, c, meta))
+    crate::cold::Cold::from_owned(NodeCold::from_ref(c, node_meta(meta)))
 }
 
 pub(in crate::runtime) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
@@ -485,10 +414,8 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     let virtual_list = el_r.cold.virtual_estimate.is_some();
     let virtual_items = el_r.cold.virtual_items.is_some();
     let mut focus = el_r.cold.focus.clone();
-    if (focus.disabled || focus.opt_out) && (focus.enabled || !focus.opt_out) {
-        let f = &mut *focus;
-        f.enabled = false;
-        f.opt_out = true;
+    if focus.get().is_some_and(crate::el::FocusSpec::contradictory) {
+        focus.normalize();
     }
     let on_path = el_r.cold.get().and_then(|c| c.on_path.clone());
     let child_count = if on_path.is_some() {
@@ -547,7 +474,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         && t.nodes[me].input.is_none()
         && (t.nodes[me].selection_group || t.nodes[me].text.as_ref().is_some_and(|t| t.selectable && !t.redacted))
     {
-        t.nodes[me].focus.enabled = true;
+        t.nodes[me].focus.enable_if_allowed();
     }
     let child_in_row = match in_row {
         RowLayout::Free if parent_is_stack => if animate_layout { RowLayout::Horizontal } else { RowLayout::Snaps },

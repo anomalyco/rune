@@ -266,6 +266,92 @@ impl Empty for TextCold {
     };
 }
 
+impl TextCold {
+    /// The hash of the boxes, inline slots, line widgets, unbreakable ranges, per-range styles
+    /// and font features laid over this text, mixed into `key`: the one field table both the
+    /// shaping key and the measure hash read, so a new decoration can't key one and not the
+    /// other.
+    pub(crate) fn shape_decorations(&self, key: u64) -> u64 {
+        let key = crate::text::mix_span_boxes(key, &self.span_boxes);
+        let key = crate::text::mix_inline_boxes(key, &self.inline_boxes);
+        let key = crate::text::mix_line_widgets(key, &self.line_widgets);
+        let key = crate::text::mix_no_wrap_ranges(key, &self.no_wrap_ranges);
+        let key = crate::text::mix_span_styles(key, &self.span_styles);
+        crate::text::mix_element_features(key, &self.font_features)
+    }
+
+    /// One hash of every field that changes this text's laid-out lines without changing its
+    /// words: its decorations, its indents, the run it measures in, its trailing slot, its
+    /// paragraph blocks and the code block layout spent around them. The measure hash reads
+    /// this, and the shaping key reads the decoration fields through
+    /// [`Self::shape_decorations`] (its key is taken before indents can change).
+    pub(crate) fn layout_hash(&self) -> u64 {
+        let mut key = self.shape_decorations(0);
+        key ^= if self.text_indent == 0.0 { 0 } else { u64::from(self.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) };
+        key ^= match self.hanging_indent.hash_bits() {
+            (0, 0) => 0,
+            (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        };
+        key ^= self.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        key ^= self.trailing_last_line.map_or(0, |tr| {
+            0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13)
+        });
+        // A block changes a paragraph's indent, spacing or gutter without changing a word of it.
+        if self.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph) {
+            let mut blocks = 0u64;
+            for &b in &self.blocks {
+                blocks = blocks.rotate_left(9) ^ block_bits(b).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+            key ^= blocks;
+        }
+        // Code block layout spends points before the code and between code runs.
+        let code = self.code_block_style.layout();
+        if (!code.is_default() || code.digits_override != 0) && self.blocks.contains(&crate::edit::Block::Code) {
+            key ^= u64::from(code.line_numbers).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for pad in [code.pad_x, code.pad_y] {
+                if let Some(pad) = pad {
+                    key ^= u64::from(pad.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95);
+                }
+            }
+            key ^= u64::from(code.margin_y.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95);
+            key ^= u64::from(code.digits_override).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        key
+    }
+
+    /// Whether a latched live run still fits this text: none of the field-shaped extras a live
+    /// run can't draw (links, pills, isolates, rings, strikes, overlines, boxes, highlights,
+    /// fills, blocks, soft breaks, copied byte ranges, widgets, an indented or measured layout,
+    /// a trailing slot) is set on it.
+    pub(crate) fn supports_live(&self) -> bool {
+        self.advance_in.is_none()
+            && self.links.is_empty()
+            && self.pills.is_empty()
+            && self.isolates.is_empty()
+            && self.rings.is_empty()
+            && self.strikes.is_empty()
+            && self.overlines.is_empty()
+            && self.span_boxes.is_empty()
+            && self.no_wrap_ranges.is_empty()
+            && self.span_styles.is_empty()
+            && self.highlights.is_empty()
+            && self.line_fills.is_empty()
+            && self.blocks.is_empty()
+            && self.soft_breaks.is_empty()
+            && self.uncopied.is_empty()
+            && self.trailing_last_line.is_none()
+            && self.line_widgets.is_empty()
+    }
+
+    /// The inks this text draws with when its glyphs take `ink`: its own caret colour, else the
+    /// glyph ink as CSS `caret-color: auto` does, and its selection highlight.
+    #[inline]
+    #[allow(dead_code, reason = "the text painters resolve their caret and selection inks through it")]
+    pub(crate) fn resolve_inks(&self, ink: Color) -> (Color, Color) {
+        (self.caret.unwrap_or(ink), self.selection)
+    }
+}
+
 // Every text carries one of these: a field few texts set goes in `TextCold`, not here.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<TextSpec>() == 224);
@@ -386,12 +472,7 @@ impl TextSpec {
     /// [`crate::text::shape_key`] of this text in its direction.
     pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
         let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere, &self.cold.pills);
-        let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
-        let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
-        let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);
-        let key = crate::text::mix_no_wrap_ranges(key, &self.cold.no_wrap_ranges);
-        let key = crate::text::mix_span_styles(key, &self.cold.span_styles);
-        let key = crate::text::mix_element_features(key, &self.cold.font_features);
+        let key = self.cold.get().map_or(key, |c| c.shape_decorations(key));
         let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
         crate::text::byte_ordered(crate::text::directed(key, self.base()), self.dir == TextDir::ByteOrder)
     }
@@ -446,3 +527,17 @@ impl std::fmt::Debug for TextSpec {
 #[cfg(test)]
 #[path = "text_spec_tests.rs"]
 mod tests;
+
+/// A paragraph block's bits for the measure hash: its kind and its list or heading level.
+fn block_bits(block: crate::edit::Block) -> u64 {
+    use crate::edit::Block;
+    match block {
+        Block::Paragraph => 0,
+        Block::Bullet(level) => 1 | (u64::from(level) << 8),
+        Block::Numbered(level) => 2 | (u64::from(level) << 8),
+        Block::Quote => 3,
+        Block::Code => 4,
+        Block::Heading(level) => 5 | (u64::from(level) << 8),
+        Block::Rule => 6,
+    }
+}

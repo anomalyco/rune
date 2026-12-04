@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rune_motion::{Anim, Spring, Transition};
 
-use crate::cold::{Cold, Empty};
+use crate::cold::Cold;
 use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, InputSpec, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
 /// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
@@ -72,187 +72,211 @@ pub enum ImePurpose {
     Terminal,
 }
 
-/// Element fields most elements leave at their defaults.
-#[derive(Clone)]
-pub(crate) struct ElCold {
-    pub(crate) focus: Cold<FocusSpec>,
-    pub(crate) looping: Option<Box<rune_motion::LoopSpec>>,
-    pub(crate) loop_times: Option<u32>,
-    pub(crate) trace_name: Option<&'static str>,
-    pub(crate) trace_namespace: Option<(&'static str, &'static str)>,
-    pub(crate) ride_bottom: Option<f32>,
-    /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
-    pub(crate) role: &'static str,
-    pub(crate) label: Option<std::borrow::Cow<'static, str>>,
-    pub(crate) live: Vec<crate::live::Bound>,
-    pub(crate) above: Option<Anchor>,
-    pub(crate) above_boundary: Option<String>,
-    pub(crate) motion: Option<Spring>,
-    pub(crate) frame_motion: Option<Box<Anim>>,
-    pub(crate) opacity_motion: Option<Box<Anim>>,
-    pub(crate) lead: Option<(Spring, Spring)>,
-    /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
-    pub(crate) animated_changes: bool,
-    /// `El::instant_entrances`: what this subtree gains mounts whole.
-    pub(crate) instant_entrances: bool,
-    /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
-    pub(crate) option_as_alt: OptionAsAlt,
-    /// `El::ime_purpose`.
-    pub(crate) ime_purpose: ImePurpose,
-    /// `El::window_resize` edge, read when `ElFlags` holds the resize tag.
-    pub(crate) window_resize: Option<crate::ResizeEdge>,
-    pub(crate) transition: Option<Box<Transition>>,
-    pub(crate) transition_motion: Option<Box<(Anim, Anim)>>,
-    /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
-    pub(crate) enter_in_instant: bool,
-    pub(crate) matched: Option<Rc<str>>,
-    pub(crate) matched_motion: Option<Box<Anim>>,
-    pub(crate) scroll: Option<ScrollSpec>,
-    pub(crate) scroll_axes: ScrollAxes,
-    /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls, in place of what it
-    /// starts on.
-    pub(crate) wheel_scrolls: Option<Box<str>>,
-    /// `El::bind_path`: runs during flattening once this element's full tree path is known.
-    #[allow(clippy::type_complexity)]
-    pub(crate) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,
-    pub(crate) sticky: Option<Box<Sticky>>,
-    pub(crate) scroll_edges: ScrollEdges,
-    pub(crate) growth: Option<Box<GrowthSpec>>,
-    pub(crate) virtual_estimate: Option<f32>,
-    /// Axis of a virtual list (`None` for `.virtualize(..)`, which auto-detects from layout/scroll).
-    pub(crate) virtual_axis: Option<crate::el::virtual_list::VirtualAxis>,
-    /// 2D wrapped virtual grid configuration (`El::virtual_grid` / `El::virtual_grid_cols`).
-    pub(crate) virtual_grid: Option<crate::el::virtual_list::VirtualGridSpec>,
-    /// Rows `El::virtual_rows` builds at layout time, in place of `children`.
-    pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
-    /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
-    pub(crate) virtual_rows_version: Option<u64>,
-    /// [`El::virtual_rows_append_only`](crate::El::virtual_rows_append_only).
-    pub(crate) virtual_rows_append_only: bool,
-    /// [`El::virtual_overscan`](crate::El::virtual_overscan), clamped `(overscan, edge)` in viewports.
-    pub(crate) virtual_overscan: Option<(f32, f32)>,
-    /// [`El::virtual_row_heights`](crate::El::virtual_row_heights).
-    pub(crate) virtual_row_heights: Option<crate::el::virtual_rows::RowHeights>,
-    /// [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos).
-    pub(crate) virtual_row_set_pos: Option<crate::el::virtual_rows::RowSetPos>,
-    /// [`El::virtual_sticky_headers`](crate::El::virtual_sticky_headers), sorted and deduplicated row indices.
-    pub(crate) virtual_sticky_headers: Option<Rc<[usize]>>,
-    /// [`El::virtual_items`](crate::El::virtual_items): app-windowed keyed item source.
-    pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
-    /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
-    pub(crate) expanded_memo: Option<Rc<crate::memo::Built>>,
-    /// Per-list flattened-slice reuse tag for a `virtual_rows` list inside a kept `region`.
-    pub(crate) virtual_flat: VirtualFlat,
-    pub(crate) glide: Option<crate::growth::FoldGlide>,
-    pub(crate) input: Option<Box<InputSpec>>,
-    pub(crate) time_scale: f32,
-    pub(crate) help: Option<String>,
-    /// Per-keycap icons for `El::help_keys`, indexed by keycap order across rows.
-    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
-    /// `El::help_when_truncated`: the tooltip shows only while the text is cut short.
-    pub(crate) help_cut: bool,
-    /// `El::help_side`: the side the tooltip shows on; None for under the element.
-    pub(crate) help_side: Option<crate::Side>,
-    /// `El::help_delay`: seconds before the tooltip shows; None for `HelpLook::delay` / `Runtime::help_delay`.
-    pub(crate) help_delay: Option<f64>,
-    /// `El::help_anchor`: key or key path of the element the tooltip places against; None for this element.
-    pub(crate) help_anchor: Option<String>,
-    /// `El::help_open`: the tooltip shows whatever the pointer does.
-    pub(crate) help_open: bool,
-    pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
-    /// `El::aspect_fit`'s width over height; 0 when unset.
-    pub(crate) aspect_fit: f32,
-    /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.
-    pub(crate) list_disc: Option<[f32; 3]>,
-    /// `El::level` and `El::expanded`.
-    pub(crate) a11y: A11y,
-    /// `El::data`: one value per type.
-    pub(crate) data: Vec<crate::el::data::ElData>,
-    /// `El::selection_enabled`: `Some(false)` turns off the selectable texts in this subtree,
-    /// `Some(true)` turns them back on under an ancestor's `false`; `None` inherits.
-    pub(crate) selection_enabled: Option<bool>,
-    #[cfg(debug_assertions)]
-    pub(crate) scroll_source: Option<&'static std::panic::Location<'static>>,
-    #[cfg(debug_assertions)]
-    pub(crate) virtual_source: Option<&'static std::panic::Location<'static>>,
-    #[cfg(debug_assertions)]
-    pub(crate) virtual_append_source: Option<&'static std::panic::Location<'static>>,
-    #[cfg(debug_assertions)]
-    pub(crate) virtual_items_source: Option<&'static std::panic::Location<'static>>,
+/// Its fields, their empty values and how two of these compare are one table, from
+/// which the struct, Empty::EMPTY and ElCold::same all come.
+macro_rules! el_cold_table {
+    ($(
+        $(#[$fmeta:meta])*
+        $vis:vis $field:ident : $ty:ty = $empty:expr, same: $same:expr $(, cfg: $cfg:meta)?
+    );* $(;)?) => {
+        /// Element fields most elements leave at their defaults.
+        #[derive(Clone)]
+        pub(crate) struct ElCold {
+            $( $(#[$fmeta])* $vis $field: $ty, )*
+        }
+
+        impl crate::cold::Empty for ElCold {
+            const EMPTY: &'static Self = &ElCold {
+                $( $(#[cfg($cfg)])? $field: $empty, )*
+            };
+        }
+
+        impl ElCold {
+            /// Whether two of these are the same, field for field.
+            #[inline]
+            pub(crate) fn same(&self, other: &Self, expanded_virtual_root: bool) -> bool {
+                $(
+                    $(#[cfg($cfg)])?
+                    {
+                        if !field_same(&self.$field, &other.$field, $same) { return false; }
+                    }
+                )*
+                // The expanded virtual root compares its rows with the expansion in hand.
+                same_virtual_rows(&self.virtual_rows, &other.virtual_rows, expanded_virtual_root)
+            }
+        }
+    };
 }
 
-impl Empty for ElCold {
-    const EMPTY: &'static Self = &ElCold {
-        focus: Cold::NONE,
-        looping: None,
-        loop_times: None,
-        trace_name: None,
-        trace_namespace: None,
-        ride_bottom: None,
-        role: "group",
-        label: None,
-        live: Vec::new(),
-        above: None,
-        above_boundary: None,
-        motion: None,
-        frame_motion: None,
-        opacity_motion: None,
-        lead: None,
-        animated_changes: false,
-        instant_entrances: false,
-        option_as_alt: OptionAsAlt::None,
-        ime_purpose: ImePurpose::Normal,
-        window_resize: None,
-        transition: None,
-        transition_motion: None,
-        enter_in_instant: false,
-        matched: None,
-        matched_motion: None,
-        scroll: None,
-        scroll_axes: ScrollAxes::Y,
-        wheel_scrolls: None,
-        on_path: None,
-        sticky: None,
-        scroll_edges: ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, drag_auto_scroll: None },
-        growth: None,
-        virtual_estimate: None,
-        virtual_axis: None,
-        virtual_grid: None,
-        virtual_rows: None,
-        virtual_rows_version: None,
-        virtual_rows_append_only: false,
-        virtual_overscan: None,
-        virtual_row_heights: None,
-        virtual_row_set_pos: None,
-        virtual_sticky_headers: None,
-        virtual_items: None,
-        expanded_memo: None,
-        virtual_flat: VirtualFlat::None,
-        glide: None,
-        input: None,
-        time_scale: 1.0,
-        help: None,
-        help_icons: Vec::new(),
-        help_cut: false,
-        help_side: None,
-        help_delay: None,
-        help_anchor: None,
-        help_open: false,
-        material: None,
-        aspect_fit: 0.0,
-        list_disc: None,
-        a11y: A11y::EMPTY,
-        data: Vec::new(),
-        selection_enabled: None,
-        #[cfg(debug_assertions)]
-        scroll_source: None,
-        #[cfg(debug_assertions)]
-        virtual_source: None,
-        #[cfg(debug_assertions)]
-        virtual_append_source: None,
-        #[cfg(debug_assertions)]
-        virtual_items_source: None,
-    };
+el_cold_table! {
+    pub(crate) focus: Cold<FocusSpec> = Cold::NONE, same: same_focus;
+    pub(crate) looping: Option<Box<rune_motion::LoopSpec>> = None, same: same_eq;
+    pub(crate) loop_times: Option<u32> = None, same: same_eq;
+    pub(crate) trace_name: Option<&'static str> = None, same: same_eq;
+    pub(crate) trace_namespace: Option<(&'static str, &'static str)> = None, same: same_eq;
+    pub(crate) ride_bottom: Option<f32> = None, same: same_opt_f32_bits;
+    /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
+    pub(crate) role: &'static str = "group", same: same_eq;
+    pub(crate) label: Option<std::borrow::Cow<'static, str>> = None, same: same_eq;
+    pub(crate) live: Vec<crate::live::Bound> = Vec::new(), same: same_live;
+    pub(crate) above: Option<Anchor> = None, same: same_eq;
+    pub(crate) above_boundary: Option<String> = None, same: same_eq;
+    pub(crate) motion: Option<Spring> = None, same: same_eq;
+    pub(crate) frame_motion: Option<Box<Anim>> = None, same: same_eq;
+    pub(crate) opacity_motion: Option<Box<Anim>> = None, same: same_eq;
+    pub(crate) lead: Option<(Spring, Spring)> = None, same: same_eq;
+    /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
+    pub(crate) animated_changes: bool = false, same: same_eq;
+    /// `El::instant_entrances`: what this subtree gains mounts whole.
+    pub(crate) instant_entrances: bool = false, same: same_eq;
+    /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
+    pub(crate) option_as_alt: OptionAsAlt = OptionAsAlt::None, same: same_eq;
+    /// `El::ime_purpose`.
+    pub(crate) ime_purpose: ImePurpose = ImePurpose::Normal, same: same_eq;
+    /// `El::window_resize` edge, read when `ElFlags` holds the resize tag.
+    pub(crate) window_resize: Option<crate::ResizeEdge> = None, same: same_eq;
+    pub(crate) transition: Option<Box<Transition>> = None, same: same_eq;
+    pub(crate) transition_motion: Option<Box<(Anim, Anim)>> = None, same: same_eq;
+    /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
+    pub(crate) enter_in_instant: bool = false, same: same_eq;
+    pub(crate) matched: Option<Rc<str>> = None, same: same_eq;
+    pub(crate) matched_motion: Option<Box<Anim>> = None, same: same_eq;
+    pub(crate) scroll: Option<ScrollSpec> = None, same: same_eq;
+    pub(crate) scroll_axes: ScrollAxes = ScrollAxes::Y, same: same_eq;
+    /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls, in place of what it
+    /// starts on.
+    pub(crate) wheel_scrolls: Option<Box<str>> = None, same: same_eq;
+    /// `El::bind_path`: runs during flattening once this element's full tree path is known.
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>> = None, same: same_optional_rc;
+    pub(crate) sticky: Option<Box<Sticky>> = None, same: same_eq;
+    pub(crate) scroll_edges: ScrollEdges = ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, drag_auto_scroll: None }, same: same_eq;
+    pub(crate) growth: Option<Box<GrowthSpec>> = None, same: same_eq;
+    pub(crate) virtual_estimate: Option<f32> = None, same: same_eq;
+    /// Axis of a virtual list (`None` for `.virtualize(..)`, which auto-detects from layout/scroll).
+    pub(crate) virtual_axis: Option<crate::el::virtual_list::VirtualAxis> = None, same: same_eq;
+    /// 2D wrapped virtual grid configuration (`El::virtual_grid` / `El::virtual_grid_cols`).
+    pub(crate) virtual_grid: Option<crate::el::virtual_list::VirtualGridSpec> = None, same: same_eq;
+    /// Rows `El::virtual_rows` builds at layout time, in place of `children`.
+    pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>> = None, same: |_, _| true;
+    /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
+    pub(crate) virtual_rows_version: Option<u64> = None, same: same_eq;
+    /// [`El::virtual_rows_append_only`](crate::El::virtual_rows_append_only).
+    pub(crate) virtual_rows_append_only: bool = false, same: same_eq;
+    /// [`El::virtual_overscan`](crate::El::virtual_overscan), clamped `(overscan, edge)` in viewports.
+    pub(crate) virtual_overscan: Option<(f32, f32)> = None, same: same_eq;
+    /// [`El::virtual_row_heights`](crate::El::virtual_row_heights).
+    pub(crate) virtual_row_heights: Option<crate::el::virtual_rows::RowHeights> = None, same: same_row_heights;
+    /// [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos).
+    pub(crate) virtual_row_set_pos: Option<crate::el::virtual_rows::RowSetPos> = None, same: same_row_set_pos;
+    /// [`El::virtual_sticky_headers`](crate::El::virtual_sticky_headers), sorted and deduplicated row indices.
+    pub(crate) virtual_sticky_headers: Option<Rc<[usize]>> = None, same: same_eq;
+    /// [`El::virtual_items`](crate::El::virtual_items): app-windowed keyed item source.
+    pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>> = None, same: same_optional_rc;
+    /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
+    pub(crate) expanded_memo: Option<Rc<crate::memo::Built>> = None, same: |_, _| true;
+    /// Per-list flattened-slice reuse tag for a `virtual_rows` list inside a kept `region`.
+    pub(crate) virtual_flat: VirtualFlat = VirtualFlat::None, same: |_, _| true;
+    pub(crate) glide: Option<crate::growth::FoldGlide> = None, same: same_eq;
+    pub(crate) input: Option<Box<InputSpec>> = None, same: same_input_none;
+    pub(crate) time_scale: f32 = 1.0, same: same_eq;
+    /// `El::help`: its rows, each its words then its keycaps.
+    pub(crate) help: Option<Box<super::help::HelpText>> = None, same: same_help;
+    /// `El::help_when_truncated`: the tooltip shows only while the text is cut short.
+    pub(crate) help_cut: bool = false, same: same_eq;
+    /// `El::help_side`: the side the tooltip shows on; None for under the element.
+    pub(crate) help_side: Option<crate::Side> = None, same: same_eq;
+    /// `El::help_delay`: seconds before the tooltip shows; None for `HelpLook::delay` / `Runtime::help_delay`.
+    pub(crate) help_delay: Option<f64> = None, same: same_help_delay;
+    /// `El::help_anchor`: key or key path of the element the tooltip places against; None for this element.
+    pub(crate) help_anchor: Option<String> = None, same: same_eq;
+    /// `El::help_open`: the tooltip shows whatever the pointer does.
+    pub(crate) help_open: bool = false, same: same_eq;
+    pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)> = None, same: same_eq;
+    /// `El::aspect_fit`'s width over height; 0 when unset.
+    pub(crate) aspect_fit: f32 = 0.0, same: same_eq;
+    /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.
+    pub(crate) list_disc: Option<[f32; 3]> = None, same: same_eq;
+    /// `El::level` and `El::expanded`.
+    pub(crate) a11y: A11y = A11y::EMPTY, same: same_eq;
+    /// `El::data`: one value per type.
+    pub(crate) data: Vec<crate::el::data::ElData> = Vec::new(), same: same_data;
+    /// `El::selection_enabled`: `Some(false)` turns off the selectable texts in this subtree,
+    /// `Some(true)` turns them back on under an ancestor's `false`; `None` inherits.
+    pub(crate) selection_enabled: Option<bool> = None, same: same_eq;
+    #[cfg(debug_assertions)]
+    pub(crate) scroll_source: Option<&'static std::panic::Location<'static>> = None, same: |_, _| true, cfg: debug_assertions;
+    #[cfg(debug_assertions)]
+    pub(crate) virtual_source: Option<&'static std::panic::Location<'static>> = None, same: |_, _| true, cfg: debug_assertions;
+    #[cfg(debug_assertions)]
+    pub(crate) virtual_append_source: Option<&'static std::panic::Location<'static>> = None, same: |_, _| true, cfg: debug_assertions;
+    #[cfg(debug_assertions)]
+    pub(crate) virtual_items_source: Option<&'static std::panic::Location<'static>> = None, same: |_, _| true, cfg: debug_assertions;
+}
+
+/// Where an element stands on taking focus, the state its `enabled`, `opt_out` and `disabled`
+/// bits encode: `El::focusable` and `El::disabled` write it, and the flattened node reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FocusMode {
+    /// Neither builder decided: the element takes focus by its role and `Cx::web_focus`.
+    #[default]
+    Inherit,
+    /// `El::focusable(true)`: a Tab stop and a focus target.
+    Enabled,
+    /// `El::disabled(true)`: hard-disabled for focus, whatever order the builders ran in.
+    Disabled,
+    /// `El::focusable(false)`: not a Tab stop even where `Cx::web_focus` would make it one.
+    OptedOut,
+}
+
+impl FocusSpec {
+    /// Where this element stands on focus.
+    #[inline]
+    pub(crate) fn mode(&self) -> FocusMode {
+        match (self.enabled, self.opt_out, self.disabled) {
+            (false, false, false) => FocusMode::Inherit,
+            (_, _, true) => FocusMode::Disabled,
+            (_, true, _) => FocusMode::OptedOut,
+            (true, false, false) => FocusMode::Enabled,
+        }
+    }
+
+    /// Whether the bits the builders wrote contradict each other.
+    #[inline]
+    pub(crate) fn contradictory(&self) -> bool {
+        (self.disabled || self.opt_out) && (self.enabled || !self.opt_out)
+    }
+
+    /// Settles a pair the builders left contradictory: a hard-disabled or opted-out element
+    /// never also reads enabled.
+    #[inline]
+    pub(crate) fn normalize(&mut self) {
+        if self.contradictory() {
+            self.set_mode(if self.disabled { FocusMode::Disabled } else { FocusMode::OptedOut });
+        }
+    }
+
+    /// Makes it a focus target when no builder decided either way.
+    #[inline]
+    pub(crate) fn enable_if_allowed(&mut self) {
+        if matches!(self.mode(), FocusMode::Inherit) {
+            self.set_mode(FocusMode::Enabled);
+        }
+    }
+
+    /// Sets where it stands, moving all three bits together so no half state can be written.
+    #[inline]
+    pub(crate) fn set_mode(&mut self, mode: FocusMode) {
+        let (enabled, opt_out, disabled) = match mode {
+            FocusMode::Inherit => (false, false, false),
+            FocusMode::Enabled => (true, false, false),
+            FocusMode::Disabled => (false, true, true),
+            FocusMode::OptedOut => (false, true, false),
+        };
+        self.enabled = enabled;
+        self.opt_out = opt_out;
+        self.disabled = disabled;
+    }
 }
 
 /// Per-list flattened-slice reuse state for a `virtual_rows` list inside a kept `region`.
@@ -411,4 +435,83 @@ impl crate::El {
     pub(crate) fn cold_mut(&mut self) -> &mut ElCold {
         &mut self.cold
     }
+}
+
+/// Structural equality for one table field: ==, for every field with no comparison of its own.
+#[inline]
+pub(super) fn same_eq<T: PartialEq>(a: &T, b: &T) -> bool { a == b }
+
+/// The same when both optional Rcs point at one value.
+#[inline]
+pub(super) fn same_optional_rc<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Runs one field's comparison over both values: a comparison function, or a closure for a
+/// field whose comparison reads more than the two values.
+#[inline(always)]
+pub(super) fn field_same<T>(a: &T, b: &T, same: impl Fn(&T, &T) -> bool) -> bool { same(a, b) }
+
+/// Two focus states are the same when they share their spec.
+#[inline]
+fn same_focus(a: &Cold<FocusSpec>, b: &Cold<FocusSpec>) -> bool { Cold::ptr_eq(a, b) }
+
+/// A changed ride_bottom moves the element, even between two zeros or NaNs.
+#[inline]
+fn same_opt_f32_bits(a: &Option<f32>, b: &Option<f32>) -> bool { a.map(f32::to_bits) == b.map(f32::to_bits) }
+
+/// A memo never carries live bindings: both sides must be empty.
+#[inline]
+fn same_live(a: &Vec<crate::live::Bound>, b: &Vec<crate::live::Bound>) -> bool { a.is_empty() && b.is_empty() }
+
+/// A memo never carries an input spec: both sides must be absent.
+#[inline]
+fn same_input_none(a: &Option<Box<InputSpec>>, b: &Option<Box<InputSpec>>) -> bool { a.is_none() && b.is_none() }
+
+#[inline]
+fn same_virtual_rows(
+    a: &Option<Rc<crate::el::virtual_rows::RowSource>>,
+    b: &Option<Rc<crate::el::virtual_rows::RowSource>>,
+    expanded_virtual_root: bool,
+) -> bool {
+    same_optional_rc(a, b) || (expanded_virtual_root && a.is_none() && b.is_some())
+}
+
+#[inline]
+fn same_row_heights(a: &Option<crate::el::virtual_rows::RowHeights>, b: &Option<crate::el::virtual_rows::RowHeights>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.ptr_eq(y),
+        _ => false,
+    }
+}
+
+#[inline]
+fn same_row_set_pos(a: &Option<crate::el::virtual_rows::RowSetPos>, b: &Option<crate::el::virtual_rows::RowSetPos>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.ptr_eq(y),
+        _ => false,
+    }
+}
+
+#[inline]
+fn same_help(a: &Option<Box<super::help::HelpText>>, b: &Option<Box<super::help::HelpText>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::ptr::eq(&**x, &**y) || x == y,
+        _ => false,
+    }
+}
+
+#[inline]
+fn same_help_delay(a: &Option<f64>, b: &Option<f64>) -> bool { a.map(f64::to_bits) == b.map(f64::to_bits) }
+
+#[inline]
+fn same_data(a: &Vec<crate::el::data::ElData>, b: &Vec<crate::el::data::ElData>) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
 }
