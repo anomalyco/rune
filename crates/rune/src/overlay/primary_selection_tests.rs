@@ -198,18 +198,24 @@ mod linux {
     fn wayland_hidden_overlay_serves_peer_primary_selection_send_without_drawing() -> std::io::Result<()> {
         primary_wire::shutdown();
         let (client, mut server) = UnixStream::pair()?;
+        server.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut server_tx = server.try_clone()?;
         let pointer_id = Arc::new(AtomicU32::new(0));
         let pointer_id_srv = Arc::clone(&pointer_id);
         let (set_sel_tx, set_sel_rx) = mpsc::channel::<(u32, u32)>();
 
-        let server_thread = std::thread::spawn(move || {
+        let server_thread = std::thread::spawn(move || -> std::io::Result<()> {
             let mut registries = Vec::<u32>::new();
             let mut seats = Vec::<u32>::new();
             let mut manager_id = 0u32;
             let mut device_id = 0u32;
             let mut header = [0u8; 8];
-            while server.read_exact(&mut header).is_ok() {
+            loop {
+                match server.read_exact(&mut header) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
+                    Err(err) => return Err(err),
+                }
                 let sender_id = u32_at(&header, 0);
                 let word1 = u32_at(&header, 4);
                 let size = (word1 >> 16) as usize;
@@ -218,9 +224,7 @@ mod linux {
                     break;
                 }
                 let mut payload = vec![0u8; size - 8];
-                if server.read_exact(&mut payload).is_err() {
-                    break;
-                }
+                server.read_exact(&mut payload)?;
                 if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
                     // wl_display.get_registry
                     let reg_id = u32_at(&payload, 0);
@@ -233,15 +237,11 @@ mod linux {
                         push_u32(&mut p, name);
                         push_str(&mut p, iface);
                         push_u32(&mut p, ver);
-                        if send_msg(&mut server, reg_id, 0, &p).is_err() {
-                            return;
-                        }
+                        send_msg(&mut server, reg_id, 0, &p)?;
                     }
                 } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                     // wl_display.sync -> wl_callback.done
-                    if send_done(&mut server, u32_at(&payload, 0), 0).is_err() {
-                        return;
-                    }
+                    send_done(&mut server, u32_at(&payload, 0), 0)?;
                 } else if registries.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
                     // wl_registry.bind(name, interface, version, id)
                     let name = u32_at(&payload, 0);
@@ -253,9 +253,7 @@ mod linux {
                         if name == 1 {
                             seats.push(new_id);
                             // wl_seat.capabilities(Pointer = 1)
-                            if send_msg(&mut server, new_id, 0, &1u32.to_ne_bytes()).is_err() {
-                                return;
-                            }
+                            send_msg(&mut server, new_id, 0, &1u32.to_ne_bytes())?;
                         } else if name == 2 {
                             manager_id = new_id;
                         }
@@ -271,6 +269,7 @@ mod linux {
                     set_sel_tx.send((u32_at(&payload, 0), u32_at(&payload, 4))).ok();
                 }
             }
+            Ok(())
         });
 
         let Ok(host) = Connection::from_socket(client) else {
@@ -367,9 +366,19 @@ mod linux {
 
         drop(hosts);
         drop(_shutdown);
+        assert!(
+            !serial_wire::has_listeners(),
+            "primary-selection shutdown must release its serial listener",
+        );
+        // Drop every handle to the client `Connection` (`host_queue` holds a clone) so
+        // `wl_display_disconnect` closes the socket and the mock compositor observes EOF.
+        drop(host_queue);
         drop(host);
         drop(server_tx);
-        server_thread.join().ok();
+        server_thread
+            .join()
+            .expect("mock compositor thread panicked")
+            .expect("mock compositor must observe EOF after client connection teardown");
         Ok(())
     }
 }

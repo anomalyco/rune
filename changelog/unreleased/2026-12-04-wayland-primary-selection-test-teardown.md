@@ -1,0 +1,1 @@
+- Fix a teardown deadlock in the Linux Wayland `wayland_hidden_overlay_serves_peer_primary_selection_send_without_drawing` unit test by dropping `host_queue` before `host` so the mock compositor observes EOF, and bound the mock compositor socket read timeout so any future connection-handle leak fails fast instead of hanging.
