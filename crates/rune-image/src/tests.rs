@@ -963,7 +963,17 @@ fn to_rgba_roundtrips_every_supported_format() {
         assert_eq!(&srgba[..4], &[0x10, 0x80, 0xc0, 255]);
     }
 
-    // 5. AVIF still (under avif feature)
+    // 5. JPEG XL (under jxl feature)
+    #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+    {
+        let jxl = cache.load(crate::jxl::tests::RGB_LOSSLESS_3X2);
+        assert_eq!(jxl.wait(), Ok([3, 2]));
+        let (jw, jh, jrgba) = jxl.to_rgba().unwrap();
+        assert_eq!((jw, jh), (3, 2));
+        assert_eq!(&jrgba[..12], &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
+    }
+
+    // 6. AVIF still (under avif feature)
     #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
     {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");

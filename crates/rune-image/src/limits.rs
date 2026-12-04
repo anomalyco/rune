@@ -20,7 +20,10 @@ use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 ///
 /// For native AVIF decoding (`avif` feature), the effective pixel budget is enforced inside
 /// `rav1d` (`Dav1dSettings::frame_size_limit`), in pre-decode ISO-BMFF/AV1 header preflight, and
-/// again before allocating the RGBA8 conversion buffer.
+/// again before allocating the RGBA8 conversion buffer. For native JPEG XL decoding (`jxl`
+/// feature), dimensions and decoded RGBA8 size are enforced in header preflight, after
+/// `ImageHeader` parsing, and before RGBA8 allocation, while `jxl-oxide`'s working-plane tracker
+/// is sized proportionally to the validated pixel count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageLimits {
     max_side: u32,

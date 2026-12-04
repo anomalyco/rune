@@ -87,6 +87,11 @@ svg = ["rune-image/svg", "rune-text/svg"]
 # dav1d; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to `Image::error`.
 # No effect on web, where the browser decodes AVIF.
 avif = ["rune-image/avif"]
+# JPEG XL images (`ImageCache::load` on JPEG XL bytes), decoded natively by `jxl-oxide` (pure
+# Rust) with orientation, ICC/colour-space conversion to sRGB, and per-load pixel budgets handled
+# inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL bytes resolve to
+# `Image::error`. No effect on web, where the browser decodes JPEG XL.
+jxl = ["rune-image/jxl"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
