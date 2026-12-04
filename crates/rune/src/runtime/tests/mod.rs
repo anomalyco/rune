@@ -84,6 +84,7 @@ mod text_keys;
 mod text_no_wrap_range;
 mod text_quads;
 mod text_rebreak;
+mod thought_sticky;
 mod titlebar_press;
 mod trailing_last_line;
 mod transparent;

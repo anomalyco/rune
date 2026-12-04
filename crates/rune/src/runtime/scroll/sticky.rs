@@ -201,6 +201,33 @@ fn target_shift(
 }
 
 impl requests::ScrollTables {
+    /// Read prior scene targets before this commit applies new frames. A section borrows
+    /// only the height it actually lost, never height lost by its siblings or ancestors.
+    pub(in crate::runtime) fn capture_fold_sections(&mut self, nodes: &[Node], row: usize, prev_remaining: f32, scene: &Scene) {
+        let mut captured = HashSet::default();
+        for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent.is_some_and(|p| p >= row)) {
+            if nodes[i].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Top)) { continue; }
+            let Some(p) = nodes[i].parent else { continue };
+            if !captured.insert(nodes[p].id) { continue; }
+            let key = (nodes[row].id, nodes[p].id);
+            // An unchanged scene target can still have uncollapsed height in flight.
+            // Carry it once per section, and subtract any height this commit restores.
+            let prev = if prev_remaining > 0.0 {
+                self.fold_sections.get(&key).copied().unwrap_or(0.0).min(prev_remaining)
+            } else { 0.0 };
+            // Static sections may have no property track yet; their scene base is the
+            // prior frame until the commit applies the new layout.
+            let old_h = scene.store().target(nodes[p].id, prop::FRAME)
+                .or_else(|| scene.get(nodes[p].id, prop::FRAME)).map_or(nodes[p].local.h, |r| r.h);
+            let lost = (old_h + prev - nodes[p].local.h).max(0.0);
+            if lost > 0.5 {
+                self.fold_sections.insert(key, lost);
+            } else {
+                self.fold_sections.remove(&key);
+            }
+        }
+    }
+
     /// Node `i`, or the header holding it, if it's drawn stuck to the top of viewport `s`.
     pub(super) fn stuck_header(&self, nodes: &[Node], has_sticky: bool, i: usize, s: usize) -> Option<usize> {
         if !has_sticky || self.stuck.len() != nodes.len() { return None; }
@@ -362,6 +389,7 @@ impl RuntimeCore {
         }
         let mut ancestor = n.parent;
         let mut viewport = None;
+        let mut growth_parent = true;
         while let Some(a) = ancestor {
             let nd = &self.tree.nodes[a];
             if nd.scroll.is_some() && if horizontal { nd.scroll_axes.x() } else { nd.scroll_axes.y() } {
@@ -372,6 +400,23 @@ impl RuntimeCore {
             // bottom, not its descendants' final layout height. Only sticky nodes
             // need this ancestor walk; ordinary painting keeps its existing fast path.
             if !horizontal && self.paint.row_h[a] >= 0.0 {
+                // A closing fold lays its contents out at their final (short) height while
+                // its row still presents the old height. The nearest row owns that missing
+                // space: bound its sticky descendants by the presented bottom, otherwise
+                // their parent's final box ejects them above the viewport on the press frame.
+                if growth_parent {
+                    if nd.growth.is_none()
+                        && self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
+                        && let Some(p) = n.parent
+                    {
+                        let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
+                        let remaining = (self.paint.row_h[a] - (nd.target[3] - nd.target[1])).max(0.0);
+                        frame[3] += lost.min(remaining);
+                    }
+                    // A stack owns its section bounds too; never borrow an outer fold's
+                    // remaining height after reaching a virtual list or growth stack.
+                    growth_parent = false;
+                }
                 frame[2] = frame[2].max(self.scroll.sticky_frame[a][2]);
                 frame[3] = frame[3].min(self.scroll.sticky_frame[a][3]);
             }
