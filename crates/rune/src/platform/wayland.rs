@@ -8,6 +8,8 @@ pub(crate) mod foreign;
 mod keyboard_repeat_tests;
 #[cfg(test)]
 mod pinch_gesture_tests;
+#[cfg(test)]
+mod pointer_warp_tests;
 pub(crate) mod output;
 pub(crate) mod pipe;
 pub(crate) mod pipe_write;

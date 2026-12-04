@@ -27,7 +27,9 @@ mod touch;
 
 pub use pointer::pointer_gestures::{PinchGestureData, PointerGesturesState};
 pub use pointer::relative_pointer::RelativePointerState;
-pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
+pub use pointer::{
+    PointerConstraintsState, PointerWarpState, WinitPointerData, WinitPointerDataExt,
+};
 pub use text_input::{TextInputState, ZwpTextInputV3Ext};
 
 use keyboard::{KeyboardData, KeyboardState};
