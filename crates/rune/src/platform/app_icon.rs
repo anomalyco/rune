@@ -256,7 +256,7 @@ pub(crate) fn settle() {
 }
 
 #[cfg(target_os = "macos")]
-fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
     use objc2::AnyThread;
     use objc2_app_kit::NSImage;
     use objc2_foundation::NSData;
