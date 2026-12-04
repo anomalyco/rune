@@ -234,7 +234,7 @@ fn tall_upward_launch_clips_below_sticky_scroll_header() {
         let composer = col().key("editor-scroll").w_full().h(if *sent { 56.0 } else { 180.0 })
             .scroll(ScrollSpec::default())
             .child(text(if *sent { String::new() } else { long }).key("prompt").font(TextStyle::new(13.0, 440.0).lh(20.0)).color(Color::WHITE));
-        col().key("root").size(400.0, 600.0).child(scroll).child(composer)
+        col().key("root").size(400.0, 600.0).child(scroll).child(composer).child(el().key("toolbar").w_full().h(40.0))
     }
 
     let mut rt = Runtime::new(false, view, (400.0, 600.0), Env::new(true, 1.0));
@@ -248,17 +248,21 @@ fn tall_upward_launch_clips_below_sticky_scroll_header() {
         tx.launch("prompt", "u-2/bubble");
     });
     let mut saw_airborne = false;
+    let mut saw_top_fade = false;
+    let mut saw_bottom_fade = false;
     for f in 0..60 {
         rt.frame(1.0 / 60.0);
         let Some(idx) = rt.tree.nodes.iter().position(|n| n.path.ends_with("u-2/bubble")) else { continue };
         let id = rt.tree.nodes[idx].id;
         if rt.motion.launches().launched(id) {
             saw_airborne = true;
-            // Both paint_clip and ElementInfo::visible must stay below the 48 pt sticky header.
-            let paint_clip_top = rt.paint.inh_scratch[idx].paint_clip[1];
+            // Effective clip (accounting for soft_fade_isolate moving paint_clip to BeginLayer)
+            // and ElementInfo::visible must stay below the 48 pt sticky header.
+            let inh = rt.paint.inh_scratch[idx];
+            let effective_top = inh.clip[1].max(inh.paint_clip[1]);
             assert!(
-                paint_clip_top >= 47.5,
-                "frame {f}: airborne tall launch paint_clip top ({paint_clip_top}) crossed sticky header (48.0)"
+                effective_top >= 47.5,
+                "frame {f}: airborne tall launch effective clip top ({effective_top}) crossed sticky header (48.0)"
             );
             let el = rt.elements().into_iter().find(|e| e.path.ends_with("u-2/bubble")).unwrap();
             assert!(
@@ -266,7 +270,22 @@ fn tall_upward_launch_clips_below_sticky_scroll_header() {
                 "frame {f}: airborne tall launch ElementInfo::visible ({:?}) crossed sticky header (48.0)",
                 el.visible
             );
+            // Verify emitted fade on the bubble's isolated layer or primitives: top fade (edge 1)
+            // stays soft under the sticky header / unroll edge, and bottom fade (edge 3) softens
+            // the editor-slot exit while extending past the slot.
+            for inst in &rt.instances {
+                let top_w = half::f16::from_bits((inst.fade[0] >> 16) as u16).to_f32();
+                let bot_w = half::f16::from_bits((inst.fade[1] >> 16) as u16).to_f32();
+                if inst.clip[1] >= 47.5 && top_w < -1.0 {
+                    saw_top_fade = true;
+                }
+                if inst.clip[3] < 600.0 && bot_w < -1.0 {
+                    saw_bottom_fade = true;
+                }
+            }
         }
     }
     assert!(saw_airborne, "launch must actually fly");
+    assert!(saw_top_fade, "airborne tall launch must emit soft top fade while unrolling / under sticky header");
+    assert!(saw_bottom_fade, "airborne tall launch must emit soft bottom fade while clearing editor slot");
 }

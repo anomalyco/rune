@@ -427,9 +427,18 @@ impl crate::runtime::tracks::MotionState {
             } else {
                 pinh.clip[1]
             };
-            // An ancestor paint layer folds `paint_clip` into `clip` and resets `paint_clip` to
-            // `NO_CLIP`, so take the stricter of the two for the real sticky-header/viewport top.
+            // An ancestor paint layer folds `paint_clip` / `paint_fade` into `clip` / `fade` and
+            // resets them, so keep hit-test and paint top fades distinct while falling back cleanly.
             let dest_paint_top = pinh.paint_clip[1].max(orig_clip_top);
+            let orig_hit_top_fade = (pcold.fade[1], pcold.fade_origin[1]);
+            let orig_paint_top_fade = if pcold.paint_fade[1] != 0.0
+                && (pinh.paint_clip[1] >= orig_clip_top
+                    || pcold.paint_fade_origin[1] + super::super::soft_edges::fade_extent(pcold.paint_fade[1]) > dest_paint_top)
+            {
+                (pcold.paint_fade[1], pcold.paint_fade_origin[1])
+            } else {
+                orig_hit_top_fade
+            };
             let (scale, anchor, anchor_to) = pcold.still;
             self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, anchor, anchor_to);
             let raw_dy = pinh.dy;
@@ -440,13 +449,61 @@ impl crate::runtime::tracks::MotionState {
             let mut clip = self.launches().slot_clip(scene, node_id, cur_top_pt, dest_top_pt, env_scale)
                 .unwrap_or(crate::render::NO_CLIP);
             let mut paint_clip = clip;
+            let slot_top = clip[1];
+            let upward = self.launches().source_top(node_id).is_some_and(|st| st * env_scale >= dest_paint_top - 1.0);
             // When launching upward from below the destination's top clip (e.g. a prompt rising
             // from the composer into a timeline under a sticky session header), preserve the
             // destination's top clip and sticky-header paint clip so tall bubbles never paint
             // over header chrome while airborne.
-            if self.launches().source_top(node_id).is_some_and(|st| st * env_scale >= dest_paint_top - 1.0) {
+            if upward {
                 clip[1] = clip[1].max(orig_clip_top);
                 paint_clip[1] = paint_clip[1].max(dest_paint_top);
+            }
+            // Soften the active top clip edge without popping on handoff or landing: keep the
+            // destination's sticky-header fade whenever it reaches at least as deep as the unroll
+            // feather, and otherwise slide the 16 pt linear unroll feather from `slot_top` so
+            // `pack_fade` glides smoothly under even a hard top clip.
+            let feather_max = (16.0 * scale * env_scale).clamp(0.0, 65504.0);
+            let hidden_px = self.launches().slot_hidden_top_px(scene, node_id, env_scale);
+            let unroll_active = hidden_px > 0.5 && slot_top > crate::render::NO_CLIP[1] + 1.0;
+            let unroll_feather = feather_max.min(hidden_px);
+            if upward {
+                if orig_hit_top_fade.0 != 0.0 {
+                    pcold.fade[1] = orig_hit_top_fade.0;
+                    pcold.fade_origin[1] = orig_hit_top_fade.1;
+                }
+                let orig_end = if orig_paint_top_fade.0 != 0.0 {
+                    orig_paint_top_fade.1 + super::super::soft_edges::fade_extent(orig_paint_top_fade.0)
+                } else {
+                    f32::NEG_INFINITY
+                };
+                if unroll_active && slot_top + unroll_feather > paint_clip[1] && slot_top + unroll_feather > orig_end {
+                    pcold.paint_fade[1] = -unroll_feather;
+                    pcold.paint_fade_origin[1] = slot_top;
+                } else if orig_paint_top_fade.0 != 0.0 {
+                    pcold.paint_fade[1] = orig_paint_top_fade.0;
+                    pcold.paint_fade_origin[1] = orig_paint_top_fade.1;
+                }
+            } else if unroll_active {
+                pcold.paint_fade[1] = -unroll_feather;
+                pcold.paint_fade_origin[1] = slot_top;
+                pcold.fade[1] = -unroll_feather;
+                pcold.fade_origin[1] = slot_top;
+            }
+            // Soften the launching slot's bottom clip while the rising element still extends past
+            // it, tapering to 0 as its bottom clears the slot.
+            if clip[3] < crate::render::NO_CLIP[3] - 1.0
+                && let Some(p) = scene.presented(node_id)
+            {
+                let cur_bot_px = (cur_top_pt + p.rect.h * scale) * env_scale;
+                let below_px = (cur_bot_px - clip[3]).max(0.0);
+                if below_px > 0.5 {
+                    let feather = feather_max.min(below_px);
+                    pcold.paint_fade[3] = -feather;
+                    pcold.paint_fade_origin[3] = clip[3];
+                    pcold.fade[3] = -feather;
+                    pcold.fade_origin[3] = clip[3];
+                }
             }
             pinh.clip = clip;
             pinh.paint_clip = paint_clip;

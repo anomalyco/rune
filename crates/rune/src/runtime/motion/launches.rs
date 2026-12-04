@@ -414,6 +414,16 @@ impl Launches {
         self.flight(id).map(|l| l.source_rect[1])
     }
 
+    /// Remaining top hidden extent (physical pixels) still unrolling on an airborne launch.
+    pub(in crate::runtime) fn slot_hidden_top_px(&self, scene: &Scene, id: NodeId, scale: f32) -> f32 {
+        let Some(l) = self.flight(id) else { return 0.0 };
+        if l.hidden_top <= 0.5 || l.from_clip.is_none() {
+            return 0.0;
+        }
+        let travel = scene.get(id, prop::TRAVEL).map_or(1.0, |v| v.x.min(v.y)).clamp(0.0, 1.0);
+        (l.hidden_top * (1.0 - travel) * scale).max(0.0)
+    }
+
     /// Slot clip in physical pixels for an airborne `Tx::launch`: holds the bottom edge at the
     /// launching editor's clip bottom whenever the destination top sits above it (so a rising
     /// prompt can never paint over the toolbar below it), and unrolls lines that started scrolled
@@ -430,8 +440,9 @@ impl Launches {
         let l = self.flight(id)?;
         let fc = l.from_clip?;
         let travel = scene.get(id, prop::TRAVEL).map_or(1.0, |v| v.x.min(v.y)).clamp(0.0, 1.0);
-        let top_px = if l.hidden_top > 0.5 {
-            (drawn_top_pt + l.hidden_top * (1.0 - travel)) * scale
+        let rem_hidden = l.hidden_top * (1.0 - travel);
+        let top_px = if rem_hidden * scale > 0.5 {
+            (drawn_top_pt + rem_hidden) * scale
         } else {
             crate::render::NO_CLIP[1]
         };
