@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -14,7 +14,8 @@ use super::{Input, LayerSurface};
 use crate::drag_out::{DragImage, DragItem, DragOutStart, DragOutcome};
 use crate::el::Align;
 use crate::overlay::{Placement, ScreenEdge};
-use crate::platform::wayland::pipe::unix::make_pipe;
+use crate::platform::wayland::pipe::ReadOutcome;
+use crate::platform::wayland::pipe::unix::{CancelToken, make_pipe, read_fd_bounded};
 use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 use crate::window::FileStep;
 use crate::{KeyPolicy, OverlayInput, OverlayOptions};
@@ -645,9 +646,10 @@ fn layer_shell_drag_out_uses_press_serial_viewport_icon_streams_pipe_and_reports
     host_read_once(&conn);
     let _ = layer.dispatch();
 
-    let mut received = Vec::new();
-    std::fs::File::from(read_fd).read_to_end(&mut received).unwrap();
-    assert_eq!(received, b"file:///tmp/export.txt\r\n");
+    // `make_pipe()` sets `O_NONBLOCK` on `read_fd`; poll until the background writer reaches EOF.
+    let cancel = CancelToken::new().expect("cancel token");
+    let received = read_fd_bounded(read_fd, &cancel, 1024, Duration::from_secs(2));
+    assert_eq!(received, Some(ReadOutcome::Bytes(b"file:///tmp/export.txt\r\n".to_vec())));
 
     send_msg(&mut tx, source_id, 5, &2u32.to_ne_bytes()).unwrap(); // action(Move)
     send_msg(&mut tx, source_id, 3, &[]).unwrap(); // dnd_drop_performed
@@ -675,7 +677,7 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
     let opts = OverlayOptions { input: OverlayInput::All, ..Default::default() };
     let mut layer = LayerSurface::new(display, "dnd-foreign", placement(), true, &opts, None, false).unwrap();
     let other_opts = OverlayOptions { input: OverlayInput::None, ..Default::default() };
-    let _other = LayerSurface::new(display, "dnd-sibling", placement(), false, &other_opts, None, false).unwrap();
+    let other = LayerSurface::new(display, "dnd-sibling", placement(), false, &other_opts, None, false).unwrap();
 
     log.wait_for(|s| s.data_device_id != 0 && s.surface_ids.len() >= 2);
     host_read_once(&conn);
@@ -741,6 +743,8 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
     drop(layer);
     assert_eq!(*outcomes.lock().unwrap(), vec![DragOutcome::Cancelled]);
 
+    // Drop every foreign-display `LayerSurface` before disconnecting `conn` (`wl_display_disconnect`).
+    drop(other);
     drop(conn);
     drop(tx);
     handle.join().ok();
