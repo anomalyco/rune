@@ -749,6 +749,9 @@ impl TextSystem {
             layout = build(&mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &bold);
         }
         layout.align(align, justify::alignment(fit));
+        if !self.has_unresolved_fallback && layout_has_notdef(&layout) {
+            self.has_unresolved_fallback = true;
+        }
         let l = Rc::new(layout);
         self.layout_ids.build(&l);
         if cache {
@@ -760,4 +763,20 @@ impl TextSystem {
         }
         l
     }
+}
+
+fn layout_has_notdef(layout: &Layout<Ink>) -> bool {
+    for line in layout.lines() {
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                if crate::is_hidden_size(gr.run().font_size()) {
+                    continue;
+                }
+                if gr.glyphs().any(|g| g.id == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

@@ -380,7 +380,7 @@ fn compare(t: &GrowTrack, d: &Dev, path: &[Ev], e: Ev) {
     // Where the glide stops.
     let stage = match t.stage {
         Stage::Free => None,
-        Stage::StopAt(at) => Some(at),
+        Stage::StopAt(at) | Stage::RideTo(at) => Some(at),
     };
     assert_eq!(t.staged(), d.stage.is_some(), "staged after {}", what());
     assert_eq!(stage.map(f32::to_bits), d.stage.map(f32::to_bits), "stage after {}", what());
