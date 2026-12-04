@@ -47,10 +47,16 @@ const SOURCE_TO_PSBC_WEIGHT: usize = 32;
 
 /// Stored precompiled `.psbc` bytecode: zero-copy for `&'static [u8]` (e.g. `include_bytes!`),
 /// reference-counted for owned `Vec<u8>` so [`Sources::clone`] stays O(1).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum PsbcBytes {
     Static(&'static [u8]),
     Shared(Arc<[u8]>),
+}
+
+impl std::fmt::Debug for PsbcBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PsbcBytes({} bytes)", self.len())
+    }
 }
 
 impl PsbcBytes {
@@ -96,6 +102,12 @@ impl From<Cow<'static, [u8]>> for PsbcBytes {
 /// returned bytes to [`Sources`] via [`Sources::with_psbc`] or [`Sources::insert_psbc`].
 pub fn precompile_module(path: &str, source: &str) -> Result<Vec<u8>, ScriptError> {
     let path = normalize(path);
+    if !is_script_path(&path) {
+        return Err(ScriptError::new(
+            ErrorKind::Syntax,
+            format!("{path}: precompile_module only supports .js, .jsx, .ts, or .tsx modules"),
+        ));
+    }
     compile_one(&path, source).map(|m| m.to_bytes())
 }
 
@@ -149,7 +161,10 @@ impl Sources {
         self
     }
 
-    /// Attaches or replaces precompiled `.psbc` bytecode for `path`.
+    /// Attaches or replaces host-trusted precompiled `.psbc` bytecode for `path`.
+    ///
+    /// `.psbc` artifacts are intended for build-time or host-controlled caches only; untrusted
+    /// third-party scripts should always be compiled from source.
     pub fn insert_psbc(&mut self, path: impl AsRef<str>, bytes: impl Into<Cow<'static, [u8]>>) {
         self.psbc
             .insert(normalize(path.as_ref()), PsbcBytes::from(bytes.into()));
@@ -476,15 +491,19 @@ fn decode_or_compile(
     psbc: Option<&[u8]>,
 ) -> Result<psychoscript::CompiledModule, ScriptError> {
     if let Some(bytes) = psbc {
+        let has_fallback = source.is_some_and(|s| !s.is_empty());
         match psychoscript::CompiledModule::from_bytes(bytes) {
             Ok(compiled) if compiled.name() == path => return Ok(compiled),
-            Ok(_) if source.is_none() => {
+            Ok(compiled) if !has_fallback => {
                 return Err(ScriptError::new(
                     ErrorKind::Syntax,
-                    format!("{path}: precompiled module name does not match path"),
+                    format!(
+                        "{path}: precompiled module name '{}' does not match path",
+                        compiled.name()
+                    ),
                 ));
             }
-            Err(err) if source.is_none() => {
+            Err(err) if !has_fallback => {
                 return Err(ScriptError::new(
                     ErrorKind::Syntax,
                     format!("{path}: invalid precompiled module: {err}"),
@@ -492,7 +511,7 @@ fn decode_or_compile(
             }
             Ok(_) | Err(_) => {
                 // Invalid, stale-version, or path-mismatched `.psbc` falls back seamlessly to
-                // compiling the accompanying source text.
+                // compiling the non-empty accompanying source text.
             }
         }
     }
