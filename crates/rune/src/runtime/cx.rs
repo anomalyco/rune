@@ -40,6 +40,8 @@ pub(crate) struct ViewDefaults {
     pub(crate) option_tab: bool,
     /// [`Cx::no_focus_rescue`].
     pub(crate) no_focus_rescue: bool,
+    /// [`Cx::keyboard_focus_only`].
+    pub(crate) keyboard_focus_only: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -216,6 +218,7 @@ impl CxCore {
     pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
     pub(crate) fn option_tab(&mut self) { self.defaults.option_tab = true; }
     pub(crate) fn no_focus_rescue(&mut self) { self.defaults.no_focus_rescue = true; }
+    pub(crate) fn keyboard_focus_only(&mut self) { self.defaults.keyboard_focus_only = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -466,6 +469,46 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn no_focus_rescue(&mut self) { self.core.no_focus_rescue(); }
+    /// Keep pointer presses from focusing controls across this window, treating every non-textbox
+    /// control as [`El::keyboard_focus_only`](crate::El::keyboard_focus_only) (including internal
+    /// focusable parts of composite controls, `El::on_key` ancestors, focusable scroll regions,
+    /// caret-browsing hosts, and right-clicks under [`Self::web_focus`]). Useful for canvas- or
+    /// viewport-centred windows whose unfocused `on_key` owns the keyboard while no control has
+    /// focus.
+    ///
+    /// Text fields still take focus on click, and individual controls can opt back into
+    /// click-focus with [`El::focus_on_press`](crate::El::focus_on_press). For focus, clicking any
+    /// other control acts like clicking plain content (blurring a focused field unless
+    /// [`El::preserve_focus_on_press`](crate::El::preserve_focus_on_press) is set). Tab, modal
+    /// initial focus, [`Tx::focus`](crate::Tx::focus) and assistive technology still reach every
+    /// control. Off by default. Set it on every run of the view.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, col, el};
+    ///
+    /// #[derive(Default)]
+    /// struct App { runs: usize }
+    /// fn view(_: &App, cx: &mut Cx<App>) -> El {
+    ///     cx.keyboard_focus_only();
+    ///     col().size(120.0, 60.0)
+    ///         .child(el().key("run").role("button").size(80.0, 24.0).focusable(true)
+    ///             .on_press(|s: &mut App| s.runs += 1))
+    ///         .child(el().key("list").role("list").size(80.0, 24.0).focusable(true)
+    ///             .focus_on_press())
+    /// }
+    /// let mut rt = Runtime::new(App::default(), view, (120.0, 60.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// let (x, y) = rt.find("run").unwrap();
+    /// rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    /// assert_eq!(rt.state.runs, 1);
+    /// assert!(!rt.has_focus());
+    /// let (lx, ly) = rt.find("list").unwrap();
+    /// rt.pointer_down(lx, ly); rt.pointer_up(lx, ly); rt.frame(0.0);
+    /// let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    /// assert_eq!(focused.as_deref(), Some("list"));
+    /// ```
+    #[inline(always)]
+    pub fn keyboard_focus_only(&mut self) { self.core.keyboard_focus_only(); }
     /// Safe-area insets in logical points, in `[top, right, bottom, left]` order: the host
     /// override from [`Runtime::set_safe_area`](crate::Runtime::set_safe_area), else browser
     /// insets on the web, else `[0.0; 4]`. Apply these inside a full-canvas root so backgrounds

@@ -6,6 +6,10 @@ use crate::color::Color;
 use crate::el::{El, InputKeyFn, Outline, PressFn, RoleTag, SetValueFn, StepFn, StepLimitFn, Tx};
 use crate::states::downcast;
 
+/// Per-element pointer-press focus policy (overrides [`crate::Cx::keyboard_focus_only`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PressFocus { Default, KeyboardOnly, OnPress }
+
 #[derive(Clone)]
 pub(crate) struct FocusSpec {
     pub physical: Option<crate::input::physical_input::Handler>,
@@ -17,8 +21,8 @@ pub(crate) struct FocusSpec {
     /// `El::disabled(true)`: hard-disabled for focus regardless of builder order (unlike
     /// `El::aria_disabled`, which leaves focusability untouched).
     pub disabled: bool,
-    /// [`crate::El::keyboard_focus_only`]: Tab, modals and assistive tech can focus it, not pointer clicks.
-    pub keyboard_only: bool,
+    /// [`crate::El::keyboard_focus_only`] / [`crate::El::focus_on_press`].
+    pub press_focus: PressFocus,
     /// [`crate::El::autofocus`].
     pub autofocus: bool,
     pub order: i32,
@@ -87,7 +91,7 @@ impl crate::cold::Empty for FocusSpec {
         enabled: false,
         opt_out: false,
         disabled: false,
-        keyboard_only: false,
+        press_focus: PressFocus::Default,
         autofocus: false,
         order: 0,
         group: false,
@@ -228,7 +232,14 @@ impl El {
     ///     .on_press(|s: &mut App| s.runs += 1);
     /// ```
     pub fn keyboard_focus_only(mut self) -> Self {
-        self.cold_mut().focus.keyboard_only = true;
+        self.cold_mut().focus.press_focus = PressFocus::KeyboardOnly;
+        self
+    }
+    /// Take pointer-press focus even under [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only)
+    /// (or overriding an earlier [`El::keyboard_focus_only`]). Has no effect on an unfocusable
+    /// element or in a window without `Cx::keyboard_focus_only`.
+    pub fn focus_on_press(mut self) -> Self {
+        self.cold_mut().focus.press_focus = PressFocus::OnPress;
         self
     }
     /// Positive overrides precede document order (0); negative values skip Tab only.

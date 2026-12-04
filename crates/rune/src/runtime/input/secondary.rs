@@ -164,7 +164,7 @@ impl RuntimeCore {
     fn secondary_focus_control(&self, i: usize) -> Option<String> {
         if !self.commit.defaults.web_focus { return None; }
         let c = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .find(|&j| self.can_focus(j) && !self.tree.nodes[j].focus.keyboard_only)?;
+            .find(|&j| self.can_focus(j) && (self.tree.nodes[j].input.is_some() || self.allows_press_focus(&self.tree.nodes[j])))?;
         self.tree.nodes[c].input.is_none().then(|| self.tree.nodes[c].path.clone())
     }
 

@@ -167,6 +167,18 @@ impl RuntimeCore {
         n.focus.enabled || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role))
     }
 
+    /// Whether a pointer press may focus non-textbox node `n`: false when marked
+    /// [`El::keyboard_focus_only`], or under [`Cx::keyboard_focus_only`] unless marked
+    /// [`El::focus_on_press`].
+    #[inline]
+    pub(in crate::runtime) fn allows_press_focus(&self, n: &Node) -> bool {
+        match n.focus.press_focus {
+            crate::el::PressFocus::Default => !self.commit.defaults.keyboard_focus_only,
+            crate::el::PressFocus::KeyboardOnly => false,
+            crate::el::PressFocus::OnPress => true,
+        }
+    }
+
     /// Whether `n` itself (ignoring ancestors) can take keyboard focus or is an editable text
     /// field that has not opted out (`El::disabled`, `El::focusable(false)`).
     pub(super) fn locally_focusable(&self, n: &Node) -> bool {
