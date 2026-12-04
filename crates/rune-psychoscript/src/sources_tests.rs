@@ -1,11 +1,51 @@
 //! Tests for build-time `.psbc` module precompilation ([`precompile_module`]) and runtime
 //! `.psbc` loading on [`Sources`] / [`Compiled`].
 
+#[cfg(feature = "runtime")]
 use rune::{Cx, Env, Runtime};
 
-use crate::{Data, ErrorKind, Script, ScriptOptions, Sources, precompile_module};
+#[cfg(feature = "runtime")]
+use crate::{Data, Script, ScriptOptions};
+use crate::{ErrorKind, Sources, precompile_module};
 
 #[test]
+fn psbc_precompile_and_compile_work_without_runtime() {
+    let ts = "export function add(a: number, b: number): number { return a + b; }";
+    let jsx = "export default function Box() { return <row><text>ok</text></row>; }";
+    let init = "const { add } = require('./math'); module.exports = { sum: () => add(1, 2) };";
+
+    let psbc_ts = precompile_module(".\\math.ts", ts).expect("precompile math.ts");
+    let psbc_jsx = precompile_module("./box.jsx", jsx).expect("precompile box.jsx");
+    let psbc_init = precompile_module("init.js", init).expect("precompile init.js");
+
+    let sources = Sources::new()
+        .with("math.ts", ts)
+        .with("box.jsx", jsx)
+        .with("init.js", init)
+        .with_psbc("math.ts", psbc_ts)
+        .with_psbc("box.jsx", psbc_jsx)
+        .with_psbc("init.js", psbc_init);
+
+    let compiled = sources.compile().expect("compile psbc");
+    assert_eq!(compiled.compiled_module_count(), 3);
+    assert!(compiled.with_entry("box.jsx").is_ok());
+
+    let par = sources.compile_parallel().expect("compile_parallel psbc");
+    assert_eq!(par.compiled_module_count(), 3);
+
+    let lazy = sources.compile_lazy().expect("compile_lazy psbc");
+    assert_eq!(lazy.compiled_module_count(), 1);
+
+    let err = precompile_module("data.json", "{}").expect_err("json must be rejected");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+
+    let corrupt = Sources::new().with_psbc("init.js", b"corrupt".as_slice());
+    let err = corrupt.compile().expect_err("corrupt psbc-only must fail");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+}
+
+#[test]
+#[cfg(feature = "runtime")]
 fn psbc_roundtrip_cjs_esm_ts_jsx_tsx_and_multifile_require() {
     let math_ts = r#"
 export interface Pair {
@@ -136,6 +176,7 @@ module.exports = {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn psbc_stack_traces_match_source_compilation_line_and_column() {
     let helper_ts = r#"export interface Config {
     readonly factor: number;
@@ -211,6 +252,7 @@ export default {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn psbc_two_half_with_entry_compile_lazy_and_compile_parallel() {
     let app_js = r#"
 const shared = require("./shared");
@@ -328,6 +370,7 @@ module.exports = { who() { return shared.id + ":" + ui.part; } };
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn psbc_corrupted_wrong_version_and_wrong_path_fall_back_to_source() {
     let init_src = r#"
 const helper = require("./helper");
@@ -391,6 +434,7 @@ module.exports = { total() { return helper.n + other.n; } };
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn psbc_only_modules_without_source_text_work_and_report_invalid_bytes() {
     let init_ts = r#"
 import { answer } from "./dep.ts";
