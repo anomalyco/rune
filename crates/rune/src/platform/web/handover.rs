@@ -5,7 +5,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 use winit::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
 use crate::time::Instant;
 use super::{
-    Browser, Start, Wake, after, error,
+    Browser, Start, Wake, after,
     gpu::{self, Draw, Loss},
     health, pipelines, recovery::CpuCanvasFallback, web_math, yield_turn,
 };
@@ -55,11 +55,10 @@ impl Browser {
         }
         let Some(loss) = loss else { return false };
         let Some(window) = self.window.clone() else { return false };
-        let canvas = window.canvas();
         let why = loss.reason();
         if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
             self.enter_terminal_gpu_loss(why.to_owned());
-            self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
+            let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
             return false;
         }
         if !loss.is_webgl() {
@@ -69,13 +68,12 @@ impl Browser {
         match web_math::loss_action_for_policy(self.gpu_loss_policy, true, self.start == Start::GpuFirst, self.embedded, self.document) {
             web_math::LossAction::TerminalLatch => {
                 self.enter_terminal_gpu_loss(why.to_owned());
-                self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
+                let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
                 return false;
             }
             web_math::LossAction::Fatal => {
-                self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
-                error(&format!("The GPU device was lost ({why}). Reload the page to draw again."), canvas.as_ref(), self.embedded, self.document);
-                self.end(event_loop);
+                let message = format!("The GPU device was lost ({why}). Reload the page to draw again.");
+                self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::DeviceLost, why, &message);
                 return true;
             }
             web_math::LossAction::PauseForRestore => {
@@ -107,8 +105,8 @@ impl Browser {
                 false
             }
             CpuCanvasFallback::NoCpuCanvas => {
-                error(&format!("The GPU device was lost ({why}). Reload the page to draw again."), canvas.as_ref(), self.embedded, self.document);
-                self.end(event_loop);
+                let message = format!("The GPU device was lost ({why}). Reload the page to draw again.");
+                self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::DeviceLost, why, &message);
                 true
             }
             CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
@@ -129,17 +127,13 @@ impl Browser {
         self.cancel_webgpu_recovery();
         if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
             self.enter_terminal_gpu_loss(format!("The GPU rejected Rune's shader ({why})."));
-            self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
+            let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
             return false;
         }
         let Some(window) = self.window.clone() else { return false };
-        let canvas = window.canvas();
         if self.start == Start::GpuFirst || self.embedded || self.document {
             let message = format!("The GPU rejected Rune's shader ({why}).");
-            self.shared.set_window_error(Some(message.clone()));
-            self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
-            error(&message, canvas.as_ref(), self.embedded, self.document);
-            self.end(event_loop);
+            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Shader, &why, &message);
             return true;
         }
         let warn = format!("rune: the GPU rejected the renderer shader ({why}); the page draws on the CPU");
@@ -150,15 +144,12 @@ impl Browser {
             Some("web.gpu.failed"),
         ) {
             CpuCanvasFallback::Switched => {
-                self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
+                let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
                 false
             }
             CpuCanvasFallback::NoCpuCanvas => {
                 let message = format!("The GPU rejected Rune's shader ({why}).");
-                self.shared.set_window_error(Some(message.clone()));
-                self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
-                error(&message, canvas.as_ref(), self.embedded, self.document);
-                self.end(event_loop);
+                self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Shader, &why, &message);
                 true
             }
             CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
@@ -331,7 +322,7 @@ impl Browser {
             }
         };
         if let Some((stage, why)) = fallback {
-            self.notify_gpu_fallback(stage, &why);
+            let _ = self.notify_gpu_fallback(stage, &why);
         } else if watch_webgl {
             self.ensure_webgl_watch();
         }
@@ -471,7 +462,7 @@ impl Browser {
             return;
         }
         self.cancel_webgpu_recovery();
-        self.notify_gpu_fallback(
+        let _ = self.notify_gpu_fallback(
             crate::GpuFallbackStage::HandoverTimeout,
             "GPU hand-over frame timed out",
         );

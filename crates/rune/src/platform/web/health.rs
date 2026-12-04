@@ -17,7 +17,9 @@ extern "C" {
     #[wasm_bindgen(js_name = isSoftwareDevice)]
     fn is_software_device_js(device: &JsValue) -> bool;
     #[wasm_bindgen(js_name = dispatchGpuFallback)]
-    fn dispatch_gpu_fallback_js(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str);
+    fn dispatch_gpu_fallback_js(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) -> bool;
+    #[wasm_bindgen(js_name = canvasHiddenOrDetached)]
+    fn canvas_hidden_or_detached_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
     #[wasm_bindgen(js_name = watchGpu)]
     fn watch_gpu(device: &JsValue, on_error: &js_sys::Function, on_lost: &js_sys::Function, terminal: bool);
     #[wasm_bindgen(js_name = restoreGpu)]
@@ -55,9 +57,15 @@ pub(super) fn is_software_device(device: &wgpu::Device) -> bool {
     js_device(device).is_some_and(is_software_device_js)
 }
 
-/// Dispatches a bubbling `runegpufallback` DOM `CustomEvent` on `canvas`.
-pub(super) fn dispatch_gpu_fallback(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) {
-    dispatch_gpu_fallback_js(canvas, stage, reason);
+/// Dispatches a bubbling, cancelable `runegpufallback` DOM `CustomEvent` on `canvas`.
+/// Returns `true` when a listener called `event.preventDefault()`.
+pub(super) fn dispatch_gpu_fallback(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) -> bool {
+    dispatch_gpu_fallback_js(canvas, stage, reason)
+}
+
+/// Whether `canvas` is detached from the document or has no CSS layout box (`display: none` / `hidden`).
+pub(super) fn canvas_hidden_or_detached(canvas: &web_sys::HtmlCanvasElement) -> bool {
+    canvas_hidden_or_detached_js(canvas)
 }
 
 /// Validation, out-of-memory and internal error scopes on the JS device.

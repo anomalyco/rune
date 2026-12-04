@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { dispatchGpuFallback, isSoftwareDevice, restoreGpu, watchGpu } from './health.js';
+import { canvasHiddenOrDetached, dispatchGpuFallback, isSoftwareDevice, restoreGpu, watchGpu } from './health.js';
 
 test('restoreGpu clears foreign onuncapturederror without duplicating watchGpu listeners', async () => {
     let resolveLost;
@@ -64,16 +64,42 @@ test('isSoftwareDevice detects fallback flag and software rasterizer metadata', 
     assert.equal(isSoftwareDevice({ adapterInfo: { description: 'Microsoft Basic Render Driver' } }), true);
 });
 
-test('dispatchGpuFallback emits bubbling runegpufallback CustomEvent with stage and reason', () => {
+test('dispatchGpuFallback emits bubbling cancelable runegpufallback CustomEvent and reports preventDefault', () => {
     const dispatched = [];
     const canvas = { dispatchEvent(ev) { dispatched.push(ev); return true; } };
-    dispatchGpuFallback(canvas, 'init', 'software/fallback GPU adapter rejected');
+    const prevented = dispatchGpuFallback(canvas, 'init', 'software/fallback GPU adapter rejected');
+    assert.equal(prevented, false);
     assert.equal(dispatched.length, 1);
     assert.equal(dispatched[0].type, 'runegpufallback');
     assert.equal(dispatched[0].bubbles, true);
+    assert.equal(dispatched[0].cancelable, true);
     assert.deepEqual(dispatched[0].detail, {
         stage: 'init',
         reason: 'software/fallback GPU adapter rejected',
     });
-    assert.doesNotThrow(() => dispatchGpuFallback(null, 'device_lost', 'lost'));
+
+    const canceledCanvas = {
+        dispatchEvent(ev) {
+            ev.preventDefault();
+            return !ev.defaultPrevented;
+        },
+    };
+    assert.equal(dispatchGpuFallback(canceledCanvas, 'init', 'no adapter'), true);
+
+    const preventOnlyCanvas = {
+        dispatchEvent(ev) {
+            ev.preventDefault();
+        },
+    };
+    assert.equal(dispatchGpuFallback(preventOnlyCanvas, 'device_lost', 'lost'), true);
+
+    assert.equal(dispatchGpuFallback(null, 'device_lost', 'lost'), false);
+});
+
+test('canvasHiddenOrDetached detects removed and display:none canvases while preserving visible ones', () => {
+    assert.equal(canvasHiddenOrDetached(null), false);
+    assert.equal(canvasHiddenOrDetached({ isConnected: true, getClientRects: () => [{ width: 320, height: 240 }] }), false);
+    assert.equal(canvasHiddenOrDetached({ isConnected: true, getClientRects: () => [{ width: 0, height: 0 }] }), false);
+    assert.equal(canvasHiddenOrDetached({ isConnected: false, getClientRects: () => [{ width: 320, height: 240 }] }), true);
+    assert.equal(canvasHiddenOrDetached({ isConnected: true, getClientRects: () => [] }), true);
 });

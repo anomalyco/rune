@@ -21,7 +21,7 @@ use crate::Env;
 use super::app::StartedWebApp;
 use super::gpu::Draw;
 use super::web_math::islands::IslandRegistry;
-use super::{Running, Wake, error, frame, gpu, input, page, platform, web_math};
+use super::{Running, Wake, error, error_with_options, frame, gpu, health, input, page, platform, web_math};
 
 mod pending;
 
@@ -80,6 +80,35 @@ struct IslandSlot {
 }
 
 impl IslandSlot {
+    fn fail_gpu_init(&mut self, message: &str, mut on_gpu_fallback: Option<crate::app::OnGpuFallback>) {
+        let canvas = self.window.canvas();
+        self.borrowed.give_back_styles();
+        let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
+        if self.independent_shared {
+            self.shared.set_window_error(Some(message.to_owned()));
+        }
+        let fallback_prevented = canvas.as_ref().is_some_and(|c| {
+            health::dispatch_gpu_fallback(c, crate::GpuFallbackStage::Init.as_str(), message)
+        });
+        if let Some(hook) = &mut on_gpu_fallback {
+            let fallback = crate::GpuFallback::new(crate::GpuFallbackStage::Init, message);
+            hook(&fallback);
+        }
+        let canvas_hidden_after = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
+        let quitting = self.control.unmount_requested()
+            || (self.independent_quit_unmounts && self.shared.quitting.load(Ordering::Acquire));
+        error_with_options(
+            message,
+            canvas.as_ref(),
+            true,
+            false,
+            fallback_prevented,
+            canvas_hidden_before,
+            canvas_hidden_after,
+            quitting,
+        );
+    }
+
     fn close(self) {
         self.control.mark_mounted(false);
         if let Some(mut r) = self.running.borrow_mut().take() {
@@ -336,10 +365,12 @@ impl IslandManager {
                 continue;
             }
             let fonts = slot.fonts.borrow_mut().take().unwrap_or_default();
-            let ready = match slot.pending_gpu.borrow_mut().take() {
+            let taken = slot.pending_gpu.borrow_mut().take();
+            let ready = match taken {
                 Some(Ok(ready)) => ready,
                 Some(Err(e)) => {
-                    error(&e, slot.window.canvas().as_ref(), true, false);
+                    let on_gpu_fallback = slot.pending.as_mut().and_then(|p| p.on_gpu_fallback.take());
+                    slot.fail_gpu_init(&e, on_gpu_fallback);
                     failed_ids.push(slot.id);
                     continue;
                 }
@@ -361,6 +392,7 @@ impl IslandManager {
             let window_key = pending.window_key.clone();
             let on_ready = pending.on_ready.take();
             let frame_reports = crate::frame::encoded::FrameReports::new(pending.on_frame_encoded.take(), Some(&window_key));
+            let on_gpu_fallback = pending.on_gpu_fallback.take();
             let late_fonts = std::mem::take(&mut pending.late_font_urls);
             let scale = slot.window.scale_factor() as f32;
             let max_dim = ready.gpu.device.limits().max_texture_dimension_2d.max(1);
@@ -425,7 +457,7 @@ impl IslandManager {
             ) {
                 Ok(side) => side,
                 Err(e) => {
-                    error(&e, slot.window.canvas().as_ref(), true, false);
+                    slot.fail_gpu_init(&e, on_gpu_fallback);
                     failed_ids.push(slot.id);
                     continue;
                 }

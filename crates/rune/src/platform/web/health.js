@@ -30,14 +30,30 @@ export function isSoftwareDevice(device) {
     return fields.some((value) => typeof value === 'string' && SOFTWARE_ADAPTER_RE.test(value));
 }
 
-// Dispatches a bubbling `runegpufallback` CustomEvent on `canvas` when Rune permanently falls
-// back off the GPU or exhausts GPU recovery, mirroring `runepresent` in `bridge.js`.
+// Dispatches a bubbling, cancelable `runegpufallback` CustomEvent on `canvas` when Rune
+// permanently falls back off the GPU or exhausts GPU recovery, mirroring `runepresent` in
+// `bridge.js` and browser error events (`uncapturederror`, `webglcontextlost`). Returns `true`
+// when a listener called `event.preventDefault()` to suppress Rune's default error overlay.
 export function dispatchGpuFallback(canvas, stage, reason) {
-    if (!canvas || typeof canvas.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') return;
-    canvas.dispatchEvent(new CustomEvent('runegpufallback', {
+    if (!canvas || typeof canvas.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') return false;
+    const event = new CustomEvent('runegpufallback', {
         bubbles: true,
+        cancelable: true,
         detail: { stage, reason },
-    }));
+    });
+    return canvas.dispatchEvent(event) === false || !!event.defaultPrevented;
+}
+
+// Whether `canvas` is detached from the document or has no CSS layout box (removed or hidden with
+// `display: none` / `hidden`, either on the canvas itself or an ancestor container).
+export function canvasHiddenOrDetached(canvas) {
+    if (!canvas) return false;
+    if (canvas.isConnected === false) return true;
+    if (typeof canvas.getClientRects === 'function') {
+        const rects = canvas.getClientRects();
+        if (rects && rects.length === 0) return true;
+    }
+    return false;
 }
 
 // Calls `onError(kind, message)` for each uncaptured error and keeps it out of the browser's own

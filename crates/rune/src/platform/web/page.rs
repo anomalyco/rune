@@ -112,7 +112,8 @@ pub(super) fn route(href: &str) -> bool {
 /// What Rune changed on the page, to put back when the app ends.
 #[derive(Default)]
 pub(super) struct Borrowed {
-    canvas: Option<(web_sys::HtmlCanvasElement, String, Vec<(&'static str, Option<String>)>)>,
+    canvas_style: Option<(web_sys::HtmlCanvasElement, String)>,
+    canvas_attrs: Option<(web_sys::HtmlCanvasElement, Vec<(&'static str, Option<String>)>)>,
     body: Option<String>,
     title: Option<String>,
 }
@@ -124,7 +125,8 @@ impl Borrowed {
     /// Remembers a canvas the page owns, before Rune styles it.
     pub(super) fn canvas(&mut self, canvas: &web_sys::HtmlCanvasElement) {
         let attributes = CANVAS_ATTRIBUTES.iter().map(|&name| (name, canvas.get_attribute(name))).collect();
-        self.canvas = Some((canvas.clone(), canvas.style().css_text(), attributes));
+        self.canvas_style = Some((canvas.clone(), canvas.style().css_text()));
+        self.canvas_attrs = Some((canvas.clone(), attributes));
     }
 
     /// Remembers the body's inline style and the title, before Rune takes over the viewport.
@@ -133,15 +135,29 @@ impl Borrowed {
         self.title = Some(document.title());
     }
 
-    pub(super) fn give_back(self) {
-        if let Some((canvas, css, attributes)) = self.canvas {
+    /// Restores the borrowed canvas inline style, body style, and document title while keeping
+    /// canvas attributes (such as `data-rune-canvas`) until [`Self::give_back`]. Calling this
+    /// before fatal `runegpufallback` dispatch ensures host fallback styles are never clobbered
+    /// when the event loop exits.
+    pub(super) fn give_back_styles(&mut self) {
+        if let Some((canvas, css)) = self.canvas_style.take() {
             canvas.style().set_css_text(&css);
+        }
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+        if let (Some(css), Some(body)) = (self.body.take(), document.body()) {
+            body.style().set_css_text(&css);
+        }
+        if let Some(title) = self.title.take() {
+            document.set_title(&title);
+        }
+    }
+
+    pub(super) fn give_back(mut self) {
+        self.give_back_styles();
+        if let Some((canvas, attributes)) = self.canvas_attrs.take() {
             for (name, value) in attributes {
                 match value { Some(value) => canvas.set_attribute(name, &value).ok(), None => canvas.remove_attribute(name).ok() };
             }
         }
-        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-        if let (Some(css), Some(body)) = (self.body, document.body()) { body.style().set_css_text(&css); }
-        if let Some(title) = self.title { document.set_title(&title); }
     }
 }
