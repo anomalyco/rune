@@ -140,7 +140,8 @@ pub(in crate::window) struct VideoLayers {
     unused_since: Option<Instant>,
     opaque: Opaque,
     /// The swap chain stays premultiplied whether a clip wants a layer or not: its display may
-    /// follow an opaque swap chain's presents with its refresh rate (`vrr_guard`).
+    /// follow an opaque swap chain's presents with its refresh rate (`vrr_guard`), or the window
+    /// itself is transparent and owns its premultiplied alpha mode.
     hold: bool,
     /// Latched when switching the swap chain to premultiplied failed, preventing retry loops.
     alpha_refused: bool,
@@ -148,7 +149,15 @@ pub(in crate::window) struct VideoLayers {
 
 impl VideoLayers {
     /// Before a frame's surfaces are prepared: steps each drawn clip and carries out its effect.
-    pub(in crate::window) fn frame(&mut self, draws: &[SurfaceDraw], instances: &[crate::render::Instance], handover: Option<&Handover>, premultiplied: bool, punch_ready: bool) -> Frame {
+    pub(in crate::window) fn frame(
+        &mut self,
+        draws: &[SurfaceDraw],
+        instances: &[crate::render::Instance],
+        handover: Option<&Handover>,
+        premultiplied: bool,
+        punch_ready: bool,
+        fixed_alpha: bool,
+    ) -> Frame {
         let mut out = Frame::default();
         let window_ready = handover.is_some() && premultiplied && punch_ready && enabled();
         let isolated_now = crate::render::isolated_surfaces(draws, instances);
@@ -234,12 +243,20 @@ impl VideoLayers {
         {
             h.commit().ok();
         }
-        self.finish_frame(wanted, premultiplied, handover.map(|_| crate::time::now()), &mut out);
+        self.finish_frame(wanted, premultiplied, fixed_alpha, handover.map(|_| crate::time::now()), &mut out);
         out
     }
 
     /// `handed`: the instant of a frame drawn on DirectComposition's visual.
-    fn finish_frame(&mut self, wanted: bool, premultiplied: bool, handed: Option<Instant>, out: &mut Frame) {
+    /// `fixed_alpha`: the window owns its swap-chain alpha mode (e.g. a transparent window), so
+    /// `VideoLayers` never asks `Host::rebind_alpha` to switch it.
+    fn finish_frame(&mut self, wanted: bool, premultiplied: bool, fixed_alpha: bool, handed: Option<Instant>, out: &mut Frame) {
+        if fixed_alpha {
+            self.pending_alpha = None;
+            self.unused_since = None;
+            self.opaque = Opaque::Idle;
+            return;
+        }
         self.follow_alpha(wanted || self.hold, premultiplied, handed);
         out.again |= self.pending_alpha.is_some();
     }
@@ -284,6 +301,10 @@ impl VideoLayers {
         self.hold = on;
         if on {
             self.alpha_refused = false;
+            self.unused_since = None;
+            if self.pending_alpha == Some(false) {
+                self.pending_alpha = None;
+            }
             self.opaque = Opaque::Idle;
         }
     }

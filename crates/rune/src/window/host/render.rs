@@ -262,7 +262,7 @@ pub(super) fn prepare_window_render(
     {
         let rt = host.app.rt_mut();
         #[cfg(target_os = "windows")]
-        let mut layers_again = false;
+        let (fixed_alpha, mut layers_again) = (host.options.transparent, false);
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, rt| {
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
             #[cfg(target_os = "windows")]
@@ -270,7 +270,7 @@ pub(super) fn prepare_window_render(
                 let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
                 let native = &mut l.native;
-                let layers = native.video_layers.frame(&rt.surfaces, &rt.instances, native.mode.handover(), premultiplied, punch_ready);
+                let layers = native.video_layers.frame(&rt.surfaces, &rt.instances, native.mode.handover(), premultiplied, punch_ready, fixed_alpha);
                 renderer.set_punched_surfaces(layers.punched);
                 layers_again = layers.again;
             }

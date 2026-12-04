@@ -161,3 +161,16 @@ pub(crate) const fn vrr_alpha_mode(
         None
     }
 }
+
+/// Whether `VideoLayers` holds the swap chain in `PreMultiplied` alpha rather than downgrading
+/// back to `Opaque` after `OPAQUE_AFTER`: true for transparent windows (whose swap-chain alpha
+/// mode is fixed by window transparency) and NVIDIA DirectComposition surfaces (`vrr_guard`),
+/// whenever the configured surface actually composites `PreMultiplied`.
+pub(crate) const fn hold_premultiplied(
+    transparent: bool,
+    vendor: u32,
+    alpha_mode: wgpu::CompositeAlphaMode,
+) -> bool {
+    (transparent || vrr_guard(vendor))
+        && matches!(alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied)
+}

@@ -93,14 +93,14 @@ fn pending_alpha_requests_immediate_followup_frame_and_stops_after_refusal() {
 
     // Already premultiplied from initial configuration: no pending switch and no extra frame.
     let mut out = Frame::default();
-    layers.finish_frame(false, true, Some(now), &mut out);
+    layers.finish_frame(false, true, false, Some(now), &mut out);
     assert!(!out.again);
     assert_eq!(layers.take_alpha(), None);
 
     // If a handed-over surface is not yet premultiplied, finish_frame queues the switch AND
     // marks `again` so the rebind commits immediately rather than waiting for unrelated input.
     let mut out = Frame::default();
-    layers.finish_frame(false, false, Some(now), &mut out);
+    layers.finish_frame(false, false, false, Some(now), &mut out);
     assert!(out.again);
     assert!(layers.needs_frame());
     assert_eq!(layers.take_alpha(), Some(true));
@@ -109,14 +109,14 @@ fn pending_alpha_requests_immediate_followup_frame_and_stops_after_refusal() {
     // frames do not spin in an infinite redraw loop.
     layers.alpha_failed(true);
     let mut out = Frame::default();
-    layers.finish_frame(true, false, Some(now), &mut out);
+    layers.finish_frame(true, false, false, Some(now), &mut out);
     assert!(!out.again);
     assert_eq!(layers.take_alpha(), None);
 
     // Re-arming hold (e.g. after switching to a new adapter) clears the refusal latch.
     layers.hold_premultiplied(true);
     let mut out = Frame::default();
-    layers.finish_frame(false, false, Some(now), &mut out);
+    layers.finish_frame(false, false, false, Some(now), &mut out);
     assert!(out.again);
     assert_eq!(layers.take_alpha(), Some(true));
 }
@@ -140,7 +140,7 @@ fn an_idle_window_wakes_after_opaque_after_and_draws_the_frame_that_drops_premul
     let mut out = Frame::default();
 
     // The clip's layer went (paused, gone): premultiplied, handed, no clip wanting a layer.
-    layers.finish_frame(false, true, Some(t0), &mut out);
+    layers.finish_frame(false, true, false, Some(t0), &mut out);
     assert!(!out.again);
     assert_eq!(layers.take_alpha(), None);
     assert!(!layers.needs_frame(), "nothing to draw until OPAQUE_AFTER");
@@ -157,7 +157,7 @@ fn an_idle_window_wakes_after_opaque_after_and_draws_the_frame_that_drops_premul
 
     // That frame queues the opaque switch.
     let mut out = Frame::default();
-    layers.finish_frame(false, true, Some(t0 + OPAQUE_AFTER), &mut out);
+    layers.finish_frame(false, true, false, Some(t0 + OPAQUE_AFTER), &mut out);
     assert!(out.again);
     assert_eq!(layers.take_alpha(), Some(false));
     assert!(!layers.needs_frame());
@@ -165,7 +165,7 @@ fn an_idle_window_wakes_after_opaque_after_and_draws_the_frame_that_drops_premul
 
     // Opaque now: nothing more to wait for.
     let mut out = Frame::default();
-    layers.finish_frame(false, false, Some(t0 + OPAQUE_AFTER * 2), &mut out);
+    layers.finish_frame(false, false, false, Some(t0 + OPAQUE_AFTER * 2), &mut out);
     assert_eq!((layers.opaque_deadline(), layers.take_alpha(), out.again), (None, None, false));
 }
 
@@ -176,9 +176,9 @@ fn no_opaque_wake_while_a_clip_wants_a_layer_held_released_or_not_handed() {
 
     // A clip wanting its layer again before the deadline cancels it.
     let mut layers = VideoLayers::default();
-    layers.finish_frame(false, true, Some(t0), &mut out);
+    layers.finish_frame(false, true, false, Some(t0), &mut out);
     assert!(layers.opaque_deadline().is_some());
-    layers.finish_frame(true, true, Some(t0 + OPAQUE_AFTER / 2), &mut out);
+    layers.finish_frame(true, true, false, Some(t0 + OPAQUE_AFTER / 2), &mut out);
     assert_eq!(layers.opaque_deadline(), None);
     assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER * 2));
 
@@ -186,10 +186,10 @@ fn no_opaque_wake_while_a_clip_wants_a_layer_held_released_or_not_handed() {
     // waiting cancels the wake.
     let mut layers = VideoLayers::default();
     layers.hold_premultiplied(true);
-    layers.finish_frame(false, true, Some(t0), &mut out);
+    layers.finish_frame(false, true, false, Some(t0), &mut out);
     assert_eq!(layers.opaque_deadline(), None);
     let mut layers = VideoLayers::default();
-    layers.finish_frame(false, true, Some(t0), &mut out);
+    layers.finish_frame(false, true, false, Some(t0), &mut out);
     layers.hold_premultiplied(true);
     assert_eq!(layers.opaque_deadline(), None);
     assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER) && !layers.needs_frame());
@@ -197,18 +197,18 @@ fn no_opaque_wake_while_a_clip_wants_a_layer_held_released_or_not_handed() {
     // Covered, minimised or gone (`release`): no wake; the next frame drawn switches, as the
     // time since the last clip still counts.
     let mut layers = VideoLayers::default();
-    layers.finish_frame(false, true, Some(t0), &mut out);
+    layers.finish_frame(false, true, false, Some(t0), &mut out);
     layers.release(None);
     assert_eq!(layers.opaque_deadline(), None);
     assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER) && !layers.needs_frame());
     let mut out = Frame::default();
-    layers.finish_frame(false, true, Some(t0 + OPAQUE_AFTER), &mut out);
+    layers.finish_frame(false, true, false, Some(t0 + OPAQUE_AFTER), &mut out);
     assert_eq!(layers.take_alpha(), Some(false));
 
     // Opaque already, or not on DirectComposition: nothing to switch.
     for (premultiplied, handed) in [(false, true), (true, false), (false, false)] {
         let mut layers = VideoLayers::default();
-        layers.finish_frame(false, premultiplied, handed.then_some(t0), &mut out);
+        layers.finish_frame(false, premultiplied, false, handed.then_some(t0), &mut out);
         assert_eq!(layers.opaque_deadline(), None, "premultiplied {premultiplied}, handed {handed}");
         assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER * 2));
     }
@@ -240,7 +240,7 @@ fn drawn_frames_switch_alpha_when_they_did_before_the_wake() {
                 let (wanted, premultiplied, handed, gap) = alphabet[i];
                 now += Duration::from_millis(gap);
                 let mut out = Frame::default();
-                layers.finish_frame(wanted, premultiplied, handed.then_some(now), &mut out);
+                layers.finish_frame(wanted, premultiplied, false, handed.then_some(now), &mut out);
                 let want = reference_frame(&mut since, premultiplied, handed, wanted, now);
                 assert_eq!(layers.take_alpha(), want, "{seq:?}");
                 assert_eq!(out.again, want.is_some(), "{seq:?}");
@@ -374,4 +374,75 @@ fn layered_clip_entering_rotated_layer_unlayers_immediately_and_retires_visual_o
         layers.needs_frame_with(|_, size| size == (64, 36)),
         "an isolated Layered clip must request a frame to unlayer"
     );
+}
+
+#[test]
+fn transparent_dcomp_window_settles_idle_after_opaque_after_without_spinning() {
+    use crate::window::win32::handover::hold_premultiplied;
+    use wgpu::CompositeAlphaMode::PreMultiplied;
+
+    let t0 = crate::time::now();
+
+    // Every GPU vendor (AMD, Intel, NVIDIA, WARP): a transparent DirectComposition window
+    // configured with PreMultiplied holds premultiplied alpha and passes fixed_alpha = true.
+    for vendor in [0x1002_u32, 0x8086, 0x10DE, 0x1414] {
+        let mut layers = VideoLayers::default();
+        layers.hold_premultiplied(hold_premultiplied(true, vendor, PreMultiplied));
+
+        // Initial static frame at t0, then idle past OPAQUE_AFTER (2 s) and beyond.
+        for step in [0, 1, 2, 3, 5] {
+            let now = t0 + OPAQUE_AFTER * step;
+            let mut out = Frame::default();
+            layers.finish_frame(false, true, true, Some(now), &mut out);
+            assert_eq!(layers.opaque_deadline(), None, "vendor {vendor:#x} step {step}");
+            assert!(!layers.opaque_due(|| now + OPAQUE_AFTER), "vendor {vendor:#x} step {step}");
+            assert!(!layers.needs_frame(), "vendor {vendor:#x} step {step}");
+            assert!(!out.again, "vendor {vendor:#x} step {step} must not spin");
+            assert_eq!(layers.take_alpha(), None, "vendor {vendor:#x} step {step}");
+        }
+    }
+
+    // Defense-in-depth: even if hold were false and an opaque switch was previously armed or
+    // queued, fixed_alpha = true clears it and settles idle without requesting rebind_alpha.
+    let mut layers = VideoLayers::default();
+    let mut out = Frame::default();
+    layers.finish_frame(false, true, false, Some(t0), &mut out);
+    assert!(layers.opaque_deadline().is_some());
+    layers.finish_frame(false, true, false, Some(t0 + OPAQUE_AFTER), &mut out);
+    assert!(layers.needs_frame());
+    let mut out = Frame::default();
+    layers.finish_frame(false, true, true, Some(t0 + OPAQUE_AFTER * 2), &mut out);
+    assert_eq!(layers.opaque_deadline(), None);
+    assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER * 3));
+    assert!(!layers.needs_frame());
+    assert!(!out.again);
+    assert_eq!(layers.take_alpha(), None);
+
+    // A transparent window that fell back to Opaque (transparency unavailable) must also never
+    // request pending_alpha = Some(true) when a video clip wants a layer, since rebind_alpha
+    // is a no-op for transparent windows.
+    let mut layers = VideoLayers::default();
+    let mut out = Frame::default();
+    layers.finish_frame(true, false, true, Some(t0), &mut out);
+    assert!(!out.again);
+    assert!(!layers.needs_frame());
+    assert_eq!(layers.take_alpha(), None);
+
+    // Preserves out.again already set by a clip entering Phase::Placing on a transparent window.
+    let mut layers = VideoLayers::default();
+    layers.hold_premultiplied(true);
+    let mut out = Frame { punched: Vec::new(), again: true };
+    layers.finish_frame(true, true, true, Some(t0), &mut out);
+    assert!(out.again, "fixed_alpha must preserve out.again set by Placing video clips");
+    assert_eq!(layers.take_alpha(), None);
+
+    // Enabling hold_premultiplied(true) also cancels an already-queued opaque downgrade.
+    let mut layers = VideoLayers::default();
+    let mut out = Frame::default();
+    layers.finish_frame(false, true, false, Some(t0), &mut out);
+    layers.finish_frame(false, true, false, Some(t0 + OPAQUE_AFTER), &mut out);
+    layers.hold_premultiplied(true);
+    assert!(!layers.needs_frame());
+    assert_eq!(layers.opaque_deadline(), None);
+    assert_eq!(layers.take_alpha(), None);
 }
