@@ -692,16 +692,17 @@ fn nested_tables_stay_inside_their_quote_or_list_under_a_prose_measure() {
         assert!(card[0] > list[0] + 1.0, "center={center}: listed table starts after the marker, got {card:?} in {list:?}");
         assert!(card[0] + card[2] <= list[0] + list[2] + 0.5, "center={center}: listed table stays in the list, got {card:?} in {list:?}");
 
-        // Overflowing in a quote: scrolls inside the quote with the scroll bar's strip under it.
+        // Overflowing in a quote: scrolls inside the quote with an overlay scroll bar that adds no bottom height.
         let quoted_mega = nest("> ", MEGA_TABLE);
         let rt = run_table(&quoted_mega, style.clone(), 1200.0, true);
         let card = table_cards(&rt)[0];
         let viewport = find_by_suffix(&rt, "/scroll").rect;
         assert!(card[0] + card[2] <= left + 696.5, "center={center}: wide quoted table stays in the quote, got {card:?}");
         assert!(viewport[0] + viewport[2] <= left + 696.5, "center={center}: its viewport too, got {viewport:?}");
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("scroll-bar")), "center={center}: overflowing, it mounts the scroll bar");
         let no_bar = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(center).table_full_width(true);
         let bare = table_cards(&run_table(&quoted_mega, no_bar, 1200.0, true))[0];
-        assert!(card[3] > bare[3] + 4.0, "center={center}: overflowing, it keeps the scroll bar: {card:?} vs {bare:?}");
+        assert!((card[3] - bare[3]).abs() < 0.01, "center={center}: overlay bar adds zero bottom strip height: {card:?} vs {bare:?}");
     }
 }
 

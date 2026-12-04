@@ -519,6 +519,15 @@ impl El {
         self
     }
 
+    /// Clamps this element's rounded clip mask ([`Self::clip_rounded`], [`Self::clip_corners`])
+    /// along the scrolling axes of its nearest scroll viewport ancestor, so an inner card's
+    /// rounded corners stay aligned with the stationary viewport edges while its rows scroll.
+    #[doc(hidden)]
+    pub fn clip_in_scroll(mut self) -> Self {
+        self.vis.cold_mut().clip_in_scroll = true;
+        self
+    }
+
     /// Punch a round hole through this element and everything it and its descendants draw: clear
     /// within `inner` points of `center` (points from the element's top-left, which may lie
     /// outside it), whole from `outer` points, and ramping linearly between, as CSS

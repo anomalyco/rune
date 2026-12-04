@@ -98,6 +98,14 @@ impl El {
         }
         self
     }
+
+    /// Matches an out-of-flow (`pin` / `absolute`) child's vertical `[y, h]` to the laid-out
+    /// descendant keyed `key` inside its parent's subtree, resolved in the same layout pass.
+    #[doc(hidden)]
+    pub fn span_y_of(mut self, key: impl Into<std::rc::Rc<str>>) -> Self {
+        self.cold_mut().span_y_of = Some(key.into());
+        self
+    }
 }
 
 /// Where an overlay of `size` (width, height) goes next to `trigger` (x0, y0, x1, y1) in a

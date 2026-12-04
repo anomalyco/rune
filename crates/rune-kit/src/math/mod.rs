@@ -411,6 +411,17 @@ pub(crate) fn view(
         .child(scroller.child(img))
 }
 
+/// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
+    let Some(tex) = inline_tex(raw) else { return };
+    let key = MathKey::new(tex.trim(), body_pt, ink, scale);
+    let rendered = eval_wire_for_proof(&tex)
+        .and_then(|bytes| wire::decode(&bytes))
+        .and_then(|dl| raster::rasterize(&dl, body_pt, ink, scale));
+    finish_job(key, rendered);
+}
+
 /// Synchronous host-sandbox helper for external proof/fuzz harnesses (never called from the UI).
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]

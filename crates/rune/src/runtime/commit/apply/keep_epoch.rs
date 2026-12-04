@@ -432,7 +432,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         trace_name, trace_namespace, ride_bottom, label, live, run_layout, tabular_layout,
         live_text_seen, live_placeholder, looping, loop_times, frame_motion, opacity_motion, lead,
         transition, transition_motion, enter_in_instant, matched, matched_motion, above,
-        above_boundary, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, sticky,
+        above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, sticky,
         growth, glide, a11y, pixel_aspect, aspect_fit, material, help, help_icons, help_cut,
         help_side, help_delay, help_anchor, help_open, data,
         #[cfg(debug_assertions)]
@@ -462,6 +462,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && opt_box_eq(&a.matched_motion, matched_motion)
         && a.above == *above
         && a.above_boundary == *above_boundary
+        && a.span_y_of == *span_y_of
         && a.resolved_anchor == *resolved_anchor
         && a.scroll == *scroll
         && a.scroll_axes == *scroll_axes

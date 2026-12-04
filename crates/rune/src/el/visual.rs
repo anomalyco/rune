@@ -80,6 +80,9 @@ pub struct VisualCold {
     pub clip_radius: Option<f32>,
     /// Per-corner clip radii override (`[tl, tr, br, bl]`, in points).
     pub(crate) clip_corners: Option<[f32; 4]>,
+    /// `El::clip_in_scroll`: clamps this element's rounded clip mask along the scrolling axes of
+    /// its nearest scroll viewport ancestor.
+    pub(crate) clip_in_scroll: bool,
     /// Round holes through this element and its subtree (`El::cutout_circle`,
     /// `El::cutout_circles`): centre x and y from the element's top-left, and the radii clear
     /// within and whole from, in points.
@@ -245,6 +248,7 @@ impl Empty for VisualCold {
         clip: None,
         clip_radius: None,
         clip_corners: None,
+        clip_in_scroll: false,
         cutouts: Vec::new(),
         icon: None,
         icon_inked: false,
