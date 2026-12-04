@@ -70,7 +70,13 @@ impl RuntimeCore {
         let zk = match cover { Some((k, _)) => k, None => sc };
         let raster = if cover.is_some() { 1.0 } else { scale_motion.raster(sc, rest) };
         let still = scale_motion == ScaleMotion::Still;
-        let exact_dy = if cover.is_none() && (sc - 1.0).abs() <= 1e-5 { exact_off[1] } else { 0.0 };
+        let exact_dy = if cover.is_none()
+            && ((sc - 1.0).abs() <= 1e-5 || (scale_motion == ScaleMotion::Moving && (rest - 1.0).abs() <= 1e-5))
+        {
+            exact_off[1]
+        } else {
+            0.0
+        };
         let (zr1, zr3) = match cover {
             Some((k, c)) => (r[1] + c[1] * s, r[1] + (c[1] + self.tree.nodes[i].local.h * k) * s),
             None => (r[1] + exact_dy, r[3] + exact_dy),

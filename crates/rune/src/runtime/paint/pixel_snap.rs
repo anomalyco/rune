@@ -192,6 +192,12 @@ pub(in crate::runtime) struct Parent {
 }
 
 impl Parent {
+    /// Resting exact and snapped edges for child centre-snapping.
+    #[inline]
+    pub(in crate::runtime) fn rest(&self) -> Rest {
+        self.rest
+    }
+
     /// How far its exact resting top-left sits from where it rests snapped (device px), `rigid`
     /// as it was snapped with: where a text inside lays out from, at rest and through a glide alike.
     pub(in crate::runtime) fn exact_off(&self, rigid: [f32; 2]) -> [f32; 2] {

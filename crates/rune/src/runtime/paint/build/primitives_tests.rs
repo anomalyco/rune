@@ -710,3 +710,36 @@ fn hover_and_press_replacement_renders_exact_pixels_on_cpu_and_gpu() {
     rt.frame(1.0 / 120.0);
     check(&mut rt, [0x3B, 0x63, 0xFB, 255], "press replacement");
 }
+
+#[test]
+fn opacity_only_presence_stays_still_and_scaling_child_exit_stays_moving() {
+    use crate::color::Color;
+    use crate::runtime::ScaleMotion;
+    use crate::{Spring, SpringPair, TextStyle, Transition, text};
+
+    fn view(show: &bool, _: &mut Cx<bool>) -> El {
+        let mut parent = col().key("box").size(200.0, 120.0)
+            .child_exit(Transition::scale(0.9).springs(SpringPair::new(Spring::new(0.15, 0.0), Spring::new(0.15, 0.0))));
+        if *show {
+            parent = parent.child(text("Leaving").key("leaving").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE));
+        }
+        let mut root = col().size(240.0, 200.0).child(parent);
+        if !*show {
+            root = root.child(
+                col().key("fade").size(120.0, 28.0)
+                    .transition(Transition::opacity().springs(SpringPair::new(Spring::new(0.15, 0.0), Spring::NONE)))
+                    .child(text("Fade only").key("fade-label").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE)),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(true, view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|show, _| *show = false);
+    rt.frame(1.0 / 60.0);
+    let leaving = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaving")).expect("exiting child still mounted");
+    let fade_lbl = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fade-label")).expect("fading label mounted");
+    assert!(rt.paint.inh_scratch[leaving].scale_motion == ScaleMotion::Moving, "scaling child_exit must enter ScaleMotion::Moving");
+    assert!(rt.paint.inh_scratch[fade_lbl].scale_motion == ScaleMotion::Still, "opacity-only transition must stay ScaleMotion::Still");
+}

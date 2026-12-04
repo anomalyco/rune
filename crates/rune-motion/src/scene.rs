@@ -533,6 +533,17 @@ impl Scene {
         let i = self.slot(id)?;
         Some(self.nodes[i].presence.public(self.nodes[i].generation))
     }
+    /// Whether `id`'s active presence looks scale the node (false under Reduce Motion, where
+    /// `sample_fx` clamps scale to `1.0`).
+    pub fn presence_scales(&self, id: NodeId) -> bool {
+        if self.store.reduced_motion() {
+            return false;
+        }
+        self.slot(id).is_some_and(|i| {
+            let (at0, at1) = self.nodes[i].presence.pair();
+            (at0[1] - 1.0).abs() > 1e-5 || (at1[1] - 1.0).abs() > 1e-5
+        })
+    }
     /// Nodes currently in [`Phase::Exiting`], in no fixed order.
     pub fn exiting(&self) -> &[NodeId] {
         &self.exiting

@@ -44,6 +44,10 @@ pub(in crate::runtime) struct LeafBox {
     pub scale_motion: ScaleMotion,
     /// The scale of the nearest still ancestor, which moving text rasterizes at.
     pub rest: f32,
+    /// Resting text box in device px where a `ScaleMotion::Moving` text lands at `rest`, so
+    /// moving glyphs rasterize at their resting baseline and subpixel phase and meet the
+    /// `ScaleMotion::Still` frame without a jump.
+    pub still_r: Option<[f32; 4]>,
     pub gliding: bool,
     /// Refused for rotation slot recording because the icon isolates itself or sits in a cached/turned layer.
     pub rot_in_layer: bool,
