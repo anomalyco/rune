@@ -184,7 +184,7 @@ impl FramePresentReports {
     pub(crate) fn wanted(&self) -> bool { self.0.is_some() }
 
     /// Whether any submitted frames are still waiting for presentation feedback.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn has_pending(&self) -> bool {
         self.0.as_ref().is_some_and(|t| !t.pending.is_empty())
     }

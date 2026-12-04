@@ -45,6 +45,10 @@ impl Host {
             let presents = self.meter.totals().presents;
             self.ime_waits = true;
             self.pacing_waits = self.win.as_ref().is_some_and(|w| w.native.pacing.is_none());
+            // Present the launch frame inside the order-in Core Animation transaction so the
+            // window arrives on screen with its first drawable instead of Metal skipping an
+            // async pre-order-in present. Restored right after flushing below.
+            if let Some(w) = self.win.as_mut() { w.set_launch_transaction(true); }
             let opened_with = self.app.rt().titlebar_set();
             self.redraw();
             // The view's first run may set the titlebar (`Cx::set_titlebar`, `Cx::titlebar_height`):
@@ -68,6 +72,10 @@ impl Host {
             self.pacing_waits = false;
             drew = self.meter.totals().presents > presents;
             if drew { crate::platform::macos::flush_while_launching(); }
+            if let Some(w) = self.win.as_mut() {
+                w.set_launch_transaction(false);
+                if drew { w.arm_launch_display(); }
+            }
             // The text input the first frame left out, now that the frame is on its way.
             if let Some(l) = self.win.as_ref() {
                 crate::input::host_events::sync_ime(&l.window, self.app.rt_mut(), &mut self.ime, l.window.has_focus());
@@ -90,6 +98,116 @@ impl Host {
         }
         if !drew && (visible || launcher) && let Some(w) = &self.win {
             w.request_redraw();
+        }
+    }
+
+    /// Reconciles macOS launch-display state with Metal's presented/skipped drawable counters,
+    /// detaching a temporary launch `LayerHook` once the first drawable displays and triggering
+    /// an immediate redraw if a pre-order-in drawable was reported skipped while already visible.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn poll_macos_launch_display(&mut self, event_loop: &ActiveEventLoop) {
+        let mut redraw = false;
+        if let Some(w) = self.win.as_mut() {
+            let (on_screen, skipped) = w
+                .native
+                .present_log
+                .as_ref()
+                .map_or((0, 0), |log| (log.on_screen(), log.skipped()));
+            if on_screen > 0 {
+                let _ = w
+                    .native
+                    .launch_display
+                    .step(crate::window::surface::LaunchDisplayEvent::DrawableDisplayed);
+                if let Some(log) = &w.native.present_log {
+                    log.watch_skip(false);
+                }
+            } else if skipped > 0 && w.native.launch_display.awaiting_display() {
+                let uncovered = !w.natively_occluded();
+                let effects = w
+                    .native
+                    .launch_display
+                    .step(crate::window::surface::LaunchDisplayEvent::DrawableSkipped { uncovered });
+                if let Some(log) = &w.native.present_log {
+                    log.watch_skip(w.native.launch_display.watches_skip());
+                }
+                redraw = effects
+                    .into_iter()
+                    .any(|e| e == crate::window::surface::LaunchDisplayEffect::RedrawNow);
+            }
+        }
+        self.maybe_detach_macos_launch_hook();
+        if redraw {
+            self.trigger_macos_launch_redraw(event_loop);
+        }
+    }
+
+    /// Runs right after `window.uncovered` on macOS: if no drawable has displayed yet (for
+    /// example because a pre-order-in drawable was skipped or has not landed), redraws
+    /// immediately with urgent display-link admission instead of waiting for the next tick.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn on_macos_window_uncovered(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_macos_launch_display(event_loop);
+        let redraw = if let Some(w) = self.win.as_mut() {
+            let effects = w
+                .native
+                .launch_display
+                .step(crate::window::surface::LaunchDisplayEvent::Uncovered);
+            if let Some(log) = &w.native.present_log {
+                log.watch_skip(w.native.launch_display.watches_skip());
+            }
+            effects
+                .into_iter()
+                .any(|e| e == crate::window::surface::LaunchDisplayEffect::RedrawNow)
+        } else {
+            false
+        };
+        if redraw {
+            self.trigger_macos_launch_redraw(event_loop);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn trigger_macos_launch_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if self.life.finished()
+            || event_loop.exiting()
+            || self.gpu_loss_failed()
+            || !self.life.shown()
+            || !self.life.uncovered()
+        {
+            return;
+        }
+        if let Some(w) = self.win.as_mut() {
+            w.admit_urgent_frame();
+        }
+        self.redraw();
+        self.shell(event_loop);
+    }
+
+    /// Drops a temporary macOS launch / `Tx::after_presented` `LayerHook` once the window's
+    /// first drawable has reached the display and no persistent consumer still needs it.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn maybe_detach_macos_launch_hook(&mut self) {
+        let has_persistent_log = self.present_log.is_some();
+        let has_pending_after = self.after_presented.has_pending_drawable()
+            || self.app.rt().has_pending_after_presented();
+        let Some(w) = self.win.as_mut() else { return };
+        if w.native.present.is_none() {
+            return;
+        }
+        let displayed = w
+            .native
+            .present_log
+            .as_ref()
+            .is_some_and(|log| log.on_screen() > 0);
+        if crate::window::surface::should_detach_temporary_hook(
+            has_persistent_log,
+            w.native.shadow.is_some(),
+            has_pending_after,
+            w.native.launch_display,
+            displayed,
+        ) {
+            w.native.present = None;
+            w.native.present_log = None;
         }
     }
 }

@@ -382,8 +382,15 @@ impl Host {
         #[cfg(target_os = "macos")]
         let resamples = crate::platform::macos::window_shape::resamples(&window, self.options.transparent);
         #[cfg(target_os = "macos")]
+        let attach_launch_hook = crate::window::surface::should_attach_launch_hook(
+            self.present_log.is_some() || resamples,
+            visible,
+            panel.is_some(),
+            crate::marks::on_display_recorded(),
+        );
+        #[cfg(target_os = "macos")]
         let hook_log = self.present_log.clone()
-            .or_else(|| resamples.then(|| Arc::new(crate::frame::present_time::metal::Log::untraced())));
+            .or_else(|| (resamples || attach_launch_hook).then(|| Arc::new(crate::frame::present_time::metal::Log::untraced())));
         #[cfg(target_os = "macos")]
         let present = hook_log.clone().and_then(|log| crate::frame::present_time::metal::LayerHook::attach(&surface, log));
         #[cfg(target_os = "macos")]
@@ -420,6 +427,7 @@ impl Host {
             fn_key,
             media_keys,
             prime,
+            launch_display: crate::window::surface::LaunchDisplay::Settled,
             launch_drawables,
             hidden_drawable: crate::window::HiddenDrawable::Full,
             mode: crate::window::macos::SurfaceMode::Gpu,

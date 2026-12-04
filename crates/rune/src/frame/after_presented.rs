@@ -10,8 +10,11 @@
 //! - Wayland: `wp_presentation_feedback.presented` (`Presented(Some(at))`) or `discarded`
 //!   (`Discarded`), falling back to `wl_surface.frame` done (`Presented(None)`) on layer-shell
 //!   surfaces when the compositor does not advertise `wp_presentation`.
-//! - macOS / Windows windows: existing Metal / DXGI presentation feedback when active, else the
-//!   event-loop turn after present (`Presented(None)`).
+//! - macOS windows: Metal drawable presentation feedback (`Presented(Some(at))` when displayed,
+//!   `Discarded` when Metal skips the drawable with `presentedTime == 0`), falling back to the
+//!   event-loop turn after present (`Presented(None)`) if the Metal layer cannot be hooked.
+//! - Windows windows: DXGI presentation feedback when active, else the event-loop turn after
+//!   present (`Presented(None)`).
 //! - Other hosts (X11, non-Wayland overlays, CPU renderers, web, headless): next turn after
 //!   present (`Presented(None)`).
 //!
@@ -42,9 +45,9 @@ pub enum PresentedOutcome {
     /// Windows DXGI frame statistics), or `None` when presentation was confirmed without a
     /// scanout clock (Wayland `wl_surface.frame` fallback, X11, CPU renderers, web, or headless).
     Presented(Option<Instant>),
-    /// The frame was discarded by the compositor (`wp_presentation_feedback.discarded`), or the
-    /// overlay or window hid, closed, or lost its surface or GPU device before the frame could
-    /// present.
+    /// The frame was discarded by the compositor (`wp_presentation_feedback.discarded`),
+    /// skipped by macOS Metal (`presentedTime == 0`), or the overlay or window hid, closed, or
+    /// lost its surface or GPU device before the frame could present.
     Discarded,
 }
 
@@ -105,7 +108,10 @@ impl Tx {
     /// On Wayland, uses `wp_presentation_feedback` when the compositor offers it (reporting
     /// [`PresentedOutcome::Presented(Some(at))`](PresentedOutcome::Presented) or
     /// [`PresentedOutcome::Discarded`]) and falls back to `wl_surface.frame` done on layer-shell
-    /// surfaces (`Presented(None)`). Off Wayland, uses existing Metal or DXGI presentation
+    /// surfaces (`Presented(None)`). On macOS, uses Metal drawable presentation feedback
+    /// (`Presented(Some(at))` when displayed, [`PresentedOutcome::Discarded`] when Metal skips
+    /// the drawable with `presentedTime == 0`), falling back to the next event-loop turn
+    /// (`Presented(None)`) when the layer cannot be hooked. On Windows, uses DXGI presentation
     /// feedback when active and the event-loop turn after present (`Presented(None)`) otherwise.
     ///
     /// Frames with no queued callback pay zero cost (no feedback object is requested and

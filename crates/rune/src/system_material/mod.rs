@@ -350,14 +350,16 @@ pub(crate) fn assign(views: &[(SystemMaterial, Option<NodeId>)], draws: &[(Syste
     out
 }
 
-/// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame
-/// and a live resize all need. One owner, so none turns it off under another.
+/// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame,
+/// a live resize, and a newly created window's order-in launch frame all need. One owner, so none
+/// turns it off under another.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PresentFlag {
     moving: bool,
     materials: bool,
     live: bool,
+    launch: bool,
     written: bool,
 }
 
@@ -386,8 +388,15 @@ impl PresentFlag {
         self.write()
     }
 
+    /// A newly created window is presenting its first frame inside the order-in transaction.
+    /// The value to write, when it changed.
+    pub(crate) fn launch(&mut self, on: bool) -> Option<bool> {
+        self.launch = on;
+        self.write()
+    }
+
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.live;
+        let on = self.moving || self.materials || self.live || self.launch;
         (on != self.written).then(|| { self.written = on; on })
     }
 }

@@ -245,3 +245,37 @@ fn identical_frame_skip_is_bypassed_while_after_presented_is_pending_and_resumes
     assert!(!rt.core().has_pending_after_presented());
     assert!(snap.unchanged(&rt, &cfg, false, None), "identical-frame skip resumes once no callback is pending");
 }
+
+#[test]
+fn metal_skipped_drawable_reports_discarded_not_presented_none() {
+    let now = crate::time::now();
+    let mut tracker = AfterPresentedTracker::default();
+    assert!(tracker.push(WaitKind::Drawable(1), vec![10]).is_empty());
+    assert!(tracker.push(WaitKind::Drawable(2), vec![20]).is_empty());
+
+    // Metal presentedTime == 0.0 (skipped drawable) maps to Discarded, distinct from Presented(None).
+    let skipped = crate::frame::present_time::metal_presented_outcome(now, 100.0, 0.0);
+    assert_eq!(skipped, PresentedOutcome::Discarded);
+    assert!(skipped.is_discarded());
+    assert!(!skipped.is_presented());
+    assert_eq!(skipped.presented_at(), None);
+
+    // Displayed Metal drawable maps to Presented(Some(at)).
+    let landed_at = now + std::time::Duration::from_millis(12);
+    let displayed = crate::frame::present_time::metal_presented_outcome(now, 100.0, 100.012);
+    assert_eq!(displayed, PresentedOutcome::Presented(Some(landed_at)));
+    assert!(displayed.is_presented());
+    assert_eq!(displayed.presented_at(), Some(landed_at));
+
+    let mut out = Vec::new();
+    tracker.complete_drawable(1, skipped, &mut out);
+    tracker.complete_drawable(2, displayed, &mut out);
+    assert_eq!(
+        out,
+        vec![
+            (10, PresentedOutcome::Discarded),
+            (20, PresentedOutcome::Presented(Some(landed_at))),
+        ]
+    );
+    assert!(tracker.is_empty());
+}

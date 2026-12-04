@@ -263,6 +263,13 @@ pub fn on_display(at: impl FnOnce() -> Instant) {
     }
 }
 
+/// Whether `frame.first.on_display` has already been recorded for this process (or current test
+/// scope).
+#[doc(hidden)]
+pub fn on_display_recorded() -> bool {
+    with_local(|s| s.on_display).unwrap_or_else(|| ON_DISPLAY.load(Ordering::Relaxed))
+}
+
 static KEY_ARRIVED: AtomicBool = AtomicBool::new(false);
 static KEY_HANDLED: AtomicBool = AtomicBool::new(false);
 static PRESS_ARRIVED: AtomicBool = AtomicBool::new(false);

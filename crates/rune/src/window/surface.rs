@@ -13,6 +13,8 @@ pub(in crate::window) mod corners;
 pub(crate) mod damage;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod hidden_drawable;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(in crate::window) mod launch_display;
 #[cfg(target_os = "macos")]
 pub(in crate::window) mod launch_drawables;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +42,11 @@ pub(crate) use configure::{ConfigureErrorKind, classify_scope_error};
 pub(crate) use configure::configure_then;
 #[cfg(target_os = "macos")]
 pub(crate) use hidden_drawable::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+#[cfg(target_os = "macos")]
+pub(crate) use launch_display::{
+    LaunchDisplay, LaunchDisplayEffect, LaunchDisplayEvent, should_attach_launch_hook,
+    should_detach_temporary_hook,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use launch_drawables::LaunchDrawables;
 #[cfg(not(target_arch = "wasm32"))]

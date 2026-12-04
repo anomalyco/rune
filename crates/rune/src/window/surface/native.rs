@@ -32,6 +32,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) media_keys: Option<crate::input::media_keys::MediaKeys>,
     /// The new window's first frames, which may draw before AppKit reports it on screen.
     pub(in crate::window) prime: Prime,
+    /// Tracks whether the launch window's first drawable has reached the display, triggering one
+    /// immediate uncover redraw if a pre-order-in drawable was skipped or has not displayed yet.
+    pub(in crate::window) launch_display: super::LaunchDisplay,
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,

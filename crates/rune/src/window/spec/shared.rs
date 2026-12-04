@@ -373,7 +373,10 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
-    /// Runs on the UI thread after this window's first frame.
+    /// Runs on the UI thread at the first `AboutToWait` after this window's first frame is
+    /// submitted (not when the first pixels reach the display; use
+    /// [`Tx::after_presented`](crate::Tx::after_presented) or
+    /// [`Self::on_frame_presented`] for display confirmation).
     pub fn on_ready(mut self, f: impl FnMut(&WindowHandle) + Send + 'static) -> Self {
         self.on_ready = Some(Box::new(f));
         self

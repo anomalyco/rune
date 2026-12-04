@@ -112,6 +112,13 @@ impl Materials {
         if let Some(on) = self.update_flag(|f| f.moving(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
 
+    /// A newly created window's first frame presents inside the order-in Core Animation
+    /// transaction so the window comes on screen with its first drawable; turning it off right
+    /// after restores async presentation unless materials, a move, or live resize need it.
+    pub(crate) fn set_launch(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
+        if let Some(on) = self.update_flag(|f| f.launch(on)) { crate::platform::macos::present_with_transaction(surface, on); }
+    }
+
     /// The user started or stopped dragging the window's edge: each frame of the drag presents
     /// in the transaction that resizes the window, and `NSWindowDidEndLiveResizeNotification`
     /// turns it off as soon as they let go even if the window is idle afterwards.

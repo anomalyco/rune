@@ -468,6 +468,8 @@ impl Host {
         if let Some(shadow) = self.win.as_ref().and_then(|w| w.native.shadow.as_ref()) { shadow.turn(); }
         self.after_presented_new_turn();
         self.drain_frame_presented();
+        #[cfg(target_os = "macos")]
+        self.poll_macos_launch_display(event_loop);
         self.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &self.win { w.cursor.reassert(); }
         if self.window_script.is_some() { self.replay_window_script(crate::time::now()); }
@@ -735,8 +737,13 @@ impl Host {
         #[cfg(target_os = "macos")]
         {
             let mut comps = Vec::new();
-            self.frame_presented.drain_with(|seq, at| comps.push((seq, at)));
+            self.frame_presented.drain_with(|seq, at| {
+                comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
+            });
             self.apply_drawable_after_presented(&comps);
+            if self.after_presented.has_pending_drawable() && !self.frame_presented.has_pending() {
+                self.drain_macos_after_presented_only();
+            }
         }
         #[cfg(target_os = "windows")]
         self.poll_dxgi_present();
@@ -771,7 +778,8 @@ impl Host {
         let hz = super::draw::display_hz(w);
         let mut after_comps = Vec::new();
         let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
-        self.apply_drawable_after_presented(&after_comps);
+        let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, crate::PresentedOutcome::Presented(at))).collect();
+        self.apply_drawable_after_presented(&outcomes);
         if stopped { self.resolve_dxgi_after_presented_without_clock(); }
     }
 
