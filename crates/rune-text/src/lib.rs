@@ -375,6 +375,10 @@ pub struct TextSystem {
     /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale
     /// [`ParagraphLayout`]s are not reused.
     shaped_epoch: u64,
+    /// Whether any layout shaped in the current `shaped_epoch` produced a `.notdef` glyph or
+    /// deferred an async fallback lookup. Synchronous fallback registration only invalidates
+    /// earlier shaped caches and advances `shaped_epoch` when this is set.
+    has_unresolved_fallback: bool,
     /// The id of the layout at each address one was built or re-broken at (`layout::id`).
     layout_ids: LayoutIds,
     /// The slots' families as named; `sans` and `mono` are the lists text asks for.

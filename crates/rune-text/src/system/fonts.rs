@@ -163,6 +163,7 @@ impl TextSystem {
             runs: Default::default(),
             generation: 0,
             shaped_epoch: 0,
+            has_unresolved_fallback: false,
             layout_ids: LayoutIds::default(),
             families: (String::new(), String::new()),
             chosen: 0,

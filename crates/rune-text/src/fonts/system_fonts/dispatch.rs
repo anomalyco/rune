@@ -107,7 +107,7 @@ impl TextSystem {
         let files_before = self.font_files.len();
         let changed = self.register_cjk_entries(entries) || self.font_files.len() > files_before;
         if changed {
-            self.drop_shaped();
+            self.drop_shaped_if_unresolved();
         }
         changed
     }
@@ -132,12 +132,13 @@ impl TextSystem {
                 self.fallbacks.async_load.mark_mono_scripts_loaded();
             }
             if changed || self.font_files.len() > files_before {
-                self.drop_shaped();
+                self.drop_shaped_if_unresolved();
             }
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
+            self.has_unresolved_fallback = true;
             let also_mono_scripts = needs_mono && self.fallbacks.async_load.mark_mono_scripts_pending();
             self.fallbacks.async_load.enqueue(FallbackJob::Script {
                 index,
@@ -171,7 +172,7 @@ impl TextSystem {
             self.fallbacks.async_load.mark_mono_scripts_loaded();
         }
         if changed || self.font_files.len() > files_before {
-            self.drop_shaped();
+            self.drop_shaped_if_unresolved();
         }
     }
 
@@ -260,6 +261,7 @@ impl TextSystem {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
+            self.has_unresolved_fallback = true;
             self.fallbacks.async_load.enqueue(FallbackJob::Cjk {
                 chars: cjk,
                 locale: locale.map(str::to_owned),
@@ -279,7 +281,7 @@ impl TextSystem {
             files.into_iter().take(16),
         );
         if self.record_system_cjk_ids(added) || self.font_files.len() > files_before {
-            self.drop_shaped();
+            self.drop_shaped_if_unresolved();
         }
     }
 
@@ -289,6 +291,7 @@ impl TextSystem {
             return true;
         }
         if self.fallbacks.async_load.symbols_pending() {
+            self.has_unresolved_fallback = true;
             if emoji_wanted {
                 self.fallbacks.async_load.emoji_wanted_with_symbols = true;
             }
@@ -335,12 +338,13 @@ impl TextSystem {
                 || self.symbol_families.len() > sym_before
                 || self.emoji != emoji_before
             {
-                self.drop_shaped();
+                self.drop_shaped_if_unresolved();
             }
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
+            self.has_unresolved_fallback = true;
             if self.fallbacks.async_load.mark_symbols_pending(emoji_wanted) {
                 self.fallbacks.async_load.enqueue(FallbackJob::Symbols {
                     #[cfg(target_vendor = "apple")]
@@ -358,7 +362,7 @@ impl TextSystem {
             || self.symbol_families.len() > sym_before
             || self.emoji != emoji_before
         {
-            self.drop_shaped();
+            self.drop_shaped_if_unresolved();
         }
         true
     }
@@ -375,6 +379,7 @@ impl TextSystem {
         #[cfg(any(windows, target_vendor = "apple"))]
         {
             if self.fallbacks.async_load.emoji_pending() {
+                self.has_unresolved_fallback = true;
                 return false;
             }
             #[cfg(target_vendor = "apple")]
@@ -400,11 +405,12 @@ impl TextSystem {
                     || self.symbol_families.len() > sym_before
                     || self.emoji != emoji_before
                 {
-                    self.drop_shaped();
+                    self.drop_shaped_if_unresolved();
                 }
                 return true;
             }
             if self.fallbacks.async_load.is_enabled() {
+                self.has_unresolved_fallback = true;
                 if self.fallbacks.async_load.mark_emoji_pending() {
                     self.fallbacks.async_load.enqueue(FallbackJob::Emoji);
                 }
@@ -423,7 +429,7 @@ impl TextSystem {
                 || self.symbol_families.len() > sym_before
                 || self.emoji != emoji_before
             {
-                self.drop_shaped();
+                self.drop_shaped_if_unresolved();
             }
             true
         }
@@ -434,6 +440,7 @@ impl TextSystem {
             return true;
         }
         if self.fallbacks.async_load.math_pending() {
+            self.has_unresolved_fallback = true;
             return false;
         }
         if let Some(entries) = try_cached_family_entries(fallback::MATH_FAMILIES) {
@@ -444,12 +451,13 @@ impl TextSystem {
             self.math = Some(present);
             self.fallbacks.async_load.mark_math_loaded();
             if changed {
-                self.drop_shaped();
+                self.drop_shaped_if_unresolved();
             }
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
+            self.has_unresolved_fallback = true;
             if self.fallbacks.async_load.mark_math_pending() {
                 self.fallbacks.async_load.enqueue(FallbackJob::Math);
             }
@@ -466,7 +474,7 @@ impl TextSystem {
         self.math = Some(present);
         self.fallbacks.async_load.mark_math_loaded();
         if changed {
-            self.drop_shaped();
+            self.drop_shaped_if_unresolved();
         }
         true
     }
@@ -577,12 +585,13 @@ impl TextSystem {
             }
             self.add_symbol_entries(entries);
             if self.symbol_families.len() > sym_before || self.font_files.len() > files_before {
-                self.drop_shaped();
+                self.drop_shaped_if_unresolved();
             }
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
+            self.has_unresolved_fallback = true;
             self.fallbacks.async_load.enqueue(FallbackJob::MissingChars {
                 chars: missing,
                 locale: locale.map(str::to_owned),
@@ -609,7 +618,7 @@ impl TextSystem {
         }
         self.add_symbol_files(super::platform::fallback_family_files(&missing, locale));
         if self.symbol_families.len() > sym_before || self.font_files.len() > files_before {
-            self.drop_shaped();
+            self.drop_shaped_if_unresolved();
         }
     }
 
@@ -649,12 +658,13 @@ impl TextSystem {
             self.system_mono = Some(names);
             self.fallbacks.async_load.mark_system_mono_loaded();
             if changed {
-                self.drop_shaped();
+                self.drop_shaped_if_unresolved();
             }
             return self.system_mono.as_deref().unwrap_or_default();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.fallbacks.async_load.is_enabled() {
+            self.has_unresolved_fallback = true;
             if self.fallbacks.async_load.mark_system_mono_pending() {
                 self.fallbacks.async_load.enqueue(FallbackJob::SystemMono);
             }
@@ -667,7 +677,7 @@ impl TextSystem {
         self.system_mono = Some(names);
         self.fallbacks.async_load.mark_system_mono_loaded();
         if changed {
-            self.drop_shaped();
+            self.drop_shaped_if_unresolved();
         }
         self.system_mono.as_deref().unwrap_or_default()
     }
@@ -709,6 +719,7 @@ impl TextSystem {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if self.fallbacks.async_load.is_enabled() {
+                self.has_unresolved_fallback = true;
                 self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name });
                 continue;
             }
@@ -724,7 +735,7 @@ impl TextSystem {
         }
         if changed {
             self.sync_cjk_fallbacks();
-            self.drop_shaped();
+            self.drop_shaped_if_unresolved();
         }
     }
 }
