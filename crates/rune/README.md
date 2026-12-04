@@ -112,6 +112,50 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
   `view` during pure scroll remounts when `&S` is unchanged), and `rune::memo` shares unchanged
   subtrees, flattened nodes, and Taffy layout subtrees across commits.
 
+### Derived data and reactive regions
+
+Keep a `Derived<T>` on the window state to cache a pure computation. It owns one `Rc<T>`
+and records the same `Tracked` reads as `region`. A hit checks those versions and returns
+the same `Rc`, without calling the closure; its dependencies still reach enclosing regions
+and other derived computations. The cache also works in polls and event handlers.
+
+```rust
+use rune::{Cx, Derived, El, Tracked, region, text};
+
+#[derive(Default)]
+struct State {
+    names: Tracked<Vec<String>>,
+    joined: Derived<String>,
+}
+
+fn view(s: &State, _: &mut Cx<State>) -> El {
+    region("summary", || text(s.joined.get(|| s.names.join(", ")).as_str()))
+}
+```
+
+Use `cache.get_or_compute(key, || ...)` when the computation also depends on plain inputs,
+such as a search query or a formatting option. Keys are hashed, as with `region_with`.
+The cache tracks state reads, not layout reads, environment or time; include those in the
+key if needed. It does not schedule a frame: handlers and polls request commits as usual.
+
+A region containing `virtual_rows` also observes `Tracked` reads made only inside its lazy
+row builder. Rows first built by a scroll-only remount join the same dependency record.
+No eager reads in the region body are needed:
+
+```rust
+use rune::{El, GrowthSpec, Tracked, col, el, region};
+
+struct State { row_width: Tracked<f32> }
+
+fn rows() -> El {
+    region("rows", || col().growth(GrowthSpec::default()).virtual_rows(
+        1_000, 24.0,
+        |_: &State, i| format!("row-{i}").into(),
+        |s: &State, _| el().h(24.0).w(*s.row_width),
+    ))
+}
+```
+
 ### Layout rules
 
 Rune uses Taffy 0.15 (Flexbox and CSS Grid) over `rune-taffy::LayoutStore`. Every element defaults

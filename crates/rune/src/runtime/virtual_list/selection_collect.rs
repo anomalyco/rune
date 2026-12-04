@@ -87,7 +87,11 @@ impl RuntimeCore {
         let already = v.selection.pins.has_text_row(&row_key);
         let (mut texts, mut providers) = (Vec::new(), Vec::new());
         if !already {
-            self.build_unmounted_row(app, list_path, r, &mut texts, &mut providers);
+            let mut build = || self.build_unmounted_row(app, list_path, r, &mut texts, &mut providers);
+            match v.selection.pins.source().and_then(|s| s.rebuild()) {
+                Some(rows) => rows.record_row(r, build),
+                None => build(),
+            }
         }
         if let Some(v) = self.commit.virtuals.get_mut(list_path) {
             v.selection.pins.sync(PinsEvent::Pin { key: row_key, texts, providers });

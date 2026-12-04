@@ -6,6 +6,7 @@
 #[doc(hidden)]
 pub mod cold;
 pub mod color;
+pub mod derived;
 pub mod dirs;
 pub mod env;
 pub mod gradient;
@@ -33,6 +34,7 @@ pub use color::oklch;
 pub use color::oklch_wide;
 pub use color::oklcha;
 pub use color::oklcha_wide;
+pub use derived::Derived;
 pub use gradient::Gradient;
 pub use gradient::MAX_GRADIENT_STOPS;
 pub use growth::GROWTH;

@@ -238,6 +238,26 @@ pub fn all_hold(reads: &[(u32, u64)]) -> bool {
         .unwrap_or_else(|_| reads.iter().all(|&(_, version)| version == 0))
 }
 
+/// Whether raw tracked reads currently contribute to a recording scope.
+#[doc(hidden)]
+pub fn is_recording() -> bool { RECORDING.get() > 0 }
+
+/// Temporarily suppress raw reads, while allowing nested regions to record their own.
+#[doc(hidden)]
+pub struct Paused(u32);
+
+impl Paused {
+    pub fn new() -> Self { Self(pause()) }
+}
+
+impl Default for Paused {
+    fn default() -> Self { Self::new() }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) { resume(self.0); }
+}
+
 /// A region starts building: its reads go to a frame of their own.
 #[doc(hidden)]
 pub fn begin() {
@@ -313,11 +333,40 @@ impl Reads {
 /// Runs `f`, recording which [`Tracked`] values it reads. A region building around the call
 /// reads them too.
 pub fn tracked_reads<R>(f: impl FnOnce() -> R) -> (R, Reads) {
-    begin();
+    let scope = ReadScope::new();
     let out = f();
-    let reads = Reads(end());
+    let reads = Reads(scope.finish());
     reads.read();
     (out, reads)
+}
+
+/// A nested read frame, restored even when its computation unwinds.
+#[doc(hidden)]
+pub struct ReadScope(bool);
+
+impl ReadScope {
+    pub fn new() -> Self {
+        begin();
+        Self(true)
+    }
+
+    pub fn finish(mut self) -> Vec<(u32, u64)> {
+        self.0 = false;
+        end()
+    }
+}
+
+impl Default for ReadScope {
+    fn default() -> Self { Self::new() }
+}
+
+impl Drop for ReadScope {
+    fn drop(&mut self) {
+        if self.0 {
+            RECORDING.set(RECORDING.get().saturating_sub(1));
+            READS.try_with(|r| r.borrow_mut().pop()).ok();
+        }
+    }
 }
 
 #[cfg(test)]
