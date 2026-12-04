@@ -4009,7 +4009,7 @@ dependencies = [
 [[package]]
 name = "psychoscript"
 version = "0.2.0"
-source = "git+https://github.com/anomalyco/psychoscript?rev=a44cb1b623e0dbe60261067584435e3686c0d545#a44cb1b623e0dbe60261067584435e3686c0d545"
+source = "git+https://github.com/anomalyco/psychoscript?rev=2324f6c5682e1509458d1297ae343d8412ece877#2324f6c5682e1509458d1297ae343d8412ece877"
 dependencies = [
  "icu_locale_core",
  "idna_adapter",
@@ -5203,8 +5203,8 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
 dependencies = [
- "foldhash 0.2.0",
- "hashbrown 0.17.1",
+ "foldhash 0.1.5",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
