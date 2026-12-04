@@ -190,6 +190,7 @@ pub(crate) trait RawHost {
     fn obj_set(&mut self, o: Val, name: &str, v: Val);
     fn fill_obj_entries(&mut self, o: Val, out: &mut ObjEntries);
     fn obj_is_frozen(&self, o: Val) -> bool;
+    fn obj_freeze(&mut self, o: Val) -> bool;
     fn obj_id(&self, o: Val) -> Option<u64>;
     fn array_len(&mut self, a: Val) -> Option<usize>;
     fn array_get(&mut self, a: Val, index: usize) -> Option<Val>;
@@ -230,11 +231,7 @@ impl RawHost for RawCtx<'_, '_> {
     }
 
     fn with_text(&self, v: Val, f: &mut dyn FnMut(&str)) -> bool {
-        let Some(cow) = self.inner.text(self.to_inner(v)) else {
-            return false;
-        };
-        f(&cow);
-        true
+        self.inner.with_str(self.to_inner(v), f).is_some()
     }
 
     fn bytes_copy(&self, v: Val) -> Option<Vec<u8>> {
@@ -360,6 +357,10 @@ impl RawHost for RawCtx<'_, '_> {
         self.inner.is_frozen(self.to_inner(o))
     }
 
+    fn obj_freeze(&mut self, o: Val) -> bool {
+        self.inner.freeze(self.to_inner(o))
+    }
+
     fn obj_id(&self, o: Val) -> Option<u64> {
         self.inner.object_id(self.to_inner(o))
     }
@@ -380,13 +381,7 @@ impl RawHost for RawCtx<'_, '_> {
     fn array_push(&mut self, a: Val, item: Val) {
         let ia = self.to_inner(a);
         let iv = self.to_inner(item);
-        let len = self
-            .inner
-            .get(ia, "length")
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as u32;
-        self.inner.set_index(ia, len, iv).ok();
+        self.inner.array_push(ia, iv).ok();
     }
 
     fn set_global(&mut self, name: &str, v: Val) {

@@ -198,6 +198,18 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow().obj_is_frozen(v)
     }
 
+    /// Freezes a plain object, array, or other freezable heap object in place (O(1) Rust flag
+    /// update, zero JS eval, immune to tampered `Object.freeze`).
+    ///
+    /// Returns `false` for primitives, non-empty typed arrays, namespaces, or fatal VMs.
+    #[inline]
+    pub fn obj_freeze(&mut self, v: Val) -> bool {
+        if !v.is_obj_ref() {
+            return false;
+        }
+        self.raw.borrow_mut().obj_freeze(v)
+    }
+
     /// ABA-safe monotonic identity for a live heap object within this VM (O(1) Rust lookup).
     #[inline]
     pub fn obj_id(&self, v: Val) -> Option<u64> {

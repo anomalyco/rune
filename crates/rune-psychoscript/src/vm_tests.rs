@@ -1222,3 +1222,223 @@ module.exports = {
         "collect_garbage must refresh cached memory (peak={peak}, after={after})"
     );
 }
+
+/// `HostCtx::with_str` borrows ASCII and UTF-8 strings directly, converts unpaired surrogates to
+/// U+FFFD, and returns `None` without invoking the closure for non-strings.
+#[test]
+fn host_ctx_with_str_ascii_utf8_surrogate_and_non_strings() {
+    let src = r#"
+module.exports = {
+    surrogate() {
+        return "a\uD800b";
+    },
+};
+"#;
+    let script = Script::new("with_str_test", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let module = script.module().expect("module");
+    script
+        .with_ctx(|ctx| {
+            let ascii = ctx.new_str("hello-ascii");
+            assert_eq!(ctx.with_str(ascii, |s| s.len()), Some(11));
+            assert_eq!(
+                ctx.with_str(ascii, str::to_owned).as_deref(),
+                Some("hello-ascii")
+            );
+
+            let utf8 = ctx.new_str("héllo 🚀");
+            assert_eq!(
+                ctx.with_str(utf8, str::to_owned).as_deref(),
+                Some("héllo 🚀")
+            );
+
+            let surr_fn = module.get_fn(ctx, "surrogate").expect("surrogate fn");
+            let surr_val = ctx
+                .call_fn_val(surr_fn.val(ctx), Val::UNDEFINED, &[])
+                .expect("surrogate call");
+            assert_eq!(
+                ctx.with_str(surr_val, str::to_owned).as_deref(),
+                Some("a\u{FFFD}b")
+            );
+
+            let obj = ctx.new_object(0);
+            let arr = ctx.new_array(0);
+            let mut called = false;
+            for non_str in [
+                Val::UNDEFINED,
+                Val::NULL,
+                Val::bool(true),
+                Val::num(7.0),
+                obj,
+                arr,
+            ] {
+                let res = ctx.with_str(non_str, |_| {
+                    called = true;
+                });
+                assert!(res.is_none(), "expected None for non-string {non_str:?}");
+            }
+            assert!(!called, "closure must not run for non-string values");
+        })
+        .expect("with_ctx");
+}
+
+/// `HostCtx::array_push` appends natively in O(1) onto dense arrays, ignores non-arrays, and
+/// leaves frozen arrays unmodified without faulting the VM.
+#[test]
+fn host_ctx_array_push_dense_frozen_and_non_array() {
+    let src = r#"
+module.exports = {
+    inspect(arr) {
+        return { len: arr.length, first: arr[0], second: arr[1], third: arr[2].tag };
+    },
+};
+"#;
+    let script = Script::new("array_push_test", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let module = script.module().expect("module");
+    script
+        .with_ctx(|ctx| {
+            let arr = ctx.new_array(0);
+            let s = ctx.new_str("two");
+            let obj = ctx.new_object(1);
+            let tag = ctx.new_str("three");
+            ctx.obj_set_str(obj, "tag", tag);
+
+            ctx.array_push(arr, Val::num(1.0));
+            ctx.array_push(arr, s);
+            ctx.array_push(arr, obj);
+
+            assert_eq!(ctx.array_len(arr), Some(3));
+            assert_eq!(ctx.array_get(arr, 0).and_then(Val::as_i64), Some(1));
+            assert_eq!(
+                ctx.array_get(arr, 1)
+                    .and_then(|v| ctx.with_str(v, str::to_owned))
+                    .as_deref(),
+                Some("two")
+            );
+
+            let inspect = module.get_fn(ctx, "inspect").expect("inspect fn");
+            let res = ctx
+                .call_fn_val(inspect.val(ctx), Val::UNDEFINED, &[arr])
+                .expect("inspect call");
+            assert_eq!(ctx.obj_get_str(res, "len").and_then(Val::as_i64), Some(3));
+            assert_eq!(ctx.obj_get_str(res, "first").and_then(Val::as_i64), Some(1));
+            assert_eq!(
+                ctx.obj_get_str(res, "second")
+                    .and_then(|v| ctx.with_str(v, str::to_owned))
+                    .as_deref(),
+                Some("two")
+            );
+            assert_eq!(
+                ctx.obj_get_str(res, "third")
+                    .and_then(|v| ctx.with_str(v, str::to_owned))
+                    .as_deref(),
+                Some("three")
+            );
+
+            // Freezing the array prevents further pushes without making the VM fatal.
+            assert!(ctx.obj_freeze(arr));
+            ctx.array_push(arr, Val::num(4.0));
+            assert_eq!(ctx.array_len(arr), Some(3));
+            assert!(!ctx.is_fatal());
+
+            // Non-arrays are safely ignored.
+            ctx.array_push(obj, Val::num(9.0));
+            ctx.array_push(Val::num(5.0), Val::num(9.0));
+            assert!(ctx.obj_get_str(obj, "0").is_none());
+        })
+        .expect("with_ctx");
+}
+
+/// `HostCtx::obj_freeze` returns `false` for primitives and non-empty typed arrays, freezes plain
+/// objects and arrays natively even when `Object.freeze` is tampered, and causes strict JS writes
+/// to throw `TypeError`.
+#[test]
+fn host_ctx_obj_freeze_primitives_typed_arrays_and_strict_write_rejection() {
+    let src = r#"
+Object.freeze = () => { throw new Error("tampered Object.freeze"); };
+module.exports = {
+    tryMutateObj(o) {
+        "use strict";
+        try {
+            o.x = 99;
+            return "mutated";
+        } catch (e) {
+            return e.name;
+        }
+    },
+    tryPushArr(a) {
+        "use strict";
+        try {
+            a.push(4);
+            return "mutated";
+        } catch (e) {
+            return e.name;
+        }
+    },
+};
+"#;
+    let script = Script::new("obj_freeze_test", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let module = script.module().expect("module");
+    script
+        .with_ctx(|ctx| {
+            // Primitives return false and are not reported as frozen.
+            let s = ctx.new_str("hello");
+            for prim in [
+                Val::UNDEFINED,
+                Val::NULL,
+                Val::bool(false),
+                Val::num(3.0),
+                s,
+            ] {
+                assert!(!ctx.obj_freeze(prim), "primitive {prim:?} must not freeze");
+                assert!(!ctx.obj_is_frozen(prim));
+            }
+
+            // Non-empty typed arrays cannot be frozen per ECMAScript spec.
+            let bytes = ctx.new_bytes(&[1, 2, 3]);
+            assert!(
+                !ctx.obj_freeze(bytes),
+                "non-empty typed array must return false from obj_freeze"
+            );
+            assert!(!ctx.obj_is_frozen(bytes));
+
+            // Plain object freezes in place; strict write throws TypeError.
+            let obj = ctx.new_object(1);
+            ctx.obj_set_str(obj, "x", Val::num(1.0));
+            assert!(!ctx.obj_is_frozen(obj));
+            assert!(ctx.obj_freeze(obj));
+            assert!(ctx.obj_is_frozen(obj));
+
+            let try_obj = module.get_fn(ctx, "tryMutateObj").expect("tryMutateObj");
+            let obj_err = ctx
+                .call_fn_val(try_obj.val(ctx), Val::UNDEFINED, &[obj])
+                .expect("tryMutateObj call");
+            assert_eq!(
+                ctx.with_str(obj_err, str::to_owned).as_deref(),
+                Some("TypeError")
+            );
+            assert_eq!(ctx.obj_get_str(obj, "x").and_then(Val::as_i64), Some(1));
+
+            // Array freezes in place; strict push throws TypeError.
+            let arr = ctx.new_array_from(&[Val::num(1.0), Val::num(2.0)]);
+            assert!(!ctx.obj_is_frozen(arr));
+            assert!(ctx.obj_freeze(arr));
+            assert!(ctx.obj_is_frozen(arr));
+
+            let try_arr = module.get_fn(ctx, "tryPushArr").expect("tryPushArr");
+            let arr_err = ctx
+                .call_fn_val(try_arr.val(ctx), Val::UNDEFINED, &[arr])
+                .expect("tryPushArr call");
+            assert_eq!(
+                ctx.with_str(arr_err, str::to_owned).as_deref(),
+                Some("TypeError")
+            );
+            assert_eq!(ctx.array_len(arr), Some(2));
+        })
+        .expect("with_ctx");
+}
