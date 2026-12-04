@@ -500,3 +500,190 @@ fn a_click_on_a_fallback_menu_item_fires_across_frames_and_a_native_menu_still_t
     assert_eq!(rt.state.presses, 0, "a native menu still releases the pointer every frame");
     assert!(rt.state.picks.is_empty());
 }
+
+#[test]
+fn in_window_popup_menus_opt_in_routes_all_menus_on_native_platforms_and_preserves_precedence() {
+    #[derive(Default)]
+    struct S {
+        edit: TextEdit,
+        popup_requests: Vec<PopupMenuRequest>,
+        field_requests: Vec<crate::FieldMenuRequest>,
+        picks: Vec<Option<String>>,
+        custom_picks: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(400.0, 260.0)
+            .child(text("selectable copy text").key("sel").selectable(true))
+            .child(
+                text("Visit Rune docs")
+                    .key("link")
+                    .link(crate::Link::new(0..15, "https://example.com/rune"))
+                    .on_link(|_: &mut S, _: &str, _| {}),
+            )
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("field")
+                    .label("Field")
+                    .size(220.0, 32.0)
+                    .on_edit(|s: &mut S| &mut s.edit)
+                    .field_menu(
+                        |_: &mut S, _, menu: PopupMenu| menu.separator().item(PopupItem::new("app:tag", "Tag")),
+                        |s: &mut S, id, _, _| {
+                            if id == "app:tag" {
+                                s.custom_picks += 1;
+                            }
+                        },
+                    ),
+            )
+    }
+
+    // 1. Default (in_window_popup_menus = false) keeps native menus on macOS/Windows even when
+    //    both hooks are registered.
+    if crate::popup_menu_supported() {
+        let mut rt = App::new(AppSpec::new("default-native", (400.0, 260.0), || S { edit: TextEdit::new("hello"), ..S::default() }, view))
+            .on_field_menu(|s: &mut S, req, _| s.field_requests.push(req))
+            .on_popup_menu(|s: &mut S, req, _| s.popup_requests.push(req))
+            .headless_runtime((400.0, 260.0), Env::new(true, 1.0));
+        assert!(!rt.in_window_popup_menus());
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.popup_menu(PopupMenu::new().item(PopupItem::new("a", "A")), (10.0, 10.0), |_: &mut S, _, _| {}));
+        rt.frame(0.0);
+        assert!(rt.state.popup_requests.is_empty(), "default must not run on_popup_menu on native platforms");
+        assert!(rt.popup_menu().is_some(), "native Tx::popup_menu stays queued");
+        rt.cancel_popups();
+
+        rt.update(|s, _| s.edit.focused = true);
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::ContextMenu));
+        rt.frame(0.0);
+        assert!(rt.state.field_requests.is_empty(), "default must not run on_field_menu on native platforms");
+        assert!(rt.state.popup_requests.is_empty());
+        assert!(rt.popup_menu().is_some(), "native field menu stays queued");
+    }
+
+    // 2. Opt-in (in_window_popup_menus(true)) with ONLY on_popup_menu routes Tx::popup_menu,
+    //    text-field menus (including El::field_menu additions), selectable-text Copy, and link
+    //    menus through on_popup_menu without any test seam.
+    let board = crate::clipboard::memory();
+    let mut rt = App::new(AppSpec::new("opt-in-popup", (400.0, 260.0), || S { edit: TextEdit::new("hello"), ..S::default() }, view))
+        .in_window_popup_menus(true)
+        .on_popup_menu(|s: &mut S, req, _| s.popup_requests.push(req))
+        .headless_runtime((400.0, 260.0), Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    assert!(rt.in_window_popup_menus());
+    assert_eq!(crate::popup_menu_supported(), cfg!(any(target_os = "macos", target_os = "windows")));
+    rt.frame(0.0);
+
+    // 2a. Tx::popup_menu routes to on_popup_menu.
+    rt.update(|_, tx| {
+        tx.popup_menu(PopupMenu::new().item(PopupItem::new("ok", "OK")), (12.0, 16.0), |s: &mut S, p, _| {
+            s.picks.push(p.map(str::to_owned));
+        });
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.popup_requests.len(), 1, "Tx::popup_menu routes to on_popup_menu");
+    rt.update(|_, tx| tx.resolve_popup_menu(Some("ok")));
+    rt.frame(0.0);
+    assert_eq!(rt.state.picks, [Some("ok".into())]);
+
+    // 2b. Text field routes to on_popup_menu when on_field_menu is unset, preserving El::field_menu items.
+    rt.update(|s, _| {
+        s.edit.focused = true;
+        s.edit.set_selection(0, 5);
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    assert_eq!(rt.state.popup_requests.len(), 2, "field menu routes to on_popup_menu when on_field_menu is unset");
+    let field_req = rt.state.popup_requests.last().unwrap();
+    assert!(field_req.menu().find("copy").is_some());
+    assert!(field_req.menu().find("app:tag").is_some(), "El::field_menu additions survive in-window routing");
+    rt.update(|_, tx| tx.resolve_popup_menu(Some("app:tag")));
+    rt.frame(0.0);
+    assert_eq!(rt.state.custom_picks, 1);
+
+    // 2c. Selectable-text Copy menu routes to on_popup_menu.
+    let (sx, sy) = rt.find("sel").unwrap();
+    rt.pointer_down(sx - 30.0, sy);
+    rt.pointer_move(sx + 30.0, sy);
+    rt.pointer_up(sx + 30.0, sy);
+    rt.frame(0.0);
+    rt.secondary_down(sx, sy);
+    rt.secondary_up(sx, sy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.popup_requests.len(), 3, "selectable-text Copy routes to on_popup_menu");
+    assert!(rt.state.popup_requests.last().unwrap().menu().find("copy").is_some());
+    rt.update(|_, tx| tx.resolve_popup_menu(None));
+    rt.frame(0.0);
+
+    // 2d. Default link context menu routes to on_popup_menu.
+    let (_, ly) = rt.find("link").unwrap();
+    rt.secondary_down(20.0, ly);
+    rt.secondary_up(20.0, ly);
+    rt.frame(0.0);
+    assert_eq!(rt.state.popup_requests.len(), 4, "default link menu routes to on_popup_menu");
+    rt.update(|_, tx| tx.resolve_popup_menu(None));
+    rt.frame(0.0);
+
+    // 2e. Host-driven popup (queued outside a frame) delivers via deliver_popup_menu_fallback_from_host.
+    rt.update(|_, tx| tx.popup_menu(PopupMenu::new().item(PopupItem::new("h", "Host")), (5.0, 5.0), |_: &mut S, _, _| {}));
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(core.popup_menu_fallback_active(&app));
+        assert!(core.deliver_popup_menu_fallback_from_host(&mut app));
+    }
+    rt.frame(0.0);
+    assert_eq!(rt.state.popup_requests.len(), 5, "host-driven popup routes to on_popup_menu");
+    rt.update(|_, tx| tx.resolve_popup_menu(None));
+    rt.frame(0.0);
+
+    // 3. With BOTH on_field_menu and on_popup_menu + in_window_popup_menus(true), on_field_menu
+    //    keeps precedence for text fields while Tx::popup_menu still goes to on_popup_menu.
+    let mut both = App::new(AppSpec::new("opt-in-both", (400.0, 260.0), || S { edit: TextEdit::new("abc"), ..S::default() }, view))
+        .in_window_popup_menus(true)
+        .on_field_menu(|s: &mut S, req, _| s.field_requests.push(req))
+        .on_popup_menu(|s: &mut S, req, _| s.popup_requests.push(req))
+        .headless_runtime((400.0, 260.0), Env::new(true, 1.0));
+    both.update(|s, _| s.edit.focused = true);
+    both.frame(0.0);
+    both.key(KeyEvent::from(Key::ContextMenu));
+    both.frame(0.0);
+    assert_eq!(both.state.field_requests.len(), 1, "on_field_menu keeps precedence for text fields");
+    assert!(both.state.popup_requests.is_empty());
+    both.update(|_, tx| tx.resolve_field_menu(None));
+    both.frame(0.0);
+    both.update(|_, tx| tx.popup_menu(PopupMenu::new().item(PopupItem::new("p", "P")), (8.0, 8.0), |_: &mut S, _, _| {}));
+    both.frame(0.0);
+    assert_eq!(both.state.popup_requests.len(), 1, "non-field menus still route to on_popup_menu");
+
+    // 4. With in_window_popup_menus(true) and NEITHER hook registered, menus still queue for native hosts.
+    let mut plain = App::new(AppSpec::new("opt-in-no-hooks", (400.0, 260.0), || S { edit: TextEdit::new("abc"), ..S::default() }, view))
+        .in_window_popup_menus(true)
+        .headless_runtime((400.0, 260.0), Env::new(true, 1.0));
+    plain.update(|s, _| s.edit.focused = true);
+    plain.frame(0.0);
+    plain.key(KeyEvent::from(Key::ContextMenu));
+    plain.frame(0.0);
+    assert!(plain.popup_menu().is_some(), "without hooks, native field menu still queues");
+    plain.cancel_popups();
+    plain.update(|_, tx| tx.popup_menu(PopupMenu::new().item(PopupItem::new("a", "A")), (8.0, 8.0), |_: &mut S, _, _| {}));
+    plain.frame(0.0);
+    assert!(plain.popup_menu().is_some(), "without hooks, native popup menu still queues");
+
+    // 5. Android (host.text_menus = true) keeps yielding text menus to its native ActionMode even
+    //    when in_window_popup_menus(true) and both hooks are registered.
+    let mut android = App::new(AppSpec::new("opt-in-android", (400.0, 260.0), || S { edit: TextEdit::new("abc"), ..S::default() }, view))
+        .in_window_popup_menus(true)
+        .on_field_menu(|s: &mut S, req, _| s.field_requests.push(req))
+        .on_popup_menu(|s: &mut S, req, _| s.popup_requests.push(req))
+        .headless_runtime((400.0, 260.0), Env::new(true, 1.0));
+    android.core_mut().host.text_menus = true;
+    android.update(|s, _| s.edit.focused = true);
+    android.frame(0.0);
+    android.key(KeyEvent::from(Key::ContextMenu));
+    android.frame(0.0);
+    assert!(android.state.field_requests.is_empty(), "Android host.text_menus must not fire on_field_menu");
+    assert!(android.state.popup_requests.is_empty(), "Android host.text_menus must not fire on_popup_menu for text menus");
+    assert!(android.core().front_is_text_menu(), "text menu stays queued for native ActionMode");
+}

@@ -153,6 +153,7 @@ impl Host {
                 wheel_curve: defaults.wheel_curve,
                 wheel_line: defaults.wheel_line,
                 trackpad_momentum: defaults.trackpad_momentum,
+                in_window_popup_menus: defaults.in_window_popup_menus,
             },
             emoji_family: defaults.emoji_family.clone(),
             prewarm_effects: defaults.prewarm_effects,

@@ -49,6 +49,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    pub(crate) in_window_popup_menus: bool,
     pub(crate) modifier_keys: bool,
     pub(crate) media_keys: bool,
     pub(crate) tab_visits_controls: bool,
@@ -98,6 +99,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_ime: self.on_ime,
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
+            in_window_popup_menus: self.in_window_popup_menus,
             modifier_keys: self.modifier_keys,
             media_keys: self.media_keys,
             tab_visits_controls: self.tab_visits_controls,
@@ -133,6 +135,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_ime: None,
             on_field_menu: None,
             on_popup_menu: None,
+            in_window_popup_menus: false,
             modifier_keys: false,
             media_keys: false,
             tab_visits_controls: false,
@@ -158,6 +161,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
 }
 
 pub(crate) struct CoreConfig {
+    pub(crate) in_window_popup_menus: bool,
     pub(crate) modifier_keys: bool,
     pub(crate) media_keys: bool,
     pub(crate) tab_visits_controls: bool,
@@ -180,6 +184,7 @@ pub(crate) struct CoreConfig {
 impl crate::runtime::RuntimeCore {
     pub(crate) fn configure_core(&mut self, core: CoreConfig) {
         let CoreConfig {
+            in_window_popup_menus,
             modifier_keys,
             media_keys,
             tab_visits_controls,
@@ -199,6 +204,7 @@ impl crate::runtime::RuntimeCore {
             recover_panics,
         } = core;
         self.commit.panic.set_enabled(recover_panics);
+        self.set_in_window_popup_menus(in_window_popup_menus);
         self.set_modifier_keys(modifier_keys);
         self.set_media_keys(media_keys);
         self.set_tab_visits_controls(tab_visits_controls);
@@ -244,6 +250,7 @@ impl<S: 'static> Runtime<S> {
             on_ime,
             on_field_menu,
             on_popup_menu,
+            in_window_popup_menus,
             modifier_keys,
             media_keys,
             tab_visits_controls,
@@ -279,6 +286,7 @@ impl<S: 'static> Runtime<S> {
         self.hooks.panic_fallback = panic_fallback;
         self.hooks.on_panic = on_panic;
         self.core_mut().configure_core(CoreConfig {
+            in_window_popup_menus,
             modifier_keys,
             media_keys,
             tab_visits_controls,
@@ -301,15 +309,17 @@ impl<S: 'static> Runtime<S> {
 }
 
 impl<S: 'static> crate::App<S> {
-    /// Fallback handler for pop-up and context menus on platforms where
-    /// [`crate::popup_menu_supported`] is `false` and not on the web (such as Linux).
+    /// In-window handler for pop-up and context menus on platforms where
+    /// [`crate::popup_menu_supported`] is `false` (such as Linux), or on macOS and Windows when
+    /// opted in via [`Self::in_window_popup_menus`].
     ///
-    /// When set and `!popup_menu_supported() && !cfg!(target_arch = "wasm32")`, Rune hands
-    /// every validated pop-up menu request (app [`Tx::popup_menu`], selectable-text Copy menus,
-    /// default link/image menus, and text-field menus when [`Self::on_field_menu`] is unset) as
-    /// a [`crate::PopupMenuRequest`] to `f` instead of answering `None` immediately. Render it
-    /// in-window (for example with `rune_kit::Menu::from_popup_menu`) and answer with
-    /// [`Tx::resolve_popup_menu`]. On macOS, Windows, and web, this hook is never called.
+    /// When active (not on `wasm32`), Rune hands every validated pop-up menu request (app
+    /// [`Tx::popup_menu`], selectable-text Copy menus, default link/image menus, and text-field
+    /// menus when [`Self::on_field_menu`] is unset) as a [`crate::PopupMenuRequest`] to `f` so
+    /// the app can render it in-window (for example with `rune_kit::Menu::from_popup_menu`) and
+    /// answer with [`Tx::resolve_popup_menu`]. By default (`in_window_popup_menus(false)`),
+    /// macOS and Windows keep opening native menus; on `wasm32`, `bridge.js` continues to render
+    /// DOM menus.
     ///
     /// ```
     /// use rune::{App, AppSpec, PopupMenuRequest, Tx, el};
@@ -322,6 +332,40 @@ impl<S: 'static> crate::App<S> {
     /// ```
     pub fn on_popup_menu(mut self, f: fn(&mut S, crate::PopupMenuRequest, &mut Tx)) -> Self {
         self.runtime.on_popup_menu = Some(f);
+        self
+    }
+
+    /// Opts into routing pop-up and context menus through [`Self::on_popup_menu`] and
+    /// [`Self::on_field_menu`] on macOS and Windows too instead of opening native `NSMenu` /
+    /// Win32 `TrackPopupMenuEx` menus (default `false`).
+    ///
+    /// When `true`, text-field menus (including `El::field_menu` additions and spelling items),
+    /// selectable-text Copy menus, default link/image menus, and [`Tx::popup_menu`] all flow to
+    /// [`Self::on_popup_menu`] (with [`Self::on_field_menu`] keeping precedence for text fields
+    /// when also registered). If neither hook is registered, native menus still open as before.
+    /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
+    /// unless overridden with
+    /// [`ConfiguredOverlay::in_window_popup_menus`](crate::ConfiguredOverlay::in_window_popup_menus).
+    ///
+    /// Web (`wasm32`) keeps rendering `bridge.js` DOM menus, Android keeps yielding text menus
+    /// to its native `ActionMode` toolbar, and [`crate::popup_menu_supported`] is unchanged.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, PopupMenuRequest, Tx, el};
+    ///
+    /// struct S { menu: Option<PopupMenuRequest> }
+    /// let _app = App::new(AppSpec::new("demo", (480.0, 320.0), || S { menu: None }, |_, _| el()))
+    ///     .in_window_popup_menus(true)
+    ///     .on_popup_menu(|s: &mut S, req: PopupMenuRequest, _tx: &mut Tx| {
+    ///         s.menu = Some(req);
+    ///     });
+    /// ```
+    pub fn in_window_popup_menus(mut self, enabled: bool) -> Self {
+        self.runtime.in_window_popup_menus = enabled;
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_in_window_popup_menus(enabled);
+        }
         self
     }
 
@@ -547,6 +591,7 @@ mod tests {
             .on_ime(|s, _: &Ime, _| { s.ime += 1; true })
             .on_field_menu(|_, _, _| {})
             .on_popup_menu(|_, _, _| {})
+            .in_window_popup_menus(true)
             .modifier_keys()
             .media_keys()
             .tab_visits_controls(true)
@@ -574,6 +619,7 @@ mod tests {
         assert!(rt.hooks.on_ime.is_some());
         assert!(rt.hooks.on_field_menu.is_some());
         assert!(rt.hooks.on_popup_menu.is_some());
+        assert!(rt.in_window_popup_menus());
         assert!(rt.modifier_keys());
         assert!(rt.media_keys());
         assert!(!rt.srgb_blend());
@@ -620,7 +666,7 @@ mod tests {
     fn runtime_config_defaults_match_app_and_overlay() {
         let cfg = super::RuntimeConfig::<()>::default();
         assert!(cfg.srgb_blend);
-        assert!(!cfg.modifier_keys && !cfg.media_keys && !cfg.tab_visits_controls);
+        assert!(!cfg.in_window_popup_menus && !cfg.modifier_keys && !cfg.media_keys && !cfg.tab_visits_controls);
         assert_eq!(cfg.font_smoothing, FontSmoothing::default());
         assert!(cfg.respect_user_font_smoothing);
         assert_eq!(cfg.emoji_family, None);

@@ -142,14 +142,15 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Fallback handler for a text field's context menu (right-click, Menu key, Shift+F10) on
-    /// platforms where [`crate::popup_menu_supported`] is false (such as Linux).
+    /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
+    /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
+    /// and Windows when opted in via [`Self::in_window_popup_menus`].
     ///
-    /// When set and `!popup_menu_supported()`, Rune hands the ready-built
-    /// [`crate::FieldMenuRequest`] to `f` instead of queuing a native pop-up menu, so the app
-    /// can render it in-window (for example with `rune_kit::Menu`) and answer with
-    /// [`Tx::resolve_field_menu`]. On macOS and Windows (`popup_menu_supported()` is true),
-    /// native field menus continue to open as usual and `f` is not called.
+    /// When active, Rune hands the ready-built [`crate::FieldMenuRequest`] to `f` (taking
+    /// precedence over [`Self::on_popup_menu`] for text fields) instead of queuing a native
+    /// pop-up menu, so the app can render it in-window (for example with `rune_kit::Menu`) and
+    /// answer with [`Tx::resolve_field_menu`]. By default (`in_window_popup_menus(false)`),
+    /// macOS and Windows continue to open native field menus and `f` is not called.
     ///
     /// ```
     /// use rune::{App, AppSpec, FieldMenuRequest, Tx, el};

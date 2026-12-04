@@ -222,6 +222,7 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) wheel_curve: Option<crate::WheelCurve>,
     pub(crate) wheel_line: Option<Option<f32>>,
     pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) in_window_popup_menus: Option<bool>,
     pub(crate) macos_level: Option<isize>,
     pub(crate) macos_color_space: crate::MacColorSpace,
     pub(crate) window_backdrop: crate::WindowBackdrop,

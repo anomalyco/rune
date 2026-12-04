@@ -132,6 +132,8 @@ pub(crate) struct HostState {
     pending_open_urls: Vec<crate::open_url::Link>,
     /// Pop-up menus asked for (`Tx::popup_menu`) and not yet answered, oldest first.
     pub(in crate::runtime) popups: popup_dispatch::Popups,
+    /// Opt-in (`App::in_window_popup_menus`) routing pop-up and field menus to `on_popup_menu` / `on_field_menu` on macOS and Windows too.
+    pub(in crate::runtime) in_window_popup_menus: bool,
     /// Lifecycle state of the in-window fallback pop-up menu delivered to `App::on_popup_menu`.
     pub(in crate::runtime) popup_fallback: popup_fallback::PopupFallbackState,
     /// Monotonic token tagging each opened fallback pop-up menu.
@@ -271,6 +273,7 @@ impl HostState {
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
             popups: Default::default(),
+            in_window_popup_menus: false,
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
             #[cfg(test)]

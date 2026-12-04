@@ -162,6 +162,16 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_tab_visits_controls(&mut self, on: bool) { self.core_mut().set_tab_visits_controls(on); }
 
+    /// Whether pop-up and text-field menus route to
+    /// [`App::on_popup_menu`](crate::App::on_popup_menu) /
+    /// [`App::on_field_menu`](crate::App::on_field_menu) on macOS and Windows too (default `false`).
+    #[inline(always)]
+    pub fn in_window_popup_menus(&self) -> bool { self.core().in_window_popup_menus() }
+
+    /// Configures [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) on this runtime.
+    #[inline(always)]
+    pub fn set_in_window_popup_menus(&mut self, enabled: bool) { self.core_mut().set_in_window_popup_menus(enabled); }
+
     #[inline(always)]
     pub fn set_system_contrast(&mut self, contrast: Option<crate::SystemContrast>) { self.core_mut().set_system_contrast(contrast); }
 
