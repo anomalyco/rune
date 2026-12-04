@@ -22,6 +22,14 @@ fn sanitize_offset([x, y]: [f32; 2]) -> [f32; 2] {
     [finite_or_zero(x), finite_or_zero(y)]
 }
 
+const DEFAULT_HEIGHT: f32 = 368.0;
+
+#[derive(Clone, Copy)]
+enum DialogHeight {
+    Fixed(f32),
+    Fit,
+}
+
 pub struct Dialog {
     key: String,
     title: String,
@@ -31,7 +39,8 @@ pub struct Dialog {
     modal: bool,
     outside: bool,
     width: f32,
-    fit: bool,
+    height: DialogHeight,
+    header: bool,
     close_label: Option<String>,
     close_disabled: bool,
     close: Option<ClosePolicy>,
@@ -43,7 +52,8 @@ pub struct Dialog {
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
-            modal: true, outside: true, width: 480.0, fit: false, close_label: None, close_disabled: false, close: None, button: None,
+            modal: true, outside: true, width: 480.0, height: DialogHeight::Fixed(DEFAULT_HEIGHT), header: true,
+            close_label: None, close_disabled: false, close: None, button: None,
             close_button: true, close_variant: IconButtonVariant::Ghost, movable: None }
     }
     pub fn open(mut self, open: bool) -> Self { self.open = open; self }
@@ -117,11 +127,57 @@ impl Dialog {
     pub fn description(mut self, description: impl Into<String>) -> Self { self.description = Some(description.into()); self }
     pub fn child(mut self, body: El) -> Self { self.body.push(body); self }
     pub fn width(mut self, width: f32) -> Self { self.width = width; self }
-    /// Sizes the panel to its header and body instead of the standard 368 point height, for
-    /// short dialogs such as a confirmation. The panel is capped at the window's height less its
-    /// 16 point margin and its body shrinks; give a growing child a scroll view with
-    /// `.shrink().min_h(0.0)` so it takes what is left and scrolls.
-    pub fn fit(mut self) -> Self { self.fit = true; self }
+    /// Fixes the panel height in points in place of the standard 368 point height, clamped to
+    /// the window's height less its 16 point margin just like the default. The body grows to
+    /// fill the remaining height; give a scrolling child `.grow(1.0).shrink().min_h(0.0)`.
+    /// Mutually exclusive with [`Self::fit`] (the last call wins); non-finite values are
+    /// ignored and negative values clamp to `0.0`.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("browser", "Browse")
+    ///     .open(s.open)
+    ///     .width(680.0)
+    ///     .height(520.0)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn height(mut self, height: f32) -> Self {
+        if height.is_finite() {
+            self.height = DialogHeight::Fixed(height.max(0.0));
+        }
+        self
+    }
+    /// Sizes the panel to its header and body instead of a fixed height (368 points by default),
+    /// for short dialogs such as a confirmation. The panel is capped at the window's height less
+    /// its 16 point margin and its body shrinks; give a growing child a scroll view with
+    /// `.shrink().min_h(0.0)` so it takes what is left and scrolls. Mutually exclusive with
+    /// [`Self::height`] (the last call wins).
+    pub fn fit(mut self) -> Self { self.height = DialogHeight::Fit; self }
+    /// Shows the built-in header row (title, optional description, and close button) — the
+    /// default. `false` omits the header row (and its [`Self::movable`] drag handle, while still
+    /// applying the panel offset) so the body starts at the panel's top edge, keeping `title`
+    /// (and any [`Self::description`]) as the dialog's accessible name and description and
+    /// preserving the scrim, modal focus trap, Escape/outside-click dismissal, and panel chrome.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("custom", "Confirm action")
+    ///     .open(s.open)
+    ///     .header(false)
+    ///     .fit()
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn header(mut self, shown: bool) -> Self { self.header = shown; self }
     pub fn click_outside(mut self, close: bool) -> Self { self.outside = close; self }
     /// The accessible name for the header's close button (the web's `aria-label`), `"Close"` by
     /// default. Accessibility-only (not drawn); blank values fall back to `"Close"`.
@@ -198,46 +254,49 @@ impl Dialog {
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
         if !self.open { return; }
         let dm = k.dialog_metrics();
-        let title_font = dm.title.unwrap_or_else(|| {
-            if self.description.is_some() { TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0) }
-            else { k.ty.ui_medium.lh(16.0) }
-        });
-        // The title wraps, as the description does: a long one (a translation, a file's name) takes
-        // a second line instead of running under the close button beside it.
-        let mut title = col().grow(1.0).shrink().gap(4.0).child(text(self.title.clone())
-            .font(title_font).color(k.c.text_base).wrap().w_full());
-        if let Some(description) = self.description.clone() {
-            title = title.child(text(description).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
-        }
-        let is_movable = self.movable.is_some();
-        let mut header = row().key("header").w_full().padding(dm.padding).items_start().child(title);
-        if let Some(button) = self.button.filter(|_| self.close_button) {
-            let close_label = self.close_label
-                .filter(|l| !l.trim().is_empty())
-                .unwrap_or_else(|| rune::labels::label(rune::Label::Close));
-            let dismiss = IconButton::new(k.glyph.close).variant(self.close_variant)
-                .control_size(ControlSize::Regular).label(close_label).disabled(self.close_disabled)
-                .build(k).key("close");
-            let dismiss = if self.close_disabled {
-                if is_movable { dismiss.hit() } else { dismiss }
-            } else {
-                button(dismiss)
-            }
-            .size(20.0, 20.0).mt(-2.0).mr(-2.0);
-            header = header.child(dismiss);
-        }
-        let offset = if let Some(movable) = self.movable {
-            header = (movable.attach)(header);
-            Some(movable.offset)
-        } else {
-            None
-        };
         let body = col().key("body").w_full().shrink().min_h(0.0).children(self.body);
-        let (panel, body) = if self.fit { (col(), body) } else { (col().h(368.0), body.grow(1.0)) };
-        let panel = panel.description(self.description.unwrap_or_default());
-        let mut panel = k.elevate(panel.key(format!("{}-dialog", self.key)).role("dialog").label(self.title.clone())
+        let (mut panel, body) = match self.height {
+            DialogHeight::Fit => (col(), body),
+            DialogHeight::Fixed(h) => (col().h(h), body.grow(1.0)),
+        };
+        let offset = self.movable.as_ref().map(|m| m.offset);
+        if self.header {
+            let title_font = dm.title.unwrap_or_else(|| {
+                if self.description.is_some() { TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0) }
+                else { k.ty.ui_medium.lh(16.0) }
+            });
+            // The title wraps, as the description does: a long one (a translation, a file's name) takes
+            // a second line instead of running under the close button beside it.
+            let mut title = col().grow(1.0).shrink().gap(4.0).child(text(self.title.clone())
+                .font(title_font).color(k.c.text_base).wrap().w_full());
+            if let Some(description) = self.description.clone() {
+                title = title.child(text(description).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
+            }
+            let is_movable = self.movable.is_some();
+            let mut header = row().key("header").w_full().padding(dm.padding).items_start().child(title);
+            if let Some(button) = self.button.filter(|_| self.close_button) {
+                let close_label = self.close_label
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| rune::labels::label(rune::Label::Close));
+                let dismiss = IconButton::new(k.glyph.close).variant(self.close_variant)
+                    .control_size(ControlSize::Regular).label(close_label).disabled(self.close_disabled)
+                    .build(k).key("close");
+                let dismiss = if self.close_disabled {
+                    if is_movable { dismiss.hit() } else { dismiss }
+                } else {
+                    button(dismiss)
+                }
+                .size(20.0, 20.0).mt(-2.0).mr(-2.0);
+                header = header.child(dismiss);
+            }
+            if let Some(movable) = self.movable {
+                header = (movable.attach)(header);
+            }
+            panel = panel.child(header);
+        }
+        panel = panel.description(self.description.unwrap_or_default());
+        let mut panel = k.elevate(panel.key(format!("{}-dialog", self.key)).role("dialog").label(self.title)
             .w_full().max_w(self.width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
-            .child(header)
             .child(body)
             .token_motion(k.motion.overlay), &k.elevation.overlay);
         if let Some([ox, oy]) = offset {
