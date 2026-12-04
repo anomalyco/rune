@@ -250,11 +250,8 @@ impl Measurement<'_> {
             self.virtuals.insert(path.to_owned(), Default::default());
         }
         let v = self.virtuals.get_mut(path).expect("inserted above");
-        let estimate = if !horizontal && grid_spec.is_none() && el.style.whole_rows_column() {
-            (estimate + 0.5).floor()
-        } else {
-            estimate
-        };
+        let whole_rows = !horizontal && grid_spec.is_none() && el.style.whole_rows_column();
+        let estimate = if whole_rows { (estimate + 0.5).floor() } else { estimate };
         if v.scroll_path != scroll_path {
             v.scroll_path.clear();
             v.scroll_path.push_str(scroll_path);
@@ -397,10 +394,11 @@ impl Measurement<'_> {
             }
             anchor
         };
-        // Apply the new estimate and grid column count after finding the anchor against the
-        // previous layout, so `anchor_delta` compensates the scroll offset for reflow.
+        // Apply the new estimate, known heights and grid column count after finding the anchor
+        // against the previous layout, so `anchor_delta` compensates the scroll offset for reflow.
         let grid_cols_changed = v.set_grid_cols(target_grid_cols);
         v.set_estimate(estimate);
+        let heights_changed = v.sync_known_heights(el.cold.virtual_row_heights.as_ref(), state, whole_rows);
         v.anchor = anchor;
         let owned = self.scroll_requests.owns(scroll_path);
         let delta = if held || owned { 0.0 } else { v.anchor_delta() };
@@ -418,7 +416,7 @@ impl Measurement<'_> {
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
-        if self.hold_windows && same && !overscan_changed && !sticky_changed && !grid_cols_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
+        if self.hold_windows && same && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select(offset, pinned, budget.then_some(&shown));
@@ -430,7 +428,7 @@ impl Measurement<'_> {
         }
         v.shown = shown;
         Window {
-            same: same && !sticky_changed && !grid_cols_changed,
+            same: same && !sticky_changed && !grid_cols_changed && !heights_changed,
             renamed: renamed_children,
             pad_start: v.pad_start() + v.before,
             pad_end: v.pad_end() + v.after,
