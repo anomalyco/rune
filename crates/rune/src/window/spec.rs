@@ -407,6 +407,8 @@ impl<S: 'static> WindowSpec<S> {
         on_quit(f: fn(&mut S, &mut crate::Tx));
         /// Runs `enter` before and `leave` after each event-handling turn of this window, like `App::turn_scope`.
         turn_scope(enter: fn(&mut S), leave: fn(&mut S));
+        /// Like [`App::turn_scope_with_key`](crate::App::turn_scope_with_key).
+        turn_scope_with_key(enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>));
         /// Runs when the app is reopened, like `App::on_reopen`.
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
         /// Runs when the system sleeps, wakes, or locks/unlocks the screen, like [`App::on_power`].

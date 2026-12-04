@@ -224,7 +224,7 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     assert!(window.app.open_as.maximizes() && window.app.open_as.full_screens());
     assert!(window.app.release_gpu && window.app.keep_running);
     assert!(window.app.on_rest.is_some() && window.app.on_close_request.is_some() && window.app.on_quit_request.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());
-    assert!(window.app.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some());
+    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some());
     assert!(window.app.on_window.is_some() && window.app.on_window_released.is_some() && window.app.on_ready.is_some() && window.app.on_display_close.is_some());
     assert!(window.app.on_frame_encoded.is_some() && window.app.on_frame_presented.is_some() && window.app.on_frame_drawn.is_some());
     assert!(window.app.observability.on_frame_stage.is_some() && window.app.observability.on_window_key.is_some() && window.app.observability.on_window_focus.is_some());
@@ -233,8 +233,10 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     let with_reason = WindowSpec::new("reason", AppSpec::new("reason", (100.0, 100.0), || (), |_, _| crate::el()))
         .on_quit_request_with_reason(|_, reason, _| {
             if reason.is_session_end() { crate::QuitResponse::Quit } else { crate::QuitResponse::Defer }
-        });
+        })
+        .turn_scope_with_key(|_, _| {}, |_, _| {});
     assert!(with_reason.app.on_quit_request.is_some());
+    assert!(with_reason.app.runtime.turn_scope.is_some());
 
     let clamped = WindowSpec::new("clamped", AppSpec::new("clamped", (100.0, 100.0), || (), |_, _| crate::el()))
         .max_native_materials(usize::MAX);

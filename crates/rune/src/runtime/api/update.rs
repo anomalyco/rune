@@ -4,6 +4,82 @@ use super::*;
 
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
+    /// Runs `f` inside `self.hooks.turn_scope` when configured and not already entered.
+    ///
+    /// Zero-cost when no turn scope is configured. Uses an unwind-safe guard so `leave` always
+    /// runs with the exact key passed to `enter`, including after `recover_panics` catches a
+    /// panic or when `f` unwinds.
+    #[inline(always)]
+    pub(crate) fn in_turn_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.hooks.turn_scope.is_none() || self.hooks.turn_scope_open {
+            return f(self);
+        }
+        self.in_turn_scope_cold(f)
+    }
+
+    #[cold]
+    fn in_turn_scope_cold<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(scope) = self.hooks.turn_scope else {
+            return f(self);
+        };
+        let key = self.core().window_key_rc();
+        self.enter_turn_scope_hook(scope, key.as_deref());
+        struct Guard<'a, S: 'static> {
+            rt: &'a mut Runtime<S>,
+            scope: crate::app::TurnScope<S>,
+            key: Option<Rc<str>>,
+        }
+        impl<S: 'static> Drop for Guard<'_, S> {
+            fn drop(&mut self) {
+                self.rt.hooks.turn_scope_open = false;
+                self.rt.leave_turn_scope_hook(self.scope, self.key.as_deref());
+            }
+        }
+        self.hooks.turn_scope_open = true;
+        let guard = Guard { rt: self, scope, key };
+        f(guard.rt)
+    }
+
+    fn enter_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>) {
+        if self.core().panic_recovery_enabled() {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scope.enter(&mut self.state, key);
+            }));
+            if let Err(payload) = res {
+                let (core, mut app) = self.split_mut();
+                core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+            }
+        } else {
+            scope.enter(&mut self.state, key);
+        }
+    }
+
+    fn leave_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>) {
+        if self.core().panic_recovery_enabled() {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scope.leave(&mut self.state, key);
+            }));
+            if let Err(payload) = res {
+                let (core, mut app) = self.split_mut();
+                core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+            }
+        } else {
+            scope.leave(&mut self.state, key);
+        }
+    }
+
+    /// Runs `f` with `self.split_mut()` inside [`Self::in_turn_scope`].
+    #[inline(always)]
+    pub(in crate::runtime) fn with_scoped_driver<R>(
+        &mut self,
+        f: impl FnOnce(&mut RuntimeCore, &mut AppRefMut<'_, S>) -> R,
+    ) -> R {
+        self.in_turn_scope(|rt| {
+            let (core, mut app) = rt.split_mut();
+            f(core, &mut app)
+        })
+    }
+
     /// Changes the state from outside any handler, for data another thread delivered
     /// (`AppHandle::update`). Runs now, so it works while no window shows; the next frame commits
     /// it with the motion `f` asked for.
@@ -27,22 +103,23 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     fn update_inner(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool, ordered: bool) -> (bool, Option<std::num::NonZeroU64>) {
-        let (core, mut app) = self.split_mut();
-        let (mut one, stall) = core.begin_update(&app);
-        let out = if core.panic_recovery_enabled() {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
-                Ok(changed) => core.finish_update(&mut app, stall, one, changed, ordered),
-                Err(payload) => {
-                    drop(one);
-                    stall.end_named("an `update` closure");
-                    core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
-                    (true, None)
+        let out = self.with_scoped_driver(|core, app| {
+            let (mut one, stall) = core.begin_update(app);
+            if core.panic_recovery_enabled() {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
+                    Ok(changed) => core.finish_update(app, stall, one, changed, ordered),
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named("an `update` closure");
+                        core.handle_caught_panic(app, crate::PanicPhase::Update, payload);
+                        (true, None)
+                    }
                 }
+            } else {
+                let changed = f(app.state, &mut one);
+                core.finish_update(app, stall, one, changed, ordered)
             }
-        } else {
-            let changed = f(app.state, &mut one);
-            core.finish_update(&mut app, stall, one, changed, ordered)
-        };
+        });
         self.drain_headless_shared_windows();
         out
     }

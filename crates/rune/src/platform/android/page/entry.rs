@@ -97,6 +97,7 @@ impl PageEntry {
             Some(ss) => {
                 ss.install(*state);
                 ss.set_defaults(shared_defaults.clone());
+                ss.set_turn_scope(runtime_config.turn_scope);
                 PendingPage::PrimaryShared {
                     spec: app_spec,
                     shared_state: ss,

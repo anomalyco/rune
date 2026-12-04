@@ -49,6 +49,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
     pub(crate) in_window_popup_menus: bool,
     pub(crate) modifier_keys: bool,
     pub(crate) media_keys: bool,
@@ -99,6 +100,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_ime: self.on_ime,
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
+            turn_scope: self.turn_scope,
             in_window_popup_menus: self.in_window_popup_menus,
             modifier_keys: self.modifier_keys,
             media_keys: self.media_keys,
@@ -135,6 +137,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_ime: None,
             on_field_menu: None,
             on_popup_menu: None,
+            turn_scope: None,
             in_window_popup_menus: false,
             modifier_keys: false,
             media_keys: false,
@@ -250,6 +253,7 @@ impl<S: 'static> Runtime<S> {
             on_ime,
             on_field_menu,
             on_popup_menu,
+            turn_scope,
             in_window_popup_menus,
             modifier_keys,
             media_keys,
@@ -283,6 +287,7 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().set_has_on_file_drag(has_on_file_drag);
         self.hooks.on_field_menu = on_field_menu;
         self.hooks.on_popup_menu = on_popup_menu;
+        self.hooks.turn_scope = turn_scope;
         self.hooks.panic_fallback = panic_fallback;
         self.hooks.on_panic = on_panic;
         self.core_mut().configure_core(CoreConfig {

@@ -4538,6 +4538,7 @@ dependencies = [
  "icu_provider",
  "js-sys",
  "objc2-foundation 0.3.2",
+ "rune-core",
  "serde_json",
  "web-sys",
  "windows",

@@ -51,9 +51,10 @@ impl<S: 'static> Runtime<S> {
     /// Measures `view` at `size` (points) with this window's text system and scratch everything
     /// else, then drops it. Returns the layouts it added.
     pub(crate) fn prepare_text(&mut self, view: fn(&S, &mut Cx<S>) -> El, size: (f32, f32)) -> usize {
-        let (core, app) = self.split_mut();
-        let prepare = PrepareView { state: &*app.state, view };
-        core.prepare_text_with(&prepare, size)
+        self.with_scoped_driver(|core, app| {
+            let prepare = PrepareView { state: &*app.state, view };
+            core.prepare_text_with(&prepare, size)
+        })
     }
 }
 

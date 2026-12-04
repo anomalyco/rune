@@ -230,6 +230,7 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         on_geometry: None,
         on_placement: None,
         turn_scope: None,
+        turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]

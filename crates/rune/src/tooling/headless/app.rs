@@ -166,7 +166,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     }
     fn is_settle_ready(&mut self) -> bool {
         match self.settle_ready.as_mut() {
-            Some((_, pred)) => self.rt.with_state_ref(|s| pred(s)),
+            Some((_, pred)) => self.rt.with_scoped_state_ref(|s| pred(s)),
             None => true,
         }
     }

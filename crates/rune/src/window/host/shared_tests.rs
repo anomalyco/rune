@@ -144,6 +144,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         on_geometry: None,
         on_placement: None,
         turn_scope: None,
+        turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -345,4 +346,100 @@ fn shared_window_headless_and_desktop_report_on_frame_encoded_and_on_frame_stage
     assert!(insp_frames.iter().all(|(_, w)| w.as_deref() == Some("inspector")));
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shared_window_typed_window_app_inherits_turn_scope_with_key_on_startup_and_dynamic_open() {
+    #[derive(Default)]
+    struct Log {
+        events: Vec<(char, Option<String>)>,
+        active: Option<String>,
+        depth: usize,
+    }
+
+    fn enter(s: &mut Log, key: Option<&str>) {
+        assert_eq!(s.depth, 0, "native turn_scope must never nest");
+        s.depth += 1;
+        s.active = key.map(str::to_owned);
+        s.events.push(('E', key.map(str::to_owned)));
+    }
+
+    fn leave(s: &mut Log, key: Option<&str>) {
+        assert_eq!(s.depth, 1);
+        assert_eq!(s.active.as_deref(), key);
+        s.depth -= 1;
+        s.active = None;
+        s.events.push(('L', key.map(str::to_owned)));
+    }
+
+    fn scoped_view(s: &Log, _: &mut Cx<Log>) -> El {
+        let k = s.active.as_deref().expect("view runs inside turn_scope");
+        el().key(format!("scoped-{k}")).size(60.0, 40.0)
+    }
+
+    // 1. Startup App::shared_window inherits turn_scope_with_key through SharedState.
+    let mut app = App::new(AppSpec::new("Main", (120.0, 80.0), Log::default, scoped_view))
+        .turn_scope_with_key(enter, leave);
+    let _handle = app.shared_window(SharedWindowSpec::new("inspector", "Inspector", (100.0, 60.0), scoped_view));
+    let shared_state = Rc::clone(app.shared_state.as_ref().expect("shared_state allocated"));
+    let secondary_any = app.windows.pop().expect("shared window spec");
+    let (secondary_spec, _secondary_handle) = secondary_any.into_shared_spec::<Log>().ok().unwrap();
+
+    let mut primary = TypedWindowApp::from_app(app, Arc::new(|| {}));
+    let mut secondary = TypedWindowApp::from_shared_spec(secondary_spec, Rc::clone(&shared_state), Arc::new(|| {}));
+
+    // Primary turn enters with Some("main") and leaves with Some("main").
+    assert!(primary.enter_turn());
+    primary.with_driver(&mut |core, driver| { core.frame(driver, 0.0); });
+    primary.leave_turn();
+
+    // Shared secondary turn inherits turn_scope and enters/leaves with Some("inspector").
+    assert!(secondary.enter_turn(), "shared secondary TypedWindowApp must inherit turn_scope");
+    secondary.with_driver(&mut |core, driver| { core.frame(driver, 0.0); });
+    secondary.leave_turn();
+
+    shared_state.borrow().events.as_slice().iter().for_each(|_| {});
+    assert_eq!(
+        shared_state.borrow().events,
+        vec![
+            ('E', Some("main".to_owned())),
+            ('L', Some("main".to_owned())),
+            ('E', Some("inspector".to_owned())),
+            ('L', Some("inspector".to_owned())),
+        ]
+    );
+    assert_eq!(shared_state.borrow().depth, 0);
+    assert!(shared_state.borrow().active.is_none());
+
+    // 2. Dynamic Tx::open_shared_window promotion from Owned -> Shared also propagates turn_scope.
+    let dyn_app = App::new(AppSpec::new("Dyn", (120.0, 80.0), Log::default, scoped_view))
+        .turn_scope_with_key(enter, leave);
+    let mut dyn_primary = TypedWindowApp::from_app(dyn_app, Arc::new(|| {}));
+    assert!(dyn_primary.enter_turn());
+    dyn_primary.rt.update(|_, tx| {
+        tx.open_shared_window(SharedWindowSpec::new("popup", "Popup", (80.0, 60.0), scoped_view));
+    });
+    dyn_primary.leave_turn();
+
+    let pending = dyn_primary.take_pending_shared_windows();
+    assert_eq!(pending.len(), 1);
+    let promoted_shared = match &dyn_primary.rt {
+        HostRuntime::Shared(s) => Rc::clone(&s.shared),
+        _ => panic!("expected primary to promote to HostRuntime::Shared"),
+    };
+    let (popup_spec, _) = pending.into_iter().next().unwrap().into_shared_spec::<Log>().ok().unwrap();
+    let mut popup = TypedWindowApp::from_shared_spec(popup_spec, Rc::clone(&promoted_shared), Arc::new(|| {}));
+    assert!(popup.enter_turn(), "dynamically opened shared window must inherit turn_scope");
+    popup.with_driver(&mut |core, driver| { core.frame(driver, 0.0); });
+    popup.leave_turn();
+
+    assert_eq!(
+        promoted_shared.borrow().events,
+        vec![
+            ('E', Some("main".to_owned())),
+            ('L', Some("main".to_owned())),
+            ('E', Some("popup".to_owned())),
+            ('L', Some("popup".to_owned())),
+        ]
+    );
 }

@@ -103,6 +103,8 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
+    pub(crate) turn_scope_open: bool,
     #[cfg(feature = "hot")]
     pub(crate) setup: Option<(fn(&mut S, super::Waker), super::Waker)>,
     #[allow(clippy::type_complexity)]
@@ -125,6 +127,8 @@ impl<S: 'static> RuntimeHooks<S> {
             on_ime: None,
             on_field_menu: None,
             on_popup_menu: None,
+            turn_scope: None,
+            turn_scope_open: false,
             #[cfg(feature = "hot")]
             setup: None,
             panic_fallback: None,

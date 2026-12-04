@@ -54,9 +54,10 @@ impl AnyHost for Host {
     fn primary_text_wanted(&mut self, source: u64) -> bool {
         #[cfg(target_os = "linux")]
         if self.app.rt_mut().primary_text_wanted(source) {
-            use crate::window::DriverBridge;
-            self.app.driver(|rt, app| rt.serve_primary(app));
-            self.clipboard.flush_core(self.app.rt_mut());
+            self.in_turn(|h| {
+                h.app.driver(|rt, app| rt.serve_primary(app));
+                h.clipboard.flush_core(h.app.rt_mut());
+            });
             return true;
         }
         #[cfg(not(target_os = "linux"))]
@@ -210,7 +211,7 @@ impl AnyHost for Host {
     fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_screen(pos) }
     fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_last_screen() }
     fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> { self.host_app_drag_target_candidate(slot, sx, sy) }
-    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.host_deliver_cross_window_app_drag(sx, sy, release) }
+    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.in_turn(|h| h.host_deliver_cross_window_app_drag(sx, sy, release)) }
     fn clear_cross_window_app_drag_hover(&mut self) { self.host_clear_cross_window_app_drag_hover() }
     fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) { self.host_track_covered_app_drag_move(pos) }
     fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool { self.host_finish_covered_app_drag_release(outside, screen) }
@@ -389,11 +390,13 @@ impl Host {
     /// Runs `f` inside the app's turn scope, entered once however deep the turn's calls go.
     fn in_turn<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         if self.turn != Turn::Between || !self.app.enter_turn() { return f(self); }
+        struct Guard<'a>(&'a mut Host);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) { self.0.app.leave_turn(); self.0.turn = Turn::Between; }
+        }
         self.turn = Turn::Within;
-        let result = f(self);
-        self.app.leave_turn();
-        self.turn = Turn::Between;
-        result
+        let guard = Guard(self);
+        f(guard.0)
     }
 
     fn terminate_in_turn(&mut self) {

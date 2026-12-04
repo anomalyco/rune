@@ -164,6 +164,7 @@ impl Host {
             size,
             min_size,
         };
+        let turn_scope = shared_rt.take_turn_scope();
         let typed = Box::new(TypedWindowApp {
             rt: HostRuntime::Shared(shared_rt),
             shared,
@@ -182,7 +183,8 @@ impl Host {
             on_spotlight_open: None,
             on_geometry: None,
             on_placement,
-            turn_scope: None,
+            turn_scope,
+            turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
