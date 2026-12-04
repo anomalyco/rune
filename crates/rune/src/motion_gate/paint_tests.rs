@@ -542,10 +542,20 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
         for _ in 0..30 {
             run.step();
             let menu = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("menu")).unwrap();
+            let aprons = run.rt.paint.icon_aprons();
             let items: Vec<[f32; 4]> = run.rt.instances.iter()
                 .filter(|i| i.params[1] == KIND_GLYPH)
                 .skip(base_glyphs)
-                .map(|i| i.rect)
+                .map(|i| {
+                    // Off-grid/scaled icons carry a 1-texel transparent filtering apron (`icon_inst`)
+                    // that drops within 1/512 px of the grid; strip it to track the drawn ink rect.
+                    if i.uv[2] > 2.0 && i.uv[3] > 2.0 && aprons.contains(&crate::runtime::apron_key(i)) {
+                        let (tx, ty) = (i.rect[2] / i.uv[2], i.rect[3] / i.uv[3]);
+                        [i.rect[0] + tx, i.rect[1] + ty, i.rect[2] - 2.0 * tx, i.rect[3] - 2.0 * ty]
+                    } else {
+                        i.rect
+                    }
+                })
                 .collect();
             frames.push((menu.scale, menu.moving, items));
         }
