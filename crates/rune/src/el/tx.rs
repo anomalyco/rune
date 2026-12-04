@@ -54,8 +54,6 @@ pub struct Tx {
     pub(crate) key_rtl: bool,
     /// `Tx::drag_repeat`.
     pub(crate) drag_repeat: bool,
-    /// `Tx::drag_repeat_after`.
-    pub(crate) drag_repeat_after: Option<std::time::Duration>,
     /// `Tx::input_time`.
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
@@ -71,8 +69,6 @@ pub struct Tx {
     pub(crate) focused_link: Option<Box<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     pub(crate) hover: Option<Rc<HoverSnapshot>>,
-    /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`].
-    pub(crate) app_drag_pointer: Option<[f32; 2]>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).
     pub(crate) commit: Commit,
     /// The motion this change's layout moves on ([`Tx::motion`], [`Tx::motion_curve`]).
@@ -114,8 +110,6 @@ pub struct Tx {
     pub(crate) touch_tap: bool,
     /// `Tx::press_point`.
     pub(crate) press_point: Option<PointerEvent>,
-    /// `Tx::link_rect`.
-    pub(crate) link_rect: Option<[f32; 4]>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
@@ -531,6 +525,6 @@ impl Tx {
     /// pointer's current position in this window's logical points, when inside the window).
     #[inline]
     pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
-        crate::app_drag::active_info_at(self.app_drag_pointer)
+        crate::app_drag::active_info_at(self.cold().and_then(|cold| cold.app_drag_pointer))
     }
 }

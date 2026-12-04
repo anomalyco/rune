@@ -280,8 +280,10 @@ impl RuntimeCore {
         let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, selection: self.selection_snapshot(app),
             input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(),
             focused: self.focused_key_at(focused_at).map(String::into_boxed_str), focused_path: self.kbd.focus.owned().map(String::into_boxed_str), focused_link, hover: self.hover_snapshot(),
-            app_drag_pointer: crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
+        if let Some((x, y)) = crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten() {
+            tx.cold_mut().app_drag_pointer = Some([x, y]);
+        }
         if self.tracing() { tx.cold_mut().trace = Some(crate::el::TraceCalls::default()); }
         tx
     }

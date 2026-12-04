@@ -232,7 +232,7 @@ impl Host {
     /// Marks the native window created and runs the creation callbacks in order: `on_created`,
     /// `on_window`, host chrome/window state sync, and the initial `App::on_window_geometry`
     /// sample (before the first focus and frame). Every native window open path (GPU
-    /// creation/recreation, Linux CPU-first, and Windows CPU-first) calls this helper so none
+    /// creation/recreation, Linux CPU-first, macOS CPU, and Windows CPU-first) calls this helper so none
     /// can skip syncing maximized/full-screen state or taking the creation sample. Returns
     /// `false` if `check_gpu_loss` observed a lost GPU during `on_window`.
     pub(in crate::window) fn announce_created(&mut self, check_gpu_loss: bool) -> bool {

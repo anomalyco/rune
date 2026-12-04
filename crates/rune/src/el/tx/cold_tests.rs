@@ -38,6 +38,8 @@ fn hot_requests_and_reads_box_nothing() {
     assert!(tx.reveals_asked().is_empty() && tx.growth_asked().is_empty() && tx.tail_rooms_asked().is_empty());
     assert_eq!(tx.activation_token(), None);
     assert!(tx.text_selection().is_none());
+    assert_eq!(tx.link_rect(), None);
+    assert!(tx.active_app_drag().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
     assert!(tx.take_cold(|cold| &mut cold.scroll_to).is_empty());
     assert_eq!(tx.take_cold(|cold| &mut cold.drop_op_set), None);
@@ -85,7 +87,8 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 10] = [
+    let others: [(&str, Ask); 11] = [
+        ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
         ("grow_visible_tail", |tx| tx.grow_visible_tail("rows")),
         ("grow_visible_tail_from", |tx| tx.grow_visible_tail_from("rows", "row", "panel")),
         ("unclipped_flights", |tx| tx.unclipped_flights()),

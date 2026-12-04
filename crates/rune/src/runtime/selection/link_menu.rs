@@ -177,9 +177,9 @@ impl RuntimeCore {
             on_pick: Box::new(move |states, picked, tx| match picked {
                 Some("open-link") => {
                     if let Some(f) = on_link {
-                        let prev = std::mem::replace(&mut tx.link_rect, link_rect);
+                        let prev = tx.replace_link_rect(link_rect);
                         (f.0)(states, &id, tx);
-                        tx.link_rect = prev;
+                        tx.replace_link_rect(prev);
                     }
                 }
                 Some("copy-link") => tx.copy(address),
