@@ -636,6 +636,60 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     assert_eq!(touch_changes.input.len(), 1);
     assert!(matches!(touch_changes.input[0], Input::OutsidePress(PointerButton::Primary)));
 
+    // 3b. Hole updates during an in-flight pointer press preserve it if still outside, cancel if covered.
+    let mut motion_out = Vec::new();
+    push_u32(&mut motion_out, 215);
+    push_u32(&mut motion_out, fixed_u32(50.0));
+    push_u32(&mut motion_out, fixed_u32(50.0));
+    send_msg(&mut tx, pointer_id, 2, &motion_out)?;
+    send_msg(&mut tx, pointer_id, 3, &down)?;
+    host_read_once(&host);
+    assert!(layer.dispatch().input.is_empty());
+    layer.set_outside(Some(OutsideArea { holes: vec![[400.0, 200.0, 320.0, 300.0]] }));
+    send_msg(&mut tx, pointer_id, 3, &up)?;
+    host_read_once(&host);
+    let keep_changes = layer.dispatch();
+    assert_eq!(keep_changes.input.len(), 1);
+    assert!(matches!(keep_changes.input[0], Input::OutsidePress(PointerButton::Primary)));
+
+    send_msg(&mut tx, pointer_id, 3, &down)?;
+    host_read_once(&host);
+    assert!(layer.dispatch().input.is_empty());
+    layer.set_outside(Some(OutsideArea { holes: vec![[0.0, 0.0, 100.0, 100.0]] }));
+    send_msg(&mut tx, pointer_id, 3, &up)?;
+    host_read_once(&host);
+    assert!(layer.dispatch().input.is_empty(), "hole update covering pointer press must cancel it");
+
+    // 3c. Same for touch: hole update outside keeps the tap armed; covering hole cancels it.
+    let mut tdown2 = Vec::new();
+    push_u32(&mut tdown2, 22);
+    push_u32(&mut tdown2, 220);
+    push_u32(&mut tdown2, catcher_surface);
+    push_u32(&mut tdown2, 8);
+    push_u32(&mut tdown2, fixed_u32(200.0));
+    push_u32(&mut tdown2, fixed_u32(200.0));
+    send_msg(&mut tx, touch_id, 0, &tdown2)?;
+    host_read_once(&host);
+    assert!(layer.dispatch().input.is_empty());
+    layer.set_outside(Some(OutsideArea { holes: vec![[0.0, 0.0, 120.0, 120.0]] }));
+    let mut tup2 = Vec::new();
+    push_u32(&mut tup2, 23);
+    push_u32(&mut tup2, 230);
+    push_u32(&mut tup2, 8);
+    send_msg(&mut tx, touch_id, 1, &tup2)?;
+    host_read_once(&host);
+    let touch_keep = layer.dispatch();
+    assert_eq!(touch_keep.input.len(), 1);
+    assert!(matches!(touch_keep.input[0], Input::OutsidePress(PointerButton::Primary)));
+
+    send_msg(&mut tx, touch_id, 0, &tdown2)?;
+    host_read_once(&host);
+    assert!(layer.dispatch().input.is_empty());
+    layer.set_outside(Some(OutsideArea { holes: vec![[150.0, 150.0, 100.0, 100.0]] }));
+    send_msg(&mut tx, touch_id, 1, &tup2)?;
+    host_read_once(&host);
+    assert!(layer.dispatch().input.is_empty(), "hole update covering touch press must cancel it");
+
     // 4. Disabling catcher releases pointer and touch since overlay itself takes no input.
     layer.set_outside(None);
     let s_rel = log.wait_for(|s| {

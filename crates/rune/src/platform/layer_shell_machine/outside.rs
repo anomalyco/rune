@@ -381,7 +381,7 @@ enum Contact {
     /// Exactly one touch contact is active on the catcher (started outside holes), with no pointer button.
     TouchArmed { id: i32, pos: (f32, f32) },
     /// Current gesture was invalidated (started in a hole, multi-button, multi-touch, cross-modality,
-    /// or invalidated by `set_outside`): ignore releases until every active button and touch ends.
+    /// or covered by updated holes / resize): ignore releases until every active button and touch ends.
     Cancelled { buttons: Vec<PointerButton>, touches: Vec<i32> },
 }
 
@@ -426,8 +426,8 @@ pub(crate) enum GestureEvent {
     TouchMotion { id: i32, x: f32, y: f32 },
     TouchUp { id: i32 },
     TouchCancel,
-    /// `set_outside` updated the area (or catcher resized): cancel any in-flight press while
-    /// keeping the current pointer hover position so the next clean press still works.
+    /// `set_outside` updated the holes (or catcher resized): cancel an in-flight press only if its
+    /// position is no longer outside the updated holes/bounds, keeping pointer hover intact.
     Invalidate,
     /// Catcher destroyed, overlay hid, or seat lost: clear hover and all contacts.
     Reset,
@@ -609,11 +609,15 @@ pub(crate) fn step_gesture(
         }
         GestureEvent::Invalidate => {
             match &state.contact {
-                Contact::PointerArmed { button, .. } => {
-                    state.contact = Contact::Cancelled { buttons: vec![*button], touches: Vec::new() };
+                Contact::PointerArmed { button, pos } => {
+                    if !point_outside_holes(bounds, grown_holes, pos.0, pos.1) {
+                        state.contact = Contact::Cancelled { buttons: vec![*button], touches: Vec::new() };
+                    }
                 }
-                Contact::TouchArmed { id, .. } => {
-                    state.contact = Contact::Cancelled { buttons: Vec::new(), touches: vec![*id] };
+                Contact::TouchArmed { id, pos } => {
+                    if !point_outside_holes(bounds, grown_holes, pos.0, pos.1) {
+                        state.contact = Contact::Cancelled { buttons: Vec::new(), touches: vec![*id] };
+                    }
                 }
                 Contact::Idle | Contact::Cancelled { .. } => {}
             }
