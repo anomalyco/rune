@@ -99,7 +99,7 @@ pub(super) enum LaunchPhase {
 /// flight started under `Tx::unclipped_flights`, which flies the scene's and draws outside
 /// every clip until it lands.
 pub(super) enum Airborne {
-    Launched(Launched),
+    Launched(Box<Launched>),
     Unclipped { id: NodeId },
 }
 
@@ -169,10 +169,11 @@ impl Launch {
     }
 }
 
-/// A launch in the air, the offsets outside the scene it was started against, the ones its
-/// last frame drew it under (none before its first frame), and how fast they last moved
-/// between frames with no commit. Its re-aims folded `folded` of what its flight added to them
-/// into its path, when `1 - travel` was `folded_at`.
+/// A launch in the air, the offsets outside the scene it flies from (where it was started,
+/// plus the motion of theirs it has ridden since), the ones its last frame drew it under (none
+/// before its first frame), and how fast they last moved between frames with no commit. Its
+/// re-aims folded `folded` of what its flight added to them into its path, when
+/// `1 - travel` was `folded_at`.
 pub(super) struct Launched {
     pub(super) id: NodeId,
     pub(super) source: NodeId,
@@ -180,6 +181,9 @@ pub(super) struct Launched {
     pub(super) shift: [f32; 2],
     pub(super) drawn: Option<Drawn>,
     pub(super) drift: [f32; 2],
+    /// What `shift`, `drawn` and `drift` were before this frame's first paint pass, so a
+    /// repaint at the same time and commit starts again from there instead of riding twice.
+    pub(super) pass: Option<Pass>,
     pub(super) folded: [f32; 2],
     pub(super) folded_at: [f32; 2],
     /// Source screen clip `[l, t, r, b]` in logical points (the editor slot that launched it).
@@ -199,6 +203,32 @@ pub(super) struct Drawn {
     offset: [f32; 2],
     at: f64,
     commit: u64,
+}
+
+/// A launch's state before its paint passes at scene time `now` after commit `commit`:
+/// every pass of that frame starts from it.
+#[derive(Clone, Copy)]
+pub(super) struct Pass {
+    now: f64,
+    commit: u64,
+    drawn: Option<Drawn>,
+    shift: [f32; 2],
+    drift: [f32; 2],
+}
+
+impl Pass {
+    /// The `shift` and `drift` after drawing under `offset` at `now` after `commit`: all of
+    /// the offsets' move since the last frame with no commit, and on a commit's frame as much of
+    /// it as carries on their last speed. The speed is what was ridden, so a commit's jump
+    /// never inflates it and a slowing glide slows it.
+    fn ride(&self, now: f64, offset: [f32; 2], commit: u64) -> ([f32; 2], [f32; 2]) {
+        let Some(last) = self.drawn else { return (self.shift, self.drift) };
+        let dt = (now - last.at).max(0.0) as f32;
+        let moved: [f32; 2] = [0, 1].map(|k| offset[k] - last.offset[k]);
+        let ridden = if last.commit == commit { moved } else { [0, 1].map(|k| ride_on(moved[k], self.drift[k] * dt)) };
+        let drift = if dt > 1e-6 { ridden.map(|r| r / dt) } else { self.drift };
+        ([0, 1].map(|k| self.shift[k] + ridden[k]), drift)
+    }
 }
 
 impl Launches {
@@ -326,7 +356,7 @@ impl Launches {
                         }
                         !drop_it
                     });
-                    self.launches.push(Launch { attempt, phase: LaunchPhase::Airborne(Airborne::Launched(flight)) });
+                    self.launches.push(Launch { attempt, phase: LaunchPhase::Airborne(Airborne::Launched(Box::new(flight))) });
                     flipped = self.release_gates(dropped_gates);
                 }
                 (Effects::none(), flipped)
@@ -550,14 +580,14 @@ impl Launches {
     /// The launch in the air at `id`, whose own path is what makes it a launch.
     fn flight(&self, id: NodeId) -> Option<&Launched> {
         self.launches.iter().find_map(|l| match &l.phase {
-            LaunchPhase::Airborne(Airborne::Launched(f)) if f.id == id => Some(f),
+            LaunchPhase::Airborne(Airborne::Launched(f)) if f.id == id => Some(&**f),
             _ => None,
         })
     }
 
     fn flight_mut(&mut self, id: NodeId) -> Option<&mut Launched> {
         self.launches.iter_mut().find_map(|l| match &mut l.phase {
-            LaunchPhase::Airborne(Airborne::Launched(f)) if f.id == id => Some(f),
+            LaunchPhase::Airborne(Airborne::Launched(f)) if f.id == id => Some(&mut **f),
             _ => None,
         })
     }
@@ -569,6 +599,7 @@ impl Launches {
     pub(in crate::runtime) fn restart(&mut self, scene: &Scene, id: NodeId) -> [rune_motion::Vec2; 2] {
         let Some(l) = self.flight_mut(id) else { return [rune_motion::Vec2::ZERO; 2] };
         let ([ox, oy], [vx, vy]) = l.blend(scene);
+        l.pass = None;
         if let Some(drawn) = l.drawn {
             let carried = l.carried(scene);
             let travel = scene.store().sample(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
@@ -590,23 +621,41 @@ impl Launches {
     pub(in crate::runtime) fn lead(&self, scene: &Scene, id: NodeId) -> [rune_motion::Vec2; 2] {
         let Some(l) = self.flight(id) else { return [rune_motion::Vec2::ZERO; 2] };
         let ([ox, oy], [vx, vy]) = l.blend(scene);
-        [rune_motion::Vec2::new(ox, oy), rune_motion::Vec2::new(vx - l.drift[0], vy - l.drift[1])]
+        [rune_motion::Vec2::new(ox, oy), rune_motion::Vec2::new(vx, vy)]
     }
 
     /// A launch leaves from where its source was seen and flies to where its destination is
     /// now: it starts under the offsets outside the scene it launched against and ends under
-    /// this frame's `offset`, blending by its travel.
-    pub(in crate::runtime) fn offset_fix(&mut self, scene: &Scene, id: NodeId, offset: [f32; 2], commit: u64) -> [f32; 2] {
+    /// this frame's `offset`, blending by its travel. Those offsets also glide on their own
+    /// (an animated scroll, a hand), and it rides that motion as the rows around its
+    /// destination do, so it keeps pace with a scrolling timeline instead of trailing it:
+    /// all of their move between frames with no commit, and on a commit's frame as much as
+    /// carries on their last speed. Only the rest, a commit's jump, is blended away.
+    ///
+    /// A frame can paint more than once (a kept scroll repaints it): each pass starts from the
+    /// state before the frame's first, so the last pass alone decides. A `live` of false (an
+    /// isolated capture) only reads it.
+    pub(in crate::runtime) fn offset_fix(&mut self, scene: &Scene, id: NodeId, offset: [f32; 2], commit: u64, live: bool) -> [f32; 2] {
         let Some(l) = self.flight_mut(id) else { return [0.0; 2] };
         let now = scene.now();
-        if let Some(last) = l.drawn && last.commit == commit && now > last.at {
-            let dt = (now - last.at) as f32;
-            l.drift = [(offset[0] - last.offset[0]) / dt, (offset[1] - last.offset[1]) / dt];
+        let base = match l.pass {
+            Some(p) if p.now == now && p.commit == commit => p,
+            _ => Pass { now, commit, drawn: l.drawn, shift: l.shift, drift: l.drift },
+        };
+        let (shift, drift) = base.ride(now, offset, commit);
+        if live {
+            (l.pass, l.shift, l.drift) = (Some(base), shift, drift);
+            l.drawn = Some(Drawn { offset, at: now, commit });
         }
-        l.drawn = Some(Drawn { offset, at: now, commit });
         let travel = scene.get(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
-        [(l.shift[0] - offset[0]) * (1.0 - travel.x), (l.shift[1] - offset[1]) * (1.0 - travel.y)]
+        [(shift[0] - offset[0]) * (1.0 - travel.x), (shift[1] - offset[1]) * (1.0 - travel.y)]
     }
+}
+
+/// How much of `moved`, a commit frame's move of the offsets outside the scene, carries on
+/// `expected`, the move their last speed makes in that time: up to it, in its direction.
+fn ride_on(moved: f32, expected: f32) -> f32 {
+    if moved * expected <= 0.0 { 0.0 } else { moved.signum() * moved.abs().min(expected.abs()) }
 }
 
 impl Launched {
@@ -617,9 +666,9 @@ impl Launched {
         [0, 1].map(|k| blend[k] + if self.folded_at[k] > 1e-4 { self.folded[k] * (left[k] / self.folded_at[k]).clamp(0.0, 1.0) } else { 0.0 })
     }
 
-    /// What its flight adds to the offsets outside the scene it is drawn under, and how fast
-    /// that moves it. Drawn under `offset + (shift - offset) * (1 - travel)`: its rate is the
-    /// offset's drift times travel plus `(offset - shift) * rate`.
+    /// What its flight adds to the offsets outside the scene it is drawn under, and how much
+    /// faster that moves it than they do. Drawn under `offset + (shift - offset) * (1 - travel)`
+    /// with `shift` riding the offsets' own motion, so it adds `(offset - shift) * rate`.
     pub(super) fn blend(&self, scene: &Scene) -> ([f32; 2], [f32; 2]) {
         let Some(Drawn { offset: last, .. }) = self.drawn else { return ([0.0; 2], [0.0; 2]) };
         let travel = scene.store().sample(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
@@ -627,7 +676,7 @@ impl Launched {
         let (t, r) = ([travel.x, travel.y], [rate.x, rate.y]);
         (
             [0, 1].map(|k| (self.shift[k] - last[k]) * (1.0 - t[k])),
-            [0, 1].map(|k| self.drift[k] * t[k] + (last[k] - self.shift[k]) * r[k]),
+            [0, 1].map(|k| (last[k] - self.shift[k]) * r[k]),
         )
     }
 }

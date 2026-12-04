@@ -441,6 +441,7 @@ impl tracks::MotionState {
                     shift,
                     drawn: None,
                     drift: [0.0; 2],
+                    pass: None,
                     folded: [0.0; 2],
                     folded_at: [0.0; 2],
                     from_clip,

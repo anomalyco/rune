@@ -417,6 +417,7 @@ impl crate::runtime::tracks::MotionState {
         target_y: f32,
         root_dy: f32,
         env_scale: f32,
+        live: bool,
         pinh: &mut Inh,
         pcold: &mut InhCold,
     ) -> Option<FlightDest> {
@@ -442,7 +443,7 @@ impl crate::runtime::tracks::MotionState {
             let (scale, anchor, anchor_to) = pcold.still;
             self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, anchor, anchor_to);
             let raw_dy = pinh.dy;
-            let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen);
+            let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen, live);
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
             let cur_top_pt = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
             let dest_top_pt = anchor_to[1] + (target_y + raw_dy - anchor[1]) * scale;
