@@ -28,6 +28,8 @@
 //! # ;
 //! ```
 
+mod controls;
+mod frame;
 pub mod gesture;
 mod glide;
 pub mod math;
@@ -37,24 +39,19 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Cursor, Drag, El, Icon, Key, KeyEvent, Live, Phase, Tx, el, row, text};
+use rune::{Color, Cursor, Drag, El, Icon, Key, KeyEvent, Live, Phase, Tx, el};
 
-use crate::{Button, IconButton, IconButtonVariant, Kit};
+use crate::{Button, IconButton, Kit};
+use controls::{BAND, ControlsBind, ControlsConfig, PAD};
+#[cfg(test)]
+use controls::default_icons;
 use gesture::{Effect, Event, Gesture, State};
 use glide::Glide;
 use math::{FIT_VIEW, STEP, ZoomBounds, ZoomView};
 
+pub use controls::{CLOSE_KEY, KEY};
+pub use frame::PreviewFrame;
 pub use stage::{Stage, StageZoom};
-
-/// The preview's close button, which takes focus when it opens.
-pub const CLOSE_KEY: &str = "image-preview-close";
-/// The preview, which takes focus back when a press lands outside its controls.
-pub const KEY: &str = "image-preview";
-
-/// Points between the window's top and bottom edges and the body the image zooms in.
-const BAND: f32 = 44.0;
-/// The body's padding: a fitted image stays inside it, a zoomed one fades out across it.
-const PAD: f32 = 12.0;
 
 /// One preview's zoom: its gestures and the springs that hold the view.
 pub struct ImageZoom {
@@ -306,19 +303,37 @@ type Lens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ImageZoom>;
 type OnClose<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 type OnKey<S> = Rc<dyn Fn(&mut S, &KeyEvent, &mut Tx) -> bool>;
 
-trait PreviewBind {
+trait PreviewBind: ControlsBind {
     fn body(&self, e: El) -> El;
     fn root(&self, e: El) -> El;
-    fn zoom_out(&self, b: IconButton) -> IconButton;
-    fn zoom_in(&self, b: IconButton) -> IconButton;
-    fn fit(&self, b: Button) -> Button;
-    fn close(&self, b: IconButton) -> IconButton;
 }
 
 struct PreviewHandlers<S> {
     lens: Lens<S>,
     close: Option<OnClose<S>>,
     key: Option<OnKey<S>>,
+}
+
+impl<S: 'static> ControlsBind for PreviewHandlers<S> {
+    fn zoom_out(&self, b: IconButton) -> IconButton {
+        let lens = self.lens.clone();
+        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).zoom_out(tx))
+    }
+
+    fn zoom_in(&self, b: IconButton) -> IconButton {
+        let lens = self.lens.clone();
+        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).zoom_in(tx))
+    }
+
+    fn fit(&self, b: Button) -> Button {
+        let lens = self.lens.clone();
+        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).fit(tx))
+    }
+
+    fn close(&self, b: IconButton) -> IconButton {
+        let close = self.close.clone();
+        b.on_press_tx(move |s: &mut S, tx: &mut Tx| if let Some(c) = &close { c(s, tx); })
+    }
 }
 
 impl<S: 'static> PreviewBind for PreviewHandlers<S> {
@@ -351,35 +366,13 @@ impl<S: 'static> PreviewBind for PreviewHandlers<S> {
             }
         })
     }
-
-    fn zoom_out(&self, b: IconButton) -> IconButton {
-        let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).zoom_out(tx))
-    }
-
-    fn zoom_in(&self, b: IconButton) -> IconButton {
-        let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).zoom_in(tx))
-    }
-
-    fn fit(&self, b: Button) -> Button {
-        let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).fit(tx))
-    }
-
-    fn close(&self, b: IconButton) -> IconButton {
-        let close = self.close.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| if let Some(c) = &close { c(s, tx); })
-    }
 }
 
 struct PreviewCore {
     natural: [f32; 2],
     image: El,
-    icons: Option<[&'static Icon; 2]>,
-    labels: Option<[String; 4]>,
     format: fn(u32) -> String,
-    controls: Option<rune::Transition>,
+    controls: ControlsConfig,
     pan_cursors: bool,
 }
 
@@ -388,10 +381,8 @@ impl PreviewCore {
         PreviewCore {
             natural,
             image,
-            icons: None,
-            labels: None,
             format: |n| format!("{n}%"),
-            controls: None,
+            controls: ControlsConfig::default(),
             pan_cursors: true,
         }
     }
@@ -400,7 +391,8 @@ impl PreviewCore {
         zoom.reduced_motion.set(reduced_motion);
         let (body, fitted) = zoom.measure(window, self.natural);
         let [x, y, w, h] = zoom.image_base_rect(body, fitted);
-        let bar = self.bar(zoom, k, bind);
+        let level = (self.format)(zoom.level());
+        let bar_row = self.controls.build_row(Some(level), k, bind);
         let scale = zoom.view().scale;
         // A glide's frames, a pinch and a pan move it to exactly where the view says.
         let image = self.image.absolute(x, y).size(w, h).live_offset(&zoom.pan).radius(k.radius.md * scale).instant_changes();
@@ -417,47 +409,8 @@ impl PreviewCore {
         // on the same shortcuts) wherever the pointer pressed.
         bind.root(el().key(KEY).absolute(0.0, 0.0).w_full().h_full().focusable(true).no_focus_ring())
             .child(body_el)
-            .child(row().pin(Some(0.0), None, Some(0.0), Some(PAD)).justify_center().child(bar))
+            .child(bar_row)
     }
-
-    /// The zoom bar (`image-preview-controls`): −, the level (which fits it), +, a divider and
-    /// close, on the first layer with the floating shadow.
-    fn bar(&self, zoom: &ImageZoom, k: &Kit, bind: &dyn PreviewBind) -> El {
-        let [out, fit, into, close_label] = self.labels.clone().unwrap_or_else(|| [
-            rune::labels::label(rune::Label::ZoomOut),
-            rune::labels::label(rune::Label::ZoomToFit),
-            rune::labels::label(rune::Label::ZoomIn),
-            rune::labels::label(rune::Label::Close),
-        ]);
-        let level = (self.format)(zoom.level());
-        let mut bar = row().key("image-preview-controls").gap(2.0).padding(2.0).center_y().radius(8.0).fill(k.c.layer_01);
-        if let Some(t) = self.controls { bar = bar.transition(t); }
-        bar = crate::shadows(k, bar, &k.elevation.floating);
-        let glyphs = self.icons.unwrap_or_else(|| default_icons(k));
-        let tnum = k.ty.ui.features("'tnum' 1");
-        #[allow(deprecated)]
-        let level = bind.fit(
-            Button::new(fit.clone())
-                .variant(crate::ButtonVariant::GhostMuted)
-                .size(crate::ButtonSize::Small)
-                .help(fit)
-                .label_with(move |_, ink| text(level).font(tnum).color(ink)),
-        )
-        .build(k)
-        .key("image-preview-zoom-level")
-        // Three tabular digits, so the bar holds still as the level passes 100%.
-        .min_w(58.0);
-        bar.child(bind.zoom_out(IconButton::new(glyphs[0]).variant(IconButtonVariant::Ghost).label(out)).build(k).key("image-preview-zoom-out"))
-            .child(level)
-            .child(bind.zoom_in(IconButton::new(glyphs[1]).variant(IconButtonVariant::Ghost).label(into)).build(k).key("image-preview-zoom-in"))
-            .child(el().key("image-preview-divider").size(1.0, 16.0).mx(2.0).fill(k.c.border_base))
-            .child(bind.close(IconButton::new(k.glyph.close).variant(IconButtonVariant::Ghost).label(close_label)).build(k).key(CLOSE_KEY))
-    }
-}
-
-/// The − and + glyphs unless the app sets its own.
-fn default_icons(k: &Kit) -> [&'static Icon; 2] {
-    [k.glyph.dash, &crate::glyphs::PLUS]
 }
 
 /// The full-window preview over the app's scrim: the image fitted between the bands and the
@@ -474,9 +427,30 @@ impl<S: 'static> Preview<S> {
         Preview { core: PreviewCore::new(natural, image), handlers: PreviewHandlers { lens: Rc::new(lens), close: None, key: None } }
     }
 
-    /// How the zoom bar comes and goes (as the image flies, or with the scrim).
+    /// How the zoom bar and any [`Self::leading`] / [`Self::trailing`] elements come and go (as
+    /// the image flies, or with the scrim).
     pub fn controls_transition(mut self, t: rune::Transition) -> Self {
-        self.core.controls = Some(t);
+        self.core.controls.controls = Some(t);
+        self
+    }
+
+    /// An element flanking the zoom bar on its leading side at an 8-point gap while the zoom bar
+    /// stays centred in the window. Shares [`Self::controls_transition`].
+    pub fn leading(mut self, el: El) -> Self {
+        self.core.controls.leading = Some(el);
+        self
+    }
+
+    /// An element flanking the zoom bar on its trailing side at an 8-point gap while the zoom bar
+    /// stays centred in the window. Shares [`Self::controls_transition`].
+    pub fn trailing(mut self, el: El) -> Self {
+        self.core.controls.trailing = Some(el);
+        self
+    }
+
+    /// Overrides the zoom bar pill's fill colour (`Kit.c.layer_01` by default).
+    pub fn bar_fill(mut self, color: Color) -> Self {
+        self.core.controls.bar_fill = Some(color);
         self
     }
 
@@ -495,13 +469,13 @@ impl<S: 'static> Preview<S> {
 
     /// The − and + glyphs (the close button takes the kit's).
     pub fn icons(mut self, minus: &'static Icon, plus: &'static Icon) -> Self {
-        self.core.icons = Some([minus, plus]);
+        self.core.controls.icons = Some([minus, plus]);
         self
     }
 
     /// Accessible names: zoom out, zoom to fit (also the level's tooltip), zoom in and close.
     pub fn labels(mut self, zoom_out: impl Into<String>, fit: impl Into<String>, zoom_in: impl Into<String>, close: impl Into<String>) -> Self {
-        self.core.labels = Some([zoom_out.into(), fit.into(), zoom_in.into(), close.into()]);
+        self.core.controls.set_labels(zoom_out, fit, zoom_in, close);
         self
     }
 
@@ -524,3 +498,7 @@ impl<S: 'static> Preview<S> {
         self.core.build(zoom, k, window, reduced_motion, &self.handlers)
     }
 }
+
+#[cfg(test)]
+#[path = "preview_tests.rs"]
+mod preview_tests;

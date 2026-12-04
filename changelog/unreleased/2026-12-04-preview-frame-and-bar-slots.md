@@ -1,0 +1,1 @@
+- Added `Preview::leading`, `Preview::trailing` (flanking the centred `image-preview-controls` pill at an 8 pt gap while sharing `controls_transition`) and `Preview::bar_fill` in `rune-kit`, plus `PreviewFrame` for hosting arbitrary content (text, PDFs, loading states) in the same modal root, focus, Escape, backdrop click-outside and bottom bar chrome with optional zoom controls.

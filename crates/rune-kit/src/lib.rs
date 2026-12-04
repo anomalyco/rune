@@ -133,6 +133,7 @@ pub use headless::RovingFocus;
 pub use headless::RovingOutcome;
 pub use image_zoom::ImageZoom;
 pub use image_zoom::Preview;
+pub use image_zoom::PreviewFrame;
 pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
 #[cfg(feature = "markdown")]
