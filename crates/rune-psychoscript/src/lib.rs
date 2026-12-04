@@ -91,6 +91,7 @@ pub use sources::ENTRY_JSX;
 pub use sources::ENTRY_TS;
 pub use sources::ENTRY_TSX;
 pub use sources::Sources;
+pub use sources::precompile_module;
 pub use ui::Palette;
 pub use ui::default_palette;
 pub use ui::host::Handler;
