@@ -1,0 +1,1 @@
+- Added `Markdown::link_targets` in `rune-kit` to let apps decide which link destinations (written, reference, autolinked, or `code_link`) render as interactive links versus plain text, keeping the default unfiltered (#3534).

@@ -624,6 +624,7 @@ impl Renderer<'_> {
         };
         for (j, (natural, min)) in cols.natural.iter().zip(&cols.min).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
+            let resolved = self.resolve_links(inl);
             let col_align = if self.s.table_align { t.align.get(j).copied().unwrap_or_default() } else { Align::Start };
             // A cell's words read their own way, and its column keeps the table's alignment: a
             // path in an Arabic table still starts at the column's right.
@@ -633,7 +634,7 @@ impl Renderer<'_> {
                 Align::End if dir.is_some() && dir != table_dir => Align::Start,
                 a => a,
             };
-            let mut cell_text = rich(inl.text.clone(), self.spans(inl, font)).font(font).color(color).align(align).wrap_greedy();
+            let mut cell_text = rich(inl.text.clone(), self.spans_resolved(&resolved, font)).font(font).color(color).align(align).wrap_greedy();
             if self.wrap_anywhere {
                 cell_text = cell_text.wrap_anywhere();
             }
@@ -668,7 +669,7 @@ impl Renderer<'_> {
             if live_cols {
                 cell = cell.animate_layout().animated_changes().frame_motion(col_spring);
             }
-            let cell = cell.child(self.select_inline(content, inl, maps.get(j)));
+            let cell = cell.child(self.select_inline_resolved(content, &resolved, maps.get(j)));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;
@@ -742,15 +743,16 @@ impl Renderer<'_> {
                 if inl.text.is_empty() {
                     continue;
                 }
-                let spans = self.spans(inl, font);
+                let resolved = self.resolve_links(inl);
+                let spans = self.spans_resolved(&resolved, font);
                 // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
                 // its column's natural width never wraps its last word.
                 let (min, max) = self.emoji_content_widths(inl, font, rune::text::content_widths(&inl.text, &spans, font));
                 // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
-                let in_link = |a: usize, b: usize| inl.links.iter().any(|l| l.0 <= a && b <= l.1);
-                let open_end = inl.spans.iter().any(|c| c.2 == Style::Code && c.1 >= inl.text.len() && !in_link(c.0, c.1));
+                let in_link = |a: usize, b: usize| resolved.links.iter().any(|l| l.0 <= a && b <= l.1);
+                let open_end = resolved.spans.iter().any(|c| c.2 == Style::Code && c.1 >= resolved.text.len() && !in_link(c.0, c.1));
                 let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
                 natural[j] = max + pad + 0.01;
                 fit[j] = min + pad + 0.01;

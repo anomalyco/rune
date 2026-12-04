@@ -6,6 +6,7 @@ pub(super) type LinkWire = (Rc<dyn Fn(El) -> El>, Option<std::any::TypeId>);
 pub(super) type LinkLook = Rc<dyn Fn(&str) -> Option<(Span, LinkPaint)>>;
 pub(super) type LinkRing = Rc<dyn Fn(&str) -> Option<(Color, f32)>>;
 pub(super) type LinkHelp = Rc<dyn Fn(&str) -> Option<String>>;
+pub(super) type LinkTargets = Rc<dyn Fn(&str) -> bool>;
 pub(super) type CodeLink = (Rc<dyn Fn(&str) -> Option<String>>, Color);
 
 fn fn_tag<F: 'static>(_: &F) -> Option<std::any::TypeId> {
@@ -143,6 +144,27 @@ impl Markdown {
         self.link_help = Some(Rc::new(f));
         self
     }
+    /// Which link destinations render as links (`true` keeps the link; `false` draws its label
+    /// as plain text). Called with every destination: written (inline, reference, `<…>`),
+    /// autolinked, or named by [`Self::code_link`]. A refused link keeps its emphasis and inline
+    /// code, draws without link styling, rings or icons, takes no press, secondary press, hover,
+    /// context menu or [`Self::link_help`] tooltip, is not a Tab stop, and has no `link` role.
+    /// Applies with or without a handler; without this, every destination is a link.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Markdown};
+    /// # struct App;
+    /// # impl App { fn open(&mut self, _: &str) {} }
+    /// # let kit = Kit::neutral(true);
+    /// let _view = Markdown::new("[site](https://example.com), [hosts](file:///etc/hosts)")
+    ///     .link_targets(|url| url.starts_with("https:") || url.starts_with("http:"))
+    ///     .on_link(|s: &mut App, url| s.open(url))
+    ///     .build(&kit);
+    /// ```
+    pub fn link_targets(mut self, f: impl Fn(&str) -> bool + 'static) -> Self {
+        self.link_targets = Some(Rc::new(f));
+        self
+    }
     /// Inline code that names something to open, as Desktop's Markdown draws a path to a file
     /// that exists (markdown.tsx markInlineCode, markdown.css
     /// code[data-inline-code-kind="path"]):  maps the code's text to a link destination, or
@@ -161,36 +183,60 @@ fn find_link_url(links: &[(usize, usize, String)], a: usize, b: usize) -> Option
 }
 
 impl Renderer<'_> {
-    /// `inl` with the inline code [`Markdown::code_link`] names as links among its links.
-    pub(super) fn with_code_links<'a>(&self, inl: &'a Inline) -> std::borrow::Cow<'a, Inline> {
-        let Some((f, _)) = &self.code_link else { return std::borrow::Cow::Borrowed(inl) };
-        let found: Vec<(usize, usize, String)> = inl
-            .spans
-            .iter()
-            .filter(|&&(a, b, st)| {
-                matches!(st, Style::Code)
-                    && !inl
-                        .links
-                        .partition_point(|l| l.0 <= a)
-                        .checked_sub(1)
-                        .is_some_and(|i| b <= inl.links[i].1)
-            })
-            .filter_map(|&(a, b, _)| f(inl.text[a..b].trim()).map(|url| (a, b, url)))
-            .collect();
-        if found.is_empty() {
+    /// `inl` with [`Markdown::code_link`] destinations added and destinations refused by
+    /// [`Markdown::link_targets`] removed from both `links` and `Style::Link` spans.
+    pub(super) fn resolve_links<'a>(&self, inl: &'a Inline) -> std::borrow::Cow<'a, Inline> {
+        if self.code_link.is_none() && self.link_targets.is_none() {
+            return std::borrow::Cow::Borrowed(inl);
+        }
+        let allow = |url: &str| self.link_targets.as_ref().is_none_or(|f| f(url));
+        let found: Vec<(usize, usize, String)> = match &self.code_link {
+            Some((f, _)) => inl
+                .spans
+                .iter()
+                .filter(|&&(a, b, st)| {
+                    matches!(st, Style::Code)
+                        && !inl
+                            .links
+                            .partition_point(|l| l.0 <= a)
+                            .checked_sub(1)
+                            .is_some_and(|i| b <= inl.links[i].1)
+                })
+                .filter_map(|&(a, b, _)| f(inl.text[a..b].trim()).filter(|u| allow(u)).map(|url| (a, b, url)))
+                .collect(),
+            None => Vec::new(),
+        };
+        let keep: Option<Vec<bool>> = self.link_targets.as_ref().filter(|_| !inl.links.is_empty()).map(|f| {
+            inl.links.iter().map(|(_, _, url)| f(url)).collect()
+        });
+        let dropped_any = keep.as_ref().is_some_and(|k| k.iter().any(|&ok| !ok));
+        if found.is_empty() && !dropped_any {
             return std::borrow::Cow::Borrowed(inl);
         }
         let mut out = inl.clone();
-        for (a, b, url) in found {
-            out.spans.push((a, b, Style::Link));
-            out.links.push((a, b, url));
+        if let Some(keep) = keep
+            && dropped_any
+        {
+            let mut li = 0;
+            out.links.retain(|_| {
+                let ok = keep[li];
+                li += 1;
+                ok
+            });
+            out.spans.retain(|sp| !matches!(sp.2, Style::Link) || find_link_url(&out.links, sp.0, sp.1).is_some());
         }
-        out.links.sort_by_key(|l| (l.0, l.1));
-        let mut k = 0;
-        for sp in &mut out.spans {
-            if matches!(sp.2, Style::Link) {
-                (sp.0, sp.1) = (out.links[k].0, out.links[k].1);
-                k += 1;
+        if !found.is_empty() {
+            for (a, b, url) in found {
+                out.spans.push((a, b, Style::Link));
+                out.links.push((a, b, url));
+            }
+            out.links.sort_by_key(|l| (l.0, l.1));
+            let mut k = 0;
+            for sp in &mut out.spans {
+                if matches!(sp.2, Style::Link) {
+                    (sp.0, sp.1) = (out.links[k].0, out.links[k].1);
+                    k += 1;
+                }
             }
         }
         std::borrow::Cow::Owned(out)
@@ -242,10 +288,10 @@ impl Renderer<'_> {
         }
     }
 
-    /// The single place a link press is connected: each of `inl.links` becomes a pressable
-    /// span of `e` (the text element holding it) reporting its destination.
-    pub(super) fn wire_link(&self, mut e: El, inl: &Inline) -> El {
-        let inl = &*self.with_code_links(inl);
+    /// The single place a link press is connected: each of `inl.links` (already resolved via
+    /// [`Self::resolve_links`]) becomes a pressable span of `e` (the text element holding it)
+    /// reporting its destination.
+    pub(super) fn wire_link_resolved(&self, mut e: El, inl: &Inline) -> El {
         if let Some(ring) = self.link_ring.as_ref().filter(|_| !inl.links.is_empty()) {
             for (a, b, url) in &inl.links {
                 if let Some((color, width)) = ring(url) {
@@ -276,3 +322,7 @@ impl Renderer<'_> {
         match &self.on_link_hover { Some((f, _)) => f(e), None => e }
     }
 }
+
+#[cfg(test)]
+#[path = "links_tests.rs"]
+mod tests;

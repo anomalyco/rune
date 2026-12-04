@@ -282,7 +282,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Markdown {
         src: _, style: _, block_keys: _, highlights, autolink: _, reveal, streaming,
         on_link, on_link_secondary, on_link_hover, link_menu, link_look: _, link_help: _,
-        on_task: _, tasks_read_only, link_ring: _, code_link: _, selectable, copy_source: _,
+        on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, selectable, copy_source: _,
         scroll_wide, wrap_code: _, wrap_anywhere, hard_breaks, tentative: _, highlighter: _,
         #[cfg(feature = "mermaid")]
         diagram_frame: _,
@@ -428,7 +428,7 @@ impl Renderer<'_> {
 
     pub(super) fn hash_inline_direct(&self, inl: &Inline, h: &mut PairHasher) -> bool {
         if inl.spans.iter().any(|s| matches!(s.2, Style::Math)) { return false; }
-        let resolved = self.with_code_links(inl);
+        let resolved = self.resolve_links(inl);
         if !self.can_memo_links(!resolved.links.is_empty()) { return false; }
         (1u8, &*resolved).hash(h);
         self.hash_emoji(inl, h);
@@ -503,7 +503,7 @@ impl Renderer<'_> {
         self.settled_common_digest(
             |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
             |h| {
-                match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
+                match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
                     Some(p) => {
                         if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return false; }
                         p.digest.hash(h);
@@ -532,7 +532,7 @@ impl Renderer<'_> {
         self.settled_common_digest(
             |h| (2u8, self.base_hash()).hash(h),
             |h| {
-                match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
+                match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
                     Some(p) => {
                         if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return false; }
                         p.digest.hash(h);
@@ -634,7 +634,7 @@ impl Renderer<'_> {
     ) -> Option<(u64, u64)> {
         let mut h = PairHasher::new();
         (4u8, self.base_hash(), cell_role, key, extra, font, color, pad.map(f32::to_bits), table_dir).hash(&mut h);
-        match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
+        match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
                 p.digest.hash(&mut h);
@@ -666,7 +666,7 @@ impl Renderer<'_> {
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (n, fkey, inline_code_key, epoch, cells.len().min(n)).hash(&mut h);
-        match pre.filter(|p| cells.len() <= n && self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
+        match pre.filter(|p| cells.len() <= n && self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
             Some(p) => {
                 p.digest.hash(&mut h);
                 if let Some(look) = &self.link_look {
@@ -677,7 +677,7 @@ impl Renderer<'_> {
             }
             None => {
                 for inl in cells.iter().take(n) {
-                    let resolved = self.with_code_links(inl);
+                    let resolved = self.resolve_links(inl);
                     resolved.hash(&mut h);
                     self.hash_emoji(inl, &mut h);
                     if let Some(look) = &self.link_look {
