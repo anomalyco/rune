@@ -376,20 +376,37 @@ impl RuntimeCore {
     }
 }
 
+/// Whether `hay` starts with `prefix`, comparing lowercased on the fly: one candidate's
+/// label costs no allocation (Unicode lowercases to any number of chars, as `str::to_lowercase`
+/// and `char::to_lowercase` agree on).
+pub(super) fn lower_starts_with(hay: &str, prefix: &str) -> bool {
+    let mut want = prefix.chars().flat_map(char::to_lowercase);
+    let mut next = want.next();
+    for c in hay.chars().flat_map(char::to_lowercase) {
+        match next {
+            None => return true,
+            Some(w) if c == w => next = want.next(),
+            Some(_) => return false,
+        }
+    }
+    next.is_none()
+}
+
 impl focus_machine::KeyboardState {
     /// Type-select: the typed prefix picks the first item whose label starts with it. A
     /// repeated letter cycles the items starting with it. The prefix resets after a pause.
     /// When `pos` is `None` (focus is on the group container itself), search starts at index 0.
     pub(in crate::runtime::input) fn type_select(&mut self, nodes: &[Node], items: &[usize], pos: Option<usize>, typed: &str, now: f64) -> Option<usize> {
         let buffer = self.type_select.typed(typed, now).to_owned();
-        let label = |j: usize| nodes[items[j]].label.as_deref().unwrap_or("").to_lowercase();
         let first = buffer.chars().next()?;
         let cycle = buffer.chars().all(|c| c == first);
         let order = (0..items.len()).map(|k| match pos {
             Some(p) if cycle => (p + 1 + k) % items.len(),
             _ => k,
         });
-        let prefix = if cycle { first.to_string() } else { buffer.clone() };
-        order.into_iter().find(|&j| label(j).starts_with(&prefix))
+        let mut one = [0u8; 4];
+        let cycle_prefix: &str = first.encode_utf8(&mut one);
+        let prefix: &str = if cycle { cycle_prefix } else { buffer.as_str() };
+        order.into_iter().find(|&j| lower_starts_with(nodes[items[j]].label.as_deref().unwrap_or(""), prefix))
     }
 }

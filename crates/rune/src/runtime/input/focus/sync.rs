@@ -99,7 +99,7 @@ impl RuntimeCore {
         });
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
             nodes.iter().enumerate().any(|(j, n)| n.input.as_ref().is_some_and(|i| i.edit.focused)
-                && !n.focus.opt_out && !n.inert && n.path == p && !ancestor_disabled(nodes, j))
+                && !n.focus.disabled && !n.focus.opt_out && !n.inert && n.path == p && !ancestor_disabled(nodes, j))
                 || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
         });
         let was_focused = |edit: &crate::edit::TextEdit, path: &str| {
@@ -114,6 +114,7 @@ impl RuntimeCore {
         // inside an `El::inert` subtree or disabled by `El::disabled` takes or keeps it.
         let requested = (0..nodes.len())
             .filter(|&j| nodes[j].input.as_ref().is_some_and(|i| i.edit.focused)
+                && !nodes[j].focus.disabled
                 && !nodes[j].focus.opt_out
                 && shown(j)
                 && !ancestor_disabled(nodes, j))
@@ -129,9 +130,9 @@ impl RuntimeCore {
             .or_else(|| asked.as_ref().map(|(p, ..)| p.clone()))
             .or_else(|| restore.as_ref().map(|(p, _)| p.clone()))
             .or_else(|| entered.clone())
-            .or_else(|| (!blurred).then(|| self.kbd.focus.owned().filter(|p| (0..nodes.len()).any(|j| &nodes[j].path == p
-                && (self.takes_focus(&nodes[j]) || (!nodes[j].focus.opt_out && nodes[j].input.as_ref().is_some_and(|i| i.edit.focused)))
-                && (node_sized(nodes, j) || nodes[j].input.is_some())
+            .or_else(|| (!blurred).then(|| self.kbd.focus.owned().filter(|p| nodes.iter().enumerate().any(|(j, n)| &n.path == p
+                && (self.takes_focus(n) || (!n.focus.disabled && !n.focus.opt_out && n.input.as_ref().is_some_and(|i| i.edit.focused)))
+                && (node_sized(nodes, j) || n.input.is_some())
                 && node_visible(nodes, j)
                 && !ancestor_disabled(nodes, j))
                 || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused))).flatten())

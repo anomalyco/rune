@@ -1,6 +1,48 @@
 //! View-to-scene commit orchestration (`Runtime::commit`, `Measurement`, `Measured`).
 use super::*;
 
+/// The window and system facts every [`Measurement`] reads the same way in a commit pass and in
+/// a text-prepare pass: one list, so a field added to one can't drift from the other.
+macro_rules! measurement {
+    ($core:expr, { $($rest:tt)* }) => {
+        Measurement {
+            env: $core.env,
+            window_key: $core.host.window_key.clone(),
+            system_reduced_motion: $core.host.system_reduced_motion,
+            pointer_locked: $core.pointer_locked(),
+            pointer_mode: $core.pointer_mode(),
+            // The window's controls are in its points; the view's are over the zoom.
+            titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
+            chrome: $core.host.titlebar.insets.zoomed($core.host.zoom.k),
+            safe_area: $core.safe_area(),
+            keyboard_inset: $core.keyboard_inset(),
+            maximized: $core.host.maximized,
+            full_screen: $core.host.full_screen,
+            keep_awake: $core.host.keep_awake,
+            window_backdrop: $core.host.window_backdrop,
+            window_backdrop_supported: $core.host.window_backdrop_supported,
+            renderer_kind: $core.host.renderer_kind,
+            caption: $core.host.titlebar.caption,
+            server_resize_edges: $core.host.titlebar.server_resize_edges,
+            system_accent: $core.host.system_accent,
+            system_contrast: $core.host.system_contrast,
+            system_increased_contrast: $core.host.system_increased_contrast,
+            system_text_scale: $core.host.system_text_scale,
+            system_reduced_transparency: $core.host.system_reduced_transparency,
+            system_scroll_bars: $core.host.scroll_bars.state,
+            system_languages: $core.host.system_languages.clone(),
+            languages_gen: $core.host.languages_gen,
+            reduced_motion: $core.reduced_motion,
+            time_scale: $core.time_scale,
+            zoom: $core.host.zoom.k,
+            defaults: $core.commit.defaults.clone(),
+            titlebar: $core.titlebar_set(),
+            commits: $core.commit.commits,
+            clock: $core.clock,
+            $($rest)*
+        }
+    };
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod prepare;
 pub(super) mod apply;
@@ -40,6 +82,56 @@ pub(in crate::runtime) enum PendingSettle {
     KeepScroll,
     /// Explicit `Runtime::settle_all`: land motion and pin stick-to-bottom viewports.
     PinBottom,
+}
+
+/// The tree nodes whose nearest focusable ancestor-or-self draws a custom focus ring, cached
+/// for [`RuntimeCore::forced_default_ring`]: rebuilt when the tree's nodes change (commit,
+/// compaction or replacement), so a paint answers in O(1) per painted control instead of
+/// scanning every node for each of them.
+#[derive(Default)]
+pub(in crate::runtime) struct RingOwners {
+    /// Commit, node generation, count and buffer: what the table's indices describe. A paint
+    /// frame bumps neither, so a 120 Hz scroll or animation never rebuilds it.
+    pub(in crate::runtime) stamp: Option<(u64, u64, usize, usize)>,
+    pub(in crate::runtime) owners: Vec<bool>,
+}
+
+/// One commit's per-node report: what the last frame sent, and the emptied map the next frame
+/// fills. The pair swaps between frames, so a frame reuses the previous frame's allocations.
+#[derive(Default)]
+pub(in crate::runtime) struct Fired<V> {
+    last: HashMap<NodeId, V>,
+    spare: HashMap<NodeId, V>,
+}
+
+impl<V> Fired<V> {
+    #[inline]
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.last.is_empty()
+    }
+
+    /// The map the last frame filled, and an empty map to fill now.
+    #[inline]
+    pub(in crate::runtime) fn take(&mut self) -> (HashMap<NodeId, V>, HashMap<NodeId, V>) {
+        let last = std::mem::take(&mut self.last);
+        let mut next = std::mem::take(&mut self.spare);
+        next.reserve(last.len());
+        (last, next)
+    }
+
+    /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
+    #[inline]
+    pub(in crate::runtime) fn set(&mut self, fired: HashMap<NodeId, V>, mut last: HashMap<NodeId, V>) {
+        self.last = fired;
+        last.clear();
+        self.spare = last;
+    }
+
+    #[inline]
+    fn rest(&mut self) {
+        crate::runtime::rest::shrink_map(&mut self.last, 32);
+        crate::runtime::rest::shrink_map(&mut self.spare, 32);
+    }
 }
 
 /// View commit, Taffy layout, memoization, virtual list windows and layout/visibility callback
@@ -93,18 +185,15 @@ pub(crate) struct CommitState {
     /// What the first commit's view read (`layout_seed`): the next launch's first view starts from it.
     pub(in crate::runtime) layout_first: Option<crate::LayoutSeed>,
     /// (Rect, display scale bits) last sent to each element's `El::on_layout`.
-    layout_fired: HashMap<NodeId, ([f32; 4], u32)>,
+    layout_fired: Fired<([f32; 4], u32)>,
     /// (Rect, display scale bits) last sent to each element's `El::on_screen_layout`.
-    screen_fired: HashMap<NodeId, ([f32; 4], u32)>,
+    screen_fired: Fired<([f32; 4], u32)>,
     /// (Drawn rect, laid-out rect, display scale bits) last sent to each element's `El::on_drawn_layout`.
-    drawn_fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>,
+    drawn_fired: Fired<([f32; 4], [f32; 4], u32)>,
     /// Whether each element with `El::on_visible` was last on screen.
-    visible_fired: HashMap<NodeId, bool>,
-    /// The maps the reports filled the frame before last, emptied for the next frame's: a frame
-    /// otherwise allocates three maps and drops three.
-    layout_spare: HashMap<NodeId, ([f32; 4], u32)>,
-    drawn_spare: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>,
-    visible_spare: HashMap<NodeId, bool>,
+    visible_fired: Fired<bool>,
+    /// Owners of custom focus rings for [`RuntimeCore::forced_default_ring`], rebuilt per commit.
+    pub(in crate::runtime) ring_owners: std::cell::RefCell<RingOwners>,
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
     mounted_seen: HashSet<NodeId>,
     /// Commit generation at which `mounted_seen` was last completely synchronized.
@@ -147,13 +236,11 @@ impl CommitState {
             virtual_fill: virtual_fill::Fill::default(),
             layout_seen: Default::default(),
             layout_first: None,
-            layout_fired: HashMap::default(),
-            screen_fired: HashMap::default(),
-            drawn_fired: HashMap::default(),
-            visible_fired: HashMap::default(),
-            layout_spare: HashMap::default(),
-            drawn_spare: HashMap::default(),
-            visible_spare: HashMap::default(),
+            layout_fired: Fired::default(),
+            screen_fired: Fired::default(),
+            drawn_fired: Fired::default(),
+            visible_fired: Fired::default(),
+            ring_owners: std::cell::RefCell::default(),
             mounted_seen: HashSet::default(),
             mounted_gen: 0,
             feedback: Default::default(),
@@ -247,13 +334,11 @@ impl CommitState {
         if self.layout_seen.rects.capacity() > (self.layout_seen.rects.len().saturating_mul(2)).max(32) { shrink_map(&mut self.layout_seen.rects, 32); }
         let reads_cap = (self.layout_seen.reads.len().saturating_mul(2)).max(32);
         if self.layout_seen.reads.capacity() > reads_cap { self.layout_seen.reads.shrink_to(reads_cap); }
-        shrink_map(&mut self.layout_fired, 32);
-        shrink_map(&mut self.screen_fired, 32);
-        shrink_map(&mut self.drawn_fired, 32);
-        shrink_map(&mut self.visible_fired, 32);
-        shrink_map(&mut self.layout_spare, 32);
-        shrink_map(&mut self.drawn_spare, 32);
-        shrink_map(&mut self.visible_spare, 32);
+        self.layout_fired.rest();
+        self.screen_fired.rest();
+        self.drawn_fired.rest();
+        self.visible_fired.rest();
+        *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
@@ -356,20 +441,14 @@ impl CommitState {
     /// What `on_layout` (or `on_screen_layout`) was last sent, and an empty map to fill with
     /// what it's sent now.
     #[inline]
-    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> (HashMap<NodeId, ([f32; 4], u32)>, HashMap<NodeId, ([f32; 4], u32)>) {
-        let last = std::mem::take(if screen { &mut self.screen_fired } else { &mut self.layout_fired });
-        let mut next = std::mem::take(&mut self.layout_spare);
-        next.reserve(last.len());
-        (last, next)
+        if screen { self.screen_fired.take() } else { self.layout_fired.take() }
     }
 
     /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, ([f32; 4], u32)>, mut last: HashMap<NodeId, ([f32; 4], u32)>) {
-        *(if screen { &mut self.screen_fired } else { &mut self.layout_fired }) = fired;
-        last.clear();
-        self.layout_spare = last;
+    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, ([f32; 4], u32)>, last: HashMap<NodeId, ([f32; 4], u32)>) {
+        if screen { self.screen_fired.set(fired, last) } else { self.layout_fired.set(fired, last) }
     }
 
     #[inline]
@@ -379,20 +458,14 @@ impl CommitState {
 
     /// What `on_drawn_layout` was last sent, and an empty map to fill with what it's sent now.
     #[inline]
-    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) fn take_drawn_fired(&mut self) -> (HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
-        let last = std::mem::take(&mut self.drawn_fired);
-        let mut next = std::mem::take(&mut self.drawn_spare);
-        next.reserve(last.len());
-        (last, next)
+        self.drawn_fired.take()
     }
 
     /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, mut last: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
-        self.drawn_fired = fired;
-        last.clear();
-        self.drawn_spare = last;
+    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, last: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
+        self.drawn_fired.set(fired, last)
     }
 
     #[inline]
@@ -403,18 +476,13 @@ impl CommitState {
     /// Whether each `on_visible` element was last on screen, and an empty map to fill now.
     #[inline]
     pub(in crate::runtime) fn take_visible_fired(&mut self) -> (HashMap<NodeId, bool>, HashMap<NodeId, bool>) {
-        let last = std::mem::take(&mut self.visible_fired);
-        let mut next = std::mem::take(&mut self.visible_spare);
-        next.reserve(last.len());
-        (last, next)
+        self.visible_fired.take()
     }
 
     /// Keeps `seen` as what was last on screen, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>, mut last: HashMap<NodeId, bool>) {
-        self.visible_fired = seen;
-        last.clear();
-        self.visible_spare = last;
+    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>, last: HashMap<NodeId, bool>) {
+        self.visible_fired.set(seen, last)
     }
 
     #[inline]
@@ -478,48 +546,6 @@ impl CommitState {
         self.memo.taken_paths_scratch = measured.taken_paths;
         self.virtual_items.clear_staged();
         self.layout = measured.layout;
-    }
-}
-
-/// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
-/// retry measures again because a virtual window fell short; past eight retries the pass is
-/// forced, mounting every row so a degenerate transcript can't loop forever.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Pass {
-    First,
-    Retry { n: u8 },
-    Forced,
-}
-
-impl Pass {
-    /// The pass number `finish_from` counts to.
-    pub(super) fn of(passes: usize) -> Self {
-        match passes {
-            0 | 1 => Self::First,
-            n if n > 8 => Self::Forced,
-            n => Self::Retry { n: u8::try_from(n).unwrap_or(u8::MAX) },
-        }
-    }
-
-    /// The last commit's measured viewport still stands; a retry keeps the one the last pass found.
-    pub(super) fn trusts_estimates(self) -> bool {
-        matches!(self, Self::First)
-    }
-
-    /// Newly mounted rows may spread over the next frames. A retry builds what the viewport
-    /// needs now, and keeps the rows a live-only check already has mounted.
-    pub(super) fn spreads_rows(self) -> bool {
-        matches!(self, Self::First)
-    }
-
-    /// A newly selected row may be revealed. A retry would only fight the estimate it is fixing.
-    pub(super) fn reveals(self) -> bool {
-        matches!(self, Self::First)
-    }
-
-    /// Every row mounts, whatever the window says.
-    pub(super) fn forced(self) -> bool {
-        matches!(self, Self::Forced)
     }
 }
 
@@ -590,7 +616,7 @@ pub(super) struct Measurement<'a> {
     pub(super) state_unchanged: bool,
     /// Which pass this is: the first, a retry after estimates left part of a viewport blank, or
     /// the forced full measurement that ends a runaway retry.
-    pub(super) pass: Pass,
+    pub(super) pass: measure::Pass,
     /// This commit is a live-only check's: virtual lists keep the rows they mount now.
     pub(super) hold_windows: bool,
     /// Windows picked for lists in a memo that `keeps_windows` then expanded, by list path.

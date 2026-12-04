@@ -2,6 +2,8 @@
 //! its rows, and measuring them once laid out.
 use super::*;
 
+mod keeps;
+
 impl Measurement<'_> {
     /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
     /// above the viewport adjust the scroll offset by exactly the same amount.
@@ -28,7 +30,6 @@ impl Measurement<'_> {
                 let actual_w = nodes[ci].local.w;
                 let spec = crate::el::virtual_list::VirtualGridSpec {
                     cell_w: v.grid_cell_w,
-                    cell_h: v.estimate(),
                     cols: v.grid_fixed_cols,
                 };
                 let actual_cols = spec.cols_for_width(actual_w, v.pad_left, v.pad_right, v.grid_col_gap);
@@ -88,7 +89,7 @@ impl Measurement<'_> {
     /// `bounds_xy` is the most `el` can be `(wide, tall)` before layout; `scroll`
     /// is the scroll viewport `el` is the content of.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+    pub(super) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
         if !el.flags.has(ElFlags::HAS_VIRTUAL) {
             return;
         }
@@ -110,6 +111,9 @@ impl Measurement<'_> {
         }
         let in_region = memo_region.unwrap_or(in_region);
         let inert = inert || el.flags.has(ElFlags::INERT);
+        // A culled row can't see the disabled ancestors above its list, so carry that gate down
+        // to it as `inert` for focus: `collect_virtual_inputs` must clear the request it holds.
+        let disabled = disabled || el.cold.focus.disabled;
         let selection_off = crate::el::selection_off(el.cold.selection_enabled, selection_off);
         let bound_w = crate::el::virtual_list::width_bound(&el.style, bounds_xy.0);
         let bound = crate::el::virtual_list::height_bound(&el.style, bounds_xy.1);
@@ -143,7 +147,7 @@ impl Measurement<'_> {
                 el.style.set_pad_top(w.pad_start);
                 el.style.set_pad_bottom(w.pad_end);
             }
-            self.populate_virtual_children(el, &path, source, inert, selection_off, group);
+            self.populate_virtual_children(el, &path, source, inert, disabled, selection_off, group);
             if let Some(id) = record_list_id {
                 el.cold_mut().virtual_flat = crate::el::VirtualFlat::Record(id);
             }
@@ -173,7 +177,7 @@ impl Measurement<'_> {
         for (i, child) in el.children.iter_mut().enumerate() {
             if !child.flags.has(ElFlags::HAS_VIRTUAL) { continue; }
             let cb = (bounds_x.of(child), bounds.of(child));
-            self.window_tree(child, &path, i, scroll, tx, force_all, cb, inert, selection_off, child_group, child_sx, keep_windows, in_region);
+            self.window_tree(child, &path, i, scroll, tx, force_all, cb, inert, disabled, selection_off, child_group, child_sx, keep_windows, in_region);
         }
     }
 
@@ -458,8 +462,8 @@ impl Measurement<'_> {
         if under != lists.len() || lists.iter().any(|(p, ..)| self.windowed.contains_key(p)) {
             return false;
         }
-        let mut keeps = true;
-        let mut quiet = Vec::with_capacity(lists.len());
+        let mut all_kept = true;
+        let mut kept = Vec::with_capacity(lists.len());
         for (list_path, list_el, list_scroll, list_bound_w, list_group) in lists {
             let Some(estimate) = list_el.cold.virtual_estimate else { return false };
             let held = self.virtuals.get(&list_path).is_some_and(|v| {
@@ -469,28 +473,20 @@ impl Measurement<'_> {
             });
             let w = self.window(list_el, &list_path, estimate, list_scroll.as_ref().map(OwnedScrollCtx::as_ref), list_bound_w, tx, force_all);
             let v = self.virtuals.get_mut(&list_path).expect("windowed");
-            let same = held
-                && w.same
-                && v.mounted == Some(crate::el::virtual_list::Mounted::of(v))
-                && !has_offscreen_focus(v, &list_path, self.focused)
-                && !has_offscreen_pin(v);
-            if same {
-                let commits = self.commits;
-                quiet.push((list_path.clone(), v.mounted_indices().map(|i| v.mounts_quietly(i, commits)).collect::<Vec<_>>()));
-            }
-            keeps &= same;
-            self.windowed.insert(list_path, w);
+            all_kept &= keeps::keeps_mounted(v, &list_path, held, w.same, self.focused);
+            self.windowed.insert(list_path.clone(), w);
+            kept.push(list_path);
         }
-        if !keeps {
+        if !all_kept {
             return false;
         }
-        for (list_path, _) in &quiet {
-            self.windowed.remove(list_path);
-            let v = &self.virtuals[list_path];
-            v.row_reads.replay();
-            crate::memo::keep_rows(v.mounted_indices().map(|i| crate::memo::virtual_row_tag(list_path, &v.keys[i])));
+        let commits = self.commits;
+        for list_path in kept {
+            self.windowed.remove(&list_path);
+            let v = self.virtuals.get_mut(&list_path).expect("windowed");
+            let quiet = keeps::replay_kept_rows(v, &list_path, commits);
+            self.kept_lists.push((list_path, quiet));
         }
-        self.kept_lists.extend(quiet);
         true
     }
 
@@ -520,20 +516,13 @@ impl Measurement<'_> {
             Some(w) => w,
             None => self.window(el, path, estimate, scroll, el_bound_w, tx, force_all),
         };
+        let commits = self.commits;
         let v = self.virtuals.get_mut(path).expect("windowed");
-        let same = held
-            && w.same
-            && v.mounted == Some(crate::el::virtual_list::Mounted::of(v))
-            && !has_offscreen_focus(v, path, self.focused)
-            && !has_offscreen_pin(v);
-        if !same {
+        if !keeps::keeps_mounted(v, path, held, w.same, self.focused) {
             self.windowed.insert(path.to_owned(), w);
             return false;
         }
-        let commits = self.commits;
-        let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, commits)).collect();
-        v.row_reads.replay();
-        crate::memo::keep_rows(v.mounted_indices().map(|i| crate::memo::virtual_row_tag(path, &v.keys[i])));
+        let quiet = keeps::replay_kept_rows(v, path, commits);
         self.kept_lists.push((path.to_owned(), quiet));
         el.cold_mut().virtual_flat = crate::el::VirtualFlat::Reuse(rows_id);
         true
@@ -545,6 +534,7 @@ impl Measurement<'_> {
         path: &str,
         source: Option<Rc<crate::el::virtual_rows::RowSource>>,
         inert: bool,
+        disabled: bool,
         selection_off: bool,
         group: Option<&str>,
     ) {
@@ -598,7 +588,7 @@ impl Measurement<'_> {
                     .collect();
                 if let Some(i) = focused {
                     let row = build(i);
-                    collect_virtual_inputs(&row, path, i, inert, self.virtual_inputs);
+                    collect_virtual_inputs(&row, path, i, inert || disabled, self.virtual_inputs);
                     if pinned.contains(&i) {
                         selectable::virtual_selection::collect_row_into_pins(
                             &mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off,
@@ -657,7 +647,7 @@ impl Measurement<'_> {
             v.selection.pins.set_source(selectable::virtual_selection::Source::Stored);
             el.children = std::mem::take(&mut el.children).into_iter().enumerate().filter_map(|(i, mut child)| {
                 if !v.is_mounted(i) {
-                    collect_virtual_inputs(&child, path, i, inert, self.virtual_inputs);
+                    collect_virtual_inputs(&child, path, i, inert || disabled, self.virtual_inputs);
                     if pinned.contains(&i) {
                         selectable::virtual_selection::collect_row_into_pins(
                             &mut v.selection.pins, &child, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off,
@@ -730,20 +720,6 @@ impl OwnedScrollCtx {
     fn as_ref(&self) -> ScrollCtx<'_> {
         ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, nested: self.nested, no_anchor: self.no_anchor }
     }
-}
-
-fn has_offscreen_focus(v: &crate::el::virtual_list::VirtualList, list_path: &str, focused: Option<&str>) -> bool {
-    let under = |f: &str| f.strip_prefix(list_path).is_some_and(|rest| rest.starts_with('/'));
-    v.focused_row
-        .as_deref()
-        .filter(|_| focused.is_some_and(under))
-        .and_then(|key| v.index_of(key))
-        .is_some_and(|i| !v.is_mounted(i))
-}
-
-fn has_offscreen_pin(v: &crate::el::virtual_list::VirtualList) -> bool {
-    !v.selection.pins.texts().is_empty()
-        || v.selection.pins.rows().iter().filter_map(|key| v.index_of(key)).any(|i| !v.is_mounted(i))
 }
 
 type WindowedList<'e> = (String, &'e El, Option<OwnedScrollCtx>, f32, Option<String>);

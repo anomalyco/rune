@@ -69,42 +69,12 @@ impl RuntimeCore {
         let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_warnings) = (HashSet::default(), HashMap::default(), FrameStats::default(), None);
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
-        let m = Measurement {
+        let m = measurement!(self, {
             app,
-            env: self.env,
-            window_key: self.host.window_key.clone(),
             viewport: size,
             window_size: size,
             content_sizing: crate::ContentSizing::Fixed,
             content_limits: (None, None),
-            system_reduced_motion: self.host.system_reduced_motion,
-            pointer_locked: self.pointer_locked(),
-            pointer_mode: self.pointer_mode(),
-            titlebar_inset: self.host.titlebar_inset / self.host.zoom.k,
-            chrome: self.host.titlebar.insets.zoomed(self.host.zoom.k),
-            safe_area: self.safe_area(),
-            keyboard_inset: self.keyboard_inset(),
-            maximized: self.host.maximized,
-            full_screen: self.host.full_screen,
-            keep_awake: self.host.keep_awake,
-            window_backdrop: self.host.window_backdrop,
-            window_backdrop_supported: self.host.window_backdrop_supported,
-            renderer_kind: self.host.renderer_kind,
-            caption: self.host.titlebar.caption,
-            server_resize_edges: self.host.titlebar.server_resize_edges,
-            system_accent: self.host.system_accent,
-            system_contrast: self.host.system_contrast,
-            system_increased_contrast: self.host.system_increased_contrast,
-            system_text_scale: self.host.system_text_scale,
-            system_reduced_transparency: self.host.system_reduced_transparency,
-            system_scroll_bars: self.host.scroll_bars.state,
-            system_languages: self.host.system_languages.clone(),
-            languages_gen: self.host.languages_gen,
-            reduced_motion: self.reduced_motion,
-            time_scale: self.time_scale,
-            zoom: self.host.zoom.k,
-            defaults: self.commit.defaults.clone(),
-            titlebar: self.titlebar_set(),
             caret: None,
             caret_read: false,
             window_size_read: false,
@@ -118,7 +88,6 @@ impl RuntimeCore {
             // measures against them (a header fitting its title) measures here too.
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
-            commits: self.commit.commits,
             nodes: &mut nodes,
             committing: false,
             spare_nodes: &mut spare_nodes,
@@ -137,13 +106,12 @@ impl RuntimeCore {
             key_warnings: &mut key_warnings,
             focused: None,
             state_unchanged: false,
-            pass: Pass::First,
+            pass: measure::Pass::First,
             hold_windows: false,
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
             panic: &mut panic,
-            clock: self.clock,
-        };
+        });
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)
     }

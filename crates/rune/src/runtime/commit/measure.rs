@@ -3,6 +3,56 @@ use crate::el::ElFlags;
 
 mod virtuals;
 
+/// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
+/// retry measures again because a virtual window fell short; past eight retries the pass is
+/// forced, mounting every row so a degenerate transcript can't loop forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum Pass {
+    First,
+    Retry { n: u8 },
+    Forced,
+}
+
+impl Pass {
+    /// The pass number `finish_from` counts to.
+    pub(super) fn of(passes: usize) -> Self {
+        match passes {
+            0 | 1 => Self::First,
+            n if n > 8 => Self::Forced,
+            n => Self::Retry { n: u8::try_from(n).unwrap_or(u8::MAX) },
+        }
+    }
+
+    /// The last commit's measured viewport still stands; a retry keeps the one the last pass found.
+    pub(super) fn trusts_estimates(self) -> bool {
+        matches!(self, Self::First)
+    }
+
+    /// Newly mounted rows may spread over the next frames. A retry builds what the viewport
+    /// needs now, and keeps the rows a live-only check already has mounted.
+    pub(super) fn spreads_rows(self) -> bool {
+        matches!(self, Self::First)
+    }
+
+    /// A newly selected row may be revealed. A retry would only fight the estimate it is fixing.
+    pub(super) fn reveals(self) -> bool {
+        matches!(self, Self::First)
+    }
+
+    /// Every row mounts, whatever the window says.
+    pub(super) fn forced(self) -> bool {
+        matches!(self, Self::Forced)
+    }
+}
+
+/// Collects a culled row's fields into `inputs` for the commit to apply.
+///
+/// `inert` must already say whether anything above the row takes focus away: an inert ancestor,
+/// the list's own `El::disabled`, or a disabled ancestor of the list. `populate_virtual_children`
+/// carries that down as it windows, so a field it collects is stored unfocused and the commit
+/// writes that back into its model. A remount re-collects only the row the keyboard focus is on,
+/// which a disabled list cannot have: disabling one is a view change that re-measures, which
+/// clears the request here, so the row a later remount builds reads `focused = false`.
 pub(in crate::runtime) fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
     collect_virtual_inputs_in(el, parent, index, inert, false, false, inputs);
 }
@@ -12,7 +62,9 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
     if !crate::memo::has_focused_input(el) {
         return;
     }
-    let inert = inert || el.flags.has(ElFlags::INERT);
+    // `El::disabled` gates focus like an inert subtree, so a field it holds is collected as
+    // unfocused, never as a request that would bypass the gate in `sync_requested_focus`.
+    let inert = inert || el.flags.has(ElFlags::INERT) || el.cold.focus.disabled;
     let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only);
     let local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only);
     let input = el.cold.input.as_ref().filter(|i| i.edit.focused && i.access.is_some());
@@ -24,7 +76,8 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
     let path = node_path(parent, el.key.as_deref(), index);
     if let Some(input) = input {
         let mut input = input.clone();
-        if inert { input.edit.focused = false; }
+        // The model keeps its own flag; `set_focus_entry` writes the cleared one back with it.
+        if inert || el.cold.focus.opt_out { input.edit.focused = false; }
         if read_only { input.read_only = true; }
         input.local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only || input.local_only);
         inputs.insert(path.clone(), input);
@@ -72,10 +125,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let hold_windows = self.checking_live_only();
         self.tree.nodes_changed();
-        let m = Measurement {
+        let m = measurement!(self, {
             app,
-            env: self.env,
-            window_key: self.host.window_key.clone(),
             viewport: self.viewport,
             window_size: self.cx_window_size(),
             content_sizing: self.host.content_sizing,
@@ -83,35 +134,6 @@ impl RuntimeCore {
                 self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
                 self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
             ),
-            system_reduced_motion: self.host.system_reduced_motion,
-            pointer_locked: self.pointer_locked(),
-            pointer_mode: self.pointer_mode(),
-            // The window's controls are in its points; the view's are over the zoom.
-            titlebar_inset: self.host.titlebar_inset / self.host.zoom.k,
-            chrome: self.host.titlebar.insets.zoomed(self.host.zoom.k),
-            safe_area: self.safe_area(),
-            keyboard_inset: self.keyboard_inset(),
-            maximized: self.host.maximized,
-            full_screen: self.host.full_screen,
-            keep_awake: self.host.keep_awake,
-            window_backdrop: self.host.window_backdrop,
-            window_backdrop_supported: self.host.window_backdrop_supported,
-            renderer_kind: self.host.renderer_kind,
-            caption: self.host.titlebar.caption,
-            server_resize_edges: self.host.titlebar.server_resize_edges,
-            system_accent: self.host.system_accent,
-            system_contrast: self.host.system_contrast,
-            system_increased_contrast: self.host.system_increased_contrast,
-            system_text_scale: self.host.system_text_scale,
-            system_reduced_transparency: self.host.system_reduced_transparency,
-            system_scroll_bars: self.host.scroll_bars.state,
-            system_languages: self.host.system_languages.clone(),
-            languages_gen: self.host.languages_gen,
-            reduced_motion: self.reduced_motion,
-            time_scale: self.time_scale,
-            zoom: self.host.zoom.k,
-            defaults: self.commit.defaults.clone(),
-            titlebar: self.titlebar_set(),
             caret: self.edit.caret.clone(),
             caret_read: false,
             window_size_read: false,
@@ -123,7 +145,6 @@ impl RuntimeCore {
             app_drag_read: 0,
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
-            commits: self.commit.commits,
             nodes: &mut self.tree.nodes,
             committing,
             spare_nodes: &mut self.tree.spare_nodes,
@@ -147,8 +168,7 @@ impl RuntimeCore {
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
             panic: &mut self.commit.panic,
-            clock: self.clock,
-        };
+        });
         (m, &mut self.text)
     }
 }
@@ -175,7 +195,7 @@ impl Measurement<'_> {
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
-        self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, None, false, keep_windows, false);
+        self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, None, false, keep_windows, false);
         root
     }
 
@@ -207,10 +227,19 @@ impl Measurement<'_> {
     /// Cleans up partial virtual remount state after a row builder panicked during remount.
     pub(super) fn note_remount_panic(&mut self, emptied: crate::memo::MemoCache, payload: Box<dyn std::any::Any + Send>) {
         *self.memo = emptied;
+        self.abandon_build_staging();
+        self.panic.note_view_panic(panic_recovery::panic_message(&*payload), self.clock);
+    }
+
+    /// Drops what a pass staged for memo-kept windows and culled rows before it measures again:
+    /// the kept lists, the culled row paths, the offscreen focused fields and the picked windows,
+    /// and any staged `virtual_items` window a retry would otherwise commit into its tree.
+    pub(super) fn abandon_build_staging(&mut self) {
+        self.kept_lists.clear();
         self.virtual_culled.clear();
         self.virtual_inputs.clear();
+        self.windowed.clear();
         self.virtual_items.clear_staged();
-        self.panic.note_view_panic(panic_recovery::panic_message(&*payload), self.clock);
     }
 
     /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
@@ -242,11 +271,7 @@ impl Measurement<'_> {
                 return (root, cx, memo);
             }
             drop(memo);
-            self.kept_lists.clear();
-            self.virtual_culled.clear();
-            self.virtual_inputs.clear();
-            self.virtual_items.clear_staged();
-            self.windowed.clear();
+            self.abandon_build_staging();
             let cx = fresh_cx(self);
             let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
             let (root, cx) = crate::text::lend(&mut *text, || {
@@ -295,10 +320,7 @@ impl Measurement<'_> {
         let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, taken: taken_paths, above_fit_styles } = loop {
             passes += 1;
             self.pass = Pass::of(passes);
-            self.virtual_culled.clear();
-            self.virtual_inputs.clear();
-            self.virtual_items.clear_staged();
-            self.windowed.clear();
+            self.abandon_build_staging();
             // Degenerate zero-height runs fall back to a full measurement instead of
             // an unbounded retry loop. Normal transcripts need one pass.
             let mut vm = self.measure_view(text, tx, self.pass.forced());
@@ -409,11 +431,7 @@ impl Measurement<'_> {
                         }
                         Err(payload) => {
                             drop(memo);
-                            self.kept_lists.clear();
-                            self.virtual_culled.clear();
-                            self.virtual_inputs.clear();
-                            self.virtual_items.clear_staged();
-                            self.windowed.clear();
+                            self.abandon_build_staging();
                             let msg = panic_recovery::panic_message(&*payload);
                             let report = self.panic.note_view_panic(msg, self.clock);
                             self.build_fallback_view(&report, text, tx, force_all, keep_windows, emptied.unwrap(), fresh_cx)
@@ -440,11 +458,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
-                        self.kept_lists.clear();
-                        self.virtual_culled.clear();
-                        self.virtual_inputs.clear();
-                        self.virtual_items.clear_staged();
-                        self.windowed.clear();
+                        self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
                         let cx = fresh_cx(self);
@@ -460,11 +474,7 @@ impl Measurement<'_> {
                                 }
                                 Err(payload) => {
                                     drop(memo);
-                                    self.kept_lists.clear();
-                                    self.virtual_culled.clear();
-                                    self.virtual_inputs.clear();
-                                    self.virtual_items.clear_staged();
-                                    self.windowed.clear();
+                                    self.abandon_build_staging();
                                     let msg = panic_recovery::panic_message(&*payload);
                                     let report = self.panic.note_view_panic(msg, self.clock);
                                     self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_emptied, fresh_cx)
@@ -554,10 +564,7 @@ impl Measurement<'_> {
                 self.memo.reused_scratch = reused;
                 self.memo.taken_paths_scratch = taken_paths;
                 *self.layout = taffy;
-                self.kept_lists.clear();
-                self.virtual_culled.clear();
-                self.virtual_inputs.clear();
-                self.windowed.clear();
+                self.abandon_build_staging();
                 keep_windows = false;
                 continue;
             }
@@ -622,6 +629,9 @@ pub(in crate::runtime) struct Window {
     horizontal: bool,
     grid_columns: Option<(usize, f32)>,
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 #[path = "region_virtual_rows_tests.rs"]

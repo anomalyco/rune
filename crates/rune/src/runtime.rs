@@ -216,8 +216,6 @@ pub(crate) use web::runtime as web_runtime;
 pub(crate) use anchor::anchor_position;
 use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
 pub use cx::{Cx, Env, Waker, commit_generation};
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) use cx::CxCore;
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover};

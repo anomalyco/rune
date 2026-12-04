@@ -232,15 +232,55 @@ impl<S: 'static> Drop for PeerSubscription<S> {
     }
 }
 
+/// One window's retained tree, lent to a temporary `Runtime<S>` only for the synchronous
+/// [`SharedRuntime::with_runtime_temporarily`]. It derefs to the tree, so a host that holds a
+/// window keeps reading `window.core.…`, and unwraps to nothing only while lent: a lend moves
+/// the tree out and back, so no placeholder `RuntimeCore` (and no `TextSystem`) is built.
+pub(crate) struct CoreSlot(Option<RuntimeCore>);
+
+impl CoreSlot {
+    #[inline(always)]
+    fn new(core: RuntimeCore) -> Self {
+        Self(Some(core))
+    }
+
+    /// Moves the tree into a temporary `Runtime<S>`; [`Self::put`] hands it back.
+    #[inline(always)]
+    fn take(&mut self) -> RuntimeCore {
+        self.0.take().expect("shared runtime core is already lent")
+    }
+
+    #[inline(always)]
+    fn put(&mut self, core: RuntimeCore) {
+        self.0 = Some(core);
+    }
+}
+
+impl std::ops::Deref for CoreSlot {
+    type Target = RuntimeCore;
+    #[inline(always)]
+    fn deref(&self) -> &RuntimeCore {
+        self.0.as_ref().expect("shared runtime core is lent to a temporary Runtime<S>")
+    }
+}
+
+impl std::ops::DerefMut for CoreSlot {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut RuntimeCore {
+        self.0.as_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
+    }
+}
+
 /// One window's retained tree, hooks, and subscription to a shared [`SharedState<S>`].
 pub(crate) struct SharedRuntime<S: 'static> {
-    pub(crate) core: RuntimeCore,
+    pub(crate) core: CoreSlot,
     pub(crate) shared: Rc<SharedState<S>>,
     pub(crate) peer: PeerSubscription<S>,
     pub(crate) seen_revision: Cell<u64>,
     pub(crate) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
-    pub(crate) hooks: RuntimeHooks<S>,
+    /// `Some` except while lent to a temporary `Runtime<S>`, as the tree is.
+    hooks: Option<RuntimeHooks<S>>,
 }
 
 impl<S: 'static> SharedRuntime<S> {
@@ -255,14 +295,34 @@ impl<S: 'static> SharedRuntime<S> {
         let rev = shared.revision();
         core.commit.dirty = true;
         Self {
-            core,
+            core: CoreSlot::new(core),
             shared,
             peer,
             seen_revision: Cell::new(rev),
             poll,
             on_key,
-            hooks,
+            hooks: Some(hooks),
         }
+    }
+
+    /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
+    #[inline(always)]
+    pub(crate) fn core(&self) -> &RuntimeCore {
+        &*self.core
+    }
+
+    /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
+    #[inline(always)]
+    pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
+        &mut *self.core
+    }
+
+    /// The tree, the shared state, and the hooks a driver needs, borrowed at once.
+    #[inline(always)]
+    fn parts_mut(&mut self) -> (&mut RuntimeCore, RefMut<'_, S>, &mut RuntimeHooks<S>) {
+        let core = &mut *self.core;
+        let hooks = self.hooks.as_mut().expect("shared runtime hooks are lent to a temporary Runtime<S>");
+        (core, self.shared.borrow_mut(), hooks)
     }
 
     pub(crate) fn is_shared_stale(&self) -> bool {
@@ -273,7 +333,7 @@ impl<S: 'static> SharedRuntime<S> {
         let rev = self.shared.revision();
         if self.seen_revision.get() != rev {
             self.seen_revision.set(rev);
-            self.core.commit.dirty = true;
+            self.core_mut().commit.dirty = true;
             true
         } else {
             false
@@ -289,17 +349,18 @@ impl<S: 'static> SharedRuntime<S> {
 
     pub(crate) fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         self.sync_shared_revision();
+        let (poll, on_key) = (self.poll, self.on_key);
         let mut mutated = false;
         {
-            let mut state = self.shared.borrow_mut();
+            let (core, mut state, hooks) = self.parts_mut();
             let mut driver = AppRefMut {
                 state: &mut *state,
-                poll: self.poll,
-                on_key: self.on_key,
-                hooks: &mut self.hooks,
+                poll,
+                on_key,
+                hooks,
                 state_mutated: Some(&mut mutated),
             };
-            f(&mut self.core, &mut driver);
+            f(core, &mut driver);
         }
         self.note_mutated(mutated);
     }
@@ -326,30 +387,31 @@ impl<S: 'static> SharedRuntime<S> {
         ordered: bool,
     ) -> (bool, Option<NonZeroU64>) {
         self.sync_shared_revision();
+        let (poll, on_key) = (self.poll, self.on_key);
         let mut mutated = false;
         let out = {
-            let mut state = self.shared.borrow_mut();
+            let (core, mut state, hooks) = self.parts_mut();
             let mut app = AppRefMut {
                 state: &mut *state,
-                poll: self.poll,
-                on_key: self.on_key,
-                hooks: &mut self.hooks,
+                poll,
+                on_key,
+                hooks,
                 state_mutated: Some(&mut mutated),
             };
-            let (mut one, stall) = self.core.begin_update(&app);
-            if self.core.panic_recovery_enabled() {
+            let (mut one, stall) = core.begin_update(&app);
+            if core.panic_recovery_enabled() {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
-                    Ok(changed) => self.core.finish_update(&mut app, stall, one, changed, ordered),
+                    Ok(changed) => core.finish_update(&mut app, stall, one, changed, ordered),
                     Err(payload) => {
                         drop(one);
                         stall.end_named("an `update` closure");
-                        self.core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                        core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
                         (true, None)
                     }
                 }
             } else {
                 let changed = f(app.state, &mut one);
-                self.core.finish_update(&mut app, stall, one, changed, ordered)
+                core.finish_update(&mut app, stall, one, changed, ordered)
             }
         };
         self.note_mutated(mutated);
@@ -368,19 +430,22 @@ impl<S: 'static> SharedRuntime<S> {
             fn drop(&mut self) {
                 if let Some(rt) = self.rt.take() {
                     let (core, state, poll, on_key, hooks) = rt.into_parts();
-                    self.slot.core = core;
+                    self.slot.core.put(core);
                     self.slot.poll = poll;
                     self.slot.on_key = on_key;
-                    self.slot.hooks = hooks;
+                    self.slot.hooks = Some(hooks);
                     self.slot.shared.restore_state(state);
                 }
             }
         }
-        let dummy_core = RuntimeCore::new(self.core.viewport, self.core.env, TextSystem::default());
-        let dummy_hooks = RuntimeHooks::new(self.hooks.view);
-        let core = std::mem::replace(&mut self.core, dummy_core);
-        let hooks = std::mem::replace(&mut self.hooks, dummy_hooks);
+        // A lend moves the tree and hooks out and back: no placeholder core, no text system, and
+        // no `RuntimeCore::new`, whose headless clock resets would wipe an active recording.
+        // The shared state is another window's too, so it is taken first: a peer's lend makes
+        // `take_state` panic, and an unwind there must leave this window's tree and hooks whole.
+        assert!(self.core.0.is_some() && self.hooks.is_some(), "shared runtime is already lent");
         let state = self.shared.take_state();
+        let core = self.core.take();
+        let hooks = self.hooks.take().expect("shared runtime hooks are already lent");
         let rt = Runtime::from_parts(core, state, self.poll, self.on_key, hooks);
         let mut guard = Guard { slot: self, rt: Some(rt) };
         f(guard.rt.as_mut().expect("temporary runtime present"))
@@ -536,7 +601,7 @@ impl<S: 'static> HostRuntime<S> {
     pub(crate) fn core(&self) -> &RuntimeCore {
         match self {
             Self::Owned(rt) => rt.core(),
-            Self::Shared(rt) => &rt.core,
+            Self::Shared(rt) => rt.core(),
             Self::Transitioning => unreachable!(),
         }
     }
@@ -544,7 +609,7 @@ impl<S: 'static> HostRuntime<S> {
     pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
         match self {
             Self::Owned(rt) => rt.core_mut(),
-            Self::Shared(rt) => &mut rt.core,
+            Self::Shared(rt) => rt.core_mut(),
             Self::Transitioning => unreachable!(),
         }
     }
@@ -725,3 +790,6 @@ impl<S: 'static> std::ops::DerefMut for HostRuntime<S> {
         self.as_owned_mut()
     }
 }
+
+#[cfg(test)]
+mod tests;

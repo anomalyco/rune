@@ -195,7 +195,7 @@ impl El {
         let prev_cols = self.cold.virtual_grid.and_then(|g| g.cols);
         let cold = self.cold_mut();
         cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
-        cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cell_h, cols: prev_cols });
+        cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cols: prev_cols });
         cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
         self.virtualize(cell_h)
     }
@@ -208,7 +208,7 @@ impl El {
         let cold = self.cold_mut();
         match &mut cold.virtual_grid {
             Some(g) => g.cols = cols,
-            None => cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w: 0.0, cell_h: 0.0, cols }),
+            None => cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w: 0.0, cols }),
         }
         self
     }

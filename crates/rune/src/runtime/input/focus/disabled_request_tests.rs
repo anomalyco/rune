@@ -1,0 +1,123 @@
+//! A hard-disabled field must not take focus, however its model asks for it.
+
+use super::*;
+use crate::{GrowthSpec, ScrollSpec, col, el, text_input, TextEdit, TextStyle};
+
+#[derive(Default)]
+struct Form { edit: TextEdit, asked: bool }
+
+fn view(s: &Form, _: &mut Cx<Form>) -> El {
+    let field = text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("off").size(200.0, 40.0)
+        .disabled(true)
+        .on_edit(|s: &mut Form| &mut s.edit);
+    let root = col().key("root").size(200.0, 100.0)
+        .child(field)
+        .child(el().key("first").size(40.0, 30.0).focusable(true).role("button"));
+    if s.asked { root.child(el().key("spacer").size(10.0, 10.0)) } else { root }
+}
+
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key)
+}
+
+#[test]
+fn a_model_requested_focus_on_a_disabled_field_does_not_take_it() {
+    let mut edit = TextEdit::new("draft");
+    edit.focused = true;
+    let mut rt = Runtime::new(Form { edit, asked: false }, view, (200.0, 100.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert_ne!(focused_key(&rt).as_deref(), Some("off"), "a disabled field took focus from its model");
+}
+
+#[test]
+fn an_explicit_focus_request_on_a_disabled_control_does_not_take_it() {
+    let mut rt = Runtime::new(Form::default(), view, (200.0, 100.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.asked = true; tx.focus("off", true); });
+    rt.frame(0.0);
+    assert_ne!(focused_key(&rt).as_deref(), Some("off"), "a disabled control took a requested focus");
+}
+
+/// A feed of virtualized, view-built rows under a disabled scroll viewport.
+struct CulledFeed { edits: Vec<TextEdit>, disabled: bool }
+
+fn culled_feed_view(s: &CulledFeed, _: &mut Cx<CulledFeed>) -> El {
+    let style = TextStyle::new(14.0, 400.0);
+    let field = |i: usize| {
+        text_input(&s.edits[i], style).key(format!("row-{i}")).label("Row field").size(200.0, 40.0)
+            .on_edit(move |s: &mut CulledFeed| &mut s.edits[i])
+    };
+    col().size(200.0, 200.0).child(
+        col().key("viewport").size(200.0, 120.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .clip_soft(0.0)
+            .disabled(s.disabled)
+            .child(
+                col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
+                    .children((0..s.edits.len()).map(|i| field(i))),
+            ),
+    )
+}
+
+/// A feed of index-built rows whose list itself is disabled.
+struct IndexedRows { edits: Vec<TextEdit>, disabled: bool }
+
+fn indexed_rows_view(s: &IndexedRows, _: &mut Cx<IndexedRows>) -> El {
+    let style = TextStyle::new(14.0, 400.0);
+    col().size(200.0, 200.0).child(
+        col().key("viewport").size(200.0, 120.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .clip_soft(0.0)
+            .child(
+                col().key("rows").w_full().growth(GrowthSpec::default()).disabled(s.disabled).virtual_rows(
+                    s.edits.len(),
+                    40.0,
+                    |_: &IndexedRows, i| format!("row-{i}").into(),
+                    move |s: &IndexedRows, i| {
+                        text_input(&s.edits[i], style).key(format!("row-{i}")).label("Row field").size(200.0, 40.0)
+                            .on_edit(move |s: &mut IndexedRows| &mut s.edits[i])
+                    },
+                ),
+            ),
+    )
+}
+
+fn offscreen_model_request<A: 'static>(app: A, view: fn(&A, &mut Cx<A>) -> El) -> Runtime<A> {
+    let mut rt = Runtime::new(app, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.wheel(100.0, 60.0, -1000.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+/// A culled row can't see a disabled ancestor above its list, so the gate has to travel down
+/// with the row: otherwise its model's request slips into `virtual_inputs` as focused and
+/// `sync_requested_focus` grants it, unlike a mounted row in the same disabled subtree.
+#[test]
+fn a_culled_field_under_a_disabled_ancestor_does_not_take_focus() {
+    let edits = (0..60).map(|_| TextEdit::new("")).collect();
+    let mut rt = offscreen_model_request(CulledFeed { edits, disabled: true }, culled_feed_view);
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("row-0") && !e.exiting), "row 0 should be culled");
+    rt.update(|s, _| s.edits[0].focused = true);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.edits[0].focused, "a culled field under a disabled ancestor kept its focus request");
+    assert!(!rt.commit.virtual_inputs.values().any(|i| i.edit.focused), "a disabled ancestor's culled field was collected as a focus request");
+    assert!(rt.kbd.focus.path().is_none(), "a culled field under a disabled ancestor took focus");
+}
+
+/// The index-built path builds a focused row off screen instead of collecting a view-built one;
+/// disabling its list must drop the focus that row held, as a mounted row in that subtree loses it.
+#[test]
+fn disabling_a_list_drops_its_culled_rows_focus() {
+    let mut edits: Vec<TextEdit> = (0..60).map(|_| TextEdit::new("")).collect();
+    edits[0].focused = true;
+    let mut rt = offscreen_model_request(IndexedRows { edits, disabled: false }, indexed_rows_view);
+    let path = rt.kbd.focus.owned().expect("row 0 focuses while enabled");
+    assert!(path.ends_with("row-0"), "unexpected focus path {path:?}");
+    assert!(rt.node(&path).is_none(), "row 0 should be culled while still focused");
+    rt.update(|s, _| s.disabled = true);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.edits[0].focused, "a disabled list kept its culled row's focus request");
+    assert!(!rt.commit.virtual_inputs.values().any(|i| i.edit.focused), "a disabled list's culled field was collected as a focus request");
+    assert!(rt.kbd.focus.path().is_none(), "a disabled list kept focus on its culled row");
+}

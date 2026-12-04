@@ -1,0 +1,134 @@
+//! Reads of the last presented frame for tools, scripts and point picking: which node a
+//! selector names, its drawn rect and opacity, where its text sits, and where a keyed layout
+//! read lands.
+
+use super::*;
+
+impl RuntimeCore {
+    /// Index of the first live (non-exiting, mounted) node matching `key` within optional ancestor
+    /// `scope`. Matches [`Node::named`] (key, full path, or keyed-ancestor suffix such as
+    /// `slider/knob`) and `/`-separated path suffixes.
+    pub(crate) fn live_named(&self, scope: Option<&str>, key: &str) -> Option<usize> {
+        if key.is_empty() { return None; }
+        let has_slash = key.contains('/');
+        (0..self.tree.nodes.len()).find(|&i| {
+            self.live_node_matches(i, key, has_slash)
+                && self.tree.nodes[i].parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
+        })
+    }
+
+    /// Whether live (non-exiting, mounted) node `i` matches `key`: [`Node::named`] (key, full
+    /// path, or keyed-ancestor suffix such as `slider/knob`), or a `/`-separated path suffix
+    /// when `has_slash` (its caller's `key.contains('/')`).
+    pub(in crate::runtime) fn live_node_matches(&self, i: usize, key: &str, has_slash: bool) -> bool {
+        let n = &self.tree.nodes[i];
+        let matched = n.named(key)
+            || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || element_path::keyed_suffix_matches(&n.path, key)));
+        matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+    }
+
+    /// Centre of the first element whose key is `key`, or whose path ends with `key` when it
+    /// contains a `/` (e.g. `slider/knob`), in points. Elements without keys between them don't
+    /// count, so `slider/knob` finds a knob inside unkeyed rows inside the slider. Failing that,
+    /// the first line box of the link (`El::link`) or highlight (`El::text_highlight`) keyed
+    /// `key`. Exiting elements and their children are gone here; [`Runtime::presented`] still
+    /// reads them.
+    pub fn find(&self, key: &str) -> Option<(f32, f32)> {
+        let Some(i) = self.live_named(None, key) else { return self.find_link(key).or_else(|| self.find_highlight(key)) };
+        let r = self.paint.drawn.get(i).copied()?;
+        Some((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5))
+    }
+    /// Where a script event aimed at `key` lands, in points: the centre of the part of the element
+    /// that is shown, its drawn box inside its ancestors' clips and the window. An element taller
+    /// than its scroll viewport, or partly scrolled out, is hit where it can be seen and not at a
+    /// centre that lies outside the window. `Err` names the key, its box and what is shown of the
+    /// window when no part of the element is shown: an event sent there reaches nothing, and the
+    /// script would end as if it had acted. A link or highlight keyed `key`, and an element in a
+    /// rotated subtree, keep [`Runtime::find`]'s point.
+    pub(crate) fn find_shown(&self, key: &str) -> Result<(f32, f32), String> {
+        let Some(i) = self.live_named(None, key) else {
+            return self.find_link(key).or_else(|| self.find_highlight(key)).ok_or_else(|| format!("no element with key {key:?}"));
+        };
+        let Some(r) = self.paint.drawn.get(i).copied() else { return Err(format!("no element with key {key:?}")) };
+        if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
+            return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
+        }
+        let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+        let clip = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
+        let shown = intersect(intersect(edges, clip), window);
+        // An element with no width or height of its own (an anchor) is shown when its line is.
+        let across = shown[2] > shown[0] || (r[2] == 0.0 && shown[2] >= shown[0]);
+        let down = shown[3] > shown[1] || (r[3] == 0.0 && shown[3] >= shown[1]);
+        if across && down {
+            return Ok(((shown[0] + shown[2]) * 0.5, (shown[1] + shown[3]) * 0.5));
+        }
+        let within = intersect(clip, window);
+        Err(format!(
+            "the element with key {key:?} is not shown: its box [{}, {}, {}, {}] (x, y, width, height) lies outside what is drawn of the window [{}, {}, {}, {}]; scroll it into view first, or aim at a point with \"x\" and \"y\"",
+            r[0], r[1], r[2], r[3], within[0], within[1], (within[2] - within[0]).max(0.0), (within[3] - within[1]).max(0.0),
+        ))
+    }
+
+    /// Index of the first node matching `selector` (key or key path) that is still presented in
+    /// `self.scene` (exiting or not; unmounted nodes awaiting `prune_exited` are skipped so
+    /// [`Self::presented`] and [`Self::presented_pose`] agree with [`Self::elements`] and paint).
+    pub(super) fn presented_index(&self, selector: &str) -> Option<usize> {
+        self.tree.nodes.iter().enumerate().position(|(i, n)| {
+            crate::flight::selects(selector, &n.path, n.key.as_deref())
+                && self.scene.presented(n.id).is_some()
+                && !self.subtree_unmounted(i)
+        })
+    }
+
+    /// Drawn rect `[x, y, w, h]` in points and effective opacity (ancestors included) of the
+    /// element keyed `key` (or key path such as `card-2/title`), exiting or not, as of the last
+    /// frame.
+    pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> {
+        let i = self.presented_index(key)?;
+        Some((*self.paint.drawn.get(i)?, self.paint.inh_scratch.get(i)?.opacity))
+    }
+
+    /// Authored key of the non-exiting presented focused element, or the focused inline link's
+    /// id, matching `self.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key)`
+    /// without building the inspection list.
+    pub fn presented_focus_key(&self) -> Option<&str> {
+        let path = self.kbd.focus.path()?;
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
+        let n = &self.tree.nodes[i];
+        if let Some(spec) = n.text.as_ref().filter(|t| !t.cold.links.is_empty()) {
+            let k = self.edit.link_focus()?;
+            let link = spec.cold.links.get(k)?;
+            return (!self.link_boxes_for(i, k, self.drawn_box(i)).is_empty())
+                .then_some(link.id.as_str());
+        }
+        n.key.as_deref()
+    }
+
+    /// UTF-8 byte offset in the text or text field named `key` (a key or key path, as
+    /// [`Runtime::find`] resolves it) under window point (`x`, `y`) in points, as of the last
+    /// presented frame, following `El::scale`, `El::rotate`, scrolling and single-line field
+    /// horizontal scroll. Returns `None` when `key` is missing, exiting, not a text or text
+    /// field, or secure, or when `x` or `y` is not finite. Running handlers can use
+    /// [`Tx::text_offset_at`](crate::Tx::text_offset_at) without holding a `Runtime`.
+    pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> {
+        if !x.is_finite() || !y.is_finite() { return None; }
+        let i = self.live_named(None, key)?;
+        let n = &self.tree.nodes[i];
+        if n.is_secure() { return None; }
+        if let Some(inp) = n.input.as_deref() {
+            let laid = n.text_layout.as_ref()?;
+            let [tx, ty] = self.input_text_point(i, x, y)?;
+            return Some(input_click::hit(&inp.edit, laid.view(), tx, ty, self.env.scale, inp.single_line).caret);
+        }
+        self.text_index_at(i, x, y)
+    }
+
+    /// The current tree's laid-out rect of `key` (a key or key path) in window points, after its
+    /// viewports' scrolling, for [`Tx::read_layout`](crate::Tx::read_layout). It notes no layout
+    /// read, so nothing re-runs when the rect moves.
+    pub(super) fn window_layout_now(&self, key: &str) -> Option<[f32; 4]> {
+        if key.is_empty() { return None; }
+        self.layout_of(&self.tree.nodes, None, &crate::runtime::layout_read::window_key(key))
+    }
+}

@@ -42,7 +42,6 @@ impl<S: 'static> HeadlessSharedState<S> {
 pub(crate) struct HeadlessSharedWindows<S: 'static> {
     defaults: SharedWindowDefaults,
     revision: u64,
-    primary_seen_revision: u64,
     windows: Vec<HeadlessSecondaryWindow<S>>,
 }
 
@@ -51,7 +50,6 @@ impl<S: 'static> HeadlessSharedWindows<S> {
         Self {
             defaults,
             revision: 0,
-            primary_seen_revision: 0,
             windows: Vec::new(),
         }
     }
@@ -59,7 +57,6 @@ impl<S: 'static> HeadlessSharedWindows<S> {
     #[inline]
     fn note_primary_mutated(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        self.primary_seen_revision = self.revision;
     }
 
     fn open_index(&self, key: &str) -> Option<usize> {
@@ -188,7 +185,6 @@ impl<S: 'static> Drop for WindowSwapGuard<'_, S> {
                     host.revision = host.revision.wrapping_add(1);
                     win.seen_revision = host.revision;
                     self.rt.core_mut().commit.dirty = true;
-                    host.primary_seen_revision = host.revision;
                 }
             }
             self.rt.hooks.shared_windows = Some(boxed);
