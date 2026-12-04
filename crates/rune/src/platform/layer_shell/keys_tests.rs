@@ -613,7 +613,7 @@ fn idle_exclusive_layer_wakes_neither_watchdog_nor_loop() -> std::io::Result<()>
     drop(host);
     server_thread.join().unwrap();
     assert_eq!(*first_commits.lock().unwrap(), vec![vec![1]]);
-    assert_eq!(*post_commits.lock().unwrap(), vec![vec![]]);
+    assert_eq!(*post_commits.lock().unwrap(), vec![Vec::<u32>::new()]);
     Ok(())
 }
 
