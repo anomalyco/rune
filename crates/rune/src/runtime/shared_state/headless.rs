@@ -13,7 +13,7 @@ use super::{SharedWindowDefaults, shared_window_parts};
 use crate::app::WindowRequest;
 use crate::el::Shell;
 use crate::runtime::{Env, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx};
-use crate::window::WakeEvent;
+use crate::window::{Life, Sight, WakeEvent};
 use crate::{CloseResponse, SharedWindowSpec, WindowHandle};
 
 /// Bound on chained open/close/handle drain passes within one turn.
@@ -62,7 +62,7 @@ impl<S: 'static> HeadlessSharedWindows<S> {
     }
 
     fn open_index(&self, key: &str) -> Option<usize> {
-        self.windows.iter().position(|w| !w.hidden && w.key == key)
+        self.windows.iter().position(|w| w.life.shown() && w.key == key)
     }
 
     fn has_key(&self, key: &str) -> bool {
@@ -79,7 +79,7 @@ struct HeadlessSecondaryWindow<S: 'static> {
     on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     on_close: Option<fn(&mut S, &mut Tx)>,
     keep_running: bool,
-    hidden: bool,
+    life: Life,
     seen_revision: u64,
     handle: WindowHandle,
 }
@@ -116,10 +116,12 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         if let Some(pos) = spec.options.position {
             core.set_window_pixels(Some(pos));
         }
-        let hidden = !spec.options.visible;
-        if hidden {
+        let life = if spec.options.visible {
+            Life::Shown { sight: Sight::Seen }
+        } else {
             core.frame.live.set_visible(false);
-        }
+            Life::Unopened
+        };
         hooks.shared_windows = Some(Box::new(HeadlessSharedState::Secondary { mutated: false }));
         Self {
             key: spec.key,
@@ -130,7 +132,7 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
             on_close_request: spec.on_close_request,
             on_close: spec.on_close,
             keep_running: spec.keep_running,
-            hidden,
+            life,
             seen_revision: revision,
             handle,
         }
@@ -232,7 +234,7 @@ impl<S: 'static> Runtime<S> {
             Some(HeadlessSharedState::Host(host)) => host
                 .windows
                 .iter()
-                .filter(|w| !w.hidden)
+                .filter(|w| w.life.shown())
                 .map(|w| w.key.as_str())
                 .collect(),
             _ => Vec::new(),
@@ -417,19 +419,19 @@ impl<S: 'static> Runtime<S> {
         let mut changed = false;
         let mut i = 0;
         loop {
-            let (hidden, shell, user_close) = {
+            let (shown, shell, user_close) = {
                 let Some(host) = self.headless_host_mut() else { break };
                 if i >= host.windows.len() {
                     break;
                 }
                 let win = &mut host.windows[i];
-                if win.hidden {
-                    (true, None, false)
+                if win.life.shown() {
+                    (true, win.core.shell_request.take(), win.core.take_user_close_request())
                 } else {
-                    (false, win.core.shell_request.take(), win.core.take_user_close_request())
+                    (false, None, false)
                 }
             };
-            if hidden {
+            if !shown {
                 i += 1;
                 continue;
             }
@@ -460,12 +462,14 @@ impl<S: 'static> Runtime<S> {
     }
 
     fn show_secondary_by_index(&mut self, idx: usize) -> bool {
-        let Some(host) = self.headless_host_mut() else { return false };
-        if !host.windows[idx].hidden {
-            return false;
+        {
+            let Some(host) = self.headless_host_mut() else { return false };
+            let win = &mut host.windows[idx];
+            if win.life.shown() || !win.life.show() {
+                return false;
+            }
+            win.core.settle_reveal();
         }
-        host.windows[idx].hidden = false;
-        host.windows[idx].core.settle_reveal();
         self.with_secondary_index(idx, true, |w| {
             w.set_live_visible(true);
         });
@@ -473,9 +477,11 @@ impl<S: 'static> Runtime<S> {
     }
 
     fn hide_secondary_by_index(&mut self, idx: usize) -> bool {
-        let Some(host) = self.headless_host() else { return false };
-        if host.windows[idx].hidden {
-            return false;
+        {
+            let Some(host) = self.headless_host() else { return false };
+            if !host.windows[idx].life.shown() {
+                return false;
+            }
         }
         self.with_secondary_index(idx, false, |w| {
             w.keys_lost();
@@ -485,7 +491,7 @@ impl<S: 'static> Runtime<S> {
             w.set_live_visible(false);
         });
         if let Some(host) = self.headless_host_mut() {
-            host.windows[idx].hidden = true;
+            host.windows[idx].life.hide(crate::platform::reopen::stamp);
         }
         true
     }
@@ -493,7 +499,7 @@ impl<S: 'static> Runtime<S> {
     fn request_close_by_index(&mut self, idx: usize) -> bool {
         let on_close_request = {
             let Some(host) = self.headless_host() else { return false };
-            if host.windows[idx].hidden {
+            if !host.windows[idx].life.shown() {
                 return false;
             }
             host.windows[idx].on_close_request
@@ -523,23 +529,38 @@ impl<S: 'static> Runtime<S> {
         closed
     }
 
-    /// Closes an open secondary window: runs `on_close`, hides it, rescues any queued opens or
-    /// quit requests, and drops it unless `keep_running` is set. Returns `(closed, removed)`.
+    /// Closes a secondary window: runs `on_close`, hides it, rescues any queued opens or quit
+    /// requests, and drops it unless `keep_running` is set. Returns `(closed, removed)`.
     fn close_secondary_by_index(&mut self, idx: usize) -> (bool, bool) {
-        let on_close = {
+        let (on_close, shown, keep_running) = {
             let Some(host) = self.headless_host() else { return (false, false) };
-            if host.windows[idx].hidden {
+            let win = &host.windows[idx];
+            if !win.life.closes(win.keep_running, true) {
                 return (false, false);
             }
-            host.windows[idx].on_close
+            (win.on_close, win.life.shown(), win.keep_running)
         };
         if let Some(f) = on_close {
             self.with_secondary_index(idx, true, |w| {
                 w.update(f);
             });
         }
-        self.hide_secondary_by_index(idx);
-        let (pending_opens, quit_req, keep_running) = {
+        if shown {
+            self.hide_secondary_by_index(idx);
+        } else if !keep_running {
+            // A hidden or never-shown window has no frame to hide, but closing it still answers
+            // any pop-up or file dialog it left open.
+            self.with_secondary_index(idx, false, |w| {
+                w.cancel_popups();
+                w.cancel_file_dialogs();
+            });
+        }
+        if !keep_running {
+            if let Some(host) = self.headless_host_mut() {
+                host.windows[idx].life.finish();
+            }
+        }
+        let (pending_opens, quit_req) = {
             let Some(host) = self.headless_host_mut() else { return (true, false) };
             let win = &mut host.windows[idx];
             let pending = std::mem::take(&mut win.core.host.pending_shared_windows);
@@ -548,7 +569,7 @@ impl<S: 'static> Runtime<S> {
                 _ => None,
             };
             let _ = win.core.take_user_close_request();
-            (pending, quit, win.keep_running)
+            (pending, quit)
         };
         if !pending_opens.is_empty() {
             self.core_mut().host.pending_shared_windows.extend(pending_opens);
@@ -564,6 +585,93 @@ impl<S: 'static> Runtime<S> {
         } else {
             (true, false)
         }
+    }
+}
+
+#[cfg(test)]
+mod life_tests {
+    use crate::{App, AppSpec, Cx, El, Env, SharedWindowSpec, Tx, WindowOptions, el};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { el() }
+
+    fn app() -> App<()> {
+        App::new(AppSpec::new("Main", (100.0, 100.0), || (), |_: &(), _: &mut Cx<()>| el()))
+    }
+
+    #[test]
+    fn hidden_secondary_window_is_unopened_until_its_handle_shows_it() {
+        let mut app = app();
+        let handle = app.shared_window(
+            SharedWindowSpec::new("panel", "Panel", (80.0, 60.0), view)
+                .options(WindowOptions { visible: false, ..Default::default() }),
+        );
+        let mut rt = app.headless_runtime((100.0, 100.0), Env::new(true, 1.0));
+
+        {
+            let host = rt.headless_host().expect("headless host");
+            assert_eq!(host.windows[0].life, crate::window::Life::Unopened);
+        }
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(!rt.request_close_window("panel"), "a window that never opened has nothing to close");
+
+        handle.open();
+        rt.frame(0.0);
+        assert_eq!(rt.shared_window_keys(), ["panel"]);
+        let host = rt.headless_host().unwrap();
+        assert_eq!(
+            host.windows[0].life,
+            crate::window::Life::Shown { sight: crate::window::Sight::Seen },
+        );
+    }
+
+    #[test]
+    fn keep_running_close_hides_its_life_instead_of_finishing() {
+        let mut app = app();
+        let handle = app.shared_window(
+            SharedWindowSpec::new("palette", "Palette", (80.0, 60.0), view).keep_running(),
+        );
+        let mut rt = app.headless_runtime((100.0, 100.0), Env::new(true, 1.0));
+        assert_eq!(rt.shared_window_keys(), ["palette"]);
+
+        assert!(rt.request_close_window("palette"));
+        assert!(rt.shared_window_keys().is_empty());
+        {
+            let host = rt.headless_host().unwrap();
+            assert!(matches!(host.windows[0].life, crate::window::Life::Hidden { .. }));
+        }
+        assert!(!rt.request_close_window("palette"), "hidden keep_running window does not close twice");
+
+        handle.open();
+        rt.frame(0.0);
+        assert_eq!(rt.shared_window_keys(), ["palette"]);
+        let host = rt.headless_host().unwrap();
+        assert!(host.windows[0].life.shown());
+    }
+
+    #[test]
+    fn hidden_non_keep_running_window_still_closes_and_runs_on_close() {
+        #[derive(Default)]
+        struct State { closes: u32 }
+        fn on_close(s: &mut State, _: &mut Tx) { s.closes += 1; }
+        let mut app = App::new(AppSpec::new("Main", (100.0, 100.0), || State::default(), |_: &State, _: &mut Cx<State>| el()));
+        let handle = app.shared_window(
+            SharedWindowSpec::new("doc", "Doc", (80.0, 60.0), |_: &State, _: &mut Cx<State>| el())
+                .on_close(on_close),
+        );
+        let mut rt = app.headless_runtime((100.0, 100.0), Env::new(true, 1.0));
+        assert_eq!(rt.shared_window_keys(), ["doc"]);
+
+        handle.hide();
+        rt.frame(0.0);
+        assert!(rt.shared_window_keys().is_empty());
+        assert_eq!(rt.state.closes, 0);
+
+        handle.close();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.closes, 1, "a hidden non-keep_running window still runs on_close");
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.with_window("doc", |_| ()).is_none());
     }
 }
 

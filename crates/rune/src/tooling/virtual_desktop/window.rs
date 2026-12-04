@@ -16,6 +16,7 @@ use crate::runtime::Runtime;
 use crate::time::Instant;
 use crate::tooling::{Args, Kind, Trace};
 use crate::window::Life;
+use super::{HostedApp, WindowChanges, WindowHost, WindowLife};
 use crate::{WindowHandle, WindowSpec};
 
 mod member;
@@ -24,13 +25,7 @@ mod member;
 const RADIUS: f32 = 10.0;
 
 /// What a window asked of the desktop while it drained its requests.
-#[derive(Default)]
-pub(crate) struct Changes {
-    /// Shown or ordered in front: it goes to the top.
-    pub(super) front: bool,
-    /// It takes the keyboard.
-    pub(super) keys: bool,
-}
+pub(crate) use super::WindowChanges as Changes;
 
 /// One window of a `--desktop` run, whatever its state type.
 pub(crate) trait Member {
@@ -100,52 +95,9 @@ pub(crate) trait Member {
 
 type DesktopRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
-pub(super) trait DesktopApp {
-    fn rt(&self) -> &RuntimeCore;
-    fn rt_mut(&mut self) -> &mut RuntimeCore;
-    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
-    fn run_on_close_request(&mut self) -> Option<crate::CloseResponse>;
-    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
-    fn run_on_close(&mut self);
-    fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool;
-    fn run_on_power(&mut self, event: crate::PowerEvent);
-    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests;
-    fn has_updates(&self) -> bool;
-    fn is_shared_stale(&self) -> bool;
-    fn has_pending_shared_windows(&self) -> bool;
-    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
-    fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
-    fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool;
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
-    #[cfg(test)]
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
-}
-
-impl dyn DesktopApp + '_ {
-    fn driver<R>(&mut self, f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
-        let mut f = Some(f);
-        let mut out = None;
-        self.with_driver(&mut |core, app| {
-            out = Some(f.take().unwrap()(core, app));
-        });
-        out.unwrap()
-    }
-
-    fn content_height(&mut self) -> f32 { self.driver(|rt, app| rt.content_height(app)) }
-    fn set_live_visible(&mut self, visible: bool) { self.driver(|rt, app| rt.set_live_visible(app, visible)); }
-    fn cancel_popups(&mut self) { self.driver(|rt, app| rt.cancel_popups(app)); }
-    fn cancel_file_dialogs(&mut self) { self.driver(|rt, app| rt.cancel_file_dialogs(app)); }
-    fn open_popup_headless(&mut self) { self.driver(|rt, app| rt.open_popup_headless(app)); }
-    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
-        self.driver(|rt, app| rt.resolve_popup(app, picked))
-    }
-    fn frame(&mut self, dt: f64) -> bool { self.driver(|rt, app| rt.frame(app, dt)) }
-    fn window_focus(&mut self, focused: bool) { self.driver(|rt, app| rt.window_focus(app, focused)); }
-    fn script_input(&mut self, kind: &Kind, at: (f32, f32)) {
-        self.driver(|rt, app| { crate::tooling::script_input(rt, app, kind, at); });
-    }
-}
+/// The `--desktop` run hosts the same non-generic app boundary as a headless run; this name
+/// keeps the desktop window reading as a desktop host.
+pub(super) use super::HostedApp as DesktopApp;
 
 pub(super) struct TypedDesktopApp<S: 'static> {
     pub(super) rt: HostRuntime<S>,
@@ -159,36 +111,13 @@ pub(super) struct TypedDesktopApp<S: 'static> {
     pub(super) on_power: Option<crate::power::OnPower<S>>,
 }
 
-impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
+impl<S: 'static> HostedApp for TypedDesktopApp<S> {
     fn rt(&self) -> &RuntimeCore { self.rt.core() }
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
-    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+    fn bridge(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         self.rt.with_driver(f);
     }
-    fn run_on_close_request(&mut self) -> Option<crate::CloseResponse> {
-        let f = self.on_close_request?;
-        let mut resp = crate::CloseResponse::Close;
-        self.rt.update(|s, tx| resp = f(s, tx));
-        Some(resp)
-    }
-    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
-        let hook = self.on_quit_request?;
-        let mut resp = crate::QuitResponse::Quit;
-        self.rt.update(|s, tx| resp = hook.call(s, reason, tx));
-        Some(resp)
-    }
-    fn run_on_close(&mut self) {
-        if let Some(f) = self.on_close { self.rt.update(f); }
-    }
-    fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool {
-        let Some(f) = self.on_reopen else { return false };
-        let mut handled = false;
-        self.rt.update(|s, tx| handled = f(s, has_visible_windows, tx));
-        handled
-    }
-    fn run_on_power(&mut self, event: crate::PowerEvent) {
-        if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
-    }
+
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
         let reqs = self.shared.drain(|f| {
             self.rt.update_if(f);
@@ -206,6 +135,7 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         let from_handle = self.shared.take_shared_windows();
         self.rt.take_pending_shared_windows(Arc::new(|| {}), self.shared_defaults.as_ref(), from_handle)
     }
+
     fn has_compositor(&self) -> bool { self.comp.is_some() }
     fn compositor_features(&self) -> wgpu::Features {
         self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
@@ -217,6 +147,32 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
     }
+
+    fn close_response(&mut self) -> crate::CloseResponse {
+        let Some(f) = self.on_close_request else { return crate::CloseResponse::Close };
+        let mut resp = crate::CloseResponse::Close;
+        self.rt.update(|s, tx| resp = f(s, tx));
+        resp
+    }
+    fn run_on_close(&mut self) {
+        if let Some(f) = self.on_close { self.rt.update(f); }
+    }
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
+        let mut resp = crate::QuitResponse::Quit;
+        self.rt.update(|s, tx| resp = hook.call(s, reason, tx));
+        Some(resp)
+    }
+    fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool {
+        let Some(f) = self.on_reopen else { return false };
+        let mut handled = false;
+        self.rt.update(|s, tx| handled = f(s, has_visible_windows, tx));
+        handled
+    }
+    fn run_on_power(&mut self, event: crate::PowerEvent) {
+        if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
+    }
+
     #[cfg(test)]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 }
@@ -270,7 +226,6 @@ pub(crate) struct Window {
     initial_gpu: Option<Arc<Gpu>>, on_ready: Option<crate::app::OnWindow>,
     renderer: Option<Renderer>,
     reports: FrameReports,
-    keep_running: bool,
     launcher: bool,
     /// A nonactivating panel, launcher or not: reopening never brings it back.
     panel: bool,
@@ -294,7 +249,7 @@ pub(crate) struct Window {
     physical: Option<(u32, u32)>,
     frame: [f32; 4],
     resize_from: (f32, f32),
-    life: Life,
+    life: WindowLife,
     placed: Option<Value>,
 }
 
@@ -387,7 +342,7 @@ impl Window {
         }
         let mut reports = FrameReports::new(on_frame_encoded, Some(&key));
         reports.set_refresh(Some(fps));
-        let limits = (options.min_size.or(min_size).unwrap_or((0.0, 0.0)), options.max_size);
+        let limits = crate::tooling::virtual_desktop::headless_size_limits(&options, min_size);
         let visible = options.visible && open;
         app.set_live_visible(visible);
         shared_core.set_visible(visible);
@@ -403,7 +358,6 @@ impl Window {
             initial_gpu, on_ready,
             renderer: None,
             reports,
-            keep_running,
             launcher: native.launcher,
             panel: native.nonactivating_panel,
             main,
@@ -424,7 +378,10 @@ impl Window {
             physical: options.physical_size,
             frame: [0.0, 0.0, size.0, size.1],
             resize_from: size,
-            life: if visible { Life::Shown { sight: crate::window::Sight::Seen } } else { Life::Unopened },
+            life: WindowLife::new(
+                if visible { Life::Shown { sight: crate::window::Sight::Seen } } else { Life::Unopened },
+                keep_running,
+            ),
             placed: None,
         }
     }
@@ -434,68 +391,19 @@ impl Window {
         self.app.as_any_mut().downcast_mut::<TypedDesktopApp<S>>().expect("desktop window state type").rt.as_owned_mut()
     }
 
-    fn publish(&mut self) {
-        let visible = self.life.shown();
-        self.app.set_live_visible(visible);
-        self.shared_core.set_visible(visible);
-    }
-
     fn request(&mut self, request: WindowRequest, changes: &mut Changes) {
-        match request {
-            WindowRequest::Open(_) | WindowRequest::Show if self.life.finished() => {}
-            WindowRequest::Open(_) => {
-                self.show();
-                changes.front = true;
-                changes.keys = true;
-            }
-            WindowRequest::Show => {
-                self.show();
-                changes.front = true;
-                // A launcher takes keys when it shows.
-                changes.keys |= self.launcher;
-            }
-            WindowRequest::Hide => self.hide(),
-            WindowRequest::Close => self.close(),
-        }
-    }
-
-    fn show(&mut self) {
-        if self.life.shown() || !self.life.show() { return; }
-        // A launcher reveals the frame it kept up to date while hidden; others land their motion.
-        if !self.launcher { self.app.rt_mut().settle_reveal(); }
-        self.publish();
-    }
-
-    fn hide(&mut self) {
-        if !self.life.shown() { return; }
-        self.life.hide(crate::platform::reopen::stamp);
-        self.app.rt_mut().keys_lost();
-        self.app.cancel_popups();
-        self.app.cancel_file_dialogs();
-        self.app.rt_mut().cancel_pointer();
-        self.publish();
+        self.life.request(request, &mut *self.app, &self.shared_core, changes, self.launcher);
     }
 
     /// As the native host handles a user-initiated close request: asks `App::on_close_request`
     /// before closing, and keeps the window open on `CloseResponse::Defer`.
     fn close_requested(&mut self) {
-        if !self.life.closes(self.keep_running, true) { return; }
-        match self.app.run_on_close_request() {
-            None | Some(crate::CloseResponse::Close) => self.close(),
-            Some(crate::CloseResponse::Defer) => {}
-        }
+        self.life.close_requested(&mut *self.app, &self.shared_core);
     }
 
     /// As the native host closes (`Life::closes`): a headless window always exists.
     fn close(&mut self) {
-        if !self.life.closes(self.keep_running, true) { return; }
-        self.app.run_on_close();
-        self.hide();
-        if !self.keep_running {
-            self.app.cancel_popups();
-            self.app.cancel_file_dialogs();
-            self.life.finish();
-        }
+        self.life.close(&mut *self.app, &self.shared_core);
     }
 
     fn place(&mut self, desktop: &VirtualDesktop, request: &crate::windows::PlaceRequest, t: f64) {
@@ -579,5 +487,55 @@ impl Window {
         let scale = rt.window_scale();
         rt.set_viewport((frame[2], frame[3]), scale);
         rt.set_window_origin((frame[0], frame[1]));
+    }
+}
+
+impl WindowHost for Window {
+    fn app(&mut self) -> &mut dyn HostedApp { &mut *self.app }
+    fn shown(&self) -> bool { self.life.shown() }
+
+    fn request_window(&mut self, request: WindowRequest, changes: &mut WindowChanges) {
+        self.request(request, changes);
+    }
+
+    fn set_origin(&mut self, at: (f32, f32)) { self.move_to(at); }
+
+    fn place_request(&mut self, desktop: &VirtualDesktop, request: &crate::windows::PlaceRequest, t: f64) {
+        self.place(desktop, request, t);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_on_top(&mut self, on: bool) { self.on_top = on; }
+
+    fn set_resize_anchor(&mut self, anchor: crate::ResizeAnchor) {
+        self.resize_anchor = anchor;
+        self.app.rt_mut().host.set_resize_anchor(anchor);
+    }
+
+    fn set_limits(&mut self, limits: crate::window::spec::WindowSizeLimits) {
+        self.limits = limits.as_tuple();
+    }
+
+    fn set_aspect_ratio(&mut self, ratio: Option<(f32, f32)>) { self.aspect_ratio = ratio; }
+
+    fn set_keep_awake(&mut self, on: bool) {
+        if let Some(h) = &self.handle { h.set_keep_awake_state(on); }
+        self.app.rt_mut().set_keep_awake(on);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
+        self.app.rt_mut().host.set_color_scheme(scheme);
+    }
+
+    fn minimize_step(&mut self) {
+        self.app.rt_mut().minimize_step(crate::window::MinimizeEvent::Lost);
+    }
+
+    fn close(&mut self) { Window::close(self); }
+    fn close_requested(&mut self) { Window::close_requested(self); }
+
+    fn take_queued(&mut self) -> Vec<crate::window::WakeEvent> {
+        self.handle.as_ref().map(WindowHandle::take_headless).unwrap_or_default()
     }
 }

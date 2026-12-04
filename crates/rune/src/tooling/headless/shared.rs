@@ -6,12 +6,12 @@ use std::sync::Arc;
 use crate::app::Shared;
 use crate::runtime::{Env, HostRuntime, SharedState, shared_runtime_for_spec};
 use crate::tooling::Args;
-use crate::window::{Life, Sight};
+use crate::tooling::virtual_desktop::resolved_size;
 use crate::{SharedWindowSpec, WindowHandle};
 
 use super::HeadlessWake;
 use super::app::{HeadlessApp, TypedHeadlessApp};
-use super::windows::HostedWindow;
+use super::windows::{HostedWindow, HostedWindowParts};
 
 impl HostedWindow {
     #[allow(clippy::too_many_arguments)]
@@ -25,16 +25,7 @@ impl HostedWindow {
         dark: bool,
         wake: HeadlessWake,
     ) -> Self {
-        let size = if selected {
-            args.size
-                .or_else(|| spec.options.physical_size.map(|(w, h)| (w as f32 / scale, h as f32 / scale)))
-                .unwrap_or(spec.size)
-        } else {
-            spec.options
-                .physical_size
-                .map(|(w, h)| (w as f32 / scale, h as f32 / scale))
-                .unwrap_or(spec.size)
-        };
+        let size = resolved_size(args.size, spec.options.physical_size, scale, spec.size, selected);
         let transparent = spec.options.transparent;
         let on_top = spec.options.always_on_top;
         let defaults = shared_state.defaults();
@@ -71,12 +62,11 @@ impl HostedWindow {
         };
         let shared_core = shared.core.clone();
         let shortcuts_core = shared.shortcuts.core.clone();
-        let limits = (spec.options.min_size.or(spec.min_size).unwrap_or((0.0, 0.0)), spec.options.max_size);
         let on_ready = spec
             .on_ready
             .filter(|_| args.realtime)
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
-        let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
+        let typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt: HostRuntime::Shared(shared_rt),
             shared,
             shared_waker: wake.waker(),
@@ -92,26 +82,12 @@ impl HostedWindow {
             on_open_files: None,
             settle_ready: None,
         });
-        typed.rt_mut().headless_chrome(spec.chrome, spec.titlebar, spec.options.borderless);
-        typed.rt_mut().transparent = transparent;
-        typed.rt_mut().host.set_fit_height(spec.fit_content_height);
-        typed.rt_mut().host.set_resize_anchor(spec.resize_anchor);
-        if let Some(bars) = args.scroll_bars {
-            typed.rt_mut().set_system_scroll_bars(bars);
-        }
-        if spec.fit_content_height {
-            let height = crate::window::frame::clamp_size((size.0, typed.content_height()), limits.0, limits.1).1;
-            typed.rt_mut().set_viewport((size.0, height), scale);
-        }
-        if args.tree.is_some() {
-            typed.rt_mut().commit.enable_key_warnings();
-        }
+
         let visible = spec.options.visible;
-        typed.set_live_visible(visible);
-        shared_core.set_visible(visible);
-        let resize_from = typed.rt().window_viewport();
-        let life = if visible { Life::Shown { sight: Sight::Seen } } else { Life::Unopened };
-        HostedWindow {
+        let borderless = spec.options.borderless;
+        let keep_running = spec.keep_running;
+        let spec_min = spec.min_size;
+        HostedWindow::finish(HostedWindowParts {
             key: spec.key,
             app: typed,
             handle: Some(handle),
@@ -119,26 +95,26 @@ impl HostedWindow {
             shortcuts_core,
             shortcuts,
             menus,
+            chrome: spec.chrome,
+            titlebar: spec.titlebar,
+            borderless,
             transparent,
+            fit_height: spec.fit_content_height,
+            color_scheme: spec.color_scheme,
             resize_anchor: spec.resize_anchor,
+            scroll_bars: args.scroll_bars,
+            key_warnings: args.tree.is_some(),
             app_options: spec.options,
-            keep_running: spec.keep_running,
             on_top,
             initial_gpu: None,
             on_ready,
             on_frame_encoded,
             observability,
-            life,
+            keep_running,
             size,
-            limits,
-            frame_anim: None,
-            idle: true,
-            early_place: None,
-            placed: None,
-            resize_from,
-            opened_on_frame: None,
-            last_down: (0.0, 0.0),
-            drag_target: None,
-        }
+            spec_min,
+            visible,
+            scale,
+        })
     }
 }

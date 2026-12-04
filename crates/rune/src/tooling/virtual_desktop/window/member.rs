@@ -7,19 +7,17 @@ use serde_json::Value;
 use crate::app::WindowRequest;
 use crate::desktop::Slot;
 use crate::desktop::displays::VirtualDesktop;
-use crate::el::Shell;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
-    self, Acquire, FrameHost, Gate, RenderPrep, StepInfo, draw_ui, prepare_gpu_resources,
+    self, Acquire, FrameHost, Gate, RenderPrep, StepInfo, prepare_gpu_resources,
 };
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::tooling::{FrameTiming, Kind, Trace};
-use crate::window::WakeEvent;
 use crate::WindowHandle;
 
-use super::{Changes, DesktopRenderArgs, Member, Window};
+use super::{Changes, Member, Window};
 
 impl Member for Window {
     fn key(&self) -> &str { &self.key }
@@ -67,64 +65,11 @@ impl Member for Window {
     }
 
     fn drain(&mut self, desktop: &VirtualDesktop, t: f64) -> Changes {
-        let mut changes = Changes::default();
         self.shortcuts.drain();
         self.menus.drain();
         let _receiving = self.shortcuts.receiving();
         let requests = self.app.drain_updates(&mut self.menus);
-        if let Some(p) = requests.position { self.move_to(desktop.to_points(p)); }
-        if let Some((x, y)) = requests.logical_position { self.move_to((x as f32, y as f32)); }
-        if let Some(place) = &requests.place { self.place(desktop, place, t); }
-        if let Some(request) = requests.window { self.request(request, &mut changes); }
-        if requests.activation == Some(crate::app::Activation::Focus) && self.life.shown() { changes.front = true; changes.keys = true; }
-        // `quit` ends a native app; a recording runs to the end of its timeline.
-        let queued = self.handle.as_ref().map(WindowHandle::take_headless).unwrap_or_default();
-        for event in queued {
-            match event {
-                WakeEvent::Window(_, request) => self.request(request, &mut changes),
-                WakeEvent::Place(_, place) => self.place(desktop, &place, t),
-                WakeEvent::Position(_, p) => self.move_to(desktop.to_points(p)),
-                WakeEvent::LogicalPosition(_, (x, y)) => self.move_to((x as f32, y as f32)),
-                WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
-                #[cfg(not(target_arch = "wasm32"))]
-                WakeEvent::Level(_, on) => self.on_top = on,
-                #[cfg(not(target_arch = "wasm32"))]
-                WakeEvent::ColorScheme(_, scheme) => self.app.rt_mut().host.set_color_scheme(scheme),
-                WakeEvent::ResizeAnchor(_, anchor) => { self.resize_anchor = anchor; self.app.rt_mut().host.set_resize_anchor(anchor); }
-                WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
-                WakeEvent::AspectRatio(_, ratio) => self.aspect_ratio = ratio,
-                WakeEvent::KeepAwake(_, on) => {
-                    if let Some(h) = &self.handle { h.set_keep_awake_state(on); }
-                    self.app.rt_mut().set_keep_awake(on);
-                }
-
-                WakeEvent::Frame(_, mut request) => {
-                    let rt = self.app.rt_mut();
-                    request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
-                    rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
-                }
-                _ => {}
-            }
-        }
-        for _ in 0..8 {
-            // A headless desktop draws no Dock to minimize into (`Activation::Minimize` too).
-            self.app.rt_mut().minimize_step(crate::window::MinimizeEvent::Lost);
-            let user_close = self.app.rt_mut().take_user_close_request();
-            match self.app.rt_mut().shell_request.take() {
-                Some(Shell::Close) => self.close(),
-                Some(Shell::Quit | Shell::Relaunch) => {}
-                None if user_close => self.close_requested(),
-                None => {}
-            }
-            if self.life.shown() {
-                self.app.open_popup_headless();
-            } else {
-                self.app.cancel_popups();
-                self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
-            }
-            if self.app.rt().shell_request.is_none() && !self.app.rt().has_user_close_request() { break; }
-        }
-        changes
+        crate::tooling::virtual_desktop::drain_window_requests(self, requests, desktop, t, false)
     }
 
     fn pending(&self) -> bool {
@@ -340,43 +285,30 @@ impl FrameHost for DesktopFrame<'_> {
 
     #[inline]
     fn render(&mut self, (encoder, capture): &mut (wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>), info: &StepInfo) -> bool {
-        let srgb = self.window.app.rt().srgb_blend();
         let format = self.target_format();
-        let view = if srgb { &self.slot.srgb_blend_view } else { &self.slot.view };
+        let view = if self.window.app.rt().srgb_blend() { &self.slot.srgb_blend_view } else { &self.slot.view };
+        let scale = self.window.app.rt().env.scale;
         let renderer = self.window.renderer.as_mut().expect("renderer ensured by pre-reblend");
-        let animating = if self.window.app.has_compositor() {
-            self.window.app.render_compositor(DesktopRenderArgs {
-                device: &self.gpu.device,
-                queue: &self.gpu.queue,
-                encoder,
-                target: view,
-                format,
-                size: self.px,
-                dt: info.dt,
-                update_ms: info.update_ms,
-                ui: renderer,
-            })
-        } else {
-            let rt = self.window.app.rt_mut();
-            let clear = rt.clear_color();
-            draw_ui(renderer, self.gpu, encoder, view, rt, self.px, clear);
-            false
-        };
-        let captures = self.window.app.rt_mut().take_frame_captures();
-        if !captures.is_empty() {
-            let scale = self.window.app.rt().env.scale;
-            *capture = crate::frame::capture::encode_gpu_captures(
-                &self.gpu.device,
-                encoder,
-                self.slot.texture(),
-                true,
-                format,
-                self.px,
-                scale,
-                captures,
-                &mut |id, res| self.window.app.rt_mut().answer_frame_capture(id, res),
-            );
-        }
+        let animating = crate::tooling::virtual_desktop::draw_frame_ui(
+            &mut *self.window.app,
+            renderer,
+            self.gpu,
+            encoder,
+            view,
+            format,
+            self.px,
+            info.dt,
+            info.update_ms,
+        );
+        *capture = crate::tooling::virtual_desktop::answer_captures(
+            &mut *self.window.app,
+            &self.gpu.device,
+            encoder,
+            self.slot.texture(),
+            format,
+            self.px,
+            scale,
+        );
         animating
     }
 

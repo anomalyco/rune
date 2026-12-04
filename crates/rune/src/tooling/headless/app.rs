@@ -3,75 +3,19 @@
 
 use std::sync::Arc;
 
-use crate::app::Shared;
+use crate::app::{Shared, WindowRequests};
 use crate::compose::Compositor;
 use crate::el::Tx;
-use crate::runtime::{AppDriver, HostRuntime, RuntimeCore, SharedWindowDefaults, Waker};
-use crate::tooling::{Kind, script_input};
+use crate::runtime::{
+    AppDriver, HostRuntime, RuntimeCore, SharedWindowDefaults, Waker,
+};
+
+/// The headless run hosts the same non-generic app boundary as `--desktop`; this name keeps
+/// the frame loop and window pool reading as headless hosts.
+pub(super) use crate::tooling::virtual_desktop::HostedApp as HeadlessApp;
+use crate::tooling::virtual_desktop::HostedApp;
 
 pub(super) type HeadlessRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
-
-pub(super) trait HeadlessApp {
-    fn rt(&self) -> &RuntimeCore;
-    fn rt_mut(&mut self) -> &mut RuntimeCore;
-    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
-    fn run_reopen(&mut self);
-    fn run_power(&mut self, event: crate::PowerEvent);
-    fn run_close_request(&mut self) -> crate::CloseResponse;
-    fn run_on_close(&mut self);
-    fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse;
-    fn run_open_url(&mut self, url: &str);
-    fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
-    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
-    fn has_updates(&self) -> bool;
-    fn has_pending_shared_windows(&self) -> bool;
-    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
-    fn settle_ready_timeout(&self) -> Option<std::time::Duration>;
-    fn is_settle_ready(&mut self) -> bool;
-    fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
-    fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool;
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
-    fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
-    fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
-    fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
-}
-
-impl dyn HeadlessApp + '_ {
-    fn driver<R>(&mut self, f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
-        let mut f = Some(f);
-        let mut out = None;
-        self.with_driver(&mut |core, app| {
-            out = Some(f.take().unwrap()(core, app));
-        });
-        out.unwrap()
-    }
-
-    pub(super) fn content_height(&mut self) -> f32 { self.driver(|rt, app| rt.content_height(app)) }
-    pub(super) fn frame(&mut self, dt: f64) -> bool { self.driver(|rt, app| rt.frame(app, dt)) }
-    pub(super) fn settle_layout_passes(&mut self, max_passes: usize) -> (usize, Option<bool>) {
-        self.driver(|rt, app| rt.settle_layout_passes(app, max_passes))
-    }
-    pub(super) fn open_popup_headless(&mut self) { self.driver(|rt, app| rt.open_popup_headless(app)); }
-    pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
-        self.driver(|rt, app| rt.resolve_popup(app, picked))
-    }
-    pub(super) fn script_input(&mut self, kind: &Kind, at: (f32, f32)) {
-        self.driver(|rt, app| { script_input(rt, app, kind, at); });
-    }
-    pub(super) fn set_live_visible(&mut self, visible: bool) {
-        self.driver(|rt, app| rt.set_live_visible(app, visible));
-    }
-    pub(super) fn window_focus(&mut self, focused: bool) {
-        self.driver(|rt, app| { rt.window_focus(app, focused); });
-    }
-    pub(super) fn cancel_popups(&mut self) {
-        self.driver(|rt, app| rt.cancel_popups(app));
-    }
-    pub(super) fn cancel_file_dialogs(&mut self) {
-        self.driver(|rt, app| rt.cancel_file_dialogs(app));
-    }
-}
 
 pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) rt: HostRuntime<S>,
@@ -91,36 +35,27 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) settle_ready: Option<(std::time::Duration, Box<dyn FnMut(&S) -> bool>)>,
 }
 
-impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
+impl<S: 'static> HostedApp for TypedHeadlessApp<S> {
     fn rt(&self) -> &RuntimeCore { self.rt.core() }
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
-    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+    fn bridge(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         self.rt.with_driver(f);
     }
-    fn run_reopen(&mut self) {
-        if let Some(f) = self.on_reopen { self.rt.update(|s, tx| { f(s, true, tx); }); }
-    }
-    fn run_power(&mut self, event: crate::PowerEvent) {
-        if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
-    }
-    fn run_close_request(&mut self) -> crate::CloseResponse {
-        let decision = match self.on_close_request {
+
+    fn close_response(&mut self) -> crate::CloseResponse {
+        match self.on_close_request {
             Some(f) => {
                 let mut resp = crate::CloseResponse::Close;
                 self.rt.update(|s, tx| { resp = f(s, tx); });
                 resp
             }
             None => crate::CloseResponse::Close,
-        };
-        if decision == crate::CloseResponse::Close && let Some(f) = self.on_close {
-            self.rt.update(f);
         }
-        decision
     }
     fn run_on_close(&mut self) {
         if let Some(f) = self.on_close { self.rt.update(f); }
     }
-    fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse {
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
         let decision = crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
             match self.on_quit_request {
                 Some(hook) => {
@@ -131,12 +66,23 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
                 None => crate::QuitResponse::Quit,
             }
         });
-        if decision == crate::QuitResponse::Quit && let Some(f) = self.on_quit {
+        Some(decision)
+    }
+    fn run_on_quit(&mut self, reason: crate::QuitReason) {
+        if let Some(f) = self.on_quit {
             crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
                 self.rt.update(f);
             });
         }
-        decision
+    }
+    fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool {
+        let Some(f) = self.on_reopen else { return false };
+        let mut handled = false;
+        self.rt.update(|s, tx| handled = f(s, has_visible_windows, tx));
+        handled
+    }
+    fn run_on_power(&mut self, event: crate::PowerEvent) {
+        if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
     }
     fn run_open_url(&mut self, url: &str) {
         if let Some(f) = self.on_open_url { self.rt.update(|s, tx| f(s, url, tx)); }
@@ -145,14 +91,19 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         if paths.is_empty() { return; }
         if let Some(f) = self.on_open_files { self.rt.update(|s, tx| f(s, paths, tx)); }
     }
-    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) {
+
+    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
+        // A headless window takes its window requests from `SharedCore` after its updates; this
+        // returns an empty batch so the drain helper reads them from the same place.
         for f in self.shared.take_updates() {
             self.rt.update_if(f);
             menus.drain();
         }
         self.rt.sync_shared_revision();
+        WindowRequests::default()
     }
     fn has_updates(&self) -> bool { self.shared.has_updates() || self.rt.is_shared_stale() }
+    fn is_shared_stale(&self) -> bool { self.rt.is_shared_stale() }
     fn has_pending_shared_windows(&self) -> bool {
         !self.rt.core().host.pending_shared_windows.is_empty() || self.shared.has_shared_windows()
     }
@@ -161,15 +112,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         let waker = self.shared_waker.clone();
         self.rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle)
     }
-    fn settle_ready_timeout(&self) -> Option<std::time::Duration> {
-        self.settle_ready.as_ref().map(|(timeout, _)| *timeout)
-    }
-    fn is_settle_ready(&mut self) -> bool {
-        match self.settle_ready.as_mut() {
-            Some((_, pred)) => self.rt.with_scoped_state_ref(|s| pred(s)),
-            None => true,
-        }
-    }
+
     fn has_compositor(&self) -> bool { self.comp.is_some() }
     fn compositor_features(&self) -> wgpu::Features {
         self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
@@ -181,6 +124,16 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
     }
+
+    fn settle_ready_timeout(&self) -> Option<std::time::Duration> {
+        self.settle_ready.as_ref().map(|(timeout, _)| *timeout)
+    }
+    fn is_settle_ready(&mut self) -> bool {
+        match self.settle_ready.as_mut() {
+            Some((_, pred)) => self.rt.with_scoped_state_ref(|s| pred(s)),
+            None => true,
+        }
+    }
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
         self.rt.with_runtime_mut(|rt| crate::motion_gate::Sampler::new(rt, hz))
     }
@@ -190,6 +143,9 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
         self.rt.with_runtime_mut(|rt| gate.frame(rt, awake));
     }
+
+    #[cfg(test)]
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 }
 
 #[cfg(test)]

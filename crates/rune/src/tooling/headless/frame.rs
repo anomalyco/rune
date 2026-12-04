@@ -11,7 +11,7 @@ use crate::app::SharedCore;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
     Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
-    draw_ui, prepare_gpu_resources,
+    prepare_gpu_resources,
 };
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::RuntimeCore;
@@ -20,7 +20,7 @@ use crate::tooling::{
     Args, Chrome, FrameTiming, Shot, Trace, crop, loop_check, tree_json_core,
 };
 
-use super::app::{HeadlessApp, HeadlessRenderArgs};
+use super::app::HeadlessApp;
 use super::report_traffic_light_overlaps;
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
@@ -360,24 +360,17 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         let _encode = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Encode);
         let s = &mut *self.state;
         let view = s.alpha.as_ref().map_or(&s.target.view, |a| &a.view);
-        let comp_animating = if s.has_comp {
-            self.app.render_compositor(HeadlessRenderArgs {
-                device: &s.gpu.device,
-                queue: &s.gpu.queue,
-                encoder: &mut prepared.encoder,
-                target: view,
-                format: s.target_format,
-                size: (s.wp, s.hp),
-                dt: info.dt,
-                update_ms: info.update_ms,
-                ui: &mut s.renderer,
-            })
-        } else {
-            let rt = self.app.rt_mut();
-            let clear = rt.clear_color();
-            draw_ui(&mut s.renderer, s.gpu, &mut prepared.encoder, view, rt, (s.wp, s.hp), clear);
-            false
-        };
+        let comp_animating = crate::tooling::virtual_desktop::draw_frame_ui(
+            &mut *self.app,
+            &mut s.renderer,
+            s.gpu,
+            &mut prepared.encoder,
+            view,
+            s.target_format,
+            (s.wp, s.hp),
+            info.dt,
+            info.update_ms,
+        );
         if let Some((ov, ui)) = s.overlay.as_mut() {
             let rt = self.app.rt();
             let ort = ov.frame(self.real_t, info.dt, rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), s.dark));
@@ -388,21 +381,16 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 ui.draw_over(&mut prepared.encoder, view);
             }
         }
-        let captures = self.app.rt_mut().take_frame_captures();
-        if !captures.is_empty() {
-            let src_texture = s.alpha.as_ref().map_or(s.target.texture(), |a| a.texture());
-            prepared.capture = crate::frame::capture::encode_gpu_captures(
-                &s.gpu.device,
-                &mut prepared.encoder,
-                src_texture,
-                true,
-                s.target_format,
-                (s.wp, s.hp),
-                s.scale,
-                captures,
-                &mut |id, res| self.app.rt_mut().answer_frame_capture(id, res),
-            );
-        }
+        let src_texture = s.alpha.as_ref().map_or(s.target.texture(), |a| a.texture());
+        prepared.capture = crate::tooling::virtual_desktop::answer_captures(
+            &mut *self.app,
+            &s.gpu.device,
+            &mut prepared.encoder,
+            src_texture,
+            s.target_format,
+            (s.wp, s.hp),
+            s.scale,
+        );
         if let Some(alpha) = &s.alpha {
             alpha.draw(&mut prepared.encoder, &s.target.view);
         }

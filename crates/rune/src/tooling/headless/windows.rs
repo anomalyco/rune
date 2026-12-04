@@ -6,8 +6,11 @@ use serde_json::{Value, json};
 
 use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;
-use crate::el::Shell;
 use crate::runtime::Env;
+use crate::tooling::virtual_desktop::{
+    HostedApp, WindowChanges, WindowHost, WindowLife, drain_window_requests,
+    headless_size_limits, resolved_size,
+};
 use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
 use crate::{WindowHandle, WindowSpec};
@@ -41,14 +44,6 @@ impl Drop for OpenedGuard {
     }
 }
 
-/// What one window asked of the pool while draining its requests.
-#[derive(Default)]
-pub(super) struct WindowChanges {
-    pub(super) front: bool,
-    pub(super) keys: bool,
-    pub(super) place: Option<crate::windows::PlaceRequest>,
-}
-
 /// One hosted window inside a non-`--desktop` headless run, whether initial (`"main"`, a
 /// `run_windows` factory window, an `App::window` child) or opened dynamically via
 /// `rune::open_window`.
@@ -63,13 +58,12 @@ pub(crate) struct HostedWindow {
     pub(super) transparent: bool,
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) app_options: crate::WindowOptions,
-    pub(super) keep_running: bool,
     pub(super) on_top: bool,
     pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) observability: crate::frame::stage::HostObservability,
-    pub(super) life: Life,
+    pub(super) life: WindowLife,
     pub(super) size: (f32, f32),
     pub(super) limits: ((f32, f32), Option<(f32, f32)>),
     pub(super) frame_anim: Option<crate::window::frame::FrameAnim>,
@@ -80,6 +74,39 @@ pub(crate) struct HostedWindow {
     pub(super) opened_on_frame: Option<usize>,
     pub(super) last_down: (f32, f32),
     pub(super) drag_target: Option<(f32, f32)>,
+}
+
+/// Everything a headless host has ready when it builds a [`HostedWindow`]: the typed app, its
+/// shared and shortcut state, and the window options both constructors resolve before the same
+/// finish step.
+pub(super) struct HostedWindowParts {
+    pub(super) key: String,
+    pub(super) app: Box<dyn HeadlessApp>,
+    pub(super) handle: Option<WindowHandle>,
+    pub(super) shared_core: Arc<SharedCore>,
+    pub(super) shortcuts_core: Arc<crate::shortcuts::HubCore>,
+    pub(super) shortcuts: crate::shortcuts::Guard,
+    pub(super) menus: crate::native_menu::MenuGuard,
+    pub(super) chrome: crate::Chrome,
+    pub(super) titlebar: Option<crate::Titlebar>,
+    pub(super) borderless: bool,
+    pub(super) transparent: bool,
+    pub(super) fit_height: bool,
+    pub(super) color_scheme: crate::ColorScheme,
+    pub(super) resize_anchor: crate::ResizeAnchor,
+    pub(super) scroll_bars: Option<crate::platform::scroll_bars::ScrollBars>,
+    pub(super) key_warnings: bool,
+    pub(super) app_options: crate::WindowOptions,
+    pub(super) on_top: bool,
+    pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
+    pub(super) on_ready: Option<crate::app::OnWindow>,
+    pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    pub(super) observability: crate::frame::stage::HostObservability,
+    pub(super) keep_running: bool,
+    pub(super) size: (f32, f32),
+    pub(super) spec_min: Option<(f32, f32)>,
+    pub(super) visible: bool,
+    pub(super) scale: f32,
 }
 
 fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Args {
@@ -96,6 +123,71 @@ fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Ar
 }
 
 impl HostedWindow {
+    /// The shared tail of every headless window: applies the app's chrome, limits, fit and
+    /// visibility, records its [`WindowLife`], and builds the [`HostedWindow`].
+    pub(super) fn finish(parts: HostedWindowParts) -> Self {
+        let HostedWindowParts {
+            key, mut app, handle, shared_core, shortcuts_core, shortcuts, menus, chrome, titlebar,
+            borderless, transparent, fit_height, color_scheme, resize_anchor, scroll_bars,
+            key_warnings, app_options, on_top, initial_gpu, on_ready, on_frame_encoded,
+            observability, keep_running, size, spec_min, visible, scale,
+        } = parts;
+        {
+            let rt = app.rt_mut();
+            rt.headless_chrome(chrome, titlebar, borderless);
+            rt.transparent = transparent;
+            rt.host.set_fit_height(fit_height);
+            rt.host.set_color_scheme(color_scheme);
+            rt.host.set_resize_anchor(resize_anchor);
+            if let Some(bars) = scroll_bars { rt.set_system_scroll_bars(bars); }
+        }
+        let limits = headless_size_limits(&app_options, spec_min);
+        if fit_height {
+            let height = crate::window::frame::clamp_size((size.0, app.content_height()), limits.0, limits.1).1;
+            app.rt_mut().set_viewport((size.0, height), scale);
+        }
+        if key_warnings {
+            app.rt_mut().commit.enable_key_warnings();
+        }
+        let has_comp = app.has_compositor();
+        app.rt_mut().track_marks = has_comp;
+        app.set_live_visible(visible);
+        shared_core.set_visible(visible);
+        let resize_from = app.rt().window_viewport();
+        let life = WindowLife::new(
+            if visible { Life::Shown { sight: Sight::Seen } } else { Life::Unopened },
+            keep_running,
+        );
+        Self {
+            key,
+            app,
+            handle,
+            shared_core,
+            shortcuts_core,
+            shortcuts,
+            menus,
+            transparent,
+            resize_anchor,
+            app_options,
+            on_top,
+            initial_gpu,
+            on_ready,
+            on_frame_encoded,
+            observability,
+            life,
+            size,
+            limits,
+            frame_anim: None,
+            idle: true,
+            early_place: None,
+            placed: None,
+            resize_from,
+            opened_on_frame: None,
+            last_down: (0.0, 0.0),
+            drag_target: None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn from_spec<S: 'static>(
@@ -139,11 +231,7 @@ impl HostedWindow {
         wake: HeadlessWake,
     ) -> Self {
         let own = app.resolve_args(inherited_headless_args(args, selected, apply_scene));
-        let size = if selected {
-            own.size.or_else(|| options.physical_size.map(|(w, h)| (w as f32 / scale, h as f32 / scale))).unwrap_or(app.spec.size)
-        } else {
-            options.physical_size.map(|(w, h)| (w as f32 / scale, h as f32 / scale)).unwrap_or(app.spec.size)
-        };
+        let size = resolved_size(own.size, options.physical_size, scale, app.spec.size, selected);
         let transparent = options.transparent;
         let on_top = options.always_on_top;
         app.window_options = options.clone();
@@ -189,34 +277,15 @@ impl HostedWindow {
             ),
             None => crate::runtime::HostRuntime::Owned(rt),
         };
-        let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
+        let typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt, shared, shared_waker: wake.waker(), shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit,
             on_reopen, on_power, on_open_url, on_open_files, settle_ready,
         });
-        typed.rt_mut().headless_chrome(chrome, titlebar, options.borderless);
-        typed.rt_mut().transparent = transparent;
-        typed.rt_mut().host.set_fit_height(fit_height);
-        typed.rt_mut().host.set_color_scheme(color_scheme);
-        typed.rt_mut().host.set_resize_anchor(resize_anchor);
-        if let Some(bars) = own.scroll_bars.or(args.scroll_bars) {
-            typed.rt_mut().set_system_scroll_bars(bars);
-        }
-        let limits = (options.min_size.or(min_size).unwrap_or((0.0, 0.0)), options.max_size);
-        if fit_height {
-            let height = crate::window::frame::clamp_size((size.0, typed.content_height()), limits.0, limits.1).1;
-            typed.rt_mut().set_viewport((size.0, height), scale);
-        }
-        if args.tree.is_some() {
-            typed.rt_mut().commit.enable_key_warnings();
-        }
-        let has_comp = typed.has_compositor();
-        typed.rt_mut().track_marks = has_comp;
+        let borderless = options.borderless;
         let visible = options.visible && open;
-        typed.set_live_visible(visible);
-        shared_core.set_visible(visible);
-        let resize_from = typed.rt().window_viewport();
-        let life = if visible { Life::Shown { sight: Sight::Seen } } else { Life::Unopened };
-        HostedWindow {
+        let scroll_bars = own.scroll_bars.or(args.scroll_bars);
+        let key_warnings = args.tree.is_some();
+        HostedWindow::finish(HostedWindowParts {
             key,
             app: typed,
             handle,
@@ -224,27 +293,27 @@ impl HostedWindow {
             shortcuts_core,
             shortcuts,
             menus,
+            chrome,
+            titlebar,
+            borderless,
             transparent,
+            fit_height,
+            color_scheme,
             resize_anchor,
+            scroll_bars,
+            key_warnings,
             app_options: options,
-            keep_running,
             on_top,
             initial_gpu,
             on_ready,
             on_frame_encoded,
             observability,
-            life,
+            keep_running,
             size,
-            limits,
-            frame_anim: None,
-            idle: true,
-            early_place: None,
-            placed: None,
-            resize_from,
-            opened_on_frame: None,
-            last_down: (0.0, 0.0),
-            drag_target: None,
-        }
+            spec_min: min_size,
+            visible,
+            scale,
+        })
     }
 
     pub(super) fn start_on_desktop(&mut self, desktop: &VirtualDesktop) {
@@ -256,65 +325,16 @@ impl HostedWindow {
     pub(super) fn finished(&self) -> bool { self.life.finished() }
     pub(super) fn can_key(&self) -> bool { self.life.shown() && !self.app_options.click_through }
 
-    fn publish_visible(&mut self) {
-        let visible = self.life.shown();
-        self.app.set_live_visible(visible);
-        self.shared_core.set_visible(visible);
-    }
-
-    fn show(&mut self) {
-        if self.life.shown() || !self.life.show() { return; }
-        self.app.rt_mut().settle_reveal();
-        self.publish_visible();
-    }
-
-    fn hide(&mut self) {
-        if !self.life.shown() { return; }
-        self.life.hide(crate::platform::reopen::stamp);
-        self.app.rt_mut().keys_lost();
-        self.app.cancel_popups();
-        self.app.cancel_file_dialogs();
-        self.app.rt_mut().cancel_pointer();
-        self.publish_visible();
-    }
-
     pub(super) fn close_requested(&mut self) {
-        if !self.life.closes(self.keep_running, true) { return; }
-        if self.app.run_close_request() == crate::CloseResponse::Close {
-            self.finish_close(false);
-        }
+        self.life.close_requested(&mut *self.app, &self.shared_core);
     }
 
     pub(super) fn close(&mut self) {
-        if !self.life.closes(self.keep_running, true) { return; }
-        self.finish_close(true);
-    }
-
-    fn finish_close(&mut self, run_hook: bool) {
-        if run_hook { self.app.run_on_close(); }
-        self.hide();
-        if !self.keep_running {
-            self.app.cancel_popups();
-            self.app.cancel_file_dialogs();
-            self.life.finish();
-        }
+        self.life.close(&mut *self.app, &self.shared_core);
     }
 
     fn request(&mut self, request: WindowRequest, changes: &mut WindowChanges) {
-        match request {
-            WindowRequest::Open(_) | WindowRequest::Show if self.life.finished() => {}
-            WindowRequest::Open(_) => {
-                self.show();
-                changes.front = true;
-                changes.keys = true;
-            }
-            WindowRequest::Show => {
-                self.show();
-                changes.front = true;
-            }
-            WindowRequest::Hide => self.hide(),
-            WindowRequest::Close => self.close(),
-        }
+        self.life.request(request, &mut *self.app, &self.shared_core, changes, false);
     }
 
     fn apply_place(&mut self, desktop: &VirtualDesktop, request: &crate::windows::PlaceRequest, t: f64) {
@@ -326,90 +346,12 @@ impl HostedWindow {
     }
 
     pub(super) fn drain_requests(&mut self, desktop: &VirtualDesktop, t: f64, is_capture: bool) -> WindowChanges {
-        let mut changes = WindowChanges::default();
         self.shortcuts.drain();
         let requests = self.shared_core.take_window();
         self.menus.drain();
         let _receiving = self.shortcuts.receiving();
         self.app.drain_updates(&mut self.menus);
-        if let Some(p) = requests.position {
-            self.app.rt_mut().set_window_origin(desktop.to_points(p));
-        }
-        if let Some((x, y)) = requests.logical_position {
-            self.app.rt_mut().set_window_origin((x as f32, y as f32));
-        }
-        if let Some(req) = requests.window {
-            self.request(req, &mut changes);
-        }
-        if requests.activation == Some(crate::app::Activation::Focus) && self.life.shown() {
-            changes.front = true;
-            changes.keys = true;
-        }
-        if let Some(place) = requests.place {
-            if is_capture {
-                changes.place = Some(place);
-            } else {
-                self.apply_place(desktop, &place, t);
-            }
-        }
-        let queued = self.handle.as_ref().map(WindowHandle::take_headless).unwrap_or_default();
-        for event in queued {
-            match event {
-                WakeEvent::Window(_, req) => self.request(req, &mut changes),
-                WakeEvent::Place(_, place) => {
-                    if is_capture {
-                        changes.place = Some(*place);
-                    } else {
-                        self.apply_place(desktop, &place, t);
-                    }
-                }
-                WakeEvent::Position(_, p) => { self.app.rt_mut().set_window_origin(desktop.to_points(p)); }
-                WakeEvent::LogicalPosition(_, (x, y)) => { self.app.rt_mut().set_window_origin((x as f32, y as f32)); }
-                WakeEvent::Focus(_) if self.life.shown() => {
-                    changes.front = true;
-                    changes.keys = true;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                WakeEvent::Level(_, on) => self.on_top = on,
-                WakeEvent::ResizeAnchor(_, anchor) => {
-                    self.resize_anchor = anchor;
-                    self.app.rt_mut().host.set_resize_anchor(anchor);
-                }
-                WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
-                WakeEvent::Frame(_, mut request) => {
-                    let rt = self.app.rt_mut();
-                    request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
-                    rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
-                }
-                _ => {}
-            }
-        }
-        if !is_capture {
-            for _ in 0..PASSES {
-                let user_close = self.app.rt_mut().take_user_close_request();
-                match self.app.rt_mut().shell_request.take() {
-                    Some(Shell::Close) => self.close(),
-                    Some(Shell::Quit | Shell::Relaunch) => {}
-                    None if user_close => self.close_requested(),
-                    None => {}
-                }
-                if self.life.shown() {
-                    self.app.open_popup_headless();
-                } else {
-                    self.app.cancel_popups();
-                    self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
-                }
-                if self.app.rt().shell_request.is_none() && !self.app.rt().has_user_close_request() {
-                    break;
-                }
-            }
-        } else {
-            match self.app.rt_mut().shell_request.take() {
-                Some(Shell::Close) => self.close(),
-                Some(Shell::Quit | Shell::Relaunch) | None => {}
-            }
-        }
-        changes
+        drain_window_requests(self, requests, desktop, t, is_capture)
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -453,6 +395,42 @@ impl HostedWindow {
             let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));
             ready(&handle);
         }
+    }
+}
+
+impl WindowHost for HostedWindow {
+    fn app(&mut self) -> &mut dyn HostedApp { &mut *self.app }
+    fn shown(&self) -> bool { self.life.shown() }
+
+    fn request_window(&mut self, request: WindowRequest, changes: &mut WindowChanges) {
+        self.request(request, changes);
+    }
+
+    fn set_origin(&mut self, at: (f32, f32)) {
+        self.app.rt_mut().set_window_origin(at);
+    }
+
+    fn place_request(&mut self, desktop: &VirtualDesktop, request: &crate::windows::PlaceRequest, t: f64) {
+        self.apply_place(desktop, request, t);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_on_top(&mut self, on: bool) { self.on_top = on; }
+
+    fn set_resize_anchor(&mut self, anchor: crate::ResizeAnchor) {
+        self.resize_anchor = anchor;
+        self.app.rt_mut().host.set_resize_anchor(anchor);
+    }
+
+    fn set_limits(&mut self, limits: crate::window::spec::WindowSizeLimits) {
+        self.limits = limits.as_tuple();
+    }
+
+    fn close(&mut self) { HostedWindow::close(self); }
+    fn close_requested(&mut self) { HostedWindow::close_requested(self); }
+
+    fn take_queued(&mut self) -> Vec<WakeEvent> {
+        self.handle.as_ref().map(WindowHandle::take_headless).unwrap_or_default()
     }
 }
 

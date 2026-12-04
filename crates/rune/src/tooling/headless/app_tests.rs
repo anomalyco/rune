@@ -6,6 +6,10 @@ use crate::el::el;
 use crate::runtime::{Cx, Env, Runtime};
 use crate::{App, AppSpec};
 
+/// The lifecycle wrappers live on `dyn HostedApp`, so a typed app reaches them through its
+/// trait object.
+fn as_app<S: 'static>(app: &mut TypedHeadlessApp<S>) -> &mut dyn HeadlessApp { app }
+
 fn make_app(with_hook: bool) -> TypedHeadlessApp<Vec<Vec<PathBuf>>> {
     let spec = AppSpec::new("open-files", (100.0, 100.0), Vec::new, |_: &Vec<Vec<PathBuf>>, _: &mut Cx<Vec<Vec<PathBuf>>>| el());
     let mut app = App::new(spec);
@@ -64,11 +68,11 @@ fn headless_run_power_delivers_events_and_is_a_noop_without_a_hook() {
 
     let mut with_hook = make(true);
     with_hook.rt.frame(0.0);
-    with_hook.run_power(crate::PowerEvent::WillSleep);
-    with_hook.run_power(crate::PowerEvent::DidWake { user: false });
-    with_hook.run_power(crate::PowerEvent::DidWake { user: true });
-    with_hook.run_power(crate::PowerEvent::ScreenLocked);
-    with_hook.run_power(crate::PowerEvent::ScreenUnlocked);
+    as_app(&mut with_hook).run_power(crate::PowerEvent::WillSleep);
+    as_app(&mut with_hook).run_power(crate::PowerEvent::DidWake { user: false });
+    as_app(&mut with_hook).run_power(crate::PowerEvent::DidWake { user: true });
+    as_app(&mut with_hook).run_power(crate::PowerEvent::ScreenLocked);
+    as_app(&mut with_hook).run_power(crate::PowerEvent::ScreenUnlocked);
     assert!(with_hook.rt.needs_commit(), "power events run in an update transaction and mark dirty");
     assert_eq!(
         with_hook.rt.state,
@@ -83,7 +87,7 @@ fn headless_run_power_delivers_events_and_is_a_noop_without_a_hook() {
 
     let mut plain = make(false);
     plain.rt.frame(0.0);
-    plain.run_power(crate::PowerEvent::WillSleep);
+    as_app(&mut plain).run_power(crate::PowerEvent::WillSleep);
     assert!(plain.rt.state.is_empty());
     assert!(!plain.rt.needs_commit(), "an app without on_power is unaffected");
 }
@@ -117,20 +121,20 @@ fn headless_run_close_request_defers_commits_dialog_and_closes_when_allowed() {
 
     let mut deferred = make(true, true);
     deferred.rt.frame(0.0);
-    assert_eq!(deferred.run_close_request(), crate::CloseResponse::Defer);
+    assert_eq!(as_app(&mut deferred).run_close_request(), crate::CloseResponse::Defer);
     assert!(deferred.rt.state.prompt);
     assert_eq!(deferred.rt.state.closes, 0, "Defer must not invoke on_close");
     assert!(deferred.rt.needs_commit());
 
     let mut allowed = make(false, true);
     allowed.rt.frame(0.0);
-    assert_eq!(allowed.run_close_request(), crate::CloseResponse::Close);
+    assert_eq!(as_app(&mut allowed).run_close_request(), crate::CloseResponse::Close);
     assert!(!allowed.rt.state.prompt);
     assert_eq!(allowed.rt.state.closes, 1);
 
     let mut plain = make(true, false);
     plain.rt.frame(0.0);
-    assert_eq!(plain.run_close_request(), crate::CloseResponse::Close);
+    assert_eq!(as_app(&mut plain).run_close_request(), crate::CloseResponse::Close);
     assert_eq!(plain.rt.state.closes, 1);
 }
 
@@ -163,20 +167,20 @@ fn headless_run_quit_request_defers_commits_dialog_and_quits_when_allowed() {
 
     let mut deferred = make(true, true);
     deferred.rt.frame(0.0);
-    assert_eq!(deferred.run_quit_request(crate::QuitReason::User), crate::QuitResponse::Defer);
+    assert_eq!(as_app(&mut deferred).run_quit_request(crate::QuitReason::User), crate::QuitResponse::Defer);
     assert!(deferred.rt.state.prompt);
     assert_eq!(deferred.rt.state.quits, 0, "Defer must not invoke on_quit");
     assert!(deferred.rt.needs_commit());
 
     let mut allowed = make(false, true);
     allowed.rt.frame(0.0);
-    assert_eq!(allowed.run_quit_request(crate::QuitReason::User), crate::QuitResponse::Quit);
+    assert_eq!(as_app(&mut allowed).run_quit_request(crate::QuitReason::User), crate::QuitResponse::Quit);
     assert!(!allowed.rt.state.prompt);
     assert_eq!(allowed.rt.state.quits, 1);
 
     let mut plain = make(true, false);
     plain.rt.frame(0.0);
-    assert_eq!(plain.run_quit_request(crate::QuitReason::User), crate::QuitResponse::Quit);
+    assert_eq!(as_app(&mut plain).run_quit_request(crate::QuitReason::User), crate::QuitResponse::Quit);
     assert_eq!(plain.rt.state.quits, 1);
 }
 
@@ -213,16 +217,16 @@ fn headless_run_quit_request_exposes_quit_reason_and_session_ending_to_both_hook
     app.rt.frame(0.0);
 
     // Interactive user quit defers, sees User + session_ending=false + quitting=false, skips on_quit.
-    assert_eq!(app.run_quit_request(crate::QuitReason::User), crate::QuitResponse::Defer);
+    assert_eq!(as_app(&mut app).run_quit_request(crate::QuitReason::User), crate::QuitResponse::Defer);
     assert_eq!(crate::quit_reason(), None, "quit_reason clears after deferred request");
     assert!(!crate::session_ending());
     assert!(!crate::quitting());
 
     // Unknown reason also defers.
-    assert_eq!(app.run_quit_request(crate::QuitReason::Unknown), crate::QuitResponse::Defer);
+    assert_eq!(as_app(&mut app).run_quit_request(crate::QuitReason::Unknown), crate::QuitResponse::Defer);
 
     // OS session end proceeds immediately to on_quit with quitting=true and session_ending=true.
-    assert_eq!(app.run_quit_request(crate::QuitReason::SessionEnd), crate::QuitResponse::Quit);
+    assert_eq!(as_app(&mut app).run_quit_request(crate::QuitReason::SessionEnd), crate::QuitResponse::Quit);
     assert_eq!(crate::quit_reason(), None, "scoped quit restores after headless delivery");
     assert!(!crate::session_ending());
 

@@ -18,12 +18,17 @@ mod composite;
 pub(crate) mod displays;
 #[cfg(test)]
 mod fit_anchor_tests;
+mod hosted;
 mod shared;
 #[cfg(test)]
 mod tests;
 mod window;
 
 use composite::{Composite, DOWN, KEY_SHADOW, SHADOW, Slot, Uniform, pixels};
+pub(crate) use hosted::{
+    HostedApp, WindowChanges, WindowHost, WindowLife, answer_captures,
+    drain_window_requests, draw_frame_ui, headless_size_limits, resolved_size,
+};
 pub(crate) use window::{Changes, Member, Window};
 
 /// Bound on rounds of windows asking things of each other within one frame.
