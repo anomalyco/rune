@@ -1,0 +1,1 @@
+- **Text field paint**: prevented a main-thread panic (`byte range starts at <len> but ends at 0`) when painting a multi-line spellchecked `text_input` whose visible clip band yields zero paragraphs (empty, inverted, or scrolled past the viewport), skipping selection and spellcheck mark painting cleanly and slicing defensively with `str::get`.
