@@ -57,6 +57,7 @@ mod shell_desktop;
 mod shell_split;
 mod shell_split_pane;
 mod shortcut_recorder;
+mod spinner_rate;
 mod srgb_default;
 mod support;
 mod switch_snap;
