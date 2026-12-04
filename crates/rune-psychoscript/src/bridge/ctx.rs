@@ -7,7 +7,52 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Weak;
 
-use super::raw::RawHost;
+use super::raw::{ObjEntries, RawHost};
+
+thread_local! {
+    static OBJ_ENTRIES_POOL: RefCell<Vec<ObjEntries>> = const { RefCell::new(Vec::new()) };
+}
+
+const POOL_MAX_BUFFERS: usize = 8;
+const POOL_MAX_NAME_BYTES: usize = 4096;
+const POOL_MAX_ENTRIES: usize = 128;
+
+struct PooledEntries(ObjEntries);
+
+impl PooledEntries {
+    #[inline]
+    fn take() -> Self {
+        let buf = OBJ_ENTRIES_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(ObjEntries::new);
+        PooledEntries(buf)
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut ObjEntries {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledEntries {
+    fn drop(&mut self) {
+        let mut buf = std::mem::replace(&mut self.0, ObjEntries::new());
+        if buf.names.capacity() > POOL_MAX_NAME_BYTES || buf.entries.capacity() > POOL_MAX_ENTRIES {
+            return;
+        }
+        buf.clear();
+        OBJ_ENTRIES_POOL
+            .try_with(|p| {
+                let mut pool = p.borrow_mut();
+                if pool.len() < POOL_MAX_BUFFERS {
+                    pool.push(buf);
+                }
+            })
+            .ok();
+    }
+}
 use super::{
     DirectArgs, FnHandle, Key, SlotKind, Val, ValHandle, user_data_get, user_data_set,
     user_data_with, user_data_with_mut, user_data_with_or_default,
@@ -100,6 +145,28 @@ impl<'a> HostCtx<'a> {
             return None;
         }
         self.raw.borrow().text(v)
+    }
+
+    /// Borrows a JS string value directly as `&str` without heap allocation when possible.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `f` re-enters any `HostCtx` method that mutably borrows the underlying VM
+    /// context (such as `obj_get`, `obj_set`, `obj_for_each`, `array_len`, or `call_fn_val`)
+    /// while the shared borrow is held.
+    #[inline]
+    pub fn with_str<R>(&self, v: Val, f: impl FnOnce(&str) -> R) -> Option<R> {
+        if !v.is_str() {
+            return None;
+        }
+        let mut f = Some(f);
+        let mut out = None;
+        let ok = self.raw.borrow().with_text(v, &mut |s| {
+            if let Some(f) = f.take() {
+                out = Some(f(s));
+            }
+        });
+        if ok { out } else { None }
     }
 
     #[deprecated(note = "use as_str")]
@@ -234,8 +301,10 @@ impl<'a> HostCtx<'a> {
         if !o.is_obj_ref() {
             return;
         }
-        let entries = self.raw.borrow_mut().obj_entries(o);
-        for (start, end, val) in entries.entries {
+        let mut guard = PooledEntries::take();
+        let entries = guard.get_mut();
+        self.raw.borrow_mut().fill_obj_entries(o, entries);
+        for &(start, end, val) in &entries.entries {
             f(&entries.names[start..end], val);
         }
     }

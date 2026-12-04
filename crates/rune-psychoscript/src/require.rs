@@ -20,7 +20,7 @@ enum CachedModule {
 
 /// Per-VM module registry, cache (including failed loads), and cycle-detection stack.
 pub(crate) struct ModuleLoader {
-    compiled: Rc<Compiled>,
+    compiled: Compiled,
     builtins: Rc<RefCell<FxHashMap<String, ValHandle>>>,
     cache: RefCell<FxHashMap<String, CachedModule>>,
     loading: RefCell<Vec<String>>,
@@ -28,7 +28,7 @@ pub(crate) struct ModuleLoader {
 
 impl ModuleLoader {
     pub(crate) fn new(
-        compiled: Rc<Compiled>,
+        compiled: Compiled,
         builtins: Rc<RefCell<FxHashMap<String, ValHandle>>>,
     ) -> Rc<Self> {
         Rc::new(ModuleLoader {
@@ -171,8 +171,18 @@ impl ModuleLoader {
             return Err(ctx.error(&format!("require cycle: {}", chain.join(" -> "))));
         }
 
+        let compiled_mod = match module.get_or_compile() {
+            Ok(m) => m,
+            Err(err) => {
+                let msg = err.message;
+                self.cache
+                    .borrow_mut()
+                    .insert(path.to_owned(), CachedModule::Failed(msg.clone()));
+                return Err(ctx.error(&msg));
+            }
+        };
+
         self.loading.borrow_mut().push(path.to_owned());
-        let compiled_mod = module.compiled.clone();
         let outcome = (|| -> Result<Val, Val> {
             let factory = ctx.eval_compiled(&compiled_mod)?;
             let req = self.make_require(ctx, path.to_owned());

@@ -41,10 +41,16 @@ impl HostNode {
     }
 }
 
+struct HostEntry {
+    name: String,
+    prop: Option<Prop>,
+    raw: Val,
+}
+
 /// Arguments received by a [`HostNode`]'s builder callback.
 pub struct NodeArgs {
     content: Option<String>,
-    props: Vec<(String, Prop)>,
+    entries: Vec<HostEntry>,
     pub children: Vec<El>,
     attach: &'static super::Attach,
     env: Rc<Env>,
@@ -87,8 +93,8 @@ impl Press {
 
 impl NodeArgs {
     fn key(&self) -> Option<Rc<str>> {
-        self.props.iter().rev().find_map(|(k, v)| match v {
-            Prop::String(s) if k == "key" => Some(s.as_str().into()),
+        self.entries.iter().rev().find_map(|e| match &e.prop {
+            Some(Prop::String(s)) if e.name == "key" => Some(s.as_str().into()),
             _ => None,
         })
     }
@@ -98,20 +104,28 @@ impl NodeArgs {
     }
 
     pub fn get(&self, name: &str) -> Option<&Prop> {
-        let i = self.props.iter().rposition(|(k, _)| k == name)?;
+        let i = self
+            .entries
+            .iter()
+            .rposition(|e| e.name == name && e.prop.is_some())?;
         if i < 64 {
             self.used.set(self.used.get() | (1 << i));
         }
-        Some(&self.props[i].1)
+        self.entries[i].prop.as_ref()
     }
 
-    fn read(&self) -> impl Iterator<Item = &str> {
+    #[inline]
+    fn is_used(&self, idx: usize, name: &str, has_override: bool) -> bool {
         let used = self.used.get();
-        self.props
-            .iter()
-            .enumerate()
-            .filter(move |(i, _)| *i >= 64 || used & (1 << i) != 0)
-            .map(|(_, (k, _))| k.as_str())
+        if idx < 64 && (used & (1 << idx)) != 0 {
+            return true;
+        }
+        if !has_override && self.entries.len() <= 64 {
+            return false;
+        }
+        self.entries.iter().enumerate().any(|(i, e)| {
+            e.name == name && ((i >= 64 && e.prop.is_some()) || (i < 64 && (used & (1 << i)) != 0))
+        })
     }
 
     pub fn number(&self, name: &str) -> Option<f64> {
@@ -212,83 +226,121 @@ pub(crate) fn install_host_nodes(ctx: &mut HostCtx<'_>, ui: Val, nodes: &[HostNo
     }
 }
 
+#[derive(Clone, Copy)]
+enum ArgKind {
+    Props(Val),
+    El(u64),
+    Array(Val),
+    Nullish,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum ChildrenArg {
+    El(u64),
+    Array(Val),
+}
+
+#[inline]
+fn classify_arg(ctx: &HostCtx<'_>, v: Val) -> ArgKind {
+    if v.is_nullish() {
+        ArgKind::Nullish
+    } else if ctx.is_array(v) {
+        ArgKind::Array(v)
+    } else if is_props_obj(ctx, v) {
+        match unwrap_handle(ctx, v) {
+            Some(h) => ArgKind::El(h),
+            None => ArgKind::Props(v),
+        }
+    } else {
+        ArgKind::Other
+    }
+}
+
 fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<Val, Val> {
     let lead = args.get(0).is_str();
     let content = lead.then(|| ctx.as_str(args.get(0)).unwrap_or_default());
     let first = usize::from(lead);
 
-    if top(|_| ()).is_none() {
-        return Err(ctx.error("ui nodes can only be built while rendering"));
-    }
+    let (env, attach, node) = match top(|frame| {
+        let node = frame.env.nodes.get(index).cloned();
+        (frame.env.clone(), frame.attach, node)
+    }) {
+        Some(found) => found,
+        None => return Err(ctx.error("ui nodes can only be built while rendering")),
+    };
 
-    let is_el = |ctx: &HostCtx<'_>, v: Val| unwrap_handle(ctx, v).is_some();
-    let is_plain_props = |ctx: &HostCtx<'_>, v: Val| is_props_obj(ctx, v) && !is_el(ctx, v);
-
-    let a0 = args.get(first);
-    let a1 = args.get(first + 1);
-    let a2 = args.get(first + 2);
-    let is_ch = |ctx: &HostCtx<'_>, v: Val| ctx.is_array(v) || is_el(ctx, v);
-    let (props_val, over_val, children_val) = match (
-        is_plain_props(ctx, a0),
-        is_plain_props(ctx, a1),
-        is_ch(ctx, a0),
-        is_ch(ctx, a1),
-        is_ch(ctx, a2),
-    ) {
-        (true, true, _, _, true) => (Some(a0), Some(a1), Some(a2)),
-        (true, false, _, false, true) if a1.is_nullish() => (Some(a0), None, Some(a2)),
-        (true, true, _, _, false) => (Some(a0), Some(a1), None),
-        (true, false, _, true, _) => (Some(a0), None, Some(a1)),
-        (true, false, _, false, _) => (Some(a0), None, None),
-        (false, true, _, _, true) if a0.is_nullish() => (Some(a1), None, Some(a2)),
-        (false, true, _, _, false) if a0.is_nullish() => (Some(a1), None, None),
-        (false, _, true, _, _) => (None, None, Some(a0)),
-        (false, _, false, true, _) if a0.is_nullish() => (None, None, Some(a1)),
-        (false, false, false, false, true) if a0.is_nullish() && a1.is_nullish() => {
-            (None, None, Some(a2))
+    let k0 = classify_arg(ctx, args.get(first));
+    let k1 = classify_arg(ctx, args.get(first + 1));
+    let k2 = classify_arg(ctx, args.get(first + 2));
+    let (props_val, over_val, children_arg) = match (k0, k1, k2) {
+        (ArgKind::Props(p0), ArgKind::Props(p1), ArgKind::El(h)) => {
+            (Some(p0), Some(p1), Some(ChildrenArg::El(h)))
+        }
+        (ArgKind::Props(p0), ArgKind::Props(p1), ArgKind::Array(a)) => {
+            (Some(p0), Some(p1), Some(ChildrenArg::Array(a)))
+        }
+        (ArgKind::Props(p0), ArgKind::Nullish, ArgKind::El(h)) => {
+            (Some(p0), None, Some(ChildrenArg::El(h)))
+        }
+        (ArgKind::Props(p0), ArgKind::Nullish, ArgKind::Array(a)) => {
+            (Some(p0), None, Some(ChildrenArg::Array(a)))
+        }
+        (ArgKind::Props(p0), ArgKind::Props(p1), _) => (Some(p0), Some(p1), None),
+        (ArgKind::Props(p0), ArgKind::El(h), _) => (Some(p0), None, Some(ChildrenArg::El(h))),
+        (ArgKind::Props(p0), ArgKind::Array(a), _) => (Some(p0), None, Some(ChildrenArg::Array(a))),
+        (ArgKind::Props(p0), _, _) => (Some(p0), None, None),
+        (ArgKind::Nullish, ArgKind::Props(p1), ArgKind::El(h)) => {
+            (Some(p1), None, Some(ChildrenArg::El(h)))
+        }
+        (ArgKind::Nullish, ArgKind::Props(p1), ArgKind::Array(a)) => {
+            (Some(p1), None, Some(ChildrenArg::Array(a)))
+        }
+        (ArgKind::Nullish, ArgKind::Props(p1), _) => (Some(p1), None, None),
+        (ArgKind::El(h), _, _) => (None, None, Some(ChildrenArg::El(h))),
+        (ArgKind::Array(a), _, _) => (None, None, Some(ChildrenArg::Array(a))),
+        (ArgKind::Nullish, ArgKind::El(h), _) => (None, None, Some(ChildrenArg::El(h))),
+        (ArgKind::Nullish, ArgKind::Array(a), _) => (None, None, Some(ChildrenArg::Array(a))),
+        (ArgKind::Nullish, ArgKind::Nullish, ArgKind::El(h)) => {
+            (None, None, Some(ChildrenArg::El(h)))
+        }
+        (ArgKind::Nullish, ArgKind::Nullish, ArgKind::Array(a)) => {
+            (None, None, Some(ChildrenArg::Array(a)))
         }
         _ => (None, None, None),
     };
 
     let built = (|| -> Result<u64, String> {
-        let (env, attach, node) = top(|frame| {
-            let node = frame.env.nodes.get(index).cloned();
-            (frame.env.clone(), frame.attach, node)
-        })
-        .ok_or("ui nodes can only be built while rendering")?;
         let node = node.ok_or("unknown host node")?;
 
         let mut budget = crate::data::MAX_VALUES;
-        let mut props = Vec::new();
+        let mut entries = Vec::new();
         if let Some(p) = props_val {
-            collect_host_props(ctx, p, &env, &mut budget, &mut props);
+            collect_host_props(ctx, p, &env, &mut budget, &mut entries);
         }
         if let Some(p) = over_val {
-            collect_host_props(ctx, p, &env, &mut budget, &mut props);
+            collect_host_props(ctx, p, &env, &mut budget, &mut entries);
         }
 
-        let children = top(|frame| -> Result<Vec<El>, String> {
-            match children_val {
-                None => Ok(Vec::new()),
-                Some(v) if is_el(ctx, v) => {
-                    let h = unwrap_handle(ctx, v).ok_or("not a ui node")?;
-                    Ok(vec![frame.take(h)?])
-                }
-                Some(arr) => take_children(ctx, arr, frame),
-            }
-        })
-        .ok_or("ui nodes can only be built while rendering")??;
+        let children = match children_arg {
+            None => Vec::new(),
+            Some(ChildrenArg::El(h)) => top(|frame| frame.take(h))
+                .ok_or("ui nodes can only be built while rendering")?
+                .map(|el| vec![el])?,
+            Some(ChildrenArg::Array(arr)) => top(|frame| take_children(ctx, arr, frame))
+                .ok_or("ui nodes can only be built while rendering")??,
+        };
 
         let mut node_args = NodeArgs {
             content,
-            props,
+            entries,
             children,
             attach,
             env,
             used: Cell::new(0),
         };
         let el = (node.build)(&mut node_args).map_err(|e| format!("ui.{}: {e}", node.name))?;
-        build_from(ctx, el, [props_val, over_val], &node_args, &node)
+        build_from(ctx, el, &node_args, &node, over_val.is_some())
     })();
 
     let handle = built.map_err(|msg| ctx.error(&msg))?;
@@ -300,28 +352,33 @@ fn collect_host_props(
     obj: Val,
     env: &Env,
     budget: &mut usize,
-    out: &mut Vec<(String, Prop)>,
+    out: &mut Vec<HostEntry>,
 ) {
     let mut fn_entries: Vec<(usize, Val)> = Vec::new();
     ctx.obj_for_each(obj, |k, v| {
-        let prop = match props::read(ctx, v).as_ref() {
-            Value::Bool(b) => Some(Prop::Bool(b)),
-            Value::Num(n) => Some(Prop::Number(n)),
-            Value::Str(s) => Some(Prop::String(s.to_owned())),
-            Value::Func => {
-                fn_entries.push((out.len(), v));
-                Some(Prop::Bool(false)) // placeholder replaced below once ctx borrow ends
-            }
-            Value::Nil => None,
-            Value::Other(_) => Some(Prop::Data(Data::from_val_budget(ctx, v, budget))),
+        let prop = if v.is_nullish() {
+            None
+        } else if let Some(b) = v.as_bool() {
+            Some(Prop::Bool(b))
+        } else if let Some(n) = v.as_f64() {
+            Some(Prop::Number(n))
+        } else if let Some(s) = ctx.as_str(v) {
+            Some(Prop::String(s))
+        } else if ctx.is_fn(v) {
+            fn_entries.push((out.len(), v));
+            None // populated below once ctx borrow ends
+        } else {
+            Some(Prop::Data(Data::from_val_budget(ctx, v, budget)))
         };
-        if let Some(p) = prop {
-            out.push((k.to_owned(), p));
-        }
+        out.push(HostEntry {
+            name: k.to_owned(),
+            prop,
+            raw: v,
+        });
     });
     for (idx, fv) in fn_entries {
         if let Some(cb) = env.reference(ctx, fv) {
-            out[idx].1 = Prop::Function(Handler(cb));
+            out[idx].prop = Some(Prop::Function(Handler(cb)));
         }
     }
 }
@@ -329,54 +386,64 @@ fn collect_host_props(
 fn build_from(
     ctx: &HostCtx<'_>,
     el: El,
-    tables: [Option<Val>; 2],
     args: &NodeArgs,
     node: &HostNode,
+    has_override: bool,
 ) -> Result<u64, String> {
     top(|frame| {
         let Frame { arena, attach, env } = frame;
         let slot = arena.alloc(el)?;
         let mut p = Props::new(env);
-        let mut err: Option<String> = None;
-        for table in tables.into_iter().flatten() {
-            let el = arena.get_mut(slot);
-            ctx.obj_for_each(table, |name, val| {
-                if err.is_some() {
-                    return;
+        let el = arena.get_mut(slot);
+        for (idx, entry) in args.entries.iter().enumerate() {
+            let name = entry.name.as_str();
+            let own = args.is_used(idx, name, has_override);
+            let is_unknown = |n: &str| !own && node.known.as_ref().is_some_and(|known| !known(n));
+            match props::atom(name) {
+                Some(
+                    Atom::OnPress
+                    | Atom::OnHover
+                    | Atom::OnMiddlePress
+                    | Atom::OnDrag
+                    | Atom::OnLink
+                    | Atom::OnScroll,
+                ) => {
+                    if is_unknown(name) {
+                        super::unknown_prop(env, Some(&node.name), name)?;
+                    }
                 }
-                let own = args.read().any(|u| u == name);
-                let is_unknown =
-                    |n: &str| !own && node.known.as_ref().is_some_and(|known| !known(n));
-                match props::atom(name) {
-                    Some(
-                        Atom::OnPress
-                        | Atom::OnHover
-                        | Atom::OnMiddlePress
-                        | Atom::OnDrag
-                        | Atom::OnLink
-                        | Atom::OnScroll,
-                    ) => {
-                        if is_unknown(name)
-                            && let Err(e) = super::unknown_prop(env, Some(&node.name), name)
-                        {
-                            err = Some(e);
-                        }
+                Some(atom) if !own => match atom {
+                    Atom::Corners
+                    | Atom::Pin
+                    | Atom::Origin
+                    | Atom::Offset
+                    | Atom::PressOffset
+                    | Atom::Gradient => {
+                        p.decode_val(el, ctx, atom, entry.raw, env, false)?;
                     }
-                    Some(atom) if !own => {
-                        if let Err(e) = p.decode_val(el, ctx, atom, val, env, false) {
-                            err = Some(e);
+                    _ => match &entry.prop {
+                        None if entry.raw.is_nullish() => {}
+                        None => {
+                            p.decode_val(el, ctx, atom, entry.raw, env, false)?;
                         }
-                    }
-                    None if is_unknown(name) => {
-                        if let Err(e) = super::unknown_prop(env, Some(&node.name), name) {
-                            err = Some(e);
+                        Some(Prop::Bool(b)) => {
+                            p.decode(el, atom, Value::Bool(*b), env, false)?;
                         }
-                    }
-                    _ => {}
+                        Some(Prop::Number(n)) => {
+                            p.decode(el, atom, Value::Num(*n), env, false)?;
+                        }
+                        Some(Prop::String(s)) => {
+                            p.decode(el, atom, Value::Str(s.as_str()), env, false)?;
+                        }
+                        Some(Prop::Data(_) | Prop::Function(_)) => {
+                            p.decode_val(el, ctx, atom, entry.raw, env, false)?;
+                        }
+                    },
+                },
+                None if is_unknown(name) => {
+                    super::unknown_prop(env, Some(&node.name), name)?;
                 }
-            });
-            if let Some(e) = err {
-                return Err(e);
+                _ => {}
             }
         }
         p.finish(arena.get_mut(slot), env, false, None, attach);

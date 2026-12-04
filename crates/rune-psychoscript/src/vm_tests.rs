@@ -942,3 +942,283 @@ module.exports = {
         rt.state.log()
     );
 }
+
+#[test]
+fn compile_parallel_matches_sequential_and_reports_deterministic_errors() {
+    let mut sources = Sources::new()
+        .with(
+            "init.js",
+            r#"
+const a = require("./m01");
+const b = require("./m06");
+const data = require("./data.json");
+module.exports = { sum() { return a.val + b.val + data.base; } };
+"#,
+        )
+        .with("data.json", r#"{"base": 100}"#);
+    for i in 1..=12 {
+        sources.insert(
+            format!("m{i:02}.js"),
+            format!("module.exports = {{ val: {} }};", i * 10),
+        );
+    }
+
+    let compiled = sources.compile_parallel().expect("parallel compile");
+    assert_eq!(compiled.compiled_module_count(), 13);
+    assert_eq!(compiled.entry(), "init.js");
+
+    let script = Script::with_compiled(
+        "par_ok",
+        sources.clone(),
+        compiled.clone(),
+        ScriptOptions::new(),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(script.query("sum", []).expect("sum"), Data::from(170));
+
+    // Reuse unchanged modules via compile_parallel_from.
+    let updated = sources.with("m06.js", "module.exports = { val: 600 };");
+    let recompiled = updated
+        .compile_parallel_from(&compiled)
+        .expect("parallel incremental compile");
+    let script2 = Script::with_compiled("par_inc", updated, recompiled, ScriptOptions::new());
+    assert_eq!(script2.query("sum", []).expect("sum2"), Data::from(710));
+
+    // Multiple syntax errors must deterministically report the first sorted path.
+    let broken = Sources::new()
+        .with("init.js", "module.exports = {};")
+        .with("b_bad.js", "const x = ;")
+        .with("a_bad.js", "const y = ;")
+        .with("c_ok.js", "module.exports = 1;");
+    let err = broken
+        .compile_parallel()
+        .expect_err("broken bundle must fail");
+    assert_eq!(err.kind, crate::ErrorKind::Syntax);
+    assert!(
+        err.message.starts_with("a_bad.js:"),
+        "expected deterministic first sorted error `a_bad.js:`, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn compile_lazy_defers_unused_modules_and_shares_compiled_slots_across_halves() {
+    let mut sources = Sources::new()
+        .with(
+            "app.js",
+            r#"
+const shared = require("./shared");
+module.exports = { value() { return shared.tag + ":app"; } };
+"#,
+        )
+        .with(
+            "init.js",
+            r#"
+const shared = require("./shared");
+const uiOnly = require("./ui_only");
+module.exports = { value() { return shared.tag + ":" + uiOnly.label; } };
+"#,
+        )
+        .with("shared.js", r#"module.exports = { tag: "ok" };"#)
+        .with("ui_only.js", r#"module.exports = { label: "win" };"#)
+        .with("broken_unused.js", "const neverCompiled = ;");
+    for i in 0..8 {
+        sources.insert(
+            format!("unused_{i}.js"),
+            format!("module.exports = {{ n: {i} }};"),
+        );
+    }
+
+    // Starting with app.js compiles ONLY app.js up front.
+    let shared_bundle = sources
+        .clone()
+        .entry("app.js")
+        .compile_lazy()
+        .expect("lazy compile");
+    assert_eq!(shared_bundle.compiled_module_count(), 1);
+
+    // Pass sources with default entry ("init.js") while compiled targets "app.js":
+    // Script::with_compiled must align stored sources.entry_path() to compiled.entry().
+    let app_script = Script::with_compiled(
+        "two_half@app",
+        sources.clone(),
+        shared_bundle.clone(),
+        ScriptOptions::new().with_ui(false),
+    );
+    assert!(
+        app_script.error().is_none(),
+        "app: {:?}",
+        app_script.error()
+    );
+    assert_eq!(app_script.sources().entry_path(), "app.js");
+    assert_eq!(
+        app_script.query("value", []).expect("app value"),
+        Data::from("ok:app")
+    );
+    // Only app.js + shared.js compiled; init.js, ui_only.js, broken_unused.js, and unused_* stayed uncompiled!
+    assert_eq!(shared_bundle.compiled_module_count(), 2);
+
+    // Window half shares the exact same Arc bundle via with_entry("init.js")!
+    let win_compiled = shared_bundle
+        .with_entry("init.js")
+        .expect("with_entry init.js");
+    assert_eq!(shared_bundle.compiled_module_count(), 3);
+
+    let win_script = Script::with_compiled(
+        "two_half",
+        sources.clone(),
+        win_compiled,
+        ScriptOptions::new(),
+    );
+    assert!(
+        win_script.error().is_none(),
+        "win: {:?}",
+        win_script.error()
+    );
+    assert_eq!(
+        win_script.query("value", []).expect("win value"),
+        Data::from("ok:win")
+    );
+    // Now app.js, shared.js, init.js, ui_only.js are compiled (4 total); unused files still untouched!
+    assert_eq!(shared_bundle.compiled_module_count(), 4);
+
+    // Requiring a broken lazy module reports a clean runtime error without panicking.
+    let require_broken = Sources::new()
+        .with(
+            "init.js",
+            r#"module.exports = { load() { return require("./bad"); } };"#,
+        )
+        .with("bad.js", "const broken = ;");
+    let lazy_broken = require_broken.compile_lazy().expect("entry compiles");
+    assert_eq!(lazy_broken.compiled_module_count(), 1);
+    let broken_script = Script::with_compiled(
+        "lazy_broken",
+        require_broken,
+        lazy_broken,
+        ScriptOptions::new().with_ui(false),
+    );
+    let err = broken_script
+        .query("load", [])
+        .expect_err("broken lazy require must fail");
+    assert!(
+        err.message.contains("bad.js"),
+        "expected bad.js in error: {}",
+        err.message
+    );
+}
+
+#[test]
+fn with_ui_false_skips_ui_registration_while_supporting_host_modules_and_queries() {
+    let options = ScriptOptions::new().with_ui(false).setup(|host| {
+        let ctx = host.ctx();
+        let obj = ctx.new_object(1);
+        let answer = Val::from(42);
+        ctx.obj_set_str(obj, "answer", answer);
+        host.register_module("@app/headless", obj);
+        Ok(())
+    });
+
+    let src = r#"
+const h = require("@app/headless");
+const sig = require("@rune/signal").new();
+let uiMissing = false;
+try {
+    require("@rune/ui");
+} catch (_) {
+    uiMissing = true;
+}
+module.exports = {
+    check() {
+        return {
+            answer: h.answer,
+            uiMissing,
+            noJsx: typeof __rune_jsx === "undefined",
+            noFrag: typeof __rune_frag === "undefined",
+            hasSig: typeof sig.Fire === "function",
+        };
+    },
+    render() {
+        return null;
+    },
+};
+"#;
+    let script = Script::with_options("headless_vm", Sources::single(src), options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let res = script.query("check", []).expect("check");
+    assert_eq!(res.get("answer").as_i64(), Some(42));
+    assert_eq!(res.get("uiMissing").as_bool(), Some(true));
+    assert_eq!(res.get("noJsx").as_bool(), Some(true));
+    assert_eq!(res.get("noFrag").as_bool(), Some(true));
+    assert_eq!(res.get("hasSig").as_bool(), Some(true));
+
+    // Attempting to render a UI-disabled script returns an error cleanly instead of panicking.
+    let module = script.module().expect("module");
+    let render_fn = script
+        .with_ctx(|ctx| module.get_fn(ctx, "render"))
+        .flatten()
+        .expect("render fn");
+    let err = script
+        .try_render_fn::<()>(false, &render_fn, &[])
+        .err()
+        .expect("render on with_ui(false) must error");
+    assert_eq!(err.kind, crate::ErrorKind::Missing);
+}
+
+#[test]
+fn memory_stays_accurate_across_renders_gc_step_and_measure_memory() {
+    let src = r#"
+const ui = require("@rune/ui");
+let stash = [];
+module.exports = {
+    render() {
+        return ui.box({ w: "full" }, [ui.text("ok")]);
+    },
+    grow() {
+        for (let i = 0; i < 2000; i += 1) {
+            stash.push({ i, s: "data-" + i + "-" + "z".repeat(48) });
+        }
+    },
+    clear() {
+        stash = [];
+    },
+};
+"#;
+    let script = Script::new("mem_accuracy", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let _ = script.render_uncached::<()>("render", false);
+    let m1 = script.memory();
+    let m2 = script.memory();
+    assert!(m1 > 0);
+    assert_eq!(
+        m1, m2,
+        "idle repeated memory() reads should return cached value"
+    );
+
+    script.query("grow", []).expect("grow");
+    let _ = script.render_uncached::<()>("render", false);
+    let peak = script.memory();
+    let measured = script
+        .with_session(|s| {
+            s.gc_step();
+            s.measure_memory()
+        })
+        .expect("session");
+    assert!(
+        peak > m1 + 50_000,
+        "memory() must reflect growth without gc_step walking heap (m1={m1}, peak={peak})"
+    );
+    assert!(
+        measured > m1 + 50_000,
+        "measure_memory() must match grown heap (measured={measured})"
+    );
+
+    script.query("clear", []).expect("clear");
+    script.collect_garbage();
+    let after = script.memory();
+    assert!(
+        after < peak / 2,
+        "collect_garbage must refresh cached memory (peak={peak}, after={after})"
+    );
+}

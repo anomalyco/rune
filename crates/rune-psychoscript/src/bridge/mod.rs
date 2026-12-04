@@ -452,12 +452,11 @@ impl Session {
             inner.set_data(JsonParseRoot(root));
         }
         let _ = inner.take_logs();
-        let initial_bytes = inner.heap_bytes();
         Ok(Session {
             inner,
             vm_id,
             garbage: Rc::default(),
-            last_heap_bytes: Cell::new(initial_bytes),
+            last_heap_bytes: Cell::new(0),
         })
     }
 
@@ -499,6 +498,7 @@ impl Session {
             f(&mut ctx)
         });
         let _ = self.inner.take_logs();
+        self.last_heap_bytes.set(0);
         res
     }
 
@@ -507,6 +507,7 @@ impl Session {
     pub fn unpin_roots(&mut self, roots: &[psychoscript::Root]) {
         if !roots.is_empty() {
             self.inner.unroot(roots);
+            self.last_heap_bytes.set(0);
         }
     }
 
@@ -515,6 +516,7 @@ impl Session {
     pub fn unpin_val(&mut self, h: ValHandle) {
         if let Some(root) = h.root {
             self.inner.unroot(&[root]);
+            self.last_heap_bytes.set(0);
         }
     }
 
@@ -522,6 +524,7 @@ impl Session {
     #[inline]
     pub fn unpin_fn(&mut self, h: FnHandle) {
         self.inner.unroot(&[h.root]);
+        self.last_heap_bytes.set(0);
     }
 
     fn user_data_table(&self) -> Option<Rc<UserDataTable>> {
@@ -568,14 +571,15 @@ impl Session {
     /// Drains unhandled promise rejections collected since the last call (and any buffered VM logs).
     pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
         let _ = self.inner.take_logs();
+        self.last_heap_bytes.set(0);
         self.inner.take_unhandled_rejections()
     }
 
-    /// Runs one bounded incremental GC step when due and refreshes cached heap bytes.
+    /// Runs one bounded incremental GC step when due without walking the full heap graph.
     #[inline]
     pub fn gc_step(&mut self) {
         self.inner.gc_step();
-        self.last_heap_bytes.set(self.inner.heap_bytes());
+        self.last_heap_bytes.set(0);
     }
 
     /// Runs a full garbage collection cycle, reclaiming unreachable JS values and local closures,
@@ -587,15 +591,21 @@ impl Session {
         self.last_heap_bytes.set(self.inner.heap_bytes());
     }
 
-    /// Returns the cached live reachable heap bytes of this session in O(1), measuring lazily
-    /// only if no sample has been recorded yet.
+    /// Walks the live heap graph now, caches the reachable byte count, and returns it.
+    #[inline]
+    pub fn measure_memory(&self) -> usize {
+        let bytes = self.inner.heap_bytes();
+        self.last_heap_bytes.set(bytes);
+        bytes
+    }
+
+    /// Returns the live reachable heap bytes of this session, reusing the cached sample when the
+    /// VM has not run since the last measurement or full GC and measuring on demand otherwise.
     #[inline]
     pub fn memory_bytes(&self) -> usize {
         let cached = self.last_heap_bytes.get();
         if cached == 0 {
-            let bytes = self.inner.heap_bytes();
-            self.last_heap_bytes.set(bytes);
-            bytes
+            self.measure_memory()
         } else {
             cached
         }

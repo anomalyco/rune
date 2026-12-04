@@ -522,3 +522,69 @@ module.exports = {
     assert_eq!(c2.get("each").as_i64(), Some(3));
     assert_eq!(c2.get("row").as_i64(), Some(6));
 }
+
+#[test]
+fn render_fn_dirty_checks_view_flags_and_passes_inline_and_overflow_args() {
+    let src = r#"
+const ui = require("@rune/ui");
+let seen = [];
+module.exports = {
+    viewCheck(view, ...args) {
+        seen.push({
+            dark: view.dark,
+            rm: view.reducedMotion,
+            sum: args.reduce((a, b) => a + b, 0),
+            len: args.length,
+        });
+        return ui.text("ok");
+    },
+    history() { return seen; },
+};
+"#;
+    let script = Script::new("fn_args_flags", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let module = script.module().expect("module");
+    let f = script
+        .with_ctx(|ctx| module.get_fn(ctx, "viewCheck"))
+        .flatten()
+        .expect("viewCheck");
+
+    // 0 args (stack path), dark=false, rm=false
+    script.try_render_fn::<()>(false, &f, &[]).expect("0 args");
+    // 7 args (stack path boundary), dark=false (cached), rm=false (cached)
+    let seven: Vec<Data> = (1..=7).map(Data::from).collect();
+    script
+        .try_render_fn::<()>(false, &f, &seven)
+        .expect("7 args");
+    // 10 args (Vec overflow path), dark=true (dirty!), rm=true (dirty!)
+    script.set_reduced_motion(true);
+    let ten: Vec<Data> = (1..=10).map(Data::from).collect();
+    script.try_render_fn::<()>(true, &f, &ten).expect("10 args");
+    // Flip back to dark=false, rm=false
+    script.set_reduced_motion(false);
+    script
+        .try_render_fn::<()>(false, &f, &[Data::from(99)])
+        .expect("1 arg");
+
+    let hist = script.query("history", []).expect("history");
+    let Data::List(items) = hist else {
+        panic!("expected list, got {hist:?}");
+    };
+    assert_eq!(items.len(), 4);
+
+    assert_eq!(items[0].get("dark").as_bool(), Some(false));
+    assert_eq!(items[0].get("rm").as_bool(), Some(false));
+    assert_eq!(items[0].get("len").as_i64(), Some(0));
+
+    assert_eq!(items[1].get("dark").as_bool(), Some(false));
+    assert_eq!(items[1].get("rm").as_bool(), Some(false));
+    assert_eq!(items[1].get("sum").as_i64(), Some(28));
+
+    assert_eq!(items[2].get("dark").as_bool(), Some(true));
+    assert_eq!(items[2].get("rm").as_bool(), Some(true));
+    assert_eq!(items[2].get("sum").as_i64(), Some(55));
+
+    assert_eq!(items[3].get("dark").as_bool(), Some(false));
+    assert_eq!(items[3].get("rm").as_bool(), Some(false));
+    assert_eq!(items[3].get("sum").as_i64(), Some(99));
+}

@@ -9,11 +9,11 @@ pub use super::atoms::prop_names;
 pub(crate) use super::atoms::{Atom, NAMES, atom};
 use super::effects::{self, Gradient};
 use super::motion::{self, Presence};
+pub(crate) use super::values::{OwnedValue, Value, format_num, name, push_num, read, with_value};
 use super::values::{
     Size, finite, non_neg, non_neg_int, numbers, parse_cursor, parse_size, pos_int, positive, role,
     weight, xy_pair,
 };
-pub(crate) use super::values::{Value, format_num, name, push_num, read};
 use super::{Attach, Callback, Env};
 
 #[derive(Clone, Copy, Default)]
@@ -281,8 +281,6 @@ impl Props {
         if raw.is_nullish() {
             return Ok(());
         }
-        let owned = read(ctx, raw);
-        let v = owned.as_ref();
         match atom {
             Atom::Corners if ctx.is_array(raw) => {
                 let r = numbers::<4>(ctx, raw, &[])?;
@@ -317,10 +315,10 @@ impl Props {
             }
             _ => {}
         }
-        self.decode(e, atom, v, env, is_text)
+        with_value(ctx, raw, |v| self.decode(e, atom, v, env, is_text))
     }
 
-    fn decode(
+    pub(crate) fn decode(
         &mut self,
         e: &mut El,
         atom: Atom,

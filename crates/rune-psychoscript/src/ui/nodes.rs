@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, col, el, row, spacer, text};
 
-use super::props::{self, Atom, Props, Value};
+use super::props::{self, Atom, OwnedValue, Props, Value};
 use super::{Callback, Env, Frame, Reuse, Slots, top, unwrap_handle, wrap_handle};
 
 type BuiltinFn = fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>;
@@ -31,11 +31,12 @@ pub(crate) fn install_builtins(ctx: &mut HostCtx<'_>, ui: Val) {
 
 fn ui_hex(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     let v = args.get(0);
-    let owned = props::read(ctx, v);
-    let ok = matches!(
-        owned.as_ref(),
-        Value::Str(s) if s.starts_with('#') && matches!(s.len(), 7 | 9) && rune::color::hex(s).is_some()
-    );
+    let ok = props::with_value(ctx, v, |val| {
+        matches!(
+            val,
+            Value::Str(s) if s.starts_with('#') && matches!(s.len(), 7 | 9) && rune::color::hex(s).is_some()
+        )
+    });
     if !ok {
         return Err(ctx.error("ui.hex needs \"#RRGGBB\" or \"#RRGGBBAA\""));
     }
@@ -154,23 +155,24 @@ fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
 
 /// Interpolates `{1}`, `{2}`... placeholders in argument 0 from arguments starting at `values_start`.
 fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result<String, String> {
-    let content = props::read(ctx, args.get(0));
-    let template = match content.as_ref() {
-        Value::Str(s) => s,
-        Value::Num(n) => return Ok(props::format_num(n)),
+    let template = match props::read(ctx, args.get(0)) {
+        OwnedValue::Str(s) => {
+            if args.len() <= values_start {
+                return Ok(s);
+            }
+            s
+        }
+        OwnedValue::Num(n) => return Ok(props::format_num(n)),
         other => {
             return Err(format!(
                 "ui.text needs a string, got {}",
-                props::name(other)
+                props::name(other.as_ref())
             ));
         }
     };
-    if args.len() <= values_start {
-        return Ok(template.to_owned());
-    }
     let count = args.len() - values_start;
     let mut out = String::with_capacity(template.len() + 8 * count);
-    let mut rest = template;
+    let mut rest = template.as_str();
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let after = &rest[open + 1..];
@@ -190,16 +192,20 @@ fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result
         let Some(at) = at else {
             return Err(format!("ui.text: {{{written}}} has no value"));
         };
-        match props::read(ctx, args.get(at)).as_ref() {
-            Value::Str(s) => out.push_str(s),
-            Value::Num(n) => props::push_num(&mut out, n),
-            other => {
-                return Err(format!(
-                    "ui.text: {{{written}}} must be a string or a number, got {}",
-                    props::name(other)
-                ));
+        props::with_value(ctx, args.get(at), |val| match val {
+            Value::Str(s) => {
+                out.push_str(s);
+                Ok(())
             }
-        }
+            Value::Num(n) => {
+                props::push_num(&mut out, n);
+                Ok(())
+            }
+            other => Err(format!(
+                "ui.text: {{{written}}} must be a string or a number, got {}",
+                props::name(other)
+            )),
+        })?;
         rest = &after[digits + 1..];
     }
     out.push_str(rest);
@@ -369,66 +375,66 @@ fn decode_props(
             return;
         }
         match props::atom(name) {
-            Some(Atom::OnPress) => match props::read(ctx, val).as_ref() {
-                Value::Func => press_val = Some(val),
-                Value::Nil => {}
-                other => {
+            Some(Atom::OnPress) => {
+                if ctx.is_fn(val) {
+                    press_val = Some(val);
+                } else if !val.is_nullish() {
                     err = Some(format!(
                         "onPress must be a function, got {}",
-                        props::name(other)
-                    ))
+                        ctx.type_name(val)
+                    ));
                 }
-            },
-            Some(Atom::OnHover) => match props::read(ctx, val).as_ref() {
-                Value::Func => hover_val = Some(val),
-                Value::Nil => {}
-                other => {
+            }
+            Some(Atom::OnHover) => {
+                if ctx.is_fn(val) {
+                    hover_val = Some(val);
+                } else if !val.is_nullish() {
                     err = Some(format!(
                         "onHover must be a function, got {}",
-                        props::name(other)
-                    ))
+                        ctx.type_name(val)
+                    ));
                 }
-            },
-            Some(Atom::OnMiddlePress) => match props::read(ctx, val).as_ref() {
-                Value::Func => middle_val = Some(val),
-                Value::Nil => {}
-                other => {
+            }
+            Some(Atom::OnMiddlePress) => {
+                if ctx.is_fn(val) {
+                    middle_val = Some(val);
+                } else if !val.is_nullish() {
                     err = Some(format!(
                         "onMiddlePress must be a function, got {}",
-                        props::name(other)
-                    ))
+                        ctx.type_name(val)
+                    ));
                 }
-            },
-            Some(Atom::OnDrag) => match props::read(ctx, val).as_ref() {
-                Value::Func => drag_val = Some(val),
-                Value::Nil => {}
-                other => {
+            }
+            Some(Atom::OnDrag) => {
+                if ctx.is_fn(val) {
+                    drag_val = Some(val);
+                } else if !val.is_nullish() {
                     err = Some(format!(
                         "onDrag must be a function, got {}",
-                        props::name(other)
-                    ))
+                        ctx.type_name(val)
+                    ));
                 }
-            },
-            Some(Atom::OnLink) => match props::read(ctx, val).as_ref() {
-                Value::Func => link_val = Some(val),
-                Value::Nil => {}
-                other => {
+            }
+            Some(Atom::OnLink) => {
+                if ctx.is_fn(val) {
+                    link_val = Some(val);
+                } else if !val.is_nullish() {
                     err = Some(format!(
                         "onLink must be a function, got {}",
-                        props::name(other)
-                    ))
+                        ctx.type_name(val)
+                    ));
                 }
-            },
-            Some(Atom::OnScroll) => match props::read(ctx, val).as_ref() {
-                Value::Func => scroll_val = Some(val),
-                Value::Nil => {}
-                other => {
+            }
+            Some(Atom::OnScroll) => {
+                if ctx.is_fn(val) {
+                    scroll_val = Some(val);
+                } else if !val.is_nullish() {
                     err = Some(format!(
                         "onScroll must be a function, got {}",
-                        props::name(other)
-                    ))
+                        ctx.type_name(val)
+                    ));
                 }
-            },
+            }
             Some(atom) => {
                 if let Err(e) = p.decode_val(el, ctx, atom, val, env, is_text) {
                     err = Some(e);

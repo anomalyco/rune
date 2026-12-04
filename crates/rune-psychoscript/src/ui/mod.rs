@@ -619,6 +619,9 @@ pub(crate) fn wrap_handle(ctx: &mut HostCtx<'_>, handle: u64) -> Val {
 /// Extracts the numeric arena handle from a JS element handle object.
 #[inline]
 pub(crate) fn unwrap_handle(ctx: &HostCtx<'_>, v: Val) -> Option<u64> {
+    if !ctx.is_plain_object(v) {
+        return None;
+    }
     ctx.obj_get_f64(v, EL_HANDLE_KEY).map(|n| n as u64)
 }
 

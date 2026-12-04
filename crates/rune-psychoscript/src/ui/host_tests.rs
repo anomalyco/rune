@@ -207,3 +207,59 @@ module.exports = {
     assert!(script.log().is_empty(), "logs: {:?}", script.log());
     assert_eq!(*seen.borrow(), vec![1, 2, 1]);
 }
+
+#[test]
+fn host_node_single_pass_handles_overrides_single_el_child_and_unknown_undefined() {
+    let seen = Rc::new(RefCell::new(Vec::<(String, usize)>::new()));
+    let seen_in = seen.clone();
+    let node = HostNode::new("card", move |args| {
+        let label = args.string("label").unwrap_or("none").to_owned();
+        seen_in.borrow_mut().push((label, args.children.len()));
+        Ok(rune::col().children(std::mem::take(&mut args.children)))
+    })
+    .props(|name| name == "label");
+
+    let src = r#"
+const ui = require("@rune/ui");
+const baseStyle = { label: "base", w: "full", gap: 4 };
+module.exports = {
+    render() {
+        return ui.col({}, [
+            ui.card(baseStyle, { label: "override", pad: 8 }, ui.text("single")),
+            ui.card({ label: "null-over" }, { label: null, w: 120 }, [ui.text("a"), ui.text("b")]),
+        ]);
+    },
+    renderBad() {
+        return ui.card({ label: "x", bogus: undefined });
+    },
+};
+"#;
+    let script = Script::with_options(
+        "host_single_pass",
+        Sources::single(src),
+        ScriptOptions::new().node(node).strict_props(true),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let _ = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "logs: {:?}", script.log());
+    assert_eq!(
+        *seen.borrow(),
+        vec![("override".to_owned(), 1), ("null-over".to_owned(), 2)]
+    );
+
+    let module = script.module().expect("module");
+    let bad_fn = script
+        .with_ctx(|ctx| module.get_fn(ctx, "renderBad"))
+        .flatten()
+        .expect("renderBad");
+    let err = script
+        .try_render_fn::<()>(false, &bad_fn, &[])
+        .err()
+        .expect("unknown undefined prop must still fail in strict_props");
+    assert!(
+        err.message.contains("unknown prop `bogus`"),
+        "unexpected error: {}",
+        err.message
+    );
+}

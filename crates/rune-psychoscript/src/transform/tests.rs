@@ -433,3 +433,73 @@ export default function render() {
         "saveHotState/loadHotState named exports must survive export default function render"
     );
 }
+
+#[test]
+fn contains_esm_keyword_skips_comments_strings_keys_and_member_accesses() {
+    let non_esm_cases = [
+        "const o = { import: avail };",
+        "const o = { export: { kind: \"idle\" } };",
+        "const o = { import /* comment */ : avail, export /* c */ : {} };",
+        "// import x from \"y\"\nconst a = 1;",
+        "/* export default function f() {} */\nconst a = 1;",
+        "const cmd = \"export PATH=/usr/bin\";",
+        "const cmd = 'import x from \"y\"';",
+        "const escaped = \"hello \\\" export default 1\";",
+        "const tpl = `export FOO=${bar(\"export\")}`;",
+        "const nested = `prefix ${`inner export ${1}`} import suffix`;",
+        "obj.export = 1; obj.import = 2;",
+        "if (caps.import && obj?.export) {}",
+        "obj.\n  export = 1;",
+        "const re = /export default 1/g;",
+        "let imported = 1; let exported = 2;",
+    ];
+    for src in non_esm_cases {
+        assert!(
+            !contains_esm_keyword(src),
+            "expected false for non-ESM source: {src}"
+        );
+        let out = transform("init.js", src).expect("zero-copy CJS fast path");
+        assert!(
+            matches!(out, Cow::Borrowed(_)),
+            "expected zero-copy Cow::Borrowed for: {src}"
+        );
+    }
+
+    let esm_cases = [
+        "import x from \"y\";",
+        "import \"y\";",
+        "import { a, b } from \"y\";",
+        "import * as ns from \"y\";",
+        "export default 1;",
+        "export const a = 1;",
+        "export { a };",
+        "export function f() {}",
+        "export * from \"y\";",
+        "const re = /'/;\nexport default 1;",
+        "const re = /`/;\nexport default 1;",
+        "return /`/;\nexport const x = 1;",
+        "const s = `a ${`b`} c`;\nexport const x = 1;",
+        "/* leading comment */ export default function render() {}",
+        // Opus + Gemini adversarial false-negative regression cases:
+        "const esc = s => `<a title=\"${s.replace(/\"/g, \"&quot;\")}\">`; export default esc;",
+        "const s = `${x.replace(/`/g, \"\")}`;\nexport default s;",
+        "const s = `${x.replace(/{/g, \"\")}`;\nexport default s;",
+        "\u{FEFF}export default function render() {}",
+        "\u{00A0}export const x = 1;",
+        "if (c) /`/.test(s);\nexport default 1;",
+        "const x = a / /`/.source.length;\nexport default x;",
+        "let x = a++ / 2; export const y = b / 2;",
+        "let x = obj.return / 2; export const y = b / 2;",
+        "const x = 1.\nexport default x;",
+        "\"a \\\r\n`b\";\nexport default 1;",
+        "// comment\u{2028}export default 1;",
+        "// comment\rexport default 1;",
+        "function f() {} /`/.test(s);\nexport default 1;",
+    ];
+    for src in esm_cases {
+        assert!(
+            contains_esm_keyword(src),
+            "expected true for ESM source: {src}"
+        );
+    }
+}
