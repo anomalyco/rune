@@ -155,3 +155,346 @@ fn on_escape_beats_unfocused_on_key_while_on_key_capture_still_wins() {
     rt.frame(0.0);
     assert_eq!(rt.state.log, ["capture", "on_escape", "on_key"]);
 }
+
+#[derive(Default)]
+struct FocusProbe {
+    edit: TextEdit,
+    ro_edit: TextEdit,
+    anc_ro_edit: TextEdit,
+    aria_dis_edit: TextEdit,
+    capture: Vec<bool>,
+    on_key: Vec<bool>,
+    on_mods: Vec<bool>,
+    key_preview: Vec<bool>,
+    btn_key: Vec<bool>,
+    key_up: Vec<bool>,
+    hover: Vec<bool>,
+    pointer_move: Vec<bool>,
+    wheel: Vec<bool>,
+    secondary: Vec<bool>,
+    drag: Vec<bool>,
+    press: Vec<bool>,
+    focus_changes: Vec<(&'static str, bool, bool)>,
+    polls: Vec<bool>,
+}
+
+impl FocusProbe {
+    fn clear_logs(&mut self) {
+        self.capture.clear();
+        self.on_key.clear();
+        self.on_mods.clear();
+        self.key_preview.clear();
+        self.btn_key.clear();
+        self.key_up.clear();
+        self.hover.clear();
+        self.pointer_move.clear();
+        self.wheel.clear();
+        self.secondary.clear();
+        self.drag.clear();
+        self.press.clear();
+        self.focus_changes.clear();
+        self.polls.clear();
+    }
+}
+
+fn probe_view(s: &FocusProbe, _: &mut Cx<FocusProbe>) -> El {
+    let field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+        .single_line()
+        .key("field")
+        .size(200.0, 28.0)
+        .on_edit(|s: &mut FocusProbe| &mut s.edit)
+        .on_focus_change(|s: &mut FocusProbe, focused, tx| {
+            s.focus_changes.push(("field", focused, tx.text_focused()));
+        });
+    let ro_field = text_input(&s.ro_edit, TextStyle::new(14.0, 400.0))
+        .single_line()
+        .read_only(true)
+        .key("ro_field")
+        .size(200.0, 28.0)
+        .on_edit(|s: &mut FocusProbe| &mut s.ro_edit);
+    let anc_ro = col()
+        .key("ro_wrap")
+        .read_only(true)
+        .size(200.0, 28.0)
+        .child(
+            text_input(&s.anc_ro_edit, TextStyle::new(14.0, 400.0))
+                .single_line()
+                .key("anc_ro_field")
+                .size(200.0, 28.0)
+                .on_edit(|s: &mut FocusProbe| &mut s.anc_ro_edit),
+        );
+    let aria_dis = text_input(&s.aria_dis_edit, TextStyle::new(14.0, 400.0))
+        .single_line()
+        .aria_disabled(true)
+        .key("aria_dis_field")
+        .size(200.0, 28.0)
+        .on_edit(|s: &mut FocusProbe| &mut s.aria_dis_edit);
+    let btn = el()
+        .key("btn")
+        .size(100.0, 28.0)
+        .focusable(true)
+        .on_press_tx(|s: &mut FocusProbe, tx| s.press.push(tx.text_focused()))
+        .on_focus_change(|s: &mut FocusProbe, focused, tx| {
+            s.focus_changes.push(("btn", focused, tx.text_focused()));
+        })
+        .on_key(|s: &mut FocusProbe, _, tx| {
+            s.btn_key.push(tx.text_focused());
+            false
+        });
+    let canvas_keep = el()
+        .key("canvas_keep")
+        .size(100.0, 28.0)
+        .preserve_focus_on_press(true)
+        .on_hover_change(|s: &mut FocusProbe, _, tx| s.hover.push(tx.text_focused()))
+        .on_pointer_move_local(|s: &mut FocusProbe, _, tx| s.pointer_move.push(tx.text_focused()))
+        .on_wheel(|s: &mut FocusProbe, _, tx| {
+            s.wheel.push(tx.text_focused());
+            true
+        })
+        .on_secondary_press(|s: &mut FocusProbe, _, tx| s.secondary.push(tx.text_focused()))
+        .on_drag(|s: &mut FocusProbe, _, tx| s.drag.push(tx.text_focused()));
+    let canvas_blur = el()
+        .key("canvas_blur")
+        .size(100.0, 28.0)
+        .on_press_tx(|s: &mut FocusProbe, tx| s.press.push(tx.text_focused()));
+
+    col()
+        .key("root")
+        .size(300.0, 260.0)
+        .on_key_preview(|s: &mut FocusProbe, _, tx| {
+            s.key_preview.push(tx.text_focused());
+            false
+        })
+        .on_key_up(|s: &mut FocusProbe, _, tx| {
+            s.key_up.push(tx.text_focused());
+            true
+        })
+        .child(field)
+        .child(ro_field)
+        .child(anc_ro)
+        .child(aria_dis)
+        .child(btn)
+        .child(canvas_keep)
+        .child(canvas_blur)
+}
+
+fn probe_runtime() -> Runtime<FocusProbe> {
+    let mut rt = Runtime::new(FocusProbe::default(), probe_view, (300.0, 260.0), Env::new(true, 1.0));
+    rt.set_modifier_keys(true);
+    rt.hooks.on_key_capture = Some(|s, _, tx| {
+        s.capture.push(tx.text_focused());
+        false
+    });
+    rt.on_key = Some(|s, _, tx| {
+        s.on_key.push(tx.text_focused());
+        false
+    });
+    rt.hooks.on_mods = Some(|s, _, tx| s.on_mods.push(tx.text_focused()));
+    rt.poll = Some(|s, _, tx| {
+        s.polls.push(tx.text_focused());
+        false
+    });
+    rt.frame(0.0);
+    rt.state.clear_logs();
+    rt
+}
+
+fn probe_click(rt: &mut Runtime<FocusProbe>, key: &str) {
+    let (x, y) = rt.find(key).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+}
+
+fn run_all_handlers(rt: &mut Runtime<FocusProbe>, expect: bool, label: &str) {
+    use crate::{Modifier, PhysicalInput, PhysicalKeyCode};
+    rt.state.clear_logs();
+
+    // Unhandled function key reaches on_key_capture, on_key_preview (when focused), and window on_key.
+    rt.key(KeyEvent { key: Key::Function(5), mods: Mods::default() });
+    rt.frame(0.0);
+    // Unhandled chord (Ctrl+W) also falls through an editable field to window on_key.
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    rt.key(KeyEvent { key: Key::Command('w'), mods: ctrl });
+    rt.frame(0.0);
+    // Lone modifier via direct Key::Modifier and via PhysicalInput::Key both reach window on_key.
+    rt.key(KeyEvent { key: Key::Modifier { modifier: Modifier::ControlLeft, pressed: true }, mods: ctrl });
+    rt.frame(0.0);
+    rt.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::ControlLeft,
+        mods: Mods::default(),
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Default::default(),
+    });
+    rt.frame(0.0);
+    rt.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::ControlLeft,
+        mods: ctrl,
+        pressed: false,
+        repeat: false,
+        text: None,
+        consumed_mods: Default::default(),
+    });
+    rt.frame(0.0);
+    // Explicit key-up reaches on_key_up.
+    rt.key_up(KeyEvent { key: Key::Function(5), mods: Mods::default() });
+    rt.frame(0.0);
+    // Modifier state change reaches App::on_modifiers.
+    rt.physical_input(PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    rt.frame(0.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.0);
+
+    // Pointer handlers over canvas_keep (preserve_focus_on_press keeps current focus intact).
+    let (cx, cy) = rt.find("canvas_keep").unwrap();
+    rt.pointer_leave();
+    rt.frame(0.0);
+    rt.pointer_move(cx, cy);
+    rt.frame(0.0);
+    rt.wheel_xy(cx, cy, 0.0, -12.0);
+    rt.frame(0.0);
+    rt.secondary_down(cx, cy);
+    rt.secondary_up(cx, cy);
+    rt.frame(0.0);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx + 6.0, cy);
+    rt.pointer_up(cx + 6.0, cy);
+    rt.frame(0.0);
+
+    // Runtime::update reads the same Tx state.
+    let mut update_seen = None;
+    rt.update(|_, tx| update_seen = Some(tx.text_focused()));
+
+    let s = &rt.state;
+    assert!(!s.capture.is_empty() && s.capture.iter().all(|&v| v == expect), "{label}: capture = {:?}", s.capture);
+    assert!(s.on_key.len() >= 4 && s.on_key.iter().all(|&v| v == expect), "{label}: on_key = {:?}", s.on_key);
+    assert!(!s.on_mods.is_empty() && s.on_mods.iter().all(|&v| v == expect), "{label}: on_mods = {:?}", s.on_mods);
+    assert!(!s.key_up.is_empty() && s.key_up.iter().all(|&v| v == expect), "{label}: key_up = {:?}", s.key_up);
+    assert!(!s.hover.is_empty() && s.hover.iter().all(|&v| v == expect), "{label}: hover = {:?}", s.hover);
+    assert!(!s.pointer_move.is_empty() && s.pointer_move.iter().all(|&v| v == expect), "{label}: pointer_move = {:?}", s.pointer_move);
+    assert!(!s.wheel.is_empty() && s.wheel.iter().all(|&v| v == expect), "{label}: wheel = {:?}", s.wheel);
+    assert!(!s.secondary.is_empty() && s.secondary.iter().all(|&v| v == expect), "{label}: secondary = {:?}", s.secondary);
+    assert!(!s.drag.is_empty() && s.drag.iter().all(|&v| v == expect), "{label}: drag = {:?}", s.drag);
+    assert!(!s.polls.is_empty() && s.polls.iter().all(|&v| v == expect), "{label}: polls = {:?}", s.polls);
+    assert_eq!(update_seen, Some(expect), "{label}: update");
+}
+
+#[test]
+fn text_focused_reports_in_key_modifier_pointer_poll_and_update_handlers() {
+    use crate::{PhysicalInput, PhysicalKeyCode};
+    let mut rt = probe_runtime();
+
+    // 1. Unfocused: every handler sees false.
+    assert_eq!(rt.focused_key(), None);
+    run_all_handlers(&mut rt, false, "unfocused");
+
+    // 2. Focused button: every handler (including El::on_key and El::on_key_preview) sees false.
+    probe_click(&mut rt, "btn");
+    assert_eq!(rt.focused_key().as_deref(), Some("btn"));
+    run_all_handlers(&mut rt, false, "focused button");
+    assert!(!rt.state.key_preview.is_empty() && rt.state.key_preview.iter().all(|&v| !v));
+    assert!(!rt.state.btn_key.is_empty() && rt.state.btn_key.iter().all(|&v| !v));
+
+    // 3. Focused editable text field: every handler sees true.
+    probe_click(&mut rt, "field");
+    assert_eq!(rt.focused_key().as_deref(), Some("field"));
+    run_all_handlers(&mut rt, true, "focused editable field");
+    assert!(!rt.state.key_preview.is_empty() && rt.state.key_preview.iter().all(|&v| v));
+
+    // 4. Ctrl+A inside the field followed by Ctrl release: window on_key sees text_focused == true
+    //    on the trailing Ctrl release so a lone-Ctrl tap handler ignores it.
+    rt.state.edit.insert("hello");
+    rt.state.clear_logs();
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    rt.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::ControlLeft,
+        mods: Mods::default(),
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Default::default(),
+    });
+    rt.frame(0.0);
+    rt.physical_key_input(
+        PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyA,
+            mods: ctrl,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Default::default(),
+        },
+        KeyEvent { key: Key::Command('a'), mods: ctrl },
+        Some('a'),
+    );
+    rt.frame(0.0);
+    rt.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::ControlLeft,
+        mods: ctrl,
+        pressed: false,
+        repeat: false,
+        text: None,
+        consumed_mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.on_key, vec![true, true], "both Ctrl press and release after Ctrl+A see text_focused");
+}
+
+#[test]
+fn text_focused_is_false_for_read_only_and_aria_disabled_text_fields() {
+    let mut rt = probe_runtime();
+
+    for key in ["ro_field", "anc_ro_field", "aria_dis_field"] {
+        probe_click(&mut rt, key);
+        assert_eq!(rt.focused_key().as_deref(), Some(key), "{key} should hold focus");
+        run_all_handlers(&mut rt, false, key);
+    }
+}
+
+#[test]
+fn text_focused_tracks_focus_and_blur_transitions() {
+    let mut rt = probe_runtime();
+
+    // Clicking the editable field notifies on_focus_change(true) with text_focused == true.
+    probe_click(&mut rt, "field");
+    assert_eq!(rt.state.focus_changes, vec![("field", true, true)]);
+
+    // Escape blurs the field: on_key_capture sees the pre-key focus (true), while
+    // on_focus_change(false) and subsequent handlers see false.
+    rt.state.clear_logs();
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.focused_key(), None);
+    assert_eq!(rt.state.capture, vec![true], "on_key_capture sees focus as Escape arrived");
+    assert_eq!(rt.state.focus_changes, vec![("field", false, false)], "on_focus_change(false) sees post-blur false");
+    run_all_handlers(&mut rt, false, "after Escape blur");
+
+    // Clicking a plain canvas without preserve_focus_on_press blurs before on_press_tx runs.
+    probe_click(&mut rt, "field");
+    rt.state.clear_logs();
+    probe_click(&mut rt, "canvas_blur");
+    assert_eq!(rt.focused_key(), None);
+    assert_eq!(rt.state.focus_changes, vec![("field", false, false)]);
+    assert_eq!(rt.state.press, vec![false], "canvas on_press_tx runs after blur");
+
+    // Moving focus from the field to a button notifies both with false and runs button press with false.
+    probe_click(&mut rt, "field");
+    rt.state.clear_logs();
+    probe_click(&mut rt, "btn");
+    assert_eq!(rt.focused_key().as_deref(), Some("btn"));
+    assert_eq!(rt.state.focus_changes, vec![("field", false, false), ("btn", true, false)]);
+    assert_eq!(rt.state.press, vec![false]);
+
+    // Programmatic Tx::focus and Tx::blur update text_focused too.
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+    let mut seen = None;
+    rt.update(|_, tx| seen = Some(tx.text_focused()));
+    assert_eq!(seen, Some(true));
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.0);
+    rt.update(|_, tx| seen = Some(tx.text_focused()));
+    assert_eq!(seen, Some(false));
+}

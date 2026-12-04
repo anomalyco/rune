@@ -91,10 +91,16 @@ impl Tx {
         self.focused.as_deref()
     }
 
-    /// In [`App::on_key_capture`](crate::App::on_key_capture), whether a text field that takes
-    /// typing has focus (not a read-only or disabled one): the keys it edits with (letters,
-    /// arrows, Home and End, Cmd/Ctrl+A, C, V, X and Z) are its own, so a window-wide keymap
-    /// leaves them to it. False in other handlers, which know their own focus.
+    /// Whether a text field that takes typing has focus (not a read-only or disabled one), at the
+    /// same point in the event lifecycle as [`Tx::focused`]: in a key handler (including
+    /// [`App::on_key_capture`](crate::App::on_key_capture), window `on_key`, lone modifiers under
+    /// [`App::modifier_keys`](crate::App::modifier_keys), and key releases), when the key arrived;
+    /// in a press handler, after the press moved focus; in
+    /// [`App::on_modifiers`](crate::App::on_modifiers), pointer, drag, wheel, focus-change,
+    /// `poll`, and `update` handlers, the focus as they run.
+    ///
+    /// Use this in window-wide keymaps, modifier observers, and canvas pointer handlers so typing
+    /// keys, lone modifier taps, and modifier-held gestures leave a focused text field alone.
     pub fn text_focused(&self) -> bool {
         self.text_focused
     }
