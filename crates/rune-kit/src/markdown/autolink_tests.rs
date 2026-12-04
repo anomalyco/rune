@@ -314,7 +314,7 @@ fn cached_doc_and_stream_match_uncached_across_all_option_combinations() {
 
     let combos: Vec<Dialect> = [true, false]
         .into_iter()
-        .flat_map(|autolink| [false, true].into_iter().map(move |hard_breaks| Dialect { autolink, hard_breaks, html_as_text: false }))
+        .flat_map(|autolink| [false, true].into_iter().map(move |hard_breaks| Dialect { autolink, hard_breaks, ..Dialect::default() }))
         .collect();
 
     // Prefix-by-prefix streaming and settled parses, alternating option combinations on the same text.
@@ -343,11 +343,11 @@ fn cached_doc_and_stream_match_uncached_across_all_option_combinations() {
 
     // Bare URLs stay plain when autolink is off, while explicit links and angle-bracket links still work.
     for hard_breaks in [false, true] {
-        let ((blocks_off, ..), _) = doc_cached_with_meta(doc, Dialect { autolink: false, hard_breaks, html_as_text: false });
+        let ((blocks_off, ..), _) = doc_cached_with_meta(doc, Dialect { autolink: false, hard_breaks, ..Dialect::default() });
         let Block::Para(p0) = &blocks_off[0] else { panic!("{blocks_off:?}") };
         let urls: Vec<&str> = p0.links.iter().map(|(_, _, u)| u.as_str()).collect();
         assert_eq!(urls, ["https://explicit.example", "https://angle.example"]);
-        let ((blocks_on, ..), _) = doc_cached_with_meta(doc, Dialect { autolink: true, hard_breaks, html_as_text: false });
+        let ((blocks_on, ..), _) = doc_cached_with_meta(doc, Dialect { autolink: true, hard_breaks, ..Dialect::default() });
         let Block::Para(p0_on) = &blocks_on[0] else { panic!("{blocks_on:?}") };
         let urls_on: Vec<&str> = p0_on.links.iter().map(|(_, _, u)| u.as_str()).collect();
         assert_eq!(urls_on, ["https://bare.example", "https://explicit.example", "https://angle.example"]);

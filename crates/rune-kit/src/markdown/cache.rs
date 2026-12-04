@@ -297,6 +297,12 @@ pub fn parse_cached(src: &str) -> Rc<Vec<Block>> {
     doc_cached(src).0
 }
 
+/// [`parse_with`] memoised by `(src, dialect)` on this thread, sharing the parse cache with
+/// [`Markdown`], [`find_with`], and [`Rendered::new_with`].
+pub fn parse_cached_with(src: &str, dialect: Dialect) -> Rc<Vec<Block>> {
+    doc_cached_with_meta(src, dialect).0.0
+}
+
 pub(super) fn doc_cached(src: &str) -> Doc {
     doc_cached_with_meta(src, Dialect::default()).0
 }

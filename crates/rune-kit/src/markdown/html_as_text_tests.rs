@@ -407,7 +407,7 @@ fn parse_cache_memo_and_streaming_keep_dialects_separate_and_incremental() {
         .into_iter()
         .flat_map(|autolink| {
             [false, true].into_iter().flat_map(move |hard_breaks| {
-                [false, true].into_iter().map(move |html_as_text| Dialect { autolink, hard_breaks, html_as_text })
+                [false, true].into_iter().map(move |html_as_text| Dialect { autolink, hard_breaks, html_as_text, ..Dialect::default() })
             })
         })
         .collect();

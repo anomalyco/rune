@@ -2,11 +2,13 @@
 
 use super::Markdown;
 
-/// Parse-time dialect options for [`Markdown`], [`find_with`](super::find_with) and
+/// Parse-time dialect options for [`Markdown`], [`parse_with`](super::parse_with),
+/// [`parse_cached_with`](super::parse_cached_with), [`find_with`](super::find_with) and
 /// [`Rendered::new_with`](super::Rendered::new_with).
 ///
 /// Defaults match [`Markdown::new`]: bare URL autolinking on (`autolink(true)`), CommonMark soft
-/// breaks (`hard_breaks(false)`), and raw HTML dropped (`html_as_text(false)`).
+/// breaks (`hard_breaks(false)`), raw HTML dropped (`html_as_text(false)`), and inline `$…$`
+/// math rejecting any following ASCII word character (`math_allow_suffix(false)`).
 ///
 /// ```
 /// # use rune_kit::markdown::{Case, Dialect, find_with};
@@ -19,6 +21,7 @@ pub struct Dialect {
     pub(super) autolink: bool,
     pub(super) hard_breaks: bool,
     pub(super) html_as_text: bool,
+    pub(super) math_allow_suffix: bool,
 }
 
 impl Default for Dialect {
@@ -28,9 +31,10 @@ impl Default for Dialect {
 }
 
 impl Dialect {
-    /// Default Markdown dialect: `autolink(true)`, `hard_breaks(false)`, `html_as_text(false)`.
+    /// Default Markdown dialect: `autolink(true)`, `hard_breaks(false)`, `html_as_text(false)`,
+    /// `math_allow_suffix(false)`.
     pub const fn new() -> Self {
-        Self { autolink: true, hard_breaks: false, html_as_text: false }
+        Self { autolink: true, hard_breaks: false, html_as_text: false, math_allow_suffix: false }
     }
 
     /// Whether bare `https://…`, `http://…` and `www.…` URLs are autolinked (`true` by default;
@@ -53,9 +57,22 @@ impl Dialect {
         self.html_as_text = on;
         self
     }
+
+    /// Whether inline `$…$` math allows an immediately following non-digit ASCII suffix such as
+    /// `$(2+1)$D` or `$n$th` (`false` by default; see [`Markdown::math_allow_suffix`]).
+    pub const fn math_allow_suffix(mut self, on: bool) -> Self {
+        self.math_allow_suffix = on;
+        self
+    }
 }
 
 impl Markdown {
+    /// Replaces every parse-time dialect option at once (see [`Dialect`]).
+    pub fn dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
     /// Whether bare `https://…`, `http://…` and `www.…` URLs in plain text are autolinked
     /// (`true` by default).
     /// This is URL-only: bare email addresses remain text; `<name@example.org>` still links.
@@ -102,6 +119,29 @@ impl Markdown {
     /// ```
     pub fn html_as_text(mut self, on: bool) -> Self {
         self.dialect.html_as_text = on;
+        self
+    }
+
+    /// Uses Pandoc's `tex_math_dollars` closing-delimiter rule for inline `$…$` math (`false` by
+    /// default; applies with the `math` feature).
+    ///
+    /// Off (the default), a closing `$` rejects any immediately following ASCII word character
+    /// (`[A-Za-z0-9_]`), keeping shell variables like `$HOME/$USER` and `$PATH:$HOME` literal.
+    /// On, only a following ASCII digit (`[0-9]`) blocks the closing `$`, so ASCII suffixes such
+    /// as `$(2+1)$D`, `$n$th`, and `$x$s` parse as inline math with the suffix immediately
+    /// adjacent (and stay rendered while streaming), while currency (`$5 and $6`, `$5.00/$6.00`),
+    /// opening-delimiter, whitespace, escaping, code-span, and unclosed-math rules stay unchanged.
+    /// When enabled, literal shell expressions such as `$HOME/$USER` need backticks or `\$`.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Markdown};
+    /// # let kit = Kit::neutral(true);
+    /// let view = Markdown::new("Implement a $(2+1)$D UPPE solver.")
+    ///     .math_allow_suffix(true)
+    ///     .build(&kit);
+    /// ```
+    pub fn math_allow_suffix(mut self, on: bool) -> Self {
+        self.dialect.math_allow_suffix = on;
         self
     }
 }
