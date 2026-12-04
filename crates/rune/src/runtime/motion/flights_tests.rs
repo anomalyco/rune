@@ -11,6 +11,7 @@ fn flight(id: NodeId) -> Launched {
         shift: [0.0; 2],
         drawn: None,
         drift: [0.0; 2],
+        pass: None,
         folded: [0.0; 2],
         folded_at: [0.0; 2],
         from_clip: None,
@@ -202,8 +203,8 @@ fn slot_clip_unrolls_hidden_top_across_x_travel_when_y_already_landed() {
     assert!((clip[1] - 425.0).abs() < 0.5, "hidden_top should still clip at 425 while x travels: {clip:?}");
 }
 
-#[test]
-fn a_launch_rides_offsets_that_glide_under_it_and_blends_away_a_commits_jump() {
+/// A launch at `NodeId(10)` taken off under a scroll offset of `(0, -100)`, and its scene.
+fn scrolled_launch() -> (Launches, Scene, NodeId) {
     let mut launches = Launches::default();
     launches.wait(NodeId(1), "u-1/bubble".into(), [0.0, 500.0], None, [0.0; 4], None, false);
     let asked = mounts(&mut launches);
@@ -213,15 +214,24 @@ fn a_launch_rides_offsets_that_glide_under_it_and_blends_away_a_commits_jump() {
     launches.take_off(asked[0].0, f);
     let mut scene = Scene::default();
     scene.insert(id, rune_motion::NodeSpec::new(MRect::new(0.0, 400.0, 200.0, 40.0)), rune_motion::Mount::Initial);
-    // Frame `k` (at 100 frames a second) after commit `commit`, with the travel and the
-    // timeline's scroll offset outside the scene: what the launch adds to that offset.
-    let mut fix = |k: u32, travel: f32, offset_y: f32, commit: u64| {
-        scene.set_time(f64::from(k) / 100.0);
-        scene.set(id, prop::TRAVEL, rune_motion::Vec2::new(travel, travel));
-        scene.present();
-        let y = launches.offset_fix(&scene, id, [0.0, offset_y], commit)[1];
-        (y * 1000.0).round() / 1000.0
-    };
+    (launches, scene, id)
+}
+
+/// One paint pass of frame `k` (at 100 frames a second) after commit `commit`, with the travel
+/// and the scroll offset outside the scene: what the launch adds to that offset.
+fn pass(rig: &mut (Launches, Scene, NodeId), k: u32, travel: f32, offset_y: f32, commit: u64, live: bool) -> f32 {
+    let (launches, scene, id) = rig;
+    scene.set_time(f64::from(k) / 100.0);
+    scene.set(*id, prop::TRAVEL, rune_motion::Vec2::new(travel, travel));
+    scene.present();
+    let y = launches.offset_fix(scene, *id, [0.0, offset_y], commit, live)[1];
+    (y * 1000.0).round() / 1000.0
+}
+
+#[test]
+fn a_launch_rides_offsets_that_glide_under_it_and_blends_away_a_commits_jump() {
+    let rig = &mut scrolled_launch();
+    let mut fix = |k, travel, y, commit| pass(rig, k, travel, y, commit, true);
     // Its takeoff frame: the scroll hasn't moved yet, so it adds nothing.
     assert_eq!(fix(0, 0.0, -100.0, 1), 0.0);
     // The scroll glides 10 pt up with no commit: the message rides all of it, as the rows
@@ -237,6 +247,56 @@ fn a_launch_rides_offsets_that_glide_under_it_and_blends_away_a_commits_jump() {
     assert_eq!(fix(5, 0.75, -185.0, 3), 10.0, "40 * (1 - 0.75)");
     // Landed, it is drawn exactly where its destination is.
     assert_eq!(fix(6, 1.0, -187.0, 3), 0.0);
+}
+
+#[test]
+fn a_repaint_at_takeoff_blends_a_kept_scrolls_jump_instead_of_riding_it() {
+    let rig = &mut scrolled_launch();
+    assert_eq!(pass(rig, 0, 0.0, -100.0, 1, true), 0.0, "first pass of the takeoff frame");
+    // A kept scroll moves the offset 40 pt and the frame paints again, at the same time and
+    // commit: that is still the takeoff's jump, held where its source was seen.
+    assert_eq!(pass(rig, 0, 0.0, -140.0, 1, true), 40.0, "not ridden: the message stays put");
+    // The next frame glides 10 pt with no commit, from where the frame's last pass left it.
+    assert_eq!(pass(rig, 1, 0.2, -150.0, 1, true), 32.0, "(-110 + 150) * (1 - 0.2)");
+}
+
+#[test]
+fn a_repaint_keeps_the_glides_speed_for_the_next_commit_frame() {
+    let rig = &mut scrolled_launch();
+    pass(rig, 0, 0.0, -100.0, 1, true);
+    pass(rig, 1, 0.2, -110.0, 1, true);
+    // A frame whose first pass sees the scroll still, then a kept scroll moves it 10 pt and
+    // the frame paints again: the glide's speed is what the frame's last pass saw.
+    pass(rig, 2, 0.4, -110.0, 1, true);
+    assert_eq!(pass(rig, 2, 0.4, -120.0, 1, true), 0.0);
+    // A commit frame that carries on that glide rides all of it.
+    assert_eq!(pass(rig, 3, 0.5, -130.0, 2, true), 0.0, "rides 10 pt at the glide's speed, not 0");
+}
+
+#[test]
+fn an_isolated_capture_reads_a_launch_without_moving_it() {
+    let (mut captured, mut plain) = (scrolled_launch(), scrolled_launch());
+    for rig in [&mut captured, &mut plain] {
+        pass(rig, 0, 0.0, -100.0, 1, true);
+        pass(rig, 1, 0.2, -110.0, 1, true);
+    }
+    // A capture between frames paints the subtree under offsets of its own, as one more pass
+    // of the frame, and the frames after it draw as if it never happened.
+    pass(&mut captured, 1, 0.2, -300.0, 1, false);
+    assert_eq!(pass(&mut captured, 2, 0.4, -180.0, 2, true), pass(&mut plain, 2, 0.4, -180.0, 2, true));
+    assert_eq!(pass(&mut captured, 3, 0.5, -190.0, 2, true), pass(&mut plain, 3, 0.5, -190.0, 2, true));
+}
+
+#[test]
+fn back_to_back_commits_slow_the_speed_a_later_jump_is_ridden_at() {
+    let rig = &mut scrolled_launch();
+    pass(rig, 0, 0.0, -100.0, 1, true);
+    pass(rig, 1, 0.1, -120.0, 1, true);
+    // Streaming commits every frame while the glide slows to 5 pt a frame: each is ridden.
+    assert_eq!(pass(rig, 2, 0.2, -125.0, 2, true), 0.0);
+    assert_eq!(pass(rig, 3, 0.3, -130.0, 3, true), 0.0);
+    // A commit then jumps it 40 pt more: only the glide's 5 pt is ridden, not its 20 pt peak.
+    assert_eq!(pass(rig, 4, 0.5, -175.0, 4, true), 20.0, "(45 - 5) * (1 - 0.5)");
 }
 
 #[test]
