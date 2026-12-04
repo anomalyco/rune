@@ -1,0 +1,1 @@
+- **Element inspection**: emitted `textSize` (laid-out `[width, height]` in window points, omitted for non-text and secure elements), `truncate`, `textCut` (omitted for secure elements), and `clips` in `--tree` JSON when present or true, matching `ElementInfo::{text_size, truncate, text_cut, clips}`.

@@ -553,6 +553,18 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if secure {
                 v["secure"] = true.into();
             }
+            if let Some(sz) = e.text_size && !secure {
+                v["textSize"] = sz.map(r2).to_vec().into();
+            }
+            if e.truncate {
+                v["truncate"] = true.into();
+            }
+            if e.text_cut && !secure {
+                v["textCut"] = true.into();
+            }
+            if e.clips {
+                v["clips"] = true.into();
+            }
             if e.rect.iter().zip(e.target.iter()).any(|(a, b)| (a - b).abs() > 0.01) {
                 v["target"] = e.target.map(r2).to_vec().into();
             }
