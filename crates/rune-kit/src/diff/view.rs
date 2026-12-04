@@ -48,6 +48,7 @@ type SelectFn<S> = Rc<dyn Fn(&mut S, Option<LineRange>, &mut Tx)>;
 type CommentFn<S> = Rc<dyn Fn(&mut S, LineRange, &mut Tx)>;
 type CommentFilterFn = Rc<dyn Fn(usize, LineRef) -> bool>;
 type VisibleFileFn<S> = Rc<dyn Fn(&mut S, usize)>;
+type FileToggleFn<S> = Rc<dyn Fn(&mut S, usize, bool, &mut Tx)>;
 
 trait DiffBind {
     fn has_comment(&self) -> bool;
@@ -75,6 +76,7 @@ struct DiffHandlers<S> {
     on_comment: Option<CommentFn<S>>,
     comment_filter: Option<CommentFilterFn>,
     on_visible_file: Option<VisibleFileFn<S>>,
+    on_file_toggle: Option<FileToggleFn<S>>,
 }
 
 impl<S: 'static> DiffBind for DiffHandlers<S> {
@@ -157,8 +159,14 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     }
 
     fn bind_toggle_file(&self, el: El, f: usize, sticky: bool) -> El {
-        let get = self.get_mut.clone();
-        el.on_press_tx(move |s: &mut S, tx| toggle_file(get(s), f, sticky, tx))
+        let (get, on_toggle) = (self.get_mut.clone(), self.on_file_toggle.clone());
+        el.on_press_tx(move |s: &mut S, tx| {
+            if let Some(expanded) = toggle_file(get(s), f, sticky, tx)
+                && let Some(cb) = &on_toggle
+            {
+                cb(s, f, expanded, tx);
+            }
+        })
     }
 }
 
@@ -221,6 +229,7 @@ impl<S: 'static> DiffView<S> {
                 on_comment: None,
                 comment_filter: None,
                 on_visible_file: None,
+                on_file_toggle: None,
             },
         }
     }
@@ -331,6 +340,36 @@ impl<S: 'static> DiffView<S> {
     /// Called when the file at the top of the view changes as it scrolls, to follow it in a
     /// file tree.
     pub fn on_visible_file(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self { self.handlers.on_visible_file = Some(Rc::new(f)); self }
+
+    /// Called when the user expands (`expanded == true`) or collapses (`expanded == false`) a
+    /// file through the built-in file header or sticky header toggle button (pointer, keyboard,
+    /// or assistive `Click` / `Expand` / `Collapse` action), after [`DiffState`] has updated and
+    /// any sticky-header scroll-to-file has been queued.
+    ///
+    /// Does not fire on programmatic [`DiffState::set_collapsed`] or
+    /// [`DiffState::scroll_to_line`] calls, and is unused when [`Self::file_header`] replaces
+    /// the built-in header.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
+    /// # struct App { diff: DiffState }
+    /// # impl App { fn load_patch(&mut self, _: usize) {} }
+    /// # let s = &App { diff: DiffState::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+    ///     .on_file_toggle(|s: &mut App, file, expanded, _| {
+    ///         if expanded {
+    ///             s.load_patch(file);
+    ///         }
+    ///     })
+    ///     .build(s, &k)
+    /// # ;
+    /// ```
+    pub fn on_file_toggle(mut self, f: impl Fn(&mut S, usize, bool, &mut Tx) + 'static) -> Self {
+        self.handlers.on_file_toggle = Some(Rc::new(f));
+        self
+    }
 
     /// Draws kit scroll bars on the diff's viewport using [`ScrollBarStyle::from_kit`] when `on`
     /// is true, following [`rune::system_scroll_bars`]. When lines are unwrapped (unified or

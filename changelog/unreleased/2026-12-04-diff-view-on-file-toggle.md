@@ -1,0 +1,1 @@
+- Add `DiffView::on_file_toggle(impl Fn(&mut S, usize, bool, &mut Tx) + 'static)` in `rune-kit` to notify apps when a user expands (`true`) or collapses (`false`) a file via the built-in inline or sticky file header toggle button (pointer, touch, keyboard, or assistive action), without firing on programmatic `DiffState::set_collapsed` or `DiffState::scroll_to_line` calls.
