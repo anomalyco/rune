@@ -176,16 +176,27 @@ impl ImageAtlas {
         filter: ImageFilter,
         mut on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
+        let existing_slot = self.slots.get(&(pixels.id, 0))
+            .filter(|s| !s.relocate && s.generation != 0)
+            .map(|s| (s.w, s.h, s.generation));
         #[cfg(test)]
         let lock_start = rune_core::time::now();
-        let (frame_w, frame_h, generation, data) = {
+        let (frame_w, frame_h, generation, data, dirty_rects) = {
             let frame = pixels.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             if frame.width == 0 || frame.height == 0 || frame.width > crate::MAX_SIDE || frame.height > crate::MAX_SIDE {
                 #[cfg(test)]
                 { self.last_lock_hold = lock_start.elapsed(); }
                 return None;
             }
-            (frame.width, frame.height, frame.generation, frame.data.clone())
+            let dirty_rects = match (&frame.data, existing_slot) {
+                (FrameData::Rgba(_), Some((sw, sh, sgen)))
+                    if sw == frame.width && sh == frame.height && sgen != frame.generation =>
+                {
+                    frame.dirty.rects_since(sgen, frame.width, frame.height)
+                }
+                _ => None,
+            };
+            (frame.width, frame.height, frame.generation, frame.data.clone(), dirty_rects)
         };
         #[cfg(test)]
         { self.last_lock_hold = lock_start.elapsed(); }
@@ -274,18 +285,38 @@ impl ImageAtlas {
         slot.last_frame = self.frame;
         self.pages[slot.page].touched = true;
         if slot.generation != generation || slot.frame != shown {
+            let prev_gen = slot.generation;
             slot.generation = generation;
             slot.frame = shown;
             #[cfg(debug_assertions)]
             { self.copies += 1; }
+            let partial = dirty_rects.filter(|_| level == 0 && shown == 0 && prev_gen != 0);
             let page = &mut self.pages[slot.page];
             if !page.data.is_empty() {
-                let row = (page.width * 4) as usize;
-                for line in 0..h as usize {
-                    let dst = (slot.y as usize + line) * row + slot.x as usize * 4;
-                    let src = line * w as usize * 4;
-                    page.data[dst..dst + w as usize * 4].copy_from_slice(&bytes[src..src + w as usize * 4]);
-                    on_copy_row(line);
+                if let Some(rects) = partial {
+                    for r in rects {
+                        page.copy_subrect_cpu(slot.x, slot.y, w, r, bytes, &mut on_copy_row);
+                    }
+                } else {
+                    page.copy_subrect_cpu(slot.x, slot.y, w, [0, 0, w, h], bytes, &mut on_copy_row);
+                }
+            } else if let Some(rects) = partial {
+                for r in rects {
+                    let [rx, ry, rw, rh] = r;
+                    let patch = crate::pixels::extract_subrect(bytes, w, r);
+                    page.queue_pending(crate::shelf::PendingWrite {
+                        x: slot.x + rx,
+                        y: slot.y + ry,
+                        w: rw,
+                        h: rh,
+                        slot_x: slot.x,
+                        slot_y: slot.y,
+                        slot_w: slot.w,
+                        level: 0,
+                        frame: 0,
+                        data: crate::shelf::PendingData::Patch(patch),
+                    });
+                    page.mark_dirty_rows(slot.y + ry, slot.y + ry + rh);
                 }
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -303,13 +334,15 @@ impl ImageAtlas {
                     y: slot.y,
                     w,
                     h,
+                    slot_x: slot.x,
+                    slot_y: slot.y,
+                    slot_w: slot.w,
                     level,
                     frame: shown,
                     data: pending_data,
                 });
+                page.mark_dirty_rows(slot.y, slot.y + h);
             }
-            let (y0, y1) = (slot.y, slot.y + h);
-            page.dirty = Some(page.dirty.map_or((y0, y1), |(a, b)| (a.min(y0), b.max(y1))));
         }
         let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut };
         let held = (!animated).then_some(Held { id: pixels.id, level, generation, limit, placed });
@@ -568,7 +601,7 @@ impl ImageAtlas {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
                     continue;
                 }
-                if pending.iter().any(|p| p.x == slot.x && p.y == slot.y && p.w == slot.w && p.h == slot.h) {
+                if pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h)) {
                     continue;
                 }
                 let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
@@ -576,6 +609,12 @@ impl ImageAtlas {
             }
         }
         for p in &pending {
+            if need_full
+                && p.data.is_patch()
+                && !pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
+            {
+                continue;
+            }
             if p.x + p.w <= page_w && p.y + p.h <= page_h
                 && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
             {
@@ -605,12 +644,17 @@ impl ImageAtlas {
             if slot.page != index || slot.x + slot.w > page.width || slot.y + slot.h > page.height {
                 continue;
             }
-            if page.pending.iter().any(|p| p.x == slot.x && p.y == slot.y && p.w == slot.w && p.h == slot.h) {
+            if page.pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h)) {
                 continue;
             }
             self.with_live_slot_bytes(slot, level, |bytes| blit(&mut out, slot.x, slot.y, slot.w, slot.h, bytes));
         }
         for p in &page.pending {
+            if p.data.is_patch()
+                && !page.pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
+            {
+                continue;
+            }
             if p.x + p.w <= page.width && p.y + p.h <= page.height
                 && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
             {

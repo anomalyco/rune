@@ -759,4 +759,6 @@ impl Renderer {
 #[cfg(test)]
 mod atlas_tests;
 #[cfg(test)]
+mod pixels_tests;
+#[cfg(test)]
 mod tests;

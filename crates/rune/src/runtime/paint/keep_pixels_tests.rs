@@ -379,3 +379,106 @@ fn scroll_shifted_rows_with_pixels_copy_and_match_fresh() {
         assert!(max_kept >= 20, "scale={scale}: scrolled pixel rows should copy, got {max_kept}");
     }
 }
+
+#[test]
+fn pixels_update_rects_invalidates_paint_keep_and_resumes_copying() {
+    struct State {
+        steady: Pixels,
+        stream: Pixels,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .padding(8.0)
+            .gap(8.0)
+            .child(el().key("spinner").size(12.0, 12.0).fill(Color::WHITE).looping(LoopSpec::rotation(1.0)))
+            .child(
+                row()
+                    .key("panel")
+                    .gap(8.0)
+                    .child(el().key("steady").size(16.0, 16.0).pixels(&s.steady))
+                    .child(el().key("stream").size(16.0, 16.0).pixels(&s.stream)),
+            )
+    }
+
+    let dt = 1.0 / 60.0;
+    let steady = solid_pixels(8, 8, [20, 40, 60, 255]);
+    let mut fb = [10, 20, 30, 255].repeat(8 * 8);
+    let stream = Pixels::from_rgba(8, 8, fb.clone());
+    let make = || {
+        Runtime::new(
+            State { steady: steady.clone(), stream: stream.clone() },
+            view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    strict.set_paint_keep_strict(true);
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.core_mut().images.set_backing(crate::pixels::Backing::Gpu);
+        rt.frame(0.0);
+        rt.frame(dt);
+        for p in 0..rt.core().images.pages.len() {
+            rt.core_mut().images.drain_page_uploads(p, false, |_, _, _, _, _| {});
+        }
+    }
+    copy.core_mut().paint.keep.force_copy = true;
+
+    // 1. Steady frame + no-op update_rects (empty / out-of-bounds): PaintKeep keeps copying.
+    stream.update_rects(8, 8, &fb, &[]);
+    stream.update_rects(8, 8, &fb, &[[8, 0, 2, 2]]);
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert_same(&copy, &fresh, "noop update_rects");
+    assert!(copy.core().paint.keep.last_kept >= 3, "panel and children should copy on no-op update_rects");
+
+    // 2. Real sub-rect update: PaintKeep MUST NOT hold stale pixels; atlas queues the 2x2 patch.
+    for y in 2..4usize {
+        for x in 3..5usize {
+            let off = (y * 8 + x) * 4;
+            fb[off..off + 4].copy_from_slice(&[240, 50, 20, 255]);
+        }
+    }
+    stream.update_rects(8, 8, &fb, &[[3, 2, 2, 2]]);
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert_same(&copy, &fresh, "after sub-rect update_rects");
+    assert_eq!(strict.paint_keep_mismatches(), 0);
+
+    let mut uploads = Vec::new();
+    for p in 0..copy.core().images.pages.len() {
+        copy.core_mut().images.drain_page_uploads(p, false, |x, y, w, h, bytes| {
+            uploads.push(([x, y, w, h], bytes.to_vec()));
+        });
+    }
+    assert_eq!(uploads.len(), 1, "PaintKeep invalidation must reach ImageAtlas and upload the 2x2 patch");
+    assert_eq!([uploads[0].0[2], uploads[0].0[3]], [2, 2]);
+    assert_eq!(uploads[0].1, [240, 50, 20, 255].repeat(4));
+
+    // 3. Steady frames after partial update resume PaintKeep copying cleanly.
+    for step in 0..2 {
+        strict.frame(dt);
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+        assert_same(&copy, &fresh, &format!("steady after patch {step}"));
+        assert_eq!(strict.paint_keep_mismatches(), 0);
+    }
+    assert!(copy.core().paint.keep.last_kept >= 3, "PaintKeep should resume copying after sub-rect update");
+
+    // 4. Resize via update_rects also invalidates PaintKeep and repaints cleanly.
+    let fb_big = [80, 180, 90, 255].repeat(12 * 8);
+    stream.update_rects(12, 8, &fb_big, &[[0, 0, 2, 2]]);
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert_same(&copy, &fresh, "after resize update_rects");
+    assert_eq!(strict.paint_keep_mismatches(), 0);
+}
