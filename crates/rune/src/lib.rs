@@ -390,6 +390,7 @@ pub use platform::desktop_settings::desktop_setting;
 pub use platform::embed;
 #[cfg(target_os = "ios")]
 pub use platform::ios;
+pub use platform::languages::system_languages;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use platform::macos::appearance as macos_appearance;
