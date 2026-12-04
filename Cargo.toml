@@ -240,6 +240,7 @@ block2 = "0.6"
 bytemuck = { version = "1.25", features = ["derive"] }
 half = "2"
 image = { version = "0.25", default-features = false }
+jpeg-decoder = { version = "0.3", default-features = false }
 js-sys = "0.3"
 libc = "0.2"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }

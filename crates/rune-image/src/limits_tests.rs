@@ -72,3 +72,50 @@ fn image_cache_load_with_limits_enforces_budgets_and_isolates_cache_keys() {
         assert_eq!(cache.load_with_limits(&svg[..], ImageLimits::new().with_max_pixels(512)).wait(), Ok([32, 16]));
     }
 }
+
+#[test]
+fn image_limits_source_limits_opt_in_commutativity_and_cache_keys() {
+    let def = ImageLimits::new();
+    assert_eq!(def.max_source_side(), MAX_SIDE);
+    assert_eq!(def.max_source_pixels(), MAX_PIXELS);
+    assert_eq!(def.max_source_alloc(), MAX_ALLOC);
+    assert!(def.is_default());
+
+    // Tightening output limits lowers inherited source limits when unset.
+    let tight = ImageLimits::new().with_max_side(1024).with_max_pixels(500_000).with_max_alloc(1_000_000);
+    assert_eq!(tight.max_source_side(), 1024);
+    assert_eq!(tight.max_source_pixels(), 500_000);
+    assert_eq!(tight.max_source_alloc(), 1_000_000);
+    assert!(!tight.is_default());
+
+    // Opt-in source limits do not raise output limits and commute with output setters.
+    let a = ImageLimits::new().with_max_side(1024).with_max_source_side(16_384);
+    let b = ImageLimits::new().with_max_source_side(16_384).with_max_side(1024);
+    assert_eq!(a, b);
+    assert_eq!(a.max_side(), 1024);
+    assert_eq!(a.max_source_side(), 16_384);
+    assert!(!a.is_default());
+
+    // Setting source limits to Rune's defaults still counts as default.
+    let same_as_def = ImageLimits::new()
+        .with_max_source_side(MAX_SIDE)
+        .with_max_source_pixels(MAX_PIXELS)
+        .with_max_source_alloc(MAX_ALLOC);
+    assert!(same_as_def.is_default());
+
+    // source_fits_dimensions vs source_fits_alloc.
+    let huge = ImageLimits::new()
+        .with_max_source_side(20_000)
+        .with_max_source_pixels(200_000_000);
+    assert!(huge.source_fits_dimensions(16_000, 10_000));
+    assert!(!huge.source_fits_alloc(16_000, 10_000, 4));
+    assert!(huge.with_max_source_alloc(700 * 1024 * 1024).source_fits_alloc(16_000, 10_000, 4));
+
+    // rav1d_frame_size_limit saturates at u32::MAX instead of wrapping/truncating to 0.
+    let huge_src = ImageLimits::new()
+        .with_max_source_side(100_000)
+        .with_max_source_pixels(10_000_000_000)
+        .with_max_source_alloc(u64::MAX)
+        .for_source_decode();
+    assert_eq!(huge_src.rav1d_frame_size_limit(), Some(u32::MAX));
+}

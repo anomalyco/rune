@@ -67,7 +67,7 @@ impl FrameCursor for RealCursor {
     }
 
     fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<Vec<Mip>>, ImageError> {
-        let mips = decode_frame_mips(raw.into_buffer(), stream.transform.as_ref(), stream.max_px)?;
+        let mips = decode_frame_mips(raw.into_buffer(), stream.transform.as_ref(), stream.max_px, stream.limits)?;
         Ok(Arc::new(mips))
     }
 
@@ -82,7 +82,7 @@ impl FrameSource for RealFrameSource {
     type Cursor = RealCursor;
 
     fn open(&self, stream: &StreamMotion) -> Result<Self::Cursor, ImageError> {
-        let (frames, (w, h)) = open_frames(stream.kind, Arc::clone(&stream.bytes), stream.limits)?;
+        let (frames, (w, h)) = open_frames(stream.kind, Arc::clone(&stream.bytes), stream.limits, stream.max_px.is_some())?;
         let retained = (w as usize).saturating_mul(h as usize).saturating_mul(4 * CODEC_CANVASES);
         Ok(RealCursor { frames, retained })
     }

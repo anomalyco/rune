@@ -9,13 +9,15 @@ use std::sync::mpsc;
 use crate::app_icon;
 use crate::decode::{decode_scaled_with_limits_alive, decode_with_limits_alive};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::decode::{has_svg_extension, is_svg, read_regular_file_checked};
+use crate::decode::{has_svg_extension, is_svg, read_regular_file_checked, read_regular_file_checked_max};
 use crate::freedesktop;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::from_url;
 use crate::mips::{mip_chain, mip_chain_with_intrinsic};
 use crate::pixels::Pixels;
 use crate::svg::svg_rgba_with_size;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::svg::svg_rgba_with_size_and_limits;
 use crate::{DecodeFailure, Decoded, ImageError, ImageId, ImageLimits, State};
 
 /// A cheap shared handle. Pending images paint nothing until their worker wakes the app.
@@ -178,8 +180,13 @@ pub(crate) enum Input {
     Svg(Arc<[u8]>, u32),
     #[cfg(not(target_arch = "wasm32"))]
     File(std::path::PathBuf, u32),
+    #[cfg(not(target_arch = "wasm32"))]
+    FileScaled(std::path::PathBuf, u32, ImageLimits),
     /// `ImageCache::url`, and `ImageCache::file` on web.
     Url(String, u32),
+    /// `ImageCache::file_scaled` / `file_scaled_with_limits` on web.
+    #[cfg(target_arch = "wasm32")]
+    UrlScaled(String, u32, ImageLimits),
     /// A decoder that panics, standing in for a codec bug.
     #[cfg(test)]
     Panic,
@@ -233,6 +240,26 @@ impl Input {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
+            Input::FileScaled(path, max_px, limits) => {
+                let max_file_bytes = crate::MAX_ALLOC.max(limits.max_source_alloc());
+                let bytes = match read_regular_file_checked_max(&path, max_file_bytes) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                if !alive() { return None; }
+                if has_svg_extension(&path) || is_svg(&bytes) {
+                    let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, max_px, limits) {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(DecodeFailure::from(e))),
+                    };
+                    if !alive() { return None; }
+                    Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
+                } else {
+                    decode_scaled_with_limits_alive(Arc::from(bytes), max_px, limits, alive)
+                        .map(|r| r.map_err(DecodeFailure::from))
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Input::Url(url, px) => {
                 let path = match from_url::file_path(&url) {
                     Ok(p) => p,
@@ -244,7 +271,9 @@ impl Input {
             Input::Icon(..) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
             // Fetched asynchronously by `ImageCache::request`.
             #[cfg(target_arch = "wasm32")]
-            Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded"))))),
+            Input::Url(url, _) | Input::UrlScaled(url, _, _) => {
+                Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded")))))
+            }
             #[cfg(test)]
             Input::Panic => panic!("decoder bug"),
             #[cfg(all(test, not(target_arch = "wasm32")))]

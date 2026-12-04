@@ -141,12 +141,24 @@ impl BrowserAnimationBuilder {
     pub(crate) fn check_frame(&mut self, src_w: u32, src_h: u32) -> Result<BrowserFrameStep, ImageError> {
         match self.first_src_size {
             None => {
-                if !self.limits.fits(src_w, src_h, 4) {
-                    return Err(ImageError("exceeds pixel budget".into()));
-                }
-                let (out_w, out_h) = self
-                    .max_raster_px
-                    .map_or((src_w, src_h), |m| scaled_dimensions(src_w, src_h, m));
+                let (out_w, out_h) = match self.max_raster_px {
+                    Some(m) => {
+                        if !self.limits.source_fits_alloc(src_w, src_h, 4) {
+                            return Err(ImageError("exceeds pixel budget".into()));
+                        }
+                        let (ow, oh) = scaled_dimensions(src_w, src_h, m);
+                        if !self.limits.fits(ow, oh, 4) {
+                            return Err(ImageError("exceeds pixel budget".into()));
+                        }
+                        (ow, oh)
+                    }
+                    None => {
+                        if !self.limits.fits(src_w, src_h, 4) {
+                            return Err(ImageError("exceeds pixel budget".into()));
+                        }
+                        (src_w, src_h)
+                    }
+                };
                 self.first_src_size = Some((src_w, src_h));
                 self.per_frame = eager_frame_bytes(out_w, out_h);
                 Ok(BrowserFrameStep::Continue)

@@ -1,0 +1,355 @@
+use std::io::Cursor;
+use std::sync::Arc;
+
+use crate::{ImageCache, ImageLimits, header, mips, scaled};
+
+/// Encodes a solid-color or two-band RGB8 PNG quickly (fast deflate, no filter) so even >8192 px
+/// images encode in milliseconds inside unit tests.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_banded_rgb_png(w: u32, h: u32, top: [u8; 3], bottom: [u8; 3]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    enc.set_filter(png::Filter::NoFilter);
+    let mut writer = enc.write_header().expect("png header");
+    let mut stream = writer.stream_writer().expect("png stream");
+    let top_row: Vec<u8> = top.repeat(w as usize);
+    let bot_row: Vec<u8> = bottom.repeat(w as usize);
+    let half = h / 2;
+    use std::io::Write;
+    for y in 0..h {
+        stream.write_all(if y < half { &top_row } else { &bot_row }).expect("png row");
+    }
+    stream.finish().expect("png finish");
+    drop(writer);
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_solid_rgb_jpeg(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
+    let row: Vec<u8> = color.repeat(w as usize);
+    for _ in 0..h {
+        raw.extend_from_slice(&row);
+    }
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    enc.encode(&raw, w, h, image::ExtendedColorType::Rgb8).expect("jpeg encode");
+    out
+}
+
+/// Inserts a minimal EXIF APP1 segment with a single Orientation tag (`orient` in 1..=8) right
+/// after JPEG's SOI marker (`0xFF 0xD8`).
+fn inject_jpeg_exif_orientation(jpeg: &[u8], orient: u16) -> Vec<u8> {
+    assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD0 entry
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+    tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+    tiff.extend_from_slice(&orient.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&tiff);
+    let seg_len = (payload.len() + 2) as u16;
+    let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&[0xff, 0xe1]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+/// Inserts a valid PNG `eXIf` chunk with Orientation `orient` immediately after `IHDR`.
+#[cfg(not(target_arch = "wasm32"))]
+fn inject_png_exif_orientation(png_bytes: &[u8], orient: u16) -> Vec<u8> {
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"MM");
+    tiff.extend_from_slice(&42u16.to_be_bytes());
+    tiff.extend_from_slice(&8u32.to_be_bytes());
+    tiff.extend_from_slice(&1u16.to_be_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+    tiff.extend_from_slice(&3u16.to_be_bytes());
+    tiff.extend_from_slice(&1u32.to_be_bytes());
+    tiff.extend_from_slice(&orient.to_be_bytes());
+    tiff.extend_from_slice(&0u16.to_be_bytes());
+    tiff.extend_from_slice(&0u32.to_be_bytes());
+
+    let mut crc_input = b"eXIf".to_vec();
+    crc_input.extend_from_slice(&tiff);
+    let crc = crc32_ieee(&crc_input);
+
+    // PNG signature (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25) = 33 bytes.
+    let split = 33;
+    let mut out = Vec::with_capacity(png_bytes.len() + 12 + tiff.len());
+    out.extend_from_slice(&png_bytes[..split]);
+    out.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"eXIf");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png_bytes[split..]);
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[test]
+fn row_downsampler_matches_full_buffer_area_filter_for_rgb_and_rgba() {
+    // Non-power-of-two odd dimensions with translucent pixels and color gradients.
+    let (w, h, nw, nh) = (37u32, 23u32, 11u32, 7u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 7 + y * 3) % 256) as u8;
+            let g = ((x * 11 + y * 13) % 256) as u8;
+            let b = ((x * 5 + y * 17) % 256) as u8;
+            let a = if (x + y) % 5 == 0 { 0 } else { ((x * 19 + y * 23) % 256) as u8 };
+            rgba.extend_from_slice(&[r, g, b, a]);
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+
+    let (_, _, expected_rgba) = mips::downsample_rgba_to(w, h, rgba.clone(), nw, nh).unwrap();
+    let mut ds_rgba = scaled::RowDownsampler::new(w, h, nw, nh, false).unwrap();
+    for y in 0..h as usize {
+        ds_rgba.push_rgba_row(&rgba[y * w as usize * 4..(y + 1) * w as usize * 4]).unwrap();
+    }
+    let (rw, rh, got_rgba) = ds_rgba.finish().unwrap();
+    assert_eq!((rw, rh), (nw, nh));
+    assert_eq!(got_rgba, expected_rgba, "RowDownsampler RGBA must match downsample_rgba_to exactly");
+
+    let (_, _, expected_rgb) = mips::downsample_rgb_to_rgba(w, h, &rgb, nw, nh).unwrap();
+    let mut ds_rgb = scaled::RowDownsampler::new(w, h, nw, nh, true).unwrap();
+    for y in 0..h as usize {
+        ds_rgb.push_rgb_row(&rgb[y * w as usize * 3..(y + 1) * w as usize * 3]).unwrap();
+    }
+    let (rw, rh, got_rgb) = ds_rgb.finish().unwrap();
+    assert_eq!((rw, rh), (nw, nh));
+    assert_eq!(got_rgb, expected_rgb, "RowDownsampler RGB must match downsample_rgb_to_rgba exactly");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scaled_png_over_8192_rejects_by_default_and_streams_when_opted_in() {
+    let png_bytes = encode_banded_rgb_png(9000, 64, [240, 20, 20], [20, 40, 240]);
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Default scaled load keeps the 8192 px ceiling for untrusted inputs.
+    assert!(cache.load_scaled(png_bytes.clone(), 450.0, 1.0).wait().is_err());
+    assert!(cache.load_scaled_with_limits(png_bytes.clone(), 450.0, 1.0, ImageLimits::new()).wait().is_err());
+
+    // Unscaled load STILL rejects >8192 even when source limits are raised.
+    let raised = ImageLimits::new().with_max_source_side(16_384);
+    assert!(cache.load_with_limits(png_bytes.clone(), raised).wait().is_err());
+
+    // Scaled load with opted-in source side streams and downscales cleanly.
+    let img = cache.load_scaled_with_limits(png_bytes.clone(), 450.0, 1.0, raised);
+    assert_eq!(img.wait(), Ok([450, 3]));
+    let decoded = img.decoded().unwrap().unwrap();
+    let top_px = &decoded.mips[0].pixels[0..4];
+    let bot_row = 2 * 450 * 4;
+    let bot_px = &decoded.mips[0].pixels[bot_row..bot_row + 4];
+    assert_eq!(top_px, &[240, 20, 20, 255]);
+    assert_eq!(bot_px, &[20, 40, 240, 255]);
+
+    // Output limits still apply even when source limits are raised.
+    let tight_out = ImageLimits::new().with_max_side(100).with_max_source_side(16_384);
+    assert!(cache.load_scaled_with_limits(png_bytes.clone(), 200.0, 1.0, tight_out).wait().is_err());
+    assert_eq!(cache.load_scaled_with_limits(png_bytes, 100.0, 1.0, tight_out).wait(), Ok([100, 1]));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scaled_png_over_256_mib_rgba_streams_inside_default_alloc_cap() {
+    // 9000 x 8000 = 72 MP (> 67M MAX_PIXELS, 288 MiB as RGBA8 > 256 MiB MAX_ALLOC).
+    let png_bytes = encode_banded_rgb_png(9000, 8000, [10, 200, 30], [10, 200, 30]);
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Raising only max_source_side still enforces the default 8192^2 source pixel budget.
+    let side_only = ImageLimits::new().with_max_source_side(16_384);
+    assert!(cache.load_scaled_with_limits(png_bytes.clone(), 450.0, 1.0, side_only).wait().is_err());
+
+    // Raising source side + source pixels streams without raising max_source_alloc (>256 MiB)!
+    let raised = ImageLimits::new()
+        .with_max_source_side(16_384)
+        .with_max_source_pixels(80_000_000);
+    assert_eq!(raised.max_source_alloc(), crate::MAX_ALLOC);
+    let img = cache.load_scaled_with_limits(png_bytes, 450.0, 1.0, raised);
+    assert_eq!(img.wait(), Ok([450, 400]));
+    let px = &img.decoded().unwrap().unwrap().mips[0].pixels[0..4];
+    assert_eq!(px, &[10, 200, 30, 255]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scaled_jpeg_over_8192_and_over_256_mib_uses_dct_scaling_and_exif() {
+    // 9600 x 7200 = 69.12 MP (> 67M MAX_PIXELS, 276 MiB as RGBA8 > 256 MiB MAX_ALLOC).
+    let jpeg = encode_solid_rgb_jpeg(9600, 7200, [40, 160, 220]);
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Default refuses >8192 px JPEG.
+    assert!(cache.load_scaled(jpeg.clone(), 400.0, 1.0).wait().is_err());
+
+    // Opt-in source side + pixels decodes at 1/8 DCT scale (1200 x 900) inside default MAX_ALLOC.
+    let raised = ImageLimits::new()
+        .with_max_source_side(16_384)
+        .with_max_source_pixels(80_000_000);
+    let img = cache.load_scaled_with_limits(jpeg, 400.0, 1.0, raised);
+    assert_eq!(img.wait(), Ok([400, 300]));
+    let px = &img.decoded().unwrap().unwrap().mips[0].pixels[0..4];
+    assert!((i16::from(px[0]) - 40).abs() <= 4 && (i16::from(px[1]) - 160).abs() <= 4 && (i16::from(px[2]) - 220).abs() <= 4);
+    assert_eq!(px[3], 255);
+
+    // EXIF Rotate90 swaps dimensions on DCT-scaled JPEG (9000 x 128 -> upright 128 x 9000 -> 6 x 450).
+    let wide = encode_solid_rgb_jpeg(9000, 128, [200, 100, 50]);
+    let rotated = inject_jpeg_exif_orientation(&wide, 6);
+    let img_rot = cache.load_scaled_with_limits(rotated, 450.0, 1.0, ImageLimits::new().with_max_source_side(16_384));
+    assert_eq!(img_rot.wait(), Ok([6, 450]));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scaled_png_handles_exif_grayscale_alpha_and_interlaced_source_alloc_fallback() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // 1. Pre-IDAT PNG eXIf Rotate90 swaps dimensions (128 x 64 -> upright 64 x 128 -> 16 x 32).
+    let base_png = encode_banded_rgb_png(128, 64, [255, 0, 0], [0, 0, 255]);
+    let exif_png = inject_png_exif_orientation(&base_png, 6);
+    let img = cache.load_scaled(exif_png, 32.0, 1.0);
+    assert_eq!(img.wait(), Ok([16, 32]));
+
+    // 2. GrayscaleAlpha PNG row-streaming preserves alpha.
+    let mut ga_png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut ga_png, 32, 32);
+        enc.set_color(png::ColorType::GrayscaleAlpha);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[180u8, 128].repeat(32 * 32)).unwrap();
+    }
+    let ga = cache.load_scaled(ga_png, 8.0, 1.0);
+    assert_eq!(ga.wait(), Ok([8, 8]));
+    let px = &ga.decoded().unwrap().unwrap().mips[0].pixels[0..4];
+    assert_eq!(px[3], 128);
+
+    // 3. Non-streaming format (BMP) respects with_max_source_alloc fallback!
+    let mut bmp = Vec::new();
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]))
+        .write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    // 64x64 RGBA = 16384 bytes; output 8x8 RGBA = 256 bytes.
+    let too_tight = ImageLimits::new().with_max_alloc(4096);
+    assert!(cache.load_scaled_with_limits(bmp.clone(), 8.0, 1.0, too_tight).wait().is_err());
+    let raised_alloc = too_tight.with_max_source_alloc(64 * 1024);
+    assert_eq!(cache.load_scaled_with_limits(bmp, 8.0, 1.0, raised_alloc).wait(), Ok([8, 8]));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_scaled_and_file_scaled_with_limits_scale_rasters_isolate_cache_and_preserve_svg() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-image-file-scaled-{}",
+        rune_core::time::system_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let small_path = dir.join("small.png");
+    let mut small_png = Vec::new();
+    image::RgbaImage::from_pixel(128, 64, image::Rgba([50, 100, 150, 255]))
+        .write_to(&mut Cursor::new(&mut small_png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&small_path, &small_png).unwrap();
+
+    let wide_path = dir.join("wide.png");
+    std::fs::write(&wide_path, encode_banded_rgb_png(9000, 64, [20, 200, 40], [20, 200, 40])).unwrap();
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // file() keeps full raster resolution; file_scaled() scales down to target box.
+    assert_eq!(cache.file(&small_path, 32.0, 1.0).wait(), Ok([128, 64]));
+    let fs_default = cache.file_scaled(&small_path, 32.0, 1.0);
+    let fs_explicit_default = cache.file_scaled_with_limits(&small_path, 32.0, 1.0, ImageLimits::default());
+    assert_eq!(fs_default.id(), fs_explicit_default.id(), "default limits share cache key with file_scaled");
+    assert_eq!(fs_default.wait(), Ok([32, 16]));
+
+    // >8192 px local file fails under default file_scaled and succeeds with raised source side
+    // without cache poisoning.
+    assert!(cache.file_scaled(&wide_path, 450.0, 1.0).wait().is_err());
+    let wide_ok = cache.file_scaled_with_limits(
+        &wide_path,
+        450.0,
+        1.0,
+        ImageLimits::new().with_max_source_side(16_384),
+    );
+    assert_eq!(wide_ok.wait(), Ok([450, 3]));
+
+    // Missing file sets is_not_found().
+    let missing = cache.file_scaled(dir.join("missing.png"), 32.0, 1.0);
+    assert!(missing.wait().is_err());
+    assert!(missing.is_not_found());
+
+    // SVG file rasterizes to target pixel size and preserves intrinsic size.
+    #[cfg(feature = "svg")]
+    {
+        let svg_path = dir.join("icon.svg");
+        std::fs::write(
+            &svg_path,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#000"/></svg>"##,
+        )
+        .unwrap();
+        let svg_img = cache.file_scaled(&svg_path, 32.0, 2.0);
+        assert_eq!(svg_img.wait(), Ok([64, 32]));
+        assert_eq!(svg_img.intrinsic_size(), Some([20.0, 10.0]));
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn web_scaled_preflight_and_resize_target_respect_source_and_output_limits() {
+    // Construct a minimal 9000 x 6000 JPEG header (SOI + SOF0 + EOI).
+    let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8];
+    jpeg.extend_from_slice(&6000u16.to_be_bytes());
+    jpeg.extend_from_slice(&9000u16.to_be_bytes());
+    jpeg.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
+
+    // Default preflight rejects 9000 x 6000.
+    assert!(header::check_with_limits(&jpeg, ImageLimits::new().for_web_scaled_preflight()).is_err());
+
+    // Opt-in source side allows preflight and yields exact 1600 x 1067 resize target.
+    let raised = ImageLimits::new().with_max_source_side(16_384);
+    assert!(header::check_with_limits(&jpeg, raised.for_web_scaled_preflight()).is_ok());
+    assert_eq!(scaled::web_resize_target(&jpeg, 1600, raised), Ok(Some((1600, 1067))));
+
+    // EXIF Rotate90 swaps upright resize target to 1067 x 1600 so createImageBitmap never stretches.
+    let rotated = inject_jpeg_exif_orientation(&jpeg, 6);
+    assert_eq!(scaled::web_resize_target(&rotated, 1600, raised), Ok(Some((1067, 1600))));
+
+    // Tight output limit rejects target exceeding max_side.
+    let tight_out = raised.with_max_side(512);
+    assert!(scaled::web_resize_target(&jpeg, 1600, tight_out).is_err());
+    assert_eq!(scaled::web_resize_target(&jpeg, 512, tight_out), Ok(Some((512, 341))));
+}

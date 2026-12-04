@@ -13,7 +13,7 @@ use crate::icc;
 use crate::image::{Image, Input};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use crate::mips;
-use crate::mips::{maybe_downsample_rgba, mip_chain, mip_chain_with_intrinsic};
+use crate::mips::{downsample_rgba_to_with_max_source, mip_chain, mip_chain_with_intrinsic};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pixels;
 use crate::svg::svg_rgba_with_size_and_limits;
@@ -209,6 +209,11 @@ pub(crate) fn read_regular_file(path: &std::path::Path) -> Result<Vec<u8>, Image
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8>, DecodeFailure> {
+    read_regular_file_checked_max(path, MAX_ALLOC)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_regular_file_checked_max(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
     use std::io::Read;
     let err = |e: std::io::Error| {
         let msg = format!("{}: {e}", path.display());
@@ -216,14 +221,14 @@ pub(crate) fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8
     };
     let meta = std::fs::metadata(path).map_err(err)?;
     if !meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-    if meta.len() > MAX_ALLOC { return Err(DecodeFailure::from(ImageError(format!("{}: file is too large", path.display())))); }
+    if meta.len() > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{}: file is too large", path.display())))); }
     let file = std::fs::File::open(path).map_err(err)?;
     let handle_meta = file.metadata().map_err(err)?;
     if !handle_meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-    let cap = handle_meta.len().min(MAX_ALLOC) as usize;
+    let cap = handle_meta.len().min(max_bytes) as usize;
     let mut out = Vec::with_capacity(cap.min(64 * 1024));
-    file.take(MAX_ALLOC + 1).read_to_end(&mut out).map_err(err)?;
-    if out.len() as u64 > MAX_ALLOC { return Err(DecodeFailure::from(ImageError(format!("{}: file is too large", path.display())))); }
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut out).map_err(err)?;
+    if out.len() as u64 > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{}: file is too large", path.display())))); }
     Ok(out)
 }
 
@@ -231,6 +236,9 @@ pub(crate) fn hash_limits(hash: &mut blake3::Hasher, limits: ImageLimits) {
     hash.update(&limits.max_side().to_le_bytes());
     hash.update(&limits.max_pixels().to_le_bytes());
     hash.update(&limits.max_alloc().to_le_bytes());
+    hash.update(&limits.max_source_side().to_le_bytes());
+    hash.update(&limits.max_source_pixels().to_le_bytes());
+    hash.update(&limits.max_source_alloc().to_le_bytes());
     match limits.stream_animations_over() {
         None => { hash.update(&[0]); }
         Some(bytes) => {
@@ -283,13 +291,18 @@ fn decode_alive(
         return Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)));
     }
     let (w, h, rgba) = if avif::is_avif(&bytes) {
-        let (w, h, rgba) = match avif::rgba_with_limits(&bytes, limits) {
+        let avif_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
+        let (w, h, rgba) = match avif::rgba_with_limits(&bytes, avif_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
-        if max_px.is_some() {
-            match maybe_downsample_rgba(w, h, rgba, max_px) {
+        if let Some(max_px) = max_px {
+            let (nw, nh) = crate::mips::scaled_dimensions(w, h, max_px);
+            if !limits.fits(nw, nh, 4) {
+                return Some(Err(ImageError("image exceeds pixel budget".into())));
+            }
+            match downsample_rgba_to_with_max_source(w, h, rgba, nw, nh, limits.max_source_side()) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }
@@ -298,7 +311,8 @@ fn decode_alive(
         }
     } else {
         let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {
-            match icns_png_with_limits(&bytes, limits) {
+            let icns_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
+            match icns_png_with_limits(&bytes, icns_limits) {
                 Ok(b) => Arc::from(b),
                 Err(e) => return Some(Err(e)),
             }
@@ -313,17 +327,50 @@ fn decode_alive(
             }
         }
         if !alive() { return None; }
-        match decode_still_raster_with_limits(&bytes, limits, max_px) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
+        match decode_still_raster_with_limits(&bytes, limits, max_px, alive) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return Some(Err(e)),
+            None => return None,
         }
     };
     if !alive() { return None; }
     Some(mip_chain(w, h, &rgba))
 }
 
+type DecodedRgba = (u32, u32, Vec<u8>);
+
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 fn decode_still_raster_with_limits(
+    bytes: &[u8],
+    budget: ImageLimits,
+    max_px: Option<u32>,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<DecodedRgba, ImageError>> {
+    if let Some(max_px) = max_px {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            match crate::scaled::decode_png_scaled(bytes, budget, max_px, alive) {
+                crate::scaled::ScaledDecodeOutcome::Decoded(res) => return Some(res),
+                crate::scaled::ScaledDecodeOutcome::Cancelled => return None,
+                crate::scaled::ScaledDecodeOutcome::Fallback => {}
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if bytes.starts_with(&[0xff, 0xd8]) {
+            match crate::scaled::decode_jpeg_scaled(bytes, budget, max_px) {
+                crate::scaled::ScaledDecodeOutcome::Decoded(res) => return Some(res),
+                crate::scaled::ScaledDecodeOutcome::Cancelled => return None,
+                crate::scaled::ScaledDecodeOutcome::Fallback => {}
+            }
+        }
+    }
+    if !alive() {
+        return None;
+    }
+    Some(decode_still_raster_image_crate(bytes, budget, max_px))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+fn decode_still_raster_image_crate(
     bytes: &[u8],
     budget: ImageLimits,
     max_px: Option<u32>,
@@ -332,42 +379,72 @@ fn decode_still_raster_with_limits(
     let error = |e: image::ImageError| ImageError(e.to_string());
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format().map_err(|e| ImageError(e.to_string()))?;
+    let source_side = if max_px.is_some() { budget.max_source_side() } else { budget.max_side() };
+    let source_alloc = if max_px.is_some() { budget.max_source_alloc() } else { budget.max_alloc() };
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(budget.max_side());
-    limits.max_image_height = Some(budget.max_side());
-    limits.max_alloc = Some(budget.max_alloc());
+    limits.max_image_width = Some(source_side);
+    limits.max_image_height = Some(source_side);
+    limits.max_alloc = Some(source_alloc);
     reader.limits(limits.clone());
     // `ImageReader::decode`, keeping the decoder to read its EXIF orientation (a phone's JPEG
     // stores its pixels as the sensor saw them and says how to turn them upright).
     let mut decoder = reader.into_decoder().map_err(error)?;
     let (dw, dh) = decoder.dimensions();
-    if !budget.fits(dw, dh, 4) {
+    if let Some(max_px) = max_px {
+        if !budget.source_fits_dimensions(dw, dh) {
+            return Err(ImageError("image exceeds pixel budget".into()));
+        }
+        let (tw, th) = mips::scaled_dimensions(dw, dh, max_px);
+        if !budget.fits(tw, th, 4) {
+            return Err(ImageError("image exceeds pixel budget".into()));
+        }
+        let is_rgb8_downscale = decoder.color_type() == image::ColorType::Rgb8 && (tw, th) != (dw, dh);
+        let bpp = if is_rgb8_downscale { 3 } else { 4 };
+        if !budget.source_fits_alloc(dw, dh, bpp) {
+            return Err(ImageError("image exceeds pixel budget".into()));
+        }
+    } else if !budget.fits(dw, dh, 4) {
         return Err(ImageError("image exceeds pixel budget".into()));
     }
     limits.reserve(decoder.total_bytes()).map_err(error)?;
     decoder.set_limits(limits).map_err(error)?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let icc = decoder.icc_profile().ok().flatten();
-    let mut image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
-    image.apply_orientation(orientation);
+    let image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
     let (w, h) = (image.width(), image.height());
-    if !budget.fits(w, h, 4) {
-        return Err(ImageError("image exceeds pixel budget".into()));
-    }
-    let (nw, nh) = max_px.map_or((w, h), |max_px| mips::scaled_dimensions(w, h, max_px));
-    match (image, (nw, nh) != (w, h)) {
-        // Skip the full-size RGBA8 intermediate for opaque RGB8 images that are downscaling:
-        // convert ICC in place on the 3-byte RGB8 buffer and resample directly to RGBA8.
-        (image::DynamicImage::ImageRgb8(rgb), true) => {
-            let mut raw = rgb.into_raw();
-            icc::convert_rgb_to_srgb(icc.as_deref(), &mut raw);
-            mips::downsample_rgb_to_rgba(w, h, &raw, nw, nh)
+    let (tw, th) = max_px.map_or((w, h), |max_px| mips::scaled_dimensions(w, h, max_px));
+    if (tw, th) != (w, h) {
+        // Downsample in sensor coordinates before applying EXIF orientation so rotating a large
+        // source operates on the small output buffer rather than duplicating a full-size frame.
+        let (sw, sh, rgba) = match image {
+            // Skip the full-size RGBA8 intermediate for opaque RGB8 images that are downscaling:
+            // convert ICC in place on the 3-byte RGB8 buffer and resample directly to RGBA8.
+            image::DynamicImage::ImageRgb8(rgb) => {
+                let mut raw = rgb.into_raw();
+                icc::convert_rgb_to_srgb(icc.as_deref(), &mut raw);
+                mips::downsample_rgb_to_rgba_with_max_source(w, h, &raw, tw, th, source_side)?
+            }
+            other => {
+                let mut raw = other.into_rgba8().into_raw();
+                icc::convert_rgba_to_srgb(icc.as_deref(), &mut raw);
+                mips::downsample_rgba_to_with_max_source(w, h, raw, tw, th, source_side)?
+            }
+        };
+        let (ow, oh, rgba) = crate::scaled::apply_orientation_rgba(sw, sh, rgba, orientation)?;
+        if !budget.fits(ow, oh, 4) {
+            return Err(ImageError("image exceeds pixel budget".into()));
         }
-        (other, _) => {
-            let mut raw = other.into_rgba8().into_raw();
-            icc::convert_rgba_to_srgb(icc.as_deref(), &mut raw);
-            mips::downsample_rgba_to(w, h, raw, nw, nh)
+        Ok((ow, oh, rgba))
+    } else {
+        let mut image = image;
+        image.apply_orientation(orientation);
+        let (w, h) = (image.width(), image.height());
+        if !budget.fits(w, h, 4) {
+            return Err(ImageError("image exceeds pixel budget".into()));
         }
+        let mut raw = image.into_rgba8().into_raw();
+        icc::convert_rgba_to_srgb(icc.as_deref(), &mut raw);
+        mips::downsample_rgba_to(w, h, raw, w, h)
     }
 }
 
@@ -376,8 +453,9 @@ fn decode_still_raster_with_limits(
     _bytes: &[u8],
     _budget: ImageLimits,
     _max_px: Option<u32>,
-) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    Err(ImageError("Rust raster decoding is disabled on wasm32 without the `png` feature".into()))
+    _alive: &dyn Fn() -> bool,
+) -> Option<Result<DecodedRgba, ImageError>> {
+    Some(Err(ImageError("Rust raster decoding is disabled on wasm32 without the `png` feature".into())))
 }
 
 /// A PNG decoded to 8-bit RGBA by the PNG decoder alone. `image::load_from_memory_with_format`

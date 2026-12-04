@@ -1,15 +1,22 @@
-//! Per-load image decode budgets for [`crate::ImageCache::load_with_limits`] and
-//! [`crate::ImageCache::load_scaled_with_limits`].
+//! Per-load image decode budgets for [`crate::ImageCache::load_with_limits`],
+//! [`crate::ImageCache::load_scaled_with_limits`], and
+//! [`crate::ImageCache::file_scaled_with_limits`].
 use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 
-/// Per-load decode limits for [`crate::ImageCache::load_with_limits`] and
-/// [`crate::ImageCache::load_scaled_with_limits`].
+/// Per-load decode limits for [`crate::ImageCache::load_with_limits`],
+/// [`crate::ImageCache::load_scaled_with_limits`], and
+/// [`crate::ImageCache::file_scaled_with_limits`].
 ///
 /// Defaults to Rune's global raster ceiling (8192 px per side, 8192 × 8192 total pixels, and
 /// 256 MiB decoded RGBA8 buffer). Callers that only render smaller preview surfaces can tighten
 /// any limit with [`Self::with_max_side`], [`Self::with_max_pixels`], or [`Self::with_max_alloc`];
-/// values above Rune's global ceiling are clamped so a per-load budget never raises memory limits
-/// past the global cap.
+/// values above Rune's global ceiling are clamped so output limits never exceed the global cap.
+///
+/// For scaled loads of trusted large rasters (panoramas, 50–200 MP camera photos, scans) whose
+/// downscaled output stays within the output limits, callers can opt in to higher source budgets
+/// with [`Self::with_max_source_side`], [`Self::with_max_source_pixels`], and
+/// [`Self::with_max_source_alloc`]. Unscaled loads (`load_with_limits`) always enforce the output
+/// limits (`max_side`, `max_pixels`, `max_alloc`).
 ///
 /// For native AVIF decoding (`avif` feature), the effective pixel budget is enforced inside
 /// `rav1d` (`Dav1dSettings::frame_size_limit`), in pre-decode ISO-BMFF/AV1 header preflight, and
@@ -19,6 +26,9 @@ pub struct ImageLimits {
     max_side: u32,
     max_pixels: u64,
     max_alloc: u64,
+    max_source_side: Option<u32>,
+    max_source_pixels: Option<u64>,
+    max_source_alloc: Option<u64>,
     stream_animations_over: Option<u64>,
 }
 
@@ -29,26 +39,76 @@ impl ImageLimits {
             max_side: MAX_SIDE,
             max_pixels: MAX_PIXELS,
             max_alloc: MAX_ALLOC,
+            max_source_side: None,
+            max_source_pixels: None,
+            max_source_alloc: None,
             stream_animations_over: None,
         }
     }
 
-    /// Caps both image width and height to at most `max_side` pixels (clamped to 8192).
+    /// Caps both output image width and height to at most `max_side` pixels (clamped to 8192).
     pub const fn with_max_side(mut self, max_side: u32) -> Self {
         self.max_side = if max_side < MAX_SIDE { max_side } else { MAX_SIDE };
         self
     }
 
-    /// Caps total decoded pixel count (`width * height`) to at most `max_pixels` (clamped to
+    /// Caps total output decoded pixel count (`width * height`) to at most `max_pixels` (clamped to
     /// `8192 * 8192`).
     pub const fn with_max_pixels(mut self, max_pixels: u64) -> Self {
         self.max_pixels = if max_pixels < MAX_PIXELS { max_pixels } else { MAX_PIXELS };
         self
     }
 
-    /// Caps decoded raster buffer bytes to at most `max_alloc` (clamped to 256 MiB).
+    /// Caps output decoded raster buffer bytes to at most `max_alloc` (clamped to 256 MiB).
     pub const fn with_max_alloc(mut self, max_alloc: u64) -> Self {
         self.max_alloc = if max_alloc < MAX_ALLOC { max_alloc } else { MAX_ALLOC };
+        self
+    }
+
+    /// Opts in to accepting source images up to `max_source_side` pixels per side during scaled
+    /// loads ([`crate::ImageCache::load_scaled_with_limits`],
+    /// [`crate::ImageCache::file_scaled_with_limits`]).
+    ///
+    /// Decoded outputs remain capped by [`Self::max_side`], [`Self::max_pixels`], and
+    /// [`Self::max_alloc`]. When unset, scaled loads inherit [`Self::max_side`] (8192 px by
+    /// default) so untrusted inputs keep the safe default ceiling.
+    ///
+    /// # Example
+    /// ```
+    /// use rune_image::ImageLimits;
+    ///
+    /// // Allow a 16000 × 3000 panorama to decode into a scaled preview while keeping outputs <= 8192 px.
+    /// let limits = ImageLimits::new().with_max_source_side(16_384);
+    /// assert_eq!(limits.max_source_side(), 16_384);
+    /// assert_eq!(limits.max_side(), 8192);
+    /// ```
+    pub const fn with_max_source_side(mut self, max_source_side: u32) -> Self {
+        self.max_source_side = Some(max_source_side);
+        self
+    }
+
+    /// Opts in to accepting source images up to `max_source_pixels` total pixels (`width * height`)
+    /// during scaled loads ([`crate::ImageCache::load_scaled_with_limits`],
+    /// [`crate::ImageCache::file_scaled_with_limits`]).
+    ///
+    /// Decoded outputs remain capped by [`Self::max_side`], [`Self::max_pixels`], and
+    /// [`Self::max_alloc`]. When unset, scaled loads inherit [`Self::max_pixels`] (`8192 * 8192`
+    /// by default).
+    pub const fn with_max_source_pixels(mut self, max_source_pixels: u64) -> Self {
+        self.max_source_pixels = Some(max_source_pixels);
+        self
+    }
+
+    /// Opts in to a higher intermediate source buffer allocation cap (`max_source_alloc` bytes)
+    /// during scaled loads for formats that cannot stream rows or DCT-scale during decode (such as
+    /// interlaced PNG, WebP, BMP, AVIF, or 1:1 JPEG).
+    ///
+    /// Non-interlaced PNGs stream row-by-row into the linear-light resampler and baseline JPEGs
+    /// use DCT scaling (1/2, 1/4, 1/8) when downscaling, so they typically stay within the default
+    /// 256 MiB allocation cap without raising this limit. Decoded outputs remain capped by
+    /// [`Self::max_alloc`].
+    pub const fn with_max_source_alloc(mut self, max_source_alloc: u64) -> Self {
+        self.max_source_alloc = Some(max_source_alloc);
         self
     }
 
@@ -79,14 +139,41 @@ impl ImageLimits {
         self
     }
 
-    /// Maximum allowed width or height in pixels.
+    /// Maximum allowed output width or height in pixels.
     pub const fn max_side(self) -> u32 { self.max_side }
 
-    /// Maximum allowed total pixels (`width * height`).
+    /// Maximum allowed output total pixels (`width * height`).
     pub const fn max_pixels(self) -> u64 { self.max_pixels }
 
-    /// Maximum allowed decoded buffer allocation in bytes.
+    /// Maximum allowed output decoded buffer allocation in bytes.
     pub const fn max_alloc(self) -> u64 { self.max_alloc }
+
+    /// Maximum allowed source width or height in pixels for scaled loads (inherits
+    /// [`Self::max_side`] when unset).
+    pub const fn max_source_side(self) -> u32 {
+        match self.max_source_side {
+            Some(v) => v,
+            None => self.max_side,
+        }
+    }
+
+    /// Maximum allowed source total pixels (`width * height`) for scaled loads (inherits
+    /// [`Self::max_pixels`] when unset).
+    pub const fn max_source_pixels(self) -> u64 {
+        match self.max_source_pixels {
+            Some(v) => v,
+            None => self.max_pixels,
+        }
+    }
+
+    /// Maximum allowed intermediate source buffer allocation in bytes for scaled loads (inherits
+    /// [`Self::max_alloc`] when unset).
+    pub const fn max_source_alloc(self) -> u64 {
+        match self.max_source_alloc {
+            Some(v) => v,
+            None => self.max_alloc,
+        }
+    }
 
     /// Decoded byte threshold above which animations stream instead of keeping every frame in
     /// memory, or `None` for the default eager / still-scaled policy.
@@ -97,6 +184,9 @@ impl ImageLimits {
         self.max_side == MAX_SIDE
             && self.max_pixels == MAX_PIXELS
             && self.max_alloc == MAX_ALLOC
+            && self.max_source_side() == MAX_SIDE
+            && self.max_source_pixels() == MAX_PIXELS
+            && self.max_source_alloc() == MAX_ALLOC
             && self.stream_animations_over.is_none()
     }
 
@@ -115,7 +205,13 @@ impl ImageLimits {
     #[cfg_attr(not(any(test, all(feature = "avif", not(target_arch = "wasm32")))), allow(dead_code))]
     pub(crate) const fn rav1d_frame_size_limit(self) -> Option<u32> {
         let px = self.effective_max_pixels();
-        if px == 0 { None } else { Some(px as u32) }
+        if px == 0 {
+            None
+        } else if px > u32::MAX as u64 {
+            Some(u32::MAX)
+        } else {
+            Some(px as u32)
+        }
     }
 
     /// Returns whether `w × h` at `bytes_per_pixel` fits within `max_side`, `max_pixels`, and
@@ -131,6 +227,59 @@ impl ImageLimits {
         match pixels.checked_mul(bytes_per_pixel) {
             Some(bytes) => bytes <= self.max_alloc,
             None => false,
+        }
+    }
+
+    /// Returns whether source dimensions `w × h` fit within `max_source_side` and
+    /// `max_source_pixels`. Used by codecs that stream rows or DCT-scale during decode.
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+    pub(crate) const fn source_fits_dimensions(self, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 || w > self.max_source_side() || h > self.max_source_side() {
+            return false;
+        }
+        (w as u64) * (h as u64) <= self.max_source_pixels()
+    }
+
+    /// Returns whether source dimensions `w × h` at `bytes_per_pixel` fit within
+    /// `max_source_side`, `max_source_pixels`, and `max_source_alloc`.
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+    pub(crate) const fn source_fits_alloc(self, w: u32, h: u32, bytes_per_pixel: u64) -> bool {
+        if !self.source_fits_dimensions(w, h) {
+            return false;
+        }
+        match ((w as u64) * (h as u64)).checked_mul(bytes_per_pixel) {
+            Some(bytes) => bytes <= self.max_source_alloc(),
+            None => false,
+        }
+    }
+
+    /// Promotes source limits into `max_side`/`max_pixels`/`max_alloc` for codecs that decode
+    /// full-size frames before downscaling (AVIF, ICNS, animated frames).
+    pub(crate) const fn for_source_decode(self) -> Self {
+        Self {
+            max_side: self.max_source_side(),
+            max_pixels: self.max_source_pixels(),
+            max_alloc: self.max_source_alloc(),
+            max_source_side: self.max_source_side,
+            max_source_pixels: self.max_source_pixels,
+            max_source_alloc: self.max_source_alloc,
+            stream_animations_over: self.stream_animations_over,
+        }
+    }
+
+    /// Promotes source side and pixel limits for web header preflight on scaled loads, where the
+    /// browser resizes during `createImageBitmap` without returning a full-size RGBA buffer to
+    /// WASM. Output dimensions are still validated against `self.fits(nw, nh, 4)`.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    pub(crate) const fn for_web_scaled_preflight(self) -> Self {
+        Self {
+            max_side: self.max_source_side(),
+            max_pixels: self.max_source_pixels(),
+            max_alloc: u64::MAX,
+            max_source_side: self.max_source_side,
+            max_source_pixels: self.max_source_pixels,
+            max_source_alloc: self.max_source_alloc,
+            stream_animations_over: self.stream_animations_over,
         }
     }
 }

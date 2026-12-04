@@ -14,9 +14,17 @@ export async function fetchBytes(url) {
 // `maxSide` a side are refused again after decode as a second guard. It resolves in a task of
 // its own, so Rune's work on one image (its mips) never runs in the same long task as another's
 // or a frame's.
-export async function decodeImage(bytes, mime, maxSide) {
+export async function decodeImage(
+    bytes,
+    mime,
+    maxSide,
+    maxSourceSide = maxSide,
+    maxRasterPx = 0,
+    resizeWidth = 0,
+    resizeHeight = 0,
+) {
     const blob = mime ? new Blob([bytes], { type: mime }) : new Blob([bytes]);
-    const reply = await blobRgba(blob, maxSide);
+    const reply = await blobRgba(blob, maxSide, maxSourceSide, maxRasterPx, resizeWidth, resizeHeight);
     await nextTask();
     return reply;
 }
@@ -124,17 +132,51 @@ function createCanvas(width, height) {
         : Object.assign(document.createElement('canvas'), { width, height });
 }
 
-async function blobRgba(blob, maxSide) {
-    const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image', colorSpaceConversion: 'default' });
+function scaledDimensions(w, h, maxPx) {
+    const longest = Math.max(w, h);
+    if (!maxPx || longest <= maxPx) return [w, h];
+    if (w >= h) {
+        const nh = Math.min(maxPx, Math.max(1, Math.round((h * maxPx) / w)));
+        return [maxPx, nh];
+    }
+    const nw = Math.min(maxPx, Math.max(1, Math.round((w * maxPx) / h)));
+    return [nw, maxPx];
+}
+
+async function blobRgba(
+    blob,
+    maxSide,
+    maxSourceSide = maxSide,
+    maxRasterPx = 0,
+    resizeWidth = 0,
+    resizeHeight = 0,
+) {
+    const opts = { imageOrientation: 'from-image', colorSpaceConversion: 'default' };
+    const useResize = resizeWidth > 0 && resizeHeight > 0;
+    if (useResize) {
+        opts.resizeWidth = resizeWidth;
+        opts.resizeHeight = resizeHeight;
+        opts.resizeQuality = 'high';
+    }
+    const bitmap = await createImageBitmap(blob, opts);
     try {
         const { width, height } = bitmap;
-        if (width > maxSide || height > maxSide) throw new Error(`${width}×${height} is over ${maxSide} pixels a side`);
-        const canvas = createCanvas(width, height);
+        const limit = !useResize && maxRasterPx > 0 ? maxSourceSide : maxSide;
+        if (width > limit || height > limit) throw new Error(`${width}×${height} is over ${limit} pixels a side`);
+        const [outW, outH] = !useResize && maxRasterPx > 0
+            ? scaledDimensions(width, height, maxRasterPx)
+            : [width, height];
+        if (outW > maxSide || outH > maxSide) throw new Error(`${outW}×${outH} is over ${maxSide} pixels a side`);
+        const canvas = createCanvas(outW, outH);
         const context = canvas.getContext('2d', { willReadFrequently: true });
         if (!context) throw new Error('2d canvas context unavailable');
-        context.drawImage(bitmap, 0, 0);
-        const data = context.getImageData(0, 0, width, height).data;
-        return [width, height, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
+        if (outW !== width || outH !== height) {
+            context.drawImage(bitmap, 0, 0, outW, outH);
+        } else {
+            context.drawImage(bitmap, 0, 0);
+        }
+        const data = context.getImageData(0, 0, outW, outH).data;
+        return [outW, outH, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
     } finally {
         bitmap.close();
     }
