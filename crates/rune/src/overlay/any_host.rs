@@ -667,6 +667,9 @@ impl PendingOverlay for OverlayHost {
     fn inherit_trackpad_momentum(&mut self, on: bool) {
         OverlayHost::inherit_trackpad_momentum(self, on);
     }
+    fn inherit_in_window_popup_menus(&mut self, enabled: bool) {
+        OverlayHost::inherit_in_window_popup_menus(self, enabled);
+    }
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects) {
         OverlayHost::set_prewarm_effects(self, effects);
     }
@@ -692,6 +695,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(test)]
     fn trackpad_momentum(&self) -> bool {
         self.app.rt().trackpad_momentum()
+    }
+    #[cfg(test)]
+    fn in_window_popup_menus(&self) -> bool {
+        self.app.rt().in_window_popup_menus()
     }
     #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>> {

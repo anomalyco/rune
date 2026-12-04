@@ -234,6 +234,47 @@ fn overlay_inherits_and_overrides_app_trackpad_momentum_in_either_order() {
 }
 
 #[test]
+fn overlay_inherits_and_overrides_in_window_popup_menus_in_either_order() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+
+    // Default is false on both app and overlay.
+    let mut app_default = App::new(AppSpec::new("ov-pm-default", (120.0, 80.0), || (), view));
+    let _ = app_default.overlay(OverlaySpec::new("default", (120.0, 80.0), view), ());
+    assert!(!app_default.overlays[0].in_window_popup_menus());
+
+    // App::in_window_popup_menus(true) set before App::overlay is inherited, while
+    // ConfiguredOverlay::in_window_popup_menus(false) overrides it.
+    let mut app = App::new(AppSpec::new("ov-pm-before", (120.0, 80.0), || (), view))
+        .in_window_popup_menus(true);
+    let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
+    let _ = app.overlay(
+        OverlaySpec::new("override-off", (120.0, 80.0), view)
+            .options(Default::default())
+            .in_window_popup_menus(false),
+        (),
+    );
+    assert!(app.overlays[0].in_window_popup_menus());
+    assert!(!app.overlays[1].in_window_popup_menus());
+
+    // App::in_window_popup_menus / WindowSpec::in_window_popup_menus set after App::overlay
+    // updates inherited overlays without overwriting explicit ConfiguredOverlay overrides.
+    let mut app = App::new(AppSpec::new("ov-pm-after", (120.0, 80.0), || (), view));
+    let _ = app.overlay(
+        OverlaySpec::new("explicit-off", (120.0, 80.0), view)
+            .options(Default::default())
+            .in_window_popup_menus(false),
+        (),
+    );
+    let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
+    let window = WindowSpec::from_app("main", app).in_window_popup_menus(true);
+    assert!(!window.app.overlays[0].in_window_popup_menus());
+    assert!(window.app.overlays[1].in_window_popup_menus());
+    let window = window.in_window_popup_menus(false);
+    assert!(!window.app.overlays[0].in_window_popup_menus());
+    assert!(!window.app.overlays[1].in_window_popup_menus());
+}
+
+#[test]
 fn overlay_app_forwards_release_compositor_gpu() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -541,6 +582,7 @@ fn an_overlay_added_through_the_handle_is_built_later_for_the_handle_already_giv
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
             trackpad_momentum: app.runtime.trackpad_momentum,
+            in_window_popup_menus: app.runtime.in_window_popup_menus,
         },
         app.runtime.emoji_family.clone(),
         app.prewarm_effects,
@@ -672,6 +714,7 @@ fn an_overlay_closed_before_build_is_skipped_and_drops_its_builder() {
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
             trackpad_momentum: app.runtime.trackpad_momentum,
+            in_window_popup_menus: app.runtime.in_window_popup_menus,
         },
         app.runtime.emoji_family.clone(),
         app.prewarm_effects,

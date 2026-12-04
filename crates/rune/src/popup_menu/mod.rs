@@ -335,7 +335,8 @@ impl FieldMenuContext {
 }
 
 /// A text field's context-menu request handed to [`App::on_field_menu`](crate::App::on_field_menu)
-/// on platforms where [`popup_menu_supported`] is false (such as Linux).
+/// on platforms where [`popup_menu_supported`] is false (such as Linux), or on macOS and Windows
+/// when [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) is enabled.
 ///
 /// Inspect [`Self::menu`] with [`PopupMenu::entries`] to build an in-window menu at
 /// [`Self::point`], then answer with [`Tx::resolve_field_menu`](crate::Tx::resolve_field_menu).

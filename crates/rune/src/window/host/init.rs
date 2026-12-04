@@ -223,6 +223,7 @@ impl Host {
                 wheel_curve: app.runtime.wheel_curve,
                 wheel_line: app.runtime.wheel_line,
                 trackpad_momentum: app.runtime.trackpad_momentum,
+                in_window_popup_menus: app.runtime.in_window_popup_menus,
             },
             app.runtime.emoji_family.clone(),
             prewarm_effects,

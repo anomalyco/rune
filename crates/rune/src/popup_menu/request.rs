@@ -9,7 +9,8 @@ use crate::{PointerPress, Tx};
 
 /// A pop-up or context-menu request handed to [`App::on_popup_menu`](crate::App::on_popup_menu)
 /// on platforms where [`popup_menu_supported`](crate::popup_menu_supported) is `false` and not on
-/// the web (such as Linux).
+/// the web (such as Linux), or on macOS and Windows when
+/// [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) is enabled.
 ///
 /// Covers every menu that flows through Rune's pop-up queue: app [`Tx::popup_menu`] calls,
 /// selectable-text Copy menus, default link/image context menus, and text-field menus when

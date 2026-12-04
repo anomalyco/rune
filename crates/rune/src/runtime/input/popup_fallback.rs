@@ -136,9 +136,24 @@ pub(crate) fn step(
 }
 
 impl RuntimeCore {
+    /// Whether this runtime routes pop-up and text-field menus to `App::on_popup_menu` and
+    /// `App::on_field_menu` even on platforms with native pop-up menus (macOS and Windows).
+    #[inline]
+    pub(crate) fn in_window_popup_menus(&self) -> bool {
+        self.host.in_window_popup_menus
+    }
+
+    /// Configures whether pop-up and text-field menus route to `App::on_popup_menu` and
+    /// `App::on_field_menu` even on platforms with native pop-up menus (macOS and Windows).
+    #[inline]
+    pub(crate) fn set_in_window_popup_menus(&mut self, enabled: bool) {
+        self.host.in_window_popup_menus = enabled;
+    }
+
     /// Whether the opt-in in-window pop-up menu fallback (`App::on_popup_menu`) is active for
-    /// this runtime: only when native pop-up menus are unavailable, NOT on `wasm32` (where
-    /// `bridge.js:showMenu` renders `take_popup()`), and the app registered `on_popup_menu`.
+    /// this runtime: when `App::on_popup_menu` is registered, NOT on `wasm32` (where
+    /// `bridge.js:showMenu` renders `take_popup()`), and either native pop-up menus are
+    /// unavailable or the app opted in via `App::in_window_popup_menus(true)`.
     pub(crate) fn popup_menu_fallback_active(&self, app: &dyn AppDriver) -> bool {
         if !app.has_on_popup_menu() {
             return false;
@@ -147,7 +162,7 @@ impl RuntimeCore {
         if self.host.force_popup_menu_fallback {
             return true;
         }
-        !crate::popup_menu_supported() && !cfg!(target_arch = "wasm32")
+        !cfg!(target_arch = "wasm32") && (self.host.in_window_popup_menus || !crate::popup_menu_supported())
     }
 
     /// Latches `Tx::resolve_popup_menu` during request latching.

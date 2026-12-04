@@ -338,6 +338,7 @@ pub(crate) struct AppOverlayDefaults {
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
     pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) in_window_popup_menus: bool,
 }
 
 impl Default for AppOverlayDefaults {
@@ -348,6 +349,7 @@ impl Default for AppOverlayDefaults {
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
             trackpad_momentum: None,
+            in_window_popup_menus: false,
         }
     }
 }
@@ -414,6 +416,7 @@ struct InheritedOverlaySettings {
     wheel_curve: bool,
     wheel_line: bool,
     trackpad_momentum: bool,
+    in_window_popup_menus: bool,
 }
 
 /// Non-generic overlay host stored in `App::overlays` and `Windows::hosts`.
@@ -443,7 +446,7 @@ fn build_parts<T: 'static>(
     }
     let ConfiguredOverlay {
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
-        wheel_glide, wheel_curve, wheel_line, trackpad_momentum, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
+        wheel_glide, wheel_curve, wheel_line, trackpad_momentum, in_window_popup_menus, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
         outside_namespace, on_outside_press, wayland_layer, wayland_surface,
     } = configured;
@@ -453,6 +456,7 @@ fn build_parts<T: 'static>(
         wheel_curve: wheel_curve.is_none(),
         wheel_line: wheel_line.is_none(),
         trackpad_momentum: trackpad_momentum.is_none(),
+        in_window_popup_menus: in_window_popup_menus.is_none(),
     };
     runtime.font_smoothing = font_smoothing.unwrap_or(defaults.app.font_smoothing);
     runtime.wheel_glide = wheel_glide.unwrap_or(defaults.app.wheel_glide);
@@ -463,6 +467,7 @@ fn build_parts<T: 'static>(
             .or(defaults.app.trackpad_momentum)
             .unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
     );
+    runtime.in_window_popup_menus = in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
     let shared_core = shared.core.clone();
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut rt = Runtime::with_text(state, spec.view, spec.size, Env::default(), text);
@@ -566,6 +571,12 @@ impl OverlayHost {
     pub(super) fn inherit_trackpad_momentum(&mut self, on: bool) {
         if self.inherited.trackpad_momentum {
             self.app.rt_mut().set_trackpad_momentum(on);
+        }
+    }
+
+    pub(super) fn inherit_in_window_popup_menus(&mut self, enabled: bool) {
+        if self.inherited.in_window_popup_menus {
+            self.app.rt_mut().set_in_window_popup_menus(enabled);
         }
     }
 

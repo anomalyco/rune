@@ -46,7 +46,7 @@ impl RuntimeCore {
         if self.host.force_field_menu_fallback {
             return true;
         }
-        !crate::popup_menu_supported()
+        self.host.in_window_popup_menus || !crate::popup_menu_supported()
     }
 
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
