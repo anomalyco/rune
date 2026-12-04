@@ -448,7 +448,7 @@ impl<S: 'static> LayerHost<S> {
         let text_scale_wake = wake.clone();
         let mut rt = match config {
             None => runtime_for(spec, state, size, Env::new(dark, scale), wake),
-            Some(cfg) => runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, Some(cfg)),
+            Some(cfg) => *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, Some(cfg)),
         };
         #[cfg(target_os = "ios")]
         {
@@ -517,7 +517,7 @@ impl<S: 'static> LayerHost<S> {
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` until detached.
         let (mut core, size, scale, now) = unsafe { LayerHostCore::from_native_window(native_window, viewport, scale) }?;
         let host_wake = wake.clone();
-        let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
+        let mut rt = *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, config);
         rt.set_touch_controls(true);
         rt.core_mut().host.open_urls_natively = true;
         rt.core_mut().host.text_menus = true;

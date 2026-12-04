@@ -121,11 +121,18 @@ impl<S: 'static> App<S> {
         self.canvas_id.is_some() && (self.fit_content_height || !self.full_viewport)
     }
 
-    pub(crate) fn into_parts(mut self, scene: Option<&str>) -> (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>) {
+    /// The state is boxed as soon as `init` returns it, and passed on as a pointer
+    /// (`tooling::runtime_for_configured`): an unoptimised build gives each by-value move its own
+    /// stack slot, so a large state's launch frames otherwise grew with its size.
+    pub(crate) fn into_parts(mut self, scene: Option<&str>) -> (AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>) {
         let (state, scene_setup) = crate::with_scene_setup(|| {
-            crate::tooling::perf_warn::launch::init(|| match self.init {
-                Some(init) => crate::tooling::with_scene(&self.spec, init(), scene),
-                None => crate::tooling::initial_state(&self.spec, scene),
+            crate::tooling::perf_warn::launch::init(|| {
+                let mut state = Box::new(match self.init {
+                    Some(init) => init(),
+                    None => (self.spec.init)(),
+                });
+                crate::tooling::apply_scene(&self.spec, &mut state, scene);
+                state
             })
         });
         if !scene_setup.is_empty() {

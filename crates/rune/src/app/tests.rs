@@ -80,9 +80,30 @@ fn init_closures_replace_the_spec_init_and_scenes_apply_on_top() {
     spec.scenes = &[("big", |n| *n += 100)];
     let captured = 7;
     let (_, state, _, _) = App::new(spec).init(move || captured).into_parts(Some("big"));
-    assert_eq!(state, 107);
+    assert_eq!(*state, 107);
     let (_, state, _, _) = App::new(self::spec()).into_parts(None);
-    assert_eq!(state, 0);
+    assert_eq!(*state, 0);
+}
+
+/// The state is boxed when `init` returns it and the runtime is built in its own allocation, so
+/// an unoptimised build's launch frames don't grow with the state (a large one overflowed Windows'
+/// 1 MB main-thread stack). Optimised builds elide the moves, so debug only.
+#[cfg(debug_assertions)]
+#[test]
+fn a_large_state_launches_on_a_1_mb_stack() {
+    struct Big {
+        bytes: [u8; 256 * 1024],
+    }
+    let launch = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let spec = AppSpec::new("big", (100.0, 60.0), || Big { bytes: [1; 256 * 1024] }, |_: &Big, _: &mut Cx<Big>| el());
+            let (spec, state, _, runtime) = App::new(spec).into_parts(None);
+            let rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}), Some(runtime));
+            rt.state.bytes.iter().map(|&b| usize::from(b)).sum::<usize>()
+        })
+        .expect("spawn the launch thread");
+    assert_eq!(launch.join().expect("the launch finishes"), 256 * 1024);
 }
 
 #[test]

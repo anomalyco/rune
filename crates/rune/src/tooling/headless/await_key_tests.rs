@@ -27,7 +27,7 @@ fn make_app<S: 'static>(
     let (spec, state, shared, _) = app.into_parts(None);
     shared.core.connect(wake.waker());
     let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-    let mut rt = Runtime::new(state, spec.view, spec.size, Env::new(true, 1.0));
+    let mut rt = Runtime::new(*state, spec.view, spec.size, Env::new(true, 1.0));
     rt.poll = spec.poll;
     rt.set_live_waker(wake.waker());
     let typed = TypedHeadlessApp {

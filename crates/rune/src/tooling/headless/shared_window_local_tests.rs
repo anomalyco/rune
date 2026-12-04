@@ -33,7 +33,7 @@ fn make_pair<S: 'static>(
     let mut rt_a = Runtime::new(state, view_a, (320.0, 240.0), Env::new(true, 1.0));
     rt_a.poll = poll_a;
     let host_a = HostRuntime::from_owned_with_shared(
-        rt_a,
+        Box::new(rt_a),
         Rc::clone(&shared),
         waker_a,
         SharedWindowDefaults::default(),

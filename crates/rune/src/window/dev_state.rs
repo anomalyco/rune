@@ -135,7 +135,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Runs `App::into_parts` (invoking `init` and any `--scene`), then applies a restored
 /// `App::dev_state` payload before `AppSpec::setup` or the first `view`.
 #[cfg(debug_assertions)]
-pub(crate) type RestoredAppParts<S> = (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>, Option<DevState<S>>);
+pub(crate) type RestoredAppParts<S> = (AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>, Option<DevState<S>>);
 
 #[cfg(debug_assertions)]
 pub(crate) fn init_state_with_dev_state<S: 'static>(

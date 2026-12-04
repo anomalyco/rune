@@ -99,7 +99,7 @@ fn list_spec() -> AppSpec<ListState> {
 
 fn runtime_for_scene(scene: Option<&str>) -> Runtime<ListState> {
     let (spec, state, _, runtime) = App::new(list_spec()).into_parts(scene);
-    crate::tooling::runtime_for_configured(
+    *crate::tooling::runtime_for_configured(
         &spec,
         state,
         spec.size,

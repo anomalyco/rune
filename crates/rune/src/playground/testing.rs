@@ -30,7 +30,7 @@ impl<S: 'static> App<S> {
         }
         rt.headless_chrome(chrome, titlebar, borderless);
         rt.attach_headless_shared_windows(shared_defaults, env, startup_shared);
-        rt
+        *rt
     }
 }
 
