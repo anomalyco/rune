@@ -427,13 +427,17 @@ fn acquire_checked_with<T>(
                     eprintln!("rune: a surface refused its configuration: {error}");
                     return Err(Missed::Unconfigured);
                 }
+                meter.configured();
                 reconfigures -= 1;
                 #[cfg(feature = "frame-profile")]
                 crate::frame::live_log::reconfigured();
             }
             Err(Missed::Outdated) => {
                 return Err(match reconfigure() {
-                    Ok(()) => Missed::Outdated,
+                    Ok(()) => {
+                        meter.configured();
+                        Missed::Outdated
+                    }
                     Err(error) => {
                         eprintln!("rune: a surface refused its configuration: {error}");
                         Missed::Unconfigured

@@ -15,7 +15,7 @@ impl OverlayFrame<'_> {
         ) else {
             return false;
         };
-        let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut());
+        let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut(), Some(&mut self.core.meter));
         live.reset_damage();
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);

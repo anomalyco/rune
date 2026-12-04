@@ -334,6 +334,7 @@ impl Host {
         let Some(parts) = gpu_parts else { return Ok(()) };
         #[cfg(target_os = "windows")]
         let dcomp_handover = parts.dcomp_handover;
+        self.meter.configured();
         let (gpu, surface, configured) = (parts.gpu, parts.surface, parts.configured);
         #[cfg(target_os = "macos")]
         let (config, launch_drawables, renderer) = configured;

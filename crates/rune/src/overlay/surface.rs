@@ -440,6 +440,7 @@ impl OverlayCore {
                 (surface, configured, false)
             }
         };
+        self.meter.configured();
         let gpu = self.gpu.clone()?;
         let rt = app.rt_mut();
         if opaque_fallback {
@@ -578,6 +579,7 @@ impl OverlayCore {
             }
             return;
         }
+        self.meter.configured();
         #[cfg(target_os = "macos")]
         {
             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);

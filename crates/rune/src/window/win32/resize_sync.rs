@@ -530,6 +530,8 @@ impl Host {
             if let Err(error) = configured {
                 eprintln!("rune: a window's surface refused its fallback drag size: {error}");
                 l.surface_ok = false;
+            } else {
+                self.meter.configured();
             }
         }
     }
@@ -640,6 +642,8 @@ impl Host {
             if let Err(error) = configured {
                 eprintln!("rune: a window's surface refused its post-drag size: {error}");
                 l.surface_ok = false;
+            } else {
+                self.meter.configured();
             }
         }
         l.request_redraw();

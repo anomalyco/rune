@@ -37,6 +37,8 @@ pub struct SurfaceCounts {
     pub turns: u64,
     /// Turns a deadline or poll started, rather than an event.
     pub wakes: u64,
+    /// Successful `wgpu::Surface::configure` calls on this surface.
+    pub configures: u64,
 }
 
 impl SurfaceCounts {
@@ -55,6 +57,7 @@ impl SurfaceCounts {
             outdated: self.outdated - earlier.outdated,
             turns: self.turns - earlier.turns,
             wakes: self.wakes - earlier.wakes,
+            configures: self.configures - earlier.configures,
         }
     }
 
@@ -65,6 +68,7 @@ impl SurfaceCounts {
         SurfaceCounts {
             redraws: r(self.redraws), unpaced: r(self.unpaced), presents: r(self.presents), skipped: r(self.skipped),
             occluded: r(self.occluded), timeouts: r(self.timeouts), outdated: r(self.outdated), turns: r(self.turns), wakes: r(self.wakes),
+            configures: r(self.configures),
         }
     }
 }
@@ -124,9 +128,9 @@ impl SurfaceStats {
     pub fn summary(&self) -> String {
         let (t, r) = (&self.totals, &self.per_second);
         format!(
-            "{}: {} redraws/s ({} unpaced), {} presents/s, {} failed acquires/s (occluded {}, timeout {}, outdated {}), {} skipped/s, {} loop turns/s ({} wakes); totals {} presents, {} failed, {} skipped; pacing: {}",
+            "{}: {} redraws/s ({} unpaced), {} presents/s, {} failed acquires/s (occluded {}, timeout {}, outdated {}), {} skipped/s, {} loop turns/s ({} wakes); totals {} presents, {} failed, {} skipped, {} configures; pacing: {}",
             self.name, r.redraws, r.unpaced, r.presents, r.failed(), r.occluded, r.timeouts, r.outdated, r.skipped, r.turns, r.wakes,
-            t.presents, t.failed(), t.skipped, self.pacing,
+            t.presents, t.failed(), t.skipped, t.configures, self.pacing,
         )
     }
 }
@@ -227,6 +231,12 @@ impl SurfaceMeter {
 
     pub(crate) fn presented(&mut self) {
         self.totals.presents += 1;
+        self.tick(crate::time::now());
+    }
+
+    /// Records a successful `wgpu::Surface::configure` call on this surface.
+    pub(crate) fn configured(&mut self) {
+        self.totals.configures += 1;
         self.tick(crate::time::now());
     }
 

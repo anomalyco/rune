@@ -53,7 +53,7 @@ impl Host {
             l.damage.reset();
             let size = l.window.inner_size();
             if size.width > 0 && size.height > 0 {
-                l.resize_surface(gpu, size);
+                l.resize_surface(gpu, size, &mut self.meter);
                 #[cfg(target_os = "macos")]
                 if let Some(surface) = &l.surface {
                     crate::platform::macos::sync_contents_scale(surface, scale);
@@ -138,7 +138,7 @@ impl Host {
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let app = &mut *self.app;
         // A frame Rune moved itself has its drawable and viewport already.
-        let resized = l.resize_surface(gpu, size);
+        let resized = l.resize_surface(gpu, size, &mut self.meter);
         #[cfg(target_os = "macos")]
         if (scale - app.rt().window_scale()).abs() > f32::EPSILON {
             if let Some(surface) = &l.surface {
@@ -213,7 +213,7 @@ impl Host {
             winit::dpi::PhysicalSize::new(width, height)
         };
         if size.width > 0 && size.height > 0 {
-            let resized = l.resize_surface(gpu, size);
+            let resized = l.resize_surface(gpu, size, &mut self.meter);
             #[cfg(target_os = "macos")]
             if let Some(surface) = &l.surface {
                 crate::platform::macos::sync_contents_scale(surface, scale);
