@@ -4,6 +4,7 @@ use super::*;
 
 mod exits;
 mod growth;
+mod unkeyed;
 
 impl RuntimeCore {
     /// The mutation phase cannot accept an El or an unfinished measurement pass.
@@ -167,6 +168,16 @@ impl RuntimeCore {
         let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
         self.commit.clean_apply_spans(&self.tree, &self.scene, &self.motion, &nodes, &memo_reused, can_skip_apply && fit_ride == 0.0, |i| self.reorder_jump(&nodes, i), &mut skip_spans);
         let unseen = self.unseen_before_and_after(&nodes, &skip_spans, &mut scratch.unseen);
+        let mut unkeyed_snap = std::mem::take(&mut scratch.unkeyed_snap);
+        unkeyed_snap.clear();
+        if !first && !matches!(kind, relayout::CommitKind::Relayout) {
+            let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+            unkeyed::check_unkeyed_shifts(
+                &self.tree.nodes[..old_present_len], &nodes, &self.tree.node_index, &taffy,
+                &mut self.commit.key_warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
+                &mut unkeyed_snap,
+            );
+        }
         // `El::matched` elements of this tree: (id, index, newly mounted).
         let mut arrivals = std::mem::take(&mut scratch.arrivals);
         arrivals.clear();
@@ -382,7 +393,7 @@ impl RuntimeCore {
                     && !tx.commit.lands()
                     && !first
                     && !self.reduced_motion;
-                let layout_anim = if out_of_sight || held.get(i).copied().unwrap_or(false) {
+                let layout_anim = if out_of_sight || held.get(i).copied().unwrap_or(false) || unkeyed_snap.get(i).copied().unwrap_or(false) {
                     LayoutAnim::INSTANT
                 } else if stack_row && (!lands || horiz_stream) && !tx.relayout && !follows_window {
                     // Growth and virtual windows own a row's vertical place; its horizontal place
@@ -726,6 +737,7 @@ impl RuntimeCore {
         scratch.rides_y = rides_y;
         scratch.parent_dh = parent_dh;
         scratch.held = held;
+        scratch.unkeyed_snap = unkeyed_snap;
         scratch.unseen.unseen = unseen;
         self.commit.apply_scratch = scratch;
         self.tree.nodes = nodes;
