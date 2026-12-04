@@ -64,9 +64,28 @@ pub(in crate::window) fn frame_chrome(chrome: Chrome, titlebar: Option<crate::Ti
     { let _ = (titlebar, set); chrome }
 }
 
-/// Places the traffic lights, and tells the runtime what the window's controls take of the
-/// titlebar and which caption buttons to draw over it. A change re-runs the view.
+/// Places the traffic lights, refreshes platform window-manager state, and tells the runtime
+/// what the window's controls take of the titlebar and which caption buttons to draw over it. A
+/// change re-runs the view.
 pub(in crate::window) fn sync_chrome_core(rt: &mut RuntimeCore, w: &Win, chrome: Chrome, titlebar: Option<crate::Titlebar>) {
+    let _ = sync_wm_state_core(rt, w);
+    sync_chrome_with_wm_state(rt, w, chrome, titlebar);
+}
+
+/// Refreshes chrome insets and caption buttons from the window-manager state already stored in
+/// `rt`, without issuing another X11 property query (used on X11 when `sync_wm_state_core` just
+/// ran or when only the desktop button layout changed).
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(in crate::window) fn sync_chrome_without_wm_query(
+    rt: &mut RuntimeCore,
+    w: &Win,
+    chrome: Chrome,
+    titlebar: Option<crate::Titlebar>,
+) {
+    sync_chrome_with_wm_state(rt, w, chrome, titlebar);
+}
+
+fn sync_chrome_with_wm_state(rt: &mut RuntimeCore, w: &Win, chrome: Chrome, titlebar: Option<crate::Titlebar>) {
     #[cfg(target_os = "macos")]
     w.sync_full_screen();
     let full_screen = w.is_full_screen();
@@ -81,7 +100,8 @@ pub(in crate::window) fn sync_chrome_core(rt: &mut RuntimeCore, w: &Win, chrome:
     #[cfg(not(target_os = "macos"))]
     let leading = place_chrome(&w.window, frame);
     rt.set_titlebar_inset(leading);
-    let caption = caption(w, resolved);
+    let wm = rt.window_manager_state();
+    let caption = caption(w, resolved, wm);
     let scale = w.window.scale_factor() as f32;
     let height = resolved.filter(|_| custom_frame(w)).map_or(0.0, |t| t.height());
     let buttons = caption.map_or(0.0, |c| c.width(scale));
@@ -97,11 +117,10 @@ pub(in crate::window) fn sync_chrome_core(rt: &mut RuntimeCore, w: &Win, chrome:
     rt.set_caption(caption);
     rt.set_maximized(w.is_maximized());
     rt.set_full_screen(full_screen);
-    let _ = sync_wm_state_core(rt, w);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
         let (policy, borderless) = rt.resize_edges_config();
-        let edges = server_resize_edges(w, rt.window_manager_state().decoration_mode, policy, borderless, caption.is_some());
+        let edges = server_resize_edges(w, wm.decoration_mode, policy, borderless, w.native.own_frame || caption.is_some());
         rt.set_server_resize_edges(edges);
     }
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -141,50 +160,77 @@ fn lights_right(w: &Win) -> bool {
 }
 
 /// Whether Rune replaced the native title bar: macOS draws the app's titlebar under its
-/// transparent one; Windows has the custom frame, and Linux Rune's own where the Wayland
-/// compositor draws none (`titlebar::linux`).
+/// transparent one; Windows has the custom frame, and Linux draws Rune's own frame per window
+/// when `titlebar::linux::choose` opted into it at creation.
 fn custom_frame(w: &Win) -> bool {
     #[cfg(target_os = "windows")]
-    return w.native.frame.is_some();
+    { w.native.frame.is_some() }
     #[cfg(target_os = "macos")]
     { let _ = w; true }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    { let _ = w; crate::titlebar::linux::chosen() }
+    { w.native.own_frame }
     #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
     { let _ = w; false }
 }
 
+/// Builds a Linux own-frame caption from the window's titlebar, desktop button layout, live
+/// window flags, and synced window-manager state (Wayland configure state or X11 EWMH properties).
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+pub(in crate::window) fn linux_caption(
+    titlebar: crate::Titlebar,
+    layout: crate::titlebar::linux::ButtonLayout,
+    maximized: bool,
+    full_screen: bool,
+    resizable: bool,
+    wm: crate::WindowManagerState,
+) -> crate::titlebar::Caption {
+    let tiled = wm.tiled_edges.unwrap_or_default();
+    let window = crate::titlebar::linux::WindowState {
+        maximized,
+        full_screen,
+        resizable,
+        minimizable: wm.actions.minimize != Some(false),
+        maximizable: resizable && wm.actions.maximize != Some(false),
+        tiled: crate::titlebar::linux::Sides {
+            top: tiled.top,
+            right: tiled.right,
+            bottom: tiled.bottom,
+            left: tiled.left,
+        },
+    };
+    let caption = crate::titlebar::Caption::own_frame(titlebar.height(), layout, window);
+    crate::titlebar::Caption { hidden: caption.hidden || !titlebar.has_controls(), ..caption }
+}
+
 /// The caption buttons a custom frame draws for `titlebar`; hidden in full screen or when
 /// `Titlebar::controls(false)` is set.
-fn caption(w: &Win, titlebar: Option<crate::Titlebar>) -> Option<crate::titlebar::Caption> {
+fn caption(
+    w: &Win,
+    titlebar: Option<crate::Titlebar>,
+    wm: crate::WindowManagerState,
+) -> Option<crate::titlebar::Caption> {
     #[cfg(target_os = "windows")]
-    return w.native.frame.as_ref().map(|f| {
-        if let Some(t) = titlebar {
-            f.set_height(t.height());
-            f.set_controls(t.has_controls());
-        }
-        f.caption(&w.window)
-    });
+    {
+        let _ = wm;
+        w.native.frame.as_ref().map(|f| {
+            if let Some(t) = titlebar {
+                f.set_height(t.height());
+                f.set_controls(t.has_controls());
+            }
+            f.caption(&w.window)
+        })
+    }
     // Rune's own frame: the desktop's buttons, and resize edges while the window floats.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    return titlebar.filter(|_| crate::titlebar::linux::chosen()).map(|t| {
-        // What the compositor allows and which sides it tiled, as `Cx::window_actions` and
-        // `Cx::tiled_edges` report them.
-        let wm = linux_wm_state::read_wayland(&w.window);
-        let tiled = wm.tiled_edges.unwrap_or_default();
-        let window = crate::titlebar::linux::WindowState {
-            maximized: w.is_maximized(),
-            full_screen: w.is_full_screen(),
-            resizable: w.window.is_resizable(),
-            minimizable: wm.actions.minimize != Some(false),
-            maximizable: wm.actions.maximize != Some(false),
-            tiled: crate::titlebar::linux::Sides { top: tiled.top, right: tiled.right, bottom: tiled.bottom, left: tiled.left },
-        };
-        let caption = crate::titlebar::Caption::own_frame(t.height(), crate::titlebar::linux::desktop_layout(), window);
-        crate::titlebar::Caption { hidden: caption.hidden || !t.has_controls(), ..caption }
-    });
+    {
+        titlebar.filter(|_| w.native.own_frame).map(|t| {
+            let (layout, generation) = crate::titlebar::linux::desktop_layout_with_generation();
+            w.native.desktop_layout_gen.set(generation);
+            linux_caption(t, layout, w.is_maximized(), w.is_full_screen(), w.window.is_resizable(), wm)
+        })
+    }
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-    { let _ = (w, titlebar); None }
+    { let _ = (w, titlebar, wm); None }
 }
 
 /// Interior resize bands for a Wayland `DecorationMode::Server` window.

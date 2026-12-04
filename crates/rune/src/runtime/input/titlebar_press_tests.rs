@@ -577,5 +577,47 @@ mod linux_frame {
         assert_eq!(rt.take_resize_action(), Some(ResizeEdge::North));
         rt.pointer_up(200.0, 2.0);
     }
+
+    #[test]
+    fn linux_own_frame_secondary_click_on_drag_region_respects_wm_window_menu_trigger() {
+        use crate::runtime::{WindowMenu, WindowMenuTrigger};
+
+        fn drag_view(_: &(), _: &mut Cx<()>) -> El {
+            el().key("root").w_full().h_full().child(el().key("bar").w_full().h(44.0).window_drag())
+        }
+
+        let cap = caption("appmenu:minimize,maximize,close", FLOATING);
+
+        // X11 WM without _GTK_SHOW_WINDOW_MENU (or Wayland with window_menu == Some(false)):
+        // explicit WindowMenuTrigger::None must not fall back to Windows' OnRelease trigger.
+        let mut none_rt = Runtime::new((), drag_view, (400.0, 300.0), Env::new(true, 1.0));
+        none_rt.set_caption(Some(cap));
+        none_rt.set_window_menu_trigger(WindowMenuTrigger::None);
+        none_rt.frame(0.0);
+        none_rt.secondary_down(120.0, 20.0);
+        assert_eq!(none_rt.take_window_menu(), None);
+        none_rt.secondary_up(120.0, 20.0);
+        assert_eq!(none_rt.take_window_menu(), None);
+
+        // X11 WM advertising _GTK_SHOW_WINDOW_MENU: opens on secondary release.
+        let mut x11_rt = Runtime::new((), drag_view, (400.0, 300.0), Env::new(true, 1.0));
+        x11_rt.set_caption(Some(cap));
+        x11_rt.set_window_menu_trigger(WindowMenuTrigger::OnRelease);
+        x11_rt.frame(0.0);
+        x11_rt.secondary_down(120.0, 20.0);
+        assert_eq!(x11_rt.take_window_menu(), None, "X11 waits for release to clear implicit grab");
+        x11_rt.secondary_up(120.0, 20.0);
+        assert_eq!(x11_rt.take_window_menu(), Some(WindowMenu::Pointer));
+
+        // Wayland compositor: opens on secondary press while button serial is live.
+        let mut wl_rt = Runtime::new((), drag_view, (400.0, 300.0), Env::new(true, 1.0));
+        wl_rt.set_caption(Some(cap));
+        wl_rt.set_window_menu_trigger(WindowMenuTrigger::OnPress);
+        wl_rt.frame(0.0);
+        wl_rt.secondary_down(120.0, 20.0);
+        assert_eq!(wl_rt.take_window_menu(), Some(WindowMenu::Pointer));
+        wl_rt.secondary_up(120.0, 20.0);
+        assert_eq!(wl_rt.take_window_menu(), None);
+    }
 }
 

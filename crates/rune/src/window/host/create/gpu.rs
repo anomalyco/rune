@@ -64,6 +64,9 @@ pub(in crate::window::host) struct CreateStage {
     /// Windows hands a window over from the CPU renderer unless it is a launcher.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(in crate::window::host) launcher: bool,
+    /// Linux: whether this window opened with Rune's own frame (`titlebar::linux::choose`).
+    #[cfg(target_os = "linux")]
+    pub(in crate::window::host) own_frame: bool,
 }
 
 impl Host {
@@ -81,7 +84,9 @@ impl Host {
         crate::marks::mark("gpu.begin");
         #[cfg(target_os = "windows")]
         let CreateStage { built, visible, launcher } = stage;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        let CreateStage { built, visible, own_frame, .. } = stage;
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let CreateStage { built, visible, .. } = stage;
         let phys = window.inner_size();
         let wide_color = self.wide_color;
@@ -305,7 +310,7 @@ impl Host {
                                     crate::gpu::pick::env_policy(),
                                     err.kind,
                                 )
-                                && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), built).is_ok()
+                                && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, own_frame }).is_ok()
                             {
                                 crate::marks::mark("cpu_first.transparent_fallback");
                                 return Ok(None);

@@ -37,12 +37,77 @@ fn the_frame_can_be_forced_either_way() {
 
 #[test]
 fn the_desktops_layout_is_kept_and_a_new_one_is_reported() {
-    assert_eq!(desktop_layout(), ButtonLayout::default(), "three at the right until the desktop says");
+    let (initial, gen0) = desktop_layout_with_generation();
+    assert_eq!(initial, ButtonLayout::default(), "three at the right until the desktop says");
     assert!(set_desktop_layout("appmenu:close"));
+    let (after_close, gen1) = desktop_layout_with_generation();
+    assert!(gen1 > gen0, "changing the layout bumps its generation");
+    assert_eq!(after_close.buttons, [Some(Close), None, None]);
     assert!(!set_desktop_layout("appmenu:close"), "the same layout again is no change");
-    assert_eq!(desktop_layout().buttons, [Some(Close), None, None]);
+    assert_eq!(desktop_layout_generation(), gen1, "an unchanged layout keeps its generation");
     assert!(set_desktop_layout("close,minimize,maximize:"));
-    assert!(desktop_layout().leading);
+    let (leading, gen2) = desktop_layout_with_generation();
+    assert!(gen2 > gen1);
+    assert!(leading.leading);
+}
+
+#[test]
+fn decide_own_frame_resolves_per_window_and_skips_probe_when_decided() {
+    use crate::Titlebar;
+    use std::cell::Cell;
+
+    let default_tb = Titlebar::new(40.0);
+    let own_tb = Titlebar::new(40.0).own_frame(true);
+
+    let never_probe = || -> bool { panic!("xdg-decoration probe must not run when the result is already decided") };
+
+    // No titlebar (or borderless window, which clears titlebar): never Rune's own frame.
+    for forced in [None, Some(false), Some(true)] {
+        for wayland in [false, true] {
+            assert!(!decide_own_frame(None, forced, wayland, never_probe));
+        }
+    }
+
+    // RUNE_LINUX_FRAME=0 keeps the native frame whatever the app asks, on both Wayland and X11.
+    for tb in [default_tb, own_tb] {
+        for wayland in [false, true] {
+            assert!(!decide_own_frame(Some(tb), Some(false), wayland, never_probe));
+        }
+    }
+
+    // RUNE_LINUX_FRAME=1 draws Rune's own frame on both Wayland and X11 without probing.
+    for tb in [default_tb, own_tb] {
+        for wayland in [false, true] {
+            assert!(decide_own_frame(Some(tb), Some(true), wayland, never_probe));
+        }
+    }
+
+    // Titlebar::own_frame(true) opts into Rune's own frame on both Wayland and X11 without probing.
+    assert!(decide_own_frame(Some(own_tb), None, false, never_probe));
+    assert!(decide_own_frame(Some(own_tb), None, true, never_probe));
+
+    // Default Titlebar on X11 keeps the native frame without probing.
+    assert!(!decide_own_frame(Some(default_tb), None, false, never_probe));
+
+    // Default Titlebar on Wayland probes once: true when compositor lacks xdg-decoration (GNOME),
+    // false when compositor decorates (KDE/Sway/Hyprland/niri).
+    let probes = Cell::new(0usize);
+    assert!(decide_own_frame(Some(default_tb), None, true, || {
+        probes.set(probes.get() + 1);
+        true
+    }));
+    assert_eq!(probes.get(), 1);
+    assert!(!decide_own_frame(Some(default_tb), None, true, || {
+        probes.set(probes.get() + 1);
+        false
+    }));
+    assert_eq!(probes.get(), 2);
+
+    // Two windows in the same process on X11 or a server-decorating Wayland compositor can differ.
+    assert!(!decide_own_frame(Some(default_tb), None, false, never_probe));
+    assert!(decide_own_frame(Some(own_tb), None, false, never_probe));
+    assert!(!decide_own_frame(Some(default_tb), None, true, || false));
+    assert!(decide_own_frame(Some(own_tb), None, true, never_probe));
 }
 
 #[test]
