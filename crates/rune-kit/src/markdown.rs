@@ -92,6 +92,7 @@ mod stream;
 mod style;
 mod table;
 mod task;
+mod text_links;
 
 pub use dialect::Dialect;
 pub use find::{Case, Rendered, find, find_with};
@@ -99,6 +100,7 @@ pub use image::{ImageFrame, MissingImage};
 pub use style::MarkdownStyle;
 pub use table::TableShrink;
 pub use task::TaskActiveMark;
+pub use text_links::TextLink;
 #[cfg(feature = "mermaid")] pub(crate) use style::DiagramPaint;
 
 use crate::budget::Budget;
@@ -300,6 +302,7 @@ pub struct Markdown {
     link_ring: Option<LinkRing>,
     link_targets: Option<LinkTargets>,
     code_link: Option<CodeLink>,
+    text_links: Option<text_links::TextLinksWire>,
     selectable: bool,
     copy_source: bool,
     scroll_wide: bool,
@@ -334,7 +337,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None,
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -686,6 +689,7 @@ impl Markdown {
             && self.link_ring.is_none()
             && self.link_targets.is_none()
             && self.code_link.is_none()
+            && self.text_links.is_none()
             && self.on_task.is_none()
             && !(self.selectable && self.copy_source)
             && self.highlighter.is_builtin()
@@ -733,6 +737,10 @@ impl Markdown {
             stream_cached_with_meta(&self.src, self.dialect)
         } else {
             doc_cached_with_meta(&self.src, self.dialect)
+        };
+        let (blocks, maps, meta) = match &self.text_links {
+            Some(wire) => text_links::apply(&blocks, &maps, &meta, wire),
+            None => (blocks, maps, meta),
         };
         let keys = if self.block_keys.is_empty() {
             Vec::new()

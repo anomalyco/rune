@@ -146,7 +146,7 @@ impl Markdown {
     }
     /// Which link destinations render as links (`true` keeps the link; `false` draws its label
     /// as plain text). Called with every destination: written (inline, reference, `<…>`),
-    /// autolinked, or named by [`Self::code_link`]. A refused link keeps its emphasis and inline
+    /// autolinked, matched by [`Self::text_links`], or named by [`Self::code_link`]. A refused link keeps its emphasis and inline
     /// code, draws without link styling, rings or icons, takes no press, secondary press, hover,
     /// context menu or [`Self::link_help`] tooltip, is not a Tab stop, and has no `link` role.
     /// Applies with or without a handler; without this, every destination is a link.

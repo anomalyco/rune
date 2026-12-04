@@ -128,19 +128,49 @@ pub(super) fn task_count(root: &Block) -> usize {
     n
 }
 
-fn scan_inline(inl: &Inline, h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
+fn scan_inline(inl: &Inline, images: &[(usize, usize)], h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
     (0u8, inl).hash(h);
+    if !images.is_empty() { (1u8, images).hash(h); }
     if inl.spans.iter().any(|s| matches!(s.2, Style::Code)) { *flags |= HAS_INLINE_CODE; }
     if inl.spans.iter().any(|s| matches!(s.2, Style::Math)) { *flags |= HAS_MATH; }
     for (_, _, url) in &inl.links { links.push(Rc::from(url.as_str())); }
 }
 
-fn precompute_row(cells: &[Inline]) -> PreRow {
+pub(super) fn precompute_row(cells: &[Inline], maps: &[SpanMap]) -> PreRow {
     let mut h = PairHasher::new();
     cells.len().hash(&mut h);
     let (mut flags, mut links) = (0u8, Vec::new());
-    for c in cells { scan_inline(c, &mut h, &mut flags, &mut links); }
+    for (j, c) in cells.iter().enumerate() {
+        let images = maps.get(j).map_or(&[][..], |m| &*m.1);
+        scan_inline(c, images, &mut h, &mut flags, &mut links);
+    }
     PreRow { digest: h.finish128(), flags, links: links.into_boxed_slice() }
+}
+
+pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Box<[PreRow]>) -> Rc<PreBlock> {
+    let mut h = PairHasher::new();
+    let mut flags = if t.open { HAS_OPEN_TABLE } else { 0u8 };
+    let mut links = Vec::new();
+    (10u8, t.open, t.align.len(), t.head.len(), t.rows.len()).hash(&mut h);
+    for a in &t.align { hash_align(*a, &mut h); }
+    head.digest.hash(&mut h);
+    flags |= head.flags;
+    links.extend_from_slice(&head.links);
+    for pr in &rows {
+        pr.digest.hash(&mut h);
+        flags |= pr.flags;
+        links.extend_from_slice(&pr.links);
+    }
+    Rc::new(PreBlock {
+        digest: h.finish128(),
+        flags,
+        links: links.into_boxed_slice(),
+        src_n: 0,
+        task_n: 0,
+        items: Box::default(),
+        inner: Box::default(),
+        table: Some(Box::new(PreTable { head, rows })),
+    })
 }
 
 pub(super) fn rebuild_quote_meta(inner: Box<[Rc<PreBlock>]>) -> Rc<PreBlock> {
@@ -213,37 +243,42 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
                     }
                 }
                 _ => {
-                    let (mut h, mut flags, mut links, mut table, mut src_n) = (PairHasher::new(), 0u8, Vec::new(), None, 0u32);
+                    if let Block::Table(t) = b {
+                        let (head_maps, row_maps) = match map {
+                            Some(BlockMap::Table { head, rows }) => (head.as_slice(), rows.as_slice()),
+                            _ => (&[][..], &[][..]),
+                        };
+                        let head = precompute_row(&t.head, head_maps);
+                        let rows: Box<[PreRow]> = t
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| precompute_row(r, row_maps.get(i).map_or(&[][..], Vec::as_slice)))
+                            .collect();
+                        vals.push(rebuild_table_meta(t, head, rows));
+                        continue;
+                    }
+                    let (mut h, mut flags, mut links, mut src_n) = (PairHasher::new(), 0u8, Vec::new(), 0u32);
                     match (b, map) {
                         (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines, &inl.text).hash(&mut h),
-                        (Block::Para(inl), _) => { 1u8.hash(&mut h); scan_inline(inl, &mut h, &mut flags, &mut links); }
-                        (Block::Heading(level, inl), _) => { (2u8, *level).hash(&mut h); scan_inline(inl, &mut h, &mut flags, &mut links); }
+                        (Block::Para(inl), map_opt) => {
+                            let images = match map_opt { Some(BlockMap::Inline(m)) => &*m.1, _ => &[][..] };
+                            1u8.hash(&mut h);
+                            scan_inline(inl, images, &mut h, &mut flags, &mut links);
+                        }
+                        (Block::Heading(level, inl), map_opt) => {
+                            let images = match map_opt { Some(BlockMap::Inline(m)) => &*m.1, _ => &[][..] };
+                            (2u8, *level).hash(&mut h);
+                            scan_inline(inl, images, &mut h, &mut flags, &mut links);
+                        }
                         (Block::Code(code), _) => { flags |= HAS_CODE; src_n = 1; (3u8, code).hash(&mut h); }
                         (Block::Diff(src), map_opt) => { flags |= HAS_DIFF; let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(&mut h); }
                         (Block::Mermaid(src), _) => { flags |= HAS_MERMAID; src_n = 1; (5u8, src).hash(&mut h); }
                         (Block::Rule, _) => 6u8.hash(&mut h),
                         (Block::Image { src, alt, title }, _) => { flags |= HAS_IMAGE; (7u8, src, alt, title).hash(&mut h); }
-                        (Block::Table(t), _) => {
-                            if t.open { flags |= HAS_OPEN_TABLE; }
-                            (10u8, t.open, t.align.len(), t.head.len(), t.rows.len()).hash(&mut h);
-                            for a in &t.align { hash_align(*a, &mut h); }
-                            let head = precompute_row(&t.head);
-                            head.digest.hash(&mut h);
-                            flags |= head.flags;
-                            links.extend_from_slice(&head.links);
-                            let mut rows = Vec::with_capacity(t.rows.len());
-                            for r in &t.rows {
-                                let pr = precompute_row(r);
-                                pr.digest.hash(&mut h);
-                                flags |= pr.flags;
-                                links.extend_from_slice(&pr.links);
-                                rows.push(pr);
-                            }
-                            table = Some(Box::new(PreTable { head, rows: rows.into_boxed_slice() }));
-                        }
-                        (Block::Quote(_) | Block::List { .. }, _) => unreachable!(),
+                        (Block::Table(_) | Block::Quote(_) | Block::List { .. }, _) => unreachable!(),
                     }
-                    vals.push(Rc::new(PreBlock { digest: h.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n: 0, items: Box::default(), inner: Box::default(), table }));
+                    vals.push(Rc::new(PreBlock { digest: h.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n: 0, items: Box::default(), inner: Box::default(), table: None }));
                 }
             },
             Step::FinishQuote(n) => { let inner = vals.split_off(vals.len() - n).into_boxed_slice(); vals.push(rebuild_quote_meta(inner)); }
@@ -282,7 +317,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Markdown {
         src: _, style: _, block_keys: _, highlights, dialect, reveal, streaming,
         on_link, on_link_secondary, on_link_hover, link_menu, link_look: _, link_help: _,
-        on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, selectable, copy_source: _,
+        on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, selectable, copy_source: _,
         scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
         #[cfg(feature = "mermaid")]
         diagram_frame: _,

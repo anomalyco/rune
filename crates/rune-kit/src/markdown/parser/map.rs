@@ -2,12 +2,16 @@
 
 use super::super::*;
 
-/// Maps source UTF-8 byte ranges to rendered text UTF-8 byte ranges.
+/// Maps source UTF-8 byte ranges to rendered text UTF-8 byte ranges, plus any inline-image
+/// alt-text byte ranges in the rendered text (empty for almost all blocks).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(in crate::markdown) struct SpanMap(pub(in crate::markdown) Vec<(Range<usize>, Range<usize>)>);
+pub(in crate::markdown) struct SpanMap(
+    pub(in crate::markdown) Vec<(Range<usize>, Range<usize>)>,
+    pub(in crate::markdown) Box<[(usize, usize)]>,
+);
 
 impl SpanMap {
-    pub(super) fn push(&mut self, src: Range<usize>, out: Range<usize>) {
+    pub(in crate::markdown) fn push(&mut self, src: Range<usize>, out: Range<usize>) {
         if src.start >= src.end || out.start >= out.end {
             return;
         }
@@ -38,6 +42,17 @@ impl SpanMap {
             }
             src.start < src.end && out.start < out.end
         });
+        if !self.1.is_empty() {
+            let kept: Vec<(usize, usize)> = self
+                .1
+                .iter()
+                .filter_map(|&(a, b)| {
+                    let (a, b) = (a.min(len), b.min(len));
+                    (a < b).then_some((a, b))
+                })
+                .collect();
+            self.1 = kept.into_boxed_slice();
+        }
     }
 
     pub(in crate::markdown) fn shift_src(&mut self, offset: usize) {

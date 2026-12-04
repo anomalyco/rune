@@ -1,0 +1,1 @@
+- Added `Markdown::text_links` and `TextLink` in `rune-kit` so apps can link custom patterns in parsed text runs (outside code, links, math, and inline images) with optional replacement labels, source-map remapping for highlights/selection/copy, `link_targets` filtering, and per-block caching keyed by revision and closure type beside the shared parse cache (#3545).

@@ -636,6 +636,7 @@ impl SpanMap {
                     if let Some(prev) = mapped.last_mut()
                         && (prev.end >= r.start || is_pad_only(out_text.get(prev.end..r.start)))
                     {
+                        prev.start = prev.start.min(r.start);
                         prev.end = prev.end.max(r.end);
                     } else {
                         mapped.push(r);

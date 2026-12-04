@@ -20,6 +20,7 @@ mod markdown_stream_tail;
 mod markdown_strong_heading_color;
 #[allow(clippy::ptr_arg)]
 mod markdown_table_card;
+mod markdown_text_links;
 mod sibling_roots;
 // The integration tests' helpers; this binary uses only some of them.
 #[allow(dead_code)]
