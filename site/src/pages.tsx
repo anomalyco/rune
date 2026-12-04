@@ -855,6 +855,39 @@ export function LaunchFastView() {
             <code>frame-profile</code> feature times view, layout, text and paint phases in headless runs. Run the app
             with <code>RUNE_DISABLE_METALLIB=1</code> to see what the precompiled library saves on your machine.
           </p>
+          <h3>Reading launch marks</h3>
+          <p>
+            Pair <code>rune::marks::marks()</code> with <code>rune::process_age()</code> (read at the start of{" "}
+            <code>main</code>) to separate framework and OS start-up from your app's own work:
+          </p>
+          <ul>
+            <li>
+              <strong>Framework and OS (not movable by the app):</strong> <code>loop.built</code> (
+              <code>EventLoop::build</code>, macOS <code>NSApplication.shared</code>), <code>loop.run</code> to{" "}
+              <code>loop.resumed</code> (on macOS, <code>-[NSApplication finishLaunching]</code> through{" "}
+              <code>applicationDidFinishLaunching:</code> by default), <code>window.create</code> to{" "}
+              <code>window.native</code> (<code>event_loop.create_window</code>),{" "}
+              <code>window.frame_installed</code>, <code>window.framed</code>, <code>window.a11y</code>, and{" "}
+              <code>gpu.*</code> / <code>renderer.*</code>. Calling <code>rune::prewarm_gpu()</code> first in{" "}
+              <code>main</code> overlaps GPU setup with these steps on macOS.
+            </li>
+            <li>
+              <strong>App-controlled:</strong> <code>main</code> before <code>App::run</code>,{" "}
+              <code>loop.resumed</code> to <code>text.begin</code> (<code>AppSpec::init</code>),{" "}
+              <code>text.begin</code> to <code>text.fonts</code> (custom <code>AppSpec::fonts</code>),{" "}
+              <code>app.setup</code> to <code>app.setup.done</code> (<code>AppSpec::setup</code>),{" "}
+              <code>window.created</code> (<code>App::on_window</code> / <code>WindowSpec::on_created</code>), and{" "}
+              <code>frame.first.build</code> (first <code>view</code> and layout). Move slow work out of these steps
+              into <code>on_ready</code>, and use <code>App::layout_seed</code> if the first view reads layout rects.
+            </li>
+            <li>
+              <strong>First-frame completion:</strong> <code>frame.first.encoded</code>,{" "}
+              <code>frame.first.presented</code> (or <code>frame.first.cpu</code> on CPU-first),{" "}
+              <code>frame.first.gpu_done</code>, <code>frame.first.on_display</code> (real presentation time from Metal
+              or Wayland <code>wp_presentation</code>), <code>text.complete</code>, and <code>window.uncovered</code> /{" "}
+              <code>window.shown</code>.
+            </li>
+          </ul>
         </div>
       </section>
 

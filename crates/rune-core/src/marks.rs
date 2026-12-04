@@ -10,6 +10,44 @@
 //!
 //! Recording costs a lock the first time a name is reached and nothing after; the totals stop
 //! once the first frame presents.
+//!
+//! ## Launch marks and what an app can move
+//!
+//! Pair [`marks()`] with `rune::process_age()` (captured at the start of `main`) to split launch
+//! time between the OS/framework and the app's own code:
+//!
+//! - **Event loop & OS start (framework / OS):**
+//!   - `loop.built`: winit's `EventLoop::build()` finished (on macOS, `NSApplication.shared`).
+//!     Call `rune::prewarm_gpu()` first in `main` so GPU setup runs beside it.
+//!   - `loop.run`: entered `event_loop.run_app`.
+//!   - `loop.resumed`: `ApplicationHandler::resumed` entered (on macOS, after
+//!     `-[NSApplication finishLaunching]` completes Launch Services and Dock handoff by default;
+//!     `RUNE_WINDOW_BEFORE_LAUNCH=1` opts bundled apps into `applicationWillFinishLaunching:`
+//!     for benchmarking only). Not movable by the app.
+//! - **App state, fonts & setup (app-controlled):**
+//!   - `text.begin` → `text.fonts`: `TextSystem::for_window` loading built-in or `AppSpec::fonts`
+//!     fonts (after `AppSpec::init`, which runs between `loop.resumed` and `text.begin`).
+//!   - `app.setup` → `app.setup.done`: `AppSpec::setup`. Move slow work (network, indexing, status
+//!     items, secondary windows) out of `init`/`setup` into `App::on_ready`.
+//! - **Native window & chrome (framework / OS):**
+//!   - `window.create`: `Host::try_create` entered.
+//!   - `window.native`: `event_loop.create_window` finished (`NSWindow` + view / `HWND` / X11 or
+//!     Wayland surface). Framework/OS cost.
+//!   - `window.frame_installed`, `window.framed`, `window.a11y`: native frame/titlebar setup,
+//!     initial visibility/cloaking, and accessibility adapter installation.
+//! - **GPU & surface (framework / OS; app can prewarm or pick `CpuFirst`):**
+//!   - `gpu.begin`, `gpu.instance`, `gpu.adapter`, `gpu.device`, `gpu.surface`, `renderer.begin`,
+//!     `renderer.ready` (and `gpu.window.*` on CPU-first background GPU handover).
+//!   - `window.created`: right before `App::on_window` / `WindowSpec::on_created` callbacks run;
+//!     work inside those callbacks is app-controlled and delays the first frame.
+//! - **First frame (mixed):**
+//!   - `frame.first.build`: first `view` build and layout commit (app-controlled: keep the initial
+//!     tree small and use `App::layout_seed` when the first view reads layout rects).
+//!   - `frame.first.encoded`, `frame.first.presented` (or `frame.first.layout`, `frame.first.masks`,
+//!     `frame.first.painted`, `frame.first.cpu` on CPU-first), `frame.first.ime` (macOS post-frame
+//!     IME sync), `frame.first.gpu_done`, `frame.first.on_display` (real display timestamp when
+//!     reported by Metal or Wayland `wp_presentation`), `text.complete`, `window.uncovered` /
+//!     `window.shown`.
 
 use std::cell::RefCell;
 use std::sync::Mutex;

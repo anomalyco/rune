@@ -214,3 +214,57 @@ fn vendored_winit_macos_inactive_launch_skips_activation_and_patch_is_synced() {
         );
     }
 }
+
+#[test]
+fn vendored_winit_macos_view_defers_input_context_and_patch_is_synced() {
+    let view = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit/src/platform_impl/macos/view.rs"
+    ))
+    .expect("read vendor/winit macOS view.rs");
+
+    assert!(
+        view.contains("#[method_id(inputContext)]"),
+        "WinitView must override -[NSView inputContext] so AppKit does not eagerly create NSTextInputContext at window creation",
+    );
+    assert!(
+        view.contains(".should_expose(self.ivars().ime_allowed.get(), has_marked_text)"),
+        "WinitView::inputContext must gate [super inputContext] on ime_allowed / marked text",
+    );
+    assert!(
+        !view.contains("self.inputContext().expect(\"input context\")"),
+        "WinitView must not panic when inputContext returns None while IME is disallowed",
+    );
+    assert!(
+        view.contains("if self.is_ime_enabled() {\n                let mut prev_input_source"),
+        "WinitView::key_down must only query current_input_source while IME is enabled",
+    );
+    assert!(
+        view.contains("let Some(window) = NSView::window(self)"),
+        "WinitView::is_active_first_responder must check the live hosting NSView::window so adopted NSPanels work too",
+    );
+    assert!(
+        view.contains("InputContextAction::Activate")
+            && view.contains("InputContextAction::DeactivateIfCurrent")
+            && view.contains("input_context.activate()")
+            && view.contains("input_context.deactivate()"),
+        "WinitView::set_ime_allowed must lazily activate and deactivate NSTextInputContext",
+    );
+
+    let patch = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit.patch"
+    ))
+    .expect("read vendor/winit.patch");
+    for needle in [
+        "+        #[method_id(inputContext)]",
+        "+            if self.is_ime_enabled() {",
+        "+        let Some(window) = NSView::window(self) else {",
+        "+pub(crate) struct LazyInputContext {",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves lazy NSTextInputContext",
+        );
+    }
+}
