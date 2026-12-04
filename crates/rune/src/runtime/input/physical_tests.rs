@@ -698,3 +698,280 @@ fn a_press_without_platform_text_takes_its_logical_text() {
     pair_text(&mut ev, None);
     assert_eq!(text_of(&ev), None);
 }
+
+#[test]
+fn physical_input_key_fallback_distinguishes_handed_over_actions_and_respects_repeats() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use crate::{KeyFallback, PhysicalKeyCode as Code, Tx};
+    use crate::runtime::WindowMenu;
+    use crate::window::MinimizeEvent;
+
+    assert_eq!(Tx::default().key_fallback(), None, "default Tx has no pending fallback");
+
+    #[derive(Default)]
+    struct Console {
+        grab_all: bool,
+        seen: Vec<Option<KeyFallback>>,
+        forwarded: Vec<(Code, bool, bool)>,
+    }
+
+    fn view(_: &Console, _: &mut Cx<Console>) -> El {
+        el().key("console").size(120.0, 80.0).focusable(true).on_physical_input(|s: &mut Console, ev, tx| {
+            s.seen.push(tx.key_fallback());
+            if !s.grab_all && tx.key_fallback().is_some() {
+                return false;
+            }
+            if let PhysicalInput::Key { key, pressed, repeat, .. } = ev {
+                s.forwarded.push((*key, *pressed, *repeat));
+                return true;
+            }
+            false
+        })
+    }
+
+    let mut rt = Runtime::new(Console::default(), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    click(&mut rt, "console");
+    rt.frame(0.0);
+
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let key_ev = |key: Code, mods: Mods, pressed: bool, repeat: bool| PhysicalInput::Key {
+        key, mods, pressed, repeat, text: None, consumed_mods: Default::default(),
+    };
+
+    // Ordinary key, modifiers, and focus loss report None; ordinary key is forwarded and consumed.
+    rt.physical_then(key_ev(Code::KeyA, Mods::default(), true, false), Some(KeyEvent { key: Key::Text("a".into()), mods: Mods::default() }), Some('a'), None);
+    rt.physical_then(key_ev(Code::KeyC, cmd, true, false), Some(KeyEvent { key: Key::Command('c'), mods: cmd }), Some('c'), None);
+    rt.physical_input(PhysicalInput::Modifiers(cmd));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen, [None, None, None]);
+    assert_eq!(rt.state.forwarded, [(Code::KeyA, true, false), (Code::KeyC, true, false)]);
+    rt.state.seen.clear();
+    rt.state.forwarded.clear();
+
+    // Close: initial press reports Some(Close) and triggers user close when declined; repeat reports None and does not close.
+    rt.physical_then(key_ev(Code::KeyW, cmd, true, false), Some(KeyEvent { key: Key::Command('w'), mods: cmd }), Some('w'), Some(Unhandled::Close));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen, [Some(KeyFallback::Close)]);
+    assert!(rt.state.forwarded.is_empty(), "Close press was declined, not forwarded");
+    assert!(rt.take_user_close_request(), "declined Close press triggers user close");
+
+    rt.physical_then(key_ev(Code::KeyW, cmd, true, true), Some(KeyEvent { key: Key::Command('w'), mods: cmd }), Some('w'), Some(Unhandled::Close));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen.last(), Some(&None), "Close does not fire on repeat");
+    assert_eq!(rt.state.forwarded, [(Code::KeyW, true, true)]);
+    assert!(!rt.take_user_close_request(), "Close repeat must not request close");
+
+    // Synthetic menu click (Window > Close): key-down has Close fallback, immediately following key-up has None.
+    rt.state.seen.clear();
+    rt.state.forwarded.clear();
+    rt.physical_then(key_ev(Code::KeyW, cmd, true, false), Some(KeyEvent { key: Key::Command('w'), mods: cmd }), Some('w'), Some(Unhandled::Close));
+    rt.physical_then(key_ev(Code::KeyW, Mods::default(), false, false), None, None, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen, [Some(KeyFallback::Close), None]);
+    assert!(rt.take_user_close_request());
+
+    // Minimize: initial press reports Some(Minimize) and minimizes; repeat reports None and does not minimize.
+    rt.state.seen.clear();
+    rt.state.forwarded.clear();
+    rt.physical_then(key_ev(Code::KeyM, cmd, true, false), Some(KeyEvent { key: Key::Command('m'), mods: cmd }), Some('m'), Some(Unhandled::Minimize));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen, [Some(KeyFallback::Minimize)]);
+    assert!(rt.state.forwarded.is_empty());
+    assert!(rt.minimize_step(MinimizeEvent::Taken), "declined Minimize press triggers minimize");
+
+    rt.physical_then(key_ev(Code::KeyM, cmd, true, true), Some(KeyEvent { key: Key::Command('m'), mods: cmd }), Some('m'), Some(Unhandled::Minimize));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen.last(), Some(&None));
+    assert!(!rt.minimize_step(MinimizeEvent::Taken), "Minimize repeat must not minimize");
+
+    // WindowMenu (Alt+Space): initial press reports Some(WindowMenu) and opens window menu; repeat reports None.
+    rt.state.seen.clear();
+    rt.state.forwarded.clear();
+    rt.physical_then(key_ev(Code::Space, alt, true, false), Some(KeyEvent { key: Key::Text(" ".into()), mods: alt }), Some(' '), Some(Unhandled::WindowMenu));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen, [Some(KeyFallback::WindowMenu)]);
+    assert!(rt.state.forwarded.is_empty());
+    assert_eq!(rt.take_window_menu(), Some(WindowMenu::Keyboard));
+
+    rt.physical_then(key_ev(Code::Space, alt, true, true), Some(KeyEvent { key: Key::Text(" ".into()), mods: alt }), Some(' '), Some(Unhandled::WindowMenu));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen.last(), Some(&None));
+    assert_eq!(rt.take_window_menu(), None);
+
+    // Menu (MenuItem::keys_first): BOTH initial press and repeat report Some(Menu) and run the menu item.
+    rt.state.seen.clear();
+    rt.state.forwarded.clear();
+    let menu_runs = Arc::new(AtomicUsize::new(0));
+    let menu_cb = {
+        let runs = Arc::clone(&menu_runs);
+        Unhandled::Menu(Arc::new(move || { runs.fetch_add(1, Ordering::Relaxed); }))
+    };
+    rt.physical_then(key_ev(Code::BracketLeft, cmd, true, false), Some(KeyEvent { key: Key::Command('['), mods: cmd }), Some('['), Some(menu_cb.clone()));
+    rt.physical_then(key_ev(Code::BracketLeft, cmd, true, true), Some(KeyEvent { key: Key::Command('['), mods: cmd }), Some('['), Some(menu_cb.clone()));
+    // Key release never carries a pending fallback even if passed with Unhandled.
+    rt.physical_then(key_ev(Code::BracketLeft, cmd, false, false), Some(KeyEvent { key: Key::Command('['), mods: cmd }), Some('['), Some(menu_cb.clone()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen, [Some(KeyFallback::Menu), Some(KeyFallback::Menu), None]);
+    assert_eq!(menu_runs.load(Ordering::Relaxed), 2, "keys_first Menu runs on initial press and repeat, not release");
+    assert_eq!(rt.state.forwarded, [(Code::BracketLeft, false, false)]);
+
+    // Grab mode: returning true even when key_fallback is Some still suppresses every fallback action.
+    rt.state.grab_all = true;
+    rt.state.seen.clear();
+    rt.state.forwarded.clear();
+    rt.physical_then(key_ev(Code::KeyW, cmd, true, false), Some(KeyEvent { key: Key::Command('w'), mods: cmd }), Some('w'), Some(Unhandled::Close));
+    rt.physical_then(key_ev(Code::KeyM, cmd, true, false), Some(KeyEvent { key: Key::Command('m'), mods: cmd }), Some('m'), Some(Unhandled::Minimize));
+    rt.physical_then(key_ev(Code::Space, alt, true, false), Some(KeyEvent { key: Key::Text(" ".into()), mods: alt }), Some(' '), Some(Unhandled::WindowMenu));
+    rt.physical_then(key_ev(Code::BracketLeft, cmd, true, false), Some(KeyEvent { key: Key::Command('['), mods: cmd }), Some('['), Some(menu_cb));
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen, [
+        Some(KeyFallback::Close),
+        Some(KeyFallback::Minimize),
+        Some(KeyFallback::WindowMenu),
+        Some(KeyFallback::Menu),
+    ]);
+    assert_eq!(rt.state.forwarded.len(), 4);
+    assert!(!rt.take_user_close_request());
+    assert!(!rt.minimize_step(MinimizeEvent::Taken));
+    assert_eq!(rt.take_window_menu(), None);
+    assert_eq!(menu_runs.load(Ordering::Relaxed), 2);
+
+    // FocusLost reports None.
+    rt.state.seen.clear();
+    rt.physical_input(PhysicalInput::FocusLost);
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen, [None]);
+}
+
+#[test]
+fn physical_input_key_fallback_propagates_to_logical_handlers_and_headless_api() {
+    use crate::{KeyFallback, PhysicalKeyCode as Code};
+    use crate::input::host_events::{KeyInput, keyboard_core};
+    use crate::runtime::WindowMenu;
+    use crate::window::MinimizeEvent;
+
+    #[derive(Default)]
+    struct Trace {
+        consume_app: bool,
+        log: Vec<(&'static str, Option<KeyFallback>)>,
+    }
+
+    fn view(_: &Trace, _: &mut Cx<Trace>) -> El {
+        el().key("pane").size(120.0, 80.0).focusable(true)
+            .on_physical_input(|s: &mut Trace, _, tx| {
+                s.log.push(("physical", tx.key_fallback()));
+                false
+            })
+            .on_key_preview(|s: &mut Trace, _, tx| {
+                s.log.push(("preview", tx.key_fallback()));
+                false
+            })
+            .on_key(|s: &mut Trace, _, tx| {
+                s.log.push(("el_key", tx.key_fallback()));
+                false
+            })
+    }
+
+    let mut rt = Runtime::new(Trace::default(), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.hooks.on_key_capture = Some(|s, _, tx| { s.log.push(("capture", tx.key_fallback())); false });
+    rt.on_key = Some(|s, _, tx| { s.log.push(("app_key", tx.key_fallback())); s.consume_app });
+    rt.frame(0.0);
+    click(&mut rt, "pane");
+    rt.frame(0.0);
+
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let key_ev = |key: Code, mods: Mods, pressed: bool, repeat: bool| PhysicalInput::Key {
+        key, mods, pressed, repeat, text: None, consumed_mods: Default::default(),
+    };
+
+    // Public headless API: physical_key_input_with_fallback delivers KeyFallback across the whole chain.
+    rt.physical_key_input_with_fallback(
+        key_ev(Code::KeyW, cmd, true, false),
+        KeyEvent { key: Key::Command('w'), mods: cmd },
+        Some('w'),
+        KeyFallback::Close,
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, [
+        ("physical", Some(KeyFallback::Close)),
+        ("capture", Some(KeyFallback::Close)),
+        ("preview", Some(KeyFallback::Close)),
+        ("el_key", Some(KeyFallback::Close)),
+        ("app_key", Some(KeyFallback::Close)),
+    ]);
+    assert!(rt.take_user_close_request(), "unconsumed Close fires user close request");
+
+    // When a logical handler consumes the key, fallback does not fire.
+    rt.state.log.clear();
+    rt.state.consume_app = true;
+    rt.physical_key_input_with_fallback(
+        key_ev(Code::KeyW, cmd, true, false),
+        KeyEvent { key: Key::Command('w'), mods: cmd },
+        Some('w'),
+        KeyFallback::Close,
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.log.last(), Some(&("app_key", Some(KeyFallback::Close))));
+    assert!(!rt.take_user_close_request(), "consumed key suppresses fallback");
+
+    // Public headless API covers Minimize, WindowMenu, and Menu (including repeat + release rules).
+    rt.state.consume_app = false;
+    rt.state.log.clear();
+    rt.physical_key_input_with_fallback(
+        key_ev(Code::KeyM, cmd, true, false),
+        KeyEvent { key: Key::Command('m'), mods: cmd },
+        Some('m'),
+        KeyFallback::Minimize,
+    );
+    rt.physical_key_input_with_fallback(
+        key_ev(Code::Space, alt, true, false),
+        KeyEvent { key: Key::Text(" ".into()), mods: alt },
+        Some(' '),
+        KeyFallback::WindowMenu,
+    );
+    rt.physical_key_input_with_fallback(
+        key_ev(Code::BracketLeft, cmd, true, true),
+        KeyEvent { key: Key::Command('['), mods: cmd },
+        Some('['),
+        KeyFallback::Menu,
+    );
+    rt.physical_key_input_with_fallback(
+        key_ev(Code::KeyW, cmd, false, false),
+        KeyEvent { key: Key::Command('w'), mods: cmd },
+        Some('w'),
+        KeyFallback::Close,
+    );
+    rt.frame(0.0);
+    let physical_seen: Vec<_> = rt.state.log.iter().filter(|(stage, _)| *stage == "physical").map(|(_, f)| *f).collect();
+    assert_eq!(physical_seen, [
+        Some(KeyFallback::Minimize),
+        Some(KeyFallback::WindowMenu),
+        Some(KeyFallback::Menu),
+        None,
+    ]);
+    assert!(rt.minimize_step(MinimizeEvent::Taken));
+    assert_eq!(rt.take_window_menu(), Some(WindowMenu::Keyboard));
+    assert!(!rt.take_user_close_request());
+
+    // Host event bridge (keyboard_core) preserves KeyInput::unhandled into Tx::key_fallback().
+    rt.state.log.clear();
+    rt.with_scoped_driver(|core, app| {
+        keyboard_core(core, app, KeyInput {
+            physical: Some(Code::Space),
+            logical: Some(KeyEvent { key: Key::Text(" ".into()), mods: alt }),
+            base: Some(' '),
+            mods: alt,
+            pressed: true,
+            repeat: false,
+            unhandled: Some(Unhandled::WindowMenu),
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.log.first(), Some(&("physical", Some(KeyFallback::WindowMenu))));
+    assert_eq!(rt.take_window_menu(), Some(WindowMenu::Keyboard));
+}

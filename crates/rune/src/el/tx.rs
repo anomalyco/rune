@@ -51,6 +51,8 @@ pub struct Tx {
     pub(crate) key_repeat: bool,
     /// `Tx::key_inferred`.
     pub(crate) key_inferred: bool,
+    /// `Tx::key_fallback`.
+    pub(crate) key_fallback: Option<crate::KeyFallback>,
     /// `Tx::key_direction`.
     pub(crate) key_rtl: bool,
     /// `Tx::drag_repeat`.

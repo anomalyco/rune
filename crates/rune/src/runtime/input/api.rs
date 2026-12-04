@@ -427,6 +427,27 @@ impl<S: 'static> Runtime<S> {
     pub fn physical_key_input(&mut self, event: PhysicalInput, key: KeyEvent, base: Option<char>) {
         self.with_scoped_driver(|core, app| core.physical_key_input(app, event, key, base));
     }
+
+    /// Like [`Self::physical_key_input`], carrying a pending platform fallback action
+    /// ([`Tx::key_fallback`](crate::Tx::key_fallback)) as a window host delivers handed-over
+    /// standard window keys (`Close`, `Minimize`), `Alt+Space` (`WindowMenu`), or a
+    /// [`MenuItem::keys_first`](crate::MenuItem::keys_first) shortcut (`Menu`).
+    ///
+    /// When no handler consumes the press and the fallback fires on that press (`Close`,
+    /// `Minimize`, and `WindowMenu` fire only on the initial press, not repeats; `Menu` fires on
+    /// repeats too), Rune carries out the corresponding runtime fallback action (user close
+    /// request, minimize, or window menu request; for `Menu`, `tx.key_fallback()` reports
+    /// `Some(KeyFallback::Menu)` and an unconsumed press counts as handled).
+    #[inline(always)]
+    pub fn physical_key_input_with_fallback(
+        &mut self,
+        event: PhysicalInput,
+        key: KeyEvent,
+        base: Option<char>,
+        fallback: crate::KeyFallback,
+    ) {
+        self.with_scoped_driver(|core, app| core.physical_key_input_with_fallback(app, event, key, base, fallback));
+    }
     #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn physical_with_fallback(&mut self, event: PhysicalInput, key: Option<KeyEvent>) -> bool {

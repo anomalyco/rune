@@ -252,7 +252,9 @@ impl<S> MenuItem<S> {
     /// Let the window's own key handling see this item's key equivalent first. AppKit gives a
     /// menu equivalent to the menu before any view, so by default the item takes the chord
     /// even while a field, a modal or `on_key` wants it. With this, the press goes to the key
-    /// window like any other key (the focused element, then modals, then `on_key`), and the
+    /// window like any other key (focused [`El::on_physical_input`](crate::El::on_physical_input),
+    /// the focused element, modals, then `on_key`), with
+    /// [`Tx::key_fallback`](crate::Tx::key_fallback) reporting `Some(KeyFallback::Menu)`, and the
     /// item runs only if no handler takes it. Picking the item in the menu always runs it.
     pub fn keys_first(mut self) -> Self { self.meta.keys_first = true; self }
     pub fn enabled(mut self, enabled: bool) -> Self { self.meta.enabled = enabled; self }

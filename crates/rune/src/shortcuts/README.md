@@ -281,10 +281,13 @@ Every item has a nil target, so AppKit sends it to the key window's first respon
 - An IME composition (or a dead key's accent) in the focused field ends first, as in an
   NSTextView: the input method commits it into the field, then the command acts. One
   that doesn't commit is dropped, so the key still reaches Rune.
-- ⌘W and ⌘M reach Rune the same way first. If no handler takes them and the window has
-  that title-bar button, the window then closes or minimizes as a click on the button
-  would: `on_close` and `keep_running` hiding apply. A window without the button
-  (borderless, an overlay or nonactivating panel) only gets the key. An app that binds ⌘W itself keeps it.
+- ⌘W and ⌘M reach Rune the same way first (including focused `El::on_physical_input`
+  handlers, where `Tx::key_fallback()` reports `Some(KeyFallback::Close)` or
+  `Some(KeyFallback::Minimize)` on the initial press so raw-key forwarders can decline
+  them). If no handler takes them and the window has that title-bar button, the window
+  then closes or minimizes as a click on the button would: `on_close` and `keep_running`
+  hiding apply. A window without the button (borderless, an overlay or nonactivating panel)
+  only gets the key. An app that binds ⌘W itself keeps it.
 
 Without `standard_menus`, an accessory app's keys don't change.
 

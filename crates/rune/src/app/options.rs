@@ -651,9 +651,14 @@ impl<S: 'static> App<S> {
     /// Redo ⇧⌘Z, Cut, Copy, Paste, Select All) and Window › Minimize ⌘M and Close ⌘W, each
     /// sent to the first responder. AppKit windows in the process (an open panel, an updater)
     /// get their editing and close keys back. In a Rune window every one of these keys still
-    /// reaches text fields, `on_key` and shortcuts first, once, exactly as without the menu;
-    /// a ⌘W or ⌘M nothing takes then closes or minimizes a window that has that title-bar
-    /// button, as a click on it would (`on_close` and `keep_running` apply). No Quit item.
+    /// reaches focused [`El::on_physical_input`](crate::El::on_physical_input) handlers, text
+    /// fields, `on_key` and shortcuts first, once, exactly as without the menu; a ⌘W or ⌘M
+    /// nothing takes then closes or minimizes a window that has that title-bar button, as a
+    /// click on it would (`on_close` and `keep_running` apply). Elements that consume raw keys in
+    /// `on_physical_input` (VM consoles, terminals, remote desktops) can check
+    /// [`Tx::key_fallback`](crate::Tx::key_fallback) and return `false` when `Some(_)` so
+    /// handed-over Close/Minimize keys (including menu clicks and System Settings remaps) still
+    /// reach the window. No Quit item.
     /// Existing menus and custom `MenuItem`s are kept; items go into menus of the same title.
     /// Installed once per process when the first window of an app with it starts. A regular
     /// (non-accessory) app whose menu bar is still winit's default gets these items without

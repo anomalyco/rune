@@ -310,6 +310,7 @@ pub use input::key_table::dom_code;
 pub use input::key_table::dom_key;
 pub use input::key_table::key_from_dom;
 pub use input::key_table::physical_key_from_dom;
+pub use input::physical_input::KeyFallback;
 pub use input::physical_input::PhysicalInput;
 pub use input::pointer_input::PointerButtonEvent;
 pub use input::pointer_input::PointerGrab;
