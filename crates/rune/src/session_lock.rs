@@ -31,9 +31,21 @@ pub enum SessionLockEvent {
     /// The compositor processed `ext_session_lock_v1.unlock_and_destroy` and answered the
     /// follow-up `wl_display.sync` roundtrip; it is now safe to close lock surfaces or exit.
     Unlocked,
-    /// The compositor rejected or ended the lock (`ext_session_lock_v1.finished`), or the
-    /// Wayland display connection failed while locking or locked.
+    /// The compositor rejected or ended the lock (`ext_session_lock_v1.finished`).
+    ///
+    /// Before [`Self::Locked`] this means the lock was refused. After [`Self::Locked`] Rune
+    /// answers with `ext_session_lock_v1.unlock_and_destroy` as required by the protocol, and the
+    /// session is unlocked.
     Finished,
+    /// The Wayland display connection failed while this lock was being requested, held, or
+    /// released, or was already lost when the lock was requested.
+    ///
+    /// Per `ext_session_lock_v1`, the compositor keeps a held lock when its client disconnects, so
+    /// the session may still be locked and this process can no longer change its state.
+    /// [`SessionLockHandle::is_locked`] becomes `false`; a lock screen that must fail closed
+    /// should keep its record of the lock on `ConnectionLost` instead of treating the session as
+    /// unlocked.
+    ConnectionLost,
     /// Session locking is unavailable on this platform or compositor (for example off Wayland or
     /// when the compositor does not advertise `ext_session_lock_manager_v1`), or another session
     /// lock is already active in this app.

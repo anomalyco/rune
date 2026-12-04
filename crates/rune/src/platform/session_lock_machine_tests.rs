@@ -250,20 +250,65 @@ fn duplicate_serial_and_zero_dimension_configure_are_ignored() {
 }
 
 #[test]
-fn connection_failure_stops_presenting_and_emits_finished_without_wire_requests() {
-    for enter_locked in [false, true] {
+fn connection_failure_stops_presenting_and_emits_connection_lost_without_wire_requests() {
+    for phase in ["locking", "locked", "unlocking"] {
         let mut state = State::default();
         let _ = step(&mut state, Event::RequestLock { lock_id: 7, supported: true });
-        if enter_locked {
+        if phase == "locked" || phase == "unlocking" {
             let _ = step(&mut state, Event::CompositorLocked { lock_id: 7 });
+        }
+        if phase == "unlocking" {
+            let _ = step(&mut state, Event::RequestUnlock);
         }
         let effects = effects_vec(step(&mut state, Event::ConnectionFailed));
         assert_eq!(
             effects,
-            vec![Effect::StopPresenting { lock_id: 7 }, Effect::EmitFinished],
+            vec![Effect::StopPresenting { lock_id: 7 }, Effect::EmitConnectionLost],
+            "phase={phase}",
         );
-        assert!(matches!(state, State::Finished { lock_id: 7, .. }));
+        assert_eq!(state, State::ConnectionLost, "phase={phase}");
+        assert!(!state.is_active());
+        assert!(!state.is_locked());
+        assert!(!state.is_unlocking());
+
+        // Subsequent ConnectionFailed is idempotent (no duplicate event).
+        assert!(effects_vec(step(&mut state, Event::ConnectionFailed)).is_empty());
+
+        // Subsequent RequestLock on a dead connection reports ConnectionLost, not Unsupported.
+        assert_eq!(
+            effects_vec(step(&mut state, Event::RequestLock { lock_id: 8, supported: true })),
+            vec![Effect::EmitConnectionLost],
+        );
+        assert_eq!(state, State::ConnectionLost);
+
+        // Surfaces cannot attach once the connection is lost.
+        assert_eq!(
+            effects_vec(step(&mut state, Event::AttachSurface { output_id: 1, surface_id: 99 })),
+            vec![Effect::RejectSurface { surface_id: 99, reason: SurfaceReject::NoActiveLock }],
+        );
     }
+}
+
+#[test]
+fn connection_failure_while_idle_or_finished_records_connection_lost_silently() {
+    let mut idle = State::default();
+    assert!(effects_vec(step(&mut idle, Event::ConnectionFailed)).is_empty());
+    assert_eq!(idle, State::ConnectionLost);
+    assert_eq!(
+        effects_vec(step(&mut idle, Event::RequestLock { lock_id: 1, supported: true })),
+        vec![Effect::EmitConnectionLost],
+    );
+
+    let mut finished = State::default();
+    let _ = step(&mut finished, Event::RequestLock { lock_id: 2, supported: true });
+    let _ = step(&mut finished, Event::CompositorLocked { lock_id: 2 });
+    let _ = step(&mut finished, Event::CompositorFinished { lock_id: 2 });
+    assert!(effects_vec(step(&mut finished, Event::ConnectionFailed)).is_empty());
+    assert_eq!(finished, State::ConnectionLost);
+    assert_eq!(
+        effects_vec(step(&mut finished, Event::RequestLock { lock_id: 3, supported: false })),
+        vec![Effect::EmitConnectionLost],
+    );
 }
 
 #[test]

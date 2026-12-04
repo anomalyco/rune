@@ -1,0 +1,1 @@
+- Added `SessionLockEvent::ConnectionLost` for Wayland display connection failures while requesting, holding, or releasing a session lock (and for lock requests on a dead connection), so `SessionLockEvent::Finished` means only `ext_session_lock_v1.finished` and lock screens can fail closed.
