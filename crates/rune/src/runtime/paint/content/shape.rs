@@ -108,13 +108,14 @@ impl RuntimeCore {
             };
             let span = [crop[2] - crop[0], crop[3] - crop[1]];
             if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
-                && let Some((image, next)) = self.images.place_at_filtered(
+                && let Some((image, next, held)) = self.images.place_at_filtered_held(
                     pixels,
                     mip_size,
                     Some(now),
                     n.vis.image_filter,
                 )
             {
+                self.paint.node_image = held.map_or(paint_keep::NodeImage::Unkeepable, paint_keep::NodeImage::Held);
                 let image_filter = n.vis.image_filter;
                 let pixels_tint = n.vis.pixels_tint;
                 if let Some(at) = next {
@@ -145,6 +146,8 @@ impl RuntimeCore {
                     clip,
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
+            } else {
+                self.paint.node_image = paint_keep::NodeImage::Unkeepable;
             }
         }
     }

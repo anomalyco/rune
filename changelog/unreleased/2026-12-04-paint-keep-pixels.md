@@ -1,0 +1,1 @@
+- `rune`, `rune-image`: paint keep now copies unchanged still `El::pixels` nodes and ancestors containing them instead of repainting every frame, confirming each slot through `ImageAtlas` (`Held`, `place_at_filtered_held`, `can_hold`, `hold`, `hold_all`) while still repainting updated, resized, cleared, evicted, relocating, loading, or animated images.

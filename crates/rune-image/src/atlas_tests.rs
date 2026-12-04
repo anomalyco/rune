@@ -545,3 +545,83 @@ fn gpu_backing_holds_zero_cpu_page_bytes_and_uploads_dirty_rects_and_full_rebuil
     assert!(bounded.pages.len() <= IMAGE_ATLAS_MAX_PAGES);
     assert_eq!(bounded.cpu_bytes(), 0);
 }
+
+#[test]
+fn held_confirms_unchanged_still_and_rejects_updates_eviction_relocate_and_animations() {
+    let mut atlas = ImageAtlas::default();
+    let a = Pixels::new();
+    a.set(16, 16, [10, 20, 30, 255].repeat(16 * 16));
+    let b = Pixels::new();
+    b.set(16, 16, [40, 50, 60, 255].repeat(16 * 16));
+
+    let (pa, next_a, held_a) = atlas.place_at_filtered_held(&a, [16.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
+    let (_, _, held_b) = atlas.place_at_filtered_held(&b, [16.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
+    assert_eq!(next_a, None);
+    let held_a = held_a.expect("still image yields Held");
+    let held_b = held_b.expect("still image yields Held");
+    atlas.end_frame();
+
+    // Holding marks slot & page touched so end_frame + rest retain it without re-placing.
+    assert!(atlas.can_hold(&held_a));
+    assert!(atlas.hold(&held_a));
+    atlas.end_frame();
+    atlas.rest();
+    assert!(atlas.has_slot(&a, 0), "held slot survives rest()");
+    assert!(!atlas.has_slot(&b, 0), "unheld slot is evicted by rest()");
+    assert!(!atlas.hold(&held_b), "evicted slot fails hold()");
+
+    // Mismatched texture side limit fails hold().
+    let wrong_limit = Held { limit: held_a.limit.saturating_sub(1), ..held_a };
+    assert!(!atlas.can_hold(&wrong_limit));
+
+    // Slot flagged for relocation fails hold().
+    atlas.slots.get_mut(&(a.id, 0)).unwrap().relocate = true;
+    assert!(!atlas.can_hold(&held_a));
+    atlas.slots.get_mut(&(a.id, 0)).unwrap().relocate = false;
+    assert!(atlas.can_hold(&held_a));
+
+    // hold_all is atomic: when b fails, a must not be marked touched.
+    assert!(!atlas.hold_all(&[held_a, held_b]));
+    assert!(!atlas.slots.get(&(a.id, 0)).unwrap().touched, "failed hold_all must not touch earlier slots");
+    let (_, _, held_b2) = atlas.place_at_filtered_held(&b, [16.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
+    let held_b2 = held_b2.unwrap();
+    assert!(atlas.hold_all(&[held_a, held_b2]));
+    assert!(atlas.slots.get(&(a.id, 0)).unwrap().touched);
+    atlas.end_frame();
+
+    // Same-size pixel update, resize, clear, drop and atlas.clear all invalidate Held.
+    a.set(16, 16, [99, 88, 77, 255].repeat(16 * 16));
+    assert!(!atlas.hold(&held_a), "same-size Pixels::set invalidates Held");
+    let (pa2, _, held_a2) = atlas.place_at_filtered_held(&a, [16.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
+    assert_eq!(pa2, pa);
+    let held_a2 = held_a2.unwrap();
+    a.set(32, 16, [1, 2, 3, 255].repeat(32 * 16));
+    assert!(!atlas.hold(&held_a2), "resized Pixels::set invalidates Held");
+    let (_, _, held_a3) = atlas.place_at_filtered_held(&a, [32.0, 16.0], Some(0.0), ImageFilter::Linear).unwrap();
+    let held_a3 = held_a3.unwrap();
+    a.set(0, 0, Vec::new());
+    assert!(!atlas.hold(&held_a3), "clearing Pixels invalidates Held");
+
+    // Dropped Pixels handle fails hold().
+    let transient = Pixels::new();
+    transient.set(8, 8, [7, 8, 9, 255].repeat(64));
+    let (_, _, held_t) = atlas.place_at_filtered_held(&transient, [8.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
+    let held_t = held_t.unwrap();
+    drop(transient);
+    assert!(!atlas.hold(&held_t), "dropped Pixels invalidates Held");
+
+    // atlas.clear() invalidates Held.
+    assert!(atlas.can_hold(&held_b2));
+    atlas.clear();
+    assert!(!atlas.hold(&held_b2), "clear() invalidates Held");
+
+    // Animated image yields None for Held.
+    let anim = Pixels::new();
+    let f0 = crate::mip_chain(16, 16, &[255, 0, 0, 255].repeat(16 * 16)).unwrap().mips;
+    let f1 = crate::mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips;
+    let motion = crate::animated::Motion::eager(vec![f1], vec![0.1, 0.2], None);
+    anim.store_mips(Arc::new(crate::Decoded { mips: f0, motion: Some(Box::new(motion)), intrinsic: None }));
+    let (_, next_anim, held_anim) = atlas.place_at_filtered_held(&anim, [16.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
+    assert!(next_anim.is_some());
+    assert_eq!(held_anim, None, "animated image must not return Held");
+}

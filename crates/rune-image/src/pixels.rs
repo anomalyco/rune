@@ -57,6 +57,9 @@ pub(crate) struct Frame {
 
 pub(crate) struct FrameInner {
     pub(crate) frame: Mutex<Frame>,
+    /// Mirror of `Frame::generation`, updated under `frame` so `ImageAtlas::hold` checks for
+    /// pixel updates without taking the frame lock.
+    pub(crate) generation: AtomicU64,
     /// Monotonic latest-wins ticket advanced by `Pixels::replace`/`set`, `store_mips`, and
     /// `ImageCache::rgba_into`, so an older off-thread mip build never overwrites a newer frame.
     ticket: AtomicU64,
@@ -109,6 +112,7 @@ fn store_mips_if_current_inner(
         frame.width = width;
         frame.height = height;
         frame.generation += 1;
+        inner.generation.store(frame.generation, Ordering::Release);
         std::mem::replace(&mut frame.data, FrameData::Mips(mips))
     };
     drop(replaced);
@@ -153,10 +157,12 @@ impl Default for Pixels {
 impl Pixels {
     fn with_frame(frame: Frame) -> Pixels {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        let generation = frame.generation;
         Pixels {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             inner: Arc::new(FrameInner {
                 frame: Mutex::new(frame),
+                generation: AtomicU64::new(generation),
                 ticket: AtomicU64::new(0),
             }),
             source: rune_core::live::Source::new(0),
@@ -273,6 +279,7 @@ impl Pixels {
             frame.width = width;
             frame.height = height;
             frame.generation += 1;
+            self.inner.generation.store(frame.generation, Ordering::Release);
             std::mem::replace(&mut frame.data, data)
         };
         drop(replaced);
@@ -290,6 +297,7 @@ impl Pixels {
                 frame.width = width;
                 frame.height = height;
                 frame.generation += 1;
+                self.inner.generation.store(frame.generation, Ordering::Release);
                 std::mem::replace(&mut frame.data, FrameData::Empty)
             };
             let old = reclaim_rgba(replaced);
@@ -308,6 +316,7 @@ impl Pixels {
                 frame.width = width;
                 frame.height = height;
                 frame.generation += 1;
+                self.inner.generation.store(frame.generation, Ordering::Release);
                 (None, Some(old))
             } else {
                 (Some(rgba), None)
@@ -327,6 +336,7 @@ impl Pixels {
             frame.width = width;
             frame.height = height;
             frame.generation += 1;
+            self.inner.generation.store(frame.generation, Ordering::Release);
             std::mem::replace(&mut frame.data, data)
         };
         let old = reclaim_rgba(replaced);
@@ -450,6 +460,7 @@ impl Pixels {
             frame.width = width;
             frame.height = height;
             frame.generation += 1;
+            self.inner.generation.store(frame.generation, Ordering::Release);
             std::mem::replace(&mut frame.data, FrameData::Mips(mips))
         };
         drop(replaced);
