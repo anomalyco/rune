@@ -1,6 +1,5 @@
 //! Native window and application light/dark appearance overrides ([`ColorScheme`]).
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Preferred native light or dark appearance for a window or the whole application.
@@ -35,17 +34,7 @@ pub enum ColorScheme {
     Dark,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ColorScheme {
-    /// Maps this scheme to winit's `Option<Theme>` (`None` follows the system).
-    pub(crate) const fn winit_theme(self) -> Option<winit::window::Theme> {
-        match self {
-            ColorScheme::System => None,
-            ColorScheme::Light => Some(winit::window::Theme::Light),
-            ColorScheme::Dark => Some(winit::window::Theme::Dark),
-        }
-    }
-
     /// Resolves a window's effective scheme against the app-wide scheme: an explicit
     /// per-window `Light` or `Dark` overrides the app-wide scheme, while `System`
     /// inherits `app`.
@@ -58,6 +47,7 @@ impl ColorScheme {
 
     /// Resolves whether a window with this per-window scheme and `app`-wide scheme should draw
     /// dark chrome/backdrop given the OS's `system_dark` preference.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) const fn effective_dark(self, app: ColorScheme, system_dark: bool) -> bool {
         match self.effective_for_window(app) {
             ColorScheme::Dark => true,
@@ -66,14 +56,20 @@ impl ColorScheme {
         }
     }
 
-    /// AppKit `NSAppearanceName` corresponding to this scheme, or `None` for `System`
-    /// (passing `nil` to `setAppearance:` so AppKit inherits the enclosing or OS appearance).
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) const fn macos_appearance_name(self) -> Option<&'static str> {
-        match self {
-            ColorScheme::System => None,
-            ColorScheme::Light => Some("NSAppearanceNameAqua"),
-            ColorScheme::Dark => Some("NSAppearanceNameDarkAqua"),
+    /// Resolves whether native pop-up menus, system tooltips, and related surfaces should draw
+    /// dark for a window with this effective scheme:
+    /// - When the window's root has an opaque fill (`backdrop_dark == Some(dark)`), matches it so
+    ///   custom-painted themes stay coherent.
+    /// - When the window is transparent or the root has no opaque fill (`backdrop_dark == None`),
+    ///   honors explicit `Light` / `Dark` and falls back to `system_dark` only for `System`.
+    pub(crate) const fn surface_dark(self, backdrop_dark: Option<bool>, system_dark: bool) -> bool {
+        match backdrop_dark {
+            Some(dark) => dark,
+            None => match self {
+                ColorScheme::Dark => true,
+                ColorScheme::Light => false,
+                ColorScheme::System => system_dark,
+            },
         }
     }
 
@@ -94,20 +90,40 @@ impl ColorScheme {
     }
 }
 
-/// Process-wide app-level color scheme set via `AppHandle::set_color_scheme`, retained so
-/// windows created or recreated later on Windows and Linux inherit it when their own
-/// per-window override is `ColorScheme::System`.
 #[cfg(not(target_arch = "wasm32"))]
+impl ColorScheme {
+    /// Maps this scheme to winit's `Option<Theme>` (`None` follows the system).
+    pub(crate) const fn winit_theme(self) -> Option<winit::window::Theme> {
+        match self {
+            ColorScheme::System => None,
+            ColorScheme::Light => Some(winit::window::Theme::Light),
+            ColorScheme::Dark => Some(winit::window::Theme::Dark),
+        }
+    }
+
+    /// AppKit `NSAppearanceName` corresponding to this scheme, or `None` for `System`
+    /// (passing `nil` to `setAppearance:` so AppKit inherits the enclosing or OS appearance).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn macos_appearance_name(self) -> Option<&'static str> {
+        match self {
+            ColorScheme::System => None,
+            ColorScheme::Light => Some("NSAppearanceNameAqua"),
+            ColorScheme::Dark => Some("NSAppearanceNameDarkAqua"),
+        }
+    }
+}
+
+/// Process-wide app-level color scheme set via `AppHandle::set_color_scheme`, retained so
+/// windows created or recreated later inherit it when their own per-window override is
+/// `ColorScheme::System`.
 static APP_COLOR_SCHEME: AtomicU8 = AtomicU8::new(0);
 
 /// Returns the current process-wide app-level color scheme.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn app_color_scheme() -> ColorScheme {
     ColorScheme::from_u8(APP_COLOR_SCHEME.load(Ordering::Acquire))
 }
 
 /// Stores the process-wide app-level color scheme.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_app_color_scheme_state(scheme: ColorScheme) {
     APP_COLOR_SCHEME.store(scheme.to_u8(), Ordering::Release);
 }

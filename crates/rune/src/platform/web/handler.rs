@@ -23,6 +23,9 @@ impl ApplicationHandler<Wake> for Browser {
             return;
         }
         if self.window.is_some() { return; }
+        if let Some(scheme) = self.shared.take_color_scheme() {
+            crate::window::set_app_color_scheme_state(scheme);
+        }
         self.on_gpu_fallback = self.app.as_mut().expect("app before canvas").on_gpu_fallback.take();
         let app = self.app.as_ref().expect("app before canvas");
         self.document = app.document;
@@ -231,6 +234,9 @@ impl ApplicationHandler<Wake> for Browser {
                 }
             }
             let requests = self.shared.take_window();
+            if let Some(scheme) = requests.color_scheme {
+                crate::window::set_app_color_scheme_state(scheme);
+            }
             if requests.quit.is_some() {
                 should_end = true;
             } else {

@@ -365,7 +365,7 @@ impl FrameHost for WebFrameHost<'_> {
             match self.r.app.rt_mut().take_popup() {
                 Some(Some(show)) => {
                     let rt = self.r.app.rt();
-                    self.r.input.show_menu(&show, rt.backdrop_dark().unwrap_or(rt.env.system_dark));
+                    self.r.input.show_menu(&show, rt.surface_dark());
                 }
                 Some(None) => { self.r.app.resolve_popup(None).ok(); }
                 None => {}

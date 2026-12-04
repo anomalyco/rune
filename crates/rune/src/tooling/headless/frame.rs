@@ -377,7 +377,8 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             false
         };
         if let Some((ov, ui)) = s.overlay.as_mut() {
-            let ort = ov.frame(self.real_t, info.dt, self.app.rt().backdrop_dark().unwrap_or(s.dark));
+            let rt = self.app.rt();
+            let ort = ov.frame(self.real_t, info.dt, rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), s.dark));
             if !ort.instances.is_empty() {
                 ui.set_fade_stops(ort.fade_stops());
                 ui.set_element_shaders(ort.element_shaders());

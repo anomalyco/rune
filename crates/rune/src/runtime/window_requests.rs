@@ -72,6 +72,12 @@ pub(crate) struct HostState {
     pub(crate) window_title: Title,
     /// Per-window native color scheme requested via `Tx::set_color_scheme`, taken by the host.
     pub(crate) window_color_scheme: Option<crate::ColorScheme>,
+    /// Active per-window color scheme (`App::color_scheme`, `WindowSpec::color_scheme`,
+    /// `Tx::set_color_scheme`, `WindowHandle::set_color_scheme`), defaulting to `System`.
+    pub(crate) color_scheme: crate::ColorScheme,
+    /// Optional CLI `--theme light|dark` override set by the host; takes precedence over
+    /// `color_scheme` and the app-wide scheme when resolving menu and tooltip polarity.
+    pub(crate) theme_override: Option<crate::ColorScheme>,
     /// Per-window system backdrop requested via `Tx::set_window_backdrop`, taken by the host.
     pub(crate) window_backdrop_request: Option<crate::WindowBackdrop>,
     /// Per-window resize anchor requested via `Tx::set_resize_anchor`, taken by the host.
@@ -247,6 +253,8 @@ impl HostState {
             window_key: None,
             window_title: Default::default(),
             window_color_scheme: None,
+            color_scheme: crate::ColorScheme::System,
+            theme_override: None,
             window_backdrop_request: None,
             window_resize_anchor: None,
             resize_anchor: crate::ResizeAnchor::TopLeft,
@@ -456,6 +464,17 @@ impl HostState {
     #[inline]
     pub(crate) fn set_fit_height(&mut self, on: bool) {
         self.content_sizing = if on { crate::ContentSizing::FitHeight } else { crate::ContentSizing::Fixed };
+    }
+
+    #[inline]
+    pub(crate) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
+        self.color_scheme = scheme;
+    }
+
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn set_theme_override(&mut self, scheme: Option<crate::ColorScheme>) {
+        self.theme_override = scheme;
     }
 
     #[inline]

@@ -197,6 +197,9 @@ impl Browser {
     /// redrawing, applies non-GPU requests (page title, clipboard, quit), and stays idle.
     pub(super) fn drain_terminal_wake(&mut self, event_loop: &ActiveEventLoop) {
         let requests = self.shared.take_window();
+        if let Some(scheme) = requests.color_scheme {
+            crate::window::set_app_color_scheme_state(scheme);
+        }
         if requests.quit.is_some() {
             self.end(event_loop);
             return;

@@ -285,3 +285,125 @@ fn system_theme_change_updates_cx_system_dark_invalidates_memos_and_resolves_bac
     assert!(seen_dark.get(), "Cx::system_dark() must follow ThemeChanged(Dark)");
     assert_eq!((view_runs.get(), memo_runs.get()), (3, 3));
 }
+
+#[test]
+fn surface_dark_honors_color_scheme_when_root_has_no_opaque_fill_and_matches_win32_menu_theme() {
+    let cases = [
+        // No opaque root fill (e.g. rune_kit::root or transparent/vibrancy/material window):
+        // explicit Light/Dark wins over system_dark; System falls back to system_dark.
+        (ColorScheme::System, None, true, true),
+        (ColorScheme::System, None, false, false),
+        (ColorScheme::Light, None, true, false),
+        (ColorScheme::Light, None, false, false),
+        (ColorScheme::Dark, None, false, true),
+        (ColorScheme::Dark, None, true, true),
+        // Opaque root fill present: matches the rendered root surface.
+        (ColorScheme::System, Some(true), false, true),
+        (ColorScheme::System, Some(false), true, false),
+        (ColorScheme::Light, Some(false), true, false),
+        (ColorScheme::Light, Some(true), false, true),
+        (ColorScheme::Dark, Some(true), false, true),
+        (ColorScheme::Dark, Some(false), true, false),
+    ];
+    for (scheme, backdrop_dark, system_dark, expected_dark) in cases {
+        assert_eq!(
+            scheme.surface_dark(backdrop_dark, system_dark),
+            expected_dark,
+            "scheme={scheme:?} backdrop_dark={backdrop_dark:?} system_dark={system_dark}",
+        );
+        #[cfg(target_os = "windows")]
+        {
+            use crate::platform::win32::dark_mode::{MenuTheme, menu_theme_for_window};
+            let menu = menu_theme_for_window(scheme, backdrop_dark, system_dark);
+            let menu_dark = match menu {
+                MenuTheme::Dark => true,
+                MenuTheme::Light => false,
+                MenuTheme::System => system_dark,
+            };
+            assert_eq!(
+                menu_dark, expected_dark,
+                "menu_theme_for_window diverged for scheme={scheme:?} backdrop_dark={backdrop_dark:?} system_dark={system_dark}",
+            );
+        }
+    }
+}
+
+#[test]
+fn runtime_surface_dark_and_help_look_honor_color_scheme_without_opaque_root_fill() {
+    use crate::{Color, HelpLook, el};
+
+    // Unfilled root (like rune_kit::root) on a dark OS with ColorScheme::Light.
+    let mut rt = crate::Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| {
+            el().w_full().h_full().child(el().size(40.0, 20.0).help("Copy"))
+        },
+        (200.0, 120.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.backdrop_dark(), None);
+    assert!(rt.surface_dark(), "System scheme with no root fill falls back to system_dark=true");
+    assert_eq!(rt.core().help_look(), HelpLook::system(true));
+
+    // Setting ColorScheme::Light via Tx makes menus, tooltips, and label drag previews light.
+    rt.update(|_, tx| tx.set_color_scheme(ColorScheme::Light));
+    assert!(!rt.surface_dark(), "ColorScheme::Light must win over system_dark=true when root has no fill");
+    assert_eq!(rt.core().help_look(), HelpLook::system(false));
+    assert_eq!(rt.core_mut().label_drag_preview_fill("Item"), HelpLook::system(false).fill);
+
+    // Switching to ColorScheme::Dark on a light OS makes menus, tooltips, and drag previews dark.
+    rt.set_system_dark(false);
+    rt.update(|_, tx| tx.set_color_scheme(ColorScheme::Dark));
+    assert!(rt.surface_dark(), "ColorScheme::Dark must win over system_dark=false when root has no fill");
+    assert_eq!(rt.core().help_look(), HelpLook::system(true));
+    assert_eq!(rt.core_mut().label_drag_preview_fill("Item"), HelpLook::system(true).fill);
+
+    // Transparent window (Mica/Acrylic/vibrancy): backdrop_dark() is None even with a filled root,
+    // so explicit ColorScheme still controls menus and tooltips.
+    let mut transparent_rt = crate::Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| {
+            el().w_full().h_full().fill(Color { r: 0.05, g: 0.05, b: 0.06, a: 1.0 })
+        },
+        (200.0, 120.0),
+        crate::Env::new(true, 1.0),
+    );
+    transparent_rt.core_mut().transparent = true;
+    transparent_rt.frame(0.0);
+    assert_eq!(transparent_rt.backdrop_dark(), None);
+    transparent_rt.update(|_, tx| tx.set_color_scheme(ColorScheme::Light));
+    assert!(!transparent_rt.surface_dark(), "transparent window must honor ColorScheme::Light");
+    assert_eq!(transparent_rt.core().help_look(), HelpLook::system(false));
+
+    // App-wide ColorScheme is inherited by ColorScheme::System windows and overridden per-window.
+    transparent_rt.update(|_, tx| tx.set_color_scheme(ColorScheme::System));
+    assert!(!transparent_rt.core().surface_dark_with_app(ColorScheme::Light));
+    assert!(transparent_rt.core().surface_dark_with_app(ColorScheme::Dark));
+    assert!(transparent_rt.core().surface_dark_with_app(ColorScheme::System));
+
+    transparent_rt.update(|_, tx| tx.set_color_scheme(ColorScheme::Dark));
+    assert!(transparent_rt.core().surface_dark_with_app(ColorScheme::Light));
+
+    // CLI --theme override takes precedence over per-window and app schemes.
+    transparent_rt.core_mut().host.set_theme_override(Some(ColorScheme::Light));
+    assert!(!transparent_rt.core().surface_dark_with_app(ColorScheme::Dark));
+}
+
+#[test]
+fn start_web_runtime_seeds_app_color_scheme_for_transparent_and_unfilled_roots() {
+    let app = crate::App::new(crate::AppSpec::new("WebScheme", (200.0, 120.0), || (), |_, _| crate::el()))
+        .window_options(crate::WindowOptions { transparent: true, ..crate::WindowOptions::default() })
+        .color_scheme(ColorScheme::Light);
+    let (mut rt, ..) = crate::platform::web_math::start_web_runtime(
+        app,
+        (200.0, 120.0),
+        crate::Env::new(true, 1.0),
+        std::sync::Arc::new(|| {}),
+        std::sync::Arc::new(|| {}),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.backdrop_dark(), None);
+    assert!(!rt.surface_dark());
+    assert_eq!(rt.core().help_look(), crate::HelpLook::system(false));
+}

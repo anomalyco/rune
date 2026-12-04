@@ -5,6 +5,7 @@ use super::*;
 impl Host {
     pub(in crate::window) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
         self.color_scheme = scheme;
+        self.app.rt_mut().host.set_color_scheme(scheme);
         self.apply_window_color_scheme();
     }
 
@@ -69,6 +70,9 @@ impl Host {
             self.sync_windows_menu_theme();
         }
         if changed {
+            if self.app.rt().help_tooltip().is_some() && let Some(w) = &self.win {
+                w.request_redraw();
+            }
             self.sync_window_backdrop(true);
         }
     }

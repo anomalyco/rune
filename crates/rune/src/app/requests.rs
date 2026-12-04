@@ -38,7 +38,6 @@ pub(crate) struct WindowRequests {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub dock: Option<bool>,
     /// `AppHandle::set_color_scheme`: app-wide light/dark appearance override; last-wins.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub color_scheme: Option<crate::ColorScheme>,
     /// `AppHandle::focus` or `AppHandle::minimize`; last-wins (`cancel_minimize`).
     pub activation: Option<Activation>,

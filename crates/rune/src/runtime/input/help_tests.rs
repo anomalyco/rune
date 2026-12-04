@@ -941,3 +941,44 @@ fn el_help_delay_updates_cleanly_across_memo_reuse() {
     rt.frame(0.3);
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Memo tip"));
 }
+
+#[test]
+fn system_tooltip_honors_color_scheme_when_root_has_no_opaque_fill_or_is_transparent() {
+    // View root has no fill; OS is dark; ColorScheme::Light must draw a light system tooltip.
+    let mut rt = runtime(S::default(), false);
+    assert_eq!(rt.backdrop_dark(), None);
+    rt.update(|_, tx| tx.set_color_scheme(crate::ColorScheme::Light));
+    rt.pointer_move(30.0, 30.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(rt.help_delay + 0.1);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Copy"));
+    assert_eq!(rt.core().help_look(), crate::HelpLook::system(false));
+    let tip_fill = |rt: &Runtime<S>| -> [f32; 4] {
+        let (_, rect) = rt.help_tooltip().expect("tooltip open");
+        let s = rt.env.scale;
+        rt.instances
+            .iter()
+            .find(|i| (i.rect[0] - rect[0] * s).abs() < 2.0 && (i.rect[1] - rect[1] * s).abs() < 2.0 && i.fill[3] > 0.5)
+            .expect("tooltip background instance")
+            .fill
+    };
+    let expected_light = super::premul(crate::HelpLook::system(false).fill, 1.0, rt.srgb_blend());
+    let expected_dark = super::premul(crate::HelpLook::system(true).fill, 1.0, rt.srgb_blend());
+    let light_fill = tip_fill(&rt);
+    assert!(
+        (0..4).all(|k| (light_fill[k] - expected_light[k]).abs() < 1e-4),
+        "expected light tooltip fill {expected_light:?}, got {light_fill:?}",
+    );
+
+    // Transparent window on a light OS with ColorScheme::Dark must draw a dark system tooltip.
+    rt.set_system_dark(false);
+    rt.core_mut().transparent = true;
+    rt.update(|_, tx| tx.set_color_scheme(crate::ColorScheme::Dark));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().help_look(), crate::HelpLook::system(true));
+    let dark_fill = tip_fill(&rt);
+    assert!(
+        (0..4).all(|k| (dark_fill[k] - expected_dark[k]).abs() < 1e-4),
+        "expected dark tooltip fill {expected_dark:?}, got {dark_fill:?}",
+    );
+}

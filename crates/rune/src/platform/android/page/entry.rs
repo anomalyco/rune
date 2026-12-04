@@ -343,6 +343,7 @@ impl<S: 'static> TypedPage<S> {
         let core = rt.core_mut();
         core.set_window_key(Some(&self.key));
         core.transparent = self.transparent;
+        core.host.set_color_scheme(self.color_scheme);
         core.set_touch_controls(true);
         core.set_os_drag(false);
         core.set_pointer_lock_supported(false);
@@ -387,6 +388,7 @@ impl<S: 'static> TypedPage<S> {
         self.color_scheme = scheme;
         let dark = effective_dark(scheme, system_dark);
         if let Some(rt) = &mut self.rt {
+            rt.core_mut().host.set_color_scheme(scheme);
             rt.core_mut().set_system_dark(dark);
         }
     }

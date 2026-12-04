@@ -386,3 +386,42 @@ fn a_style_reaches_the_menu_json_with_only_what_it_sets() {
     // A submenu draws with the top menu's style, so its own isn't sent.
     assert!(v["items"][1]["menu"].get("style").is_none());
 }
+
+#[test]
+fn popup_menu_dark_scheme_honors_color_scheme_when_root_has_no_opaque_fill() {
+    // Root has no fill (as with rune_kit::root) and OS is dark: ColorScheme::Light must win.
+    let mut rt = runtime();
+    assert_eq!(rt.backdrop_dark(), None);
+    assert!(rt.surface_dark(), "System scheme with no root fill follows system_dark=true");
+
+    rt.update(|_, tx| {
+        tx.set_color_scheme(crate::ColorScheme::Light);
+        tx.popup_menu(theme_menu("light"), "theme", record);
+    });
+    assert!(!rt.surface_dark(), "popup menu must open light under ColorScheme::Light without an opaque root fill");
+    assert!(rt.take_popup().unwrap().is_some());
+    rt.resolve_popup(None).unwrap();
+
+    // Transparent window (Mica/Acrylic/vibrancy) on a light OS with ColorScheme::Dark: must open dark.
+    rt.set_system_dark(false);
+    rt.core_mut().transparent = true;
+    rt.update(|_, tx| {
+        tx.set_color_scheme(crate::ColorScheme::Dark);
+        tx.popup_menu(theme_menu("dark"), "theme", record);
+    });
+    assert_eq!(rt.backdrop_dark(), None);
+    assert!(rt.surface_dark(), "popup menu on transparent window must open dark under ColorScheme::Dark");
+    assert!(rt.take_popup().unwrap().is_some());
+    rt.resolve_popup(None).unwrap();
+
+    // Opaque painted root under ColorScheme::System still steers popup polarity to match the canvas.
+    let mut painted = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| el().w_full().h_full().fill(Color { r: 0.95, g: 0.95, b: 0.96, a: 1.0 }),
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    painted.frame(0.0);
+    assert_eq!(painted.backdrop_dark(), Some(false));
+    assert!(!painted.surface_dark());
+}

@@ -142,7 +142,7 @@ impl HostedWindow {
         let transparent = options.transparent;
         let on_top = options.always_on_top;
         app.window_options = options.clone();
-        let (chrome, titlebar, fit_height, resize_anchor) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor);
+        let (chrome, titlebar, fit_height, resize_anchor, color_scheme) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme);
         let (open, keep_running) = (app.open, app.keep_running || secondary);
         let initial_gpu = app.gpu.take().map(Arc::new);
         let comp = app.compositor.take();
@@ -191,6 +191,7 @@ impl HostedWindow {
         typed.rt_mut().headless_chrome(chrome, titlebar, options.borderless);
         typed.rt_mut().transparent = transparent;
         typed.rt_mut().host.set_fit_height(fit_height);
+        typed.rt_mut().host.set_color_scheme(color_scheme);
         typed.rt_mut().host.set_resize_anchor(resize_anchor);
         if let Some(bars) = own.scroll_bars.or(args.scroll_bars) {
             typed.rt_mut().set_system_scroll_bars(bars);

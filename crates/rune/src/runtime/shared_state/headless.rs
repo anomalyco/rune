@@ -110,6 +110,7 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         core.headless_chrome(spec.chrome, spec.titlebar, spec.options.borderless);
         core.transparent = spec.options.transparent;
         core.host.set_fit_height(spec.fit_content_height);
+        core.host.set_color_scheme(spec.color_scheme);
         core.host.set_resize_anchor(spec.resize_anchor);
         if let Some(pos) = spec.options.position {
             core.set_window_pixels(Some(pos));

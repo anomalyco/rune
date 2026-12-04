@@ -151,8 +151,8 @@ impl capture::PointerState {
 
 impl RuntimeCore {
     /// The look tooltips draw in now: the view's, or the system's for this window.
-    fn help_look(&self) -> super::HelpLook {
-        self.commit.defaults.help.unwrap_or_else(|| super::HelpLook::system(self.backdrop_dark().unwrap_or(self.env.system_dark)))
+    pub(crate) fn help_look(&self) -> super::HelpLook {
+        self.commit.defaults.help.unwrap_or_else(|| super::HelpLook::system(self.surface_dark()))
     }
 
     /// The host shows the system's own tooltips for [`Runtime::help_regions`], so Rune draws none.
