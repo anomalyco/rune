@@ -39,6 +39,22 @@ const CELL_H: f32 = 28.0;
 const CELL_GAP: f32 = 2.0;
 const GRID_W: f32 = CELL_W * 7.0 + CELL_GAP * 6.0;
 
+/// Everything one segmented field hands its embedded calendar: the values, bounds, wiring and
+/// callbacks that describe the popover it fills.
+pub(crate) struct DatePickerEmbed {
+    pub(crate) key: String,
+    pub(crate) label: Option<String>,
+    pub(crate) today: Option<DateValue>,
+    pub(crate) min: Option<DateValue>,
+    pub(crate) max: Option<DateValue>,
+    pub(crate) first_day_of_week: Weekday,
+    pub(crate) is_disabled: Option<DisabledDateFn>,
+    pub(crate) bind: Option<Rc<dyn Bind>>,
+    pub(crate) lens: Option<OptLensFn<DatePickerState>>,
+    pub(crate) on_select: Option<SelectFn<DateValue>>,
+    pub(crate) on_escape: Option<TxFn>,
+}
+
 /// Standalone month-grid calendar widget (`role="grid"` with `role="gridcell"` day cells).
 ///
 /// Embed directly in a panel or open inside a [`crate::Popover`] (as [`DateField`] and
@@ -96,35 +112,21 @@ impl DatePicker {
 
     /// Internal constructor used by [`DateField`] and [`crate::DateTimeField`] to embed a
     /// calendar inside their popover without re-monomorphizing on application state `S`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_erased(
-        state: &DatePickerState,
-        key: String,
-        label: Option<String>,
-        today: Option<DateValue>,
-        min: Option<DateValue>,
-        max: Option<DateValue>,
-        first_day_of_week: Weekday,
-        is_disabled: Option<DisabledDateFn>,
-        bind: Option<Rc<dyn Bind>>,
-        lens: Option<OptLensFn<DatePickerState>>,
-        on_select: Option<SelectFn<DateValue>>,
-        on_escape: Option<TxFn>,
-    ) -> DatePicker {
+    pub(crate) fn with_erased(state: &DatePickerState, embed: DatePickerEmbed) -> DatePicker {
         DatePicker {
             state: state.clone(),
-            key: Some(key),
-            label,
-            today,
-            min,
-            max,
-            first_day_of_week,
-            is_disabled,
+            key: Some(embed.key),
+            label: embed.label,
+            today: embed.today,
+            min: embed.min,
+            max: embed.max,
+            first_day_of_week: embed.first_day_of_week,
+            is_disabled: embed.is_disabled,
             visual_state: State::Rest,
-            lens,
-            on_select,
-            on_escape,
-            bind,
+            lens: embed.lens,
+            on_select: embed.on_select,
+            on_escape: embed.on_escape,
+            bind: embed.bind,
         }
     }
 

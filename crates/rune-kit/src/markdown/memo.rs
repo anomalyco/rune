@@ -3,42 +3,17 @@
 //! out only what is still arriving.
 //!
 //! Each parsed block, list item and table row carries a pre-computed 128-bit content digest
-//! (`PreBlock` / `PreItem` / `PreRow`), seeded per process from [`RandomState`] and carried across
+//! (`PreBlock` / `PreItem` / `PreRow`), seeded per process by [`PairHasher`] and carried across
 //! [`super::cache`]'s `extend` (and invalidated along the trailing spine on `extend_eof_deep_tail`),
 //! so settled blocks do not re-hash their text on later tokens.
 
-use std::collections::hash_map::{DefaultHasher, RandomState};
-use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::LazyLock;
+use std::hash::{Hash, Hasher};
+
+pub(super) use rune::memo::PairHasher;
 
 use super::parser::{BlockMap, Source, SpanMap};
 use super::render::{Flow, Lead, Renderer};
 use super::*;
-
-static SEEDS: LazyLock<(RandomState, RandomState)> = LazyLock::new(|| (RandomState::new(), RandomState::new()));
-
-/// Two independent 128-bit-keyed SipHash-1-3 lanes fed directly from the hashed inputs, with no
-/// intermediate 64-bit reduction.
-pub(super) struct PairHasher {
-    a: DefaultHasher,
-    b: DefaultHasher,
-}
-
-impl PairHasher {
-    pub(super) fn new() -> Self {
-        let (sa, sb) = &*SEEDS;
-        Self { a: sa.build_hasher(), b: sb.build_hasher() }
-    }
-    pub(super) fn finish128(&self) -> (u64, u64) { (self.a.finish(), self.b.finish()) }
-}
-
-impl Hasher for PairHasher {
-    fn finish(&self) -> u64 { self.a.finish() }
-    fn write(&mut self, bytes: &[u8]) {
-        self.a.write(bytes);
-        self.b.write(bytes);
-    }
-}
 
 pub(super) struct HashFmt<'a, H>(pub(super) &'a mut H);
 
@@ -290,34 +265,40 @@ pub(super) fn reset_block_builds() { BLOCK_BUILDS.set(0); }
 pub(super) fn block_builds() -> usize { BLOCK_BUILDS.get() }
 pub(super) fn note_block_build() { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1); }
 
-pub(super) fn with_renderer<R>(r: &Renderer, f: impl FnOnce() -> R) -> R {
+pub(super) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<(usize, (u64, u64))>);
     impl Drop for Reset { fn drop(&mut self) { BASE.set(self.0); } }
     let _reset = Reset(BASE.replace(Some((std::ptr::from_ref(r).addr(), compute_base(r)))));
     f()
 }
 
-/// Compiler-checked destructuring of every [`Renderer`] field: adding a field to `Renderer` fails
+/// Compiler-checked destructuring of every [`Renderer`] and [`Markdown`] field: adding one fails
 /// to compile here until it is either hashed in the base or guarded per block/link below.
-fn compute_base(r: &Renderer) -> (u64, u64) {
+fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
-        s, highlights, reveal, streaming, tasks_read_only, selectable, scroll_wide, wrap_anywhere, hard_breaks, missing_image, on_link, on_link_secondary, on_link_hover, link_menu,
-        link_look: _, link_help: _, link_ring: _, link_favicon: _, emoji: _, code_link: _,
-        highlighter: _, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _, on_task: _,
+        cfg, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
+        current_block_key: _, code_frame: _, trailing_last_line: _, flow: _,
+    } = r;
+    let Markdown {
+        src: _, style: _, block_keys: _, highlights, autolink: _, reveal, streaming,
+        on_link, on_link_secondary, on_link_hover, link_menu, link_look: _, link_help: _,
+        on_task: _, tasks_read_only, link_ring: _, code_link: _, selectable, copy_source: _,
+        scroll_wide, wrap_code: _, wrap_anywhere, hard_breaks, tentative: _, highlighter: _,
         #[cfg(feature = "mermaid")]
         diagram_frame: _,
         #[cfg(feature = "mermaid")]
         diagram_frame_key: _,
-        code_frame: _, diff_frame: _, quote_frame: _, images: _, on_image: _,
-        tentative: _, current_block_key: _, trailing_last_line: _, flow: _, justify, reveal_lines,
-    } = r;
+        code_frame: _, code_frame_key: _, diff_frame: _, code_wrap: _, code_wrap_key: _,
+        quote_frame: _, link_favicon: _, emoji: _, images: _, on_image: _, missing_image,
+        trailing_last_line: _, justify, reveal_lines,
+    } = *cfg;
     let mut h = PairHasher::new();
     (s, highlights, reveal.to_bits(), [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *hard_breaks, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image,
         on_link.as_ref().map(|w| w.1), on_link_secondary.as_ref().map(|w| w.1), on_link_hover.as_ref().map(|w| w.1)).hash(&mut h);
     h.finish128()
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn base_hash(&self) -> (u64, u64) {
         let addr = std::ptr::from_ref(self).addr();
         match BASE.get() {
@@ -392,7 +373,7 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
     }
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn can_memo_links(&self, has_links: bool) -> bool {
         !has_links
             || (!self.on_link.as_ref().is_some_and(|w| w.1.is_none())
@@ -519,69 +500,91 @@ impl Renderer {
         &self, b: &Block, pre: Option<&PreBlock>, map: &BlockMap, key: &str, top: f32,
         dir: Option<rune::Direction>, cap_prose: bool, (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)> {
-        let srcs = self.sources.get(src_at..src_at + src_n)?;
-        if srcs.iter().any(|s| s.open) { return None; }
-        let tasks = self.tasks.get(task_at..task_at + task_n)?;
-        if self.on_task.is_some() && !self.tasks_read_only && tasks.iter().any(Option::is_some) { return None; }
-        let mut h = PairHasher::new();
-        (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(&mut h);
-        match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
-            Some(p) => {
-                if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
-                p.digest.hash(&mut h);
-                if p.flags & HAS_CODE != 0 {
-                    let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
-                    (self.wrap_code_default(), keys).hash(&mut h);
+        self.settled_common_digest(
+            |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
+            |h| {
+                match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
+                    Some(p) => {
+                        if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return false; }
+                        p.digest.hash(h);
+                        if p.flags & HAS_CODE != 0 {
+                            let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
+                            (self.wrap_code_default(), keys).hash(h);
+                        }
+                        #[cfg(feature = "mermaid")]
+                        if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
+                        for url in &p.links { self.hash_link_url(url, h); }
+                    }
+                    None => if !self.hash_block_direct(b, Some(map), h) { return false; },
                 }
-                #[cfg(feature = "mermaid")]
-                if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(&mut h); }
-                for url in &p.links { self.hash_link_url(url, &mut h); }
-            }
-            None => if !self.hash_block_direct(b, Some(map), &mut h) { return None; },
-        }
-        hash_flow(self.flow.get(), &mut h);
-        for s in srcs { (&s.lang, s.len, s.coloured, s.open).hash(&mut h); }
-        // A block with display math builds every time its document does: each build asks the math
-        // cache, so a host's row notes what is still rendering (`math::collect`). The equation's
-        // own element stays memoised (`settled_math_card_digest`).
-        #[cfg(feature = "math")]
-        if srcs.iter().any(|s| crate::math::is_math_fence(s.lang.as_deref())) {
-            return None;
-        }
-        tasks.hash(&mut h);
-        if !self.highlights.is_empty() { hash_block_map(map, &mut h); }
-        Some(h.finish128())
+                true
+            },
+            |h| if !self.highlights.is_empty() { hash_block_map(map, h); },
+            (src_at, src_n),
+            (task_at, task_n),
+        )
     }
 
     pub(super) fn settled_item_digest(
         &self, item: &[Block], pre: Option<&PreItem>, imap: &[BlockMap],
         (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)> {
+        self.settled_common_digest(
+            |h| (2u8, self.base_hash()).hash(h),
+            |h| {
+                match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
+                    Some(p) => {
+                        if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return false; }
+                        p.digest.hash(h);
+                        if p.flags & HAS_CODE != 0 {
+                            let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
+                            (self.wrap_code_default(), keys).hash(h);
+                        }
+                        #[cfg(feature = "mermaid")]
+                        if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
+                        for url in &p.links { self.hash_link_url(url, h); }
+                    }
+                    None => {
+                        item.len().hash(h);
+                        for (j, b) in item.iter().enumerate() {
+                            if !self.hash_block_direct(b, imap.get(j), h) { return false; }
+                        }
+                    }
+                }
+                true
+            },
+            |h| if !self.highlights.is_empty() {
+                imap.len().hash(h);
+                for m in imap { hash_block_map(m, h); }
+            },
+            (src_at, src_n),
+            (task_at, task_n),
+        )
+    }
+
+    /// Hashes everything a settled block and a settled list item share: source/task guards,
+    /// seeded hasher, content, flow, source language/colour, math-fence invalidation, task
+    /// state, and highlights. The callers supply the two parts that differ.
+    fn settled_common_digest<Seed, Content, Highlights>(
+        &self,
+        seed: Seed,
+        content: Content,
+        highlights: Highlights,
+        (src_at, src_n): (usize, usize),
+        (task_at, task_n): (usize, usize),
+    ) -> Option<(u64, u64)>
+    where
+        Seed: FnOnce(&mut PairHasher),
+        Content: FnOnce(&mut PairHasher) -> bool,
+        Highlights: FnOnce(&mut PairHasher),
+    {
         let srcs = self.sources.get(src_at..src_at + src_n)?;
         if srcs.iter().any(|s| s.open) { return None; }
         let tasks = self.tasks.get(task_at..task_at + task_n)?;
         if self.on_task.is_some() && !self.tasks_read_only && tasks.iter().any(Option::is_some) { return None; }
         let mut h = PairHasher::new();
-        (2u8, self.base_hash()).hash(&mut h);
-        match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
-            Some(p) => {
-                if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
-                p.digest.hash(&mut h);
-                if p.flags & HAS_CODE != 0 {
-                    let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
-                    (self.wrap_code_default(), keys).hash(&mut h);
-                }
-                #[cfg(feature = "mermaid")]
-                if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(&mut h); }
-                for url in &p.links { self.hash_link_url(url, &mut h); }
-            }
-            None => {
-                item.len().hash(&mut h);
-                for (j, b) in item.iter().enumerate() {
-                    if !self.hash_block_direct(b, imap.get(j), &mut h) { return None; }
-                }
-            }
-        }
+        seed(&mut h);
+        if !content(&mut h) { return None; }
         hash_flow(self.flow.get(), &mut h);
         for s in srcs { (&s.lang, s.len, s.coloured, s.open).hash(&mut h); }
         // A block with display math builds every time its document does: each build asks the math
@@ -592,10 +595,7 @@ impl Renderer {
             return None;
         }
         tasks.hash(&mut h);
-        if !self.highlights.is_empty() {
-            imap.len().hash(&mut h);
-            for m in imap { hash_block_map(m, &mut h); }
-        }
+        highlights(&mut h);
         Some(h.finish128())
     }
 

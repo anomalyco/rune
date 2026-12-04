@@ -131,22 +131,21 @@ pub fn auto_scroll_velocity(
         return None;
     }
 
+    // Apply the sortable edge zone's 40% cap exactly, then defer the finite checks and the
+    // quadratic edge-zone ramp to `rune`'s shared drag auto-scroll math so both stay identical.
     let zone = config.edge_zone.min(viewport_extent * 0.4).max(0.0);
     if zone <= 0.0 {
         return None;
     }
+    let velocity = rune::DragAutoScroll::new(zone, config.max_speed)
+        .min_speed(config.min_speed)
+        .max_zone_fraction(1.0)
+        .speed(pointer, viewport_start, viewport_start + viewport_extent);
 
-    let min_speed = config.min_speed.clamp(0.0, config.max_speed);
-    let max_speed = config.max_speed;
-    let dist_start = pointer - viewport_start;
-    let dist_end = (viewport_start + viewport_extent) - pointer;
-
-    if dist_start < zone && scroll_offset > 0.0 {
-        let t = ((zone - dist_start) / zone).clamp(0.0, 1.0);
-        Some(-(min_speed + (max_speed - min_speed) * t * t))
-    } else if dist_end < zone && scroll_offset < max_scroll {
-        let t = ((zone - dist_end) / zone).clamp(0.0, 1.0);
-        Some(min_speed + (max_speed - min_speed) * t * t)
+    if velocity < 0.0 {
+        (scroll_offset > 0.0).then_some(velocity)
+    } else if velocity > 0.0 {
+        (scroll_offset < max_scroll).then_some(velocity)
     } else {
         None
     }

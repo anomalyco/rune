@@ -61,7 +61,7 @@ pub(in crate::markdown) fn atoms(inl: &Inline) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-impl Renderer {
+impl Renderer<'_> {
     /// `e`, the document's last paragraph, showing only its first `lines` lines
     /// ([`Markdown::reveal_lines`]).
     pub(in crate::markdown) fn revealing(&self, e: El, lines: f32) -> El {

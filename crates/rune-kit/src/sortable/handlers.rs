@@ -34,24 +34,76 @@ pub(crate) struct ItemBindCtx<'a, S: 'static> {
     pub static_layout: &'a SortableLayout,
 }
 
+/// Handles shared by every handler on one item slot, cloned once into an `Rc` instead of nine
+/// times per closure.
+struct ItemCtx<S: 'static> {
+    list_key: String,
+    state: StateAccess<S>,
+    on_move: Option<MoveHandler<S>>,
+    measure: Rc<SortableMeasure>,
+    scroll_key: Option<String>,
+    presentation: SortableDragPresentation,
+    keyboard_mode: SortableKeyboardMode,
+}
+
+impl<S: 'static> ItemCtx<S> {
+    /// Applies the item's bound state lens.
+    fn access<'a>(&self, s: &'a mut S) -> &'a mut SortableState {
+        (self.state)(s)
+    }
+}
+
+/// The one item a slot's handlers act on.
+struct ItemRef {
+    group_id: Option<String>,
+    index: usize,
+    item_id: String,
+    item_label: String,
+}
+
 /// Attaches pointer-drag, lost-release guard, keyboard lift/move/drop, direct `Alt+Arrow`,
 /// blur-cancel, and AccessKit custom-action handlers to one item slot.
-pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, ctx: ItemBindCtx<'_, S>) -> El {
-    let list_key = ctx.list_key.to_owned();
+pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_, S>) -> El {
+    let ItemBindCtx {
+        list_key,
+        group_id,
+        index,
+        item_id,
+        item_label,
+        held,
+        is_kbd_lifted,
+        keyboard_mode,
+        presentation,
+        access,
+        on_move,
+        measure,
+        scroll_key,
+        static_layout,
+    } = bind;
+
+    let item = Rc::new(ItemRef { group_id, index, item_id, item_label });
+    let ctx = Rc::new(ItemCtx {
+        list_key: list_key.to_owned(),
+        state: access.clone(),
+        on_move: on_move.clone(),
+        measure: measure.clone(),
+        scroll_key: scroll_key.clone(),
+        presentation,
+        keyboard_mode,
+    });
 
     // Lost-release pointer guard while held.
-    if ctx.held {
-        let acc = ctx.access.clone();
-        let meas = ctx.measure.clone();
+    if held {
+        let ctx = ctx.clone();
         slot = slot.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
-            let st = acc(s);
-            let before = st.is_held();
-            let layout = meas.snapshot();
-            let _ = st.step(
-                SortableEvent::ObservePointer { point: [p.window_x, p.window_y] },
-                &layout,
-            );
-            if before && !st.is_held() {
+            let before = ctx.access(s).is_held();
+            ctx.measure.with_snapshot(|layout| {
+                let _ = ctx.access(s).step(
+                    SortableEvent::ObservePointer { point: [p.window_x, p.window_y] },
+                    layout,
+                );
+            });
+            if before && !ctx.access(s).is_held() {
                 tx.animated();
             } else {
                 tx.live_only();
@@ -61,140 +113,133 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, ctx: ItemBindCtx<'_, 
 
     // Pointer drag handler (mixed-height midpoints + display-frame-paced edge auto-scroll).
     {
-        let acc = ctx.access.clone();
-        let on_move = ctx.on_move.clone();
-        let meas = ctx.measure.clone();
-        let lk = list_key.clone();
-        let sk = ctx.scroll_key.clone();
-        let gid = ctx.group_id.clone();
-        let iid = ctx.item_id.clone();
-        let ilabel = ctx.item_label.clone();
-        let index = ctx.index;
-        let presentation = ctx.presentation;
-
+        let ctx = ctx.clone();
+        let item = item.clone();
         slot = slot.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            let layout = meas.snapshot();
-            let (effects, visual_changed, animate_move) = match d.phase {
-                Phase::Down => {
-                    let was_held = acc(s).is_held();
-                    let fx = acc(s).step(
-                        SortableEvent::PointerDown {
-                            item_id: iid.clone(),
-                            item_label: ilabel.clone(),
-                            group: gid.clone(),
-                            index,
-                            point: d.window_point(),
-                            grab_offset: [d.start_x, d.start_y],
-                        },
-                        &layout,
-                    );
-                    (fx, !was_held, false)
-                }
-                Phase::Move => {
-                    let st = acc(s);
-                    let prev_active = st.is_active();
-                    let prev_target = st.target().cloned();
-                    let point = d.window_point();
-                    let (scroll_x, max_scroll_x) = meas.scroll_x_bounds();
-                    let outside_x = st.is_outside_cancel_x(point[0]);
-                    let in_v_edge = layout.viewport_rect.is_some_and(|vr| {
-                        can_auto_scroll(
-                            st.auto_scroll_config(),
-                            point[1],
-                            vr,
-                            layout.scroll_offset,
-                            layout.max_scroll,
-                        )
-                    });
-                    let in_h_edge = layout.viewport_rect.is_some_and(|vr| {
-                        can_auto_scroll_axis(
-                            st.auto_scroll_config(),
-                            point[0],
-                            vr[0],
-                            vr[2],
-                            scroll_x,
-                            max_scroll_x,
-                        )
-                    });
-                    let in_edge = !outside_x && (in_v_edge || in_h_edge);
-                    let dt_secs = if prev_active && in_edge {
-                        st.step_auto_scroll_clock(tx.clock(), true)
-                    } else {
-                        let _ = st.step_auto_scroll_clock(tx.clock(), false);
-                        0.0
-                    };
-                    let fx = st.step(
-                        SortableEvent::PointerMove {
-                            point,
-                            dt_secs,
-                            repeat: tx.drag_repeat(),
-                        },
-                        &layout,
-                    );
-                    if !prev_active && st.is_active() && in_edge {
-                        let _ = st.step_auto_scroll_clock(tx.clock(), true);
+            let (effects, visual_changed, animate_move) = ctx.measure.with_snapshot(|layout| {
+                match d.phase {
+                    Phase::Down => {
+                        let was_held = ctx.access(s).is_held();
+                        let fx = ctx.access(s).step(
+                            SortableEvent::PointerDown {
+                                item_id: item.item_id.clone(),
+                                item_label: item.item_label.clone(),
+                                group: item.group_id.clone(),
+                                index: item.index,
+                                point: d.window_point(),
+                                grab_offset: [d.start_x, d.start_y],
+                            },
+                            layout,
+                        );
+                        (fx, !was_held, false)
                     }
-                    if st.is_active()
-                        && !outside_x
-                        && in_h_edge
-                        && let (Some(sk), Some(vr)) = (&sk, layout.viewport_rect)
-                    {
-                        if dt_secs > 0.0 {
-                            if let Some(x_step) = compute_auto_scroll_axis(
+                    Phase::Move => {
+                        let st = ctx.access(s);
+                        let prev_active = st.is_active();
+                        let prev_target = st.target().cloned();
+                        let point = d.window_point();
+                        let (scroll_x, max_scroll_x) = ctx.measure.scroll_x_bounds();
+                        let outside_x = st.is_outside_cancel_x(point[0]);
+                        let in_v_edge = layout.viewport_rect.is_some_and(|vr| {
+                            can_auto_scroll(
+                                st.auto_scroll_config(),
+                                point[1],
+                                vr,
+                                layout.scroll_offset,
+                                layout.max_scroll,
+                            )
+                        });
+                        let in_h_edge = layout.viewport_rect.is_some_and(|vr| {
+                            can_auto_scroll_axis(
                                 st.auto_scroll_config(),
                                 point[0],
                                 vr[0],
                                 vr[2],
                                 scroll_x,
                                 max_scroll_x,
-                                dt_secs,
-                            ) {
-                                meas.set_scroll_x(x_step.next_offset);
-                                tx.scroll_to_x(sk.clone(), x_step.next_offset);
-                                tx.drag_repeat_after(x_step.repeat_after);
-                            }
+                            )
+                        });
+                        let in_edge = !outside_x && (in_v_edge || in_h_edge);
+                        let dt_secs = if prev_active && in_edge {
+                            st.step_auto_scroll_clock(tx.clock(), true)
                         } else {
-                            tx.drag_repeat_after(st.auto_scroll_config().interval);
-                        }
-                    }
-
-                    let is_lift = matches!(presentation, SortableDragPresentation::Lift);
-                    let changed = if is_lift {
-                        prev_active || st.is_active()
-                    } else {
-                        prev_active != st.is_active() || prev_target.as_ref() != st.target()
-                    };
-                    (fx, changed, is_lift && st.is_active())
-                }
-                Phase::Up => {
-                    let st = acc(s);
-                    if !d.cancelled() && st.is_active() {
-                        let _ = st.step(
+                            let _ = st.step_auto_scroll_clock(tx.clock(), false);
+                            0.0
+                        };
+                        let fx = st.step(
                             SortableEvent::PointerMove {
-                                point: d.window_point(),
-                                dt_secs: 0.0,
-                                repeat: false,
+                                point,
+                                dt_secs,
+                                repeat: tx.drag_repeat(),
                             },
-                            &layout,
+                            layout,
                         );
+                        if !prev_active && st.is_active() && in_edge {
+                            let _ = st.step_auto_scroll_clock(tx.clock(), true);
+                        }
+                        if st.is_active()
+                            && !outside_x
+                            && in_h_edge
+                            && let (Some(sk), Some(vr)) = (&ctx.scroll_key, layout.viewport_rect)
+                        {
+                            if dt_secs > 0.0 {
+                                if let Some(x_step) = compute_auto_scroll_axis(
+                                    st.auto_scroll_config(),
+                                    point[0],
+                                    vr[0],
+                                    vr[2],
+                                    scroll_x,
+                                    max_scroll_x,
+                                    dt_secs,
+                                ) {
+                                    ctx.measure.set_scroll_x(x_step.next_offset);
+                                    tx.scroll_to_x(sk.clone(), x_step.next_offset);
+                                    tx.drag_repeat_after(x_step.repeat_after);
+                                }
+                            } else {
+                                tx.drag_repeat_after(st.auto_scroll_config().interval);
+                            }
+                        }
+
+                        let is_lift = matches!(ctx.presentation, SortableDragPresentation::Lift);
+                        let changed = if is_lift {
+                            prev_active || st.is_active()
+                        } else {
+                            prev_active != st.is_active() || prev_target.as_ref() != st.target()
+                        };
+                        (fx, changed, is_lift && st.is_active())
                     }
-                    let fx = st.step(SortableEvent::PointerUp { cancelled: d.cancelled() }, &layout);
-                    (fx, true, false)
+                    Phase::Up => {
+                        let st = ctx.access(s);
+                        if !d.cancelled() && st.is_active() {
+                            let _ = st.step(
+                                SortableEvent::PointerMove {
+                                    point: d.window_point(),
+                                    dt_secs: 0.0,
+                                    repeat: false,
+                                },
+                                layout,
+                            );
+                        }
+                        let fx =
+                            st.step(SortableEvent::PointerUp { cancelled: d.cancelled() }, layout);
+                        (fx, true, false)
+                    }
                 }
-            };
+            });
             if animate_move {
                 tx.animated();
             } else if !visual_changed {
                 tx.live_only();
             }
-            apply_effects(s, effects, &on_move, &meas, &lk, &sk, tx);
-            if matches!(presentation, SortableDragPresentation::Ghost { .. }) {
-                meas.update_ghost_offset(acc(s).ghost_position());
+            apply_effects(s, effects, &ctx, tx);
+            if matches!(ctx.presentation, SortableDragPresentation::Ghost { .. }) {
+                ctx.measure.update_ghost_offset(ctx.access(s).ghost_position());
             }
         });
     }
 
-    if ctx.keyboard_mode == SortableKeyboardMode::Disabled {
+    if keyboard_mode == SortableKeyboardMode::Disabled {
         return slot;
     }
 
@@ -202,147 +247,110 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, ctx: ItemBindCtx<'_, 
 
     // Keyboard handler (Space/Enter lift-move-drop + Alt+Arrow direct moves).
     {
-        let mode = ctx.keyboard_mode;
-        let acc = ctx.access.clone();
-        let on_move = ctx.on_move.clone();
-        let meas = ctx.measure.clone();
-        let lk = list_key.clone();
-        let sk = ctx.scroll_key.clone();
-        let gid = ctx.group_id.clone();
-        let iid = ctx.item_id.clone();
-        let ilabel = ctx.item_label.clone();
-        let index = ctx.index;
-
+        let ctx = ctx.clone();
+        let item = item.clone();
         slot = slot.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            let layout = meas.snapshot();
-            let st = acc(s);
-            let lifted_here = st.keyboard_lifted_id() == Some(iid.as_str());
-            let is_space = matches!(&ev.key, Key::Text(t) if t == " ");
-            let is_enter = ev.key == Key::Enter;
-            let plain = !ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift;
-            let alt_only = ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl;
+            let effects = ctx.measure.with_snapshot(|layout| {
+                let st = ctx.access(s);
+                let lifted_here = st.keyboard_lifted_id() == Some(item.item_id.as_str());
+                let is_space = matches!(&ev.key, Key::Text(t) if t == " ");
+                let is_enter = ev.key == Key::Enter;
+                let plain = !ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift;
+                let alt_only = ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl;
 
-            let event = if lifted_here {
-                match &ev.key {
-                    Key::Up if !ev.mods.cmd && !ev.mods.ctrl => {
-                        Some(SortableEvent::KeyboardStep(KeyboardStep::Up))
+                let event = if lifted_here {
+                    match &ev.key {
+                        Key::Up if !ev.mods.cmd && !ev.mods.ctrl => {
+                            Some(SortableEvent::KeyboardStep(KeyboardStep::Up))
+                        }
+                        Key::Down if !ev.mods.cmd && !ev.mods.ctrl => {
+                            Some(SortableEvent::KeyboardStep(KeyboardStep::Down))
+                        }
+                        Key::Home => Some(SortableEvent::KeyboardStep(KeyboardStep::Start)),
+                        Key::End => Some(SortableEvent::KeyboardStep(KeyboardStep::End)),
+                        Key::Escape => Some(SortableEvent::Cancel),
+                        _ if (is_enter || is_space) && !tx.key_repeat() => {
+                            Some(SortableEvent::KeyboardCommit)
+                        }
+                        _ => None,
                     }
-                    Key::Down if !ev.mods.cmd && !ev.mods.ctrl => {
-                        Some(SortableEvent::KeyboardStep(KeyboardStep::Down))
-                    }
-                    Key::Home => Some(SortableEvent::KeyboardStep(KeyboardStep::Start)),
-                    Key::End => Some(SortableEvent::KeyboardStep(KeyboardStep::End)),
-                    Key::Escape => Some(SortableEvent::Cancel),
-                    _ if (is_enter || is_space) && !tx.key_repeat() => {
-                        Some(SortableEvent::KeyboardCommit)
-                    }
-                    _ => None,
-                }
-            } else if alt_only && ev.key == Key::Up {
-                Some(SortableEvent::KeyboardDirectMove {
-                    item_id: iid.clone(),
-                    item_label: ilabel.clone(),
-                    group: gid.clone(),
-                    index,
-                    step: KeyboardStep::Up,
-                })
-            } else if alt_only && ev.key == Key::Down {
-                Some(SortableEvent::KeyboardDirectMove {
-                    item_id: iid.clone(),
-                    item_label: ilabel.clone(),
-                    group: gid.clone(),
-                    index,
-                    step: KeyboardStep::Down,
-                })
-            } else if mode == SortableKeyboardMode::Standard
-                && plain
-                && (is_space || is_enter)
-                && !tx.key_repeat()
-            {
-                Some(SortableEvent::KeyboardLift {
-                    item_id: iid.clone(),
-                    item_label: ilabel.clone(),
-                    group: gid.clone(),
-                    index,
-                })
-            } else {
-                None
-            };
+                } else if alt_only && ev.key == Key::Up {
+                    Some(SortableEvent::KeyboardDirectMove {
+                        item_id: item.item_id.clone(),
+                        item_label: item.item_label.clone(),
+                        group: item.group_id.clone(),
+                        index: item.index,
+                        step: KeyboardStep::Up,
+                    })
+                } else if alt_only && ev.key == Key::Down {
+                    Some(SortableEvent::KeyboardDirectMove {
+                        item_id: item.item_id.clone(),
+                        item_label: item.item_label.clone(),
+                        group: item.group_id.clone(),
+                        index: item.index,
+                        step: KeyboardStep::Down,
+                    })
+                } else if keyboard_mode == SortableKeyboardMode::Standard
+                    && plain
+                    && (is_space || is_enter)
+                    && !tx.key_repeat()
+                {
+                    Some(SortableEvent::KeyboardLift {
+                        item_id: item.item_id.clone(),
+                        item_label: item.item_label.clone(),
+                        group: item.group_id.clone(),
+                        index: item.index,
+                    })
+                } else {
+                    None
+                };
 
-            let Some(event) = event else { return false };
-            let effects = st.step(event, &layout);
-            apply_effects(s, effects, &on_move, &meas, &lk, &sk, tx);
+                event.map(|event| st.step(event, layout))
+            });
+            let Some(effects) = effects else { return false };
+            apply_effects(s, effects, &ctx, tx);
             true
         });
     }
 
     // Cancel keyboard lift cleanly if focus leaves the lifted item.
-    if ctx.is_kbd_lifted {
-        let acc = ctx.access.clone();
-        let on_move = ctx.on_move.clone();
-        let meas = ctx.measure.clone();
-        let lk = list_key.clone();
-        let sk = ctx.scroll_key.clone();
-        let iid = ctx.item_id.clone();
+    if is_kbd_lifted {
+        let ctx = ctx.clone();
+        let item = item.clone();
         slot = slot.on_focus_change(move |s: &mut S, focused, tx: &mut Tx| {
-            if !focused && acc(s).keyboard_lifted_id() == Some(iid.as_str()) {
-                let layout = meas.snapshot();
-                let effects = acc(s).step(SortableEvent::Cancel, &layout);
-                apply_effects(s, effects, &on_move, &meas, &lk, &sk, tx);
+            if focused || ctx.access(s).keyboard_lifted_id() != Some(item.item_id.as_str()) {
+                return;
             }
+            let effects = ctx
+                .measure
+                .with_snapshot(|layout| ctx.access(s).step(SortableEvent::Cancel, layout));
+            apply_effects(s, effects, &ctx, tx);
         });
     }
 
     // AccessKit custom actions ("Move up" / "Move down") for screen-reader rotors.
-    if can_step_from(ctx.static_layout, ctx.group_id.as_deref(), ctx.index, KeyboardStep::Up) {
-        let acc = ctx.access.clone();
-        let on_move = ctx.on_move.clone();
-        let meas = ctx.measure.clone();
-        let lk = list_key.clone();
-        let sk = ctx.scroll_key.clone();
-        let gid = ctx.group_id.clone();
-        let iid = ctx.item_id.clone();
-        let ilabel = ctx.item_label.clone();
-        let index = ctx.index;
-        slot = slot.a11y_action("move-up", "Move up", move |s: &mut S, tx: &mut Tx| {
-            let layout = meas.snapshot();
-            let effects = acc(s).step(
-                SortableEvent::KeyboardDirectMove {
-                    item_id: iid.clone(),
-                    item_label: ilabel.clone(),
-                    group: gid.clone(),
-                    index,
-                    step: KeyboardStep::Up,
-                },
-                &layout,
-            );
-            apply_effects(s, effects, &on_move, &meas, &lk, &sk, tx);
-        });
-    }
-
-    if can_step_from(ctx.static_layout, ctx.group_id.as_deref(), ctx.index, KeyboardStep::Down) {
-        let acc = ctx.access.clone();
-        let on_move = ctx.on_move.clone();
-        let meas = ctx.measure.clone();
-        let lk = list_key;
-        let sk = ctx.scroll_key.clone();
-        let gid = ctx.group_id;
-        let iid = ctx.item_id;
-        let ilabel = ctx.item_label;
-        let index = ctx.index;
-        slot = slot.a11y_action("move-down", "Move down", move |s: &mut S, tx: &mut Tx| {
-            let layout = meas.snapshot();
-            let effects = acc(s).step(
-                SortableEvent::KeyboardDirectMove {
-                    item_id: iid.clone(),
-                    item_label: ilabel.clone(),
-                    group: gid.clone(),
-                    index,
-                    step: KeyboardStep::Down,
-                },
-                &layout,
-            );
-            apply_effects(s, effects, &on_move, &meas, &lk, &sk, tx);
+    for (step, action, label) in
+        [(KeyboardStep::Up, "move-up", "Move up"), (KeyboardStep::Down, "move-down", "Move down")]
+    {
+        if !can_step_from(static_layout, item.group_id.as_deref(), item.index, step) {
+            continue;
+        }
+        let ctx = ctx.clone();
+        let item = item.clone();
+        slot = slot.a11y_action(action, label, move |s: &mut S, tx: &mut Tx| {
+            let effects = ctx.measure.with_snapshot(|layout| {
+                ctx.access(s).step(
+                    SortableEvent::KeyboardDirectMove {
+                        item_id: item.item_id.clone(),
+                        item_label: item.item_label.clone(),
+                        group: item.group_id.clone(),
+                        index: item.index,
+                        step,
+                    },
+                    layout,
+                )
+            });
+            apply_effects(s, effects, &ctx, tx);
         });
     }
 
@@ -352,22 +360,19 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, ctx: ItemBindCtx<'_, 
 fn apply_effects<S: 'static>(
     s: &mut S,
     effects: rune::machine::Effects<SortableEffect>,
-    on_move: &Option<MoveHandler<S>>,
-    measure: &Rc<SortableMeasure>,
-    list_key: &str,
-    scroll_key: &Option<String>,
+    ctx: &ItemCtx<S>,
     tx: &mut Tx,
 ) {
     for effect in effects {
         match effect {
             SortableEffect::Commit(mv) => {
-                if let Some(handler) = on_move {
+                if let Some(handler) = &ctx.on_move {
                     handler(s, mv, tx);
                 }
             }
             SortableEffect::ScrollTo(y) => {
-                if let Some(sk) = scroll_key {
-                    measure.set_scroll_y(y);
+                if let Some(sk) = &ctx.scroll_key {
+                    ctx.measure.set_scroll_y(y);
                     tx.scroll_to_y(sk.clone(), y);
                 }
             }
@@ -376,13 +381,13 @@ fn apply_effects<S: 'static>(
             }
             SortableEffect::ScrollIntoView(reveal) => {
                 let target_key = match reveal {
-                    SortableReveal::Item(id) => item_key(list_key, &id),
-                    SortableReveal::Group(gid) => group_key(list_key, &gid),
+                    SortableReveal::Item(id) => item_key(&ctx.list_key, &id),
+                    SortableReveal::Group(gid) => group_key(&ctx.list_key, &gid),
                 };
                 tx.scroll_into_view(target_key);
             }
             SortableEffect::Focus(id) => {
-                tx.focus(item_key(list_key, &id), true);
+                tx.focus(item_key(&ctx.list_key, &id), true);
             }
             SortableEffect::Announce(text) => {
                 tx.announce(text, LiveRegion::Polite);

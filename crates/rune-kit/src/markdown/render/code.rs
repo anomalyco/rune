@@ -291,7 +291,7 @@ fn tabbed(code: &str, mut spans: Vec<Span>, mut highlights: Vec<TextHighlight>, 
     tabs.iter().fold(rich(shown, spans).text_highlights(highlights), |el, t| el.uncopied(t.1 + 1..t.1 + 1 + t.2))
 }
 
-impl Renderer {
+impl Renderer<'_> {
     pub(in crate::markdown) fn wrap_code_default(&self) -> bool {
         self.code_frame.as_ref().is_some_and(|w| w.wrap_default)
     }

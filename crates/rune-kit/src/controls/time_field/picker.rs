@@ -8,7 +8,7 @@ use super::DateTimeFieldState;
 use super::bind::{Bind, Erased, LensFn, OptLensFn, TxFn, ValueFn};
 use super::machine::DateTimeSpec;
 use super::value::{DateTimeValue, DateValue};
-use crate::controls::date_picker::{DatePicker, DatePickerState, DisabledDateFn, day_key};
+use crate::controls::date_picker::{DatePicker, DatePickerEmbed, DatePickerState, DisabledDateFn, day_key};
 use crate::{Kit, Placement, Popover, Weekday, glyphs};
 
 pub(super) struct DtPickerOptions {
@@ -181,33 +181,37 @@ pub(super) fn wrap_with_picker_popover(
                 };
                 DatePicker::with_erased(
                     picker_state,
-                    cfg.calendar_key,
-                    Some(popover_label),
-                    cfg.today,
-                    min_date,
-                    max_date,
-                    cfg.first_day_of_week,
-                    cfg.is_date_disabled,
-                    Some(h.bind),
-                    Some(lens_opt),
-                    Some(on_select),
-                    Some(on_escape),
+                    DatePickerEmbed {
+                        key: cfg.calendar_key,
+                        label: Some(popover_label),
+                        today: cfg.today,
+                        min: min_date,
+                        max: max_date,
+                        first_day_of_week: cfg.first_day_of_week,
+                        is_disabled: cfg.is_date_disabled,
+                        bind: Some(h.bind),
+                        lens: Some(lens_opt),
+                        on_select: Some(on_select),
+                        on_escape: Some(on_escape),
+                    },
                 )
                 .build(k)
             }
             None => DatePicker::with_erased(
                 picker_state,
-                cfg.calendar_key,
-                Some(popover_label),
-                cfg.today,
-                min_date,
-                max_date,
-                cfg.first_day_of_week,
-                cfg.is_date_disabled,
-                None,
-                None,
-                None,
-                None,
+                DatePickerEmbed {
+                    key: cfg.calendar_key,
+                    label: Some(popover_label),
+                    today: cfg.today,
+                    min: min_date,
+                    max: max_date,
+                    first_day_of_week: cfg.first_day_of_week,
+                    is_disabled: cfg.is_date_disabled,
+                    bind: None,
+                    lens: None,
+                    on_select: None,
+                    on_escape: None,
+                },
             )
             .build(k),
         };

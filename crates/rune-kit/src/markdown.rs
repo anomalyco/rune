@@ -120,6 +120,8 @@ use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, 
 #[cfg(test)]
 use parser::parse_doc;
 use render::{Renderer, hash_of, rendered_keys, source_copy};
+#[cfg(test)]
+use render::test_renderer;
 use stream::parse_streaming_with;
 
 /// An inline style run.
@@ -752,7 +754,7 @@ impl Markdown {
         self.render_uncached(style)
     }
 
-    fn render_uncached(self, style: &MarkdownStyle) -> El {
+    fn render_uncached(mut self, style: &MarkdownStyle) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let ((blocks, sources, tasks, starts, maps), meta) = if self.streaming {
@@ -776,21 +778,21 @@ impl Markdown {
         let root_dir = dirs.of_slice(&blocks).or(self.tentative);
         let code_frame = (self.code_frame.is_some() || self.code_wrap.is_some() || self.wrap_code)
             .then(|| CodeWire {
-                frame: self.code_frame,
+                frame: self.code_frame.clone(),
                 frame_key: self.code_frame_key,
-                wrap: self.code_wrap,
+                wrap: self.code_wrap.clone(),
                 wrap_key: self.code_wrap_key,
                 wrap_default: self.wrap_code,
             });
-        let r = Renderer { s: style.clone(), highlights: self.highlights, reveal: self.reveal, streaming: self.streaming, on_link: self.on_link, on_link_secondary: self.on_link_secondary, on_link_hover: self.on_link_hover, link_menu: self.link_menu, link_look: self.link_look, link_help: self.link_help, link_ring: self.link_ring, code_link: self.code_link,
-            on_task: self.on_task, tasks_read_only: self.tasks_read_only, selectable: self.selectable, scroll_wide: self.scroll_wide, wrap_anywhere: self.wrap_anywhere, hard_breaks: self.hard_breaks, tentative: self.tentative,
-            highlighter: self.highlighter, sources, next_source: Cell::new(0), next_diff: Cell::new(0), tasks, next_task: Cell::new(0),
+        let r = Renderer {
+            trailing_last_line: RefCell::new(self.trailing_last_line.take()),
+            cfg: &self, s: style, sources,
+            next_source: Cell::new(0), next_diff: Cell::new(0),
+            tasks, next_task: Cell::new(0),
             current_block_key: RefCell::new("b0".into()),
-            #[cfg(feature = "mermaid")]
-            diagram_frame: self.diagram_frame,
-            #[cfg(feature = "mermaid")]
-            diagram_frame_key: self.diagram_frame_key,
-            code_frame, diff_frame: self.diff_frame, quote_frame: self.quote_frame, link_favicon: self.link_favicon, emoji: self.emoji, images: self.images, on_image: self.on_image, missing_image: self.missing_image, trailing_last_line: RefCell::new(self.trailing_last_line), flow: Cell::default(), justify: self.justify, reveal_lines: self.reveal_lines };
+            code_frame,
+            flow: Cell::default(),
+        };
         // The document reads the way its first words do; until any arrive, the way it was asked.
         let root = memo::with_renderer(&r, || {
             bidi::directed(r.blocks_with_dirs(&blocks, Some(&meta), &maps, &keys, true, &dirs), root_dir).selection_group(self.selectable)

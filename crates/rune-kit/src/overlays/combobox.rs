@@ -6,6 +6,7 @@ use std::rc::Rc;
 use rune::machine::Effects;
 use rune::{Color, El, Icon, TextEdit, Tx, col, el, icon, row};
 use super::popup_list::{PopupHandlers, PopupListCore, PopupRows};
+use super::popover::PopupSurface;
 use crate::list_nav::{NavAction, NavPolicy, page_size};
 use crate::{Kit, Placement, Popover, PopupItem, Select, SelectAppearance, TextInput};
 
@@ -287,8 +288,7 @@ struct ComboboxCore {
     disabled: bool,
     animate_filtering: bool,
     label: Option<String>,
-    backdrop_blur: Option<f32>,
-    surface_fill: Option<Color>,
+    surface: PopupSurface,
     modal_wheel_outside: bool,
 }
 
@@ -310,8 +310,7 @@ impl ComboboxCore {
             disabled: false,
             animate_filtering: false,
             label: None,
-            backdrop_blur: None,
-            surface_fill: None,
+            surface: PopupSurface::default(),
             modal_wheel_outside: false,
         }
     }
@@ -332,8 +331,8 @@ impl ComboboxCore {
         let mut popover = Popover::new(&self.key).trigger(trigger).label(name.clone()).placement(self.placement).padding(0.0)
             .width(self.width)
             .open(self.state.is_open() && !self.disabled);
-        if let Some(sigma) = self.backdrop_blur { popover = popover.backdrop_blur(sigma); }
-        if let Some(fill) = self.surface_fill { popover = popover.surface_fill(fill); }
+        if let Some(sigma) = self.surface.backdrop_blur { popover = popover.backdrop_blur(sigma); }
+        if let Some(fill) = self.surface.surface_fill { popover = popover.surface_fill(fill); }
         if self.modal_wheel_outside { popover = popover.modal_wheel_outside(true); }
         let popover = bind.bind_popover(popover);
         if !self.state.is_open() || self.disabled { return popover.build(k, layer); }
@@ -428,13 +427,13 @@ impl<S: 'static> Combobox<S> {
     /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `popup_backdrop`. `0.0` turns blur off;
     /// negative or non-finite values clamp to `0.0`.
     pub fn backdrop_blur(mut self, sigma: f32) -> Self {
-        self.core.backdrop_blur = Some(crate::tokens::metrics::non_neg(sigma));
+        self.core.surface = self.core.surface.backdrop_blur(sigma);
         self
     }
     /// Replaces the open popover's surface fill colour (for example a translucent tint over
     /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop`.
     pub fn surface_fill(mut self, fill: Color) -> Self {
-        self.core.surface_fill = Some(fill);
+        self.core.surface = self.core.surface.surface_fill(fill);
         self
     }
     /// Replaces the default field trigger (the chosen label and a chevron) with any element;

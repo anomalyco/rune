@@ -57,17 +57,37 @@ pub(crate) fn fit(content: El, anchor: &str, side: Side, align: Align, gap: f32)
 /// let surface = popover::raised(&kit, col().padding(8.0).child(body), kit.radius.md);
 /// ```
 pub fn raised(k: &Kit, el: El, radius: f32) -> El {
-    raised_with(k, el, radius, None, None)
+    raised_with(k, el, radius, PopupSurface::default())
 }
 
-pub(crate) fn raised_with(
-    k: &Kit,
-    el: El,
-    radius: f32,
-    backdrop_blur: Option<f32>,
-    surface_fill: Option<Color>,
-) -> El {
-    let e = k.apply_popup_surface(el.radius(radius), k.c.surface_raised, backdrop_blur, surface_fill);
+/// Per-instance overrides for a popup, menu, listbox, hover card or overlay surface: an optional
+/// backdrop blur and an optional fill. Unset parts keep the theme's `popup_backdrop` and
+/// `surface_raised`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PopupSurface {
+    pub(crate) backdrop_blur: Option<f32>,
+    pub(crate) surface_fill: Option<Color>,
+}
+
+impl PopupSurface {
+    pub(crate) fn backdrop_blur(mut self, sigma: f32) -> Self {
+        self.backdrop_blur = Some(crate::tokens::metrics::non_neg(sigma));
+        self
+    }
+
+    pub(crate) fn surface_fill(mut self, fill: Color) -> Self {
+        self.surface_fill = Some(fill);
+        self
+    }
+}
+
+pub(crate) fn raised_with(k: &Kit, el: El, radius: f32, surface: PopupSurface) -> El {
+    let e = k.apply_popup_surface(
+        el.radius(radius),
+        k.c.surface_raised,
+        surface.backdrop_blur,
+        surface.surface_fill,
+    );
     k.elevate(e.border(1.0, k.alpha(k.c.std_border, 0.5)), &k.elevation.md)
 }
 

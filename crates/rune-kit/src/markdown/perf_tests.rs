@@ -100,48 +100,10 @@ fn five_thousand_links_in_one_paragraph_merge_spans_linearly_and_keep_precedence
     let look: LinkLook = Rc::new(move |url: &str| {
         url.contains("/1").then(|| (Span::new(0, 0).color(custom_link_ink).weight(500.0), LinkPaint::new()))
     });
-    let r = Renderer {
-        s: style.clone(),
-        highlights: Vec::new(),
-        reveal: -1.0,
-        streaming: false,
-        on_link: None,
-        on_link_secondary: None,
-        on_link_hover: None,
-        link_menu: true,
-        link_look: Some(look),
-        link_help: None,
-        on_task: None,
-        tasks_read_only: false,
-        link_ring: None,
-        code_link: Some(cl),
-        selectable: false,
-        scroll_wide: false,
-        wrap_anywhere: false,
-        hard_breaks: false,
-        tentative: None,
-        highlighter: Highlighter::builtin(),
-        sources,
-        next_source: Cell::new(0),
-        next_diff: Cell::new(0),
-        tasks,
-        next_task: Cell::new(0),
-        current_block_key: RefCell::new("b0".into()),
-        #[cfg(feature = "mermaid")]
-        diagram_frame: None,
-        #[cfg(feature = "mermaid")]
-        diagram_frame_key: None,
-        code_frame: None,
-        diff_frame: None,
-        quote_frame: None,
-        link_favicon: None,
-        emoji: None,
-        images: None,
-        on_image: None,
-        missing_image: MissingImage::Glyph,
-        trailing_last_line: RefCell::new(None),
-        flow: Cell::default(), justify: false, reveal_lines: None,
-    };
+    let mut cfg = Markdown::new("");
+    cfg.link_look = Some(look);
+    cfg.code_link = Some(cl);
+    let r = test_renderer(&cfg, &style, sources, tasks);
 
     let spans = r.spans(inl, style.body);
     assert!(spans.len() >= n, "expected at least {n} spans, got {}", spans.len());
@@ -169,14 +131,9 @@ fn five_thousand_links_in_one_paragraph_merge_spans_linearly_and_keep_precedence
     }
     let (pblocks, psources, ptasks, ..) = doc_cached(&plain_links);
     let Block::Para(pinl) = &pblocks[0] else { panic!() };
-    let r_plain = Renderer {
-        s: MarkdownStyle::neutral(true),
-        sources: psources,
-        tasks: ptasks,
-        link_look: None,
-        code_link: None,
-        ..r
-    };
+    let plain_style = MarkdownStyle::neutral(true);
+    let pcfg = Markdown::new("");
+    let r_plain = test_renderer(&pcfg, &plain_style, psources, ptasks);
     let pspans = r_plain.spans(pinl, style.body);
     assert_eq!(pspans.len(), n);
     assert!(

@@ -569,3 +569,36 @@ fn lift_offset_ghost_position_and_mixed_height_item_shifts() {
     assert!(state.target().is_some_and(|t| t.on_header));
     assert_eq!(state.item_shift(Some("done"), 0, 4.0), 0.0);
 }
+
+#[test]
+fn auto_scroll_velocity_matches_drag_auto_scroll_ramp_and_bounds() {
+    // The edge zone caps at 40% of the extent; a 200pt viewport with a 100pt request uses 80pt.
+    let cfg = AutoScrollConfig::new().edge_zone(100.0).min_speed(60.0).max_speed(600.0);
+
+    // Min speed is reached just inside the inner edge of the zone and grows quadratically.
+    let inner = auto_scroll_velocity(&cfg, 220.1, 100.0, 200.0, 50.0, 300.0).unwrap();
+    let halfway = auto_scroll_velocity(&cfg, 260.0, 100.0, 200.0, 50.0, 300.0).unwrap();
+    let edge = auto_scroll_velocity(&cfg, 300.0, 100.0, 200.0, 50.0, 300.0).unwrap();
+    assert!(inner > 0.0 && inner < halfway && halfway < edge);
+    assert!((edge - 600.0).abs() < 1e-4, "max speed at the viewport edge");
+    assert!((halfway - (60.0 + (600.0 - 60.0) * 0.5 * 0.5)).abs() < 1e-4);
+
+    // The 40% cap, not the requested 100pt, decides where the zone starts (200 * 0.4 = 80).
+    assert_eq!(auto_scroll_velocity(&cfg, 220.0, 100.0, 200.0, 50.0, 300.0), None);
+    assert!(auto_scroll_velocity(&cfg, 220.1, 100.0, 200.0, 50.0, 300.0).is_some());
+
+    // A min speed above max speed clamps to max speed rather than overshooting it.
+    let clamped = AutoScrollConfig::new().edge_zone(80.0).min_speed(5_000.0).max_speed(600.0);
+    assert!((auto_scroll_velocity(&clamped, 300.0, 100.0, 200.0, 50.0, 300.0).unwrap() - 600.0).abs() < 1e-4);
+    assert!((auto_scroll_velocity(&clamped, 220.1, 100.0, 200.0, 50.0, 300.0).unwrap() - 600.0).abs() < 1e-4);
+
+    // Bounds stop each direction even while the pointer sits inside an edge band.
+    assert_eq!(auto_scroll_velocity(&cfg, 100.0, 100.0, 200.0, 0.0, 300.0), None);
+    assert_eq!(auto_scroll_velocity(&cfg, 300.0, 100.0, 200.0, 300.0, 300.0), None);
+
+    // Degenerate inputs and disabled configs stay allocation-free no-ops.
+    assert_eq!(auto_scroll_velocity(&AutoScrollConfig::disabled(), 300.0, 100.0, 200.0, 50.0, 300.0), None);
+    assert_eq!(auto_scroll_velocity(&cfg, f32::NAN, 100.0, 200.0, 50.0, 300.0), None);
+    assert_eq!(auto_scroll_velocity(&cfg, 300.0, 100.0, 0.0, 50.0, 300.0), None);
+    assert_eq!(auto_scroll_velocity(&cfg, 300.0, 100.0, 200.0, 50.0, 0.0), None);
+}

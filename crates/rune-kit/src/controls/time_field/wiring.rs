@@ -2,13 +2,14 @@
 
 use std::rc::Rc;
 
-use rune::{Direction, El, Key, KeyEvent, Tx};
+use rune::{El, KeyEvent, Tx};
 
 use super::DateTimeFieldState;
 use super::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn};
+use super::key_ops::{SegmentOps, handle_segment_key};
 use super::machine::{
-    DateSegment, DateTimeSegment, DateTimeSpec, EditEffect, EditEvent, TimeSegment,
-    date_segments, date_time_segments, neighbor, step,
+    Change, DateSegment, DateTimeSegment, DateTimeSpec, EditEvent, EditPhase, TimeSegment,
+    date_segments, date_time_segments, step,
 };
 use super::segment_ui::seg_key;
 use super::value::{DateTimeValue, HourCycle, MAX_YEAR, MIN_YEAR};
@@ -24,17 +25,36 @@ pub(super) struct DateTimeWiring {
     pub(super) read_only: bool,
 }
 
+fn notify_change_dt(
+    s: &mut Erased,
+    tx: &mut Tx,
+    changed: Change<DateTimeValue>,
+    on_change: &Option<ValueFn<DateTimeValue>>,
+) {
+    match changed {
+        Change::Set(v) => {
+            if let Some(cb) = on_change {
+                cb(s, Some(v), tx);
+            }
+        }
+        Change::Cleared => {
+            if let Some(cb) = on_change {
+                cb(s, None, tx);
+            }
+        }
+        Change::Unchanged => {}
+    }
+}
+
 fn notify(
     s: &mut Erased,
     tx: &mut Tx,
-    changed: Option<Option<DateTimeValue>>,
+    changed: Change<DateTimeValue>,
     committed: Option<DateTimeValue>,
     on_change: &Option<ValueFn<DateTimeValue>>,
     on_commit: &Option<ValueFn<DateTimeValue>>,
 ) {
-    if let Some(v) = changed && let Some(cb) = on_change {
-        cb(s, v, tx);
-    }
+    notify_change_dt(s, tx, changed, on_change);
     if let Some(cb) = on_commit {
         cb(s, committed, tx);
     }
@@ -107,7 +127,16 @@ impl DateTimeWiring {
                 if let Some(hook) = &on_key && hook(s, ev, tx) {
                     return true;
                 }
-                handle_date_time_key(s, ev, tx, seg, &lens, &on_change, &on_commit, &spec, &prefix, read_only)
+                let mut ops = DateTimeOps {
+                    s,
+                    lens: &lens,
+                    on_change: &on_change,
+                    on_commit: &on_commit,
+                    spec: &spec,
+                    prefix: &*prefix,
+                    read_only,
+                };
+                handle_segment_key(&mut ops, ev, tx, seg)
             }),
         );
 
@@ -162,150 +191,112 @@ impl DateTimeWiring {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_date_time_key(
-    s: &mut Erased,
-    ev: &KeyEvent,
-    tx: &mut Tx,
-    seg: DateTimeSegment,
-    lens: &LensFn<DateTimeFieldState>,
-    on_change: &Option<ValueFn<DateTimeValue>>,
-    on_commit: &Option<ValueFn<DateTimeValue>>,
-    spec: &DateTimeSpec,
-    prefix: &str,
+struct DateTimeOps<'a> {
+    s: &'a mut Erased,
+    lens: &'a LensFn<DateTimeFieldState>,
+    on_change: &'a Option<ValueFn<DateTimeValue>>,
+    on_commit: &'a Option<ValueFn<DateTimeValue>>,
+    spec: &'a DateTimeSpec,
+    prefix: &'a str,
     read_only: bool,
-) -> bool {
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-        return false;
+}
+
+impl SegmentOps for DateTimeOps<'_> {
+    type Seg = DateTimeSegment;
+
+    fn segments(&self) -> Vec<DateTimeSegment> {
+        date_time_segments(self.spec.order, self.spec.time.cycle, self.spec.time.show_seconds)
     }
-    let segs = date_time_segments(spec.order, spec.time.cycle, spec.time.show_seconds);
-    let rtl = tx.key_direction() == Direction::Rtl;
-    match &ev.key {
-        Key::Left => {
-            let offset = if rtl { 1 } else { -1 };
-            if let Some(next) = neighbor(&segs, seg, offset) {
-                tx.focus(seg_key(prefix, next.key_suffix()), true);
+
+    fn prefix(&self) -> &str {
+        self.prefix
+    }
+
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn phase(&mut self) -> &mut EditPhase<DateTimeSegment> {
+        &mut (self.lens)(self.s).phase
+    }
+
+    fn step_segment(&mut self, seg: DateTimeSegment, delta: i32, tx: &mut Tx) {
+        let (changed, committed) = (self.lens)(self.s).apply_step_and_clamp(seg, delta, self.spec);
+        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+    }
+
+    fn limit_segment(&mut self, seg: DateTimeSegment, to_max: bool, tx: &mut Tx) {
+        let (changed, committed) = (self.lens)(self.s).apply_limit_and_clamp(seg, to_max, self.spec);
+        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+    }
+
+    fn clear_segment(&mut self, seg: DateTimeSegment, tx: &mut Tx) {
+        let st = (self.lens)(self.s);
+        let _ = step(&mut st.phase, EditEvent::Settled(seg));
+        st.clear_segment(seg, self.spec);
+        let changed = st.sync_after_edit(self.spec);
+        notify_change_dt(self.s, tx, changed, self.on_change);
+    }
+
+    fn commit(&mut self, tx: &mut Tx) {
+        let (changed, committed) = (self.lens)(self.s).commit(self.spec);
+        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+    }
+
+    fn is_separator(&self, seg: DateTimeSegment, text: &str) -> bool {
+        matches!(
+            (seg, text),
+            (DateTimeSegment::Date(_), "-" | "/" | " ") | (DateTimeSegment::Time(_), ":")
+        )
+    }
+
+    fn digit_bounds(&mut self, seg: DateTimeSegment) -> Option<(u8, u32, u32, bool)> {
+        Some(match seg {
+            DateTimeSegment::Date(DateSegment::Year) => (4, MIN_YEAR as u32, MAX_YEAR as u32, false),
+            DateTimeSegment::Date(DateSegment::Month) => (2, 1, 12, false),
+            DateTimeSegment::Date(DateSegment::Day) => {
+                (2, 1, u32::from((self.lens)(self.s).max_day_for_current()), false)
             }
-            true
+            DateTimeSegment::Time(TimeSegment::Hour) => match self.spec.time.cycle {
+                HourCycle::H24 => (2, 0, 23, false),
+                HourCycle::H12 => (2, 1, 12, true),
+            },
+            DateTimeSegment::Time(TimeSegment::Minute | TimeSegment::Second) => (2, 0, 59, false),
+            DateTimeSegment::Time(TimeSegment::Period) => return None,
+        })
+    }
+
+    fn apply_digit(&mut self, seg: DateTimeSegment, value: u32, advance: bool, tx: &mut Tx) {
+        (self.lens)(self.s).apply_segment_number(seg, value, self.spec);
+        let changed = (self.lens)(self.s).sync_after_edit(self.spec);
+        notify_change_dt(self.s, tx, changed, self.on_change);
+        if advance {
+            self.focus_neighbor(seg, 1, tx);
         }
-        Key::Right => {
-            let offset = if rtl { -1 } else { 1 };
-            if let Some(next) = neighbor(&segs, seg, offset) {
-                tx.focus(seg_key(prefix, next.key_suffix()), true);
-            }
-            true
+    }
+
+    fn period_text(&mut self, seg: DateTimeSegment, text: &str, tx: &mut Tx) -> bool {
+        if seg != DateTimeSegment::Time(TimeSegment::Period) {
+            return false;
         }
-        Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
-            if read_only {
-                return true;
-            }
-            let delta = match ev.key {
-                Key::Up => 1,
-                Key::Down => -1,
-                Key::PageUp => 10,
-                Key::PageDown => -10,
-                _ => 0,
-            };
-            let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, spec);
-            notify(s, tx, changed, committed, on_change, on_commit);
-            true
+        let next_pm = match text.chars().next() {
+            Some('a' | 'A') => Some(false),
+            Some('p' | 'P') => Some(true),
+            Some(' ') => Some(!(self.lens)(self.s).time.pm_raw().unwrap_or(false)),
+            _ => None,
+        };
+        let Some(pm) = next_pm else {
+            return false;
+        };
+        let st = (self.lens)(self.s);
+        let _ = step(&mut st.phase, EditEvent::Settled(seg));
+        st.time.set_period(pm);
+        if self.spec.is_bounded() && let Some(dt) = st.assembled(self.spec) {
+            let clamped = self.spec.clamp(dt);
+            st.sync_slots_from(clamped);
         }
-        Key::Home | Key::End => {
-            if read_only {
-                return true;
-            }
-            let (changed, committed) = lens(s).apply_limit_and_clamp(seg, ev.key == Key::End, spec);
-            notify(s, tx, changed, committed, on_change, on_commit);
-            true
-        }
-        Key::Backspace | Key::Delete => {
-            if read_only {
-                return true;
-            }
-            let st = lens(s);
-            let _ = step(&mut st.phase, EditEvent::Settled(seg));
-            st.clear_segment(seg, spec);
-            let changed = st.sync_after_edit(spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            true
-        }
-        Key::Enter => {
-            if read_only {
-                return false;
-            }
-            let (changed, committed) = lens(s).commit(spec);
-            notify(s, tx, changed, committed, on_change, on_commit);
-            true
-        }
-        Key::Text(txt) => {
-            let is_sep = matches!((seg, txt.as_str()), (DateTimeSegment::Date(_), "-" | "/" | " ") | (DateTimeSegment::Time(_), ":"));
-            if is_sep {
-                if let Some(next) = neighbor(&segs, seg, 1) {
-                    tx.focus(seg_key(prefix, next.key_suffix()), true);
-                }
-                return true;
-            }
-            if read_only {
-                return false;
-            }
-            if seg == DateTimeSegment::Time(TimeSegment::Period) {
-                let ch = txt.chars().next();
-                let next_pm = match ch {
-                    Some('a' | 'A') => Some(false),
-                    Some('p' | 'P') => Some(true),
-                    Some(' ') => Some(!lens(s).time.pm_raw().unwrap_or(false)),
-                    _ => None,
-                };
-                if let Some(pm) = next_pm {
-                    let st = lens(s);
-                    let _ = step(&mut st.phase, EditEvent::Settled(seg));
-                    st.time.set_period(pm);
-                    if spec.is_bounded() && let Some(dt) = st.assembled(spec) {
-                        let clamped = spec.clamp(dt);
-                        st.sync_slots_from(clamped);
-                    }
-                    let changed = st.sync_after_edit(spec);
-                    if let Some(v) = changed && let Some(cb) = on_change {
-                        cb(s, v, tx);
-                    }
-                    return true;
-                }
-                return false;
-            }
-            let Some(digit) = txt.chars().next().filter(|c| txt.len() == 1 && c.is_ascii_digit()).and_then(|c| c.to_digit(10)) else {
-                return false;
-            };
-            let (max_digits, min, max, zero_to_max) = match seg {
-                DateTimeSegment::Date(DateSegment::Year) => (4, MIN_YEAR as u32, MAX_YEAR as u32, false),
-                DateTimeSegment::Date(DateSegment::Month) => (2, 1, 12, false),
-                DateTimeSegment::Date(DateSegment::Day) => (2, 1, u32::from(lens(s).max_day_for_current()), false),
-                DateTimeSegment::Time(TimeSegment::Hour) => match spec.time.cycle {
-                    HourCycle::H24 => (2, 0, 23, false),
-                    HourCycle::H12 => (2, 1, 12, true),
-                },
-                DateTimeSegment::Time(TimeSegment::Minute | TimeSegment::Second) => (2, 0, 59, false),
-                DateTimeSegment::Time(TimeSegment::Period) => unreachable!(),
-            };
-            let effects = step(
-                &mut lens(s).phase,
-                EditEvent::Digit { segment: seg, digit, max_digits, min, max, zero_to_max },
-            );
-            for eff in effects {
-                if let EditEffect::ApplyDigit { segment, value, advance } = eff {
-                    lens(s).apply_segment_number(segment, value, spec);
-                    let changed = lens(s).sync_after_edit(spec);
-                    if let Some(v) = changed && let Some(cb) = on_change {
-                        cb(s, v, tx);
-                    }
-                    if advance && let Some(next) = neighbor(&segs, segment, 1) {
-                        tx.focus(seg_key(prefix, next.key_suffix()), true);
-                    }
-                }
-            }
-            true
-        }
-        _ => false,
+        let changed = st.sync_after_edit(self.spec);
+        notify_change_dt(self.s, tx, changed, self.on_change);
+        true
     }
 }

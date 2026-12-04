@@ -14,12 +14,61 @@ fn target_set_size(target: &SortableTarget, layout: &SortableLayout, from_group:
     }
 }
 
-fn group_name<'a>(target: &'a SortableTarget, layout: &'a SortableLayout) -> Option<&'a str> {
-    let gid = target.group.as_deref()?;
-    layout
-        .group(Some(gid))
-        .map(|g| if g.label.is_empty() { gid } else { g.label.as_str() })
-        .or(Some(gid))
+/// A resolved drop position: one-based slot, the size of the destination set, and the destination
+/// group's display name when the list is grouped.
+struct Placement<'a> {
+    pos: usize,
+    total: usize,
+    group: Option<&'a str>,
+}
+
+impl<'a> Placement<'a> {
+    fn new(
+        target: &'a SortableTarget,
+        layout: &'a SortableLayout,
+        from_group: Option<&str>,
+    ) -> Self {
+        let group = target.group.as_deref().and_then(|gid| {
+            layout
+                .group(Some(gid))
+                .map(|g| if g.label.is_empty() { gid } else { g.label.as_str() })
+                .or(Some(gid))
+        });
+        Self { pos: target.index + 1, total: target_set_size(target, layout, from_group), group }
+    }
+
+    /// `"in Group, position 2 of 5"` or `"at position 2 of 5"`.
+    fn in_at(&self) -> String {
+        match self.group {
+            Some(g) => format!("in {g}, position {} of {}", self.pos, self.total),
+            None => format!("at position {} of {}", self.pos, self.total),
+        }
+    }
+
+    /// `"to Group, position 2 of 5"` or `"to position 2 of 5"`.
+    fn to(&self) -> String {
+        match self.group {
+            Some(g) => format!("to {g}, position {} of {}", self.pos, self.total),
+            None => format!("to position {} of {}", self.pos, self.total),
+        }
+    }
+
+    /// `" in Group, position 2 of 5"` or `", position 2 of 5"`: the lift sentence puts the label
+    /// straight before this, so an ungrouped lift still reads `"Picked up X, position …"`.
+    fn lift(&self) -> String {
+        match self.group {
+            Some(g) => format!(" in {g}, position {} of {}", self.pos, self.total),
+            None => format!(", position {} of {}", self.pos, self.total),
+        }
+    }
+
+    /// `", Group, position 2 of 5"` or `", position 2 of 5"`.
+    fn comma(&self) -> String {
+        match self.group {
+            Some(g) => format!(", {g}, position {} of {}", self.pos, self.total),
+            None => format!(", position {} of {}", self.pos, self.total),
+        }
+    }
 }
 
 pub(super) fn format_lift_announcement(
@@ -28,16 +77,11 @@ pub(super) fn format_lift_announcement(
     layout: &SortableLayout,
     from_group: Option<&str>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!(
-            "Picked up {label} in {g}, position {pos} of {total}. Use Up and Down arrows to move, Enter or Space to drop, Escape to cancel."
-        ),
-        None => format!(
-            "Picked up {label}, position {pos} of {total}. Use Up and Down arrows to move, Enter or Space to drop, Escape to cancel."
-        ),
-    }
+    let place = Placement::new(target, layout, from_group);
+    format!(
+        "Picked up {label}{}. Use Up and Down arrows to move, Enter or Space to drop, Escape to cancel.",
+        place.lift()
+    )
 }
 
 pub(super) fn format_move_preview_announcement(
@@ -46,12 +90,8 @@ pub(super) fn format_move_preview_announcement(
     layout: &SortableLayout,
     from_group: Option<&str>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!("{label}, {g}, position {pos} of {total}"),
-        None => format!("{label}, position {pos} of {total}"),
-    }
+    let place = Placement::new(target, layout, from_group);
+    format!("{label}{}", place.comma())
 }
 
 pub(super) fn format_drop_announcement(
@@ -60,12 +100,8 @@ pub(super) fn format_drop_announcement(
     layout: &SortableLayout,
     from_group: Option<&str>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!("Dropped {label} in {g}, position {pos} of {total}"),
-        None => format!("Dropped {label} at position {pos} of {total}"),
-    }
+    let place = Placement::new(target, layout, from_group);
+    format!("Dropped {label} {}", place.in_at())
 }
 
 pub(super) fn format_kept_announcement(
@@ -74,12 +110,8 @@ pub(super) fn format_kept_announcement(
     layout: &SortableLayout,
     from_group: Option<&str>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!("{label} kept in {g}, position {pos} of {total}"),
-        None => format!("{label} kept at position {pos} of {total}"),
-    }
+    let place = Placement::new(target, layout, from_group);
+    format!("{label} kept {}", place.in_at())
 }
 
 pub(super) fn format_direct_move_announcement(
@@ -88,10 +120,6 @@ pub(super) fn format_direct_move_announcement(
     layout: &SortableLayout,
     from_group: Option<&str>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!("Moved {label} to {g}, position {pos} of {total}"),
-        None => format!("Moved {label} to position {pos} of {total}"),
-    }
+    let place = Placement::new(target, layout, from_group);
+    format!("Moved {label} {}", place.to())
 }

@@ -55,7 +55,7 @@ impl Markdown {
     }
 }
 
-impl Renderer {
+impl Renderer<'_> {
     /// `e`, the text of `inl`, with an icon before each of its links to a web page.
     pub(super) fn link_icons(&self, mut e: El, inl: &Inline) -> El {
         let Some([size, gap]) = self.s.link_icon else { return e };

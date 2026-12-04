@@ -1,6 +1,6 @@
 //! State container and segment-editing operations for [`TimeField`](super::TimeField).
 
-use super::machine::{EditEvent, EditPhase, TimeSegment, TimeSpec, step, step_segment};
+use super::machine::{Change, EditEvent, EditPhase, TimeSegment, TimeSpec, step, step_segment};
 use super::segment_ui::{FormattedSegment, next_field_id};
 use super::value::{HourCycle, TimeValue};
 
@@ -131,26 +131,26 @@ impl TimeFieldState {
 
     /// Recomputes `self.value` and `self.out_of_range` after a segment edit. Returns `Some(next)`
     /// if `self.value` changed.
-    pub(super) fn sync_after_edit(&mut self, spec: &TimeSpec) -> Option<Option<TimeValue>> {
+    pub(super) fn sync_after_edit(&mut self, spec: &TimeSpec) -> Change<TimeValue> {
+        let previous = self.value;
         match self.assembled(spec) {
             Some(t) => {
                 if spec.in_bounds(t) {
                     self.out_of_range = false;
-                    let changed = self.value != Some(t);
                     self.value = Some(t);
-                    changed.then_some(Some(t))
+                    Change::between(previous, Some(t))
                 } else {
                     self.out_of_range = true;
-                    None
+                    Change::Unchanged
                 }
             }
             None => {
                 self.out_of_range = !spec.allow_empty && self.value.is_some();
                 if spec.allow_empty && self.value.is_some() {
                     self.value = None;
-                    Some(None)
+                    Change::Cleared
                 } else {
-                    None
+                    Change::Unchanged
                 }
             }
         }
@@ -158,7 +158,7 @@ impl TimeFieldState {
 
     /// Commits any pending draft on Enter or blur, clamping out-of-range times to `[min, max]`
     /// and restoring the last accepted value when `!allow_empty`.
-    pub(super) fn commit(&mut self, spec: &TimeSpec) -> (Option<Option<TimeValue>>, Option<TimeValue>) {
+    pub(super) fn commit(&mut self, spec: &TimeSpec) -> (Change<TimeValue>, Option<TimeValue>) {
         if let Some(seg) = self.phase.active_segment() {
             let _ = step(&mut self.phase, EditEvent::Settled(seg));
         }
@@ -167,7 +167,7 @@ impl TimeFieldState {
             None if spec.allow_empty => None,
             None => self.value.map(|v| spec.clamp(v)),
         };
-        let changed = (self.value != next).then_some(next);
+        let changed = Change::between(self.value, next);
         if let Some(t) = next {
             self.hour = Some(t.hour());
             self.minute = Some(t.minute());
@@ -405,7 +405,7 @@ impl TimeFieldState {
         }
     }
 
-    pub(super) fn apply_step_and_clamp(&mut self, seg: TimeSegment, delta: i32, spec: &TimeSpec) -> (Option<Option<TimeValue>>, Option<TimeValue>) {
+    pub(super) fn apply_step_and_clamp(&mut self, seg: TimeSegment, delta: i32, spec: &TimeSpec) -> (Change<TimeValue>, Option<TimeValue>) {
         let _ = step(&mut self.phase, EditEvent::Settled(seg));
         self.step_time_segment(seg, delta, spec, spec.is_bounded());
         if spec.is_bounded() && let Some(t) = self.assembled(spec) {
@@ -419,7 +419,7 @@ impl TimeFieldState {
         (changed, self.value)
     }
 
-    pub(super) fn apply_limit_and_clamp(&mut self, seg: TimeSegment, to_max: bool, spec: &TimeSpec) -> (Option<Option<TimeValue>>, Option<TimeValue>) {
+    pub(super) fn apply_limit_and_clamp(&mut self, seg: TimeSegment, to_max: bool, spec: &TimeSpec) -> (Change<TimeValue>, Option<TimeValue>) {
         let _ = step(&mut self.phase, EditEvent::Settled(seg));
         self.step_limit_segment(seg, to_max, spec.cycle);
         if spec.is_bounded() && let Some(t) = self.assembled(spec) {
@@ -433,7 +433,7 @@ impl TimeFieldState {
         (changed, self.value)
     }
 
-    pub(super) fn apply_a11y_set(&mut self, seg: TimeSegment, target: f64, spec: &TimeSpec) -> Option<(Option<Option<TimeValue>>, Option<TimeValue>)> {
+    pub(super) fn apply_a11y_set(&mut self, seg: TimeSegment, target: f64, spec: &TimeSpec) -> Option<(Change<TimeValue>, Option<TimeValue>)> {
         if !target.is_finite() {
             return None;
         }

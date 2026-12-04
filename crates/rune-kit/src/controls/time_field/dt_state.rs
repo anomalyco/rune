@@ -1,12 +1,15 @@
 //! State container and segment-editing operations for [`DateTimeField`](super::DateTimeField).
 
 use super::TimeFieldState;
-use super::machine::{DateSegment, DateTimeSegment, DateTimeSpec, EditEvent, EditPhase, step, step_segment};
+use super::machine::{
+    Change, DateSegment, DateTimeSegment, DateTimeSpec, EditEvent, EditPhase, step,
+};
 use super::segment_ui::{FormattedSegment, next_field_id};
-use super::value::{DateTimeValue, DateValue, MAX_YEAR, MIN_YEAR, TimeValue, clamp_year};
+use super::value::{DateTimeValue, DateValue, MAX_YEAR, MIN_YEAR, TimeValue};
+use super::date_slots::DateSlots;
 use crate::controls::date_picker::{DatePickerState, DatePopoverPhase};
 
-/// Default reference year used when stepping an empty year segment with `Up`/`Down`.
+/// Default reference year used when formatting an empty year segment.
 const DEFAULT_STEP_YEAR: i32 = 2026;
 
 /// State for an editable [`DateTimeField`](super::DateTimeField): holds the validated [`DateTimeValue`] (`None` when
@@ -16,9 +19,7 @@ const DEFAULT_STEP_YEAR: i32 = 2026;
 pub struct DateTimeFieldState {
     pub(super) id: u64,
     value: Option<DateTimeValue>,
-    year: Option<i32>,
-    month: Option<u8>,
-    day: Option<u8>,
+    slots: DateSlots,
     pub(super) time: TimeFieldState,
     pub(super) phase: EditPhase<DateTimeSegment>,
     pub(super) popover: DatePopoverPhase,
@@ -37,9 +38,7 @@ impl DateTimeFieldState {
         let mut s = DateTimeFieldState {
             id: next_field_id(),
             value: None,
-            year: None,
-            month: None,
-            day: None,
+            slots: DateSlots::default(),
             time: TimeFieldState::empty(),
             phase: EditPhase::Idle,
             popover: DatePopoverPhase::Closed,
@@ -61,7 +60,7 @@ impl DateTimeFieldState {
 
     /// The current complete [`DateValue`], if year, month, and day are all filled.
     pub fn date(&self) -> Option<DateValue> {
-        DateValue::new(self.year?, self.month?, self.day?)
+        self.slots.assembled()
     }
 
     /// The current complete [`TimeValue`], if all required time segments are filled.
@@ -132,15 +131,11 @@ impl DateTimeFieldState {
         self.value = value;
         match value {
             Some(dt) => {
-                self.year = Some(dt.date().year());
-                self.month = Some(dt.date().month());
-                self.day = Some(dt.date().day());
+                self.slots.sync_from(dt.date());
                 self.time.set_value(Some(dt.time()));
             }
             None => {
-                self.year = None;
-                self.month = None;
-                self.day = None;
+                self.slots.clear();
                 self.time.set_value(None);
             }
         }
@@ -156,18 +151,7 @@ impl DateTimeFieldState {
     /// Updates only the date portion (for example from a calendar popover pick), preserving the
     /// entered time and recomputing [`Self::value`].
     pub fn set_date(&mut self, date: Option<DateValue>) {
-        match date {
-            Some(d) => {
-                self.year = Some(d.year());
-                self.month = Some(d.month());
-                self.day = Some(d.day());
-            }
-            None => {
-                self.year = None;
-                self.month = None;
-                self.day = None;
-            }
-        }
+        self.slots = DateSlots::from_option(date);
         self.value = self.date().zip(self.time()).map(|(d, t)| DateTimeValue::new(d, t));
         self.out_of_range = false;
         if let Some(picker) = self.popover.picker_mut() {
@@ -183,62 +167,49 @@ impl DateTimeFieldState {
     }
 
     pub(super) fn max_day_for_current(&self) -> u8 {
-        let y = self.year.unwrap_or(DEFAULT_STEP_YEAR);
-        let m = self.month.unwrap_or(1);
-        DateValue::days_in_month(y, m).max(28)
-    }
-
-    fn clamp_day_to_month(&mut self) {
-        if let (Some(y), Some(m), Some(d)) = (self.year, self.month, self.day) {
-            let max_d = DateValue::days_in_month(y, m);
-            if d > max_d {
-                self.day = Some(max_d);
-            }
-        }
+        self.slots.max_day()
     }
 
     pub(super) fn assembled(&self, spec: &DateTimeSpec) -> Option<DateTimeValue> {
-        let d = DateValue::new(self.year?, self.month?, self.day?)?;
+        let d = self.slots.assembled()?;
         let t = self.time.assembled(&spec.time)?;
         Some(DateTimeValue::new(d, t))
     }
 
     pub(super) fn sync_slots_from(&mut self, dt: DateTimeValue) {
-        self.year = Some(dt.date().year());
-        self.month = Some(dt.date().month());
-        self.day = Some(dt.date().day());
+        self.slots.sync_from(dt.date());
         self.time.set_value(Some(dt.time()));
     }
 
-    pub(super) fn sync_after_edit(&mut self, spec: &DateTimeSpec) -> Option<Option<DateTimeValue>> {
+    pub(super) fn sync_after_edit(&mut self, spec: &DateTimeSpec) -> Change<DateTimeValue> {
         if let Some(t) = self.time.assembled(&spec.time) {
             self.time.set_value(Some(t));
         }
+        let previous = self.value;
         match self.assembled(spec) {
             Some(dt) => {
                 if spec.in_bounds(dt) {
                     self.out_of_range = false;
-                    let changed = self.value != Some(dt);
                     self.value = Some(dt);
-                    changed.then_some(Some(dt))
+                    Change::between(previous, Some(dt))
                 } else {
                     self.out_of_range = true;
-                    None
+                    Change::Unchanged
                 }
             }
             None => {
                 self.out_of_range = !spec.allow_empty && self.value.is_some();
                 if spec.allow_empty && self.value.is_some() {
                     self.value = None;
-                    Some(None)
+                    Change::Cleared
                 } else {
-                    None
+                    Change::Unchanged
                 }
             }
         }
     }
 
-    pub(super) fn commit(&mut self, spec: &DateTimeSpec) -> (Option<Option<DateTimeValue>>, Option<DateTimeValue>) {
+    pub(super) fn commit(&mut self, spec: &DateTimeSpec) -> (Change<DateTimeValue>, Option<DateTimeValue>) {
         if let Some(seg) = self.phase.active_segment() {
             let _ = step(&mut self.phase, EditEvent::Settled(seg));
         }
@@ -247,13 +218,11 @@ impl DateTimeFieldState {
             None if spec.allow_empty => None,
             None => self.value.map(|v| spec.clamp(v)),
         };
-        let changed = (self.value != next).then_some(next);
+        let changed = Change::between(self.value, next);
         if let Some(dt) = next {
             self.sync_slots_from(dt);
         } else if !spec.allow_empty {
-            self.year = None;
-            self.month = None;
-            self.day = None;
+            self.slots.clear();
             self.time.clear_slots();
         }
         self.value = next;
@@ -263,18 +232,7 @@ impl DateTimeFieldState {
 
     pub(super) fn apply_segment_number(&mut self, seg: DateTimeSegment, val: u32, spec: &DateTimeSpec) {
         match seg {
-            DateTimeSegment::Date(DateSegment::Year) => {
-                self.year = Some(clamp_year(val as i32));
-                self.clamp_day_to_month();
-            }
-            DateTimeSegment::Date(DateSegment::Month) => {
-                self.month = Some(val.clamp(1, 12) as u8);
-                self.clamp_day_to_month();
-            }
-            DateTimeSegment::Date(DateSegment::Day) => {
-                let max_d = u32::from(self.max_day_for_current());
-                self.day = Some(val.clamp(1, max_d) as u8);
-            }
+            DateTimeSegment::Date(dseg) => self.slots.apply_segment_number(dseg, val),
             DateTimeSegment::Time(tseg) => {
                 self.time.apply_segment_number(tseg, val, spec.time.cycle);
             }
@@ -283,17 +241,7 @@ impl DateTimeFieldState {
 
     pub(super) fn clear_segment(&mut self, seg: DateTimeSegment, spec: &DateTimeSpec) {
         match seg {
-            DateTimeSegment::Date(DateSegment::Year) => {
-                self.year = if spec.allow_empty { None } else { Some(DEFAULT_STEP_YEAR) };
-                self.clamp_day_to_month();
-            }
-            DateTimeSegment::Date(DateSegment::Month) => {
-                self.month = if spec.allow_empty { None } else { Some(1) };
-                self.clamp_day_to_month();
-            }
-            DateTimeSegment::Date(DateSegment::Day) => {
-                self.day = if spec.allow_empty { None } else { Some(1) };
-            }
+            DateTimeSegment::Date(dseg) => self.slots.clear_segment(dseg, spec.allow_empty),
             DateTimeSegment::Time(tseg) => {
                 self.time.clear_segment(tseg, spec.allow_empty, spec.time.cycle);
             }
@@ -305,43 +253,16 @@ impl DateTimeFieldState {
         seg: DateTimeSegment,
         delta: i32,
         spec: &DateTimeSpec,
-    ) -> (Option<Option<DateTimeValue>>, Option<DateTimeValue>) {
+    ) -> (Change<DateTimeValue>, Option<DateTimeValue>) {
         let _ = step(&mut self.phase, EditEvent::Settled(seg));
-        let wrap = !spec.is_bounded();
         match seg {
-            DateTimeSegment::Date(DateSegment::Year) => {
-                let base = self.year.unwrap_or_else(|| {
-                    spec.min.map_or(DEFAULT_STEP_YEAR, |dt| dt.date().year())
-                });
-                self.year = Some(step_segment(base, delta, MIN_YEAR, MAX_YEAR, 1, false));
-                self.clamp_day_to_month();
-            }
-            DateTimeSegment::Date(DateSegment::Month) => {
-                let eff = match delta {
-                    10 => 3,
-                    -10 => -3,
-                    d => d,
-                };
-                let next = match self.month {
-                    Some(m) => step_segment(i32::from(m), eff, 1, 12, 1, wrap) as u8,
-                    None => if eff >= 0 { spec.min.map_or(1, |dt| dt.date().month()) } else { spec.max.map_or(12, |dt| dt.date().month()) },
-                };
-                self.month = Some(next);
-                self.clamp_day_to_month();
-            }
-            DateTimeSegment::Date(DateSegment::Day) => {
-                let max_d = i32::from(self.max_day_for_current());
-                let eff = match delta {
-                    10 => 7,
-                    -10 => -7,
-                    d => d,
-                };
-                let next = match self.day {
-                    Some(d) => step_segment(i32::from(d), eff, 1, max_d, 1, wrap) as u8,
-                    None => if eff >= 0 { spec.min.map_or(1, |dt| dt.date().day()) } else { spec.max.map_or(max_d as u8, |dt| dt.date().day()) },
-                };
-                self.day = Some(next);
-            }
+            DateTimeSegment::Date(dseg) => self.slots.step_segment(
+                dseg,
+                delta,
+                spec.min.map(DateTimeValue::date),
+                spec.max.map(DateTimeValue::date),
+                !spec.is_bounded(),
+            ),
             DateTimeSegment::Time(tseg) => {
                 self.time.step_time_segment(tseg, delta, &spec.time, spec.is_bounded());
             }
@@ -359,26 +280,15 @@ impl DateTimeFieldState {
         seg: DateTimeSegment,
         to_max: bool,
         spec: &DateTimeSpec,
-    ) -> (Option<Option<DateTimeValue>>, Option<DateTimeValue>) {
+    ) -> (Change<DateTimeValue>, Option<DateTimeValue>) {
         let _ = step(&mut self.phase, EditEvent::Settled(seg));
         match seg {
-            DateTimeSegment::Date(DateSegment::Year) => {
-                let target = if to_max {
-                    spec.max.map_or(MAX_YEAR, |dt| dt.date().year())
-                } else {
-                    spec.min.map_or(MIN_YEAR, |dt| dt.date().year())
-                };
-                self.year = Some(target);
-                self.clamp_day_to_month();
-            }
-            DateTimeSegment::Date(DateSegment::Month) => {
-                self.month = Some(if to_max { 12 } else { 1 });
-                self.clamp_day_to_month();
-            }
-            DateTimeSegment::Date(DateSegment::Day) => {
-                let max_d = self.max_day_for_current();
-                self.day = Some(if to_max { max_d } else { 1 });
-            }
+            DateTimeSegment::Date(dseg) => self.slots.limit_segment(
+                dseg,
+                to_max,
+                spec.min.map(DateTimeValue::date),
+                spec.max.map(DateTimeValue::date),
+            ),
             DateTimeSegment::Time(tseg) => {
                 self.time.step_limit_segment(tseg, to_max, spec.time.cycle);
             }
@@ -396,7 +306,7 @@ impl DateTimeFieldState {
         seg: DateTimeSegment,
         target: f64,
         spec: &DateTimeSpec,
-    ) -> Option<(Option<Option<DateTimeValue>>, Option<DateTimeValue>)> {
+    ) -> Option<(Change<DateTimeValue>, Option<DateTimeValue>)> {
         if !target.is_finite() {
             return None;
         }
@@ -423,7 +333,7 @@ impl DateTimeFieldState {
                     let disp = format!("{buf:04}");
                     return FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(buf), f64::from(MIN_YEAR), f64::from(MAX_YEAR), 1.0)), a11y_value: disp };
                 }
-                match self.year {
+                match self.slots.year {
                     Some(y) => {
                         let disp = format!("{y:04}");
                         FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(y), f64::from(MIN_YEAR), f64::from(MAX_YEAR), 1.0)), a11y_value: disp }
@@ -436,7 +346,7 @@ impl DateTimeFieldState {
                     let disp = format!("{buf:02}");
                     return FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(buf), 1.0, 12.0, 1.0)), a11y_value: disp };
                 }
-                match self.month {
+                match self.slots.month {
                     Some(m) => {
                         let disp = format!("{m:02}");
                         FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(m), 1.0, 12.0, 1.0)), a11y_value: disp }
@@ -450,7 +360,7 @@ impl DateTimeFieldState {
                     let disp = format!("{buf:02}");
                     return FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(buf), 1.0, max_d, 1.0)), a11y_value: disp };
                 }
-                match self.day {
+                match self.slots.day {
                     Some(d) => {
                         let disp = format!("{d:02}");
                         FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(d), 1.0, max_d, 1.0)), a11y_value: disp }

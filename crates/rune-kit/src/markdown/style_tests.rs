@@ -237,60 +237,19 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
 
     assert_ne!(hash_of(&default_style), hash_of(&styled), "inline_code_text must affect MarkdownStyle hash");
 
-    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(TaskState, usize)>]>, code_link: Option<CodeLink>| Renderer {
-        s: style,
-        highlights: Vec::new(),
-        reveal: 0.0,
-        streaming: false,
-        on_link: None,
-        on_link_secondary: None,
-        on_link_hover: None,
-        link_menu: true,
-        link_look: None,
-        link_help: None,
-        link_ring: None,
-        code_link,
-        on_task: None,
-        tasks_read_only: false,
-        selectable: false,
-        scroll_wide: false,
-        wrap_anywhere: false,
-        hard_breaks: false,
-        tentative: None,
-        highlighter: Highlighter::builtin(),
-        sources,
-        next_source: Cell::new(0),
-        next_diff: Cell::new(0),
-        tasks,
-        next_task: Cell::new(0),
-        current_block_key: RefCell::new("b0".into()),
-        #[cfg(feature = "mermaid")]
-        diagram_frame: None,
-        #[cfg(feature = "mermaid")]
-        diagram_frame_key: None,
-        code_frame: None,
-        diff_frame: None,
-        quote_frame: None,
-        link_favicon: None,
-        emoji: None,
-        images: None,
-        on_image: None,
-        missing_image: MissingImage::Glyph,
-        trailing_last_line: RefCell::new(None),
-        flow: Cell::default(), justify: false, reveal_lines: None,
-    };
 
     // 1. Plain inline code: default keeps color = None; inline_code_text sets color = Some(ink) and keeps chip bg.
     let (blocks, sources, tasks, _, _) = doc_cached("Run `cargo test` and **bold `inner`** and [link `in_link`](https://example.com).");
     let Block::Para(inl) = &blocks[0] else { panic!() };
 
-    let r_def = make_renderer(default_style.clone(), sources.clone(), tasks.clone(), None);
+    let cfg = Markdown::new("");
+    let r_def = test_renderer(&cfg, &default_style, sources.clone(), tasks.clone());
     let spans_def = r_def.spans(inl, default_style.body);
     let plain_def = spans_def.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "cargo test").unwrap();
     assert_eq!(plain_def.color, None);
     assert_eq!(plain_def.bg, Some(default_style.code_bg));
 
-    let r_styled = make_renderer(styled.clone(), sources.clone(), tasks.clone(), None);
+    let r_styled = test_renderer(&cfg, &styled, sources.clone(), tasks.clone());
     let spans_styled = r_styled.spans(inl, styled.body);
     let plain_styled = spans_styled.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "cargo test").unwrap();
     assert_eq!(plain_styled.color, Some(ink));
@@ -306,7 +265,9 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
 
     // 3. Markdown::code_link spans keep their own link colour, unaffected by inline_code_text.
     let cl: CodeLink = (Rc::new(|code: &str| (code == "cargo test").then(|| "cmd:test".into())), link_ink);
-    let r_cl = make_renderer(styled.clone(), sources, tasks, Some(cl));
+    let mut cl_cfg = Markdown::new("");
+    cl_cfg.code_link = Some(cl);
+    let r_cl = test_renderer(&cl_cfg, &styled, sources, tasks);
     let spans_cl = r_cl.spans(inl, styled.body);
     let cl_span = spans_cl.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "cargo test").unwrap();
     assert_eq!(cl_span.color, Some(link_ink));
@@ -788,58 +749,17 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
     assert_ne!(hash_of(&base), hash_of(&with_strong), "strong_color must affect MarkdownStyle hash");
     assert_ne!(hash_of(&base), hash_of(&with_heading), "heading_color must affect MarkdownStyle hash");
 
-    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(TaskState, usize)>]>, link_look: Option<LinkLook>, code_link: Option<CodeLink>| Renderer {
-        s: style,
-        highlights: Vec::new(),
-        reveal: 0.0,
-        streaming: false,
-        on_link: None,
-        on_link_secondary: None,
-        on_link_hover: None,
-        link_menu: true,
-        link_look,
-        link_help: None,
-        link_ring: None,
-        code_link,
-        on_task: None,
-        tasks_read_only: false,
-        selectable: false,
-        scroll_wide: false,
-        wrap_anywhere: false,
-        hard_breaks: false,
-        tentative: None,
-        highlighter: Highlighter::builtin(),
-        sources,
-        next_source: Cell::new(0),
-        next_diff: Cell::new(0),
-        tasks,
-        next_task: Cell::new(0),
-        current_block_key: RefCell::new("b0".into()),
-        #[cfg(feature = "mermaid")]
-        diagram_frame: None,
-        #[cfg(feature = "mermaid")]
-        diagram_frame_key: None,
-        code_frame: None,
-        diff_frame: None,
-        quote_frame: None,
-        link_favicon: None,
-        emoji: None,
-        images: None,
-        on_image: None,
-        missing_image: MissingImage::Glyph,
-        trailing_last_line: RefCell::new(None),
-        flow: Cell::default(), justify: false, reveal_lines: None,
-    };
 
     // Default strong span keeps color = None; custom strong_color sets Some(strong_ink) and preserves weight.
     let (blocks, sources, tasks, _, _) = doc_cached("Plain **bold** and [**inlink**](https://example.com) and **pre [nested](https://example.com) post** and **see https://example.com end**.");
     let Block::Para(inl) = &blocks[0] else { panic!() };
-    let def_spans = make_renderer(base.clone(), sources.clone(), tasks.clone(), None, None).spans(inl, base.body);
+    let cfg = Markdown::new("");
+    let def_spans = test_renderer(&cfg, &base, sources.clone(), tasks.clone()).spans(inl, base.body);
     let def_bold = def_spans.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "bold").unwrap();
     assert_eq!(def_bold.color, None);
     assert_eq!(def_bold.weight, Some(base.strong_weight));
 
-    let spans = make_renderer(with_strong.clone(), sources.clone(), tasks.clone(), None, None).spans(inl, with_strong.body);
+    let spans = test_renderer(&cfg, &with_strong, sources.clone(), tasks.clone()).spans(inl, with_strong.body);
     let plain_bold = spans.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "bold").unwrap();
     assert_eq!(plain_bold.color, Some(strong_ink));
     assert_eq!(plain_bold.weight, Some(400.0));
@@ -864,7 +784,10 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
     let (cblocks, csources, ctasks, _, _) = doc_cached("**bold `inner` and `src/lib.rs`**");
     let Block::Para(cinl) = &cblocks[0] else { panic!() };
     let cl: CodeLink = (Rc::new(|code: &str| (code == "src/lib.rs").then(|| "file:src/lib.rs".into())), code_link_ink);
-    let cspans = make_renderer(with_strong.clone().inline_code_text(code_ink), csources, ctasks, None, Some(cl)).spans(cinl, with_strong.body);
+    let cstyle = with_strong.clone().inline_code_text(code_ink);
+    let mut cl_cfg = Markdown::new("");
+    cl_cfg.code_link = Some(cl);
+    let cspans = test_renderer(&cl_cfg, &cstyle, csources, ctasks).spans(cinl, with_strong.body);
     let strong_c_pos = cspans.iter().position(|sp| sp.color == Some(strong_ink)).unwrap();
     let inner_c_pos = cspans.iter().position(|sp| &cinl.text[sp.start as usize..sp.end as usize] == "inner" && sp.color == Some(code_ink)).unwrap();
     let cl_pos = cspans.iter().position(|sp| &cinl.text[sp.start as usize..sp.end as usize] == "src/lib.rs" && sp.color == Some(code_link_ink)).unwrap();
@@ -875,7 +798,9 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
     let Block::Para(linl) = &lblocks[0] else { panic!() };
     let bg = Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
     let look: LinkLook = Rc::new(move |_| Some((Span::new(0, 0).bg(bg, 3.0), LinkPaint::new())));
-    let lspans = make_renderer(with_strong.clone(), lsources, ltasks, Some(look), None).spans(linl, with_strong.body);
+    let mut look_cfg = Markdown::new("");
+    look_cfg.link_look = Some(look);
+    let lspans = test_renderer(&look_cfg, &with_strong, lsources, ltasks).spans(linl, with_strong.body);
     assert!(lspans.iter().any(|sp| sp.color == Some(strong_ink)), "colourless link_style inherits strong_color: {lspans:?}");
 
     // Changing strong_color or heading_color invalidates Markdown's outer cache.

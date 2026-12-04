@@ -160,7 +160,7 @@ fn find_link_url(links: &[(usize, usize, String)], a: usize, b: usize) -> Option
     links.get(idx).filter(|l| (l.0, l.1) == (a, b)).map(|l| l.2.as_str())
 }
 
-impl Renderer {
+impl Renderer<'_> {
     /// `inl` with the inline code [`Markdown::code_link`] names as links among its links.
     pub(super) fn with_code_links<'a>(&self, inl: &'a Inline) -> std::borrow::Cow<'a, Inline> {
         let Some((f, _)) = &self.code_link else { return std::borrow::Cow::Borrowed(inl) };

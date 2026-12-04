@@ -9,6 +9,7 @@ use rune::{El, KeyEvent, TextStyle, Tx, el, row};
 
 use super::DateTimeFieldState;
 use super::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, TxFn, ValueFn, erase_lens, state, typed};
+use super::field_look_setters;
 use super::machine::{
     DateSegment, DateTimeSegment, DateTimeSpec, TimeSegment, TimeSpec, date_segments,
     time_segments,
@@ -243,60 +244,7 @@ impl DateTimeField {
         self
     }
 
-    /// Accessible name for the outer `group` (not drawn; wrap in [`crate::Field`] for a visible
-    /// label).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Accessible description for the outer `group` (not drawn).
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    /// Uses the large field height (`FieldMetrics::large_height`, 32 pt by default).
-    pub fn large(mut self) -> Self {
-        self.large = true;
-        self
-    }
-
-    /// Overrides the segment text style (defaults to `k.ty.ui_compact`).
-    pub fn text_style(mut self, style: TextStyle) -> Self {
-        self.style = Some(style);
-        self
-    }
-
-    /// Overrides the box height in points (clamped to at least the text style's line height).
-    pub fn height(mut self, points: f32) -> Self {
-        self.height = Some(points.max(1.0));
-        self
-    }
-
-    /// Width in points (default `Some(260.0)`); pass `None` to fill the parent.
-    pub fn width(mut self, width: Option<f32>) -> Self {
-        self.width = width;
-        self
-    }
-
-    /// Borderless appearance with no fill, shadow, hover tint, or focus outline.
-    pub fn plain(mut self) -> Self {
-        self.plain = true;
-        self
-    }
-
-    /// Marks the field invalid in addition to internal out-of-range validation.
-    pub fn invalid(mut self, invalid: bool) -> Self {
-        self.invalid = invalid;
-        self
-    }
-
-    /// Keeps focus and navigation while refusing edits, stepping, clearing, and calendar picks.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
+    field_look_setters!(label, description, large, text_style, height, width, plain, invalid, read_only);
 
     crate::controls::state_setters!(
         visual_state;

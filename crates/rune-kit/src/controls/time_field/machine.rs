@@ -142,6 +142,32 @@ pub(crate) enum EditEffect<Seg: Copy + Eq> {
     CommitField,
 }
 
+/// Whether an edit changed a field's accepted value and, if so, what it became.
+///
+/// Replaces the opaque `(Option<Option<T>>, Option<T>)` pairs that dated every segment
+/// operation: `Unchanged` reports nothing, `Cleared` reports `None`, and `Set(v)` reports
+/// `Some(v)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change<T> {
+    Unchanged,
+    Cleared,
+    Set(T),
+}
+
+impl<T: PartialEq> Change<T> {
+    /// Compares the previously accepted value with the new one.
+    pub(crate) fn between(previous: Option<T>, next: Option<T>) -> Self {
+        if previous == next {
+            Change::Unchanged
+        } else {
+            match next {
+                Some(value) => Change::Set(value),
+                None => Change::Cleared,
+            }
+        }
+    }
+}
+
 /// Transitions `phase` on `event` and returns effects without performing side effects.
 pub(crate) fn step<Seg: Copy + Eq>(
     phase: &mut EditPhase<Seg>,

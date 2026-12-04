@@ -98,7 +98,7 @@ impl Markdown {
     }
 }
 
-impl Renderer {
+impl Renderer<'_> {
     pub(super) fn image(&self, src: &str, alt: &str, title: &str) -> El {
         let shown = self.images.as_ref().and_then(|f| f(src)).filter(|i| i.is_ready() && i.error().is_none()).and_then(|i| Some((i.size()?, i)));
         let Some(([w, _], picture)) = shown else { return self.broken(alt) };

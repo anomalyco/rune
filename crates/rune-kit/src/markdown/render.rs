@@ -13,32 +13,11 @@ pub(super) use code::code_overflows_at;
 pub(super) use inline::atoms as atoms_of;
 pub(super) use source_copy::source_copy;
 
-pub(super) struct Renderer {
-    pub(super) s: MarkdownStyle,
-    pub(super) highlights: Vec<(Vec<Range<usize>>, Highlight)>,
-    pub(super) reveal: f32,
-    pub(super) streaming: bool,
-    pub(super) on_link: Option<LinkWire>,
-    pub(super) on_link_secondary: Option<LinkWire>,
-    pub(super) on_link_hover: Option<LinkWire>,
-    pub(super) link_menu: bool,
-    pub(super) link_look: Option<LinkLook>,
-    pub(super) link_help: Option<LinkHelp>,
-    pub(super) on_task: Option<TaskWire>,
-    pub(super) tasks_read_only: bool,
-    pub(super) link_ring: Option<LinkRing>,
-    /// `Markdown::code_link`.
-    pub(super) code_link: Option<CodeLink>,
-    pub(super) selectable: bool,
-    /// `Markdown::scroll_wide`.
-    pub(super) scroll_wide: bool,
-    /// `Markdown::wrap_anywhere`.
-    pub(super) wrap_anywhere: bool,
-    /// `Markdown::hard_breaks`.
-    pub(super) hard_breaks: bool,
-    /// `Markdown::dir_tentative`.
-    pub(super) tentative: Option<rune::Direction>,
-    pub(super) highlighter: Highlighter,
+pub(super) struct Renderer<'a> {
+    /// The document being drawn: every wire, flag, highlighter and cached map on [`Markdown`].
+    pub(super) cfg: &'a Markdown,
+    /// The resolved style, borrowed for this draw instead of cloned into every renderer.
+    pub(super) s: &'a MarkdownStyle,
     pub(super) sources: Rc<[Source]>,
     /// The next of `sources`, advanced at each [`Block::Code`] in document order.
     pub(super) next_source: Cell<usize>,
@@ -48,33 +27,23 @@ pub(super) struct Renderer {
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
     pub(super) current_block_key: RefCell<Rc<str>>,
-    /// `Markdown::diagram_frame`.
-    #[cfg(feature = "mermaid")]
-    pub(super) diagram_frame: Option<FrameWire>,
-    #[cfg(feature = "mermaid")]
-    pub(super) diagram_frame_key: Option<u64>,
-    /// `Markdown::code_frame`.
+    /// `Markdown::code_frame`, `Markdown::code_wrap` and `Markdown::wrap_code`, resolved once.
     pub(super) code_frame: Option<CodeWire>,
-    /// `Markdown::diff_frame`.
-    pub(super) diff_frame: Option<DiffFrameFn>,
-    /// `Markdown::quote_frame`.
-    pub(super) quote_frame: Option<QuoteWire>,
-    /// `Markdown::link_favicon`.
-    pub(super) link_favicon: Option<link_icon::FaviconWire>,
-    /// `Markdown::emoji`.
-    pub(super) emoji: Option<emoji::EmojiWire>,
-    /// `Markdown::images`, `Markdown::image_frame` and `Markdown::missing_image`.
-    pub(super) images: Option<image::ImageWire>,
-    pub(super) on_image: Option<image::ImagePress>,
-    pub(super) missing_image: MissingImage,
     /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
     pub(super) trailing_last_line: RefCell<Option<(f32, El)>>,
     /// Where the blocks being drawn sit: list depth and a quote's text colour.
     pub(super) flow: Cell<Flow>,
-    /// `Markdown::justify`.
-    pub(super) justify: bool,
-    /// `Markdown::reveal_lines`.
-    pub(super) reveal_lines: Option<f32>,
+}
+
+/// A renderer reads every wire, flag and highlighter straight off the document it draws, so
+/// `r.on_link` and `r.wrap_anywhere` mean [`Markdown::on_link`] and [`Markdown::wrap_anywhere`];
+/// only per-draw state (source/task cursors, flow, the taken trailing line) lives here.
+impl std::ops::Deref for Renderer<'_> {
+    type Target = Markdown;
+
+    fn deref(&self) -> &Markdown {
+        self.cfg
+    }
 }
 
 /// What the blocks being drawn sit in.
@@ -236,3 +205,26 @@ fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item:
 }
 
 pub(super) use crate::syntax::hash_of;
+
+/// A renderer over `cfg` and `style` for tests: the per-draw state a real draw starts empty.
+#[cfg(test)]
+pub(super) fn test_renderer<'a>(
+    cfg: &'a Markdown,
+    style: &'a MarkdownStyle,
+    sources: Rc<[Source]>,
+    tasks: Rc<[Option<(TaskState, usize)>]>,
+) -> Renderer<'a> {
+    Renderer {
+        cfg,
+        s: style,
+        sources,
+        next_source: Cell::new(0),
+        next_diff: Cell::new(0),
+        tasks,
+        next_task: Cell::new(0),
+        current_block_key: RefCell::new("b0".into()),
+        code_frame: None,
+        trailing_last_line: RefCell::new(None),
+        flow: Cell::default(),
+    }
+}

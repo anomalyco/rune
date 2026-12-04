@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use rune::{El, HasPopup, KeyEvent, TextStyle, Tx, icon, row};
 
-use super::DatePicker;
+use super::{DatePicker, DatePickerEmbed};
 use super::calendar::{DateConstraints, DisabledDateFn};
 use super::field_state::{DateFieldState, DateSpec};
 use super::wiring::DateWiring;
@@ -13,6 +13,7 @@ use crate::controls::text_input::field_shell;
 use crate::controls::time_field::bind::{
     Bind, Erased, FocusFn, KeyFn, LensFn, OptLensFn, ValueFn, erase_lens, state, typed,
 };
+use crate::controls::time_field::field_look_setters;
 use crate::controls::time_field::machine::{DateSegment, date_segments};
 use crate::controls::time_field::segment_ui::{
     SegmentProps, build_segment, field_colors_and_height, leading_icon, seg_key, separator,
@@ -189,60 +190,7 @@ impl DateField {
         self
     }
 
-    /// Accessible name for the outer `group` (not drawn; wrap in [`crate::Field`] for a visible
-    /// label).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Accessible description for the outer `group` (not drawn).
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    /// Uses the large field height (`FieldMetrics::large_height`, 32 pt by default).
-    pub fn large(mut self) -> Self {
-        self.large = true;
-        self
-    }
-
-    /// Overrides the segment text style (defaults to `k.ty.ui_compact`).
-    pub fn text_style(mut self, style: TextStyle) -> Self {
-        self.style = Some(style);
-        self
-    }
-
-    /// Overrides the box height in points (clamped to at least the text style's line height).
-    pub fn height(mut self, points: f32) -> Self {
-        self.height = Some(points.max(1.0));
-        self
-    }
-
-    /// Width in points (default `Some(164.0)`); pass `None` to fill the parent.
-    pub fn width(mut self, width: Option<f32>) -> Self {
-        self.width = width;
-        self
-    }
-
-    /// Borderless appearance with no fill, shadow, hover tint, or focus outline.
-    pub fn plain(mut self) -> Self {
-        self.plain = true;
-        self
-    }
-
-    /// Marks the field invalid in addition to internal out-of-range / disabled validation.
-    pub fn invalid(mut self, invalid: bool) -> Self {
-        self.invalid = invalid;
-        self
-    }
-
-    /// Keeps focus and navigation while refusing edits, stepping, clearing, and calendar picks.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
+    field_look_setters!(label, description, large, text_style, height, width, plain, invalid, read_only);
 
     crate::controls::state_setters!(
         visual_state;
@@ -505,33 +453,37 @@ impl DateField {
                     };
                     DatePicker::with_erased(
                         picker_state,
-                        calendar_key,
-                        Some(popover_label),
-                        self.today,
-                        constraints.min,
-                        constraints.max,
-                        self.first_day_of_week,
-                        constraints.disabled,
-                        Some(Rc::clone(&w.bind)),
-                        Some(lens_opt),
-                        Some(on_select),
-                        Some(on_escape),
+                        DatePickerEmbed {
+                            key: calendar_key,
+                            label: Some(popover_label),
+                            today: self.today,
+                            min: constraints.min,
+                            max: constraints.max,
+                            first_day_of_week: self.first_day_of_week,
+                            is_disabled: constraints.disabled,
+                            bind: Some(Rc::clone(&w.bind)),
+                            lens: Some(lens_opt),
+                            on_select: Some(on_select),
+                            on_escape: Some(on_escape),
+                        },
                     )
                     .build(k)
                 }
                 None => DatePicker::with_erased(
                     picker_state,
-                    calendar_key,
-                    Some(popover_label),
-                    self.today,
-                    constraints.min,
-                    constraints.max,
-                    self.first_day_of_week,
-                    constraints.disabled,
-                    None,
-                    None,
-                    None,
-                    None,
+                    DatePickerEmbed {
+                        key: calendar_key,
+                        label: Some(popover_label),
+                        today: self.today,
+                        min: constraints.min,
+                        max: constraints.max,
+                        first_day_of_week: self.first_day_of_week,
+                        is_disabled: constraints.disabled,
+                        bind: None,
+                        lens: None,
+                        on_select: None,
+                        on_escape: None,
+                    },
                 )
                 .build(k),
             };

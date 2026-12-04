@@ -2,9 +2,9 @@
 
 use super::calendar::DateConstraints;
 use super::state::{DatePickerState, DatePopoverPhase};
-use crate::controls::time_field::machine::{DateSegment, EditEvent, EditPhase, step, step_segment};
+use crate::controls::time_field::{DateSlots, machine::{Change, DateSegment, EditEvent, EditPhase, step}};
 use crate::controls::time_field::segment_ui::{FormattedSegment, next_field_id};
-use crate::controls::time_field::value::{MAX_YEAR, MIN_YEAR, clamp_year};
+use crate::controls::time_field::value::{MAX_YEAR, MIN_YEAR};
 use crate::{DateOrder, DateValue};
 
 /// Default reference year used when stepping an empty year segment with `Up`/`Down`.
@@ -25,9 +25,7 @@ pub(crate) struct DateSpec {
 pub struct DateFieldState {
     pub(crate) id: u64,
     value: Option<DateValue>,
-    year: Option<i32>,
-    month: Option<u8>,
-    day: Option<u8>,
+    slots: DateSlots,
     pub(crate) phase: EditPhase<DateSegment>,
     pub(crate) popover: DatePopoverPhase,
     out_of_range: bool,
@@ -45,9 +43,7 @@ impl DateFieldState {
         let mut s = DateFieldState {
             id: next_field_id(),
             value: None,
-            year: None,
-            month: None,
-            day: None,
+            slots: DateSlots::default(),
             phase: EditPhase::Idle,
             popover: DatePopoverPhase::Closed,
             out_of_range: false,
@@ -115,18 +111,7 @@ impl DateFieldState {
     /// Programmatically sets the date value, syncing all segments and any open picker.
     pub fn set_value(&mut self, value: Option<DateValue>) {
         self.value = value;
-        match value {
-            Some(d) => {
-                self.year = Some(d.year());
-                self.month = Some(d.month());
-                self.day = Some(d.day());
-            }
-            None => {
-                self.year = None;
-                self.month = None;
-                self.day = None;
-            }
-        }
+        self.slots = DateSlots::from_option(value);
         self.out_of_range = false;
         if let Some(picker) = self.popover.picker_mut() {
             picker.set_selected(value);
@@ -137,44 +122,31 @@ impl DateFieldState {
     }
 
     pub(crate) fn max_day_for_current(&self) -> u8 {
-        let y = self.year.unwrap_or(DEFAULT_STEP_YEAR);
-        let m = self.month.unwrap_or(1);
-        DateValue::days_in_month(y, m).max(28)
-    }
-
-    fn clamp_day_to_month(&mut self) {
-        if let (Some(y), Some(m), Some(d)) = (self.year, self.month, self.day) {
-            let max_d = DateValue::days_in_month(y, m);
-            if d > max_d {
-                self.day = Some(max_d);
-            }
-        }
+        self.slots.max_day()
     }
 
     fn assembled(&self) -> Option<DateValue> {
-        DateValue::new(self.year?, self.month?, self.day?)
+        self.slots.assembled()
     }
 
     fn sync_slots_from(&mut self, d: DateValue) {
-        self.year = Some(d.year());
-        self.month = Some(d.month());
-        self.day = Some(d.day());
+        self.slots.sync_from(d);
     }
 
-    pub(crate) fn sync_after_edit(&mut self, spec: &DateSpec) -> Option<Option<DateValue>> {
+    pub(crate) fn sync_after_edit(&mut self, spec: &DateSpec) -> Change<DateValue> {
+        let previous = self.value;
         match self.assembled() {
             Some(d) => {
                 if !spec.constraints.is_disabled(d) {
                     self.out_of_range = false;
-                    let changed = self.value != Some(d);
                     self.value = Some(d);
                     if let Some(picker) = self.popover.picker_mut() {
                         picker.set_selected(Some(d));
                     }
-                    changed.then_some(Some(d))
+                    Change::between(previous, Some(d))
                 } else {
                     self.out_of_range = true;
-                    None
+                    Change::Unchanged
                 }
             }
             None => {
@@ -184,15 +156,15 @@ impl DateFieldState {
                     if let Some(picker) = self.popover.picker_mut() {
                         picker.set_selected(None);
                     }
-                    Some(None)
+                    Change::Cleared
                 } else {
-                    None
+                    Change::Unchanged
                 }
             }
         }
     }
 
-    pub(crate) fn commit(&mut self, spec: &DateSpec) -> (Option<Option<DateValue>>, Option<DateValue>) {
+    pub(crate) fn commit(&mut self, spec: &DateSpec) -> (Change<DateValue>, Option<DateValue>) {
         if let Some(seg) = self.phase.active_segment() {
             let _ = step(&mut self.phase, EditEvent::Settled(seg));
         }
@@ -202,20 +174,18 @@ impl DateFieldState {
                 if spec.constraints.is_disabled(clamped) {
                     self.sync_slots_from(clamped);
                     self.out_of_range = true;
-                    return (None, self.value);
+                    return (Change::Unchanged, self.value);
                 }
                 Some(clamped)
             }
             None if spec.allow_empty => None,
             None => self.value.map(|v| spec.constraints.clamp(v)),
         };
-        let changed = (self.value != next).then_some(next);
+        let changed = Change::between(self.value, next);
         if let Some(d) = next {
             self.sync_slots_from(d);
         } else if !spec.allow_empty {
-            self.year = None;
-            self.month = None;
-            self.day = None;
+            self.slots.clear();
         }
         self.value = next;
         self.out_of_range = false;
@@ -226,36 +196,11 @@ impl DateFieldState {
     }
 
     pub(crate) fn apply_segment_number(&mut self, seg: DateSegment, val: u32) {
-        match seg {
-            DateSegment::Year => {
-                self.year = Some(clamp_year(val as i32));
-                self.clamp_day_to_month();
-            }
-            DateSegment::Month => {
-                self.month = Some(val.clamp(1, 12) as u8);
-                self.clamp_day_to_month();
-            }
-            DateSegment::Day => {
-                let max_d = u32::from(self.max_day_for_current());
-                self.day = Some(val.clamp(1, max_d) as u8);
-            }
-        }
+        self.slots.apply_segment_number(seg, val);
     }
 
     pub(crate) fn clear_segment(&mut self, seg: DateSegment, allow_empty: bool) {
-        match seg {
-            DateSegment::Year => {
-                self.year = if allow_empty { None } else { Some(DEFAULT_STEP_YEAR) };
-                self.clamp_day_to_month();
-            }
-            DateSegment::Month => {
-                self.month = if allow_empty { None } else { Some(1) };
-                self.clamp_day_to_month();
-            }
-            DateSegment::Day => {
-                self.day = if allow_empty { None } else { Some(1) };
-            }
-        }
+        self.slots.clear_segment(seg, allow_empty);
     }
 
     pub(crate) fn apply_step_and_clamp(
@@ -263,56 +208,15 @@ impl DateFieldState {
         seg: DateSegment,
         delta: i32,
         spec: &DateSpec,
-    ) -> (Option<Option<DateValue>>, Option<DateValue>) {
+    ) -> (Change<DateValue>, Option<DateValue>) {
         let _ = step(&mut self.phase, EditEvent::Settled(seg));
-        let wrap = !spec.constraints.is_bounded();
-        match seg {
-            DateSegment::Year => {
-                let base = self
-                    .year
-                    .unwrap_or_else(|| spec.constraints.min.map_or(DEFAULT_STEP_YEAR, DateValue::year));
-                self.year = Some(step_segment(base, delta, MIN_YEAR, MAX_YEAR, 1, false));
-                self.clamp_day_to_month();
-            }
-            DateSegment::Month => {
-                let eff = match delta {
-                    10 => 3,
-                    -10 => -3,
-                    d => d,
-                };
-                let next = match self.month {
-                    Some(m) => step_segment(i32::from(m), eff, 1, 12, 1, wrap) as u8,
-                    None => {
-                        if eff >= 0 {
-                            spec.constraints.min.map_or(1, DateValue::month)
-                        } else {
-                            spec.constraints.max.map_or(12, DateValue::month)
-                        }
-                    }
-                };
-                self.month = Some(next);
-                self.clamp_day_to_month();
-            }
-            DateSegment::Day => {
-                let max_d = i32::from(self.max_day_for_current());
-                let eff = match delta {
-                    10 => 7,
-                    -10 => -7,
-                    d => d,
-                };
-                let next = match self.day {
-                    Some(d) => step_segment(i32::from(d), eff, 1, max_d, 1, wrap) as u8,
-                    None => {
-                        if eff >= 0 {
-                            spec.constraints.min.map_or(1, DateValue::day)
-                        } else {
-                            spec.constraints.max.map_or(max_d as u8, DateValue::day)
-                        }
-                    }
-                };
-                self.day = Some(next);
-            }
-        }
+        self.slots.step_segment(
+            seg,
+            delta,
+            spec.constraints.min,
+            spec.constraints.max,
+            !spec.constraints.is_bounded(),
+        );
         if spec.constraints.is_bounded() && let Some(d) = self.assembled() {
             let clamped = spec.constraints.clamp(d);
             self.sync_slots_from(clamped);
@@ -326,27 +230,9 @@ impl DateFieldState {
         seg: DateSegment,
         to_max: bool,
         spec: &DateSpec,
-    ) -> (Option<Option<DateValue>>, Option<DateValue>) {
+    ) -> (Change<DateValue>, Option<DateValue>) {
         let _ = step(&mut self.phase, EditEvent::Settled(seg));
-        match seg {
-            DateSegment::Year => {
-                let target = if to_max {
-                    spec.constraints.max.map_or(MAX_YEAR, DateValue::year)
-                } else {
-                    spec.constraints.min.map_or(MIN_YEAR, DateValue::year)
-                };
-                self.year = Some(target);
-                self.clamp_day_to_month();
-            }
-            DateSegment::Month => {
-                self.month = Some(if to_max { 12 } else { 1 });
-                self.clamp_day_to_month();
-            }
-            DateSegment::Day => {
-                let max_d = self.max_day_for_current();
-                self.day = Some(if to_max { max_d } else { 1 });
-            }
-        }
+        self.slots.limit_segment(seg, to_max, spec.constraints.min, spec.constraints.max);
         if spec.constraints.is_bounded() && let Some(d) = self.assembled() {
             let clamped = spec.constraints.clamp(d);
             self.sync_slots_from(clamped);
@@ -360,7 +246,7 @@ impl DateFieldState {
         seg: DateSegment,
         target: f64,
         spec: &DateSpec,
-    ) -> Option<(Option<Option<DateValue>>, Option<DateValue>)> {
+    ) -> Option<(Change<DateValue>, Option<DateValue>)> {
         if !target.is_finite() {
             return None;
         }
@@ -388,7 +274,7 @@ impl DateFieldState {
                         a11y_value: disp,
                     };
                 }
-                match self.year {
+                match self.slots.year {
                     Some(y) => {
                         let disp = format!("{y:04}");
                         FormattedSegment {
@@ -416,7 +302,7 @@ impl DateFieldState {
                         a11y_value: disp,
                     };
                 }
-                match self.month {
+                match self.slots.month {
                     Some(m) => {
                         let disp = format!("{m:02}");
                         FormattedSegment {
@@ -445,7 +331,7 @@ impl DateFieldState {
                         a11y_value: disp,
                     };
                 }
-                match self.day {
+                match self.slots.day {
                     Some(d) => {
                         let disp = format!("{d:02}");
                         FormattedSegment {

@@ -597,20 +597,24 @@ static DIGEST_SEEDS: std::sync::LazyLock<(
 });
 
 /// Two independent 128-bit-keyed SipHash-1-3 lanes fed in a single traversal of the input.
-struct PairHasher {
+///
+/// Shared with `rune-kit`'s Markdown memoising so a subtree digest hashes each input once in
+/// both crates.
+#[doc(hidden)]
+pub struct PairHasher {
     a: std::collections::hash_map::DefaultHasher,
     b: std::collections::hash_map::DefaultHasher,
 }
 
 impl PairHasher {
     #[inline]
-    fn new() -> Self {
+    pub fn new() -> Self {
         use std::hash::BuildHasher;
         let (sa, sb) = &*DIGEST_SEEDS;
         Self { a: sa.build_hasher(), b: sb.build_hasher() }
     }
     #[inline]
-    fn finish128(&self) -> (u64, u64) {
+    pub fn finish128(&self) -> (u64, u64) {
         (self.a.finish(), self.b.finish())
     }
 }

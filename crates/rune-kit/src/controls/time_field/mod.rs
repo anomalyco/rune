@@ -8,8 +8,14 @@
 //! AccessKit `Increment`/`Decrement`/`SetValue` actions.
 
 pub(crate) mod bind;
+mod date_slots;
+pub(crate) use self::date_slots::DateSlots;
 mod date_time;
 mod dt_state;
+mod field_look;
+pub(crate) use self::field_look::field_look_setters;
+pub(crate) use self::key_ops::{SegmentOps, handle_segment_key};
+mod key_ops;
 pub(crate) mod machine;
 mod picker;
 pub(crate) mod segment_ui;
@@ -20,10 +26,10 @@ mod wiring;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{Direction, El, Key, KeyEvent, TextStyle, Tx, el, row};
+use rune::{El, KeyEvent, TextStyle, Tx, el, row};
 
 use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, erase_lens, state, typed};
-use self::machine::{EditEffect, EditEvent, TimeSegment, TimeSpec, neighbor, step, time_segments};
+use self::machine::{Change, EditEvent, EditPhase, TimeSegment, TimeSpec, step, time_segments};
 use self::segment_ui::{SegmentProps, build_segment, field_colors_and_height, leading_icon, seg_key, separator};
 use crate::controls::text_input::field_shell;
 use crate::{Kit, State, glyphs};
@@ -191,61 +197,7 @@ impl TimeField {
         self
     }
 
-    /// Accessible name for the outer `group` (not drawn; wrap in [`crate::Field`] for a visible
-    /// label).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Accessible description for the outer `group` (not drawn).
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    /// Uses the large field height (`FieldMetrics::large_height`, 32 pt by default).
-    pub fn large(mut self) -> Self {
-        self.large = true;
-        self
-    }
-
-    /// Overrides the segment text style (defaults to `k.ty.ui_compact`).
-    pub fn text_style(mut self, style: TextStyle) -> Self {
-        self.style = Some(style);
-        self
-    }
-
-    /// Overrides the box height in points (clamped to at least the text style's line height).
-    pub fn height(mut self, points: f32) -> Self {
-        self.height = Some(points.max(1.0));
-        self
-    }
-
-    /// Width in points (default `Some(140.0)`); pass `None` to fill the parent.
-    pub fn width(mut self, width: Option<f32>) -> Self {
-        self.width = width;
-        self
-    }
-
-    /// Borderless appearance with no fill, shadow, hover tint, or focus outline.
-    pub fn plain(mut self) -> Self {
-        self.plain = true;
-        self
-    }
-
-    /// Marks the field invalid in addition to internal out-of-range validation.
-    pub fn invalid(mut self, invalid: bool) -> Self {
-        self.invalid = invalid;
-        self
-    }
-
-    /// Keeps focus and navigation while refusing digit typing, stepping, clearing, and assistive
-    /// `SetValue`.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
+    field_look_setters!(label, description, large, text_style, height, width, plain, invalid, read_only);
 
     crate::controls::state_setters!(
         visual_state;
@@ -461,12 +413,7 @@ impl TimeWiring {
                     let effects = step(&mut lens(s).phase, EditEvent::FieldBlurred);
                     if !read_only && !effects.is_empty() {
                         let (changed, committed) = lens(s).commit(&spec);
-                        if let Some(v) = changed && let Some(cb) = &on_change {
-                            cb(s, v, tx);
-                        }
-                        if let Some(cb) = &on_commit {
-                            cb(s, committed, tx);
-                        }
+                        notify_time(s, tx, changed, committed, &on_change, &on_commit);
                     }
                 }
                 if let Some(cb) = &on_focus_change {
@@ -503,7 +450,16 @@ impl TimeWiring {
                 if let Some(hook) = &on_key && hook(s, ev, tx) {
                     return true;
                 }
-                handle_time_key(s, ev, tx, seg, &lens, &on_change, &on_commit, &spec, &prefix, read_only)
+                let mut ops = TimeOps {
+                    s,
+                    lens: &lens,
+                    on_change: &on_change,
+                    on_commit: &on_commit,
+                    spec: &spec,
+                    prefix: &*prefix,
+                    read_only,
+                };
+                handle_segment_key(&mut ops, ev, tx, seg)
             }),
         );
 
@@ -518,12 +474,7 @@ impl TimeWiring {
                 e,
                 Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
                     let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, &spec);
-                    if let Some(v) = changed && let Some(cb) = &on_change {
-                        cb(s, v, tx);
-                    }
-                    if let Some(cb) = &on_commit {
-                        cb(s, committed, tx);
-                    }
+                    notify_time(s, tx, changed, committed, &on_change, &on_commit);
                 }),
             );
 
@@ -537,12 +488,7 @@ impl TimeWiring {
                 e,
                 Rc::new(move |s: &mut Erased, to_max: bool, tx: &mut Tx| {
                     let (changed, committed) = lens(s).apply_limit_and_clamp(seg, to_max, &spec);
-                    if let Some(v) = changed && let Some(cb) = &on_change {
-                        cb(s, v, tx);
-                    }
-                    if let Some(cb) = &on_commit {
-                        cb(s, committed, tx);
-                    }
+                    notify_time(s, tx, changed, committed, &on_change, &on_commit);
                 }),
             );
 
@@ -557,12 +503,7 @@ impl TimeWiring {
                     e,
                     Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
                         if let Some((changed, committed)) = lens(s).apply_a11y_set(seg, target, &spec) {
-                            if let Some(v) = changed && let Some(cb) = &on_change {
-                                cb(s, v, tx);
-                            }
-                            if let Some(cb) = &on_commit {
-                                cb(s, committed, tx);
-                            }
+                            notify_time(s, tx, changed, committed, &on_change, &on_commit);
                         }
                     }),
                 );
@@ -573,163 +514,141 @@ impl TimeWiring {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_time_key(
+fn notify_change_time(
     s: &mut Erased,
-    ev: &KeyEvent,
     tx: &mut Tx,
-    seg: TimeSegment,
-    lens: &LensFn<TimeFieldState>,
+    changed: Change<TimeValue>,
+    on_change: &Option<ValueFn<TimeValue>>,
+) {
+    match changed {
+        Change::Set(v) => {
+            if let Some(cb) = on_change {
+                cb(s, Some(v), tx);
+            }
+        }
+        Change::Cleared => {
+            if let Some(cb) = on_change {
+                cb(s, None, tx);
+            }
+        }
+        Change::Unchanged => {}
+    }
+}
+
+fn notify_time(
+    s: &mut Erased,
+    tx: &mut Tx,
+    changed: Change<TimeValue>,
+    committed: Option<TimeValue>,
     on_change: &Option<ValueFn<TimeValue>>,
     on_commit: &Option<ValueFn<TimeValue>>,
-    spec: &TimeSpec,
-    prefix: &str,
-    read_only: bool,
-) -> bool {
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-        return false;
+) {
+    notify_change_time(s, tx, changed, on_change);
+    if let Some(cb) = on_commit {
+        cb(s, committed, tx);
     }
-    let segs = time_segments(spec.cycle, spec.show_seconds);
-    let rtl = tx.key_direction() == Direction::Rtl;
-    match &ev.key {
-        Key::Left => {
-            let offset = if rtl { 1 } else { -1 };
-            if let Some(next) = neighbor(&segs, seg, offset) {
-                tx.focus(seg_key(prefix, next.key_suffix()), true);
-            }
-            true
+}
+
+struct TimeOps<'a> {
+    s: &'a mut Erased,
+    lens: &'a LensFn<TimeFieldState>,
+    on_change: &'a Option<ValueFn<TimeValue>>,
+    on_commit: &'a Option<ValueFn<TimeValue>>,
+    spec: &'a TimeSpec,
+    prefix: &'a str,
+    read_only: bool,
+}
+
+impl SegmentOps for TimeOps<'_> {
+    type Seg = TimeSegment;
+
+    fn segments(&self) -> Vec<TimeSegment> {
+        time_segments(self.spec.cycle, self.spec.show_seconds)
+    }
+
+    fn prefix(&self) -> &str {
+        self.prefix
+    }
+
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn phase(&mut self) -> &mut EditPhase<TimeSegment> {
+        &mut (self.lens)(self.s).phase
+    }
+
+    fn step_segment(&mut self, seg: TimeSegment, delta: i32, tx: &mut Tx) {
+        let (changed, committed) = (self.lens)(self.s).apply_step_and_clamp(seg, delta, self.spec);
+        notify_time(self.s, tx, changed, committed, self.on_change, self.on_commit);
+    }
+
+    fn limit_segment(&mut self, seg: TimeSegment, to_max: bool, tx: &mut Tx) {
+        let (changed, committed) = (self.lens)(self.s).apply_limit_and_clamp(seg, to_max, self.spec);
+        notify_time(self.s, tx, changed, committed, self.on_change, self.on_commit);
+    }
+
+    fn clear_segment(&mut self, seg: TimeSegment, tx: &mut Tx) {
+        let st = (self.lens)(self.s);
+        let _ = step(&mut st.phase, EditEvent::Settled(seg));
+        st.clear_segment(seg, self.spec.allow_empty, self.spec.cycle);
+        let changed = st.sync_after_edit(self.spec);
+        notify_change_time(self.s, tx, changed, self.on_change);
+    }
+
+    fn commit(&mut self, tx: &mut Tx) {
+        let (changed, committed) = (self.lens)(self.s).commit(self.spec);
+        notify_time(self.s, tx, changed, committed, self.on_change, self.on_commit);
+    }
+
+    fn is_separator(&self, _seg: TimeSegment, text: &str) -> bool {
+        text == ":"
+    }
+
+    fn digit_bounds(&mut self, seg: TimeSegment) -> Option<(u8, u32, u32, bool)> {
+        Some(match (seg, self.spec.cycle) {
+            (TimeSegment::Hour, HourCycle::H24) => (2, 0, 23, false),
+            (TimeSegment::Hour, HourCycle::H12) => (2, 1, 12, true),
+            (TimeSegment::Minute | TimeSegment::Second, _) => (2, 0, 59, false),
+            (TimeSegment::Period, _) => return None,
+        })
+    }
+
+    fn apply_digit(&mut self, seg: TimeSegment, value: u32, advance: bool, tx: &mut Tx) {
+        (self.lens)(self.s).apply_segment_number(seg, value, self.spec.cycle);
+        let changed = (self.lens)(self.s).sync_after_edit(self.spec);
+        notify_change_time(self.s, tx, changed, self.on_change);
+        if advance {
+            self.focus_neighbor(seg, 1, tx);
         }
-        Key::Right => {
-            let offset = if rtl { -1 } else { 1 };
-            if let Some(next) = neighbor(&segs, seg, offset) {
-                tx.focus(seg_key(prefix, next.key_suffix()), true);
-            }
-            true
+    }
+
+    fn period_text(&mut self, seg: TimeSegment, text: &str, tx: &mut Tx) -> bool {
+        if seg != TimeSegment::Period {
+            return false;
         }
-        Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
-            if read_only {
-                return true;
-            }
-            let delta = match ev.key {
-                Key::Up => 1,
-                Key::Down => -1,
-                Key::PageUp => 10,
-                Key::PageDown => -10,
-                _ => 0,
-            };
-            let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            if let Some(cb) = on_commit {
-                cb(s, committed, tx);
-            }
-            true
+        let next_pm = match text.chars().next() {
+            Some('a' | 'A') => Some(false),
+            Some('p' | 'P') => Some(true),
+            Some(' ') => Some(!(self.lens)(self.s).pm_raw().unwrap_or(false)),
+            _ => None,
+        };
+        let Some(pm) = next_pm else {
+            return false;
+        };
+        let st = (self.lens)(self.s);
+        let _ = step(&mut st.phase, EditEvent::Settled(seg));
+        st.set_period(pm);
+        if self.spec.is_bounded() && let Some(t) = st.assembled(self.spec) {
+            let clamped = self.spec.clamp(t);
+            st.hour = Some(clamped.hour());
+            st.minute = Some(clamped.minute());
+            st.second = Some(clamped.second());
+            st.pm = Some(clamped.is_pm());
         }
-        Key::Home | Key::End => {
-            if read_only {
-                return true;
-            }
-            let (changed, committed) = lens(s).apply_limit_and_clamp(seg, ev.key == Key::End, spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            if let Some(cb) = on_commit {
-                cb(s, committed, tx);
-            }
-            true
-        }
-        Key::Backspace | Key::Delete => {
-            if read_only {
-                return true;
-            }
-            let st = lens(s);
-            let _ = step(&mut st.phase, EditEvent::Settled(seg));
-            st.clear_segment(seg, spec.allow_empty, spec.cycle);
-            let changed = st.sync_after_edit(spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            true
-        }
-        Key::Enter => {
-            if read_only {
-                return false;
-            }
-            let (changed, committed) = lens(s).commit(spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            if let Some(cb) = on_commit {
-                cb(s, committed, tx);
-            }
-            true
-        }
-        Key::Text(txt) => {
-            if txt == ":" {
-                if let Some(next) = neighbor(&segs, seg, 1) {
-                    tx.focus(seg_key(prefix, next.key_suffix()), true);
-                }
-                return true;
-            }
-            if read_only {
-                return false;
-            }
-            if seg == TimeSegment::Period {
-                let ch = txt.chars().next();
-                let next_pm = match ch {
-                    Some('a' | 'A') => Some(false),
-                    Some('p' | 'P') => Some(true),
-                    Some(' ') => Some(!lens(s).pm.unwrap_or(false)),
-                    _ => None,
-                };
-                if let Some(pm) = next_pm {
-                    let st = lens(s);
-                    let _ = step(&mut st.phase, EditEvent::Settled(seg));
-                    st.set_period(pm);
-                    if spec.is_bounded() && let Some(t) = st.assembled(spec) {
-                        let clamped = spec.clamp(t);
-                        st.hour = Some(clamped.hour());
-                        st.minute = Some(clamped.minute());
-                        st.second = Some(clamped.second());
-                        st.pm = Some(clamped.is_pm());
-                    }
-                    let changed = st.sync_after_edit(spec);
-                    if let Some(v) = changed && let Some(cb) = on_change {
-                        cb(s, v, tx);
-                    }
-                    return true;
-                }
-                return false;
-            }
-            let Some(digit) = txt.chars().next().filter(|c| txt.len() == 1 && c.is_ascii_digit()).and_then(|c| c.to_digit(10)) else {
-                return false;
-            };
-            let (min, max, zero_to_max) = match (seg, spec.cycle) {
-                (TimeSegment::Hour, HourCycle::H24) => (0, 23, false),
-                (TimeSegment::Hour, HourCycle::H12) => (1, 12, true),
-                (TimeSegment::Minute | TimeSegment::Second, _) => (0, 59, false),
-                (TimeSegment::Period, _) => unreachable!(),
-            };
-            let effects = step(
-                &mut lens(s).phase,
-                EditEvent::Digit { segment: seg, digit, max_digits: 2, min, max, zero_to_max },
-            );
-            for eff in effects {
-                if let EditEffect::ApplyDigit { segment, value, advance } = eff {
-                    lens(s).apply_segment_number(segment, value, spec.cycle);
-                    let changed = lens(s).sync_after_edit(spec);
-                    if let Some(v) = changed && let Some(cb) = on_change {
-                        cb(s, v, tx);
-                    }
-                    if advance && let Some(next) = neighbor(&segs, segment, 1) {
-                        tx.focus(seg_key(prefix, next.key_suffix()), true);
-                    }
-                }
-            }
-            true
-        }
-        _ => false,
+        let changed = st.sync_after_edit(self.spec);
+        notify_change_time(self.s, tx, changed, self.on_change);
+        true
     }
 }
 

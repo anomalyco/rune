@@ -35,7 +35,7 @@ enum PlainFrame<'a> {
     },
 }
 
-impl Renderer {
+impl Renderer<'_> {
     /// `inner`, drawn with its first list item at `tasks[first_task]`, inside `flow`'s lists.
     /// Keyed by `quote_block`'s own address and `first_task` (with `task_delta` stored, and empty
     /// quotes never cached) so empty slices never collide and `task` never rewinds.

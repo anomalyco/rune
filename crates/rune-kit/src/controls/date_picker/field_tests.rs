@@ -162,6 +162,27 @@ fn stepping_clamps_leap_days_and_supports_mdy_dmy_and_a11y() {
 }
 
 #[test]
+fn page_and_limit_keys_go_through_the_shared_segment_ops() {
+    let mut rt = mount(Harness::with(DateValue::new(2026, 4, 15)));
+
+    // PageDown on the year steps a decade; Home and End jump to the civil bounds.
+    click(&mut rt, "due-year");
+    send_key(&mut rt, Key::PageDown);
+    assert_eq!(rt.state.date.value(), DateValue::new(2016, 4, 15));
+    send_key(&mut rt, Key::Home);
+    assert_eq!(rt.state.date.value(), DateValue::new(1, 4, 15));
+    send_key(&mut rt, Key::End);
+    assert_eq!(rt.state.date.value(), DateValue::new(9999, 4, 15));
+
+    // PageUp on the day moves a week, and Home lands on the first of the month.
+    click(&mut rt, "due-day");
+    send_key(&mut rt, Key::Home);
+    assert_eq!(rt.state.date.value(), DateValue::new(9999, 4, 1));
+    send_key(&mut rt, Key::PageUp);
+    assert_eq!(rt.state.date.value(), DateValue::new(9999, 4, 8));
+}
+
+#[test]
 fn calendar_popover_opens_navigates_selects_and_closes_on_escape() {
     let mut rt = mount(Harness::with(DateValue::new(2026, 4, 15)));
 

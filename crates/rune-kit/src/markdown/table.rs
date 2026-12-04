@@ -340,7 +340,7 @@ impl MarkdownStyle {
     }
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn head_font(&self) -> TextStyle {
         self.cell_font(TextStyle { weight: self.s.table_head_weight.unwrap_or(self.s.strong_weight), ..self.s.table_font.unwrap_or(self.s.body) })
     }
@@ -360,6 +360,24 @@ impl Renderer {
 
     fn cell_font(&self, f: TextStyle) -> TextStyle {
         if self.s.table_tabular { TextStyle { features: with_tnum(f.features), ..f } } else { f }
+    }
+
+    /// Builds one table row (header or body) through the settled-row digest, so a build that
+    /// resolves no digest styles and builds directly and one that does reuses the cached element.
+    fn memoized_table_row(
+        &self,
+        settled: bool,
+        digest: impl FnOnce() -> Option<(u64, u64)>,
+        style: impl FnOnce(El) -> El,
+        build: impl FnOnce() -> El,
+    ) -> El {
+        match settled.then(digest).flatten() {
+            Some(digest) => rune::memo::cached(digest, || {
+                super::memo::note_block_build();
+                style(build())
+            }),
+            None => style(build()),
+        }
     }
 
     pub(super) fn table(&self, t: &Table, pre: Option<&super::memo::PreTable>, head_maps: &[SpanMap], row_maps: &[Vec<SpanMap>], top_level: bool) -> El {
@@ -460,13 +478,12 @@ impl Renderer {
             let live_cols = self.streaming && t.open;
             let head_extra = hash_of((1u8, round, r.to_bits(), live_cols));
             let style_head = |h: El| if round { h.clip_corners([r, r, 0.0, 0.0]) } else { h.clip_soft(0.0) };
-            let head = match self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra) {
-                Some(digest) => rune::memo::cached(digest, || {
-                    super::memo::note_block_build();
-                    style_head(build_head())
-                }),
-                None => style_head(build_head()),
-            };
+            let head = self.memoized_table_row(
+                true,
+                || self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra),
+                style_head,
+                build_head,
+            );
             frame = frame.child(head);
             if !t.rows.is_empty() {
                 let mut rows = col().key("tbc").w_full().clip_rounded(body.radius);
@@ -480,13 +497,12 @@ impl Renderer {
                     let rkey = format!("r{i}");
                     let extra = hash_of((2u8, bordered, live_cols));
                     let style_row = |row: El| if bordered { row.border_sides([0.0, 0.0, 0.5, 0.0], s.table_rule).border_layout() } else { row };
-                    let row = match settled.then(|| self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra)).flatten() {
-                        Some(digest) => rune::memo::cached(digest, || {
-                            super::memo::note_block_build();
-                            style_row(row_at(i, cells))
-                        }),
-                        None => style_row(row_at(i, cells)),
-                    };
+                    let row = self.memoized_table_row(
+                        settled,
+                        || self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra),
+                        style_row,
+                        || row_at(i, cells),
+                    );
                     rows = rows.child(row);
                 }
                 let rows = if self.streaming { rows.growth_card(inset, 0.0) } else { rows };
@@ -511,13 +527,12 @@ impl Renderer {
                 let h = h.fill(s.table_head_fill);
                 if ring.is_some() { h.clip_corners([r, r, b, b]) } else { h }
             };
-            let head = match self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra) {
-                Some(digest) => rune::memo::cached(digest, || {
-                    super::memo::note_block_build();
-                    style_head(build_head())
-                }),
-                None => style_head(build_head()),
-            };
+            let head = self.memoized_table_row(
+                true,
+                || self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra),
+                style_head,
+                build_head,
+            );
             frame = frame.child(head);
             for (i, cells) in t.rows.iter().enumerate() {
                 let sep = rule(format!("s{i}"));
@@ -529,13 +544,12 @@ impl Renderer {
                 let round_bottom = ring.is_some() && s.table_row_hover.is_some() && i + 1 == t.rows.len();
                 let extra = if round_bottom { hash_of((4u8, true, r.to_bits(), live_cols)) } else { hash_of((4u8, false, live_cols)) };
                 let style_row = |row: El| if round_bottom { row.clip_corners([0.0, 0.0, r, r]) } else { row };
-                let row = match settled.then(|| self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra)).flatten() {
-                    Some(digest) => rune::memo::cached(digest, || {
-                        super::memo::note_block_build();
-                        style_row(row_at(i, cells))
-                    }),
-                    None => style_row(row_at(i, cells)),
-                };
+                let row = self.memoized_table_row(
+                    settled,
+                    || self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra),
+                    style_row,
+                    || row_at(i, cells),
+                );
                 frame = frame.child(sep).child(row);
             }
             if ring.is_none() {

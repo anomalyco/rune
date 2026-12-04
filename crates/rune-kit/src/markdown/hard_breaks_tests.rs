@@ -135,23 +135,8 @@ fn soft_breaks_in_every_inline_context_match_hard_breaks_and_default_stays_commo
             blk,
             |b: &Block, _: &mut Cx<Block>| {
                 let style = MarkdownStyle::neutral(true);
-                let r = Renderer {
-                    s: style, highlights: Vec::new(), reveal: -1.0, streaming: false,
-                    on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true,
-                    link_look: None, link_help: None, link_ring: None, code_link: None,
-                    on_task: None, tasks_read_only: false, selectable: false, scroll_wide: false,
-                    wrap_anywhere: false, hard_breaks: true, tentative: None,
-                    highlighter: Highlighter::builtin(), sources: Rc::from([]),
-                    next_source: Cell::new(0), next_diff: Cell::new(0),
-                    tasks: Rc::from([]), next_task: Cell::new(0),
-                    current_block_key: RefCell::new("b0".into()),
-                    #[cfg(feature = "mermaid")]
-                    diagram_frame: None,
-                    #[cfg(feature = "mermaid")]
-                    diagram_frame_key: None,
-                    code_frame: None, diff_frame: None, quote_frame: None, link_favicon: None,
-                    emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: RefCell::new(None), flow: Cell::default(), justify: false, reveal_lines: None,
-                };
+                let cfg = Markdown::new("").hard_breaks(true);
+                let r = test_renderer(&cfg, &style, Rc::from([]), Rc::from([]));
                 let blocks = std::slice::from_ref(b);
                 let dirs = bidi::Dirs::new(blocks);
                 col().w(400.0).child(r.blocks_with_dirs(blocks, None, &[BlockMap::None], &[], true, &dirs).key("md"))

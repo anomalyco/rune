@@ -9,6 +9,7 @@
 use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, text};
 
 use super::overlay::{Modal, Placement, content_key, dismissal, dismissal_tx, push_anchored_modal, scrim_key, trigger_key};
+use super::popover::PopupSurface;
 use super::popover::fit_scroll_bar;
 use crate::{Kit, State, over};
 
@@ -63,8 +64,7 @@ pub struct Select {
     appearance: SelectAppearance,
     highlighted: Option<String>,
     placement: Placement,
-    backdrop_blur: Option<f32>,
-    surface_fill: Option<Color>,
+    surface: PopupSurface,
     choose: Option<Choose>,
     step_key: Option<StepClosed>,
     modal_wheel_outside: bool,
@@ -91,8 +91,7 @@ impl Select {
             appearance: SelectAppearance::Inline,
             highlighted: None,
             placement: Placement::BottomEnd,
-            backdrop_blur: None,
-            surface_fill: None,
+            surface: PopupSurface::default(),
             choose: None,
             step_key: None,
             modal_wheel_outside: false,
@@ -209,13 +208,13 @@ impl Select {
     /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `popup_backdrop`. `0.0` turns blur off;
     /// negative or non-finite values clamp to `0.0`.
     pub fn backdrop_blur(mut self, sigma: f32) -> Self {
-        self.backdrop_blur = Some(crate::tokens::metrics::non_neg(sigma));
+        self.surface = self.surface.backdrop_blur(sigma);
         self
     }
     /// Replaces the open listbox's surface fill colour (for example a translucent tint over
     /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop`.
     pub fn surface_fill(mut self, fill: Color) -> Self {
-        self.surface_fill = Some(fill);
+        self.surface = self.surface.surface_fill(fill);
         self
     }
     crate::controls::state_setters!();
@@ -392,8 +391,8 @@ impl Select {
         let surface = k.apply_popup_surface(
             listbox.radius(k.radius_md()),
             c.layer_01,
-            self.backdrop_blur,
-            self.surface_fill,
+            self.surface.backdrop_blur,
+            self.surface.surface_fill,
         );
         let content = k.elevate(
             surface.child(fit_scroll_bar(k, &self.key, list)),

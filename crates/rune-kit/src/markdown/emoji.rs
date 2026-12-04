@@ -70,7 +70,7 @@ pub(super) fn shortcodes(inl: &Inline) -> Vec<(Range<usize>, &str)> {
     out
 }
 
-impl Renderer {
+impl Renderer<'_> {
     /// The shortcodes in `inl` the app has a picture for, left to right, none sharing a colon.
     fn emoji_hits(&self, inl: &Inline) -> Vec<(Range<usize>, Pixels)> {
         let Some(f) = &self.emoji else { return Vec::new() };
