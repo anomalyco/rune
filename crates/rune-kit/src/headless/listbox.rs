@@ -13,11 +13,28 @@ use crate::{Placement, nonblank};
 
 type AnyState = dyn Any + 'static;
 type ActiveCb = Rc<dyn Fn(&mut AnyState, usize, &mut Tx)>;
+type ActiveIdCb = Rc<dyn Fn(&mut AnyState, &str, &mut Tx)>;
 type ChooseCb = Rc<dyn Fn(&mut AnyState, usize, &str, &mut Tx)>;
 type EscapeCb = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
 type BindKey = Box<dyn FnOnce(El, Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>) -> El>;
 type BindPress = Rc<dyn Fn(El, Rc<dyn Fn(&mut AnyState, &mut Tx)>) -> El>;
 type RenderItem = Box<dyn Fn(ListboxItemState<'_>) -> El>;
+
+enum ActiveTarget {
+    Index(usize),
+    Id(String),
+}
+
+struct NavItem {
+    id: String,
+    key: String,
+    label: String,
+    disabled: bool,
+}
+
+fn item_key(list_key: &str, item_id: &str) -> String {
+    format!("{list_key}-item-{item_id}")
+}
 
 /// State passed to a [`Listbox::render_item`] or [`Menu::render_item`] render callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +68,9 @@ pub type MenuItem = ListboxItem;
 
 impl ListboxItem {
     /// Creates an item with a stable `id` and accessible `label`.
+    ///
+    /// `id` must be unique among items in the same [`Listbox`] or [`Menu`]: each option element is
+    /// keyed `{key}-item-{id}` (duplicate ids are renamed by Rune's duplicate-key diagnostics).
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -109,11 +129,12 @@ pub struct Listbox {
     multiselectable: bool,
     wrap: bool,
     space_activates: bool,
-    active: Option<usize>,
+    active: Option<ActiveTarget>,
     items: Vec<ListboxItem>,
     container: Option<El>,
     render_item: Option<RenderItem>,
     on_active: Option<ActiveCb>,
+    on_active_id: Option<ActiveIdCb>,
     on_choose: Option<ChooseCb>,
     on_escape: Option<EscapeCb>,
     bind_key: Option<BindKey>,
@@ -122,6 +143,9 @@ pub struct Listbox {
 
 impl Listbox {
     /// Creates a vertical headless listbox keyed `key`.
+    ///
+    /// Each option element is keyed `{key}-item-{id}` using its [`ListboxItem`] `id`, which must
+    /// be unique within the listbox.
     pub fn new(key: impl Into<String>) -> Self {
         Self {
             key: key.into(),
@@ -137,6 +161,7 @@ impl Listbox {
             container: None,
             render_item: None,
             on_active: None,
+            on_active_id: None,
             on_choose: None,
             on_escape: None,
             bind_key: None,
@@ -183,7 +208,13 @@ impl Listbox {
 
     /// Sets the currently active (highlighted / focused) item index.
     pub fn active(mut self, index: Option<usize>) -> Self {
-        self.active = index;
+        self.active = index.map(ActiveTarget::Index);
+        self
+    }
+
+    /// Sets the currently active (highlighted / focused) item by its [`ListboxItem`] `id`.
+    pub fn active_id(mut self, id: Option<&str>) -> Self {
+        self.active = id.map(|s| ActiveTarget::Id(s.to_owned()));
         self
     }
 
@@ -223,6 +254,22 @@ impl Listbox {
         self.on_active = Some(Rc::new(move |s: &mut AnyState, i: usize, tx: &mut Tx| {
             if let Some(s) = s.downcast_mut::<S>() {
                 f(s, i, tx);
+            }
+        }));
+        self
+    }
+
+    /// Called with the item's `id` when keyboard roving navigation moves the active item.
+    pub fn on_active_id<S: 'static>(self, f: impl Fn(&mut S, &str) + 'static) -> Self {
+        self.on_active_id_tx(move |s: &mut S, id, _: &mut Tx| f(s, id))
+    }
+
+    /// [`Self::on_active_id`] with [`Tx`].
+    pub fn on_active_id_tx<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
+        self.ensure_state_binders::<S>();
+        self.on_active_id = Some(Rc::new(move |s: &mut AnyState, id: &str, tx: &mut Tx| {
+            if let Some(s) = s.downcast_mut::<S>() {
+                f(s, id, tx);
             }
         }));
         self
@@ -271,9 +318,13 @@ impl Listbox {
     /// Builds the headless listbox or menu element.
     pub fn build(self) -> El {
         let count = self.items.len();
-        let active_idx = self
-            .active
-            .filter(|&i| i < count && !self.items[i].disabled)
+        let controlled_active = match self.active {
+            Some(ActiveTarget::Index(i)) => Some(i),
+            Some(ActiveTarget::Id(ref id)) => self.items.iter().position(|it| it.id == *id),
+            None => None,
+        }
+        .filter(|&i| i < count && !self.items[i].disabled);
+        let active_idx = controlled_active
             .or_else(|| self.items.iter().position(|it| it.selected && !it.disabled))
             .or_else(|| self.items.iter().position(|it| !it.disabled));
 
@@ -293,34 +344,36 @@ impl Listbox {
             root = root.label(label);
         }
         if let Some(idx) = active_idx {
-            root = root.active_descendant(format!("{}-item-{idx}", self.key));
+            root = root.active_descendant(item_key(&self.key, &self.items[idx].id));
         }
 
-        let nav_meta: Rc<[(String, String, bool)]> = self
+        let nav_meta: Rc<[NavItem]> = self
             .items
             .iter()
-            .map(|it| (it.id.clone(), it.label.clone(), it.disabled))
+            .map(|it| NavItem {
+                id: it.id.clone(),
+                key: item_key(&self.key, &it.id),
+                label: it.label.clone(),
+                disabled: it.disabled,
+            })
             .collect();
 
         if let Some(bind_key) = self.bind_key {
-            let key_prefix = self.key.clone();
             let axis = match self.orientation {
                 Orientation::Horizontal => RovingAxis::Horizontal,
                 Orientation::Vertical => RovingAxis::Vertical,
             };
             let wrap = self.wrap;
             let space_activates = self.space_activates;
-            let controlled_active = self.active;
             let on_active = self.on_active.clone();
+            let on_active_id = self.on_active_id.clone();
             let on_choose = self.on_choose.clone();
             let on_escape = self.on_escape.clone();
 
             let handler = Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| -> bool {
                 let current = controlled_active.or_else(|| {
-                    let prefix = format!("{key_prefix}-item-");
                     tx.focused()
-                        .and_then(|k| k.strip_prefix(&prefix))
-                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|focused| nav_meta.iter().position(|it| it.key == focused))
                 });
                 let mut roving = RovingFocus::new()
                     .axis(axis)
@@ -332,21 +385,24 @@ impl Listbox {
                     tx.key_direction(),
                     tx.clock(),
                     nav_meta.len(),
-                    |i| nav_meta[i].1.as_str(),
-                    |i| nav_meta[i].2,
+                    |i| nav_meta[i].label.as_str(),
+                    |i| nav_meta[i].disabled,
                 ) {
                     RovingOutcome::Moved(idx) => {
-                        let item_key = format!("{key_prefix}-item-{idx}");
-                        tx.focus(item_key.clone(), true);
-                        tx.scroll_into_view(item_key);
+                        let key = nav_meta[idx].key.clone();
+                        tx.focus(key.clone(), true);
+                        tx.scroll_into_view(key);
                         if let Some(cb) = &on_active {
                             cb(s, idx, tx);
+                        }
+                        if let Some(cb) = &on_active_id {
+                            cb(s, &nav_meta[idx].id, tx);
                         }
                         true
                     }
                     RovingOutcome::Activate(idx) => {
                         if let Some(cb) = &on_choose {
-                            cb(s, idx, &nav_meta[idx].0, tx);
+                            cb(s, idx, &nav_meta[idx].id, tx);
                             true
                         } else {
                             false
@@ -383,7 +439,7 @@ impl Listbox {
             };
 
             let mut row_el = visual
-                .key(format!("{}-item-{i}", self.key))
+                .key(item_key(&self.key, &item.id))
                 .role(self.item_role)
                 .label(item.label)
                 .position_in_set(i + 1, count)
@@ -427,6 +483,9 @@ pub struct Menu {
 
 impl Menu {
     /// Creates a headless menu keyed `key`.
+    ///
+    /// Inline menus key options as `{key}-menu-item-{id}` and anchored menus as
+    /// `{key}-content-item-{id}`; item ids must be unique within the menu.
     pub fn new(key: impl Into<String>) -> Self {
         let key = key.into();
         Self {
@@ -454,6 +513,12 @@ impl Menu {
     /// Sets the active menu item index.
     pub fn active(mut self, index: Option<usize>) -> Self {
         self.listbox = self.listbox.active(index);
+        self
+    }
+
+    /// Sets the active menu item by its [`MenuItem`] `id`.
+    pub fn active_id(mut self, id: Option<&str>) -> Self {
+        self.listbox = self.listbox.active_id(id);
         self
     }
 
@@ -508,6 +573,24 @@ impl Menu {
     /// Called when keyboard roving moves the active menu item.
     pub fn on_active<S: 'static>(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self {
         self.listbox = self.listbox.on_active(f);
+        self
+    }
+
+    /// [`Self::on_active`] with [`Tx`].
+    pub fn on_active_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
+        self.listbox = self.listbox.on_active_tx(f);
+        self
+    }
+
+    /// Called with the item's `id` when keyboard roving moves the active menu item.
+    pub fn on_active_id<S: 'static>(mut self, f: impl Fn(&mut S, &str) + 'static) -> Self {
+        self.listbox = self.listbox.on_active_id(f);
+        self
+    }
+
+    /// [`Self::on_active_id`] with [`Tx`].
+    pub fn on_active_id_tx<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
+        self.listbox = self.listbox.on_active_id_tx(f);
         self
     }
 

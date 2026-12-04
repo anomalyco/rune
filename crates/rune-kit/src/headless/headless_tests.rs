@@ -48,6 +48,10 @@ fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
         .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
 }
 
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
 #[test]
 fn roving_focus_arrows_home_end_page_wrap_clamp_and_disabled_skip() {
     let labels = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
@@ -370,11 +374,11 @@ fn headless_listbox_keyboard_roving_disabled_skip_typeahead_and_aria() {
     assert_eq!(list["role"], "list-box");
     assert_eq!(list["orientation"], "vertical");
     assert!(has_state(list, "multiselectable"));
-    assert_eq!(list["activeDescendant"], "fruits-item-0");
-    assert_eq!(find_a11y(&tree, "fruits-item-0").unwrap()["role"], "list-box-option");
-    assert!(has_state(find_a11y(&tree, "fruits-item-1").unwrap(), "disabled"));
+    assert_eq!(list["activeDescendant"], "fruits-item-apple");
+    assert_eq!(find_a11y(&tree, "fruits-item-apple").unwrap()["role"], "list-box-option");
+    assert!(has_state(find_a11y(&tree, "fruits-item-apricot").unwrap(), "disabled"));
 
-    rt.update(|_, tx| tx.focus("fruits-item-0", true));
+    rt.update(|_, tx| tx.focus("fruits-item-apple", true));
     rt.frame(0.0);
 
     // ArrowDown from 0 skips disabled 1 -> 2 ("Banana").
@@ -578,10 +582,10 @@ fn headless_menu_anchored_and_vertical_tabs_parts() {
 
     let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "act-content").unwrap()["role"], "menu");
-    assert_eq!(find_a11y(&tree, "act-content-item-0").unwrap()["role"], "menu-item");
+    assert_eq!(find_a11y(&tree, "act-content-item-edit").unwrap()["role"], "menu-item");
 
     // Focus first item, Down skips disabled "delete" -> "share", Enter chooses & closes.
-    rt.update(|_, tx| tx.focus("act-content-item-0", true));
+    rt.update(|_, tx| tx.focus("act-content-item-edit", true));
     rt.frame(0.0);
     press_key(&mut rt, Key::Down);
     press_key(&mut rt, Key::Enter);
@@ -619,4 +623,257 @@ fn public_reusable_utilities_work_together_for_custom_controls() {
     assert_eq!(grip.press(42usize, Some([0.0, 0.0])), None);
     assert!(grip.is_held());
     assert_eq!(grip.release(), Some(42));
+}
+
+#[test]
+fn headless_listbox_id_keys_active_id_and_callbacks_survive_filter_and_reorder() {
+    struct App {
+        items: Vec<(&'static str, &'static str, bool)>,
+        active_id: Option<String>,
+        active_indices: Vec<usize>,
+        active_ids: Vec<String>,
+        hover_events: Vec<(String, bool)>,
+        use_active_id: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut lb = Listbox::new("files")
+            .label("Files")
+            .items(s.items.iter().map(|&(id, label, disabled)| ListboxItem::new(id, label).disabled(disabled)))
+            .render_item(|st| {
+                let id = st.id.to_owned();
+                row()
+                    .size(160.0, 24.0)
+                    .motion(rune::Spring::new(0.4, 0.0))
+                    .fill(if st.active { Color { r: 0.2, g: 0.4, b: 0.8, a: 1.0 } } else { Color::TRANSPARENT })
+                    .on_hover_change(move |s: &mut App, entered, _| s.hover_events.push((id.clone(), entered)))
+                    .child(text(st.label))
+            })
+            .on_active(|s: &mut App, idx| s.active_indices.push(idx))
+            .on_active_id(|s: &mut App, id| {
+                s.active_ids.push(id.to_owned());
+                if s.use_active_id {
+                    s.active_id = Some(id.to_owned());
+                }
+            });
+        if s.use_active_id {
+            lb = lb.active_id(s.active_id.as_deref());
+        }
+        col().padding(12.0).child(lb.build())
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            items: vec![
+                ("alpha", "Alpha", false),
+                ("locked", "Locked", true),
+                ("beta", "Beta", false),
+                ("gamma", "Gamma", false),
+            ],
+            active_id: Some("beta".into()),
+            active_indices: Vec::new(),
+            active_ids: Vec::new(),
+            hover_events: Vec::new(),
+            use_active_id: true,
+        },
+        view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Keys and activeDescendant use item ids, not indices.
+    let tree = rt.accessibility_json();
+    let list = find_a11y(&tree, "files").unwrap();
+    assert_eq!(list["activeDescendant"], "files-item-beta");
+    assert!(find_a11y(&tree, "files-item-alpha").is_some());
+    assert!(find_a11y(&tree, "files-item-0").is_none());
+
+    // Hover "alpha" at row 0 and focus "beta" at row 2.
+    let alpha_rect = find_el(&rt, "files-item-alpha").rect;
+    rt.pointer_move(alpha_rect[0] + 10.0, alpha_rect[1] + 10.0);
+    rt.update(|_, tx| tx.focus("files-item-beta", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("files-item-beta"));
+    assert_eq!(rt.state.hover_events, vec![("alpha".into(), true)]);
+
+    // Filter out "alpha" and "locked" so "beta" moves from index 2 into index 0 under the
+    // stationary pointer: focus stays on "beta", and "alpha" leaves hover cleanly instead of
+    // hover state sticking to row index 0 onto "beta".
+    rt.state.hover_events.clear();
+    rt.update(|s, _| {
+        s.items = vec![("beta", "Beta", false), ("gamma", "Gamma", false)];
+    });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("files-item-beta"));
+    assert_eq!(
+        rt.state.hover_events,
+        vec![("alpha".into(), false)],
+        "filtering out hovered alpha must clear its hover rather than leaving hover stuck on row 0"
+    );
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "files").unwrap()["activeDescendant"], "files-item-beta");
+    assert!(find_a11y(&tree, "files-item-alpha").is_none());
+
+    // Down from "beta" (now index 0) moves to "gamma" (index 1) and fires both callbacks.
+    // Because rows use a 0.4s fill spring, "gamma" is genuinely mid-transition after one frame.
+    press_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.active_id.as_deref(), Some("gamma"));
+    assert_eq!(rt.state.active_indices, vec![1]);
+    assert_eq!(rt.state.active_ids, vec!["gamma"]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("files-item-gamma"));
+    let mid_gamma_a = find_el(&rt, "files-item-gamma").fill.a;
+    assert!(
+        mid_gamma_a > 0.01 && mid_gamma_a < 0.99,
+        "sanity check: active fill must animate over the spring, got alpha={mid_gamma_a}"
+    );
+    settle(&mut rt);
+    assert!(find_el(&rt, "files-item-gamma").fill.a > 0.99);
+    assert!(find_el(&rt, "files-item-beta").fill.a < 0.01);
+
+    // Reorder so "gamma" moves from index 1 to index 0; advance one animation frame (without
+    // settling). With id keys, "gamma" stays at full active alpha (no fade-in) and "beta" stays
+    // transparent (no fade-out from gamma's fill).
+    rt.update(|s, _| {
+        s.items = vec![("gamma", "Gamma", false), ("beta", "Beta", false)];
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("files-item-gamma"));
+    assert_eq!(find_a11y(&rt.accessibility_json(), "files").unwrap()["activeDescendant"], "files-item-gamma");
+    assert!(
+        find_el(&rt, "files-item-beta").fill.a < 0.01,
+        "inactive item should keep its transparent fill across reorder, got alpha={}",
+        find_el(&rt, "files-item-beta").fill.a
+    );
+    assert!(
+        find_el(&rt, "files-item-gamma").fill.a > 0.99,
+        "active item should keep its active fill across reorder, got alpha={}",
+        find_el(&rt, "files-item-gamma").fill.a
+    );
+    settle(&mut rt);
+
+    // Missing or disabled active_id falls back to the first enabled item.
+    rt.update(|s, _| {
+        s.items = vec![("locked", "Locked", true), ("beta", "Beta", false), ("gamma", "Gamma", false)];
+        s.active_id = Some("missing".into());
+    });
+    settle(&mut rt);
+    assert_eq!(find_a11y(&rt.accessibility_json(), "files").unwrap()["activeDescendant"], "files-item-beta");
+
+    rt.update(|s, _| s.active_id = Some("locked".into()));
+    settle(&mut rt);
+    assert_eq!(find_a11y(&rt.accessibility_json(), "files").unwrap()["activeDescendant"], "files-item-beta");
+
+    // Uncontrolled mode resolves the currently focused item by id after reordering.
+    rt.update(|s, tx| {
+        s.use_active_id = false;
+        s.active_ids.clear();
+        s.items = vec![("beta", "Beta", false), ("gamma", "Gamma", false)];
+        tx.focus("files-item-beta", true);
+    });
+    settle(&mut rt);
+    press_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.active_ids, vec!["gamma"]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("files-item-gamma"));
+}
+
+#[test]
+fn headless_menu_id_keys_and_active_id_inline_and_anchored() {
+    #[derive(Default)]
+    struct App {
+        inline_active: Option<String>,
+        anchored_active: Option<String>,
+        inline_tx_indices: Vec<usize>,
+        anchored_tx_ids: Vec<String>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let inline = Menu::new("inline")
+            .label("Inline menu")
+            .active_id(s.inline_active.as_deref())
+            .item(MenuItem::new("cut", "Cut"))
+            .item(MenuItem::new("copy", "Copy"))
+            .item(MenuItem::new("paste", "Paste"))
+            .render_item(|st| row().size(120.0, 24.0).child(text(st.label)))
+            .on_active_tx(|s: &mut App, idx, _| s.inline_tx_indices.push(idx))
+            .on_active_id(|s: &mut App, id| s.inline_active = Some(id.to_owned()))
+            .build();
+
+        let trigger = Button::new(el().key("m-trig").size(80.0, 24.0).child(text("More"))).build();
+        let anchored = Menu::new("drop")
+            .label("Dropdown")
+            .trigger(trigger)
+            .open(true)
+            .active_id(s.anchored_active.as_deref())
+            .item(MenuItem::new("rename", "Rename"))
+            .item(MenuItem::new("archive", "Archive").disabled(true))
+            .item(MenuItem::new("remove", "Remove"))
+            .render_item(|st| row().size(120.0, 24.0).child(text(st.label)))
+            .on_active_id_tx(|s: &mut App, id, _| {
+                s.anchored_active = Some(id.to_owned());
+                s.anchored_tx_ids.push(id.to_owned());
+            })
+            .build_anchored(&mut layer);
+
+        root(col().padding(12.0).gap(8.0).child(inline).child(anchored), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            inline_active: Some("copy".into()),
+            anchored_active: Some("rename".into()),
+            ..Default::default()
+        },
+        view,
+        (320.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Anchored modal menu keys options as "{key}-content-item-{id}".
+    let tree = rt.accessibility_json();
+    let anchored_menu = find_a11y(&tree, "drop-content").unwrap();
+    assert_eq!(anchored_menu["activeDescendant"], "drop-content-item-rename");
+    assert!(find_a11y(&tree, "drop-content-item-rename").is_some());
+    assert!(find_a11y(&tree, "drop-content-item-0").is_none());
+
+    rt.update(|_, tx| tx.focus("drop-content-item-rename", true));
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.anchored_active.as_deref(), Some("remove"));
+    assert_eq!(rt.state.anchored_tx_ids, vec!["remove"]);
+
+    // Inline menu keys options as "{key}-menu-item-{id}" and supports active_id + on_active_id.
+    fn inline_only(s: &App, _: &mut Cx<App>) -> El {
+        col().padding(12.0).child(
+            Menu::new("inline")
+                .label("Inline menu")
+                .active_id(s.inline_active.as_deref())
+                .item(MenuItem::new("cut", "Cut"))
+                .item(MenuItem::new("copy", "Copy"))
+                .item(MenuItem::new("paste", "Paste"))
+                .render_item(|st| row().size(120.0, 24.0).child(text(st.label)))
+                .on_active_tx(|s: &mut App, idx, _| s.inline_tx_indices.push(idx))
+                .on_active_id(|s: &mut App, id| s.inline_active = Some(id.to_owned()))
+                .build(),
+        )
+    }
+
+    let mut rt_inline = Runtime::new(
+        App { inline_active: Some("copy".into()), ..Default::default() },
+        inline_only,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt_inline);
+    let tree = rt_inline.accessibility_json();
+    assert_eq!(find_a11y(&tree, "inline-menu").unwrap()["activeDescendant"], "inline-menu-item-copy");
+    assert!(find_a11y(&tree, "inline-menu-item-0").is_none());
+
+    rt_inline.update(|_, tx| tx.focus("inline-menu-item-copy", true));
+    rt_inline.frame(0.0);
+    press_key(&mut rt_inline, Key::Down);
+    assert_eq!(rt_inline.state.inline_active.as_deref(), Some("paste"));
+    assert_eq!(rt_inline.state.inline_tx_indices, vec![2]);
 }
