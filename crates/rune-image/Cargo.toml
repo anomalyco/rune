@@ -3,7 +3,7 @@ name = "rune-image"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF codecs, and OS app icon rasterization for Rune."
+description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL codecs, and OS app icon rasterization for Rune."
 
 [features]
 default = ["png", "svg"]
@@ -22,6 +22,11 @@ svg = ["dep:resvg"]
 # `Image::error`. No effect on web, where the browser decodes AVIF stills and the first frame of
 # AVIF sequences.
 avif = ["dep:avif-parse", "dep:libc", "dep:rav1d", "dep:yuv"]
+# JPEG XL images (`ImageCache::load` on bare codestream or ISO-BMFF container JXL bytes), decoded
+# natively by `jxl-oxide` (pure Rust) with orientation, ICC/colour-space conversion to sRGB, and
+# per-load pixel budgets handled inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL
+# bytes resolve to `Image::error`. No effect on web, where the browser decodes JPEG XL.
+jxl = ["dep:jxl-oxide"]
 
 [dependencies]
 blake3 = { workspace = true }
@@ -33,6 +38,7 @@ avif-parse = { version = "2.1", optional = true }
 libc = { workspace = true, optional = true }
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
 yuv = { version = "0.8", optional = true }
+jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"], optional = true }
 # Native raster decoders and embedded ICC conversion; always linked on native targets.
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 jpeg-decoder = { workspace = true }

@@ -138,6 +138,11 @@ fn filename_sanitization_and_magic_byte_inference_cover_all_formats() {
     assert_eq!(infer_image_ext(b"GIF89a..."), "gif");
     assert_eq!(infer_image_ext(b"\x00\x00\x00\x1cftypavif\x00\x00"), "avif");
     assert_eq!(infer_image_ext(b"\x00\x00\x00\x1cftypavis\x00\x00"), "avif");
+    assert_eq!(infer_image_ext(&[0xFF, 0x0A, 0x08, 0x10]), "jxl");
+    assert_eq!(
+        infer_image_ext(&[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A]),
+        "jxl"
+    );
     assert_eq!(infer_image_ext(b"\x1F\x8B\x08\x00"), "svgz");
     assert_eq!(infer_image_ext(b"  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"), "svg");
     assert_eq!(infer_image_ext(b"<?xml version=\"1.0\"?><svg></svg>"), "svg");

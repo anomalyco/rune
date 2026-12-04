@@ -1,0 +1,1 @@
+- Add an opt-in `jxl` feature to `rune-image` (forwarded by `rune`) for pure-Rust native JPEG XL decoding via `jxl-oxide` and `moxcms`, supporting bare codestreams and ISO-BMFF containers with single-pass orientation, sRGB colour management, straight/associated alpha, first-frame animated JXL, and separate working-plane memory budgeting under `ImageLimits`.

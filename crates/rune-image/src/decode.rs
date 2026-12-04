@@ -7,6 +7,7 @@ use std::sync::{Mutex, Weak};
 
 use crate::animated;
 use crate::avif;
+use crate::jxl;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use crate::icc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -293,6 +294,25 @@ fn decode_alive(
     let (w, h, rgba) = if avif::is_avif(&bytes) {
         let avif_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
         let (w, h, rgba) = match avif::rgba_with_limits(&bytes, avif_limits) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !alive() { return None; }
+        if let Some(max_px) = max_px {
+            let (nw, nh) = crate::mips::scaled_dimensions(w, h, max_px);
+            if !limits.fits(nw, nh, 4) {
+                return Some(Err(ImageError("image exceeds pixel budget".into())));
+            }
+            match downsample_rgba_to_with_max_source(w, h, rgba, nw, nh, limits.max_source_side()) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            return Some(mip_chain(w, h, &rgba));
+        }
+    } else if jxl::is_jxl(&bytes) {
+        let jxl_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
+        let (w, h, rgba) = match jxl::rgba_with_limits(&bytes, jxl_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
