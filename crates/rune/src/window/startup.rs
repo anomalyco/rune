@@ -77,6 +77,27 @@ pub(super) fn start_all<T, H>(items: Vec<T>, mut build: impl FnMut(usize, T) -> 
     hosts
 }
 
+/// Drains pending overlays in batches, polling the session lock after each non-empty batch is
+/// taken and before it connects. A `lock_session` pushed before its lock overlays were queued
+/// (including while an earlier overlay batch was connecting) is then requested before any lock
+/// surface in the batch tries to attach.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn drain_overlay_batches<W, O>(
+    state: &mut W,
+    mut take: impl FnMut(&mut W) -> Vec<O>,
+    mut poll_lock: impl FnMut(&mut W),
+    mut connect: impl FnMut(&mut W, Vec<O>),
+) {
+    loop {
+        let batch = take(state);
+        if batch.is_empty() {
+            return;
+        }
+        poll_lock(state);
+        connect(state, batch);
+    }
+}
+
 pub(super) type Factory = Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -186,22 +207,34 @@ impl Windows {
         }
     }
 
+    fn take_requested_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
+        let mut overlays = Vec::new();
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() && host.has_pending_overlays() {
+                overlays.extend(host.take_pending_overlays());
+            }
+        }
+        overlays
+    }
+
     /// Builds and connects any overlays queued through `AppHandle::overlay`.
     fn connect_requested_overlays(&mut self, event_loop: &ActiveEventLoop) {
         if self.factory.is_some() { return; }
-        loop {
-            let mut overlays = Vec::new();
-            for host in self.hosts.iter_mut().flatten() {
-                if !host.finished() && host.has_pending_overlays() {
-                    overlays.extend(host.take_pending_overlays());
-                }
-            }
-            if overlays.is_empty() { return; }
-            self.connect_overlays(overlays, event_loop);
-        }
+        drain_overlay_batches(
+            self,
+            Self::take_requested_overlays,
+            |this| this.session_lock.poll(event_loop),
+            |this, overlays| this.connect_overlay_batch(overlays, event_loop),
+        );
     }
 
     pub(super) fn connect_overlays(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
+        if overlays.is_empty() { return; }
+        self.session_lock.poll(event_loop);
+        self.connect_overlay_batch(overlays, event_loop);
+    }
+
+    fn connect_overlay_batch(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
         for mut overlay in overlays {
             let reused = self.free_overlay_slots.pop();
             let slot = reused.unwrap_or(self.hosts.len());
@@ -214,6 +247,9 @@ impl Windows {
             overlay.connect(wake,
                 Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
                 Arc::new(move || { slot_proxy.send_event(WakeEvent::FrameSlot(slot)).ok(); }), self.gpu.clone());
+            if overlay.prepare_session_lock_app_wake() {
+                self.session_lock.poll(event_loop);
+            }
             overlay.resumed(event_loop);
             if let Some(slot) = reused {
                 self.hosts[slot] = Some(overlay);

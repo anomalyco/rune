@@ -152,6 +152,10 @@ pub(crate) trait AnyHost {
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> { Vec::new() }
+    /// For a `WaylandSurface::SessionLock` overlay, clears its coalesced `WakeEvent::App` gate
+    /// and snapshots pending handle requests before polling the session lock, returning `true`
+    /// when the caller should poll the session lock before resuming or delivering `WakeEvent::App`.
+    fn prepare_session_lock_app_wake(&mut self) -> bool { false }
     /// Whether secondary shared windows were queued through `Tx::open_shared_window` or
     /// `AppHandle::open_shared_window` on this host.
     fn has_pending_shared_windows(&self) -> bool { false }

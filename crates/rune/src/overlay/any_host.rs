@@ -57,8 +57,20 @@ impl AnyHost for OverlayHost {
         self.core.sync_poll_pace(self.app.rt(), now);
     }
 
+    fn prepare_session_lock_app_wake(&mut self) -> bool {
+        if self.core.wayland_surface != crate::WaylandSurface::SessionLock {
+            return false;
+        }
+        self.core.clear_app_wake();
+        self.staged_requests = Some(std::mem::take(
+            &mut *crate::sync::lock_unpoisoned(&self.core.shared.requests),
+        ));
+        true
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.core.sync(&mut *self.app, event_loop);
+        let staged = self.staged_requests.take();
+        self.core.sync_with_requests(&mut *self.app, event_loop, staged);
     }
 
     fn vanish(&mut self) {
@@ -120,7 +132,8 @@ impl AnyHost for OverlayHost {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
-        if matches!(event, WakeEvent::App(_)) {
+        let staged = self.staged_requests.take();
+        if matches!(event, WakeEvent::App(_)) && staged.is_none() {
             self.core.clear_app_wake();
         }
         if self.core.shared.is_closed() {
@@ -152,7 +165,7 @@ impl AnyHost for OverlayHost {
             }
         }
         if let WakeEvent::App(_) = event {
-            self.core.sync(&mut *self.app, event_loop);
+            self.core.sync_with_requests(&mut *self.app, event_loop, staged);
         }
     }
 

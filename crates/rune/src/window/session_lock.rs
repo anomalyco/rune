@@ -59,12 +59,16 @@ impl SessionLockController {
 
     /// Drains pending `lock_session` / `unlock_session` commands and dispatches Wayland events.
     pub(super) fn poll(&mut self, _event_loop: &ActiveEventLoop) {
+        self.poll_commands(hub().drain());
+    }
+
+    /// Dispatches Wayland events and processes `commands` in order.
+    pub(super) fn poll_commands(&mut self, commands: impl IntoIterator<Item = HubCommand>) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(wire) = self.wire.as_mut() {
             let outcomes = wire.dispatch();
             self.deliver_wire_outcomes(outcomes, None);
         }
-        let commands = hub().drain();
         for command in commands {
             self.handle_command(command);
         }
