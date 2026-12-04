@@ -348,7 +348,7 @@ fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() 
     assert_ne!(warm2.pipeline, real1.pipeline, "without_cache must bypass reads from populated cache");
 
     // Nested scopes and panics must restore cache access cleanly.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         without_cache(|| {
             without_cache(|| {
                 assert!(for_device(&gpu.device).is_none());
@@ -357,5 +357,6 @@ fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() 
             panic!("simulated unwind");
         });
     }));
+    assert!(unwound.is_err(), "simulated panic must unwind");
     assert!(for_device(&gpu.device).is_some(), "without_cache must restore cache access after unwind");
 }
