@@ -377,13 +377,17 @@ impl RuntimeCore {
                 // its row still presents the old height. The nearest row owns that missing
                 // space: bound its sticky descendants by the presented bottom, otherwise
                 // their parent's final box ejects them above the viewport on the press frame.
-                if growth_parent && self.tree.nodes[a].growth.is_none() {
-                    if self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
+                if growth_parent {
+                    if nd.growth.is_none()
+                        && self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
                         && let Some(p) = n.parent
+                        && self.fold_shrink_belongs_to(a, p)
                     {
                         let bottom = |k: usize| self.tree.nodes[k].target[3] - self.tree.nodes[k].inset[3];
                         frame[3] = self.scroll.sticky_frame[a][3] - (bottom(a) - bottom(p));
                     }
+                    // A stack owns its section bounds too; never borrow an outer fold's
+                    // remaining height after reaching a virtual list or growth stack.
                     growth_parent = false;
                 }
                 frame[2] = frame[2].max(self.scroll.sticky_frame[a][2]);
@@ -404,6 +408,27 @@ impl RuntimeCore {
             frame[3] = self.scroll.sticky_frame[r][3] - (content_bottom(r) - content_bottom(p));
         }
         (frame, viewport)
+    }
+
+    /// Only restore a fold's uncollapsed space to the section that lost that space.
+    fn fold_shrink_belongs_to(&self, row: usize, section: usize) -> bool {
+        let nodes = &self.tree.nodes;
+        let bottom = |i: usize| nodes[i].target[3] - nodes[i].inset[3];
+        // A zero-height slot can retain several overflowing sections. Their own bottoms
+        // still bound their headers; the slot's missing height belongs to none of them.
+        if std::iter::successors(nodes[section].parent, |&i| nodes[i].parent)
+            .take_while(|&i| i >= row)
+            .any(|i| bottom(i) < bottom(section) - 0.5)
+        {
+            return false;
+        }
+        // Shrink below (or beside) this section must not extend its header across the
+        // closing sibling. A nested stack inside the section can still supply its height.
+        !(row + 1..nodes.len())
+            .take_while(|&i| self.tree.is_descendant(i, row))
+            .any(|i| nodes[i].growth.is_some()
+                && self.paint.row_h[i] > nodes[i].target[3] - nodes[i].target[1] + 0.5
+                && !self.tree.is_descendant(i, section))
     }
 
     /// Scrolls each kept element's viewport so the element's top lands where it showed before

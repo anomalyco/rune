@@ -167,3 +167,104 @@ fn nested_thought_follows_one_spring() {
     // A staged opening lands its final sub-point instead of sampling the infinite tail.
     assert!(max_analytic_error < 1.0, "not one analytic spring: {max_analytic_error}");
 }
+
+#[derive(Clone, Copy, Debug)]
+enum CollapseShape { VirtualSections, OverflowingSections, ClosingSibling }
+
+#[derive(Clone, Copy)]
+struct Sections {
+    shape: CollapseShape,
+    closing: bool,
+}
+
+fn section(key: &'static str, header: &'static str, height: f32) -> El {
+    col().key(key).w_full()
+        .child(el().key(header).w_full().h(28.0).fill(Color::WHITE).sticky_top(0.0))
+        .child(el().w_full().h(height - 28.0))
+}
+
+fn collapsing_sections(s: &Sections, _: &mut Cx<Sections>) -> El {
+    let content = match s.shape {
+        CollapseShape::VirtualSections => col().key("sections").w_full().growth(GrowthSpec::default())
+            .virtual_rows(4, 300.0, |_: &Sections, i| format!("section-row-{i}").into(), |s: &Sections, i| {
+                match i {
+                    0 | 2 => el().w_full().h(28.0).fill(Color::WHITE).sticky_top(0.0),
+                    1 => el().w_full().h(272.0),
+                    _ => {
+                        let slot = col().w_full().child(el().w_full().h(972.0));
+                        let slot = if s.closing { slot.h(0.0) } else { slot };
+                        col().w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0)).child(slot)
+                    }
+                }
+            })
+            .virtual_sticky_headers([0, 2]).virtual_overscan(10.0, 10.0),
+        CollapseShape::OverflowingSections => {
+            let slot = col().key("slot").w_full()
+                .child(section("first-section", "first-header", 300.0))
+                .child(section("second-section", "second-header", 1000.0));
+            if s.closing { slot.h(0.0) } else { slot }
+        }
+        CollapseShape::ClosingSibling => {
+            let slot = col().w_full().child(el().w_full().h(1000.0));
+            let slot = if s.closing { slot.h(0.0) } else { slot };
+            col().w_full()
+                .child(section("first-section", "first-header", 300.0))
+                .child(col().key("lower-stack").w_full().growth(GrowthSpec::default())
+                    .child(col().key("lower-row").w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0)).child(slot)))
+        }
+    };
+    col().key("scroll").size(400.0, 600.0).scroll(ScrollSpec { stick_bottom: true })
+        .child(col().key("stack").w_full().growth(GrowthSpec::default())
+            .child(col().key("outer-row").w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0))
+                .child(el().w_full().h(28.0))
+                .child(content)))
+}
+
+fn check_section_collapse(shape: CollapseShape) {
+    let mut rt = Runtime::new(Sections { shape, closing: false }, collapsing_sections, (400.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..120 { rt.frame(1.0 / 120.0); }
+    rt.update(|s, _| s.closing = true);
+    let mut closing_frames = 0;
+    for frame in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let els = rt.elements();
+        let key = if matches!(shape, CollapseShape::VirtualSections) { "section-row-0" } else { "first-header" };
+        let header = els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+        let i = rt.core().node_index(&header.path).unwrap();
+        let p = rt.tree.nodes[i].parent.unwrap();
+        let outer = els.iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap();
+        let a = rt.core().node_index(&outer.path).unwrap();
+        if rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold() { closing_frames += 1; }
+        let section_bottom = if matches!(shape, CollapseShape::VirtualSections) {
+            let v = &rt.commit.virtuals[&rt.tree.nodes[p].path];
+            rt.scroll.sticky_frame[p][2] - 2.0 * v.before + v.section_end(0).unwrap()
+        } else {
+            rt.scroll.sticky_frame[p][3]
+        };
+        let bound = section_bottom.min(rt.scroll.sticky_frame[a][3]);
+        let (sticky, _) = rt.core().sticky_frame_of(i, crate::el::StickyEdge::Top);
+        assert!(sticky[3] <= bound + 0.5,
+            "{shape:?} frame {frame}: header bound {} exceeds its section bottom {bound}", sticky[3]);
+        // The fold may clip a header at its natural position once the whole row is
+        // shorter than that header; its painted box must still stay in its section.
+        assert!(header.rect[1] + header.rect[3] <= section_bottom + 0.5,
+            "{shape:?} frame {frame}: painted header {:?} leaks past {section_bottom}", header.rect);
+    }
+    assert!(closing_frames > 0, "the fixture must exercise a closing outer fold");
+}
+
+#[test]
+fn nested_thought_sticky_virtual_section_keeps_its_end_on_collapse() {
+    check_section_collapse(CollapseShape::VirtualSections);
+}
+
+#[test]
+fn nested_thought_sticky_overflowing_section_does_not_reappear_on_collapse() {
+    check_section_collapse(CollapseShape::OverflowingSections);
+}
+
+#[test]
+fn nested_thought_sticky_section_does_not_borrow_a_closing_siblings_height() {
+    check_section_collapse(CollapseShape::ClosingSibling);
+}
