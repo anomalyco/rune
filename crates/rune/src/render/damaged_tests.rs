@@ -991,5 +991,5 @@ fn arm_damage_culled_culls_unrelated_instances_layers_and_populates_pending_cach
     assert!(renderer.lock_damage().layers_reached);
     renderer.arm_damage(&gpu.device, &gpu.queue, &right_rect, [0.0; 4], size, OFFSCREEN_FORMAT, true);
     assert!(!renderer.lock_damage().layers_reached, "arm_damage must reset layers_reached");
-    let _ = renderer.damage_drawn();
+    assert_eq!(renderer.damage_drawn(), Err("drawn by the compositor"));
 }
