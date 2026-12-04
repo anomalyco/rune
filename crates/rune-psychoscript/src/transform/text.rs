@@ -115,18 +115,227 @@ pub(super) fn needs_asi_semicolon(source: &str, end: usize) -> bool {
     matches!(bytes[next], b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
 }
 
+/// Fast zero-allocation lexical pre-filter for plain `.js` files: returns `true` if `source`
+/// contains an `import` or `export` keyword outside comments, string/template/regex literals,
+/// member accesses (`obj.import`, `obj.export`), and object property keys (`import: x`, `export: {}`).
 pub(super) fn contains_esm_keyword(source: &str) -> bool {
     let b = source.as_bytes();
-    [b"import".as_slice(), b"export".as_slice()]
-        .iter()
-        .any(|w| {
-            b.len() >= w.len()
-                && (0..=b.len() - w.len()).any(|i| {
-                    &b[i..i + w.len()] == *w
-                        && (i == 0 || !is_ident_continue(b[i - 1]))
-                        && (i + w.len() == b.len() || !is_ident_continue(b[i + w.len()]))
-                })
-        })
+    let len = b.len();
+    let mut i = 0usize;
+    let mut prev_sig = 0u8;
+    let mut prev_regex_kw = false;
+
+    while i < len {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'/' {
+            if i + 1 < len && b[i + 1] == b'/' {
+                i += 2;
+                while i < len && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < len && b[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+                continue;
+            }
+            if (prev_regex_kw || can_precede_regex(prev_sig))
+                && let Some(after) = skip_regex_literal(b, i)
+            {
+                i = after;
+                prev_sig = b'/';
+                prev_regex_kw = false;
+                continue;
+            }
+            prev_sig = b'/';
+            prev_regex_kw = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            i = skip_quoted_string(b, i, c);
+            prev_sig = c;
+            prev_regex_kw = false;
+            continue;
+        }
+        if c == b'`' {
+            i = skip_template_literal(b, i + 1, 0);
+            prev_sig = b'`';
+            prev_regex_kw = false;
+            continue;
+        }
+        if is_ident_start(c) || c >= 0x80 {
+            let start = i;
+            i += 1;
+            while i < len && (is_ident_continue(b[i]) || b[i] >= 0x80) {
+                i += 1;
+            }
+            let word = &b[start..i];
+            if (word == b"import" || word == b"export") && prev_sig != b'.' {
+                let next = skip_ws_and_comments(b, i, len);
+                if next >= len || b[next] != b':' {
+                    return true;
+                }
+            }
+            prev_sig = b'a';
+            prev_regex_kw = is_regex_preceding_keyword(word);
+            continue;
+        }
+        prev_sig = c;
+        prev_regex_kw = false;
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn can_precede_regex(prev: u8) -> bool {
+    matches!(
+        prev,
+        0 | b'('
+            | b'['
+            | b'{'
+            | b','
+            | b';'
+            | b':'
+            | b'='
+            | b'!'
+            | b'?'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'<'
+            | b'>'
+    )
+}
+
+#[inline]
+fn is_regex_preceding_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"return"
+            | b"case"
+            | b"throw"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"in"
+            | b"of"
+            | b"instanceof"
+            | b"new"
+            | b"yield"
+            | b"await"
+            | b"else"
+            | b"do"
+    )
+}
+
+fn skip_quoted_string(b: &[u8], start: usize, quote: u8) -> usize {
+    let len = b.len();
+    let mut i = start + 1;
+    while i < len {
+        let c = b[i];
+        if c == b'\\' {
+            i = (i + 2).min(len);
+        } else if c == quote {
+            return i + 1;
+        } else if c == b'\n' || c == b'\r' {
+            return i;
+        } else {
+            i += 1;
+        }
+    }
+    len
+}
+
+fn skip_regex_literal(b: &[u8], start: usize) -> Option<usize> {
+    let len = b.len();
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < len {
+        let c = b[i];
+        if c == b'\\' {
+            if i + 1 >= len || b[i + 1] == b'\n' || b[i + 1] == b'\r' {
+                return None;
+            }
+            i += 2;
+        } else if c == b'\n' || c == b'\r' {
+            return None;
+        } else if c == b'[' {
+            in_class = true;
+            i += 1;
+        } else if c == b']' && in_class {
+            in_class = false;
+            i += 1;
+        } else if c == b'/' && !in_class {
+            i += 1;
+            while i < len && b[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn skip_template_literal(b: &[u8], mut i: usize, depth: u8) -> usize {
+    let len = b.len();
+    while i < len {
+        let c = b[i];
+        if c == b'\\' {
+            i = (i + 2).min(len);
+        } else if c == b'`' {
+            return i + 1;
+        } else if c == b'$' && i + 1 < len && b[i + 1] == b'{' {
+            i += 2;
+            let mut braces = 1usize;
+            while i < len && braces > 0 {
+                let ec = b[i];
+                if ec == b'\'' || ec == b'"' {
+                    i = skip_quoted_string(b, i, ec);
+                } else if ec == b'`' && depth < 16 {
+                    i = skip_template_literal(b, i + 1, depth + 1);
+                } else if ec == b'/' && i + 1 < len && b[i + 1] == b'/' {
+                    i += 2;
+                    while i < len && b[i] != b'\n' {
+                        i += 1;
+                    }
+                } else if ec == b'/' && i + 1 < len && b[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < len && !(b[i] == b'*' && b[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(len);
+                } else if ec == b'{' {
+                    braces += 1;
+                    i += 1;
+                } else if ec == b'}' {
+                    braces -= 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    len
 }
 
 pub(super) fn is_ident_start(b: u8) -> bool {

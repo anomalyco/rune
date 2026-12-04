@@ -59,6 +59,39 @@ pub(crate) fn read(ctx: &HostCtx<'_>, v: Val) -> OwnedValue {
     OwnedValue::Other(ctx.type_name(v))
 }
 
+/// Classifies `v` into a borrowed [`Value`] without allocating a `String` for JS string values.
+///
+/// Note: `f` must not mutably borrow `ctx` while running.
+#[inline]
+pub(crate) fn with_value<R>(ctx: &HostCtx<'_>, v: Val, f: impl FnOnce(Value<'_>) -> R) -> R {
+    if v.is_nullish() {
+        f(Value::Nil)
+    } else if let Some(b) = v.as_bool() {
+        f(Value::Bool(b))
+    } else if let Some(n) = v.as_f64() {
+        f(Value::Num(n))
+    } else if v.is_str() {
+        let mut f = Some(f);
+        let mut out = None;
+        let _ = ctx.with_str(v, |s| {
+            if let Some(cb) = f.take() {
+                out = Some(cb(Value::Str(s)));
+            }
+        });
+        match out {
+            Some(res) => res,
+            None => match f.take() {
+                Some(cb) => cb(Value::Nil),
+                None => unreachable!(),
+            },
+        }
+    } else if ctx.is_fn(v) {
+        f(Value::Func)
+    } else {
+        f(Value::Other(ctx.type_name(v)))
+    }
+}
+
 /// A size prop: points, `"full"`, or a CSS percentage fraction.
 #[derive(Clone, Copy)]
 pub(crate) enum Size {

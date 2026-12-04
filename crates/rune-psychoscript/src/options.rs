@@ -104,6 +104,7 @@ pub struct ScriptOptions {
     pub(crate) text: TextStyle,
     pub(crate) weights: [f32; 4],
     pub(crate) strict_props: bool,
+    pub(crate) ui: bool,
 }
 
 impl Default for ScriptOptions {
@@ -123,6 +124,7 @@ impl Default for ScriptOptions {
             text: TextStyle::new(13.0, 400.0),
             weights: [400.0, 500.0, 600.0, 700.0],
             strict_props: cfg!(debug_assertions),
+            ui: true,
         }
     }
 }
@@ -217,6 +219,16 @@ impl ScriptOptions {
     /// Defaults to `true` in debug builds and `false` in release builds.
     pub fn strict_props(mut self, strict: bool) -> Self {
         self.strict_props = strict;
+        self
+    }
+
+    /// Whether to register `@rune/ui`, built-in and host UI nodes, `view`, and JSX helpers in
+    /// each VM (default `true`).
+    ///
+    /// Pass `false` for headless/non-UI VMs (such as background app halves) to skip registering
+    /// UI node functions and JSX runtime bindings at boot.
+    pub fn with_ui(mut self, enabled: bool) -> Self {
+        self.ui = enabled;
         self
     }
 }

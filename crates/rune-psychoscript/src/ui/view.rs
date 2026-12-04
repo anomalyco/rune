@@ -43,9 +43,9 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     };
 
     let mut failed: Option<String> = None;
-    let memo_key = tag_id(format!("{prefix}{key_str}"), event_tag);
-    let id = memo_key.clone();
+    let memo_key = prefixed_id(&prefix, &key_str, event_tag);
     let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
+        let id = prefixed_id(&prefix, &key_str, event_tag);
         build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(id)
     });
     if let Some(message) = failed {
@@ -201,18 +201,28 @@ fn build_el(
 /// Hashes a memo version value: null/undefined, boolean, number, or string.
 pub(crate) fn version_hash(ctx: &HostCtx<'_>, v: Val) -> Result<u64, String> {
     let mut h = rustc_hash::FxHasher::default();
-    match props::read(ctx, v).as_ref() {
-        Value::Nil => 0u8.hash(&mut h),
-        Value::Bool(b) => (1u8, b).hash(&mut h),
-        Value::Num(n) => (2u8, n.to_bits()).hash(&mut h),
-        Value::Str(s) => (3u8, s).hash(&mut h),
-        other => {
-            return Err(format!(
-                "a memo version must be null, undefined, a boolean, a number or a string, got {}",
-                props::name(other)
-            ));
+    props::with_value(ctx, v, |val| match val {
+        Value::Nil => {
+            0u8.hash(&mut h);
+            Ok(())
         }
-    }
+        Value::Bool(b) => {
+            (1u8, b).hash(&mut h);
+            Ok(())
+        }
+        Value::Num(n) => {
+            (2u8, n.to_bits()).hash(&mut h);
+            Ok(())
+        }
+        Value::Str(s) => {
+            (3u8, s).hash(&mut h);
+            Ok(())
+        }
+        other => Err(format!(
+            "a memo version must be null, undefined, a boolean, a number or a string, got {}",
+            props::name(other)
+        )),
+    })?;
     Ok(h.finish())
 }
 
@@ -235,4 +245,20 @@ pub(crate) fn tag_id(base: String, event_tag: Option<u64>) -> String {
         Some(tag) => format!("{base}@{tag}"),
         None => base,
     }
+}
+
+/// Builds `<prefix><name>` (plus `@<tag>` when `event_tag` is active) in a single allocation
+/// without `format!` overhead, so rendering the same surface or memo key under two different tags
+/// in the same frame never collides in `rune::memo`.
+pub(crate) fn prefixed_id(prefix: &str, name: &str, event_tag: Option<u64>) -> String {
+    use std::fmt::Write as _;
+    let extra = if event_tag.is_some() { 21 } else { 0 };
+    let mut out = String::with_capacity(prefix.len() + name.len() + extra);
+    out.push_str(prefix);
+    out.push_str(name);
+    if let Some(tag) = event_tag {
+        out.push('@');
+        write!(out, "{tag}").ok();
+    }
+    out
 }

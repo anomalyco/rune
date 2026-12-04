@@ -136,9 +136,7 @@ fn read_segment(
         if err.is_some() {
             return;
         }
-        let owned = props::read(ctx, val);
-        let v = owned.as_ref();
-        let res = match key {
+        let res = props::with_value(ctx, val, |v| match key {
             "text" => match v {
                 Value::Str(s) => {
                     text = Some(s.to_owned());
@@ -249,7 +247,7 @@ fn read_segment(
                 )),
             },
             unknown => super::unknown_prop(env, Some("rich"), unknown),
-        };
+        });
         if let Err(e) = res {
             err = Some(e);
         }

@@ -23,10 +23,25 @@ fn next_frame_gen() -> u32 {
 pub(crate) type LocalDirectFn =
     Box<dyn Fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static>;
 
-/// Own property snapshot packed into a single contiguous name buffer (zero per-prop `String` alloc).
+/// Own property snapshot packed into a single contiguous name buffer, pooled per thread so
+/// hot `obj_for_each` walks perform zero heap allocations after warm-up.
 pub(crate) struct ObjEntries {
     pub(crate) names: String,
     pub(crate) entries: Vec<(usize, usize, Val)>,
+}
+
+impl ObjEntries {
+    pub(crate) fn new() -> Self {
+        ObjEntries {
+            names: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.names.clear();
+        self.entries.clear();
+    }
 }
 
 const INLINE_VALS: usize = 16;
@@ -161,6 +176,7 @@ pub(crate) trait RawHost {
     fn is_fatal(&self) -> bool;
     fn type_of_other(&self, v: Val) -> &'static str;
     fn text(&self, v: Val) -> Option<String>;
+    fn with_text(&self, v: Val, f: &mut dyn FnMut(&str)) -> bool;
     fn bytes_copy(&self, v: Val) -> Option<Vec<u8>>;
     fn format_val(&mut self, v: Val) -> String;
     fn parse_json(&mut self, text: &str) -> Result<Val, Val>;
@@ -172,7 +188,7 @@ pub(crate) trait RawHost {
     fn type_error(&mut self, msg: &str) -> Val;
     fn obj_get(&mut self, o: Val, name: &str) -> Option<Val>;
     fn obj_set(&mut self, o: Val, name: &str, v: Val);
-    fn obj_entries(&mut self, o: Val) -> ObjEntries;
+    fn fill_obj_entries(&mut self, o: Val, out: &mut ObjEntries);
     fn obj_is_frozen(&self, o: Val) -> bool;
     fn obj_id(&self, o: Val) -> Option<u64>;
     fn array_len(&mut self, a: Val) -> Option<usize>;
@@ -211,6 +227,14 @@ impl RawHost for RawCtx<'_, '_> {
 
     fn text(&self, v: Val) -> Option<String> {
         self.inner.text(self.to_inner(v)).map(|c| c.into_owned())
+    }
+
+    fn with_text(&self, v: Val, f: &mut dyn FnMut(&str)) -> bool {
+        let Some(cow) = self.inner.text(self.to_inner(v)) else {
+            return false;
+        };
+        f(&cow);
+        true
     }
 
     fn bytes_copy(&self, v: Val) -> Option<Vec<u8>> {
@@ -303,23 +327,33 @@ impl RawHost for RawCtx<'_, '_> {
         self.inner.set(io, name, iv).ok();
     }
 
-    fn obj_entries(&mut self, o: Val) -> ObjEntries {
+    fn fill_obj_entries(&mut self, o: Val, out: &mut ObjEntries) {
+        out.clear();
         let io = self.to_inner(o);
-        let mut names = String::new();
-        let mut raw_entries: Vec<(usize, usize, psychoscript::Val<'_>)> = Vec::new();
+        let mut raw_inline = [(0usize, 0usize, psychoscript::Val::undefined()); INLINE_VALS];
+        let mut raw_len = 0usize;
+        let mut raw_overflow: Vec<(usize, usize, psychoscript::Val<'_>)> = Vec::new();
         self.inner
             .for_each_own(io, |name, val| {
-                let start = names.len();
-                names.push_str(name);
-                raw_entries.push((start, names.len(), val));
+                let start = out.names.len();
+                out.names.push_str(name);
+                let end = out.names.len();
+                if raw_len < INLINE_VALS {
+                    raw_inline[raw_len] = (start, end, val);
+                } else {
+                    raw_overflow.push((start, end, val));
+                }
+                raw_len += 1;
                 Ok(())
             })
             .ok();
-        let entries = raw_entries
-            .into_iter()
-            .map(|(start, end, iv)| (start, end, self.intern(iv)))
-            .collect();
-        ObjEntries { names, entries }
+        out.entries.reserve(raw_len);
+        for &(start, end, iv) in &raw_inline[..raw_len.min(INLINE_VALS)] {
+            out.entries.push((start, end, self.intern(iv)));
+        }
+        for (start, end, iv) in raw_overflow {
+            out.entries.push((start, end, self.intern(iv)));
+        }
     }
 
     fn obj_is_frozen(&self, o: Val) -> bool {

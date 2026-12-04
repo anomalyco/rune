@@ -15,7 +15,7 @@ use crate::scroll::{PendingScroll, ScrollState};
 use crate::sources::{Compiled, Sources};
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
-use crate::ui::view::{mix, mix_salt, tag_id};
+use crate::ui::view::{mix, mix_salt, prefixed_id};
 use crate::ui::{Callback, Event, Palette};
 use crate::vm::{Base, Setup, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
@@ -38,7 +38,7 @@ pub(crate) struct Inner {
     pub(crate) event_router: RefCell<Option<EventRouter>>,
     pub(crate) event_tags: RefCell<Vec<u64>>,
     vm: RefCell<Option<Rc<Vm>>>,
-    pub(crate) compiled: RefCell<Option<Rc<Compiled>>>,
+    pub(crate) compiled: RefCell<Option<Compiled>>,
     pub(crate) sources: RefCell<Sources>,
     pub(crate) failed: RefCell<Option<ScriptError>>,
     pub(crate) version: Cell<u64>,
@@ -67,42 +67,25 @@ impl Script {
 
     /// Compiles and starts `sources`. On failure the script still exists and renders an error card.
     pub fn with_options(name: &str, sources: Sources, options: ScriptOptions) -> Self {
-        let nodes: Rc<[HostNode]> = options.nodes.clone().into();
-        let palette = options.palette.clone();
-        let shadows = options.shadows.clone();
-        let event_router = options.event_router.clone();
-        let inner = Rc::new_cyclic(|weak| Inner {
-            weak: weak.clone(),
-            name: name.into(),
-            prefix: format!("js:{name}:").into(),
-            options,
-            palette: RefCell::new(palette),
-            shadows: RefCell::new(shadows),
-            event_router: RefCell::new(event_router),
-            event_tags: RefCell::new(Vec::new()),
-            vm: RefCell::new(None),
-            compiled: RefCell::new(None),
-            sources: RefCell::new(sources.clone()),
-            failed: RefCell::new(None),
-            version: Cell::new(1),
-            salt: Cell::new(1),
-            dark: Cell::new(true),
-            reduced_motion: Cell::new(false),
-            force_reduced_motion: Cell::new(false),
-            clock: Cell::new(0.0),
-            deadline: Cell::new(f64::INFINITY),
-            metrics: Cell::new(Metrics::default()),
-            log: RefCell::new(VecDeque::new()),
-            warned: Rc::default(),
-            nodes,
-            shared: Arc::default(),
-            scroll: RefCell::new(ScrollState::default()),
-            spare: RefCell::new(None),
-            #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
-            watch: RefCell::new(None),
-        });
+        let inner = Inner::new_empty(name, sources.clone(), options);
         let started = sources.compile().and_then(|c| inner.swap(c).map(|_| ()));
         if let Err(err) = started {
+            inner.fail(err);
+        }
+        Script { inner }
+    }
+
+    /// Starts a script from precompiled [`Compiled`] modules (e.g. compiled via
+    /// [`Sources::compile_parallel`] or [`Sources::compile_lazy`], or shared across halves via
+    /// [`Compiled::with_entry`]).
+    pub fn with_compiled(
+        name: &str,
+        sources: Sources,
+        compiled: Compiled,
+        options: ScriptOptions,
+    ) -> Self {
+        let inner = Inner::new_empty(name, sources, options);
+        if let Err(err) = inner.swap(compiled) {
             inner.fail(err);
         }
         Script { inner }
@@ -159,10 +142,11 @@ impl Script {
         i.reduced_motion.set(cx.is_reduced_motion());
         let reduced = i.effective_reduced_motion();
         let tag = i.current_event_tag();
-        let id = tag_id(format!("{}{name}", i.prefix), tag);
+        let id = prefixed_id(&i.prefix, name, tag);
         let salt = mix_salt(i.salt.get(), dark, reduced, tag);
-        rune::memo::memo_with_hash(id.clone(), mix(i.version.get(), salt), || {
-            i.render::<S>(name, dark, reduced).key(id)
+        rune::memo::memo_with_hash(id, mix(i.version.get(), salt), || {
+            let key = prefixed_id(&i.prefix, name, tag);
+            i.render::<S>(name, dark, reduced).key(key)
         })
     }
 
@@ -214,8 +198,16 @@ impl Script {
                     let f = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
                         ScriptError::new(ErrorKind::Missing, format!("no function {name}"))
                     })?;
-                    let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                    Vm::spawn_task_in_ctx(ctx, run_task, f, &js_args)
+                    if args.len() <= 8 {
+                        let mut js_args = [Val::UNDEFINED; 8];
+                        for (dst, a) in js_args[..args.len()].iter_mut().zip(&args) {
+                            *dst = a.to_val(ctx);
+                        }
+                        Vm::spawn_task_in_ctx(ctx, run_task, f, &js_args[..args.len()])
+                    } else {
+                        let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
+                        Vm::spawn_task_in_ctx(ctx, run_task, f, &js_args)
+                    }
                 })
                 .map_err(ScriptError::from)?
         });
@@ -236,10 +228,17 @@ impl Script {
                     let f = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
                         ScriptError::new(ErrorKind::Missing, format!("no function {name}"))
                     })?;
-                    let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                    let out = ctx
-                        .call_fn_val(f, Val::UNDEFINED, &js_args)
-                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                    let out = if args.len() <= 8 {
+                        let mut js_args = [Val::UNDEFINED; 8];
+                        for (dst, a) in js_args[..args.len()].iter_mut().zip(&args) {
+                            *dst = a.to_val(ctx);
+                        }
+                        ctx.call_fn_val(f, Val::UNDEFINED, &js_args[..args.len()])
+                    } else {
+                        let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
+                        ctx.call_fn_val(f, Val::UNDEFINED, &js_args)
+                    }
+                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
                     Ok(Data::from_val(ctx, out))
                 })
                 .map_err(ScriptError::from)?
@@ -305,6 +304,43 @@ impl Script {
 }
 
 impl Inner {
+    fn new_empty(name: &str, sources: Sources, options: ScriptOptions) -> Rc<Self> {
+        let nodes: Rc<[HostNode]> = options.nodes.clone().into();
+        let palette = options.palette.clone();
+        let shadows = options.shadows.clone();
+        let event_router = options.event_router.clone();
+        Rc::new_cyclic(|weak| Inner {
+            weak: weak.clone(),
+            name: name.into(),
+            prefix: format!("js:{name}:").into(),
+            options,
+            palette: RefCell::new(palette),
+            shadows: RefCell::new(shadows),
+            event_router: RefCell::new(event_router),
+            event_tags: RefCell::new(Vec::new()),
+            vm: RefCell::new(None),
+            compiled: RefCell::new(None),
+            sources: RefCell::new(sources),
+            failed: RefCell::new(None),
+            version: Cell::new(1),
+            salt: Cell::new(1),
+            dark: Cell::new(true),
+            reduced_motion: Cell::new(false),
+            force_reduced_motion: Cell::new(false),
+            clock: Cell::new(0.0),
+            deadline: Cell::new(f64::INFINITY),
+            metrics: Cell::new(Metrics::default()),
+            log: RefCell::new(VecDeque::new()),
+            warned: Rc::default(),
+            nodes,
+            shared: Arc::default(),
+            scroll: RefCell::new(ScrollState::default()),
+            spare: RefCell::new(None),
+            #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
+            watch: RefCell::new(None),
+        })
+    }
+
     pub(crate) fn effective_reduced_motion(&self) -> bool {
         self.reduced_motion.get() || self.force_reduced_motion.get()
     }
@@ -365,12 +401,6 @@ impl Inner {
     pub(crate) fn timed<R>(&self, vm: &Vm, f: impl FnOnce(&Vm, &mut Session) -> R) -> R {
         let mut session = vm.session.borrow_mut();
         self.run_timed(vm, &mut session, f)
-    }
-
-    pub(crate) fn gc_step(&self, vm: &Vm) {
-        if let Ok(mut session) = vm.session.try_borrow_mut() {
-            session.gc_step();
-        }
     }
 
     /// Like [`Inner::timed`], returning `None` if `vm.session` is already borrowed on the current stack.
@@ -668,7 +698,6 @@ impl Inner {
             Some(base) => base,
             None => self.base()?,
         };
-        let compiled = Rc::new(compiled);
         let (vm, loader) = Vm::new(base, &compiled, self.clock.get())?;
         let vm = Rc::new(vm);
 
@@ -747,6 +776,7 @@ impl Inner {
             shared: self.shared.clone(),
             memory_limit: self.options.memory_limit,
             slice_ms: self.options.time_limit.as_millis().max(1) as u64,
+            ui: self.options.ui,
             nodes: self.nodes.clone(),
             host: self.options.setup.clone(),
             log,

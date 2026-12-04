@@ -39,7 +39,9 @@ pub(crate) struct Vm {
     pub(crate) session: RefCell<Session>,
     pub(crate) id: u64,
     pub(crate) module: RefCell<Option<ValHandle>>,
-    pub(crate) view: ValHandle,
+    pub(crate) view: Option<ValHandle>,
+    pub(crate) last_dark: Cell<Option<bool>>,
+    pub(crate) last_reduced_motion: Cell<Option<bool>>,
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     pub(crate) run_task: FnHandle,
@@ -148,6 +150,7 @@ pub(crate) struct Setup {
     pub(crate) shared: Arc<Shared>,
     pub(crate) memory_limit: usize,
     pub(crate) slice_ms: u64,
+    pub(crate) ui: bool,
     pub(crate) nodes: Rc<[HostNode]>,
     pub(crate) host: Option<Rc<crate::options::SetupFn>>,
     pub(crate) log: Rc<dyn Fn(LogLevel, String)>,
@@ -157,7 +160,7 @@ pub(crate) struct Setup {
 pub(crate) struct Base {
     session: Session,
     id: u64,
-    view: ValHandle,
+    view: Option<ValHandle>,
     modules: Rc<RefCell<FxHashMap<String, ValHandle>>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     run_task: FnHandle,
@@ -181,13 +184,14 @@ impl Base {
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
         let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
 
+        let ui_enabled = setup.ui;
         let nodes = setup.nodes;
         let host_setup = setup.host;
         let log_fn = setup.log;
 
         let (view, run_task, dispose_abort) = session
             .with_ctx(
-                |ctx| -> Result<(ValHandle, FnHandle, FnHandle), ScriptError> {
+                |ctx| -> Result<(Option<ValHandle>, FnHandle, FnHandle), ScriptError> {
                     let prelude_factory = ctx
                         .eval_compiled(prelude_mod)
                         .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
@@ -247,26 +251,32 @@ impl Base {
                     let ssf = ctx.get_fn(script_sig_fn);
                     ctx.obj_set_str(signal_mod, "new", ssf);
 
-                    let ui_mod = ctx.new_object(18 + nodes.len());
-                    install_builtins(ctx, ui_mod);
-                    install_host_nodes(ctx, ui_mod, &nodes);
+                    let view = if ui_enabled {
+                        let ui_mod = ctx.new_object(18 + nodes.len());
+                        install_builtins(ctx, ui_mod);
+                        install_host_nodes(ctx, ui_mod, &nodes);
 
-                    let view_obj = ctx.new_object(4);
-                    let memo_fn = ctx.new_local_fn("Memo", view_memo);
-                    let handler_fn = ctx.new_local_fn("Handler", view_handler);
-                    ctx.obj_set_str(view_obj, "Memo", memo_fn);
-                    ctx.obj_set_str(view_obj, "Handler", handler_fn);
-                    ctx.obj_set_str(view_obj, "dark", Val::bool(false));
-                    ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
+                        let view_obj = ctx.new_object(4);
+                        let memo_fn = ctx.new_local_fn("Memo", view_memo);
+                        let handler_fn = ctx.new_local_fn("Handler", view_handler);
+                        ctx.obj_set_str(view_obj, "Memo", memo_fn);
+                        ctx.obj_set_str(view_obj, "Handler", handler_fn);
+                        ctx.obj_set_str(view_obj, "dark", Val::bool(false));
+                        ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
 
-                    let ui_handle = ctx.pin_val(ui_mod);
-                    {
-                        let mut m = modules.borrow_mut();
-                        m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
-                        m.insert("@rune/ui".to_owned(), ui_handle);
-                    }
-
-                    let view = ctx.pin_val(view_obj);
+                        let ui_handle = ctx.pin_val(ui_mod);
+                        {
+                            let mut m = modules.borrow_mut();
+                            m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
+                            m.insert("@rune/ui".to_owned(), ui_handle);
+                        }
+                        Some(ctx.pin_val(view_obj))
+                    } else {
+                        modules
+                            .borrow_mut()
+                            .insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
+                        None
+                    };
 
                     if let Some(host_setup) = host_setup {
                         let mut host = Host {
@@ -280,7 +290,8 @@ impl Base {
                         host_setup(&mut host)?;
                     }
 
-                    if let Some(active_ui) = modules.borrow().get("@rune/ui").copied() {
+                    if ui_enabled && let Some(active_ui) = modules.borrow().get("@rune/ui").copied()
+                    {
                         let ui_live = ctx.get_val(active_ui);
                         let jsx_pair = ctx
                             .call_fn_val(make_jsx_val, Val::UNDEFINED, &[ui_live])
@@ -315,7 +326,7 @@ impl Base {
 impl Vm {
     pub(crate) fn new(
         base: Base,
-        compiled: &Rc<Compiled>,
+        compiled: &Compiled,
         clock: f64,
     ) -> Result<(Vm, Rc<ModuleLoader>), ScriptError> {
         let Base {
@@ -341,6 +352,8 @@ impl Vm {
             id,
             module: RefCell::new(None),
             view,
+            last_dark: Cell::new(None),
+            last_reduced_motion: Cell::new(None),
             templates: Rc::default(),
             signals,
             run_task,
@@ -473,10 +486,18 @@ impl Vm {
         };
         session
             .with_ctx(|ctx| -> Result<(), ScriptError> {
-                let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
                 let f = ctx.get_fn(fire_fn);
-                ctx.call_fn_val(f, Val::UNDEFINED, &js_args)
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                let res = if args.len() <= 8 {
+                    let mut js_args = [Val::UNDEFINED; 8];
+                    for (dst, a) in js_args[..args.len()].iter_mut().zip(args) {
+                        *dst = a.to_val(ctx);
+                    }
+                    ctx.call_fn_val(f, Val::UNDEFINED, &js_args[..args.len()])
+                } else {
+                    let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
+                    ctx.call_fn_val(f, Val::UNDEFINED, &js_args)
+                };
+                res.map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
                 Ok(())
             })
             .map_err(ScriptError::from)??;
