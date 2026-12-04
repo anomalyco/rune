@@ -163,6 +163,8 @@ pub use markdown::TableShrink;
 #[cfg(feature = "markdown")]
 pub use markdown::TaskActiveMark;
 #[cfg(feature = "markdown")]
+pub use markdown::TextLink;
+#[cfg(feature = "markdown")]
 pub use notes::Note;
 pub use overlays::combobox::Combobox;
 pub use overlays::combobox::ComboboxEffect;

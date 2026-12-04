@@ -292,10 +292,20 @@ impl Builder {
                 s.1 = s.1.min(trimmed);
                 s.0 < s.1
             });
+            let images: Vec<(usize, usize)> = self
+                .image_ranges
+                .drain(..)
+                .filter_map(|(a, b)| {
+                    let (a, b) = (a.min(trimmed), b.min(trimmed));
+                    (a < b).then_some((a, b))
+                })
+                .collect();
             if self.autolink {
-                autolink_inline(&mut inl, &self.image_ranges);
+                autolink_inline(&mut inl, &images);
             }
-            self.image_ranges.clear();
+            if !images.is_empty() {
+                map.1 = images.into_boxed_slice();
+            }
             self.image_starts.clear();
             if let InlineKind::Cell = kind {
                 // Empty cells still hold their column, up to MAX_TABLE_COLUMNS.
