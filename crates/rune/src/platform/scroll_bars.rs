@@ -656,20 +656,32 @@ mod tests {
         // Outside a view, system_scroll_bars() reflects the host setting.
         assert_eq!(system_scroll_bars(), ScrollBars::Always);
 
+        struct State {
+            views: Rc<Cell<usize>>,
+            memos: Rc<Cell<usize>>,
+            seen_cx: Rc<Cell<ScrollBars>>,
+            seen_fn: Rc<Cell<ScrollBars>>,
+        }
+
         let views = Rc::new(Cell::new(0usize));
         let memos = Rc::new(Cell::new(0usize));
         let seen_cx = Rc::new(Cell::new(ScrollBars::Automatic));
         let seen_fn = Rc::new(Cell::new(ScrollBars::Automatic));
 
-        let (v, m, sc, sf) = (views.clone(), memos.clone(), seen_cx.clone(), seen_fn.clone());
+        let state = State {
+            views: views.clone(),
+            memos: memos.clone(),
+            seen_cx: seen_cx.clone(),
+            seen_fn: seen_fn.clone(),
+        };
         let mut rt = Runtime::new(
-            (),
-            move |_: &(), cx: &mut Cx<()>| -> El {
-                v.set(v.get() + 1);
+            state,
+            |s: &State, cx: &mut Cx<State>| -> El {
+                s.views.set(s.views.get() + 1);
                 let bars = cx.scroll_bars();
-                sc.set(bars);
-                sf.set(system_scroll_bars());
-                let mc = m.clone();
+                s.seen_cx.set(bars);
+                s.seen_fn.set(system_scroll_bars());
+                let mc = s.memos.clone();
                 el().size(160.0, 40.0).child(memo("sb-label", 0u8, move || {
                     mc.set(mc.get() + 1);
                     text(format!("{bars:?}"))
