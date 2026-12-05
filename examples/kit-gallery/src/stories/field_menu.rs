@@ -76,6 +76,7 @@ pub(crate) fn mount_live_field_menu(s: &G, k: &Kit, layer: &mut Vec<El>) {
             MenuEntry::Item(i) => menu.item(*i),
             MenuEntry::Separator => menu.separator(),
             MenuEntry::Label(l) => menu.group_label(l),
+            MenuEntry::Custom(e) => menu.custom(e),
         };
     }
     let _ = menu.build(k, layer);
@@ -159,6 +160,7 @@ pub(super) fn menu_field_menu_fallback(s: &G, k: &Kit, layer: &mut Vec<El>) -> E
                 MenuEntry::Item(i) => menu.item(*i),
                 MenuEntry::Separator => menu.separator(),
                 MenuEntry::Label(l) => menu.group_label(l),
+                MenuEntry::Custom(e) => menu.custom(e),
             };
         }
         menu.build(k, layer)

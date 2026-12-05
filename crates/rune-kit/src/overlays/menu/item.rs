@@ -25,6 +25,7 @@ pub struct MenuItem {
     shortcut: Option<String>,
     badge: Option<String>,
     description: Option<String>,
+    help: Option<String>,
     danger: bool,
     /// Checkbox and radio items: whether the indicator shows.
     checked: Option<bool>,
@@ -47,6 +48,7 @@ impl MenuItem {
             shortcut: None,
             badge: None,
             description: None,
+            help: None,
             danger: false,
             checked: None,
             sub: None,
@@ -106,6 +108,20 @@ impl MenuItem {
     /// A faint second line under the label, such as what a choice does. The item grows to fit it.
     pub fn description(mut self, d: impl Into<String>) -> Self {
         self.description = Some(d.into());
+        self
+    }
+    /// Tooltip text shown after the hover delay ([`El::help`](rune::El::help)), for example to
+    /// show a truncated label in full or an extra hint. Also supplies the accessible description
+    /// when neither [`Self::description`] nor [`Self::badge`] is set (unless it repeats the
+    /// item's label). Blank values leave no tooltip.
+    ///
+    /// ```
+    /// use rune_kit::MenuItem;
+    ///
+    /// let _item = MenuItem::new("…/menu.rs").help("crates/rune-kit/src/overlays/menu.rs");
+    /// ```
+    pub fn help(mut self, text: impl Into<String>) -> Self {
+        self.help = crate::nonblank(text);
         self
     }
     /// A destructive choice: the label and icon take the danger ink.
@@ -277,6 +293,9 @@ impl MenuItem {
         if let Some(s) = &self.shortcut {
             e = e.shortcut_hint(s.clone());
         }
+        if let Some(h) = self.help {
+            e = e.help(h);
+        }
         match (&self.description, &self.badge) {
             (Some(d), Some(b)) => e = e.description(format!("{d}, {b}")),
             (Some(d), None) | (None, Some(d)) => e = e.description(d.clone()),
@@ -380,7 +399,7 @@ impl MenuItem {
             if open {
                 let min_width = if self.sub_min_width.is_finite() { self.sub_min_width.max(0.0) } else { 0.0 };
                 let label = (!a11y_name.trim().is_empty()).then_some(a11y_name);
-                let sub = Menu { key: format!("{key}-sub"), label, entries, standard, min_width, look, ..Menu::new("") };
+                let sub = Menu { key: format!("{key}-sub"), label, entries, standard, min_width: Some(min_width), look, ..Menu::new("") };
                 let mut deeper = Vec::new();
                 let mut surface = sub.surface(k, tree, &mut deeper);
                 if let Some(t) = &toggle {
