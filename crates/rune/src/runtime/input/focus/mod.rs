@@ -398,6 +398,9 @@ mod no_rescue_tests;
 mod ring_tests;
 
 #[cfg(test)]
+mod tab_always_tests;
+
+#[cfg(test)]
 mod type_select_tests;
 #[cfg(test)]
 #[path = "../focus_tests.rs"]
