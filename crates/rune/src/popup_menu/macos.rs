@@ -173,17 +173,28 @@ fn build(mtm: MainThreadMarker, menu: &PopupMenu, target: &Target, tag: &mut isi
     ns_menu
 }
 
+/// `NSMenuItemImageVisibilityVisible` from macOS 27's `NSMenuItem.h` (`NS_ENUM(NSInteger, ...)`).
+const IMAGE_VISIBILITY_VISIBLE: isize = 1;
+
 /// An SF Symbol image, on macOS 11 and later.
 fn set_symbol(item: &NSMenuItem, name: &str) {
     let Some(class) = AnyClass::get(c"NSImage") else { return };
     let selector = sel!(imageWithSystemSymbolName:accessibilityDescription:);
     if class.class_method(selector).is_none() { return; }
     // SAFETY: the class responds to this selector, which takes (NSString*, NSString* nullable)
-    // and returns an autoreleased NSImage* or nil; setImage: retains it.
+    // and returns an autoreleased NSImage* or nil; `setImage:` retains it. On macOS 27+,
+    // `respondsToSelector:` guards `setPreferredImageVisibility:`, which takes an `NSInteger`.
     unsafe {
         let image: Option<Retained<AnyObject>> = msg_send![class, imageWithSystemSymbolName: &*NSString::from_str(name),
             accessibilityDescription: std::ptr::null::<NSString>()];
-        if let Some(image) = image { let _: () = msg_send![item, setImage: &*image]; }
+        let Some(image) = image else { return };
+        let _: () = msg_send![item, setImage: &*image];
+        // From macOS 27, AppKit hides menu item images under the default `.automatic` visibility.
+        let set_visibility = sel!(setPreferredImageVisibility:);
+        let supports_visibility: bool = msg_send![item, respondsToSelector: set_visibility];
+        if supports_visibility {
+            let _: () = msg_send![item, setPreferredImageVisibility: IMAGE_VISIBILITY_VISIBLE];
+        }
     }
 }
 
