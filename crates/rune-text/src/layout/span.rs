@@ -6,7 +6,7 @@ mod link;
 mod style;
 
 pub use link::{Link, LinkPaint};
-pub use style::{SpanFamily, SpanStyle, parse_css_features, push_feature};
+pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
 pub(crate) use style::{flatten_span_styles, merge_parley_features};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph

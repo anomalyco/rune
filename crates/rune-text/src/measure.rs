@@ -526,7 +526,7 @@ pub fn measure_styled(
         let l = t.layout_rich_styled(text, spans, span_styles, style, 1.0, max_width, options);
         // Spaces hanging past a wrapped line's end take no room, as the runtime measures them.
         let w = if max_width.is_some() { l.width() } else { l.full_width() };
-        (crate::text_width(w), super::line_metrics::spec_height(&l, style, 1.0, true))
+        (crate::text_width(w), super::line_metrics::spec_height_with_mode(&l, style, 1.0, true, options.line_height_mode_value()))
     })
 }
 
@@ -593,7 +593,7 @@ pub fn measure_inline_with(
     with_text(|t| {
         let l = t.layout_inline_with(text, spans, &runs, style, 1.0, max_width, options);
         let w = if max_width.is_some() { l.width() } else { l.full_width() };
-        (crate::text_width(w), super::line_metrics::spec_height(&l, style, 1.0, true))
+        (crate::text_width(w), super::line_metrics::spec_height_with_mode(&l, style, 1.0, true, options.line_height_mode_value()))
     })
 }
 

@@ -36,10 +36,19 @@ impl<'a> TextFlow<'a> {
 
     /// [`spec_height`](crate::spec_height) of it.
     #[doc(hidden)] pub fn spec_height(self, style: TextStyle, scale: f32, exact: bool) -> f32 {
+        self.spec_height_with_mode(style, scale, exact, crate::LineHeightMode::Relative)
+    }
+
+    /// [`spec_height_with_mode`](crate::spec_height_with_mode) of it.
+    #[doc(hidden)] pub fn spec_height_with_mode(self, style: TextStyle, scale: f32, exact: bool, mode: crate::LineHeightMode) -> f32 {
         match self {
-            TextFlow::Single(l) => crate::spec_height(l, style, scale, exact),
+            TextFlow::Single(l) => crate::spec_height_with_mode(l, style, scale, exact, mode),
             TextFlow::Paragraphs(p) => {
-                let h = p.height.max(style.line_px() * scale);
+                let h = if mode.skips_height_floor() && p.height > 0.0 {
+                    p.height
+                } else {
+                    p.height.max(style.line_px() * scale)
+                };
                 if exact { (h * 64.0).round() / 64.0 } else { h.ceil() }
             }
         }

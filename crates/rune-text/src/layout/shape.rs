@@ -11,7 +11,7 @@ use crate::fonts::fallback::{self, Route};
 use crate::fonts::{language, system_weight};
 use crate::raster::synthetic_bold;
 use crate::{
-    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
+    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, LineHeightMode, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
     family_list, font_trak, mono_tab_stops, named_list, shape_key,
 };
 use rune_core::tok::{Family, OpticalSize, TextStyle};
@@ -111,6 +111,7 @@ impl TextSystem {
             let k = hash::mix_span_styles(k, span_styles);
             let k = hash::mix_element_features(k, element_features);
             let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
+            let k = hash::mix_line_height_mode(k, spec.line_height_mode);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
         // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
@@ -473,7 +474,11 @@ impl TextSystem {
                 }
             }
         }
+        let line_height_mode = spec.line_height_mode;
+        let line_px = style.line_px();
+        let rel_ratio = if style.size > 0.0 { line_px / style.size } else { 1.25 };
         let span_range = |s: &Span| (s.start as usize).min(text.len())..(s.end as usize).min(text.len());
+        let resized_ranges = super::shape_styles::resized_span_ranges(text, spans, &flat_styles);
         let given_map = SpanMap::new(spans.iter().zip(&span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
         type Spacings = [(std::ops::Range<usize>, f32)];
@@ -509,7 +514,7 @@ impl TextSystem {
             if !settings.is_empty() {
                 b.push_default(parley::FontVariations::List(std::borrow::Cow::Owned(settings)));
             }
-            b.push_default(LineHeight::Absolute(style.line_px()));
+            super::shape_styles::push_default_line_height(&mut b, line_height_mode, line_px, text.len());
             b.push_default(StyleProperty::LineBreak(LINE_BREAK));
             if wrap_anywhere {
                 b.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
@@ -555,9 +560,11 @@ impl TextSystem {
                 }
                 if let Some(sz) = s.size {
                     b.push(StyleProperty::FontSize(sz), r.clone());
-                    // CSS's unitless line-height: a span of its own size (inline code, a smaller run) keeps the
-                    // paragraph's leading ratio, so its box fits inside the line instead of growing it
-                    b.push(LineHeight::FontSizeRelative(style.line_px() / style.size), r.clone());
+                    if line_height_mode == LineHeightMode::Relative {
+                        // CSS's unitless line-height: a span of its own size (inline code, a smaller run) keeps the
+                        // paragraph's leading ratio, so its box fits inside the line instead of growing it
+                        b.push(LineHeight::FontSizeRelative(rel_ratio), r.clone());
+                    }
                 }
                 let resized = s.size.is_some() && style.optical_size == OpticalSize::Auto;
                 if resized || span_axes[i] != base_axes {
@@ -586,6 +593,7 @@ impl TextSystem {
                     b.push(StyleProperty::FontFeatures(feats.as_slice().into()), range.clone());
                 }
             }
+            super::shape_styles::push_span_line_height_modes(&mut b, text, &flat_styles, &resized_ranges, line_height_mode, line_px, rel_ratio);
             for (range, stack) in &resolved_styles.scripts {
                 b.push(FontFamily::from(stack.as_slice()), range.clone());
             }
@@ -716,7 +724,12 @@ impl TextSystem {
             layout = build(&mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &[], &[]);
         }
         // Inline code keeps inside the line box its text sets, as a browser's does.
-        let fits = strut.map_or_else(Vec::new, |strut| inline_fit::mono_fits(&layout, text, spans, style, scale, strut));
+        let mut fits = if line_height_mode == LineHeightMode::Relative {
+            strut.map_or_else(Vec::new, |strut| inline_fit::mono_fits(&layout, text, spans, style, scale, strut))
+        } else {
+            Vec::new()
+        };
+        fits.retain(|(r, _)| !flat_styles.iter().any(|s| s.span_line_height_mode().is_some_and(|m| m != LineHeightMode::Relative) && (s.start() as usize) < r.end && r.start < (s.end() as usize)));
         // Bold asked of a system face with no bold draws synthetic bold, as Chromium's does.
         let bolds = system && (style.weight >= 600.0 || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
         let bold = if bolds {

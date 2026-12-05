@@ -15,6 +15,8 @@ pub(crate) mod justify;
 #[cfg(test)]
 mod justify_tests;
 pub(crate) mod line_break;
+#[cfg(test)]
+mod line_height_mode_tests;
 pub(crate) mod line_metrics;
 pub(crate) mod ltr_units;
 pub(crate) mod pill_chips;

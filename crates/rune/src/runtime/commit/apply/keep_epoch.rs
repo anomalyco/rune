@@ -102,7 +102,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         caret, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
         text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, span_boxes, no_wrap_ranges,
-        span_styles, font_features, mono_tab_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
+        span_styles, font_features, mono_tab_columns, line_height_mode, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
     } = &**b;
@@ -145,6 +145,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.span_styles == *span_styles
         && a.font_features == *font_features
         && a.mono_tab_columns == *mono_tab_columns
+        && a.line_height_mode == *line_height_mode
         && a.inline_boxes == *inline_boxes
         && a.inline_anchors == *inline_anchors
         && a.trailing_last_line == *trailing_last_line

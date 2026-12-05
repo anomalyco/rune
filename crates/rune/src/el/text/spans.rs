@@ -431,9 +431,18 @@ impl El {
     ) -> Self {
         self.span_styles(offsets.into_iter().map(|(r, pt)| crate::text::SpanStyle::new(r.start, r.end).baseline_offset(pt)))
     }
+    /// Overrides the [`LineHeightMode`](crate::LineHeightMode) over UTF-8 byte `range` on top of
+    /// the element's paragraph mode (`El::line_height_mode`). Ignored on [`text_input`].
+    pub fn span_line_height_mode(
+        self,
+        range: std::ops::Range<usize>,
+        mode: crate::text::LineHeightMode,
+    ) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).line_height_mode(mode))
+    }
     /// Attaches a per-range [`SpanStyle`](crate::SpanStyle) (font family, OpenType features,
-    /// and/or inline baseline offset) to a [`text`](crate::text()) or [`rich`] element. Ignored
-    /// on [`text_input`].
+    /// inline baseline offset, and/or line-height mode) to a [`text`](crate::text()) or [`rich`]
+    /// element. Ignored on [`text_input`].
     pub fn span_style(self, style: crate::text::SpanStyle) -> Self {
         self.span_styles([style])
     }

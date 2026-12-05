@@ -24,6 +24,7 @@ pub struct TextInput<'a> {
     pub span_styles: &'a [SpanStyle],
     pub element_features: &'a [([u8; 4], u16)],
     pub mono_tab_columns: NonZeroU8,
+    pub line_height_mode: LineHeightMode,
     pub text_indent: f32,
     pub hanging_indent: HangingIndent,
     pub style: TextStyle,
@@ -47,7 +48,7 @@ fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secr
 
 impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS, text_indent: 0.0, hanging_indent: HangingIndent::None, style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS, line_height_mode: LineHeightMode::Relative, text_indent: 0.0, hanging_indent: HangingIndent::None, style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cut(
@@ -116,6 +117,7 @@ impl TextInput<'_> {
         let key = crate::mix_span_styles(key, self.span_styles);
         let key = crate::mix_element_features(key, self.element_features);
         let key = crate::mix_mono_tab_columns(key, self.mono_tab_columns);
+        let key = crate::mix_line_height_mode(key, self.line_height_mode);
         crate::byte_ordered(crate::directed(key, self.base()), self.is_byte_order())
     }
 }
@@ -129,6 +131,7 @@ pub struct RichLayoutOptions {
     direction: parley::BaseDirection,
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
+    line_height_mode: LineHeightMode,
 }
 
 impl Default for RichLayoutOptions {
@@ -139,6 +142,7 @@ impl Default for RichLayoutOptions {
             direction: parley::BaseDirection::Auto,
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
+            line_height_mode: LineHeightMode::Relative,
         }
     }
 }
@@ -197,6 +201,18 @@ impl RichLayoutOptions {
     pub fn mono_tab_columns(mut self, columns: NonZeroU8) -> Self {
         self.mono_tab_columns = columns;
         self
+    }
+
+    /// Sets how Parley resolves line height and vertical run alignment for this paragraph
+    /// (default [`LineHeightMode::Relative`]).
+    pub fn line_height_mode(mut self, mode: LineHeightMode) -> Self {
+        self.line_height_mode = mode;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn line_height_mode_value(self) -> LineHeightMode {
+        self.line_height_mode
     }
 
     fn text_dir(self) -> TextDir {
@@ -262,6 +278,7 @@ impl TextSystem {
             &TextInput {
                 span_styles,
                 mono_tab_columns: options.mono_tab_columns,
+                line_height_mode: options.line_height_mode,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
                 ..TextInput::plain(text, spans, style)
@@ -290,6 +307,7 @@ impl TextSystem {
     ) -> (f32, f32) {
         let input = TextInput {
             mono_tab_columns: options.mono_tab_columns,
+            line_height_mode: options.line_height_mode,
             wrap_anywhere: options.wrap_anywhere,
             dir: options.text_dir(),
             ..TextInput::plain(text, spans, style)
@@ -316,7 +334,7 @@ impl TextSystem {
         max_width: Option<f32>,
         options: RichLayoutOptions,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput { inline_boxes, mono_tab_columns: options.mono_tab_columns, wrap_anywhere: options.wrap_anywhere, dir: options.text_dir(), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
+        self.layout_input(&TextInput { inline_boxes, mono_tab_columns: options.mono_tab_columns, line_height_mode: options.line_height_mode, wrap_anywhere: options.wrap_anywhere, dir: options.text_dir(), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
     }
 
     /// [`layout_aligned`](Self::layout_aligned) with per-paragraph [`Block`](crate::Block)

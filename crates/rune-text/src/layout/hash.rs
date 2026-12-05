@@ -3,7 +3,7 @@
 //! measuring and re-breaking a long paragraph doesn't rehash its bytes.
 use std::hash::{Hash, Hasher};
 
-use crate::{InlineBoxRun, PillChip, Span, SpanBoxRun, SpanStyle};
+use crate::{InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanStyle};
 use rune_core::tok::{OpticalSize, TextStyle};
 
 /// A fast, non-cryptographic hasher: bytes go through `rustc_hash`'s string hash and each word
@@ -139,6 +139,18 @@ pub fn mix_mono_tab_columns(key: u64, tab_columns: std::num::NonZeroU8) -> u64 {
     }
     let mut h = KeyHasher::default();
     (key, 0x7461_6263_6f6c_7301u64, tab_columns.get()).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes a non-default [`LineHeightMode`] into a [`shape_key`]. Returns `key` unchanged when
+/// `mode` is [`LineHeightMode::Relative`], keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_line_height_mode(key: u64, mode: LineHeightMode) -> u64 {
+    if mode == LineHeightMode::Relative {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x6c69_6e65_686d_6f64u64, mode as u8).hash(&mut h);
     h.finish()
 }
 

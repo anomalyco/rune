@@ -1,5 +1,5 @@
-//! Per-range font family, OpenType feature, and baseline offset overrides ([`SpanFamily`],
-//! [`SpanStyle`]).
+//! Per-range font family, OpenType feature, baseline offset, and line-height mode overrides
+//! ([`LineHeightMode`], [`SpanFamily`], [`SpanStyle`]).
 //!
 //! Kept separate from literal-constructible [`Span`](super::Span) so apps that construct
 //! `Span { ... }` directly keep compiling unchanged.
@@ -31,6 +31,41 @@ impl FinitePt {
 impl fmt::Debug for FinitePt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.get().fmt(f)
+    }
+}
+
+/// How Parley resolves line height and vertical run alignment for a paragraph or [`SpanStyle`]
+/// byte range.
+///
+/// Set per paragraph via `RichLayoutOptions::line_height_mode` or `El::line_height_mode`, and
+/// optionally overridden per range via [`SpanStyle::line_height_mode`] or
+/// `El::span_line_height_mode`. Defaults to [`Self::Relative`] so existing text layout stays
+/// unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LineHeightMode {
+    /// Default: uses `LineHeight::Absolute(style.line_px())` on the paragraph, scales resized
+    /// `Span` ranges with `LineHeight::FontSizeRelative(style.line_px() / style.size)`, and
+    /// floors layout height at `style.line_px() * scale`.
+    #[default]
+    Relative,
+    /// Keeps `LineHeight::Absolute(style.line_px())` on inline runs without applying
+    /// `FontSizeRelative` scaling to resized spans, aligning runs on the shared baseline.
+    Absolute,
+    /// Uses `LineHeight::MetricsRelative(1.0)` (each run's own font metrics) on default and
+    /// resized spans, skipping the `style.line_px()` minimum height floor on non-empty layouts.
+    FontMetrics,
+    /// Pairs `LineHeight::Absolute(style.line_px())` with `VerticalAlign::TOP` on runs so
+    /// mixed-size inline run boxes align flush to the line box's top edge.
+    TopAligned,
+}
+
+impl LineHeightMode {
+    /// Whether a non-empty layout with this paragraph mode skips the `style.line_px()` height
+    /// floor in `layout_height_with_mode` / `spec_height_with_mode`.
+    #[inline]
+    pub(crate) const fn skips_height_floor(self) -> bool {
+        matches!(self, Self::FontMetrics)
     }
 }
 
@@ -122,6 +157,7 @@ pub struct SpanStyle {
     features: Vec<([u8; 4], u16)>,
     baseline_offset: Option<FinitePt>,
     expand_line_height: Option<bool>,
+    line_height_mode: Option<LineHeightMode>,
 }
 
 impl SpanStyle {
@@ -134,6 +170,7 @@ impl SpanStyle {
             features: Vec::new(),
             baseline_offset: None,
             expand_line_height: None,
+            line_height_mode: None,
         }
     }
 
@@ -208,6 +245,12 @@ impl SpanStyle {
         self
     }
 
+    /// Overrides the [`LineHeightMode`] for this range on top of the paragraph's mode.
+    pub fn line_height_mode(mut self, mode: LineHeightMode) -> Self {
+        self.line_height_mode = Some(mode);
+        self
+    }
+
     /// Start UTF-8 byte offset of this range.
     pub const fn start(&self) -> u32 {
         self.start
@@ -250,14 +293,20 @@ impl SpanStyle {
         self.expand_line_height
     }
 
-    /// Whether this range sets a font family, at least one OpenType feature, or a baseline offset
-    /// override.
+    /// The [`LineHeightMode`] override for this range, if any.
+    pub const fn span_line_height_mode(&self) -> Option<LineHeightMode> {
+        self.line_height_mode
+    }
+
+    /// Whether this range sets a font family, at least one OpenType feature, a baseline offset,
+    /// or a line-height mode override.
     pub fn has_effect(&self) -> bool {
         self.start < self.end
             && (self.family.is_some()
                 || !self.features.is_empty()
                 || self.baseline_offset.is_some()
-                || self.expand_line_height.is_some())
+                || self.expand_line_height.is_some()
+                || self.line_height_mode.is_some())
     }
 
     /// Returns a clone of this override with its byte range replaced by `start..end`.
@@ -270,6 +319,7 @@ impl SpanStyle {
             features: self.features.clone(),
             baseline_offset: self.baseline_offset,
             expand_line_height: self.expand_line_height,
+            line_height_mode: self.line_height_mode,
         }
     }
 }
@@ -382,6 +432,9 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
             if s.expand_line_height.is_some() {
                 merged.expand_line_height = s.expand_line_height;
             }
+            if s.line_height_mode.is_some() {
+                merged.line_height_mode = s.line_height_mode;
+            }
         }
         if let Some(last) = out.last_mut()
             && last.end == merged.start
@@ -389,6 +442,7 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
             && last.features == merged.features
             && last.baseline_offset == merged.baseline_offset
             && last.expand_line_height == merged.expand_line_height
+            && last.line_height_mode == merged.line_height_mode
         {
             last.end = merged.end;
         } else {

@@ -330,7 +330,7 @@ fn measure_inline_matches_layout_to_the_bit() {
             span_boxes: &[],
             inline_boxes: &runs,
         line_widgets: &[],
-        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
             text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None,
             style,

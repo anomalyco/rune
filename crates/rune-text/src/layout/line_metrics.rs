@@ -2,7 +2,7 @@
 
 use parley::Layout;
 
-use crate::Ink;
+use crate::{Ink, LineHeightMode};
 use rune_core::tok::TextStyle;
 
 /// `px` device pixels rounded up to a 64th of one, the unit Chromium's layout keeps a text
@@ -13,20 +13,40 @@ pub fn text_width(px: f32) -> f32 {
     ((px - 1e-3) * 64.0).ceil().max(0.0) / 64.0
 }
 
+fn raw_height(l: &Layout<Ink>, style: TextStyle, scale: f32, mode: LineHeightMode) -> f32 {
+    if mode.skips_height_floor() && !l.is_empty() && l.height() > 0.0 {
+        l.height()
+    } else {
+        l.height().max(style.line_px() * scale)
+    }
+}
+
 /// Layout height in device px: whole lines at the style's line height (an empty text still
 /// takes one line, like a browser).
 pub fn layout_height(l: &Layout<Ink>, style: TextStyle, scale: f32) -> f32 {
-    l.height().max(style.line_px() * scale).ceil()
+    layout_height_with_mode(l, style, scale, LineHeightMode::Relative)
+}
+
+/// Like [`layout_height`], skipping the `style.line_px() * scale` floor on non-empty layouts
+/// when `mode` is [`LineHeightMode::FontMetrics`].
+pub fn layout_height_with_mode(l: &Layout<Ink>, style: TextStyle, scale: f32, mode: LineHeightMode) -> f32 {
+    raw_height(l, style, scale, mode).ceil()
 }
 
 /// [`layout_height`], or with `exact` the lines' own height kept fractional, to 1/64 px as a
 /// browser's layout units keep a 22.4 px line (`El::exact_lines`, every text's default).
 #[doc(hidden)]
 pub fn spec_height(l: &Layout<Ink>, style: TextStyle, scale: f32, exact: bool) -> f32 {
+    spec_height_with_mode(l, style, scale, exact, LineHeightMode::Relative)
+}
+
+/// Like [`spec_height`], respecting `mode`'s minimum-height floor policy.
+#[doc(hidden)]
+pub fn spec_height_with_mode(l: &Layout<Ink>, style: TextStyle, scale: f32, exact: bool, mode: LineHeightMode) -> f32 {
     if !exact {
-        return layout_height(l, style, scale);
+        return layout_height_with_mode(l, style, scale, mode);
     }
-    (l.height().max(style.line_px() * scale) * 64.0).round() / 64.0
+    (raw_height(l, style, scale, mode) * 64.0).round() / 64.0
 }
 
 /// Fraction of the final line occupied by ink advance, excluding hanging whitespace.
