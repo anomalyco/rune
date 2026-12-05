@@ -188,6 +188,8 @@ pub use overlays::hover_card::HoverCard;
 pub use overlays::menu::Menu;
 pub use overlays::menu::MenuEntry;
 pub use overlays::menu::MenuItem;
+pub use overlays::menu::Menubar;
+pub use overlays::menu::MenubarMenu;
 pub use overlays::menu::context_menu;
 pub use overlays::overlay::Placement;
 pub use overlays::overlay::Popover;

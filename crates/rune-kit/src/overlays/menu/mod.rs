@@ -11,10 +11,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 mod item;
+mod menubar;
+#[cfg(test)]
+mod menubar_tests;
 #[cfg(test)]
 mod tests;
 
 pub use item::MenuItem;
+pub use menubar::Menubar;
+pub use menubar::MenubarMenu;
 
 use rune::{Color, El, Key, KeyEvent, PointerPress, Tx, col, el, row, text};
 
@@ -133,14 +138,14 @@ struct RowHover {
 
 /// A dropdown menu: `Menu::new("file").trigger(button).item(..).open(s.open).build(&kit, &mut layer)`.
 pub struct Menu {
-    key: String,
-    label: Option<String>,
-    trigger: Option<El>,
-    entries: Vec<MenuEntry>,
+    pub(super) key: String,
+    pub(super) label: Option<String>,
+    pub(super) trigger: Option<El>,
+    pub(super) entries: Vec<MenuEntry>,
     open: bool,
     standard: bool,
-    placement: Placement,
-    gutter: f32,
+    pub(super) placement: Placement,
+    pub(super) gutter: f32,
     min_width: Option<f32>,
     max_width: Option<f32>,
     at: Option<(f32, f32)>,
@@ -439,7 +444,7 @@ impl Menu {
         self
     }
 
-    fn surface(self, k: &Kit, tree: &Closers, layer: &mut Vec<El>) -> El {
+    pub(super) fn surface(self, k: &Kit, tree: &Closers, layer: &mut Vec<El>) -> El {
         let c = &k.c;
         let standard = self.standard;
         let default_min: f32 = if standard { 128.0 } else { 160.0 };
