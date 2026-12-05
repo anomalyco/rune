@@ -4,6 +4,7 @@
 use rune::{El, Icon, Orientation, TextStyle, Tx, el, icon, row, text};
 
 use super::actions::{compose_help, format_shortcut};
+use crate::headless;
 use crate::{Kit, State};
 
 /// How wide the control is.
@@ -64,7 +65,7 @@ fn label_font(k: &Kit) -> TextStyle {
 /// A horizontal row of mutually exclusive segments with a sliding raised indicator.
 ///
 /// Builds a WAI-ARIA `radiogroup` of `radio` segments by default, or a `tablist` of `tab`
-/// segments with [`Self::as_tabs`].
+/// segments backed by [`crate::headless::Tabs`] with [`Self::as_tabs`].
 ///
 /// ```
 /// # use rune_kit::{Badge, Kit, SegmentedControl};
@@ -535,8 +536,6 @@ impl SegmentedControl {
         let n = count.max(1);
         let font = r.font;
         let mut root = row()
-            .role(if self.as_tabs { "tablist" } else { "radiogroup" })
-            .focus_group()
             .h(height)
             .center_y()
             .radius(radius)
@@ -548,12 +547,15 @@ impl SegmentedControl {
                 color: c.border_base,
                 ..Default::default()
             });
-        if self.as_tabs {
-            root = root.orientation(Orientation::Horizontal);
-        }
-        if let Some(l) = self.label {
-            root = root.label(l);
-        }
+        let tablist_label = if self.as_tabs {
+            self.label
+        } else {
+            root = root.role("radiogroup").focus_group();
+            if let Some(l) = self.label {
+                root = root.label(l);
+            }
+            None
+        };
         // Keep the existing flex-row + absolute-indicator path for non-icon-only fixed-point
         // controls so default `SegmentedControl::new` behaviour stays unchanged.
         let uses_grid = matches!(rw, ResolvedWidth::Fit | ResolvedWidth::Segment(_))
@@ -598,7 +600,7 @@ impl SegmentedControl {
             }
             _ => {}
         }
-        let seg_role = if self.as_tabs { "tab" } else { "radio" };
+        let mut tab_items = if self.as_tabs { Vec::with_capacity(count) } else { Vec::new() };
         let mut extras = self.segments.into_iter();
         for (i, l) in self.labels.into_iter().enumerate() {
             let extra = extras.next().unwrap_or_default();
@@ -635,28 +637,33 @@ impl SegmentedControl {
                 r.padding_x
             };
 
+            let seg_key = format!("segment{i}");
+            let tab_label = self.as_tabs.then(|| a11y_name.unwrap_or("").to_owned());
             let mut seg = row()
-                .key(format!("segment{i}"))
-                .role(seg_role)
-                .focusable(st != State::Disabled)
-                .focus_selected(on)
-                .disabled(st == State::Disabled)
-                .position_in_set(i + 1, n)
+                .key(seg_key.clone())
                 .shrink()
                 .h(inner_h)
                 .px(seg_pad_x)
                 .gap(6.0)
                 .center()
                 .radius(inner_r);
+            if !self.as_tabs {
+                seg = seg
+                    .role("radio")
+                    .focusable(st != State::Disabled)
+                    .focus_selected(on)
+                    .disabled(st == State::Disabled)
+                    .position_in_set(i + 1, n);
+                if let Some(name) = a11y_name {
+                    seg = seg.label(name);
+                }
+            }
             seg = match (&sized, rw) {
                 (Some(ws), _) => seg.w(ws[i]),
                 (None, ResolvedWidth::Segment(seg_w)) => seg.w(seg_w),
                 (None, ResolvedWidth::Fit) if hide_label => seg.min_w(inner_h).grow(1.0),
                 _ => seg.grow(1.0),
             };
-            if let Some(name) = a11y_name {
-                seg = seg.label(name);
-            }
             if let Some(t) = tip {
                 seg = seg.help(t);
             }
@@ -677,9 +684,14 @@ impl SegmentedControl {
             if let Some(sc) = formatted_shortcut {
                 seg = seg.shortcut_hint(sc);
             }
-            if let Some(ctrl) = extra.controls {
-                seg = seg.controls(ctrl);
-            }
+            let tab_controls = if self.as_tabs {
+                extra.controls
+            } else {
+                if let Some(ctrl) = extra.controls {
+                    seg = seg.controls(ctrl);
+                }
+                None
+            };
             if let Some(ic) = extra.icon {
                 let mut glyph = icon(ic, r.icon_size).key("icon").color(ink).a11y_hidden();
                 if hovers {
@@ -720,8 +732,30 @@ impl SegmentedControl {
             {
                 seg = p(i)(seg);
             }
-            root = root.child(seg);
+            if self.as_tabs {
+                let mut item = headless::TabItem::new(seg_key, tab_label.unwrap_or_default())
+                    .disabled(st == State::Disabled)
+                    .trigger(seg);
+                if let Some(ctrl) = tab_controls {
+                    item = item.controls(ctrl);
+                }
+                tab_items.push(item);
+            } else {
+                root = root.child(seg);
+            }
         }
-        root
+        if self.as_tabs {
+            let mut tabs = headless::Tabs::new("")
+                .orientation(Orientation::Horizontal)
+                .selected_opt(self.selected)
+                .tablist(root)
+                .tabs(tab_items);
+            if let Some(l) = tablist_label {
+                tabs = tabs.label(l);
+            }
+            tabs.build_tablist()
+        } else {
+            root
+        }
     }
 }
