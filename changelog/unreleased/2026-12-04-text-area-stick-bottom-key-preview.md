@@ -1,0 +1,1 @@
+- Add `TextArea::stick_bottom(bool)` (default `false`) to configure `ScrollSpec::stick_bottom` on `TextArea`'s internal `auto_grow` and `max_height` scroll viewports, and `TextArea::on_key_preview` to attach `El::on_key_preview` on `TextArea`'s outer container (skipped when disabled). (#3671)
