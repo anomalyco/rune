@@ -508,11 +508,11 @@ fn paste_keeps_single_line_fields_on_one_line() {
     single.set_single_line(true);
     let mut multi = TextEdit::new("");
     for e in [&mut secure, &mut single, &mut multi] { e.paste("a\tb\r\nc\u{2028}d"); }
-    assert_eq!(secure.text, "abcd");
-    assert_eq!(single.text, "abcd");
+    assert_eq!(secure.text, "a\tbcd");
+    assert_eq!(single.text, "a\tbcd");
     assert_eq!(multi.text, "a\tb\nc\u{2028}d");
     single.ime(&Ime::Commit("x\ny".into()));
-    assert_eq!(single.text, "abcdxy");
+    assert_eq!(single.text, "a\tbcdxy");
 }
 
 #[test]

@@ -115,7 +115,7 @@ use direction_keys::FieldDir;
 use display_map::PlainMapCache;
 use history::{EditKind, EditedTag, Group};
 use multi_caret::SecondaryCaret;
-use replace::count_newlines;
+use replace::{count_newlines, is_line_break};
 use secure::LineMode;
 use typing::Typing;
 

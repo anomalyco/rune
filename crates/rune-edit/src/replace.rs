@@ -38,27 +38,40 @@ pub(crate) fn count_newlines(s: &[u8]) -> usize {
     s.chunks(255).map(|c| c.iter().fold(0u8, |n, &b| n + (b == b'\n') as u8) as usize).sum()
 }
 
+/// Line breaks that Parley treats as hard breaks (`Whitespace::Newline`): HTML `<input>`'s LF
+/// and CR plus Unicode LS (U+2028) and PS (U+2029).
+pub(crate) fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 impl TextEdit {
-    /// Text typed, pasted or committed into this field. Single-line fields drop control
-    /// characters, line breaks included (stripped, as `<input type=text>` does); multi-line
-    /// fields fold CRLF to LF (and multi-line secure fields also drop control characters other
-    /// than `\n` and `\t`). Sized up front so no partial copy of a secret is left behind by a
+    /// Text typed, pasted or committed into this field. Single-line fields strip only line breaks
+    /// (`\n`, `\r`, U+2028, U+2029 — matching HTML `<input type=text>` / `<input type=password>`
+    /// value sanitization plus Parley's hard-break separators) so tabs and other characters in
+    /// pasted values and passwords stay intact; multi-line fields normalize CRLF (and lone CR in
+    /// secure fields) to LF. Sized up front so no partial copy of a secret is left behind by a
     /// reallocation.
     pub(crate) fn sanitize(&self, s: &str) -> Wiped {
         let mut out = Wiped(String::with_capacity(s.len()));
         if self.is_single_line() {
-            out.extend(s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')));
+            if !s.contains(is_line_break) {
+                out.push_str(s);
+            } else {
+                out.extend(s.chars().filter(|&c| !is_line_break(c)));
+            }
         } else if self.secure {
-            let mut chars = s.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\r' {
-                    if chars.peek() != Some(&'\n') {
-                        out.push('\n');
+            if !s.contains('\r') {
+                out.push_str(s);
+            } else {
+                let mut chars = s.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\r' {
+                        if chars.peek() != Some(&'\n') {
+                            out.push('\n');
+                        }
+                    } else {
+                        out.push(c);
                     }
-                    continue;
-                }
-                if (!c.is_control() || matches!(c, '\n' | '\t')) && !matches!(c, '\u{2028}' | '\u{2029}') {
-                    out.push(c);
                 }
             }
         } else if !s.contains('\r') {

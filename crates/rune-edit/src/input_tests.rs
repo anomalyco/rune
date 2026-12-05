@@ -279,3 +279,73 @@ fn media_keys_are_ignored_by_editable_and_read_only_text_edits() {
         assert_eq!(e, snap, "media key {mk:?} must leave TextEdit untouched");
     }
 }
+
+#[test]
+fn single_line_and_secure_fields_strip_only_line_breaks_keeping_tabs_and_controls() {
+    // Issue #3700 repro: pasting a password with a tab into a single-line secure field keeps `\t`.
+    let mut pw = TextEdit::new("").secure();
+    pw.paste("a\tb");
+    assert_eq!(pw.text, "a\tb");
+    assert_eq!(pw.display().0, "•••");
+    let bullet = '•'.len_utf8();
+    assert_eq!(pw.display_index(1), bullet);
+    assert_eq!(pw.model_index(bullet), 1);
+    assert_eq!(pw.display_index(2), 2 * bullet);
+    assert_eq!(pw.model_index(2 * bullet), 2);
+
+    // Single-line plain and secure fields strip LF, CR, U+2028, and U+2029, while keeping `\t`
+    // and other control characters (matching HTML `<input>` value sanitization + Parley's
+    // hard-break separators).
+    let payload = "a\tb\x00\x07\x0b\x0c\x1b\x7f\u{0085}c\r\nd\re\nf\u{2028}g\u{2029}h";
+    let expected = "a\tb\x00\x07\x0b\x0c\x1b\x7f\u{0085}cdefgh";
+    let mut single_plain = TextEdit::new("");
+    single_plain.set_single_line(true);
+    let mut single_secure = TextEdit::new("").secure();
+    single_secure.set_single_line(true);
+    for e in [&mut single_plain, &mut single_secure] {
+        e.paste(payload);
+        assert_eq!(e.text, expected);
+    }
+
+    // Confirm Parley lays out the kept single-line text (with tabs and non-newline controls)
+    // on strictly one line.
+    let mut ts = TextSystem::default();
+    let layout = ts.layout_rich(&single_plain.text, &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    assert_eq!(layout.len(), 1, "kept tabs and non-newline controls must stay on one layout line");
+
+    // IME commits into a single-line field follow the same rule.
+    let mut ime_single = TextEdit::new("");
+    ime_single.set_single_line(true);
+    ime_single.ime(&Ime::Commit("a\tb\x07\r\nc\u{2029}d".into()));
+    assert_eq!(ime_single.text, "a\tb\x07cd");
+
+    // `Key::Text` containing a tab (e.g. web_secure / soft-keyboard commits) keeps `\t`, while
+    // physical `Key::Tab` and raw control-only `Key::Text` (ESC, LF, CR, SOH) still do not insert.
+    let mut key_single = TextEdit::new("");
+    key_single.set_single_line(true);
+    let mut key_secure = TextEdit::new("").secure();
+    for e in [&mut key_single, &mut key_secure] {
+        e.key(&plain(Key::Tab), None);
+        e.key(&plain(Key::Text("\x1b".into())), None);
+        e.key(&plain(Key::Text("\x01".into())), None);
+        e.key(&plain(Key::Text("\n".into())), None);
+        e.key(&plain(Key::Text("\r".into())), None);
+        assert_eq!(e.text, "");
+        e.key(&plain(Key::Text("a\tb".into())), None);
+        e.key(&plain(Key::Text("\t".into())), None);
+        assert_eq!(e.text, "a\tb\t");
+    }
+
+    // Single-line rich HTML paste keeps tabs from `<pre>` while flattening line breaks and keeping marks.
+    let mut rich_single = TextEdit::new("").rich();
+    rich_single.set_single_line(true);
+    rich_single.paste_html("<pre>a\tb</pre><p><b>c</b></p>", "a\tb\nc");
+    assert_eq!(rich_single.text, "a\tb c");
+    assert_eq!(rich_single.marks(), &[MarkRange::new(4..5, Mark::Bold)]);
+
+    // Multi-line secure fields normalize CRLF and lone CR to LF without stripping tabs or controls.
+    let mut multi_secure = TextEdit::new("").secure();
+    multi_secure.set_single_line(false);
+    multi_secure.paste("a\tb\x07c\r\nd\re");
+    assert_eq!(multi_secure.text, "a\tb\x07c\nd\ne");
+}

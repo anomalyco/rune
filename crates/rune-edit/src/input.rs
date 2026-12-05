@@ -136,7 +136,7 @@ impl TextEdit {
         match &ev.key {
             Key::Text(_) if read_only => {}
             Key::Text(s) => {
-                if s.chars().any(|c| !c.is_control() || (!self.is_single_line() && matches!(c, '\n' | '\r' | '\t'))) {
+                if s.chars().any(|c| !c.is_control() || c == '\t' || (!self.is_single_line() && matches!(c, '\n' | '\r'))) {
                     let s = self.sanitize(s);
                     if !s.is_empty() {
                         let kind = if s.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };
@@ -596,7 +596,7 @@ impl TextEdit {
             let mut byte_map = vec![0usize; frag.text.len() + 1];
             for (i, ch) in frag.text.char_indices() {
                 byte_map[i] = clean.len();
-                if !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}') {
+                if !is_line_break(ch) {
                     clean.push(ch);
                 } else if ch == '\n' && !clean.ends_with(' ') && !clean.is_empty() {
                     clean.push(' ');
