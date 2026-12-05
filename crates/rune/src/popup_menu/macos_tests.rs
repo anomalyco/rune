@@ -93,7 +93,45 @@ fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(mtm: Mai
     assert!(all_items_cleared(&menu_ref), "targets must clear on unwind too");
 }
 
+#[test]
+fn symbol_items_request_visible_image() { crate::testing::on_main(); }
+
+#[allow(unsafe_code)]
+fn symbol_items_request_visible_image_on_main(mtm: MainThreadMarker) {
+    let spec = PopupMenu::new()
+        .item(PopupItem::new("plain", "Plain"))
+        .item(PopupItem::new("folder", "Folder").symbol("folder"))
+        .submenu("More", PopupMenu::new().item(PopupItem::new("copy", "Copy").symbol("doc.on.doc")));
+    let owned = make_owned(mtm, &spec);
+    let plain = owned.menu.itemAtIndex(0).expect("plain item");
+    let folder = owned.menu.itemAtIndex(1).expect("folder item");
+    let sub_item = owned.menu.itemAtIndex(2).expect("submenu item");
+    let sub_copy = sub_item.submenu().expect("submenu").itemAtIndex(0).expect("submenu copy item");
+
+    // SAFETY: `image` returns an optional `NSImage` on any macOS version; `respondsToSelector:`
+    // guards the macOS 27+ `preferredImageVisibility` getter, which returns an `NSInteger`.
+    unsafe {
+        let plain_img: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = objc2::msg_send![&*plain, image];
+        let folder_img: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = objc2::msg_send![&*folder, image];
+        let sub_copy_img: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = objc2::msg_send![&*sub_copy, image];
+        assert!(plain_img.is_none(), "item without symbol has no image");
+        assert!(folder_img.is_some(), "top-level symbol item gets an NSImage");
+        assert!(sub_copy_img.is_some(), "submenu symbol item gets an NSImage");
+
+        let has_visibility: bool = objc2::msg_send![&*folder, respondsToSelector: objc2::sel!(preferredImageVisibility)];
+        if has_visibility {
+            let plain_vis: isize = objc2::msg_send![&*plain, preferredImageVisibility];
+            let folder_vis: isize = objc2::msg_send![&*folder, preferredImageVisibility];
+            let sub_copy_vis: isize = objc2::msg_send![&*sub_copy, preferredImageVisibility];
+            assert_eq!(plain_vis, 0, "item without symbol keeps default automatic visibility");
+            assert_eq!(folder_vis, super::IMAGE_VISIBILITY_VISIBLE, "top-level symbol item requests visible image");
+            assert_eq!(sub_copy_vis, super::IMAGE_VISIBILITY_VISIBLE, "submenu symbol item requests visible image");
+        }
+    }
+}
+
 crate::testing::register_main_thread_tests! {
     cancelled_session_still_clears_menu_and_submenu_targets => cancelled_session_still_clears_menu_and_submenu_targets_on_main,
     normal_and_unwinding_sessions_clear_targets_and_resolve_once => normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main,
+    symbol_items_request_visible_image => symbol_items_request_visible_image_on_main,
 }

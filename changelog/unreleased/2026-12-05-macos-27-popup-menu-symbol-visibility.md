@@ -1,0 +1,1 @@
+- **macOS 27 popup menu SF Symbols (`rune`)**: `PopupItem::symbol` now sets `NSMenuItem.preferredImageVisibility` to `.visible` (`1`) when `setPreferredImageVisibility:` is available, so SF Symbols stay visible on macOS 27+ (where AppKit hides menu item images under the default `.automatic` visibility) while keeping macOS 26 and earlier unchanged. (#3852)
