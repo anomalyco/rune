@@ -1,8 +1,8 @@
 use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, row};
 
-use crate::{Acts, Kit, State};
+use crate::{Acts, Kit, State, headless};
 
-use super::{ActionButton, EditActs, action_button, editor_input, field_shell, name_field, trailing_slot};
+use super::{ActionButton, EditActs, action_button, editor_input, field_shell, trailing_slot};
 
 enum Leading {
     Icon(&'static Icon),
@@ -77,7 +77,7 @@ impl TextInput {
         self
     }
     pub fn animate_edit_layout(mut self) -> Self {
-        self.edits.handlers.push(Box::new(El::animate_edit_layout));
+        self.edits.animate_edit_layout();
         self
     }
     /// The value's direction (`El::dir`): `Direction::Auto` takes it from the text's first strong
@@ -304,24 +304,23 @@ impl TextInput {
         let m = k.field_metrics();
         let base: f32 = if self.large { m.large_height } else { m.height };
         let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
-        let field = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
-            .single_line()
+        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
             .grow(1.0)
             .shrink()
             .min_w(0.0);
-        let mut field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
+        let field = headless::TextField::wrap(raw)
+            .single_line()
+            .label_opt(self.label)
+            .placeholder_text(self.placeholder)
+            .description_opt(self.description)
+            .disabled(disabled)
             .invalid(self.invalid)
-            .read_only(self.read_only);
-        if self.secure {
-            field = field.secure();
-        }
-        if let Some(mode) = self.auto_complete {
-            field = field.auto_complete(mode);
-        }
-        if let Some(key) = self.active.clone() {
-            field = field.active_descendant(key);
-        }
-        let field = self.edits.apply(field, disabled);
+            .read_only(self.read_only)
+            .secure(self.secure)
+            .auto_complete_opt(self.auto_complete)
+            .active_descendant(self.active)
+            .with_edits(self.edits)
+            .build();
         // The value stops at the box's padding: a placeholder or value longer than the box is cut
         // there, as an `input` cuts its own text, rather than running on to the border.
         let mut value = row().key("value").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().clip_rounded(0.0);
@@ -341,8 +340,7 @@ impl TextInput {
         }
         value = value.child(field);
         // The editor inside carries the name; the box only routes presses to it.
-        let mut e = row()
-            .role("textbox")
+        let mut e = headless::TextField::textbox_container(row())
             .h(height)
             .pr(m.padding_x)
             .gap(8.0)

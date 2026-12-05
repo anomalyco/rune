@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod color_picker;
 mod controls;
 mod disclosure;
 mod dismiss;
@@ -22,8 +23,16 @@ mod listbox;
 mod overlay;
 mod popover;
 mod roving;
+pub mod shortcut;
 mod tabs;
+pub mod text_field;
 
+pub use color_picker::ColorFormat;
+pub use color_picker::ColorOutcome;
+pub use color_picker::ColorPicker;
+pub use color_picker::ColorPickerLabel;
+pub use color_picker::Hsv;
+pub use color_picker::Hsva;
 pub use controls::Button;
 pub use controls::Checkbox;
 pub use controls::Switch;
@@ -64,10 +73,19 @@ pub use roving::ListNav;
 pub use roving::RovingAxis;
 pub use roving::RovingFocus;
 pub use roving::RovingOutcome;
+pub use shortcut::ShortcutRecorder;
+pub use shortcut::ShortcutRecorderState;
+pub use shortcut::ShortcutStep;
+pub use shortcut::shortcut_error_message;
 pub use tabs::TabActivation;
 pub use tabs::TabItem;
 pub use tabs::TabState;
 pub use tabs::Tabs;
+pub use text_field::EditActs;
+pub use text_field::FieldGroup;
+pub use text_field::TextField;
+pub use text_field::join_description;
+pub use text_field::name_field;
 
 use rune::{El, Tx};
 

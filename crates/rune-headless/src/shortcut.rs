@@ -1,0 +1,504 @@
+//! Headless physical shortcut recorder state machine ([`ShortcutRecorderState`]), default error
+//! wording ([`shortcut_error_message`]), and WAI-ARIA / input builder ([`ShortcutRecorder`]).
+//!
+//! Carries zero visual chrome: callers supply any [`El`] presentation while reusing the exact
+//! capture machine (held-modifier previews, key-repeat & release swallowing, Escape cancel,
+//! Backspace clear, modifier requirement check, refusal retention until a new chord starts, and
+//! focus-loss cancellation even while disabled).
+
+use std::rc::Rc;
+
+use rune::{El, Mods, PhysicalInput, PhysicalKeyCode, Shortcut, ShortcutError, Tx};
+
+/// Default accessible placeholder / value when idle with no shortcut recorded.
+pub const DEFAULT_PLACEHOLDER: &str = "Record shortcut";
+/// Default accessible placeholder / value while actively capturing a shortcut.
+pub const DEFAULT_RECORDING_PLACEHOLDER: &str = "Press shortcut";
+/// Default accessible description announced while actively capturing a shortcut.
+pub const DEFAULT_RECORDING_DESCRIPTION: &str = "Press a shortcut. Escape cancels; Backspace clears.";
+
+/// A recorder's value and its capture, as one explicit machine (Desktop's keybind capture,
+/// `app/src/settings/keybinds/machine.ts`: idle or capturing). Only a capture has an error, and
+/// only an error has the chord it refused.
+#[derive(Clone, Debug, Default)]
+pub struct ShortcutRecorderState {
+    shortcut: Option<Shortcut>,
+    phase: Recording,
+    /// The modifiers held now, which a capture shows as it waits for a key.
+    held: Mods,
+    unregistered: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+enum Recording {
+    #[default]
+    Idle,
+    /// Waiting for a chord; `refusal` is the last one refused, until a new chord starts, and
+    /// `finishing` is the key that ended or refused it, whose repeats and release are swallowed.
+    Capturing { refusal: Option<Refusal>, finishing: Option<PhysicalKeyCode> },
+    /// The capture is over, and the key that ended it still swallows its repeats and release.
+    Swallowing { key: PhysicalKeyCode },
+}
+
+impl Recording {
+    fn finishing(&self) -> Option<PhysicalKeyCode> {
+        match self {
+            Recording::Capturing { finishing, .. } => *finishing,
+            Recording::Swallowing { key } => Some(*key),
+            Recording::Idle => None,
+        }
+    }
+
+    fn finishing_mut(&mut self) -> Option<&mut Option<PhysicalKeyCode>> {
+        match self {
+            Recording::Capturing { finishing, .. } => Some(finishing),
+            Recording::Idle | Recording::Swallowing { .. } => None,
+        }
+    }
+
+    fn refusal_mut(&mut self) -> Option<&mut Option<Refusal>> {
+        match self {
+            Recording::Capturing { refusal, .. } => Some(refusal),
+            Recording::Idle | Recording::Swallowing { .. } => None,
+        }
+    }
+}
+
+/// Why a chord was refused, and the chord (`None` for a refused clear or a key that can't be one).
+#[derive(Clone, Debug)]
+struct Refusal {
+    error: ShortcutError,
+    chord: Option<Shortcut>,
+}
+
+/// Result of feeding one [`PhysicalInput`] into [`ShortcutRecorderState::step_physical`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutStep {
+    /// Event was not relevant to this recorder (let it propagate).
+    Pass,
+    /// Event was handled internally (swallowed repeat/release, modifier preview, cancel,
+    /// unchanged chord, or local modifier refusal).
+    Consumed,
+    /// A new shortcut (`Some`) or clear (`None`) should be validated/registered by the caller,
+    /// who must pass the outcome back to [`ShortcutRecorderState::finish_change`].
+    Propose(Option<Shortcut>),
+}
+
+enum Outcome {
+    Pass,
+    Consumed,
+    Change(Option<Shortcut>),
+}
+
+impl ShortcutRecorderState {
+    /// Creates a new recorder state initialized to `shortcut`.
+    pub fn new(shortcut: Option<Shortcut>) -> Self {
+        Self { shortcut, ..Self::default() }
+    }
+
+    /// Returns the currently committed shortcut, if any.
+    pub fn shortcut(&self) -> Option<&Shortcut> {
+        self.shortcut.as_ref()
+    }
+
+    /// Returns `true` while the recorder is actively waiting for a chord.
+    pub fn is_recording(&self) -> bool {
+        matches!(self.phase, Recording::Capturing { .. })
+    }
+
+    /// Returns the modifiers currently held during capture.
+    pub fn held_modifiers(&self) -> Mods {
+        self.held
+    }
+
+    fn refusal(&self) -> Option<&Refusal> {
+        match &self.phase {
+            Recording::Capturing { refusal, .. } => refusal.as_ref(),
+            Recording::Idle | Recording::Swallowing { .. } => None,
+        }
+    }
+
+    /// Returns the error from the most recently refused chord in the active capture.
+    pub fn error(&self) -> Option<&ShortcutError> {
+        self.refusal().map(|r| &r.error)
+    }
+
+    /// The chord `on_change` just refused, until another chord starts.
+    pub fn refused(&self) -> Option<&Shortcut> {
+        self.refusal().and_then(|r| r.chord.as_ref())
+    }
+
+    /// The shortcut isn't registered (it failed at launch, say): recording the same chord
+    /// proposes it through `on_change` again instead of being a no-op, until a change succeeds.
+    pub fn mark_unregistered(&mut self) {
+        self.unregistered = true;
+    }
+
+    /// Enters capture mode and clears any prior refusal.
+    pub fn begin(&mut self) {
+        self.phase = Recording::Capturing { refusal: None, finishing: None };
+    }
+
+    /// Ends the capture, keeping a finishing key in swallow mode so its repeats and release do
+    /// not leak to the rest of the UI.
+    pub fn cancel(&mut self) {
+        self.phase = match self.phase.finishing() {
+            Some(key) => Recording::Swallowing { key },
+            None => Recording::Idle,
+        };
+        self.held = Mods::default();
+    }
+
+    /// Returns the display keycaps for the current visual state: the refused chord if one is
+    /// shown, otherwise held modifiers while capturing, otherwise the committed shortcut.
+    pub fn keycaps(&self) -> Vec<String> {
+        if let Some(refused) = self.refused() {
+            refused.keycaps()
+        } else if self.is_recording() {
+            rune::modifier_keycaps(self.held)
+        } else {
+            self.shortcut.as_ref().map(Shortcut::keycaps).unwrap_or_default()
+        }
+    }
+
+    fn input(&mut self, event: &PhysicalInput) -> Outcome {
+        match *event {
+            PhysicalInput::FocusLost => {
+                let active = !matches!(self.phase, Recording::Idle);
+                self.cancel();
+                self.phase = Recording::Idle;
+                if active { Outcome::Consumed } else { Outcome::Pass }
+            }
+            PhysicalInput::Modifiers(mods) => {
+                self.hold(mods);
+                if self.is_recording() { Outcome::Consumed } else { Outcome::Pass }
+            }
+            PhysicalInput::Key { key, mods, pressed, repeat, .. } => {
+                self.hold(mods);
+                if self.phase.finishing() == Some(key) {
+                    if !pressed {
+                        match self.phase.finishing_mut() {
+                            Some(finishing) => *finishing = None,
+                            None => self.phase = Recording::Idle,
+                        }
+                    }
+                    return Outcome::Consumed;
+                }
+                if !self.is_recording() {
+                    return Outcome::Pass;
+                }
+                if !pressed || repeat || is_modifier(key) {
+                    return Outcome::Consumed;
+                }
+                if let Some(finishing) = self.phase.finishing_mut() {
+                    *finishing = Some(key);
+                }
+                if key == PhysicalKeyCode::Escape {
+                    self.cancel();
+                    return Outcome::Consumed;
+                }
+                if key == PhysicalKeyCode::Backspace {
+                    return Outcome::Change(None);
+                }
+                match Shortcut::from_physical_key(key, mods) {
+                    Ok(shortcut) => Outcome::Change(Some(shortcut)),
+                    Err(error) => {
+                        self.refuse(error, None);
+                        Outcome::Consumed
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pressing another modifier starts a new chord: the refused one and its error go.
+    fn hold(&mut self, mods: Mods) {
+        let held = self.held;
+        if ((mods.ctrl && !held.ctrl)
+            || (mods.alt && !held.alt)
+            || (mods.shift && !held.shift)
+            || (mods.cmd && !held.cmd)
+            || (mods.logo && !held.logo))
+            && let Some(refusal) = self.phase.refusal_mut()
+        {
+            *refusal = None;
+        }
+        self.held = mods;
+    }
+
+    /// `chord` was refused with `error`: the capture goes on, showing both.
+    fn refuse(&mut self, error: ShortcutError, chord: Option<Shortcut>) {
+        if let Some(refusal) = self.phase.refusal_mut() {
+            *refusal = Some(Refusal { error, chord });
+        }
+    }
+
+    /// Processes a physical input event, enforcing `disabled` (while still cancelling on
+    /// [`PhysicalInput::FocusLost`]) and `allow_unmodified` modifier requirements.
+    pub fn step_physical(
+        &mut self,
+        event: &PhysicalInput,
+        disabled: bool,
+        allow_unmodified: bool,
+    ) -> ShortcutStep {
+        if disabled && !matches!(event, PhysicalInput::FocusLost) {
+            return ShortcutStep::Pass;
+        }
+        match self.input(event) {
+            Outcome::Pass => ShortcutStep::Pass,
+            Outcome::Consumed => ShortcutStep::Consumed,
+            Outcome::Change(next) => {
+                if let Some(Err(error)) =
+                    next.as_ref().filter(|_| !allow_unmodified).map(Shortcut::require_modifier)
+                {
+                    self.refuse(error, next);
+                    return ShortcutStep::Consumed;
+                }
+                if self.shortcut == next && !self.unregistered {
+                    self.finish_change(next, Ok(()));
+                    return ShortcutStep::Consumed;
+                }
+                ShortcutStep::Propose(next)
+            }
+        }
+    }
+
+    /// Completes a [`ShortcutStep::Propose`] with the application's registration result.
+    pub fn finish_change(&mut self, next: Option<Shortcut>, result: Result<(), ShortcutError>) {
+        match result {
+            Ok(()) => {
+                self.shortcut = next;
+                self.unregistered = false;
+                self.cancel();
+            }
+            Err(error) => self.refuse(error, next),
+        }
+    }
+}
+
+fn is_modifier(key: PhysicalKeyCode) -> bool {
+    use PhysicalKeyCode::*;
+    matches!(
+        key,
+        ShiftLeft
+            | ShiftRight
+            | ControlLeft
+            | ControlRight
+            | AltLeft
+            | AltRight
+            | SuperLeft
+            | SuperRight
+            | Fn
+            | FnLock
+    )
+}
+
+/// The recorder's default error text, for `error_message` closures to fall back on:
+/// `"⇧⌘K is already in use."`, or `"Add ⌘, ⌃ or ⌥."` for a chord without a modifier. The refused
+/// chord is `None` when clearing was refused.
+pub fn shortcut_error_message(error: &ShortcutError, shortcut: Option<&Shortcut>) -> String {
+    let Some(shortcut) = shortcut else {
+        return if matches!(error, ShortcutError::InvalidAccelerator(_)) {
+            "That key can't be part of a shortcut.".into()
+        } else {
+            "The shortcut couldn't be cleared.".into()
+        };
+    };
+    let chord = shortcut.keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" });
+    match error {
+        ShortcutError::InvalidAccelerator(_) if shortcut.require_modifier().is_err() => {
+            if cfg!(target_os = "macos") {
+                "Add ⌘, ⌃ or ⌥.".into()
+            } else {
+                "Add Ctrl, Alt or Super.".into()
+            }
+        }
+        ShortcutError::Conflict => format!("{chord} is already in use."),
+        ShortcutError::Unsupported => "This desktop doesn't support global shortcuts.".into(),
+        ShortcutError::PermissionDenied => format!("Permission to use {chord} was declined."),
+        _ => format!("{chord} couldn't be registered."),
+    }
+}
+
+/// Shared state-access closure type for [`ShortcutRecorder`].
+pub type ShortcutAccess<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderState>;
+/// Shared change-validation callback type for [`ShortcutRecorder`].
+pub type ShortcutChange<S> = Rc<dyn Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutError>>;
+
+/// Decorates an arbitrary visual [`El`] with a shortcut recorder's WAI-ARIA `button` role,
+/// focusability, disabled state, accessible name / value, and active-recording description.
+pub fn decorate_control(
+    control: El,
+    key: &str,
+    state: &ShortcutRecorderState,
+    label: Option<String>,
+    placeholders: (&str, &str),
+    recording_description: &str,
+    disabled: bool,
+) -> El {
+    let labels = state.keycaps();
+    let placeholder = if state.is_recording() { placeholders.1 } else { placeholders.0 };
+    let keys = if labels.is_empty() { placeholder.to_owned() } else { labels.join(" ") };
+    let mut control = control.key(key).role("button").focusable(!disabled).disabled(disabled);
+    control = match label {
+        Some(name) => control.label(name).a11y_value(keys),
+        None => control.label(keys),
+    };
+    if state.is_recording() && !recording_description.is_empty() {
+        control = control.description(recording_description);
+    }
+    control
+}
+
+/// Headless shortcut recorder wrapping a caller-supplied visual [`El`] with `role="button"`,
+/// focusability, accessible name / value / recording description, press-to-record activation, and
+/// physical-input capture wiring.
+pub struct ShortcutRecorder<S> {
+    key: String,
+    state: ShortcutRecorderState,
+    content: El,
+    label: Option<String>,
+    idle_placeholder: String,
+    recording_placeholder: String,
+    recording_description: String,
+    disabled: bool,
+    unmodified: bool,
+    access: ShortcutAccess<S>,
+    change: Option<ShortcutChange<S>>,
+}
+
+impl<S: 'static> ShortcutRecorder<S> {
+    /// Wraps `content` as a headless shortcut recorder keyed `key`.
+    pub fn new(
+        key: impl Into<String>,
+        state: &ShortcutRecorderState,
+        content: El,
+        access: impl for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderState + 'static,
+    ) -> Self {
+        Self::from_rc(key, state, content, Rc::new(access))
+    }
+
+    /// Creates a headless recorder from a pre-wrapped [`ShortcutAccess`] handle.
+    pub fn from_rc(
+        key: impl Into<String>,
+        state: &ShortcutRecorderState,
+        content: El,
+        access: ShortcutAccess<S>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            state: state.clone(),
+            content,
+            label: None,
+            idle_placeholder: DEFAULT_PLACEHOLDER.to_owned(),
+            recording_placeholder: DEFAULT_RECORDING_PLACEHOLDER.to_owned(),
+            recording_description: DEFAULT_RECORDING_DESCRIPTION.to_owned(),
+            disabled: false,
+            unmodified: false,
+            access,
+            change: None,
+        }
+    }
+
+    /// Accessible name describing what the shortcut does (e.g. `"Show window"`). When set, the
+    /// recorded keys (or placeholder) are exposed as the accessible value; when omitted, they name
+    /// the control directly.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Sets or clears the optional accessible name.
+    pub fn label_opt(mut self, label: Option<String>) -> Self {
+        self.label = label;
+        self
+    }
+
+    /// Overrides the fallback text used for the accessible name/value when no keycaps are shown.
+    pub fn placeholders(
+        mut self,
+        idle: impl Into<String>,
+        recording: impl Into<String>,
+    ) -> Self {
+        self.idle_placeholder = idle.into();
+        self.recording_placeholder = recording.into();
+        self
+    }
+
+    /// Overrides the accessible description announced while actively recording.
+    pub fn recording_description(mut self, desc: impl Into<String>) -> Self {
+        self.recording_description = desc.into();
+        self
+    }
+
+    /// Registers the validation / registration callback invoked on proposed chord changes.
+    pub fn on_change(
+        mut self,
+        change: impl Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutError> + 'static,
+    ) -> Self {
+        self.change = Some(Rc::new(change));
+        self
+    }
+
+    /// Installs a pre-wrapped optional [`ShortcutChange`] callback.
+    pub fn on_change_rc(mut self, change: Option<ShortcutChange<S>>) -> Self {
+        self.change = change;
+        self
+    }
+
+    /// Whether chords without a primary modifier (`Ctrl`, `Alt`, `Cmd`/`Super`) are proposed to
+    /// `on_change` instead of refused locally (default `false`).
+    pub fn allow_unmodified(mut self, allow: bool) -> Self {
+        self.unmodified = allow;
+        self
+    }
+
+    /// Disables pressing and capturing on the control (while still cancelling an active capture if
+    /// [`PhysicalInput::FocusLost`] arrives).
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Marks an error message element with `key("error")` and `role("alert")`.
+    pub fn error_alert(content: El) -> El {
+        content.key("error").role("alert")
+    }
+
+    /// Returns `content` decorated with ARIA semantics, press-to-record, and physical-input
+    /// capture handling.
+    pub fn build(self) -> El {
+        let disabled = self.disabled;
+        let unmodified = self.unmodified;
+        let mut control = decorate_control(
+            self.content,
+            &self.key,
+            &self.state,
+            self.label,
+            (&self.idle_placeholder, &self.recording_placeholder),
+            &self.recording_description,
+            disabled,
+        );
+        if !disabled {
+            let access = self.access.clone();
+            control = control.on_press(move |s: &mut S| access(s).begin());
+        }
+        let access = self.access;
+        let change = self.change;
+        control.on_physical_input(move |s: &mut S, event, tx| {
+            match access(s).step_physical(event, disabled, unmodified) {
+                ShortcutStep::Pass => false,
+                ShortcutStep::Consumed => true,
+                ShortcutStep::Propose(next) => {
+                    let result = change.as_ref().map_or(Ok(()), |f| f(s, next.as_ref(), tx));
+                    access(s).finish_change(next, result);
+                    true
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "shortcut_tests.rs"]
+mod tests;

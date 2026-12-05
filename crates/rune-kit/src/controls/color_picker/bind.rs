@@ -2,14 +2,12 @@
 
 use std::rc::Rc;
 
-use rune::{El, TextEdit, Tx};
+use rune::{StateAccess, TextEdit, Tx};
 
 use super::{ColorInputState, Hsv};
-use crate::{Button, NumberField, TextInput};
-pub(super) use crate::controls::erased::{
-    DragFn, Erased, KeyFn, SetFn, StepFn, StepLimitFn as LimitFn, TxFn,
-};
 use crate::controls::erased::{self, Typed, downcast_state};
+pub(super) use crate::controls::erased::{Erased, SetFn, TxFn};
+use crate::{Button, NumberField, TextInput};
 
 pub(super) type ChangeFn = SetFn<Hsv>;
 pub(super) type LensFn = erased::LensFn<TextEdit>;
@@ -36,12 +34,7 @@ pub(super) fn erase_inputs_lens<S: 'static>(
 }
 
 pub(super) trait Bind {
-    fn drag(&self, e: El, f: DragFn) -> El;
-    fn key(&self, e: El, f: KeyFn) -> El;
-    fn step(&self, e: El, f: StepFn) -> El;
-    fn step_limit(&self, e: El, f: LimitFn) -> El;
-    fn set_value(&self, e: El, f: SetFn) -> El;
-    fn press(&self, e: El, f: TxFn) -> El;
+    fn with_state(&self, access: StateAccess<'_>, f: &mut dyn FnMut(&mut Erased));
     fn button_press(&self, b: Button, f: TxFn) -> Button;
     fn hex(&self, t: TextInput, change: TxFn, submit: TxFn, blur: TxFn) -> TextInput;
     fn hex_input(
@@ -67,12 +60,9 @@ pub(super) fn typed<S: 'static>() -> Rc<dyn Bind> {
 }
 
 impl<S: 'static> Bind for Typed<S> {
-    fn drag(&self, e: El, f: DragFn) -> El { self.bind_drag(e, f) }
-    fn key(&self, e: El, f: KeyFn) -> El { self.bind_key(e, f) }
-    fn step(&self, e: El, f: StepFn) -> El { self.bind_step(e, f) }
-    fn step_limit(&self, e: El, f: LimitFn) -> El { self.bind_step_limit(e, f) }
-    fn set_value(&self, e: El, f: SetFn) -> El { self.bind_set_value(e, f) }
-    fn press(&self, e: El, f: TxFn) -> El { self.bind_press(e, f) }
+    fn with_state(&self, access: StateAccess<'_>, f: &mut dyn FnMut(&mut Erased)) {
+        f(access.downcast::<S>());
+    }
     fn button_press(&self, b: Button, f: TxFn) -> Button {
         b.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx))
     }
