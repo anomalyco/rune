@@ -110,6 +110,7 @@ impl TextSystem {
             let k = hash::mix_no_wrap_ranges(k, no_wrap_ranges);
             let k = hash::mix_span_styles(k, span_styles);
             let k = hash::mix_element_features(k, element_features);
+            let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
         // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
@@ -230,11 +231,11 @@ impl TextSystem {
         let _shape_ns = rune_core::marks::Timed::start("text.shape_ns", true);
         let _shape_time = crate::profile::TextScope::enter();
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
-        let tabs = if text.contains('\t') { mono_tab_stops(text, spans, mono_style) } else { Vec::new() };
+        let tabs = if spec.mono_tab_columns.get() > 1 && text.contains('\t') { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { Vec::new() };
         let widen = if tabs.is_empty() { Vec::new() } else { self.mono_tab_widening(&tabs, spans, style, scale) };
         // Parley has no tab stops and fonts draw a tab as a missing glyph (or nothing): shape it
         // as a space, one byte like the tab, so every byte range still holds. Monospace tabs
-        // then widen to the next 4-column stop through word spacing.
+        // then widen to the next `mono_tab_columns`-column stop through word spacing.
         let spaced;
         let text = if text.contains('\t') {
             spaced = zeroize::Zeroizing::new(text.replace('\t', " "));

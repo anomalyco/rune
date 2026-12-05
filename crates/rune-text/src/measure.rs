@@ -590,6 +590,12 @@ pub fn content_widths(text: &str, spans: &[Span], style: TextStyle) -> (f32, f32
     with_text(|t| t.content_widths(text, spans, style))
 }
 
+/// Like [`content_widths`], laid out with [`RichLayoutOptions`] (for example `wrap_anywhere`,
+/// `direction`, or `mono_tab_columns`).
+pub fn content_widths_with(text: &str, spans: &[Span], style: TextStyle, options: RichLayoutOptions) -> (f32, f32) {
+    with_text(|t| t.content_widths_with(text, spans, style, options))
+}
+
 /// The advance in points of `text` set on one line in `style`, unrounded: how much wider a row
 /// of `El::advance_in` cells gets for it, to within a device pixel.
 pub fn advance(text: &str, style: TextStyle) -> f32 {

@@ -286,6 +286,7 @@ impl NodePrint {
             ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
             ("span styles", |t| key(|h| t.cold.span_styles.hash(h)), None),
             ("font features", |t| key(|h| t.cold.font_features.hash(h)), None),
+            ("mono tab columns", |t| u64::from(t.cold.mono_tab_columns.get()), None),
         ];
         parts.iter().find(|(_, k, _)| k(a) != k(b)).map(|&(what, _, show)| Difference {
             path: self.path.clone(),
