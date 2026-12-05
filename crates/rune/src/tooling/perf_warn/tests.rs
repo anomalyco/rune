@@ -501,3 +501,165 @@ fn memo_with_hash_and_region_id_reuse_warn_at_caller_sites() {
         log[1]
     );
 }
+
+#[test]
+fn live_text_ignored_warns_once_per_site_with_caller_location_and_reason() {
+    let _clock = FakeStallClock::new();
+    take_log();
+
+    struct State {
+        tick: u32,
+        live: crate::LiveText,
+        edit: crate::TextEdit,
+        positioned: crate::PositionedText,
+        run: crate::text::Run,
+    }
+
+    let base = line!();
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0);
+        let hi = crate::Color { r: 0.9, g: 0.8, b: 0.1, a: 1.0 };
+        col()
+            .size(300.0, 300.0)
+            .child(
+                crate::text("spanned").key("spanned")
+                    .spans(vec![crate::Span { start: 0, end: 4, weight: Some(700.0), ..Default::default() }])
+                    .live_text(&s.live),
+            )
+            .child(crate::text("link").key("link").link(crate::Link::new(0..4, "https://example.com")).live_text(&s.live))
+            .child(crate::text("pill").key("pill").pill(0..4, crate::PillStyle::default()).live_text(&s.live))
+            .child(crate::text("hi").key("hi").text_highlight(crate::TextHighlight::new(0..2, hi)).live_text(&s.live))
+            .child(crate::text("rev").key("rev").reveal(0.2).live_text(&s.live))
+            .child(crate::text("sec1").key("sec1").secure().live_text(&s.live))
+            .child(crate::text("sec2").key("sec2").live_text(&s.live).secure())
+            .child(crate::positioned_text(&s.positioned).key("pos").size(60.0, 20.0).live_text(&s.live))
+            .child(crate::text("fam").key("fam").span_family(0..3, "monospace").live_text(&s.live))
+            .child(crate::text("adv").key("adv").advance_in(&s.run, 0).live_text(&s.live))
+            .child(crate::text_input(&s.edit, style).key("input").live_text(&s.live))
+            .child(crate::el().key("box").size(20.0, 20.0).live_text(&s.live))
+    }
+
+    let state = State {
+        tick: 0,
+        live: crate::LiveText::new("updated"),
+        edit: crate::TextEdit::new("hello"),
+        positioned: crate::PositionedText::new("ab", vec![[0.0, 0.0, 8.0, 12.0], [8.0, 0.0, 8.0, 12.0]]),
+        run: crate::text::Run::new("adv"),
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let log = take_log();
+
+    let expected: &[(u32, &str)] = &[
+        (base + 10, "rich `.spans(..)`"),
+        (base + 12, "inline `.link(..)`"),
+        (base + 13, "inline `.pill(..)`"),
+        (base + 14, "`.text_highlight(..)`"),
+        (base + 15, "streaming `.reveal(..)`"),
+        (base + 16, "marked `.secure()`"),
+        (base + 17, "marked `.secure()`"),
+        (base + 18, "`positioned_text`"),
+        (base + 19, "`.span_family(..)`"),
+        (base + 20, "`.advance_in(..)`"),
+        (base + 21, "editable text field"),
+        (base + 22, "not a text element"),
+    ];
+    assert_eq!(log.len(), expected.len(), "expected {} warnings, got {log:?}", expected.len());
+    for &(line, reason) in expected {
+        let loc = format!("{}:{line}:", file!());
+        assert!(
+            log.iter().any(|entry| {
+                entry.contains(&loc)
+                    && entry.contains(reason)
+                    && entry.contains("bind a plain `text(..)`")
+                    && !entry.contains("el/text.rs")
+                    && !entry.contains("el\\text.rs")
+                    && !entry.contains("flatten.rs")
+            }),
+            "missing warning for {loc} ({reason}) in {log:?}"
+        );
+    }
+
+    // Rebuilding across subsequent frames must stay silent (deduplicated per call site).
+    for step in 1..=5 {
+        rt.update(|s, _| s.tick = step);
+        rt.frame(step as f64 / 60.0);
+    }
+    assert_eq!(take_log(), Vec::<String>::new(), "repeat commits must not re-warn");
+}
+
+#[test]
+fn live_text_supported_modifiers_do_not_warn() {
+    let _clock = FakeStallClock::new();
+    take_log();
+
+    struct State {
+        live: crate::LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(200.0, 200.0)
+            .child(crate::text("00:00").key("plain").live_text(&s.live))
+            .child(crate::text("wrap").key("wrap").size(100.0, 40.0).wrap().live_text(&s.live))
+            .child(crate::text("clamp").key("clamp").size(100.0, 40.0).max_lines(2).live_text(&s.live))
+            .child(crate::text("trunc").key("trunc").size(80.0, 20.0).truncate().live_text(&s.live))
+            .child(crate::text("mid").key("mid").size(80.0, 20.0).truncate_middle().live_text(&s.live))
+            .child(crate::text("head").key("head").size(80.0, 20.0).truncate_head().live_text(&s.live))
+            .child(crate::text("fade").key("fade").size(80.0, 20.0).truncate_fade().live_text(&s.live))
+            .child(crate::text("case").key("case").text_case(crate::TextCase::Uppercase).live_text(&s.live))
+            .child(crate::text("feat").key("feat").font_features([(*b"tnum", 1)]).live_text(&s.live))
+            .child(crate::text("chip ").key("chip").inline(5, crate::text::InlineBox::new(10.0, 10.0), crate::el().size(10.0, 10.0)).live_text(&s.live))
+    }
+
+    let mut rt = Runtime::new(State { live: crate::LiveText::new("initial") }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.state.live.set("updated live content that is longer than eighty points");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(take_log(), Vec::<String>::new(), "supported live_text modifiers must stay silent");
+}
+
+#[test]
+fn live_text_ignored_respects_rune_perf_warn_zero() {
+    use std::ffi::OsStr;
+
+    let _clock = FakeStallClock::new();
+    take_log();
+
+    struct State {
+        tick: u32,
+        live: crate::LiveText,
+        edit: crate::TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0);
+        col()
+            .size(200.0, 200.0)
+            .child(
+                crate::text("spanned").key("spanned")
+                    .spans(vec![crate::Span { start: 0, end: 4, weight: Some(700.0), ..Default::default() }])
+                    .live_text(&s.live),
+            )
+            .child(crate::text_input(&s.edit, style).key("input").live_text(&s.live))
+            .child(crate::el().key("box").size(10.0, 10.0).live_text(&s.live))
+    }
+
+    let state = State {
+        tick: 0,
+        live: crate::LiveText::new("next"),
+        edit: crate::TextEdit::new("hello"),
+    };
+    let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::new(true, 1.0));
+    {
+        let _off = FakeEnabled::new(enabled_for(Some(OsStr::new("0"))));
+        rt.frame(0.0);
+        assert_eq!(take_log(), Vec::<String>::new(), "RUNE_PERF_WARN=0 silences live_text_ignored");
+    }
+    {
+        let _on = FakeEnabled::new(true);
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(1.0 / 60.0);
+        let log = take_log();
+        assert_eq!(log.len(), 3, "re-enabling after suppression still warns once per site: {log:?}");
+    }
+}
