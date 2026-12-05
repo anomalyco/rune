@@ -321,6 +321,36 @@ impl RuntimeCore {
         }
     }
 
+    /// Whether `n` carries an explicit [`crate::El::cursor`] (excluding the auto-assigned
+    /// `TextFlags::SELECTABLE_CURSOR`) without registering its full box in `hit.hits`.
+    #[inline]
+    pub(in crate::runtime) fn is_handlerless_explicit_cursor(n: &Node) -> bool {
+        let Some(h) = n.handlers.get() else { return false };
+        if h.cursor.is_none()
+            || n.text
+                .as_ref()
+                .is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
+        {
+            return false;
+        }
+        // Non-selectable linked text only pushes its link glyph boxes into `hit.hits`, leaving
+        // the plain text around those links without a full-box hit rect.
+        let link_only_hits = n.input.is_none()
+            && n.text
+                .as_ref()
+                .is_some_and(|t| !t.selectable && t.cold.get().is_some_and(|c| !c.links.is_empty()));
+        if link_only_hits {
+            return true;
+        }
+        !(n.vis_flags.hit()
+            || h.takes_hit()
+            || n.input.is_some()
+            || n.role == "textbox"
+            || n.window_drag != crate::el::WindowDrag::None
+            || n.focus.get().is_some_and(|f| f.enabled)
+            || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some()))
+    }
+
     /// The explicit cursor set on node `i`, ignoring `TextFlags::SELECTABLE_CURSOR` when text
     /// selection is disabled.
     #[inline]

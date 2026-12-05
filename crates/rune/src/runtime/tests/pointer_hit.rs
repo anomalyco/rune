@@ -554,13 +554,15 @@ fn hoverable_child_with_own_cursor_overrides_draggable_parent() {
     rt.pointer_move(50.0, 100.0);
     assert_eq!(rt.cursor(), Cursor::Crosshair, "hoverable child inherits cursor from wrapper inside parent");
     rt.pointer_move(200.0, 100.0);
-    assert_eq!(rt.cursor(), Cursor::Grab, "outside the hoverable child, the draggable parent's cursor shows");
+    assert_eq!(rt.cursor(), Cursor::Crosshair, "handler-less wrapper with explicit cursor overrides draggable parent inside its bounds");
     rt.pointer_move(50.0, 140.0);
     assert_eq!(rt.cursor(), Cursor::Pointer, "a pointer-move observer without a cursor does not mask a pressable sibling");
     rt.pointer_move(100.0, 180.0);
     assert_eq!(rt.cursor(), Cursor::Grab, "bare area of the draggable parent shows Grab");
     rt.pointer_move(50.0, 230.0);
     assert_eq!(rt.cursor(), Cursor::Move, "hoverable child with no primary ancestor inherits cursor from its wrapper");
+    rt.pointer_move(200.0, 230.0);
+    assert_eq!(rt.cursor(), Cursor::Default, "handler-less cursor outside any hit target stays default");
 }
 
 #[test]

@@ -405,3 +405,397 @@ fn cursor_target_reuses_disabled_cursor_cache_across_moves_and_invalidates_on_ch
     assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 2);
     assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().entries.len(), 1);
 }
+
+#[test]
+fn handlerless_explicit_cursor_child_overrides_hit_target_without_intercepting_input() {
+    use crate::{Cursor, Drag, Phase, row};
+
+    #[derive(Default)]
+    struct S {
+        dragging: bool,
+        drag_moves: u32,
+        presses: u32,
+        btn_presses: u32,
+        grip_cursor: bool,
+    }
+
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.press_cursor(Cursor::Pointer);
+        let grip = el()
+            .key("grip")
+            .absolute(0.0, 0.0)
+            .size(40.0, 40.0)
+            .child(el().key("grip-icon").absolute(12.0, 12.0).size(16.0, 16.0));
+        let grip = if s.grip_cursor { grip.cursor(Cursor::Grab) } else { grip };
+
+        el().size(320.0, 200.0)
+            .child(
+                // Draggable & pressable row (like a SortableList row).
+                el().key("row")
+                    .absolute(0.0, 0.0)
+                    .size(300.0, 40.0)
+                    .cursor(if s.dragging { Cursor::Grabbing } else { Cursor::Crosshair })
+                    .on_press(|s: &mut S| s.presses += 1)
+                    .on_drag(|s: &mut S, d: &mut Drag, _| match d.phase {
+                        Phase::Down => s.dragging = true,
+                        Phase::Move => s.drag_moves += 1,
+                        Phase::Up => s.dragging = false,
+                    })
+                    .child(grip)
+                    // Pointer-move observer without a cursor over the right half of grip must not mask Grab.
+                    .child(
+                        el().key("obs")
+                            .absolute(28.0, 0.0)
+                            .size(12.0, 40.0)
+                            .on_pointer_move(|_: &mut S, _| {}),
+                    )
+                    // Interactive sibling button overlapping [36..80] wins on its overlap.
+                    .child(
+                        el().key("overlap-btn")
+                            .absolute(36.0, 0.0)
+                            .size(44.0, 40.0)
+                            .on_press(|s: &mut S| s.btn_presses += 1),
+                    )
+                    // Explicit Cursor::Default resets the parent's cursor.
+                    .child(el().key("reset").absolute(90.0, 0.0).size(40.0, 40.0).cursor(Cursor::Default))
+                    // Nested handler-less explicit cursors: innermost wins inside its bounds.
+                    .child(
+                        el().key("outer-cur")
+                            .absolute(140.0, 0.0)
+                            .size(60.0, 40.0)
+                            .cursor(Cursor::Alias)
+                            .child(el().key("inner-cur").absolute(0.0, 0.0).size(24.0, 40.0).cursor(Cursor::Help)),
+                    ),
+            )
+            // Pressable row relying on Cx::press_cursor (no explicit cursor on row).
+            .child(
+                row()
+                    .key("press-row")
+                    .absolute(0.0, 50.0)
+                    .size(200.0, 30.0)
+                    .on_press(|_: &mut S| {})
+                    .child(el().key("press-grip").size(30.0, 30.0).cursor(Cursor::Grab))
+                    .child(el().key("press-body").size(170.0, 30.0)),
+            )
+            // Non-primary `.hit()` panel without its own cursor enclosing a handler-less cursor child.
+            .child(
+                el().key("hit-panel")
+                    .absolute(0.0, 90.0)
+                    .size(120.0, 30.0)
+                    .hit()
+                    .child(el().key("panel-copy").absolute(0.0, 0.0).size(40.0, 30.0).cursor(Cursor::Copy)),
+            )
+            // Handler-less cursor painted BEHIND a `.hit()` panel must stay ignored.
+            .child(el().key("behind-panel").absolute(140.0, 90.0).size(60.0, 30.0).cursor(Cursor::Wait))
+            .child(el().key("front-panel").absolute(140.0, 90.0).size(60.0, 30.0).hit())
+            // Handler-less cursor completely outside any hit target stays Default.
+            .child(el().key("standalone").absolute(0.0, 140.0).size(80.0, 30.0).cursor(Cursor::Move))
+    }
+
+    let mut rt = Runtime::new(S { grip_cursor: true, ..S::default() }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().tree.has_explicit_cursor);
+
+    // Moving over standalone (no hit target, no disabled nodes) returns Default without building the cache.
+    rt.pointer_move(20.0, 155.0);
+    assert_eq!(rt.cursor(), Cursor::Default, "standalone handler-less cursor outside any hit target stays Default");
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 0);
+
+    // Grip and its nested icon child show Grab; pointer-move observer without a cursor does not mask it.
+    rt.pointer_move(6.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Grab);
+    rt.pointer_move(20.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "nested non-interactive child inside grip inherits Grab");
+    rt.pointer_move(32.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "cursor-less pointer-move observer does not mask grip");
+
+    // Overlapping interactive button wins via paint order; reset overrides with Default; nested inner wins.
+    rt.pointer_move(38.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Pointer, "later-painted interactive button wins on overlap");
+    rt.pointer_move(110.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Default, "explicit Cursor::Default overrides parent Crosshair");
+    rt.pointer_move(150.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Help, "inner handler-less cursor overrides outer");
+    rt.pointer_move(180.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Alias, "outer handler-less cursor applies outside inner");
+    rt.pointer_move(250.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Crosshair, "bare area of row keeps row cursor");
+
+    // Pressable row with Cx::press_cursor.
+    rt.pointer_move(15.0, 65.0);
+    assert_eq!(rt.cursor(), Cursor::Grab);
+    rt.pointer_move(100.0, 65.0);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+
+    // Non-primary `.hit()` panel: child above it shows Copy; element behind a cover panel stays Default.
+    rt.pointer_move(20.0, 105.0);
+    assert_eq!(rt.cursor(), Cursor::Copy);
+    rt.pointer_move(80.0, 105.0);
+    assert_eq!(rt.cursor(), Cursor::Default);
+    rt.pointer_move(170.0, 105.0);
+    assert_eq!(rt.cursor(), Cursor::Default, "handler-less cursor behind a `.hit()` cover stays ignored");
+
+    // Idle frame + repeated moves reuse the cache without rebuilding.
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(10.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Grab);
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 1);
+
+    // Grip is NOT in `hit.hits`, NOT `Pick::interactive`, NOT `hovered`, and passes clicks/drags to `row`.
+    let picked = rt.element_at_with(10.0, 20.0, Pick::default().interactive(true));
+    assert_eq!(picked.as_ref().and_then(|p| p.key()), Some("row"));
+    assert!(rt.core().pointer.hovered.as_deref().is_some_and(|p| p.ends_with("row")));
+    let grip_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("grip")).map(|n| n.id);
+    assert!(grip_id.is_some_and(|id| rt.core().hit.hits().iter().all(|&(hid, _)| hid != id)));
+
+    rt.pointer_down(10.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), Cursor::Grabbing, "held drag uses the captured row's cursor");
+    rt.pointer_move(18.0, 24.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.drag_moves, 1);
+    assert_eq!(rt.cursor(), Cursor::Grabbing);
+    rt.pointer_up(10.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "releasing drag over grip restores Grab");
+    assert_eq!(rt.state.btn_presses, 0);
+
+    // Plain click on grip invokes row's on_press.
+    rt.pointer_down(10.0, 20.0);
+    rt.pointer_up(10.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.presses, 1);
+
+    // Removing grip's explicit cursor invalidates the cache and falls back to row's Crosshair.
+    rt.update(|s, _| s.grip_cursor = false);
+    rt.frame(0.0);
+    rt.pointer_move(10.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Crosshair);
+}
+
+#[test]
+fn handlerless_explicit_cursor_respects_disabled_inert_opacity_clip_paint_order_rtl_and_modals() {
+    use crate::{Cursor, Direction};
+
+    #[derive(Default)]
+    struct S {
+        disabled_cursor: bool,
+        modal_open: bool,
+        lifted_order: i16,
+        rtl: bool,
+    }
+
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.press_cursor(Cursor::Pointer);
+        if s.disabled_cursor {
+            cx.disabled_cursor(Cursor::NotAllowed);
+        }
+        let mut root = el()
+            .size(320.0, 240.0)
+            .child(
+                el().key("canvas")
+                    .absolute(0.0, 0.0)
+                    .size(320.0, 240.0)
+                    .cursor(Cursor::Crosshair)
+                    .on_press(|_: &mut S| {}),
+            )
+            // Disabled control wrapping a handler-less Grab child must NOT show Grab.
+            .child(
+                el().key("dis-row")
+                    .role("button")
+                    .absolute(10.0, 10.0)
+                    .size(60.0, 30.0)
+                    .disabled(true)
+                    .child(el().key("dis-grip").size(30.0, 30.0).cursor(Cursor::Grab)),
+            )
+            // Enabled Grab wrapper containing a disabled button (and a no_disabled_cursor sibling).
+            .child(
+                el().key("grab-wrap")
+                    .absolute(80.0, 10.0)
+                    .size(90.0, 30.0)
+                    .cursor(Cursor::Grab)
+                    .child(el().key("inner-dis").role("button").absolute(0.0, 0.0).size(30.0, 30.0).disabled(true))
+                    .child(
+                        el().key("inner-opt-out")
+                            .role("button")
+                            .absolute(30.0, 0.0)
+                            .size(30.0, 30.0)
+                            .disabled(true)
+                            .no_disabled_cursor(),
+                    ),
+            )
+            // Inert and opacity-0 handler-less explicit cursors must be ignored.
+            .child(el().key("inert-grip").absolute(180.0, 10.0).size(40.0, 30.0).inert().cursor(Cursor::Grab))
+            .child(el().key("hidden-grip").absolute(230.0, 10.0).size(40.0, 30.0).opacity(0.0).cursor(Cursor::Grab))
+            // Scroll-clipped handler-less cursor child.
+            .child(
+                col()
+                    .key("scroller")
+                    .absolute(10.0, 60.0)
+                    .size(100.0, 40.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().size(100.0, 60.0))
+                    .child(el().key("clipped-grip").size(100.0, 30.0).cursor(Cursor::Grab)),
+            )
+            // Out-of-tree paint_order sibling overlapping an interactive button.
+            .child(
+                el().key("lifted-grip")
+                    .absolute(130.0, 60.0)
+                    .size(50.0, 30.0)
+                    .paint_order(s.lifted_order)
+                    .cursor(Cursor::Grab),
+            )
+            .child(
+                el().key("order-btn")
+                    .absolute(130.0, 60.0)
+                    .size(50.0, 30.0)
+                    .on_press(|_: &mut S| {}),
+            )
+            // RTL-mirrored diagonal cursor on a handler-less child.
+            .child(
+                el().key("rtl-grip")
+                    .absolute(200.0, 60.0)
+                    .size(40.0, 30.0)
+                    .cursor(Cursor::ResizeNwse)
+                    .mirror_in_rtl(),
+            );
+
+        if s.modal_open {
+            root = root.child(
+                el().key("modal")
+                    .absolute(120.0, 120.0)
+                    .size(160.0, 80.0)
+                    .modal(true, |s: &mut S| s.modal_open = false)
+                    .child(el().key("modal-grip").absolute(10.0, 10.0).size(40.0, 30.0).cursor(Cursor::Grab)),
+            );
+        }
+        if s.rtl { root.dir(Direction::Rtl) } else { root }
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Disabled row suppresses child's Grab (Crosshair while disabled_cursor is off, NotAllowed when on).
+    rt.pointer_move(20.0, 25.0);
+    assert_eq!(rt.cursor(), Cursor::Crosshair, "child Grab inside disabled row is ignored");
+
+    rt.update(|s, _| s.disabled_cursor = true);
+    rt.frame(0.0);
+    rt.pointer_move(20.0, 25.0);
+    assert_eq!(rt.cursor(), Cursor::NotAllowed, "disabled row shows disabled_cursor instead of child Grab");
+
+    // Disabled button above enabled Grab wrapper: NotAllowed without opt-out, Grab with opt-out.
+    rt.pointer_move(95.0, 25.0);
+    assert_eq!(rt.cursor(), Cursor::NotAllowed);
+    rt.pointer_move(125.0, 25.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "no_disabled_cursor lets enclosing handler-less Grab through");
+    rt.pointer_move(155.0, 25.0);
+    assert_eq!(rt.cursor(), Cursor::Grab);
+
+    // Inert and transparent children are ignored.
+    rt.pointer_move(200.0, 25.0);
+    assert_eq!(rt.cursor(), Cursor::Crosshair);
+    rt.pointer_move(250.0, 25.0);
+    assert_eq!(rt.cursor(), Cursor::Crosshair);
+
+    // Scroll clipping: ignored below viewport, active once scrolled into view without rebuilding cache.
+    rt.pointer_move(40.0, 130.0);
+    assert_eq!(rt.cursor(), Cursor::Crosshair);
+    let rebuilds_before_scroll = rt.core().hit.disabled_cursor_cache.borrow().rebuilds;
+    rt.wheel(40.0, 75.0, -200.0);
+    rt.frame(1.0);
+    rt.pointer_move(40.0, 85.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "scrolled-in handler-less grip shows Grab");
+    assert_eq!(
+        rt.core().hit.disabled_cursor_cache.borrow().rebuilds,
+        rebuilds_before_scroll,
+        "pure scroll updates cursor visibility without rebuilding the cache",
+    );
+
+    // paint_order: below button -> Pointer; lifted above button -> Grab.
+    rt.pointer_move(155.0, 75.0);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+    rt.update(|s, _| s.lifted_order = 5);
+    rt.frame(0.0);
+    assert!(!rt.core().paint.layer_paint_order().is_empty());
+    rt.pointer_move(155.0, 75.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "paint_order-lifted handler-less cursor overrides button");
+
+    // RTL mirroring on handler-less cursor child.
+    let (rx, ry) = rt.find("rtl-grip").expect("rtl-grip");
+    rt.pointer_move(rx, ry);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.update(|s, _| s.rtl = true);
+    rt.frame(0.0);
+    let (rx, ry) = rt.find("rtl-grip").expect("rtl-grip rtl");
+    rt.pointer_move(rx, ry);
+    assert_eq!(rt.cursor(), Cursor::ResizeNesw, "mirror_in_rtl swaps diagonal cursor on handler-less child");
+
+    // Modal blocks background handler-less cursor while honoring one inside the modal.
+    rt.update(|s, _| {
+        s.rtl = false;
+        s.modal_open = true;
+    });
+    rt.frame(0.0);
+    rt.pointer_move(155.0, 25.0);
+    assert_eq!(rt.cursor(), Cursor::Default, "background handler-less cursor blocked behind modal");
+    rt.pointer_move(145.0, 145.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "handler-less cursor inside active modal applies");
+}
+
+#[test]
+fn handlerless_explicit_cursor_skips_auto_selectable_and_interactive_cursors() {
+    use crate::{Cursor, Link, TextStyle, rich, text};
+
+    fn plain_view(sel_off: &bool, _: &mut Cx<bool>) -> El {
+        let st = TextStyle::new(14.0, 400.0).lh(20.0);
+        let root = col()
+            .size(240.0, 120.0)
+            .on_press(|_: &mut bool| {})
+            .child(el().size(120.0, 30.0).cursor(Cursor::Pointer).on_press(|_: &mut bool| {}))
+            .child(el().size(120.0, 30.0).hit().cursor(Cursor::Wait))
+            .child(text("Selectable text").key("sel").font(st).w(200.0).selectable(true));
+        if *sel_off { root.selection_enabled(false) } else { root }
+    }
+
+    let mut rt = Runtime::new(false, plain_view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().tree.has_explicit_cursor);
+    rt.pointer_move(20.0, 15.0);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+    let (sx, sy) = rt.find("sel").expect("sel");
+    rt.pointer_move(sx, sy);
+    assert_eq!(rt.cursor(), Cursor::Text);
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 0);
+
+    rt.update(|off, _| *off = true);
+    rt.frame(0.0);
+    assert!(!rt.core().tree.has_explicit_cursor);
+    rt.pointer_move(sx, sy);
+    assert_eq!(rt.cursor(), Cursor::Default, "auto-assigned SELECTABLE_CURSOR stays off when selection is disabled");
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 0);
+
+    // Non-selectable linked text with an explicit El::cursor applies over plain text beside the link
+    // only when inside a hit target.
+    fn link_view(in_hit: &bool, _: &mut Cx<bool>) -> El {
+        let st = TextStyle::new(14.0, 400.0).lh(20.0);
+        let item = rich("Plain text and docs", Vec::new())
+            .key("linked")
+            .font(st)
+            .w(220.0)
+            .link(Link::new(15..19, "https://docs.example"))
+            .cursor(Cursor::Help);
+        let box_el = el().size(240.0, 40.0).child(item);
+        if *in_hit { box_el.on_press(|_: &mut bool| {}) } else { box_el }
+    }
+
+    let mut lrt = Runtime::new(true, link_view, (240.0, 60.0), Env::new(true, 1.0));
+    lrt.frame(0.0);
+    assert!(lrt.core().tree.has_explicit_cursor);
+    lrt.pointer_move(8.0, 10.0);
+    assert_eq!(lrt.cursor(), Cursor::Help, "explicit cursor on linked text covers plain text inside a hit target");
+    lrt.update(|in_hit, _| *in_hit = false);
+    lrt.frame(0.0);
+    lrt.pointer_move(8.0, 10.0);
+    assert_eq!(lrt.cursor(), Cursor::Default, "plain text of linked element outside any hit target stays Default");
+}
