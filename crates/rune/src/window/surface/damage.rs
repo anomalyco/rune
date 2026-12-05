@@ -8,7 +8,7 @@
 //! place is in its bytes), so a typed glyph that pushes the rest of the list along changes only
 //! itself and the caret. The bounds of the instances only one list has are the change, gathered
 //! into at most `RECTS` rectangles. If shared instances were reordered or more than `MANY` were
-//! added, the differing middle slice is bounded as a single union rectangle when its layer stack
+//! added or removed, the differing middle slice is bounded as a single union rectangle when its layer stack
 //! and instance kinds are safe to localize and that union covers at most `MOST` of the target;
 //! otherwise everything changed.
 //!
@@ -23,12 +23,16 @@ use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
-/// Past this many instances the new list has that the old doesn't, `changed` skips per-instance
-/// order checking and bounds the differing middle slice as one union rectangle (stopping early and
-/// falling back to the whole frame as soon as the union exceeds `MOST` or hits an unsafe layer or
-/// effect). A scrolled full window still exits quickly; a text-heavy card growing inside a large
-/// transparent overlay stays bounded to the card.
+/// Past this many added or removed instances in the trimmed middle slice, `changed` skips
+/// per-instance order checking and bounds the middle slice as one union rectangle (stopping early
+/// and falling back to the whole frame as soon as the union exceeds `MOST` or hits an unsafe layer
+/// or effect). A scrolled full window or session switch exits quickly; a text-heavy card growing
+/// or closing inside a large transparent overlay stays bounded to the card.
 const MANY: usize = 256;
+/// Minimum scratch capacity kept across frames without shrinking.
+const SCRATCH_MIN_CAP: usize = 2048;
+/// Consecutive frames below a quarter of peak scratch capacity before shrinking.
+const SCRATCH_SHRINK_FRAMES: u8 = 64;
 /// Rectangles a change is gathered into, at most.
 pub(super) const RECTS: usize = crate::render::MAX_RECTS;
 
@@ -456,34 +460,123 @@ pub(super) struct Scratch {
     old_layers: Vec<u64>,
     new_layers: Vec<u64>,
     clip_stack: Vec<[u32; 4]>,
+    small_frames: u8,
+    small_peak: usize,
+}
+
+impl Scratch {
+    /// Shrinks sparse scratch buffers after `SCRATCH_SHRINK_FRAMES` consecutive frames whose peak
+    /// usage stays below a quarter of current capacity (above `SCRATCH_MIN_CAP`). Targeting
+    /// `max(2 * peak, SCRATCH_MIN_CAP / 2)` keeps hashbrown's rounded bucket capacity at or below
+    /// `max(4 * peak, SCRATCH_MIN_CAP)` so steady-state frames do not thrash `shrink_to`.
+    fn record_usage(&mut self, used: usize) {
+        let limit = used.saturating_mul(4).max(SCRATCH_MIN_CAP);
+        let max_cap = self.counts.capacity()
+            .max(self.old.capacity())
+            .max(self.new.capacity())
+            .max(self.each.capacity());
+        if max_cap <= limit {
+            self.small_frames = 0;
+            self.small_peak = 0;
+            return;
+        }
+        self.small_peak = self.small_peak.max(used);
+        self.small_frames += 1;
+        if self.small_frames >= SCRATCH_SHRINK_FRAMES {
+            let target = self.small_peak.saturating_mul(2).max(SCRATCH_MIN_CAP / 2);
+            self.counts.clear();
+            self.counts.shrink_to(target);
+            self.old.clear();
+            self.old.shrink_to(target);
+            self.new.clear();
+            self.new.shrink_to(target);
+            self.each.clear();
+            self.each.shrink_to(target);
+            self.small_frames = 0;
+            self.small_peak = 0;
+        }
+    }
+}
+
+fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, matched: &mut usize, added: &mut usize) {
+    if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) { *has_layer = true; }
+    let h = hash(inst);
+    s.old.push(h);
+    let entry = s.counts.entry(h).or_insert((0, idx));
+    if entry.0 < 0 {
+        *added -= 1;
+        *matched += 1;
+    } else if entry.0 == 0 {
+        entry.1 = idx;
+    }
+    entry.0 += 1;
 }
 
 fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
+    let (area, used) = changed_inner(old_full, new_full, size, s);
+    s.record_usage(used);
+    area
+}
+
+fn changed_inner(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> (Area, usize) {
     fn bytes(i: &Instance) -> &[u8] { bytemuck::bytes_of(i) }
     let start = old_full.iter().zip(new_full).take_while(|(a, b)| bytes(a) == bytes(b)).count();
     let end = old_full[start..].iter().rev().zip(new_full[start..].iter().rev()).take_while(|(a, b)| bytes(a) == bytes(b)).count();
     let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
-    // Per distinct instance: how many more the old list has than the new, and one of them.
+    if old.is_empty() && new.is_empty() {
+        return (Area::Rects(Vec::new()), 0);
+    }
+    // Pigeonhole fast bail: adding or removing > MANY instances skips all hashing and map clears.
+    if old.len().abs_diff(new.len()) > MANY {
+        return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::Many), 0);
+    }
+    // Conservation (`removed - added == old.len() - new.len()`): crossing `max_added` guarantees
+    // either `added > MANY` or `removed > MANY`.
+    let max_added = MANY - old.len().saturating_sub(new.len());
+    // Per distinct instance: how many more the old list has than the new, and one index for it.
+    // Stream `old` only up to `matched + MANY + 1` while lazily hashing `new`: any un-reordered
+    // match with `removed <= MANY` sits within that prefix, so disjoint swaps or scrolls bail
+    // after ~`MANY + 1` hashes per side instead of hashing both full slices.
     s.counts.clear();
     s.old.clear();
-    s.old.extend(old.iter().map(hash));
     s.new.clear();
-    s.new.extend(new.iter().map(hash));
+    let (mut old_next, mut matched, mut added) = (0usize, 0usize, 0usize);
     let mut has_layer = false;
-    for (i, h) in s.old.iter().enumerate() {
-        if matches!(old[i].kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
-        s.counts.entry(*h).or_insert((0, i)).0 += 1;
-    }
-    let mut added = 0;
-    for (i, h) in s.new.iter().enumerate() {
-        if matches!(new[i].kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
-        let count = &mut s.counts.entry(*h).or_insert((0, old.len() + i)).0;
-        *count -= 1;
-        if *count < 0 { added += 1; }
-        if added > MANY {
-            return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::Many);
+    for (i, inst) in new.iter().enumerate() {
+        while old_next < matched.saturating_add(MANY + 1).min(old.len()) {
+            push_old(&old[old_next], old_next, s, &mut has_layer, &mut matched, &mut added);
+            old_next += 1;
         }
+        if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
+        let h = hash(inst);
+        if let Some(entry) = s.counts.get_mut(&h) {
+            if entry.0 > 0 {
+                matched += 1;
+                entry.0 -= 1;
+            } else {
+                added += 1;
+                if added > max_added {
+                    let used = s.counts.len().max(s.old.len()).max(s.new.len());
+                    return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::Many), used);
+                }
+                if entry.0 == 0 { entry.1 = old.len() + i; }
+                entry.0 -= 1;
+            }
+        } else {
+            added += 1;
+            if added > max_added {
+                let used = s.counts.len().max(s.old.len()).max(s.new.len());
+                return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::Many), used);
+            }
+            s.counts.insert(h, (-1, old.len() + i));
+        }
+        s.new.push(h);
     }
+    while old_next < old.len() {
+        push_old(&old[old_next], old_next, s, &mut has_layer, &mut matched, &mut added);
+        old_next += 1;
+    }
+    let hash_used = s.counts.len().max(s.old.len()).max(s.new.len());
     // The instances both lists have, in order: if reordered, bound the differing middle slice as
     // a single union rectangle when safe and within `MOST`.
     let counts = &s.counts;
@@ -495,12 +588,12 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
             if j < s.new.len() && s.new[j] == h { j += 1; continue; }
             while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
             if j >= s.new.len() || s.new[j] != h {
-                return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All);
+                return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All), hash_used);
             }
             j += 1;
         }
         if s.new[j..].iter().any(|h| counts[h].0 == 0) {
-            return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All);
+            return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All), hash_used);
         }
     } else {
         s.old_layers.clear();
@@ -517,7 +610,7 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
                 j += 1;
             }
             if j >= s.new.len() || s.new[j] != h {
-                return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All);
+                return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All), hash_used.max(s.each.len()));
             }
             if (old_base != new_base || s.old_layers != s.new_layers)
                 && let Some(r) = bounds(&old[i], size)
@@ -530,7 +623,7 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
         }
         for (k, &h) in s.new[j..].iter().enumerate() {
             if counts[&h].0 == 0 {
-                return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All);
+                return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All), hash_used.max(s.each.len()));
             }
             step_layer_stack(&new[j + k], h, &mut new_base, &mut s.new_layers);
         }
@@ -539,7 +632,7 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
                 && s.old_layers.iter().all(|h| counts[h].0 == 0)
                 && s.new_layers.iter().all(|h| counts[h].0 == 0))
         {
-            return Area::All;
+            return (Area::All, hash_used.max(s.each.len()));
         }
     }
     // In reading order, so neighbours gather before rectangles run out.
@@ -554,18 +647,19 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
         && (!expand_changed_layers(old_full, start, &s.old, counts, size, &mut s.clip_stack, &mut s.each)
             || !expand_changed_layers(new_full, start, &s.new, counts, size, &mut s.clip_stack, &mut s.each))
     {
-        return Area::All;
+        return (Area::All, hash_used.max(s.each.len()));
     }
+    let used = hash_used.max(s.each.len());
     // Past 256 changed rects, bin linearly into a coarse spatial grid and merge nearest clusters
     // into at most `RECTS` rectangles instead of sorting every rect or folding distant panes into
     // one window-spanning box that falsely trips `MOST`.
     if s.each.len() > 256 {
-        return Area::Rects(cluster_many(&s.each, size));
+        return (Area::Rects(cluster_many(&s.each, size)), used);
     }
     s.each.sort_unstable_by_key(|r| (r[1], r[0]));
     let mut rects = Vec::new();
     for r in s.each.iter().copied() { add(&mut rects, r); }
-    Area::Rects(rects)
+    (Area::Rects(rects), used)
 }
 
 #[derive(Clone, Copy)]
@@ -854,3 +948,6 @@ fn area_u64(r: [u32; 4]) -> u64 { u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]
 #[cfg(test)]
 #[path = "damage_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "damage_fast_bail_tests.rs"]
+mod fast_bail_tests;

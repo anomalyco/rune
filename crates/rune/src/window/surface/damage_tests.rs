@@ -894,10 +894,10 @@ fn overlay_card_layout_change_bounds_reorder_and_many_to_single_union_rect() {
             .collect();
         assert!(planner.plan_and_commit_with(&scrolled, input, false).is_none());
 
-        // Replacing `scrolled`'s two thin edge columns clusters to 2 tight rects (~8% < MOST); reordering them presents whole.
+        // Removing > MANY (298 > 256) spanning instances bails directly to `middle_union` -> whole; reordering them also presents whole.
         let top_left = rect(10.0, 10.0, 20.0, 20.0, [1.0; 4]);
         let bot_right = rect(560.0, 1050.0, 20.0, 20.0, [1.0; 4]);
-        assert_eq!(planner.plan_and_commit_with(&[top_left, bot_right], input, false), Some(vec![[8, 8, 32, 1070], [558, 12, 582, 1074]]));
+        assert!(planner.plan_and_commit_with(&[top_left, bot_right], input, false).is_none());
         assert!(planner.plan_and_commit_with(&[bot_right, top_left], input, false).is_none());
     }
 }
