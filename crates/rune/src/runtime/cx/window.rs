@@ -352,14 +352,17 @@ impl<S> Cx<S> {
     /// window between native and Rune-drawn frames (`Titlebar::own_frame` is ignored here).
     #[inline(always)]
     pub fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.core.set_titlebar(titlebar); }
-    /// The user's accent colour (System Settings › Appearance on macOS) for this window's
-    /// appearance, [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and
-    /// headless. The view re-runs, memos included, when the user picks another accent.
+    /// The user's accent colour for this window's appearance: System Settings › Appearance on
+    /// macOS, Settings › Personalization › Colors on Windows (`AccentDark1` light, `AccentLight2`
+    /// dark via WinRT `UISettings::GetColorValue`), UIKit `tintColor` on iOS, and
+    /// [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and headless. The
+    /// view re-runs, memos included, when the user picks another accent.
     #[inline(always)]
     pub fn accent(&self) -> Color { self.core.accent() }
     /// The keyboard focus ring colour for this window's appearance: AppKit's
-    /// `keyboardFocusIndicatorColor`, the accent at 50% elsewhere. Elements with no ring of
-    /// their own draw their default focus ring in it.
+    /// `keyboardFocusIndicatorColor` on macOS, and the accent at 50% alpha elsewhere (including
+    /// Windows, iOS and headless runs). Elements with no ring of their own draw their default focus
+    /// ring in it.
     #[inline(always)]
     pub fn focus_color(&self) -> Color { self.core.focus_color() }
 }
