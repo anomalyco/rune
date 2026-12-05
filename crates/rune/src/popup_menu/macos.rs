@@ -173,17 +173,44 @@ fn build(mtm: MainThreadMarker, menu: &PopupMenu, target: &Target, tag: &mut isi
     ns_menu
 }
 
+/// `NSMenuItemImageVisibilityVisible` (`NSMenuItem.h`, macOS 27.0+).
+///
+/// On macOS 27+, AppKit defaults `NSMenuItem.preferredImageVisibility` to `.automatic` (`0`),
+/// which hides menu item images unless `.visible` (`1`) is requested.
+const MENU_ITEM_IMAGE_VISIBILITY_VISIBLE: isize = 1;
+
+/// Attaches `image` to `item` and requests visible presentation when `item` responds to macOS 27's
+/// `setPreferredImageVisibility:`. Earlier macOS versions skip the selector safely.
+///
+/// # Safety
+/// `item` must be a live Objective-C object whose `setImage:` accepts an `NSImage*` (or compatible
+/// object reference) and whose optional `setPreferredImageVisibility:` takes `NSInteger` (`isize`).
+unsafe fn attach_symbol_image(item: &AnyObject, image: &AnyObject) {
+    // SAFETY: caller upholds `item`'s selector contracts; `respondsToSelector:` guards the
+    // macOS 27+ property setter so macOS 26 and earlier never receive an unrecognized selector.
+    unsafe {
+        let _: () = msg_send![item, setImage: image];
+        let responds: bool = msg_send![item, respondsToSelector: sel!(setPreferredImageVisibility:)];
+        if responds {
+            let _: () = msg_send![item, setPreferredImageVisibility: MENU_ITEM_IMAGE_VISIBILITY_VISIBLE];
+        }
+    }
+}
+
 /// An SF Symbol image, on macOS 11 and later.
 fn set_symbol(item: &NSMenuItem, name: &str) {
     let Some(class) = AnyClass::get(c"NSImage") else { return };
     let selector = sel!(imageWithSystemSymbolName:accessibilityDescription:);
     if class.class_method(selector).is_none() { return; }
     // SAFETY: the class responds to this selector, which takes (NSString*, NSString* nullable)
-    // and returns an autoreleased NSImage* or nil; setImage: retains it.
+    // and returns an autoreleased NSImage* or nil; `NSMenuItem`'s `setImage:` retains it, and
+    // on macOS 27+ its `setPreferredImageVisibility:` takes `NSInteger` (`isize`).
     unsafe {
         let image: Option<Retained<AnyObject>> = msg_send![class, imageWithSystemSymbolName: &*NSString::from_str(name),
             accessibilityDescription: std::ptr::null::<NSString>()];
-        if let Some(image) = image { let _: () = msg_send![item, setImage: &*image]; }
+        if let Some(image) = image {
+            attach_symbol_image(item, &image);
+        }
     }
 }
 
