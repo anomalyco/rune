@@ -10,7 +10,7 @@ pub(super) fn focus_requested_host<H: ?Sized>(
     hosts: &mut [Option<Box<H>>],
     mut take_request: impl FnMut(&mut H) -> Option<(std::num::NonZeroU64, String)>,
     mut is_finished: impl FnMut(&H) -> bool,
-    mut key_of: impl Fn(&H) -> Option<&str>,
+    key_of: impl Fn(&H) -> Option<&str>,
     mut focus_host: impl FnMut(&mut H) -> bool,
 ) -> Option<usize> {
     let mut latest: Option<(std::num::NonZeroU64, String)> = None;

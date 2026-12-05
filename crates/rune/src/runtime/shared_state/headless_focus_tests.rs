@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::runtime::Env;
-use crate::{App, Cx, El, Runtime, SharedWindowSpec, Tx, el};
+use crate::{App, AppSpec, Cx, El, Runtime, SharedWindowSpec, Tx, el};
 
 #[derive(Default)]
 struct FocusState {
@@ -24,8 +24,12 @@ struct FocusState {
     window_focus_events: HashMap<String, Vec<bool>>,
 }
 
+fn new_app(state: FocusState) -> App<FocusState> {
+    App::new(AppSpec::new("Main", (200.0, 120.0), FocusState::default, main_view)).init(move || state)
+}
+
 fn build_app(state: FocusState) -> App<FocusState> {
-    App::new(state, main_view).on_focus(|s, focused, tx| {
+    new_app(state).on_focus(|s, focused, tx| {
         s.focus_log.push((tx.window_key().map(str::to_owned), focused));
         if focused {
             if let Some(next) = s.chain_on_focus.take() {
@@ -302,10 +306,7 @@ fn multiple_requests_honor_last_call_and_survive_close_and_same_turn_open() {
 
 #[test]
 fn live_only_focus_window_does_not_dirty_unrelated_sibling_view() {
-    let mut app = App::new(
-        FocusState { live_only_focus: true, pending_target: "main".into(), ..Default::default() },
-        main_view,
-    );
+    let mut app = new_app(FocusState { live_only_focus: true, pending_target: "main".into(), ..Default::default() });
     app.shared_window(SharedWindowSpec::new("popout", "Popout", (180.0, 100.0), main_view));
     app.shared_window(SharedWindowSpec::new("sibling", "Sibling", (180.0, 100.0), sibling_view));
     let mut rt = app.headless_runtime((200.0, 120.0), Env::default());
@@ -369,7 +370,7 @@ fn turn_scope_with_key_wraps_blur_and_focus_without_nesting() {
         s.scope_log.push((k, "leave"));
     }
 
-    let mut app = App::new(FocusState::default(), main_view)
+    let mut app = new_app(FocusState::default())
         .on_focus(|s, focused, tx| {
             let k = tx.window_key().unwrap_or("none").to_owned();
             assert_eq!(s.active_scope.as_deref(), Some(k.as_str()));
