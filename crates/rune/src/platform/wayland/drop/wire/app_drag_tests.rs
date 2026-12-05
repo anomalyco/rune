@@ -595,7 +595,7 @@ impl MockCompositor {
 impl Drop for MockCompositor {
     fn drop(&mut self) {
         if let Some(thread) = self.teardown(true) {
-            let _ = thread.join();
+            thread.join().ok();
         }
     }
 }
