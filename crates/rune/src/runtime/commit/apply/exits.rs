@@ -342,10 +342,26 @@ pub(super) fn retire_removed_nodes(
             if tx.commit.lands() || ((instant || tx.unprompted) && !rides_parent && !is_exiting) || drew_nothing.get(oi).copied().unwrap_or(false) {
                 scene.unmount(old.id);
             } else {
-                if let Some(t) = old_parent_id.and_then(|pid| node_index.get(&pid)).and_then(|&p| nodes[p].vis.child_exit.as_deref().copied()) {
-                    scene.set_transition(old.id, t);
-                    if !is_exiting {
-                        scene.clear_transition_motion(old.id);
+                if let Some(vis) = old_parent_id.and_then(|pid| node_index.get(&pid)).map(|&p| &nodes[p].vis) {
+                    if let Some(t) = vis.child_exit.as_deref().copied() {
+                        scene.set_transition(old.id, t);
+                    }
+                    if !is_exiting
+                        && let Some(exit) = vis.child_exit_motion.as_deref().copied()
+                    {
+                        let enter = old.transition_motion.as_deref().map_or_else(
+                            || {
+                                let t = vis
+                                    .child_exit
+                                    .as_deref()
+                                    .copied()
+                                    .or_else(|| old.transition.as_deref().copied())
+                                    .unwrap_or_else(Transition::opacity);
+                                Anim::from(t.springs.enter)
+                            },
+                            |&(enter, _)| enter,
+                        );
+                        scene.set_transition_motion(old.id, enter, exit);
                     }
                 }
                 scene.remove(old.id);
