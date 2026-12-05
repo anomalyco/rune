@@ -435,15 +435,23 @@ impl RuntimeCore {
                     self.frame.queue.push(Action::AtBottom(n.path.clone(), at));
                 }
             }
-            if let Some((min, under, _)) = &h.on_far_from_bottom {
-                // Under a frame, its height counts: the nearest ancestor with that key.
-                let tall = under.as_deref().and_then(|k| {
-                    self.tree.nodes.iter().filter(|m| m.key.as_deref() == Some(k) && n.path.starts_with(&m.path) && n.path[m.path.len()..].starts_with('/'))
-                        .max_by_key(|m| m.path.len()).map(|m| m.local.h)
-                }).unwrap_or(n.local.h);
+            if let Some((min, basis, _)) = &h.on_far_from_bottom {
+                let threshold = match basis {
+                    crate::el::FarFromBottomBasis::Viewport => min.max(n.local.h),
+                    crate::el::FarFromBottomBasis::Frame(k) => {
+                        // Under a frame, its height counts: the nearest ancestor with that key.
+                        let tall = self.tree.nodes.iter()
+                            .filter(|m| m.key.as_deref() == Some(k.as_ref()) && n.path.starts_with(&m.path) && n.path[m.path.len()..].starts_with('/'))
+                            .max_by_key(|m| m.path.len())
+                            .map(|m| m.local.h)
+                            .unwrap_or(n.local.h);
+                        min.max(tall)
+                    }
+                    crate::el::FarFromBottomBasis::Fixed => min.max(0.0),
+                };
                 // Rows collapsing measure from the end they head for, glide or not.
                 let end = st.laid().map_or(st.max, |end| end.min(st.max));
-                let far = end - st.offset > f64::from(min.max(tall));
+                let far = end - st.offset > f64::from(threshold);
                 if st.far_from_bottom != Some(far) {
                     st.far_from_bottom = Some(far);
                     self.frame.queue.push(Action::FarFromBottom(n.path.clone(), far));
@@ -463,3 +471,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "bottom_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tail_gap_tests.rs"]
+mod tail_gap_tests;
