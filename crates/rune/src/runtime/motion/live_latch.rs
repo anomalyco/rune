@@ -334,7 +334,7 @@ impl timer_wake::FrameState {
                         node_text_changed = true;
                         has_inline_boxes = !spec.cold.inline_boxes.is_empty();
                         if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes && spec.cold.font_features.is_empty() && spec.cold.mono_tab_columns == crate::text::DEFAULT_MONO_TAB_COLUMNS && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative {
-                            let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none()
+                            let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none() && spec.cold.line_layouts.is_empty()
                                 && spec.dir != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
                             if tabular_ok {
                                 let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);

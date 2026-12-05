@@ -339,8 +339,10 @@ impl RuntimeCore {
             let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
             return contains(shown, ux, uy);
         }
-        let r = self.drawn_edges(i);
-        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+        let s = self.env.scale;
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.drawn_edges(i).map(|v| v * s), k, s).map(|v| v / s);
+        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
         let shown = intersect(r, c);
         contains(shown, x, y)
     }
@@ -798,6 +800,8 @@ impl RuntimeCore {
                 [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
                     rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
             } else { rect_pt };
+            let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+            let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
             let cr = [
                 rect_pt[0].max(c[0] / s),
                 rect_pt[1].max(c[1] / s),

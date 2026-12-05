@@ -80,6 +80,10 @@ pub struct ParagraphLayout {
     pub(super) text_indent_px: f32,
     /// Continuation-line hanging indent applied to wrapped lines of every paragraph.
     pub(super) hanging_indent: HangingIndent,
+    /// Per-source-line horizontal layout overrides (normalized, trailing defaults trimmed).
+    pub(super) line_layouts: Box<[LineLayout]>,
+    /// Display scale this layout was broken at (used for empty-paragraph `first_line_x`).
+    pub(super) scale: f32,
     /// [`Block::Code`] spacing and gutter settings this layout was built with.
     pub(super) code_block: crate::CodeBlockLayout,
     /// Its text's shape key, which its layouts at other widths are cached under.
@@ -119,9 +123,15 @@ impl ParagraphLayout {
 
     /// Rebuilds this layout after filling waiting paragraphs, preserving all metadata fields
     /// (exhaustive destructure prevents field drift across fills).
+    /// Device-pixel first-line offset from [`LineLayout::first_line_x`] for paragraph `para_idx`.
+    #[inline]
+    pub(crate) fn line_layout_first_px(&self, para_idx: usize) -> f32 {
+        self.line_layouts.get(para_idx).map_or(0.0, |ll| line_break::indent_px(ll.first_line_x, self.scale))
+    }
+
     pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
-        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
-        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
+        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
+        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
     }
 
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)

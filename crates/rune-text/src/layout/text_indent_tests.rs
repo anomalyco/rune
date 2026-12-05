@@ -25,6 +25,7 @@ fn spec<'a>(content: &'a str, text_indent: f32, dir: TextDir, pretty: bool, by_p
         no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style: body(),
         shape_key: None,
         wrap_anywhere: false,

@@ -100,7 +100,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         live_source: _,
         positioned, links, helps, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
         caret, caret_style, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
-        text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, double_strikes,
+        text_indent, hanging_indent, line_layouts, align_y, fade_em, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied,
         span_styles, font_features, mono_tab_columns, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
@@ -134,6 +134,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.span_radius.to_bits() == span_radius.to_bits()
         && a.text_indent.to_bits() == text_indent.to_bits()
         && a.hanging_indent == *hanging_indent
+        && a.line_layouts.len() == line_layouts.len()
+        && a.line_layouts.iter().zip(line_layouts).all(|(x, y)| x.hash_bits() == y.hash_bits())
         && a.align_y == *align_y
         && a.fade_em.to_bits() == fade_em.to_bits()
         && a.middle_truncate == *middle_truncate

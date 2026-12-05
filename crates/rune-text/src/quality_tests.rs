@@ -569,6 +569,7 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style,
         shape_key: None,
         wrap_anywhere: false,

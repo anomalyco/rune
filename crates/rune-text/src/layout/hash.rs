@@ -246,6 +246,22 @@ pub(crate) fn break_key(
     h.finish()
 }
 
+/// Mixes non-default [`crate::LineLayout`] overrides into a [`break_key`] (trailing defaults
+/// trimmed so empty and all-default slices return `key` unchanged).
+#[doc(hidden)]
+pub fn mix_line_layouts(key: u64, layouts: &[crate::LineLayout]) -> u64 {
+    let trimmed = super::indent::trim_line_layouts(layouts);
+    if trimmed.is_empty() {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x6c69_6e65_6c61_796fu64, trimmed.len()).hash(&mut h);
+    for ll in trimmed {
+        ll.hash_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Mixes non-default [`CodeBlockLayout`] settings into a [`break_key`] when `blocks` contains
 /// [`crate::Block::Code`]. Returns `key` unchanged otherwise.
 pub(crate) fn mix_code_block(key: u64, code_block: crate::CodeBlockLayout, blocks: Option<&[crate::Block]>) -> u64 {

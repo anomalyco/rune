@@ -48,7 +48,8 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
             }
             if !ok { break; }
         } else {
-            push_piece_runs(p, content, pills, s, origin, &mut out);
+            let blank_dx = layout.blank_line_layout_x(&p) / s;
+            push_piece_runs(p, content, pills, s, origin, blank_dx, &mut out);
             y_acc += f64::from(p.height);
         }
     }
@@ -515,6 +516,7 @@ fn push_piece_runs(
     pills: &[crate::text::PillChip],
     s: f32,
     origin: [f32; 2],
+    blank_dx: f32,
     out: &mut Vec<Line>,
 ) {
     let origin = [origin[0] + p.x / s, origin[1]];
@@ -533,7 +535,7 @@ fn push_piece_runs(
             range: p.start..p.start,
             text: None,
             raw_offsets: None,
-            rect: [origin[0], origin[1] + p.y / s, 0.0, p.height / s],
+            rect: [origin[0] + blank_dx, origin[1] + p.y / s, 0.0, p.height / s],
             lengths: Vec::new(),
             positions: Vec::new(),
             widths: Vec::new(),
@@ -587,7 +589,9 @@ fn finish_piece_newline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_piece_lines_in(
+    layout: TextFlow<'_>,
     p: crate::text::Piece<'_>,
     content: &str,
     s: f32,
@@ -597,6 +601,7 @@ pub(super) fn push_piece_lines_in(
     out: &mut Vec<Line>,
 ) {
     if out.len() >= max_out { return; }
+    let blank_dx = layout.blank_line_layout_x(&p) / s;
     let origin = [origin[0] + p.x / s, origin[1]];
     let first = out.len();
     if p.is_blank() {
@@ -605,7 +610,7 @@ pub(super) fn push_piece_lines_in(
                 range: p.start..p.start,
                 text: None,
                 raw_offsets: None,
-                rect: [origin[0], origin[1] + p.y / s, 0.0, p.height / s],
+                rect: [origin[0] + blank_dx, origin[1] + p.y / s, 0.0, p.height / s],
                 lengths: Vec::new(),
                 positions: Vec::new(),
                 widths: Vec::new(),

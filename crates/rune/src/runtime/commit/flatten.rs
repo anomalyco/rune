@@ -124,6 +124,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.trailing_on_last_line(..)`")
     } else if !t.cold.line_widgets.is_empty() {
         Some("it has `.line_widget(..)`")
+    } else if !t.cold.line_layouts.is_empty() {
+        Some("it has `.line_layouts(..)`")
     } else if t.cold.text_columns.is_active() {
         Some("it has `.text_columns(..)`")
     } else {
@@ -181,6 +183,7 @@ fn prepare_text(
             cold.trailing_last_line = None;
             cold.text_indent = 0.0;
             cold.hanging_indent = crate::text::HangingIndent::None;
+            cold.line_layouts.clear();
             cold.advance_in = None;
             cold.live = None;
         }
@@ -231,7 +234,8 @@ fn prepare_text(
         ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
         ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
         ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
-        ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets));
+        ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets)
+        ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
     let secure_measure = text.as_ref().is_some_and(|t| t.redacted);
     let measure = if secure_measure { Some(0) } else { measure };

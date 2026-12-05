@@ -119,7 +119,7 @@ impl TextSystem {
         let shape_key = if fit { shape_key ^ justify::KEY } else { shape_key };
         // Pretty wrapping breaks only wrapped proportional text again.
         let pretty = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let key = hash::mix_code_block(hash::break_key(shape_key, max_width, align, has_indented_blocks.then_some(blocks), text_indent, hanging_indent), spec.code_block, has_indented_blocks.then_some(blocks)) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
+        let key = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(shape_key, max_width, align, has_indented_blocks.then_some(blocks), text_indent, hanging_indent), spec.code_block, has_indented_blocks.then_some(blocks)), spec.line_layouts) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
         let g = self.generation;
         if cache && let Some(Entry { value: l, used, .. }) = self.layouts.get_mut(&key) {
             *used = g;
@@ -207,7 +207,7 @@ impl TextSystem {
             });
         }
         let indented = has_indented_blocks || !pills.is_empty() || !padded_boxes.is_empty();
-        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, spec.code_block, text_indent, hanging_indent, indented, style.size, scale, max_width, wrap_anywhere, pretty, &no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
+        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, spec.code_block, text_indent, hanging_indent, spec.line_layouts, indented, style.size, scale, max_width, wrap_anywhere, pretty, &no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
         if cache
             && let Some(prev) = self.shapes.get(&shape_key).copied()
             && let Some(Entry { value: shaped, used, .. }) = self.layouts.get(&prev)

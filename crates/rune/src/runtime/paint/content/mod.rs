@@ -1,6 +1,6 @@
 //! Leaf content painting inside a box: vector shapes, images, icons and rich text.
 
-mod clip;
+pub(in crate::runtime) mod clip;
 pub(in crate::runtime::paint) mod icon;
 mod shape;
 mod text;

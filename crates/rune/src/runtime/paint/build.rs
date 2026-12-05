@@ -630,15 +630,16 @@ impl RuntimeCore {
                 }
             }
             let m = filter_margin + 2.0;
+            let vis_r = paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s);
             let visible = match node_turn {
                 None => {
                     let vis_clip = if pinh.in_cache() { intersect(pinh.clip, clip) } else { clip };
                     // Under a clip with no area nothing draws, however near its edge.
                     vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1]
-                        && screen_r[2] >= vis_clip[0].max(vp[0]) - m
-                        && screen_r[0] <= vis_clip[2].min(vp[2]) + m
-                        && screen_r[3] >= vis_clip[1].max(vp[1]) - m
-                        && screen_r[1] <= vis_clip[3].min(vp[3]) + m
+                        && vis_r[2] >= vis_clip[0].max(vp[0]) - m
+                        && vis_r[0] <= vis_clip[2].min(vp[2]) + m
+                        && vis_r[3] >= vis_clip[1].max(vp[1]) - m
+                        && vis_r[1] <= vis_clip[3].min(vp[3]) + m
                 }
                 Some(t) => {
                     let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
@@ -727,10 +728,11 @@ impl RuntimeCore {
                 self.edit.ime_purpose = n.ime_purpose;
             }
             let paint_visible = if in_cache {
-                r[2] >= clip[0] - filter_margin - 2.0
-                    && r[0] <= clip[2] + filter_margin + 2.0
-                    && r[3] >= clip[1] - filter_margin - 2.0
-                    && r[1] <= clip[3] + filter_margin + 2.0
+                let cr = paint_content::clip::expand_text_line_layout_x(n, r, sc, s);
+                cr[2] >= clip[0] - filter_margin - 2.0
+                    && cr[0] <= clip[2] + filter_margin + 2.0
+                    && cr[3] >= clip[1] - filter_margin - 2.0
+                    && cr[1] <= clip[3] + filter_margin + 2.0
             } else {
                 visible
             };

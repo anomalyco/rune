@@ -87,6 +87,7 @@ mod text_effects;
 mod text_glide;
 mod text_gradient;
 mod hanging_indent;
+mod line_layouts;
 mod text_indent;
 mod text_keys;
 mod text_line_height_mode;

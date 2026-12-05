@@ -733,11 +733,62 @@ impl RuntimeCore {
     /// left right to left), negative while it fits.
     fn scroll_overflow_x(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
-        let reach = |c: usize| match self.tree.nodes[i].flow {
-            crate::el::Flow::Ltr => self.tree.nodes[c].target[2] - view[0],
-            crate::el::Flow::Rtl => view[2] - self.tree.nodes[c].target[0],
-        };
-        let content_w = self.scroll_children(i).map(|c| f64::from(reach(c))).reduce(f64::max).unwrap_or(0.0);
+        let flow = self.tree.nodes[i].flow;
+        let s = self.env.scale;
+        let mut content_w = self.scroll_children(i)
+            .map(|c| {
+                let r = self.tree.nodes[c].target;
+                f64::from(match flow {
+                    crate::el::Flow::Ltr => r[2] - view[0],
+                    crate::el::Flow::Rtl => view[2] - r[0],
+                })
+            })
+            .reduce(f64::max)
+            .unwrap_or(0.0);
+        // Per-line `LineLayout { nowrap: true }` can overflow a fixed-width wrapped text leaf.
+        let mut skip_under: Option<usize> = None;
+        for j in i + 1..self.tree.nodes.len() {
+            let n = &self.tree.nodes[j];
+            if n.parent < Some(i) {
+                break;
+            }
+            if let Some(su) = skip_under {
+                if std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent).any(|p| p == su) {
+                    continue;
+                }
+                skip_under = None;
+            }
+            if self.is_exiting(n.id) || !self.scene.contains(n.id) {
+                skip_under = Some(j);
+                continue;
+            }
+            if let (Some(spec), Some(laid)) = (n.text.as_deref(), n.text_layout.as_ref())
+                && spec.cold.has_nowrap_line_layout()
+            {
+                let inner_w = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]).max(0.0);
+                let full_w = laid.view().full_width() / s;
+                let caret_pad = if n.input.is_some() { 2.0 } else { 0.0 };
+                match flow {
+                    crate::el::Flow::Ltr if full_w > inner_w + 0.5 => {
+                        let right = n.target[0] + n.inset[0] + full_w.ceil() + n.inset[2].max(caret_pad);
+                        content_w = content_w.max(f64::from(right - view[0]));
+                    }
+                    crate::el::Flow::Rtl => {
+                        if let Some((lo, _)) = laid.view().extent() {
+                            let lo_pt = lo / s;
+                            if lo_pt < -0.5 {
+                                let left = n.target[0] + n.inset[0] + lo_pt.floor() - n.inset[0].max(caret_pad);
+                                content_w = content_w.max(f64::from(view[2] - left));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if n.vis.clip.is_some() || (n.scroll.is_some() && n.scroll_axes.x()) {
+                skip_under = Some(j);
+            }
+        }
         content_w - f64::from(view[2] - view[0])
     }
 

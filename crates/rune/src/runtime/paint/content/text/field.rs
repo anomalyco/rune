@@ -35,10 +35,12 @@ impl RuntimeCore {
         });
         let pl_alpha = self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion);
         if e.text.is_empty() && e.preedit().is_none() && !inp.placeholder.is_empty() && !departing && pl_alpha > 0.001 {
-            let ti = if spec.cold.text_indent == 0.0 {
+            let ll0_x = spec.cold.line_layouts.first().map_or(0.0, |l| l.first_line_x);
+            let ti_pt = spec.cold.text_indent + ll0_x;
+            let ti = if ti_pt == 0.0 || !ti_pt.is_finite() {
                 0.0
             } else {
-                (spec.cold.text_indent * s).clamp(-1e7, 1e7).round() * tk
+                (ti_pt * s).clamp(-1e7, 1e7).round() * tk
             };
             let code_layout = spec.cold.code_block_style.layout();
             let pl_code = spec.cold.blocks.first() == Some(&crate::edit::Block::Code);
@@ -51,7 +53,7 @@ impl RuntimeCore {
             // A one-line or unwrapped field's placeholder stays on its line, cut by the field's
             // clip, as its text does; a wrapped multi-line field's wraps at its width with the
             // same line alignment as entered text.
-            let wraps = spec.wrap && !inp.single_line;
+            let wraps = spec.wrap && !inp.single_line && !spec.cold.line_layouts.first().is_some_and(|l| l.nowrap);
             let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
             let pl_align = if wraps {
                 crate::runtime::commit::text_layout::line_alignment(spec)

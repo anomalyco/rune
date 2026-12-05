@@ -164,6 +164,7 @@ impl RuntimeCore {
                 t.cold.source_uncopied.hash(&mut h);
                 t.cold.blocks.hash(&mut h);
                 t.cold.soft_breaks.hash(&mut h);
+                crate::text::mix_line_layouts(0, &t.cold.line_layouts).hash(&mut h);
             }
         }
         // A text's lines come from its layout and where it scrolled; a long field's drawn lines

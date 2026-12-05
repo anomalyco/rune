@@ -247,6 +247,7 @@ fn spec_elide_keys(spec: &TextSpec, scale: f32, mode: u8, param: usize, max_w: f
     if htag != 0 {
         key ^= (u64::from(hbits) | (u64::from(htag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
+    key = crate::text::mix_line_layouts(key, &spec.cold.line_layouts);
     let cb = spec.cold.code_block_style.layout();
     if !cb.is_default() && blocks.is_some_and(|b| b.contains(&crate::edit::Block::Code)) {
         let mut h = rustc_hash::FxHasher::default();

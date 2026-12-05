@@ -170,6 +170,8 @@ pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
 pub use layout::hash::mix_line_height_mode;
 #[doc(hidden)]
+pub use layout::hash::mix_line_layouts;
+#[doc(hidden)]
 pub use layout::hash::mix_line_widgets;
 #[doc(hidden)]
 pub use layout::hash::mix_mono_tab_columns;
@@ -186,6 +188,9 @@ pub use layout::hash::text_hash;
 pub use layout::id::LayoutId;
 #[doc(hidden)]
 pub use layout::indent::HangingIndent;
+pub use layout::indent::LineLayout;
+#[doc(hidden)]
+pub use layout::indent::trim_line_layouts;
 pub use layout::line_metrics::last_line_fill;
 pub use layout::line_metrics::layout_height;
 pub use layout::line_metrics::layout_height_with_mode;

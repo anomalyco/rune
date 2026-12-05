@@ -162,6 +162,7 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
         // A chip lies inside one line; one across a newline has no paragraph to sit in.
         cold.pills = t.cold.pills.iter().filter(|c| a32 <= c.start && c.end <= b32).map(|c| crate::text::PillChip { start: c.start - a32, end: c.end - a32, ..c.clone() }).collect();
         cold.blocks = t.cold.blocks.get(k).copied().into_iter().collect();
+        cold.line_layouts = t.cold.line_layouts.get(k).copied().filter(|l| !l.is_default()).into_iter().collect();
         cold.soft_breaks.clear();
         if k > 0 {
             cold.text_indent = 0.0;

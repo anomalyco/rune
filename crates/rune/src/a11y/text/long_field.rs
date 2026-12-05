@@ -247,7 +247,7 @@ impl RuntimeCore {
             let bot_px = raw_bot.max(top_px);
             for p in layout.pieces_in(top_px, bot_px).filter(|p| p.shaped) {
                 if out.len() >= MAX_DRAWN_LINES { break; }
-                push_piece_lines_in(p, content, px, origin, Some((top_px, bot_px)), MAX_DRAWN_LINES, &mut out);
+                push_piece_lines_in(layout, p, content, px, origin, Some((top_px, bot_px)), MAX_DRAWN_LINES, &mut out);
             }
         }
         if input.edit.focused && out.len() < MAX_DRAWN_LINES {
@@ -270,7 +270,7 @@ impl RuntimeCore {
                     let total = cp.layout.len();
                     if (cp.is_blank() || total == 0) && !cp.is_whole() {
                         let mut single = Vec::new();
-                        push_piece_lines_in(cp, content, px, origin, None, 1, &mut single);
+                        push_piece_lines_in(layout, cp, content, px, origin, None, 1, &mut single);
                         if let Some(cl) = single.pop() {
                             let pos = out.partition_point(|l| l.range.start < cl.range.start);
                             out.insert(pos, cl);

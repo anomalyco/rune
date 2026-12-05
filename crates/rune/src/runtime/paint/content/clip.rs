@@ -2,6 +2,38 @@
 
 use super::*;
 
+/// Expands horizontal bounds `r_px` (`[x0, y0, x1, y1]`, device px) for a text leaf whose
+/// per-line [`LineLayout`](crate::LineLayout) overflows horizontally (`nowrap: true`) or outdents
+/// past its content origin (negative `first_line_x` / `wrap_x`). Returns `r_px` unchanged for all
+/// other nodes.
+#[inline]
+pub(in crate::runtime) fn expand_text_line_layout_x(n: &Node, r_px: [f32; 4], sc: f32, s: f32) -> [f32; 4] {
+    let Some(spec) = n.text.as_deref() else { return r_px };
+    if spec.cold.line_layouts.is_empty() {
+        return r_px;
+    }
+    let has_nowrap = spec.cold.has_nowrap_line_layout();
+    let has_neg = spec.cold.has_negative_line_layout();
+    if !has_nowrap && !has_neg {
+        return r_px;
+    }
+    let Some(laid) = n.text_layout.as_ref() else { return r_px };
+    let flow = laid.view();
+    let ins_l = n.inset[0] * sc * s;
+    let ins_r = n.inset[2] * sc * s;
+    let x0_base = r_px[0] + ins_l;
+    let mut out = r_px;
+    if has_nowrap {
+        let caret_pad = if n.input.is_some() { 2.0 * sc * s } else { 0.0 };
+        out[2] = out[2].max(x0_base + flow.full_width() * sc + ins_r.max(caret_pad));
+    }
+    if let Some((lo, hi)) = flow.extent() {
+        out[0] = out[0].min(x0_base + lo * sc);
+        out[2] = out[2].max(x0_base + hi * sc);
+    }
+    out
+}
+
 impl RuntimeCore {
     /// The horizontal clip for a truncated or line-clamped text whose laid-out content still runs
     /// past its content box (for instance when the box is narrower than the ellipsis or first
@@ -15,15 +47,16 @@ impl RuntimeCore {
         let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
         let exact = r_exact[2] - r_exact[0] - ins[0] - ins[2];
         let laid_out = (n.local.w - n.inset[0] - n.inset[2]).max(0.0) * s;
-        let content_width = if spec.cold.text_indent < 0.0 {
-            layout.lines().map(|l| l.metrics().indent + l.metrics().advance).fold(0.0f32, f32::max)
+        let has_neg = spec.cold.text_indent < 0.0 || spec.cold.has_negative_line_layout();
+        let content_width = if has_neg {
+            layout.lines().map(|l| l.metrics().inline_min_coord + l.metrics().indent + l.metrics().advance).fold(0.0f32, f32::max)
         } else {
             layout.full_width()
         };
         let overflows = (laid_out <= 0.0 && content_width > 0.0)
             || (content_width > laid_out + 0.5 && content_width * sc > (x1 - x0).max(exact) + 0.5 * sc);
         overflows.then(|| {
-            let (cx0, cx1) = if spec.cold.text_indent < 0.0 {
+            let (cx0, cx1) = if has_neg {
                 if layout.is_rtl() { (x0, r[2]) } else { (r[0], x1) }
             } else {
                 (x0, x1)
