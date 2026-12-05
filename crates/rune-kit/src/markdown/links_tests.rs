@@ -130,7 +130,7 @@ fn link_targets_refused_link_preserves_inner_emphasis_and_inline_code_without_li
     let Block::Para(inl) = &blocks[0] else { panic!() };
 
     let md = Markdown::new("").link_targets(|url| url.starts_with("https:"));
-    let r = test_renderer(&md, &style, Rc::from([]), Rc::from([]));
+    let r = test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
     let spans = r.spans(inl, style.body);
 
     // Refused link has no link colour or underline, while the allowed link does.
@@ -161,7 +161,7 @@ fn link_targets_filters_code_links_and_does_not_relink_code_inside_refused_links
             _ => None,
         })
         .link_targets(|url| url.starts_with("parcel:"));
-    let r = test_renderer(&md, &style, Rc::from([]), Rc::from([]));
+    let r = test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
     let spans = r.spans(inl, style.body);
 
     // `ok.rs` becomes a code link in `cl_color` with no code chip.
@@ -336,7 +336,7 @@ fn link_targets_applies_without_handlers_and_skips_link_style_ring_and_justify_a
     let Block::Para(inl) = &blocks[0] else { panic!() };
     let style = MarkdownStyle::neutral(true);
     let md = Markdown::new("").link_targets(|u| u.starts_with("https:"));
-    let r = test_renderer(&md, &style, Rc::from([]), Rc::from([]));
+    let r = test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
     let resolved = r.resolve_links(inl);
     let ats = render::atoms_of(&resolved);
     let atom_texts: Vec<&str> = ats.iter().map(|rg| &resolved.text[rg.clone()]).collect();

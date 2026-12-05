@@ -417,12 +417,12 @@ fn parse_cache_memo_and_streaming_keep_dialects_separate_and_incremental() {
             let ((sb, ss, st, sst, sm), _) = stream_cached_with_meta(src, dialect);
             let (wsb, wss, wst, _, wsst, wsm) = parse_streaming_with(src, dialect);
             assert_eq!(*sb, wsb, "stream blocks mismatch ({dialect:?}) for {src:?}");
-            assert_eq!((&*ss, &*st, &*sst, &*sm), (&wss[..], &wst[..], &wsst[..], &wsm[..]));
+            assert_eq!((&ss[..], &st[..], &sst[..], &sm[..]), (&wss[..], &wst[..], &wsst[..], &wsm[..]));
 
             let ((db, ds, dt, dst, dm), _) = doc_cached_with_meta(src, dialect);
             let (wdb, wds, wdt, _, wdst, wdm) = parse_doc_with(src, dialect);
             assert_eq!(*db, wdb, "doc blocks mismatch ({dialect:?}) for {src:?}");
-            assert_eq!((&*ds, &*dt, &*dst, &*dm), (&wds[..], &wdt[..], &wdst[..], &wdm[..]));
+            assert_eq!((&ds[..], &dt[..], &dst[..], &dm[..]), (&wds[..], &wdt[..], &wdst[..], &wdm[..]));
         }
     }
 

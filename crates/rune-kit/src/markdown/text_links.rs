@@ -49,7 +49,7 @@ impl TextLink {
 type TextLinkFind = Rc<dyn Fn(&str) -> Vec<TextLink>>;
 type Edit = (Range<usize>, Range<usize>);
 type Edits = Box<[Edit]>;
-type LinkedDoc = (Rc<Vec<Block>>, Rc<[BlockMap]>, Meta);
+type LinkedDoc = (Rc<Vec<Block>>, Rc<Vec<BlockMap>>, Meta);
 type RowRes = (Vec<Inline>, PreRow, Box<[Edits]>);
 
 pub(super) struct TextLinksWire {
@@ -168,11 +168,11 @@ enum CachedRow {
 
 struct DocEntry {
     orig_blocks: Weak<Vec<Block>>,
-    orig_maps: Weak<[BlockMap]>,
-    orig_meta: Weak<[Rc<PreBlock>]>,
+    orig_maps: Weak<Vec<BlockMap>>,
+    orig_meta: Weak<Vec<Rc<PreBlock>>>,
     wire_id: (u64, u64),
     blocks: Rc<Vec<Block>>,
-    maps: Rc<[BlockMap]>,
+    maps: Rc<Vec<BlockMap>>,
     meta: Meta,
 }
 
@@ -201,7 +201,7 @@ impl TextLinksCache {
     fn get_doc(
         &mut self,
         blocks: &Rc<Vec<Block>>,
-        maps: &Rc<[BlockMap]>,
+        maps: &Rc<Vec<BlockMap>>,
         meta: &Meta,
         wire_id: (u64, u64),
     ) -> Option<LinkedDoc> {
@@ -219,7 +219,7 @@ impl TextLinksCache {
 
     fn remember_doc(
         &mut self,
-        (orig_blocks, orig_maps, orig_meta): (&Rc<Vec<Block>>, &Rc<[BlockMap]>, &Meta),
+        (orig_blocks, orig_maps, orig_meta): (&Rc<Vec<Block>>, &Rc<Vec<BlockMap>>, &Meta),
         wire_id: (u64, u64),
         (blocks, maps, meta): LinkedDoc,
     ) {
@@ -299,10 +299,10 @@ fn block_bytes(root: &Block) -> usize {
 /// per-block and per-row results under `(digest, wire.id)`.
 pub(super) fn apply(
     blocks: &Rc<Vec<Block>>,
-    maps: &Rc<[BlockMap]>,
+    maps: &Rc<Vec<BlockMap>>,
     meta: &Meta,
     wire: &TextLinksWire,
-) -> (Rc<Vec<Block>>, Rc<[BlockMap]>, Meta) {
+) -> (Rc<Vec<Block>>, Rc<Vec<BlockMap>>, Meta) {
     if blocks.is_empty() {
         return (blocks.clone(), maps.clone(), meta.clone());
     }
@@ -336,7 +336,7 @@ pub(super) fn apply(
     }
 
     let (res_blocks, res_maps, res_meta) = match (out_blocks, out_maps, out_meta) {
-        (Some(ob), Some(om), Some(op)) => (Rc::new(ob), Rc::from(om), Rc::from(op)),
+        (Some(ob), Some(om), Some(op)) => (Rc::new(ob), Rc::new(om), Rc::new(op)),
         _ => (blocks.clone(), maps.clone(), meta.clone()),
     };
     CACHE.with_borrow_mut(|c| {

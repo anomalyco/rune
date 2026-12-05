@@ -115,8 +115,8 @@ pub use parser::{parse, parse_with};
 
 use autolink::autolink_inline;
 #[cfg(test)]
-use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, stream_cached};
-use cache::{doc_cached_with_meta, stream_cached_with_meta};
+use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, stream_cached, stream_cached_with_meta};
+use cache::{doc_cached_with_meta, stream_cached_with_chunks};
 use task::{TaskPaint, TaskState, active_box, active_mark};
 use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
 #[cfg(test)]
@@ -733,15 +733,18 @@ impl Markdown {
     fn render_uncached(mut self, style: &MarkdownStyle) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
-        let ((blocks, sources, tasks, starts, maps), meta) = if self.streaming {
-            stream_cached_with_meta(&self.src, self.dialect)
+        let ((blocks, sources, tasks, starts, maps), orig_meta, orig_chunks) = if self.streaming {
+            let (doc, meta, chunks) = stream_cached_with_chunks(&self.src, self.dialect);
+            (doc, meta, Some(chunks))
         } else {
-            doc_cached_with_meta(&self.src, self.dialect)
+            let (doc, meta) = doc_cached_with_meta(&self.src, self.dialect);
+            (doc, meta, None)
         };
         let (blocks, maps, meta) = match &self.text_links {
-            Some(wire) => text_links::apply(&blocks, &maps, &meta, wire),
-            None => (blocks, maps, meta),
+            Some(wire) => text_links::apply(&blocks, &maps, &orig_meta, wire),
+            None => (blocks, maps, orig_meta.clone()),
         };
+        let chunks = orig_chunks.filter(|_| Rc::ptr_eq(&meta, &orig_meta) && meta.len() == blocks.len());
         let keys = if self.block_keys.is_empty() {
             Vec::new()
         } else {
@@ -754,8 +757,11 @@ impl Markdown {
                 .map(|at| by_start.get(at).map_or_else(String::new, |&k| k.to_owned()))
                 .collect::<Vec<_>>()
         };
-        let dirs = bidi::Dirs::new(&blocks);
-        let root_dir = dirs.of_slice(&blocks).or(self.tentative);
+        let dirs = bidi::Dirs::default();
+        let root_dir = chunks
+            .as_deref()
+            .map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta))
+            .or(self.tentative);
         let code_frame = (self.code_frame.is_some() || self.code_wrap.is_some() || self.wrap_code)
             .then(|| CodeWire {
                 frame: self.code_frame.clone(),
@@ -773,14 +779,15 @@ impl Markdown {
             code_frame,
             flow: Cell::default(),
         };
+        let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
         // The document reads the way its first words do; until any arrive, the way it was asked.
         let root = memo::with_renderer(&r, || {
-            bidi::directed(r.blocks_with_dirs(&blocks, Some(&meta), &maps, &keys, true, &dirs), root_dir).selection_group(self.selectable)
+            bidi::directed(r.blocks_with_chunks(&blocks, Some(&meta), chunks.as_deref(), &maps, &keys, true, &dirs), root_dir).selection_group(self.selectable)
         });
         if !(self.selectable && self.copy_source) { return root; }
-        let names: Rc<[String]> = rendered_keys(blocks.len(), &keys).into();
+        let names: Rc<[String]> = if chunked { Rc::from([]) } else { rendered_keys(blocks.len(), &keys).into() };
         let src: Rc<str> = self.src.into();
-        root.selection_copy(move |sel| source_copy(&src, &starts, &names, sel))
+        root.selection_copy(move |sel| source_copy(&src, &starts, &names, chunked, sel))
     }
 }
 
@@ -792,6 +799,8 @@ mod html_as_text_tests;
 mod justify_tests;
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod streaming_chunk_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]

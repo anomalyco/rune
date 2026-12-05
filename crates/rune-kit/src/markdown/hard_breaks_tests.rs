@@ -136,7 +136,7 @@ fn soft_breaks_in_every_inline_context_match_hard_breaks_and_default_stays_commo
             |b: &Block, _: &mut Cx<Block>| {
                 let style = MarkdownStyle::neutral(true);
                 let cfg = Markdown::new("").hard_breaks(true);
-                let r = test_renderer(&cfg, &style, Rc::from([]), Rc::from([]));
+                let r = test_renderer(&cfg, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
                 let blocks = std::slice::from_ref(b);
                 let dirs = bidi::Dirs::new(blocks);
                 col().w(400.0).child(r.blocks_with_dirs(blocks, None, &[BlockMap::None], &[], true, &dirs).key("md"))
@@ -255,7 +255,7 @@ fn streaming_cache_reparses_same_blocks_on_append_and_fresh_parses_on_toggle() {
         let (want, want_sources, want_tasks, _, want_starts, want_maps) = parse_streaming_with(src, hard);
         assert_eq!(*blocks, want, "streaming hard_breaks(true) blocks for {src:?}");
         assert_eq!(
-            (&*sources, &*tasks, &*starts, &*maps),
+            (&sources[..], &tasks[..], &starts[..], &maps[..]),
             (&want_sources[..], &want_tasks[..], &want_starts[..], &want_maps[..]),
             "streaming hard_breaks(true) metadata for {src:?}"
         );
