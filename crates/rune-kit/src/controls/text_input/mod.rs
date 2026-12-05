@@ -243,6 +243,13 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.max_len(n));
             self
         }
+        /// Length budget with explicit counting unit and enforcement scope
+        /// ([`El::input_budget`](rune::El::input_budget), e.g.
+        /// [`InputBudget::utf16_user`](rune::InputBudget::utf16_user) for browser `maxlength` parity).
+        pub fn input_budget(mut self, budget: rune::InputBudget) -> Self {
+            self.edits.visual(move |e| e.input_budget(budget));
+            self
+        }
         /// Mark the inner editor as the control an enclosing [`El::modal`](rune::El::modal) (or
         /// popover under [`Cx::focus_into_popovers`](rune::Cx::focus_into_popovers)) focuses when
         /// it opens ([`El::autofocus`](rune::El::autofocus)).

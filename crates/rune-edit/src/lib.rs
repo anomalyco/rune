@@ -15,6 +15,7 @@ use rune_core::color::Color;
 use rune_text::Link;
 
 mod amend;
+mod budget;
 mod caret_motion;
 mod direction_keys;
 mod display;
@@ -34,6 +35,9 @@ mod rules;
 mod secure;
 mod typing;
 
+pub use budget::BudgetScope;
+pub use budget::InputBudget;
+pub use budget::LengthUnit;
 #[doc(hidden)]
 pub use caret_motion::Arrow as CaretArrow;
 #[doc(hidden)]
@@ -110,6 +114,7 @@ pub use secure::MULTILINE_SECURE_MASK;
 #[doc(hidden)]
 pub use secure::Masking;
 
+use budget::EditOrigin;
 use caret_motion::Column;
 use direction_keys::FieldDir;
 use display_map::PlainMapCache;
@@ -144,8 +149,8 @@ pub struct TextEdit {
     revealed: bool,
     /// Mirrors the field's `El::single_line()`; the runtime sets it before each edit.
     line_mode: LineMode,
-    /// Mirrors the field's `El::max_len`: the most characters the text may hold (`replace`).
-    max_len: Option<usize>,
+    /// Length budget (`El::max_len` / `El::input_budget` / `TextEdit::set_input_budget`).
+    input_budget: Option<InputBudget>,
     /// Opt-in macOS code-editor mode: plain `Home`/`End` move to the current visual line's edges
     /// instead of the document's ends. Off by default.
     line_home_end: bool,
@@ -335,7 +340,7 @@ impl TextEdit {
             secure: false,
             revealed: false,
             line_mode: LineMode::Default,
-            max_len: None,
+            input_budget: None,
             line_home_end: false,
             rich: false,
             allowed_marks: None,
@@ -644,7 +649,7 @@ impl TextEdit {
     }
 
     /// Replace the whole draft and discard its history, preserving focus and password mode.
-    /// To shape or filter user input while keeping undo history and the caret, use [`Self::amend_text`].
+    /// To replace the whole text as a discrete undo step, use [`Self::replace_text_recorded`]; to shape user input in place, use [`Self::amend_text`].
     pub fn replace_text(&mut self, text: impl Into<String>) {
         let text = text.into();
         wipe(&mut self.text);
@@ -747,10 +752,10 @@ impl TextEdit {
 
     pub fn insert(&mut self, s: &str) {
         if !self.secondary.is_empty() && !self.secure {
-            self.multi_insert(s, EditKind::Other);
+            self.multi_insert(s, EditKind::Other, EditOrigin::Programmatic);
             return;
         }
-        self.replace(self.range(), s, EditKind::Other);
+        self.replace_with_origin(self.range(), s, EditKind::Other, EditOrigin::Programmatic);
     }
 
     /// Line index (`0..line_count`) containing `byte`.

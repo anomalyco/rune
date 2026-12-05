@@ -402,7 +402,7 @@ impl RuntimeCore {
         if peer.key != key || peer.secure != secure { return; }
         let Some(peer_idx) = self.tree.find_path(key, |_| true) else { return };
         if self.node_disabled(peer_idx) || self.is_node_read_only(peer_idx) { return; }
-        let Some((access, change, selection_change, single_line, revealed_override, line_home_end_override)) =
+        let Some((access, change, selection_change, single_line, revealed_override, line_home_end_override, input_budget)) =
             self.tree.nodes[peer_idx].input.as_deref().and_then(|i| {
                 if i.edit.is_secure() != secure { return None; }
                 Some((
@@ -412,6 +412,7 @@ impl RuntimeCore {
                     i.single_line,
                     i.revealed_override,
                     i.line_home_end_override,
+                    i.input_budget,
                 ))
             })
         else { return };
@@ -430,9 +431,17 @@ impl RuntimeCore {
         };
         {
             let edit = access(app.states());
+            let prev_budget = input_budget.map(|b| {
+                let prev = edit.input_budget();
+                edit.set_input_budget(Some(b));
+                prev
+            });
             let len = edit.text.len();
             edit.set_selection(0, len);
             let _ = edit.paste(&text);
+            if let Some(prev) = prev_budget {
+                edit.set_input_budget(prev);
+            }
         }
         let changed = before.as_str() != access(app.states()).text.as_str();
         let after_sel = {
@@ -479,7 +488,7 @@ impl RuntimeCore {
                     edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
                     return EditOutcome::default();
                 }
-                edit.insert(text);
+                edit.insert_user(text);
                 if snapped { return EditOutcome::default(); }
             }
             if let Some((anchor, focus)) = number("anchor").zip(number("focus"))

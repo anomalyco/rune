@@ -252,6 +252,85 @@ impl TextEdit {
     }
 }
 
+impl TextEdit {
+    /// Replace the whole draft as a single discrete undoable step (for example recalling a
+    /// previous prompt with `Up`/`Down`), preserving prior undo history so
+    /// [`Self::undo`] / [`Self::redo`] restores the pre-recall draft and its selection.
+    ///
+    /// Unlike [`Self::replace_text`], this keeps undo history (closing any open typing run so the
+    /// replacement does not coalesce with preceding or following keystrokes, and participating in
+    /// any open [`Self::undo_group`]). Unlike [`Self::amend_text`], this pushes its own undo step
+    /// instead of folding into the previous edit, cancels any active IME composition, clears
+    /// inline marks, soft breaks, and extra carets, resets blocks to plain paragraphs, and moves
+    /// the caret to the end of `text`. Programmatic replacement is not truncated by
+    /// [`Self::input_budget`] or `El::max_len`.
+    ///
+    /// When `text` already equals `self.text` and the document has no inline marks, soft breaks,
+    /// or non-paragraph blocks, no undo step is added and the redo stack stays intact (active
+    /// composition is still cancelled, any open typing run closes, and the caret moves to the
+    /// end). On [`secure`](Self::secure) fields this delegates to [`Self::replace_text`], wiping
+    /// the old buffer and recording no history.
+    ///
+    /// ```
+    /// # use rune_edit::{Key, KeyEvent, Mods, TextEdit};
+    /// let mut e = TextEdit::new("");
+    /// for s in ["h", "i"] {
+    ///     e.key(&KeyEvent { key: Key::Text(s.into()), mods: Mods::default() }, None);
+    /// }
+    /// e.replace_text_recorded("previous command");
+    /// assert_eq!(e.text, "previous command");
+    /// e.undo();
+    /// assert_eq!(e.text, "hi");
+    /// e.redo();
+    /// assert_eq!(e.text, "previous command");
+    /// ```
+    pub fn replace_text_recorded(&mut self, text: impl Into<String>) {
+        let next = text.into();
+        if self.secure {
+            self.replace_text(next);
+            return;
+        }
+        self.sync_invariants();
+        self.break_history_group();
+        let already_plain = self.marks.is_empty()
+            && self.soft_breaks.is_empty()
+            && self.blocks.iter().all(|&b| b == Block::Paragraph);
+        if next == self.text && already_plain {
+            self.anchor = self.text.len();
+            self.focus = self.anchor;
+            self.secondary.clear();
+            self.typing = Typing::Inherited;
+            self.column = Column::Free;
+            self.affinity = parley::Affinity::Downstream;
+            self.cancel_composition();
+            return;
+        }
+        let before = self.snapshot();
+        let old_len = self.text.len();
+        let new_len = next.len();
+        let line_count = 1 + count_newlines(next.as_bytes());
+        wipe(&mut self.text);
+        self.text = next;
+        self.anchor = new_len;
+        self.focus = new_len;
+        self.secondary.clear();
+        self.marks.clear();
+        self.blocks = vec![Block::Paragraph; line_count];
+        self.soft_breaks.clear();
+        self.shift_display_transforms_for_replace(0, old_len, new_len);
+        self.record_group_shift(0, old_len, new_len);
+        self.typing = Typing::Inherited;
+        self.column = Column::Free;
+        self.affinity = parley::Affinity::Downstream;
+        self.cancel_composition();
+        self.sync_invariants();
+        self.mark_edited();
+        let shift = [TransformShift { at: 0, del: old_len, ins: new_len }];
+        let shifts = if old_len == 0 && new_len == 0 { &[][..] } else { &shift[..] };
+        self.record_change_with_shifts(before, EditKind::Other, shifts);
+    }
+}
+
 #[cfg(test)]
 #[path = "amend_tests.rs"]
 mod tests;
