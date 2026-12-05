@@ -330,6 +330,37 @@ impl El {
         }
         self
     }
+    /// Sets the width of each monospace tab stop in space columns, matching CSS `tab-size`
+    /// (default `4`, [`crate::text::DEFAULT_MONO_TAB_COLUMNS`]).
+    ///
+    /// Applies to text laid out in `Family::Mono` or `Family::SystemMono` and to inline
+    /// `Span::mono` runs inside proportional text. Raw `\t` bytes stay intact in the authored
+    /// string so UTF-8 byte offsets, [`TextHighlight`](crate::text::TextHighlight) ranges,
+    /// cluster hit-testing, selection, copy, and accessibility all preserve the original `\t`.
+    ///
+    /// Passing the default (`4`) avoids allocating cold text state on plain text.
+    #[inline]
+    pub fn mono_tab_columns(mut self, columns: std::num::NonZeroU8) -> Self {
+        self.set_mono_tab_columns(columns);
+        self
+    }
+    /// [`El::mono_tab_columns`] in place.
+    #[inline]
+    pub fn set_mono_tab_columns(&mut self, columns: std::num::NonZeroU8) -> &mut Self {
+        if let Some(t) = &mut self.text
+            && t.cold.mono_tab_columns != columns
+        {
+            if columns == crate::text::DEFAULT_MONO_TAB_COLUMNS {
+                if let Some(cold) = t.cold.get_mut_if_some() {
+                    cold.mono_tab_columns = columns;
+                }
+            } else {
+                t.cold.mono_tab_columns = columns;
+            }
+            t.shape = None;
+        }
+        self
+    }
     /// Outlines each glyph by `width` points outside its contour in `color`, drawn behind the
     /// glyph fills (matching CSS `paint-order: stroke fill`) so neighbouring glyphs never cover
     /// each other's fills and thin strokes stay crisp.

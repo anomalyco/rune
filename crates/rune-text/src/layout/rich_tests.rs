@@ -91,7 +91,7 @@ fn mono_tab_widening_scans_spans_linearly_and_preserves_overlap_precedence() {
     let n = 600usize;
     let text = "A\t".repeat(n);
     let spans: Vec<Span> = (0..n).map(|i| Span::new(i * 2, i * 2 + 2).mono().size(12.0)).collect();
-    let tabs = mono_tab_stops(&text, &spans, false);
+    let tabs = mono_tab_stops(&text, &spans, false, DEFAULT_MONO_TAB_COLUMNS);
     assert_eq!(tabs.len(), n);
     let _ = super::super::span_map::take_span_scan_steps();
     let got = ts.mono_tab_widening(&tabs, &spans, style, scale);
@@ -112,7 +112,7 @@ fn mono_tab_widening_scans_spans_linearly_and_preserves_overlap_precedence() {
         Span::new(2, 10).mono().italic(),
         Span::new(0, 6).mono().weight(400.0),
     ];
-    let overlap_tabs = mono_tab_stops(overlap_text, &overlap_spans, false);
+    let overlap_tabs = mono_tab_stops(overlap_text, &overlap_spans, false, DEFAULT_MONO_TAB_COLUMNS);
     let expected = reference_mono_tab_widening(&mut ts, &overlap_tabs, &overlap_spans, style, scale);
     let actual = ts.mono_tab_widening(&overlap_tabs, &overlap_spans, style, scale);
     assert_eq!(actual, expected, "overlapping/unsorted spans must match brute-force tab widening");
@@ -536,4 +536,144 @@ fn byte_order_ltr_multi_paragraph_layout_preserves_logical_order() {
         assert!(x >= prev_x - 1e-3, "line 2 caret x must not regress at byte {byte}: {x} < {prev_x}");
         prev_x = x;
     }
+}
+#[test]
+fn mono_tab_stops_respects_configured_column_widths() {
+    let nz = |n: u8| std::num::NonZeroU8::new(n).unwrap();
+    // Column 0, mid-stop, exact stop boundary, consecutive tabs, and newline reset.
+    assert_eq!(mono_tab_stops("\tx", &[], true, nz(1)), vec![(0, 1)]);
+    assert_eq!(mono_tab_stops("\tx", &[], true, nz(2)), vec![(0, 2)]);
+    assert_eq!(mono_tab_stops("\tx", &[], true, nz(4)), vec![(0, 4)]);
+    assert_eq!(mono_tab_stops("\tx", &[], true, nz(8)), vec![(0, 8)]);
+
+    assert_eq!(mono_tab_stops("a\tx", &[], true, nz(2)), vec![(1, 1)]);
+    assert_eq!(mono_tab_stops("ab\tx", &[], true, nz(2)), vec![(2, 2)]);
+    assert_eq!(mono_tab_stops("\t\tx", &[], true, nz(2)), vec![(0, 2), (1, 2)]);
+    assert_eq!(mono_tab_stops("a\t\tx", &[], true, nz(3)), vec![(1, 2), (2, 3)]);
+    assert_eq!(mono_tab_stops("a\tb\ncd\t\te", &[], true, nz(8)), vec![(1, 7), (6, 6), (7, 8)]);
+
+    // Proportional text ignores tabs outside inline `Span::mono` runs.
+    assert!(mono_tab_stops("\ta\tb", &[], false, nz(2)).is_empty());
+    let mixed = "hi a\tb\tc end";
+    let spans = [Span::new(3, 8).mono()];
+    assert_eq!(mono_tab_stops(mixed, &spans, false, nz(2)), vec![(4, 1), (6, 1)]);
+    assert_eq!(mono_tab_stops(mixed, &spans, false, nz(4)), vec![(4, 3), (6, 3)]);
+}
+
+#[test]
+fn rich_layout_options_mono_tab_columns_shapes_measures_hit_tests_and_keys_apart() {
+    let nz = |n: u8| std::num::NonZeroU8::new(n).unwrap();
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).family(Family::Mono);
+    let scale = 2.0;
+
+    let space_layout = ts.layout_rich(" ", &[], style, scale, None);
+    let space_adv = parley::Cluster::from_byte_index(&space_layout, 0)
+        .expect("space cluster")
+        .advance();
+    assert!(space_adv > 0.0, "space advance must be positive");
+
+    // Default `RichLayoutOptions` matches `DEFAULT_MONO_TAB_COLUMNS` (4) and shares the cached Rc.
+    let l_default = ts.layout_rich("\tx", &[], style, scale, None);
+    let l_opt_default = ts.layout_rich_with("\tx", &[], style, scale, None, RichLayoutOptions::new());
+    let l_opt_4 = ts.layout_rich_with(
+        "\tx",
+        &[],
+        style,
+        scale,
+        None,
+        RichLayoutOptions::new().mono_tab_columns(DEFAULT_MONO_TAB_COLUMNS),
+    );
+    assert!(std::rc::Rc::ptr_eq(&l_default, &l_opt_default));
+    assert!(std::rc::Rc::ptr_eq(&l_default, &l_opt_4));
+
+    // `mix_mono_tab_columns` leaves default keys bit-identical and distinguishes non-default widths.
+    let base_key = crate::shape_key("\tx", &[], style, scale, false, &[]);
+    assert_eq!(crate::mix_mono_tab_columns(base_key, DEFAULT_MONO_TAB_COLUMNS), base_key);
+    assert_ne!(crate::mix_mono_tab_columns(base_key, nz(2)), base_key);
+    assert_ne!(crate::mix_mono_tab_columns(base_key, nz(2)), crate::mix_mono_tab_columns(base_key, nz(8)));
+
+    // Tab advances and widths match `columns` spaces for 1, 2, 4, and 8 while keeping `\t` as byte 0..1.
+    for cols in [1u8, 2, 4, 8] {
+        let opts = RichLayoutOptions::new().mono_tab_columns(nz(cols));
+        let laid = ts.layout_rich_with("\tx", &[], style, scale, None, opts);
+        if cols != 4 {
+            assert!(!std::rc::Rc::ptr_eq(&laid, &l_default), "cols={cols} must not collide with default 4");
+        }
+        let tab_cluster = parley::Cluster::from_byte_index(&laid, 0).expect("tab cluster");
+        assert_eq!(tab_cluster.text_range(), 0..1, "tab must remain a single authored byte cluster");
+        let want_tab_adv = space_adv * f32::from(cols);
+        assert!(
+            (tab_cluster.advance() - want_tab_adv).abs() < 0.5,
+            "cols={cols}: tab advance {} != expected {want_tab_adv}",
+            tab_cluster.advance()
+        );
+        let x_cluster = parley::Cluster::from_byte_index(&laid, 1).expect("x cluster");
+        assert_eq!(x_cluster.text_range(), 1..2, "'x' must remain at byte 1..2");
+
+        let spaces = format!("{}x", " ".repeat(usize::from(cols)));
+        let ref_laid = ts.layout_rich(&spaces, &[], style, scale, None);
+        assert!(
+            (laid.full_width() - ref_laid.full_width()).abs() < 0.5,
+            "cols={cols}: full_width {} != spaced {}",
+            laid.full_width(),
+            ref_laid.full_width()
+        );
+
+        // Hit-testing inside the leading quarter and trailing quarter of the widened tab maps to byte 0 / 1.
+        let mid_y = laid.get(0).expect("line 0").metrics().line_height * 0.5;
+        let hit_lead = crate::cursor_from_point(&laid, want_tab_adv * 0.15, mid_y);
+        let hit_trail = crate::cursor_from_point(&laid, want_tab_adv * 0.85, mid_y);
+        assert_eq!(hit_lead.index(), 0, "cols={cols}: leading click in tab must map to byte 0");
+        assert_eq!(hit_trail.index(), 1, "cols={cols}: trailing click in tab must map to byte 1");
+
+        // `measure_with` and `content_widths_with` agree with the expanded space equivalent.
+        let (mw, _) = crate::lend(&mut ts, || crate::measure_with("\tx", &[], style, None, opts));
+        let (sw, _) = crate::lend(&mut ts, || crate::measure(&spaces, &[], style, None));
+        assert!((mw - sw).abs() < 0.5, "cols={cols}: measure_with {mw} != spaced {sw}");
+
+        let (_, max_c) = crate::lend(&mut ts, || crate::content_widths_with("a\tx", &[], style, opts));
+        let fill = usize::from(cols) - (1 % usize::from(cols));
+        let mid_spaces = format!("a{}x", " ".repeat(fill));
+        let (_, ref_max_c) = crate::lend(&mut ts, || crate::content_widths(&mid_spaces, &[], style));
+        assert!((max_c - ref_max_c).abs() < 0.5, "cols={cols}: content_widths_with {max_c} != spaced {ref_max_c}");
+    }
+
+    // Inline `Span::mono` inside proportional text also obeys `mono_tab_columns`.
+    let sans = TextStyle::new(14.0, 400.0);
+    let inline = "x \ty";
+    let mono_span = [Span::new(2, 4).mono()];
+    let w2 = ts.layout_rich_with(inline, &mono_span, sans, 1.0, None, RichLayoutOptions::new().mono_tab_columns(nz(2))).full_width();
+    let w8 = ts.layout_rich_with(inline, &mono_span, sans, 1.0, None, RichLayoutOptions::new().mono_tab_columns(nz(8))).full_width();
+    assert!(w8 > w2 + 10.0, "inline mono span must widen from tab=2 ({w2}) to tab=8 ({w8})");
+}
+
+#[test]
+fn multi_paragraph_layout_honors_and_invalidates_mono_tab_columns() {
+    let nz = |n: u8| std::num::NonZeroU8::new(n).unwrap();
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).family(Family::Mono);
+    let content = "\tfirst\n\tsecond";
+
+    let spec2 = TextInput {
+        by_paragraph: true,
+        mono_tab_columns: nz(2),
+        ..TextInput::plain(content, &[], style)
+    };
+    let spec8 = TextInput {
+        by_paragraph: true,
+        mono_tab_columns: nz(8),
+        ..TextInput::plain(content, &[], style)
+    };
+    let laid2 = ts.layout_text(&spec2, true, 1.0, Some(600.0), Alignment::Start, None);
+    let laid8 = ts.layout_text(&spec8, true, 1.0, Some(600.0), Alignment::Start, Some(&laid2));
+
+    let x2 = laid2.view().caret(1, parley::Affinity::Downstream, 1.0).x0 as f32;
+    let x8 = laid8.view().caret(1, parley::Affinity::Downstream, 1.0).x0 as f32;
+    assert!(x8 > x2 * 3.5, "tab=8 caret x ({x8}) must be ~4x tab=2 caret x ({x2}) even when reusing prev layout");
+
+    let line2_byte = content.find("second").unwrap();
+    let x2_b = laid2.view().caret(line2_byte, parley::Affinity::Downstream, 1.0).x0 as f32;
+    let x8_b = laid8.view().caret(line2_byte, parley::Affinity::Downstream, 1.0).x0 as f32;
+    assert!((x2 - x2_b).abs() < 0.25 && (x8 - x8_b).abs() < 0.25);
 }

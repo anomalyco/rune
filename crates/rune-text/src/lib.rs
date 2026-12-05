@@ -164,6 +164,8 @@ pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
 pub use layout::hash::mix_line_widgets;
 #[doc(hidden)]
+pub use layout::hash::mix_mono_tab_columns;
+#[doc(hidden)]
 pub use layout::hash::mix_no_wrap_ranges;
 #[doc(hidden)]
 pub use layout::hash::mix_span_boxes;
@@ -194,6 +196,7 @@ pub use layout::pill_chips::pill_chips_with_images;
 #[doc(hidden)]
 pub use layout::pretty::pretty_wrap;
 pub use layout::pretty::set_pretty_wrap;
+pub use layout::rich::DEFAULT_MONO_TAB_COLUMNS;
 pub use layout::rich::RichLayoutOptions;
 #[doc(hidden)]
 pub use layout::rich::TextInput;
@@ -252,6 +255,7 @@ pub use measure::advance;
 #[doc(hidden)]
 pub use measure::ascii_metrics;
 pub use measure::content_widths;
+pub use measure::content_widths_with;
 pub use measure::fit_middle;
 pub use measure::font_epoch;
 pub use measure::ink;

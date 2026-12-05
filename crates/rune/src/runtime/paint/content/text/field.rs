@@ -58,7 +58,8 @@ impl RuntimeCore {
                 crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
                 crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
                 _ => crate::text::RichLayoutOptions::new(),
-            };
+            }
+            .mono_tab_columns(spec.cold.mono_tab_columns);
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
             let pl_flow = crate::el::Flow::of_layout(&pl);
