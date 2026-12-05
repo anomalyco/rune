@@ -696,9 +696,9 @@ pub(in crate::runtime) fn line_width(w: f32) -> f32 {
 /// cost a pixel of size for nothing.
 pub(in crate::runtime) fn frames(v: &crate::el::Visual) -> bool {
     let border = v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some()
-        || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0));
+        || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0));
     v.fill.a > 0.0 || v.hover().a > 0.0 || v.press().a > 0.0
-        || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0)
+        || v.group_fill.is_some_and(|c| c.a > 0.0) || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0)
         || v.gradient.is_some() || v.radial.is_some() || border
 }
 

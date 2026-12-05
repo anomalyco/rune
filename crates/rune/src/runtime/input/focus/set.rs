@@ -232,7 +232,7 @@ impl RuntimeCore {
         // Focus that stayed where it was, shown as it was (every commit's focus pass, most of
         // the time), moves no group: the frame's own interaction pass sees the rest.
         let regrouped = moved || shown != (self.kbd.focus.keyboard(), self.kbd.focus.shown());
-        if regrouped && self.tree.nodes.iter().any(|n| n.vis_flags.hover_group()) {
+        if regrouped && (self.tree.has_group_motion || self.tree.nodes.iter().any(|n| n.vis_flags.hover_group())) {
             changed |= self.update_interaction(None);
         }
         changed

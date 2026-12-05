@@ -174,7 +174,8 @@ impl El {
         self.vis.hover_within.as_deref().copied()
     }
 
-    /// Curves of this element's own for its [`Self::group_opacity`] and [`Self::group_color`]:
+    /// Curves of this element's own for its [`Self::group_opacity`], [`Self::group_color`],
+    /// [`Self::group_fill`], and [`Self::group_border`]:
     /// `enter` when its hover group lights or keyboard focus shows it, `exit` when neither
     /// does any more. Without it the element follows its group's hover track, so everything
     /// the group reveals moves on the group's curves ([`Self::hover_motion`]); with it, one

@@ -182,6 +182,27 @@ pub(in crate::runtime) fn group_lit(scene: &Scene, n: &Node, group: f32) -> f32 
     if n.vis.group_motion.is_some() { scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0) } else { group }
 }
 
+/// Effective group-lit weight (0 to 1) for `El::group_fill` and `El::group_border`: uses the
+/// node's own `P_GROUP_LIT` track when `El::group_motion` is set (which already incorporates
+/// `group_focused`), `1.0` while keyboard focus triggers `group_focused`, else the nearest
+/// ancestor hover group's `group`.
+#[inline]
+pub(in crate::runtime) fn group_paint_lit(
+    scene: &Scene,
+    focus_keyboard: bool,
+    focus_path: Option<&str>,
+    n: &Node,
+    group: f32,
+) -> f32 {
+    if n.vis.group_motion.is_some() {
+        scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0)
+    } else if group_focused(focus_keyboard, focus_path, n) {
+        1.0
+    } else {
+        group
+    }
+}
+
 /// Whether keyboard focus shows node `n`'s group styles: focus on it or inside it, or on or
 /// inside the ancestor `El::group_focus_within` names.
 pub(in crate::runtime) fn group_focused(focus_keyboard: bool, focus_path: Option<&str>, n: &Node) -> bool {

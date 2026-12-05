@@ -189,7 +189,39 @@ impl El {
         self
     }
 
-    /// This element's [`Self::group_opacity`] and [`Self::group_color`] also show while
+    /// Replacement fill colour while the nearest ancestor hover group is hovered (or keyboard
+    /// focus lights it, including via [`Self::group_focus_within`]). `Color::TRANSPARENT` is a
+    /// real override; active fill gradients fade out as it applies. Overridden by
+    /// [`Self::hover_fill`] and [`Self::press_fill`] while this element itself is hovered or
+    /// pressed.
+    ///
+    /// ```
+    /// use rune::{Color, el, row};
+    /// let g = row().hover_group().child(el().fill(Color::TRANSPARENT).group_fill(Color::WHITE.alpha(0.12)));
+    /// # drop(g);
+    /// ```
+    pub fn group_fill(mut self, c: Color) -> Self {
+        self.vis.cold_mut().group_fill = Some(c);
+        self
+    }
+
+    /// Replacement border colour while the nearest ancestor hover group is hovered (or keyboard
+    /// focus lights it, including via [`Self::group_focus_within`]). Applies when the element has
+    /// a non-zero border width; `Color::TRANSPARENT` hides it. Overridden by
+    /// [`Self::hover_border`], [`Self::press_border`], and [`Self::focus_border`].
+    ///
+    /// ```
+    /// use rune::{Color, el, row};
+    /// let g = row().hover_group().child(el().border(1.0, Color::TRANSPARENT).group_border(Color::WHITE));
+    /// # drop(g);
+    /// ```
+    pub fn group_border(mut self, c: Color) -> Self {
+        self.vis.cold_mut().group_border = Some(c);
+        self
+    }
+
+    /// This element's [`Self::group_opacity`], [`Self::group_color`], [`Self::group_fill`], and
+    /// [`Self::group_border`] also show while
     /// keyboard focus is on or inside its ancestor keyed `key` (as given to [`Self::key`]), as
     /// CSS `group-focus-visible/<name>` does: a glyph inside a button that shows while the
     /// button has focus, whatever lights the hover group around them. The nearest ancestor
