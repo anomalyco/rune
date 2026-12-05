@@ -157,6 +157,9 @@ impl CodeEditor {
         if let Some(sel) = self.selection_style {
             field = field.selection_style(sel);
         }
+        if self.field_menu_disabled {
+            field = field.without_field_menu();
+        }
 
         // Paint-only matching bracket highlights (zero text reshaping).
         if self.highlight_matching_brackets

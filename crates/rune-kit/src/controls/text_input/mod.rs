@@ -375,6 +375,13 @@ macro_rules! field_hook_forwarders {
             self.edits.field_menu(build, on_pick);
             self
         }
+        /// Suppress the inner editor's built-in context menu while keeping secondary-button focus,
+        /// caret placement, and spellcheck word selection
+        /// ([`El::without_field_menu`](rune::El::without_field_menu)). Skipped when disabled.
+        pub fn without_field_menu(mut self) -> Self {
+            self.edits.without_field_menu();
+            self
+        }
         /// Called when the focused inner editor loses focus: the window losing focus (another
         /// app, a hidden window), Tab, a click elsewhere or `Tx::focus` moving it off, so a form
         /// can commit a half-typed value. Use [`Self::on_focus_change`] for in-window focus gain
@@ -471,6 +478,9 @@ impl EditActs {
         on_pick: impl Fn(&mut S, &str, &rune::FieldMenuContext, &mut Tx) + 'static,
     ) {
         self.handlers.push(Box::new(move |e: El| e.field_menu(build, on_pick)));
+    }
+    fn without_field_menu(&mut self) {
+        self.handlers.push(Box::new(|e: El| e.without_field_menu()));
     }
     fn blur<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
         self.handlers.push(Box::new(move |e: El| e.on_focus_lost(f)));

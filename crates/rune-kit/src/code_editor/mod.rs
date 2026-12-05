@@ -117,6 +117,7 @@ pub struct CodeEditor {
     pub(super) on_copy: Option<CopyFn>,
     pub(super) on_secondary: Option<SecondaryFn>,
     pub(super) field_menu: Option<(FieldMenuBuildFn, FieldMenuPickFn)>,
+    pub(super) field_menu_disabled: bool,
     pub(super) on_blur: Option<TxFn>,
     pub(super) on_focus_change: Option<FocusFn>,
 }
@@ -173,6 +174,7 @@ impl CodeEditor {
             on_copy: None,
             on_secondary: None,
             field_menu: None,
+            field_menu_disabled: false,
             on_blur: None,
             on_focus_change: None,
         }
@@ -521,6 +523,13 @@ impl CodeEditor {
             Rc::new(move |s, ctx, menu| build(state::<S>(s), ctx, menu)),
             Rc::new(move |s, id, ctx, tx| on_pick(state::<S>(s), id, ctx, tx)),
         ));
+        self
+    }
+
+    /// Suppresses the inner editor's built-in context menu while keeping secondary-button focus,
+    /// caret placement, and spellcheck word selection ([`rune::El::without_field_menu`]).
+    pub fn without_field_menu(mut self) -> Self {
+        self.field_menu_disabled = true;
         self
     }
 
