@@ -164,6 +164,8 @@ tx_cold_fields! {
             /// `Tx::grow_visible_tail_from`: (stack, row, panel).
             tail_rooms: Vec<(String, String, String)>,
             pick_reads: Vec<PickRead>,
+            /// Batched post-layout highlight reads (`Tx::read_highlights_after_layout*`).
+            highlight_reads: Vec<crate::runtime::HighlightReadRequest>,
             /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
             subtree_captures: Vec<SubtreeCaptureRequest>,
             clipboard_reads: Vec<ClipboardRead>,

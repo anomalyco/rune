@@ -71,7 +71,8 @@ fn drag_context_stays_inline() {
 #[test]
 fn scroll_flight_growth_appearance_and_drop_requests_box() {
     type Ask = fn(&mut Tx);
-    let frame_work: [(&str, Ask); 17] = [
+    let frame_work: [(&str, Ask); 18] = [
+        ("read_highlights_after_layout", |tx| tx.read_highlights_after_layout("list", ["m0"], |_: &mut (), _, _| {})),
         ("scroll_to_bottom", |tx| tx.scroll_to_bottom("list")),
         ("scroll_into_view", |tx| tx.scroll_into_view("row")),
         ("scroll_center", |tx| tx.scroll_center("row")),

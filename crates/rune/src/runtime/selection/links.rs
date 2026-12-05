@@ -21,13 +21,13 @@ pub(crate) fn origin(n: &Node, spec: &TextSpec, flow: TextFlow<'_>, rect: [f32; 
 
 /// Link bytes `a..b` of node `n`'s text as bytes of its drawn layout, which truncation may
 /// have cut (empty when the cut hides the link).
-fn drawn(n: &Node, a: u32, b: u32) -> (u32, u32) {
+pub(super) fn drawn(n: &Node, a: u32, b: u32) -> (u32, u32) {
     let (a, b) = n.elided.map_or((a as usize, b as usize), |e| e.mark(a as usize, b as usize, true));
     (a as u32, b as u32)
 }
 
 /// The byte length of node `n`'s drawn text.
-fn layout_len(n: &Node, spec: &TextSpec) -> usize {
+pub(super) fn layout_len(n: &Node, spec: &TextSpec) -> usize {
     n.elided.map_or(spec.content.len(), |e| e.drawn_len(spec.content.len()))
 }
 
