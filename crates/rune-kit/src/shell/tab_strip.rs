@@ -12,6 +12,8 @@ use crate::{IconButton, Kit};
 
 mod auto_scroll;
 mod drag;
+#[cfg(test)]
+mod drag_out_scroll_tests;
 mod group;
 #[cfg(test)]
 mod group_tests;
@@ -58,8 +60,12 @@ pub enum TabOverflow {
     /// `min_width` exceeds `max_width` (or `max_width` is NaN), `min_width` wins; a NaN
     /// `min_width` leaves the lower bound open while still capping at `max_width`.
     ShrinkThenScroll { min_width: f32, max_width: f32, pinned_width: f32, fade_width: f32 },
-    /// Full-width rows that scroll, the top and bottom feathering by as much as is left to scroll
-    /// past them, up to `fade_width` (Desktop's `--vertical-tabs-fade-*`).
+    /// Vertically, full-width rows that scroll with top and bottom edges feathering up to
+    /// `fade_width` (Desktop's `--vertical-tabs-fade-*`). Horizontally, unpinned tabs size to
+    /// their intrinsic label width (reserving the close/status slot at rest on closable or
+    /// status-bearing tabs) clamped to [`TabStrip::tab_min_width`] and [`TabStrip::tab_max_width`]
+    /// (defaulting to [`Self::HORIZONTAL_DEFAULT`]'s bounds), with pinned tabs at
+    /// [`TabStrip::pinned_tab_width`], scrolling sideways with `fade_width` linear fades when full.
     Scroll { fade_width: f32 },
 }
 
@@ -349,6 +355,17 @@ impl<'a, S: 'static> TabItem<'a, S> {
     /// middle-click close, hover, keyboard focus and [`Self::decorate`] context menus working.
     /// Default `false`.
     pub fn window_drag(mut self, enabled: bool) -> Self { self.core.window_drag = enabled; self }
+    /// Omits the strip's built-in `on_drag` handler on this tab so [`Self::decorate`] can attach
+    /// an OS [`El::drag_out`] gesture (with `on_drag_start`, `on_drag_end`, and `drag_threshold`)
+    /// for cross-window tear-off and drop-based reorder via [`TabDragState::set_incoming`] and
+    /// [`TabDragState::incoming_slot`].
+    ///
+    /// Hover, the close button, middle-click close, double-click, keyboard focus, and selection
+    /// stay active; when [`TabStrip::select_on_drag_start`] is enabled (the default), mouse-down
+    /// selects the tab via [`El::press_on_down`] without duplicating `on_select` on release.
+    /// Suppressed while inline-editing via [`Self::editor`]; [`Self::window_drag`] takes
+    /// precedence when both are set. Default `false`.
+    pub fn drag_out(mut self, enabled: bool) -> Self { self.core.drag_out = enabled; self }
     /// Wraps the built tab: a context menu handler, a hover card's anchor.
     pub fn decorate(mut self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self { self.core.wrap = Some(Box::new(f)); self }
 }
@@ -448,6 +465,9 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         if let Some(f) = self.double.clone() {
             let id = ctx.id.to_owned();
             slot = slot.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+        }
+        if ctx.drag_out {
+            return if select_early && self.select.is_some() { slot.press_on_down() } else { slot };
         }
         let Some(access) = access else { return slot };
 
@@ -629,6 +649,20 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// The overflow policy (default [`TabOverflow::HORIZONTAL_DEFAULT`] or
     /// [`TabOverflow::VERTICAL_DEFAULT`]).
     pub fn overflow(mut self, policy: TabOverflow) -> Self { self.core.overflow = Some(policy); self }
+    /// Minimum width (points) for unpinned horizontal tabs under [`TabOverflow::Scroll`] (default
+    /// `28.0`, matching [`TabOverflow::HORIZONTAL_DEFAULT`]). Ignored for vertical strips and
+    /// [`TabOverflow::ShrinkThenScroll`], whose variant carries its own bounds. When greater than
+    /// [`Self::tab_max_width`] (or when `tab_max_width` is `NaN`), this minimum wins; a `NaN`
+    /// minimum leaves the lower bound open.
+    pub fn tab_min_width(mut self, points: f32) -> Self { self.core.tab_min_width = Some(points); self }
+    /// Maximum width (points) for unpinned horizontal tabs under [`TabOverflow::Scroll`] (default
+    /// `224.0`, matching [`TabOverflow::HORIZONTAL_DEFAULT`]; pass `f32::INFINITY` for uncapped
+    /// content width). Ignored for vertical strips and [`TabOverflow::ShrinkThenScroll`].
+    pub fn tab_max_width(mut self, points: f32) -> Self { self.core.tab_max_width = Some(points); self }
+    /// Width (points) for pinned horizontal tabs under [`TabOverflow::Scroll`] (default `36.0`,
+    /// matching [`TabOverflow::HORIZONTAL_DEFAULT`]). Ignored for vertical strips and
+    /// [`TabOverflow::ShrinkThenScroll`].
+    pub fn pinned_tab_width(mut self, points: f32) -> Self { self.core.pinned_tab_width = Some(points); self }
     /// Points between tabs (default 6 horizontal, 3 vertical).
     pub fn gap(mut self, points: f32) -> Self { self.core.gap = Some(points.max(0.0)); self }
     /// A tab's height (default 28).
