@@ -76,22 +76,27 @@ impl Accordion {
             let top = if first { r } else { 0.0 };
             let enabled = item.state != State::Disabled;
             let title = item.title.clone();
-            let trigger = disclosure_trigger(k, &item.title, item.expanded, enabled, -2.0, item.acts, |base| {
-                let trigger = base
-                    .px(12.0)
-                    .py(8.0)
-                    .justify_between()
-                    .corners([top, top, bottom, bottom])
-                    .fill(if item.state == State::Hover { c.hover } else { c.bg_base })
-                    .border(1.0, c.border_base)
-                    .token_motion(k.motion.control)
-                    .child(text(title).key("title").font(k.ty.text_small).color(c.text_base).a11y_hidden());
-                if item.state == State::Rest {
-                    k.apply_hover_motion(trigger.hover(c.hover))
-                } else {
-                    trigger
-                }
-            });
+            let trigger = disclosure_trigger(
+                k,
+                &item.title,
+                item.expanded,
+                enabled,
+                k.disclosure_header_height(),
+                -2.0,
+                item.acts,
+                |base| {
+                    let trigger = base
+                        .px(12.0)
+                        .py(8.0)
+                        .justify_between()
+                        .corners([top, top, bottom, bottom])
+                        .fill(if item.state == State::Hover { c.hover } else { c.bg_base })
+                        .border(1.0, c.border_base)
+                        .token_motion(k.motion.control)
+                        .child(text(title).key("title").font(k.ty.text_small).color(c.text_base).a11y_hidden());
+                    if item.state == State::Rest { k.apply_hover_motion(trigger.hover(c.hover)) } else { trigger }
+                },
+            );
             let mut e = col().key(format!("item{i}")).items_stretch().child(trigger);
             if i > 0 {
                 e = e.mt(-1.0);
