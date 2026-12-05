@@ -4,6 +4,7 @@ use crate::el::{col, el};
 
 mod amend_text;
 mod app_ime;
+mod child_exit_motion;
 mod click_key;
 mod context_menu_key;
 mod disabled_builder_order;
