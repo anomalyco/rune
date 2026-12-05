@@ -386,9 +386,9 @@ impl<T: 'static> OverlayHandle<T> {
     /// Sets or clears the active outside-press catcher area (requires
     /// [`ConfiguredOverlay::outside`](crate::ConfiguredOverlay::outside)). The area is retained
     /// across hide/show until the next call, and the latest call in one event-loop turn wins.
-    /// On Wayland layer-shell, updating holes commits only the catcher surface with no overlay
-    /// redraw and does not affect an in-flight press outside the new holes; `None` destroys the
-    /// catcher. Elsewhere this does nothing.
+    /// On Wayland layer-shell, updating holes or edge bands commits only the catcher surface with
+    /// no overlay redraw and does not affect an in-flight press outside the new exclusions; `None`
+    /// destroys the catcher. Elsewhere this does nothing.
     #[inline(always)]
     pub fn set_outside(&self, area: Option<crate::OutsideArea>) { self.shared.core.set_outside(area); }
     /// Changes the Wayland `zwlr_layer_shell_v1` layer (`ConfiguredOverlay::wayland_layer`),
@@ -400,7 +400,9 @@ impl<T: 'static> OverlayHandle<T> {
     /// Changes the Wayland `zwlr_layer_surface_v1.set_exclusive_zone` policy
     /// (`ConfiguredOverlay::exclusive_zone`) in place without recreating the surface (for example
     /// switching between `ExclusiveZone::Reserve(44)` and `ExclusiveZone::None` for auto-hide, or
-    /// toggling `ExclusiveZone::Ignore`). Ignored on other platforms.
+    /// toggling `ExclusiveZone::Ignore`). Also updates an active outside-press catcher's exclusive
+    /// zone (`0` when the overlay resolves to `>= 0`, `-1` when `< 0`) in place. Ignored on other
+    /// platforms.
     #[inline(always)]
     pub fn set_exclusive_zone(&self, zone: crate::ExclusiveZone) { self.shared.core.set_exclusive_zone(zone); }
     /// Changes whether an edge-placed overlay spans the full length of its anchored

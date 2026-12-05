@@ -327,10 +327,13 @@ fn outside_handle_coalesces_latest_area_respects_close_and_delivers_press_callba
     assert_eq!(handle.capabilities().outside, OverlaySupport::Unknown);
 
     // Latest set_outside call in one turn wins (Some -> Some -> None).
-    handle.set_outside(Some(crate::OutsideArea { holes: vec![[10.0, 10.0, 100.0, 100.0]] }));
-    handle.set_outside(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]] }));
+    handle.set_outside(Some(crate::OutsideArea { holes: vec![[10.0, 10.0, 100.0, 100.0]], bands: [0.0; 4] }));
+    handle.set_outside(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]], bands: [1.0, 2.0, 10.0, 4.0] }));
     let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
-    assert_eq!(q.outside, Some(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]] })));
+    assert_eq!(
+        q.outside,
+        Some(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]], bands: [1.0, 2.0, 10.0, 4.0] }))
+    );
 
     handle.set_outside(None);
     let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());

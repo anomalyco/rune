@@ -269,6 +269,7 @@ impl LayerSurface {
 
     pub fn set_placement(&mut self, placement: Option<OverlayPlacement>) {
         self.options.placement = placement;
+        self.sync_catcher_exclusive_zone();
     }
 
     /// True when the bound `zwlr_layer_surface_v1` supports live `set_layer` (protocol v2+).
@@ -277,17 +278,23 @@ impl LayerSurface {
     }
 
     /// Updates layer choice, exclusive zone, and edge-spanning policy; sends `set_layer` on v2+
-    /// when the layer changed (caller commits with `place` + `commit`).
+    /// when the layer changed and keeps any active outside-press catcher's layer and exclusive
+    /// zone in sync (caller commits the overlay surface with `place` + `commit`).
     pub fn set_layer_config(&mut self, config: crate::overlay::wayland_layer::WaylandLayerConfig) {
+        let mut catcher_dirty = false;
         if config.layer != self.layer_config.layer
             && let Some(layer) = self.role.layer()
             && placement_machine::supports_live_layer_change(layer.version())
         {
             let wl_layer = wayland_layer(config.layer);
             layer.set_layer(wl_layer);
-            self.set_catcher_layer(wl_layer);
+            catcher_dirty |= self.stage_catcher_layer(wl_layer);
         }
         self.layer_config = config;
+        catcher_dirty |= self.stage_catcher_exclusive_zone();
+        if catcher_dirty {
+            self.commit_catcher();
+        }
     }
 
     /// Updates the output logical area and display-local pointer anchor used by

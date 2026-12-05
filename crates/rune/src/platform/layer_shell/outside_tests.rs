@@ -11,9 +11,10 @@ use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 use super::globals::SharedGlobals;
 use super::{Input, LayerSurface};
 use crate::el::Align;
+use crate::overlay::wayland_layer::WaylandLayerConfig;
 use crate::overlay::{Placement, ScreenEdge};
 use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
-use crate::{OutsideArea, OverlayInput, OverlayOptions, PointerButton};
+use crate::{ExclusiveZone, OutsideArea, OverlayInput, OverlayOptions, OverlayPlacement, PointerButton, WaylandLayer};
 
 fn placement() -> Placement {
     Placement {
@@ -457,7 +458,7 @@ fn catcher_maps_after_own_configure_updates_holes_alone_and_destroys_in_order() 
     let opts = OverlayOptions { input: OverlayInput::All, ..Default::default() };
     let mut layer = LayerSurface::new(display, "popover", placement(), true, &opts, Some(3), false)
         .expect("overlay layer surface");
-    let holes1 = OutsideArea { holes: vec![[100.2, 50.8, 320.0, 240.0]] };
+    let holes1 = OutsideArea { holes: vec![[100.2, 50.8, 320.0, 240.0]], bands: [0.0; 4] };
     layer.configure_outside("popover-catcher".into(), Some(holes1));
 
     // Overlay not yet configured -> catcher must not be created yet.
@@ -484,7 +485,7 @@ fn catcher_maps_after_own_configure_updates_holes_alone_and_destroys_in_order() 
     )));
     assert!(s1.events.contains(&WireEvent::LayerAnchor { layer_id: catcher_layer, anchor: 1 | 2 | 4 | 8 }));
     assert!(s1.events.contains(&WireEvent::LayerSize { layer_id: catcher_layer, width: 0, height: 0 }));
-    assert!(s1.events.contains(&WireEvent::LayerExclusiveZone { layer_id: catcher_layer, zone: -1 }));
+    assert!(s1.events.contains(&WireEvent::LayerExclusiveZone { layer_id: catcher_layer, zone: 0 }));
     assert!(s1.events.contains(&WireEvent::LayerKeyboardInteractivity { layer_id: catcher_layer, mode: 0 }));
     // No buffer attached before catcher's own configure!
     assert!(!s1.events.iter().any(|e| matches!(e, WireEvent::SurfaceAttach { surface_id, .. } if *surface_id == catcher_surface)));
@@ -516,7 +517,7 @@ fn catcher_maps_after_own_configure_updates_holes_alone_and_destroys_in_order() 
         .iter()
         .filter(|e| **e == WireEvent::SurfaceCommit { surface_id: catcher_surface })
         .count();
-    layer.set_outside(Some(OutsideArea { holes: vec![[0.0, 0.0, 1920.0, 40.0], [200.0, 50.0, 320.0, 240.0]] }));
+    layer.set_outside(Some(OutsideArea { holes: vec![[0.0, 0.0, 1920.0, 40.0], [200.0, 50.0, 320.0, 240.0]], bands: [0.0; 4] }));
     let s3 = log.wait_for(|s| {
         s.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: catcher_surface }).count()
             > catcher_commits_before
@@ -559,7 +560,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
         .expect("overlay layer surface");
     layer.configure_outside(
         "popover-catcher".into(),
-        Some(OutsideArea { holes: vec![[400.0, 200.0, 320.0, 240.0]] }),
+        Some(OutsideArea { holes: vec![[400.0, 200.0, 320.0, 240.0]], bands: [0.0; 4] }),
     );
 
     // Wait for overlay configure, catcher create + configure + map, and pointer/touch binds.
@@ -645,7 +646,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     send_msg(&mut tx, pointer_id, 3, &down)?;
     host_read_once(&host);
     assert!(layer.dispatch().input.is_empty());
-    layer.set_outside(Some(OutsideArea { holes: vec![[400.0, 200.0, 320.0, 300.0]] }));
+    layer.set_outside(Some(OutsideArea { holes: vec![[400.0, 200.0, 320.0, 300.0]], bands: [0.0; 4] }));
     send_msg(&mut tx, pointer_id, 3, &up)?;
     host_read_once(&host);
     let keep_changes = layer.dispatch();
@@ -655,7 +656,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     send_msg(&mut tx, pointer_id, 3, &down)?;
     host_read_once(&host);
     assert!(layer.dispatch().input.is_empty());
-    layer.set_outside(Some(OutsideArea { holes: vec![[0.0, 0.0, 100.0, 100.0]] }));
+    layer.set_outside(Some(OutsideArea { holes: vec![[0.0, 0.0, 100.0, 100.0]], bands: [0.0; 4] }));
     send_msg(&mut tx, pointer_id, 3, &up)?;
     host_read_once(&host);
     assert!(layer.dispatch().input.is_empty(), "hole update covering pointer press must cancel it");
@@ -671,7 +672,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     send_msg(&mut tx, touch_id, 0, &tdown2)?;
     host_read_once(&host);
     assert!(layer.dispatch().input.is_empty());
-    layer.set_outside(Some(OutsideArea { holes: vec![[0.0, 0.0, 120.0, 120.0]] }));
+    layer.set_outside(Some(OutsideArea { holes: vec![[0.0, 0.0, 120.0, 120.0]], bands: [0.0; 4] }));
     let mut tup2 = Vec::new();
     push_u32(&mut tup2, 23);
     push_u32(&mut tup2, 230);
@@ -685,7 +686,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     send_msg(&mut tx, touch_id, 0, &tdown2)?;
     host_read_once(&host);
     assert!(layer.dispatch().input.is_empty());
-    layer.set_outside(Some(OutsideArea { holes: vec![[150.0, 150.0, 100.0, 100.0]] }));
+    layer.set_outside(Some(OutsideArea { holes: vec![[150.0, 150.0, 100.0, 100.0]], bands: [0.0; 4] }));
     send_msg(&mut tx, touch_id, 1, &tup2)?;
     host_read_once(&host);
     assert!(layer.dispatch().input.is_empty(), "hole update covering touch press must cancel it");
@@ -798,5 +799,125 @@ fn catcher_falls_back_to_wl_shm_when_single_pixel_absent_and_skips_when_viewport
         server_thread.join().ok();
     }
 
+    Ok(())
+}
+
+#[test]
+fn catcher_follows_overlay_exclusive_zone_updates_live_and_subtracts_bands() -> std::io::Result<()> {
+    let cases = [
+        (ExclusiveZone::None, Some(OverlayPlacement::Rect { x: 0.0, y: 0.0, width: 320.0, height: 240.0 }), 0),
+        (ExclusiveZone::Reserve(42), None, 0),
+        (ExclusiveZone::Ignore, None, -1),
+        (ExclusiveZone::Auto, Some(OverlayPlacement::FullScreen), -1),
+    ];
+    for (zone_policy, opt_placement, expected_zone) in cases {
+        let (client, server) = UnixStream::pair()?;
+        let (log, _tx, server_thread) = spawn_compositor(
+            server,
+            ServerCaps { auto_configure_catcher: false, ..ServerCaps::default() },
+        );
+        let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
+        let (display, _) = display_for(&host);
+        let opts = OverlayOptions { placement: opt_placement, ..Default::default() };
+        let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: zone_policy, span_edge: false };
+        let mut layer = LayerSurface::new_with_layer_config(display, "card", placement(), true, &opts, cfg, Some(3), false)
+            .expect("overlay layer");
+        layer.configure_outside("card-catcher".into(), Some(OutsideArea::default()));
+        while !layer.is_configured() {
+            host_read_once(&host);
+            let _ = layer.dispatch();
+        }
+        let st = log.wait_for(|s| s.layer_by_ns.contains_key("card-catcher"));
+        let (cl, cs) = st.layer_by_ns["card-catcher"];
+        let s1 = log.wait_for(|s| s.events.contains(&WireEvent::SurfaceCommit { surface_id: cs }));
+        assert!(s1.events.contains(&WireEvent::LayerAnchor { layer_id: cl, anchor: 1 | 2 | 4 | 8 }));
+        assert!(s1.events.contains(&WireEvent::LayerSize { layer_id: cl, width: 0, height: 0 }));
+        assert!(
+            s1.events.contains(&WireEvent::LayerExclusiveZone { layer_id: cl, zone: expected_zone }),
+            "expected catcher zone {expected_zone} for ({zone_policy:?}, {opt_placement:?}): {:?}",
+            s1.events
+        );
+        drop(layer);
+        drop(host);
+        drop(_tx);
+        server_thread.join().ok();
+    }
+
+    // Verify bottom band of 10 on 1000x600 configure, live resize, and live set_layer_config / set_placement zone updates.
+    let (client, server) = UnixStream::pair()?;
+    let (log, mut tx, server_thread) = spawn_compositor(
+        server,
+        ServerCaps { auto_configure_catcher: false, ..ServerCaps::default() },
+    );
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
+    let (display, _) = display_for(&host);
+    let rect_place = Some(OverlayPlacement::Rect { x: 10.0, y: 10.0, width: 320.0, height: 240.0 });
+    let opts = OverlayOptions { placement: rect_place, ..Default::default() };
+    let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: ExclusiveZone::None, span_edge: false };
+    let mut layer = LayerSurface::new_with_layer_config(display, "card", placement(), true, &opts, cfg, Some(3), false)
+        .expect("overlay layer");
+    layer.configure_outside("card-catcher".into(), Some(OutsideArea { holes: Vec::new(), bands: [0.0, 0.0, 10.0, 0.0] }));
+    while !layer.is_configured() {
+        host_read_once(&host);
+        let _ = layer.dispatch();
+    }
+    let st = log.wait_for(|s| s.layer_by_ns.contains_key("card-catcher"));
+    let (cl, cs) = st.layer_by_ns["card-catcher"];
+
+    let mut cfg_msg = Vec::new();
+    push_u32(&mut cfg_msg, 50);
+    push_u32(&mut cfg_msg, 1000);
+    push_u32(&mut cfg_msg, 600);
+    send_msg(&mut tx, cl, 0, &cfg_msg)?;
+    host_read_once(&host);
+    let _ = layer.dispatch();
+    let mapped = log.wait_for(|s| {
+        s.events.contains(&WireEvent::SurfaceInputRegion { surface_id: cs, rects: vec![[0, 0, 1000, 590]] })
+    });
+    assert!(mapped.events.contains(&WireEvent::LayerExclusiveZone { layer_id: cl, zone: 0 }));
+
+    // Resize clear area to 1000x550 -> bottom band shifts to y 540..550.
+    let mut rsz = Vec::new();
+    push_u32(&mut rsz, 51);
+    push_u32(&mut rsz, 1000);
+    push_u32(&mut rsz, 550);
+    send_msg(&mut tx, cl, 0, &rsz)?;
+    host_read_once(&host);
+    let _ = layer.dispatch();
+    log.wait_for(|s| {
+        s.events.contains(&WireEvent::SurfaceInputRegion { surface_id: cs, rects: vec![[0, 0, 1000, 540]] })
+    });
+
+    // Commits so far: initial bufferless (1), map (2), resize (3).
+    log.wait_for(|s| s.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: cs }).count() == 3);
+
+    // Live set_layer_config: None (0) -> Ignore (-1, commit 4) -> Reserve(36) (0, commit 5);
+    // Reserve(48) and Auto keep catcher zone 0 and must not emit zone requests or commits.
+    layer.set_layer_config(WaylandLayerConfig { exclusive_zone: ExclusiveZone::Ignore, ..cfg });
+    log.wait_for(|s| s.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: cs }).count() == 4);
+    layer.set_layer_config(WaylandLayerConfig { exclusive_zone: ExclusiveZone::Reserve(36), ..cfg });
+    log.wait_for(|s| s.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: cs }).count() == 5);
+    layer.set_layer_config(WaylandLayerConfig { exclusive_zone: ExclusiveZone::Reserve(48), ..cfg });
+    layer.set_layer_config(WaylandLayerConfig { exclusive_zone: ExclusiveZone::Auto, ..cfg });
+
+    // Live set_placement under Auto: Rect (0) -> FullScreen (-1, commit 6) -> Rect (0, commit 7).
+    layer.set_placement(Some(OverlayPlacement::FullScreen));
+    log.wait_for(|s| s.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: cs }).count() == 6);
+    layer.set_placement(rect_place);
+    let final_snap = log.wait_for(|s| {
+        s.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: cs }).count() == 7
+    });
+    let catcher_zones: Vec<i32> = final_snap.events.iter().filter_map(|e| match *e {
+        WireEvent::LayerExclusiveZone { layer_id, zone } if layer_id == cl => Some(zone),
+        _ => None,
+    }).collect();
+    assert_eq!(catcher_zones, vec![0, -1, 0, -1, 0]);
+    let catcher_commits = final_snap.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: cs }).count();
+    assert_eq!(catcher_commits, 7, "unchanged catcher zone must not commit");
+
+    drop(layer);
+    drop(host);
+    drop(tx);
+    server_thread.join().ok();
     Ok(())
 }
