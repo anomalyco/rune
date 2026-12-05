@@ -235,6 +235,7 @@ pub(crate) fn push_anchored_modal(
 /// Pushes an optional outside-press scrim and a raised surface anchored with [`anchor_at`]
 /// (scale-and-fade entrance), with optional per-instance `(backdrop_blur, surface_fill)`
 /// overrides for [`super::popover::raised_with`].
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_raised_anchored(
     k: &Kit,
@@ -276,10 +277,11 @@ pub struct Popover {
     surface: PopupSurface,
     modal_wheel_outside: bool,
     close: Acts,
-    dismiss: Option<El>,
-    /// Escape's close (`El::on_escape`), from `on_close`.
-    escape: Option<Box<dyn FnOnce(El) -> El>>,
+    dismiss: Option<CloseDismiss>,
 }
+
+/// Builds a non-modal [`crate::headless::Dismiss`] strategy using `(scrim_key, popover_escape)`.
+type CloseDismiss = Box<dyn FnOnce(String, bool) -> crate::headless::Dismiss>;
 
 impl Popover {
     pub fn new(key: impl Into<String>) -> Popover {
@@ -301,7 +303,6 @@ impl Popover {
             modal_wheel_outside: false,
             close: Acts::default(),
             dismiss: None,
-            escape: None,
         }
     }
     pub fn trigger(mut self, t: El) -> Self {
@@ -380,9 +381,14 @@ impl Popover {
     /// Close requests: the close button and presses outside, and Escape when the kit asks
     /// ([`Kit::popover_escape`]).
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + Clone + 'static) -> Self {
-        self.dismiss = Some(scrim(scrim_key(&self.key), f.clone()));
-        let escape = f.clone();
-        self.escape = Some(Box::new(move |e: El| e.on_escape(move |s: &mut S, _: &mut Tx| escape(s))));
+        let close = f.clone();
+        self.dismiss = Some(Box::new(move |key, escape| {
+            if escape {
+                crate::headless::Dismiss::non_modal(key, close)
+            } else {
+                crate::headless::Dismiss::outside_only(key, close)
+            }
+        }));
         self.close.press(f);
         self
     }
@@ -401,9 +407,14 @@ impl Popover {
     /// ```
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         let f = Rc::new(f);
-        let (outside, escape) = (f.clone(), f.clone());
-        self.dismiss = Some(scrim_tx(scrim_key(&self.key), move |s: &mut S, tx: &mut Tx| outside(s, tx)));
-        self.escape = Some(Box::new(move |e: El| e.on_escape(move |s: &mut S, tx: &mut Tx| escape(s, tx))));
+        let dismiss = Rc::clone(&f);
+        self.dismiss = Some(Box::new(move |key, escape| {
+            if escape {
+                crate::headless::Dismiss::non_modal_tx(key, move |s: &mut S, tx: &mut Tx| dismiss(s, tx))
+            } else {
+                crate::headless::Dismiss::outside_only_tx(key, move |s: &mut S, tx: &mut Tx| dismiss(s, tx))
+            }
+        }));
         self.close.press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx));
         self
     }
@@ -427,20 +438,33 @@ impl Popover {
     }
 
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
-        let c = &k.c;
-        let anchor_key = trigger_key(&self.key);
-        // The trigger (a button) reads as open or closed; the wrapper only anchors the content.
-        let open = self.open;
-        let trigger = anchor_trigger(anchor_key.clone(), self.trigger.map(|t| t.expanded(open)));
-        if !self.open {
-            return trigger;
+        // The trigger reads as open or closed; omit has_popup/controls to keep existing a11y
+        // trees stable across Popover and Combobox callers.
+        let mut pop = crate::headless::Popover::new(self.key.as_str())
+            .open(self.open)
+            .has_popup(None)
+            .controls(false);
+        if let Some(t) = self.trigger {
+            pop = pop.trigger(t);
         }
-        let mut content = col().key(content_key(&self.key)).role("dialog")
-            .description(self.description.clone().unwrap_or_default())
-            .focus_return(&anchor_key);
+        if !self.open {
+            return pop.build(layer);
+        }
+        pop = pop
+            .floating(crate::headless::FloatingPlacement::new(self.placement).gap(self.gutter))
+            .modal(false)
+            .modal_wheel_outside(self.modal_wheel_outside)
+            .description(self.description.clone().unwrap_or_default());
+        if let Some(l) = self.label {
+            pop = pop.label(l);
+        }
+        if let Some(t) = &self.title {
+            pop = pop.label(t.as_str());
+        }
+        let c = &k.c;
         let pm = k.popover_metrics();
-        content = match self.width {
-            Some(w) => content.w(w),
+        let mut content = match self.width {
+            Some(w) => col().w(w),
             None => {
                 let (min_w, max_w) = match (self.min_width, self.max_width) {
                     (Some(min), Some(max)) => (min, max.max(min)),
@@ -448,19 +472,16 @@ impl Popover {
                     (None, Some(max)) => (pm.min_width.min(max), max),
                     (None, None) => (pm.min_width, pm.max_width),
                 };
-                content.min_w(min_w).max_w(max_w)
+                col().min_w(min_w).max_w(max_w)
             }
         };
-        if let Some(l) = &self.label {
-            content = content.label(l.clone());
-        }
         if let Some(t) = &self.title {
             let close = IconButton::new(k.glyph.close)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .label(rune::labels::label(rune::Label::Close));
             let close = self.close.apply(close.build(k).key("close"), true);
-            content = content.label(t.clone()).child(
+            content = content.child(
                 row()
                     .key("header")
                     .padding(12.0)
@@ -478,23 +499,15 @@ impl Popover {
             );
         }
         content = content.child(col().key("body").padding(self.padding).shrink().min_h(0.0).children(self.body));
-        if let Some(escape) = self.escape.filter(|_| k.popover_escape) {
-            content = escape(content);
-        }
         let (side, align) = self.placement.split();
-        let dismiss = self.dismiss.map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
-        push_raised_anchored(
-            k,
-            layer,
-            dismiss,
-            content,
-            &anchor_key,
-            side,
-            align,
-            self.gutter,
-            (self.surface.backdrop_blur, self.surface.surface_fill),
-        );
-        trigger
+        let surface = raised_with(k, content, k.radius.md, self.surface)
+            .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
+            .token_motion(k.motion.overlay);
+        pop = pop.content(surface);
+        if let Some(make_dismiss) = self.dismiss {
+            pop = pop.dismiss(make_dismiss(scrim_key(&self.key), k.popover_escape));
+        }
+        pop.build(layer)
     }
 }
 

@@ -6,6 +6,7 @@
 use rune::{Align, Color, El, ScrollSpec, Side, Transition, col};
 use rune_motion::{Effect, Spring, SpringPair, tokens};
 
+use crate::headless::FloatingPlacement;
 use crate::{Kit, Placement};
 
 /// Mounts `content` next to the element keyed `anchor_key`, `gap` points away, on the side
@@ -25,7 +26,6 @@ use crate::{Kit, Placement};
 /// layer.push(popover::anchored(&kit, surface, "menu-trigger", Placement::BottomStart, 4.0));
 /// ```
 pub fn anchored(k: &Kit, content: El, anchor_key: &str, placement: Placement, gap: f32) -> El {
-    let (side, align) = placement.split();
     let fade = Transition {
         insertion: Effect::IDENTITY,
         removal: Effect::opacity(0.0),
@@ -33,7 +33,9 @@ pub fn anchored(k: &Kit, content: El, anchor_key: &str, placement: Placement, ga
         ..Transition::identity()
     };
     // Land nested rows too, so they're opaque and hit-testable on the first frame.
-    fit(content, anchor_key, side, align, gap)
+    FloatingPlacement::new(placement)
+        .gap(gap)
+        .apply(content, anchor_key)
         .transition(fade)
         .instant_changes()
         .motion_intent(rune::MotionIntent::CUT)
@@ -43,7 +45,7 @@ pub fn anchored(k: &Kit, content: El, anchor_key: &str, placement: Placement, ga
 /// Anchors `content` with [`El::anchored_fit`](rune::El::anchored_fit) on all four sides so
 /// overflowing dropdowns and side-placed submenus shrink and scroll inside the window.
 pub(crate) fn fit(content: El, anchor: &str, side: Side, align: Align, gap: f32) -> El {
-    content.anchored_fit(anchor, side, align, gap)
+    FloatingPlacement::new(Placement::from_parts(side, align)).gap(gap).apply(content, anchor)
 }
 
 /// The popover surface style: raised fill (plus any [`Kit::metrics`](crate::Kit::metrics)
@@ -210,8 +212,7 @@ pub(crate) fn fit_scroll_bar(k: &Kit, key: &str, rows: El) -> El {
 /// assert_eq!(r, [20.0, 166.0, 120.0, 246.0]);
 /// ```
 pub fn anchor_rect(trigger: [f32; 4], size: (f32, f32), placement: Placement, gap: f32, window: (f32, f32)) -> [f32; 4] {
-    let (side, align) = placement.split();
-    rune::anchor_rect(trigger, size, side, align, gap, window)
+    FloatingPlacement::new(placement).gap(gap).compute(trigger, size, window).rect
 }
 
 #[cfg(test)]
