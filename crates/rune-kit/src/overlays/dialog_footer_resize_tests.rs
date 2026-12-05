@@ -6,14 +6,14 @@ use rune::{
 use super::*;
 use crate::{Button, DialogMetrics};
 
-fn elem(rt: &Runtime<impl 'static>, key: &str) -> rune::ElementInfo {
+fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
     rt.elements()
         .into_iter()
         .find(|e| e.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing element key {key:?}"))
 }
 
-fn has_key(rt: &Runtime<impl 'static>, key: &str) -> bool {
+fn has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key))
 }
 
