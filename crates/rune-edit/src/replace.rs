@@ -38,16 +38,27 @@ pub(crate) fn count_newlines(s: &[u8]) -> usize {
     s.chunks(255).map(|c| c.iter().fold(0u8, |n, &b| n + (b == b'\n') as u8) as usize).sum()
 }
 
+/// Line breaks stripped from single-line fields: CR and LF (matching HTML `<input>`'s value
+/// sanitization algorithm) plus Unicode line and paragraph separators (U+2028, U+2029) so the
+/// field stays on one line while preserving `\t` and other control characters.
+pub(crate) fn is_single_line_break(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
+}
+
 impl TextEdit {
-    /// Text typed, pasted or committed into this field. Single-line fields drop control
-    /// characters, line breaks included (stripped, as `<input type=text>` does); multi-line
-    /// fields fold CRLF to LF (and multi-line secure fields also drop control characters other
-    /// than `\n` and `\t`). Sized up front so no partial copy of a secret is left behind by a
-    /// reallocation.
+    /// Text typed, pasted or committed into this field. Single-line fields strip only line breaks
+    /// (`\r`, `\n`, U+2028, U+2029), preserving `\t` and other control characters as HTML
+    /// `<input>` does; multi-line fields fold CRLF to LF (and multi-line secure fields also drop
+    /// control characters other than `\n` and `\t`). Sized up front so no partial copy of a
+    /// secret is left behind by a reallocation.
     pub(crate) fn sanitize(&self, s: &str) -> Wiped {
         let mut out = Wiped(String::with_capacity(s.len()));
         if self.is_single_line() {
-            out.extend(s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')));
+            if !s.contains(is_single_line_break) {
+                out.push_str(s);
+            } else {
+                out.extend(s.chars().filter(|&c| !is_single_line_break(c)));
+            }
         } else if self.secure {
             let mut chars = s.chars().peekable();
             while let Some(c) = chars.next() {
@@ -346,3 +357,7 @@ impl TextEdit {
         self.record_ranged(before, s, kind);
     }
 }
+
+#[cfg(test)]
+#[path = "replace_tests.rs"]
+mod tests;
