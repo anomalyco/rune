@@ -95,7 +95,13 @@ fn el_mono_tab_columns_measures_highlights_copies_and_exposes_raw_tabs_in_a11y()
     let mut rt = Runtime::new(State { tabs: nz(4) }, view, (640.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let w = |rt: &Runtime<State>, k: &str| node_by_key(rt, k).rect[2];
+    let w = |rt: &Runtime<State>, k: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(k))
+            .expect("element by key")
+            .rect[2]
+    };
     let (w1, w2, w4, w8) = (w(&rt, "t1"), w(&rt, "t2"), w(&rt, "t4"), w(&rt, "t8"));
     assert!(w1 < w2 && w2 < w4 && w4 < w8, "widths must strictly increase: {w1}, {w2}, {w4}, {w8}");
     assert!((w2 - w(&rt, "ref2")).abs() < 0.75, "tab=2 width {w2} != spaced {}", w(&rt, "ref2"));
