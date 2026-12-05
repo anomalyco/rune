@@ -73,17 +73,28 @@ static ARC: Icon = Icon {
     body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
 };
 
+const LOADER_DEFAULT_PERIOD: f64 = 0.9;
+
 /// The v2 loader, for loading that isn't AI activity (`Loader`): a 2-unit ring at 0.2 with a
-/// third of it, round-capped from 12 o'clock, turning once every 900 ms; it stops at 12 o'clock
-/// under reduced motion. 16 points by default, in `icon_muted`.
+/// third of it, round-capped from 12 o'clock, turning once every 900 ms by default; it stops at
+/// 12 o'clock under reduced motion. 16 points by default, in `icon_muted`.
 pub struct Loader {
     size: f32,
     color: Option<Color>,
+    period: f64,
+    fps: f32,
+    paused: bool,
 }
 
 impl Loader {
     pub fn new() -> Loader {
-        Loader { size: 16.0, color: None }
+        Loader {
+            size: 16.0,
+            color: None,
+            period: LOADER_DEFAULT_PERIOD,
+            fps: Cycle::DISPLAY_RATE,
+            paused: false,
+        }
     }
     pub fn size(mut self, s: f32) -> Self {
         self.size = s;
@@ -94,13 +105,42 @@ impl Loader {
         self.color = Some(c);
         self
     }
+    /// Sample rate in Hz for the rotating arc (`Cycle::DISPLAY_RATE` / full display rate by
+    /// default). Forwarded to [`rune_motion::LoopSpec::fps`]: positive finite values clamp to
+    /// `>= 1.0` Hz and wake on their own timer; `0.0`, non-positive, or non-finite values
+    /// return to display-rate sampling.
+    pub fn fps(mut self, fps: f32) -> Self {
+        self.fps = fps;
+        self
+    }
+    /// Full-turn period in seconds (`0.9` s by default). Non-positive or non-finite values fall
+    /// back to `0.9` s.
+    pub fn period(mut self, seconds: f64) -> Self {
+        self.period = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            LOADER_DEFAULT_PERIOD
+        };
+        self
+    }
+    /// Freeze the rotating arc in place when `true`, stopping frame requests and timer wakes
+    /// until unpaused.
+    pub fn paused(mut self, paused: bool) -> Self {
+        self.paused = paused;
+        self
+    }
     pub fn build(self, k: &Kit) -> El {
         let ink = self.color.unwrap_or(k.c.icon_muted);
+        let spec = rune_motion::LoopSpec::rotation(self.period).fps(self.fps);
+        let mut arc = icon(&ARC, self.size).absolute(0.0, 0.0).color(ink).looping(spec);
+        if self.paused {
+            arc = arc.time_scale(0.0);
+        }
         el().role("progressbar")
             .label(rune::labels::label(rune::Label::Loading))
             .size(self.size, self.size)
             .child(icon(&RING, self.size).absolute(0.0, 0.0).color(ink).opacity(0.2))
-            .child(icon(&ARC, self.size).absolute(0.0, 0.0).color(ink).looping(rune_motion::LoopSpec::rotation(0.9)))
+            .child(arc)
     }
 }
 
