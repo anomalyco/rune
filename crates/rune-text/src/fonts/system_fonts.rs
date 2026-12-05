@@ -195,20 +195,31 @@ pub(crate) fn names_system_mono(list: &str) -> bool {
     FontFamilyName::parse_css_list(list).flatten().any(|f| f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace))
 }
 
+/// Whether a `Family::Named` CSS list (containing a comma) names unquoted `ui-monospace`.
+pub(crate) fn named_list_uses_system_mono(list: &str) -> bool {
+    list.contains(',') && names_system_mono(list)
+}
+
+/// Parses `list`, replacing unquoted `ui-monospace` with `system_mono`, returning `(out, saw)`.
+fn expand_ui_monospace<'a>(list: &'a str, system_mono: &'a [String]) -> (Vec<FontFamilyName<'a>>, bool) {
+    let mut saw = false;
+    let mut out = Vec::new();
+    for f in FontFamilyName::parse_css_list(list).flatten() {
+        if f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace) {
+            saw = true;
+            out.extend(system_mono.iter().map(|name| FontFamilyName::named(name)));
+        } else {
+            out.push(f);
+        }
+    }
+    (out, saw)
+}
+
 /// `list` parsed, with `ui-monospace` replaced by the installed `Family::SystemMono` families.
 /// When that leaves no named family (no monospace font installed, or the web), `sans` follows,
 /// so text still finds a font.
 pub(crate) fn family_list<'a>(list: &'a str, system_mono: &'a [String], sans: &'a str) -> Vec<FontFamilyName<'a>> {
-    let mut system = false;
-    let mut out: Vec<FontFamilyName<'a>> = FontFamilyName::parse_css_list(list)
-        .flatten()
-        .flat_map(|f| {
-            let ui_mono = f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace);
-            system |= ui_mono;
-            let names = if ui_mono { system_mono } else { &[] };
-            names.iter().map(|name| FontFamilyName::named(name)).chain((!ui_mono).then_some(f)).collect::<Vec<_>>()
-        })
-        .collect();
+    let (mut out, system) = expand_ui_monospace(list, system_mono);
     if system && !out.iter().any(|f| matches!(f, FontFamilyName::Named(_))) {
         out.extend(FontFamilyName::parse_css_list(sans).flatten());
     }
@@ -678,10 +689,11 @@ fn slot_resolves(collection: &mut Collection, aliases: &super::aliases::FamilyAl
         || css_or_named(list).iter().any(|f| matches!(f, FontFamilyName::Named(name) if aliases.resolve_id(collection, name).is_some()))
 }
 
-/// `Family::Named`'s families: one literal name, or a CSS list when it has a comma.
-pub(crate) fn named_list(list: &str) -> Vec<FontFamilyName<'_>> {
+/// `Family::Named`'s families: one literal name, or a CSS list when it has a comma (with unquoted
+/// `ui-monospace` replaced by `system_mono`, matching `family_list`).
+pub(crate) fn named_list<'a>(list: &'a str, system_mono: &'a [String]) -> Vec<FontFamilyName<'a>> {
     if list.contains(',') {
-        FontFamilyName::parse_css_list(list).flatten().collect()
+        expand_ui_monospace(list, system_mono).0
     } else {
         vec![FontFamilyName::named(list)]
     }
@@ -782,5 +794,7 @@ impl TextSystem {
 mod cjk_mono_tests;
 #[cfg(test)]
 mod emoji_family_tests;
+#[cfg(test)]
+mod named_list_tests;
 #[cfg(test)]
 pub(crate) mod tests;

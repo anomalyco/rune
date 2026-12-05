@@ -7,7 +7,7 @@ use rune_core::tok::Family;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
-use crate::{Ink, TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, names_system_mono};
+use crate::{Ink, TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, named_list_uses_system_mono, names_system_mono};
 
 #[derive(Default)]
 struct Chosen {
@@ -187,6 +187,7 @@ impl TextSystem {
         family == rune_core::tok::Family::SystemMono
             || (self.slot_system_mono[1] && (family == rune_core::tok::Family::Mono || has_mono_span))
             || (self.slot_system_mono[0] && matches!(family, rune_core::tok::Family::Sans | rune_core::tok::Family::Named(_)))
+            || matches!(family, rune_core::tok::Family::Named(list) if named_list_uses_system_mono(list))
     }
 
     /// Generation counter incremented whenever [`Self::drop_shaped`] clears shaped caches (font
@@ -273,7 +274,7 @@ impl TextSystem {
         match family {
             Family::Sans => family_list(&self.sans, system, &self.sans).into_iter().find_map(&mut find),
             Family::Mono => family_list(&self.mono, system, &self.sans).into_iter().find_map(&mut find),
-            Family::Named(list) => named_list(list)
+            Family::Named(list) => named_list(list, system)
                 .into_iter()
                 .chain(family_list(&self.sans, system, &self.sans))
                 .find_map(&mut find),

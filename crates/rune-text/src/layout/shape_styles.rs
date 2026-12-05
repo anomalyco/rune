@@ -9,7 +9,7 @@ use rune_core::tok::{Family, TextStyle};
 
 use crate::layout::span::merge_parley_features;
 use crate::layout::span_map::SpanMap;
-use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list};
+use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list, named_list_uses_system_mono};
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
 #[cfg(target_arch = "wasm32")]
@@ -56,8 +56,13 @@ impl TextSystem {
                 Some(SpanFamily::SystemMono) => needs_sys_mono = true,
                 Some(SpanFamily::Mono) if self.slot_system_mono[1] => needs_sys_mono = true,
                 Some(SpanFamily::Sans) if self.slot_system_mono[0] => needs_sys_mono = true,
-                Some(SpanFamily::Named(list)) if !named_lists.contains(list) => {
-                    named_lists.push(list.clone());
+                Some(SpanFamily::Named(list)) => {
+                    if self.slot_system_mono[0] || named_list_uses_system_mono(list) {
+                        needs_sys_mono = true;
+                    }
+                    if !named_lists.contains(list) {
+                        named_lists.push(list.clone());
+                    }
                 }
                 _ => {}
             }
@@ -122,7 +127,7 @@ impl TextSystem {
                 (out, true)
             }
             SpanFamilyRef::Named(list) => {
-                let mut out = resolve(&mut self.font_cx.collection, named_list(list));
+                let mut out = resolve(&mut self.font_cx.collection, named_list(list, system));
                 out.extend(resolve(
                     &mut self.font_cx.collection,
                     family_list(self.sans.as_str(), system, self.sans.as_str()),
