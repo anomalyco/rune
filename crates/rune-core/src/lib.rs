@@ -58,6 +58,7 @@ pub use tok::OpticalSize;
 pub use tok::TextStyle;
 pub use tracked::Reads;
 pub use tracked::Tracked;
+pub use tracked::TrackedToken;
 pub use tracked::tracked_reads;
 
 /// Wakes the shell from another thread (new data arrived); a no-op headless.

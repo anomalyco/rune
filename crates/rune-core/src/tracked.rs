@@ -33,6 +33,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// The next cell id. Ids are never reused, so a read of a dropped value never matches another's.
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
+/// High bit set in `VERSIONS` once the owning [`Tracked`] is dropped on this thread.
+///
+/// [`version`] and [`end`] mask this bit off so recorded versions always keep bit 63 clear,
+/// preserving monotonic write counts while ensuring [`all_hold`] and [`Reads::changed`] treat a
+/// dropped cell as changed even if a lingering [`TrackedToken`] records it after drop.
+const DEAD: u64 = 1 << 63;
+
 thread_local! {
     /// Each cell's version on this thread, by id; a cell not written here yet is at 0.
     static VERSIONS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
@@ -81,23 +88,75 @@ impl<T> Tracked<T> {
         version(this.id)
     }
 
+    /// A lightweight `Copy` read token for this cell, without recording a read or allocating a
+    /// new cell id. Pass it alongside a borrowed value (for example in an explicit context
+    /// object) and call [`TrackedToken::record`] when the value is read inside a `region` or
+    /// [`tracked_reads`] scope.
+    #[inline]
+    pub fn token(this: &Self) -> TrackedToken {
+        TrackedToken(this.id)
+    }
+}
+
+/// A lightweight [`Copy`] handle pointing to an existing [`Tracked`] cell without owning its
+/// value or allocating a new cell id.
+///
+/// Obtain one with [`Tracked::token`], carry it alongside a plain reference in an explicit
+/// context struct, and call [`record`](Self::record) where the underlying value is read. If a
+/// `region` or [`tracked_reads`] scope is currently recording on this thread, the cell is added
+/// to its dependencies just as dereferencing the owning [`Tracked`] would; otherwise `record` is
+/// a no-op.
+///
+/// Dropping the owning [`Tracked`] invalidates any scope that recorded its token. Calling
+/// [`record`](Self::record) after the owning [`Tracked`] has already been dropped on this thread
+/// never panics and marks the recording scope dirty so it rebuilds instead of caching a stale
+/// snapshot. As with [`Tracked`], cell ids are globally unique while versions belong to the UI
+/// thread that reads and writes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TrackedToken(u32);
+
+impl TrackedToken {
+    /// Records a read of the underlying [`Tracked`] cell in the currently active `region` or
+    /// [`tracked_reads`] scope on this thread, if any.
+    #[inline]
+    pub fn record(self) {
+        record_id(self.0);
+    }
+
+    /// The underlying cell's id (matches [`Tracked::id`]); does not record a read.
+    #[inline]
+    pub fn id(self) -> u32 {
+        self.0
+    }
+
+    /// How many writes the underlying cell has seen on this thread (matches
+    /// [`Tracked::version`]); does not record a read.
+    #[inline]
+    pub fn version(self) -> u64 {
+        version(self.0)
+    }
+}
+
+#[inline]
+fn record_id(id: u32) {
+    if RECORDING.get() > 0 {
+        // `try_with` fails only once this thread's locals are torn down; no region can be
+        // recording reads then, so there is nothing to record into.
+        READS
+            .try_with(|r| {
+                if let Some(frame) = r.borrow_mut().last_mut() {
+                    frame.push(id);
+                }
+            })
+            .ok();
+    }
 }
 
 impl<T> std::ops::Deref for Tracked<T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        if RECORDING.get() > 0 {
-            // `try_with` fails only once this thread's locals are torn down; no region can be
-            // recording reads then, so there is nothing to record into.
-            READS
-                .try_with(|r| {
-                    if let Some(frame) = r.borrow_mut().last_mut() {
-                        frame.push(self.id);
-                    }
-                })
-                .ok();
-        }
+        record_id(self.id);
         &self.value
     }
 }
@@ -115,7 +174,7 @@ impl<T> std::ops::DerefMut for Tracked<T> {
 /// assign through it (`*field = value`) instead.
 impl<T> Drop for Tracked<T> {
     fn drop(&mut self) {
-        bump(self.id);
+        mark_dropped(self.id);
     }
 }
 
@@ -210,7 +269,22 @@ fn bump(id: u32) {
             if v.len() <= i {
                 v.resize(i + 1, 0);
             }
-            v[i] += 1;
+            let raw = v[i];
+            v[i] = (raw & DEAD) | (raw.wrapping_add(1) & !DEAD);
+        })
+        .ok();
+}
+
+fn mark_dropped(id: u32) {
+    // Skip once this thread's table is gone during TLS teardown: nothing can read versions after.
+    VERSIONS
+        .try_with(|v| {
+            let mut v = v.borrow_mut();
+            let i = id as usize;
+            if v.len() <= i {
+                v.resize(i + 1, 0);
+            }
+            v[i] = (v[i].wrapping_add(1) & !DEAD) | DEAD;
         })
         .ok();
 }
@@ -219,7 +293,7 @@ fn bump(id: u32) {
 #[doc(hidden)]
 pub fn version(id: u32) -> u64 {
     VERSIONS
-        .try_with(|v| v.borrow().get(id as usize).copied().unwrap_or(0))
+        .try_with(|v| v.borrow().get(id as usize).copied().unwrap_or(0) & !DEAD)
         .unwrap_or(0)
 }
 
@@ -292,7 +366,7 @@ pub fn end() -> Vec<(u32, u64)> {
     VERSIONS
         .try_with(|v| {
             let v = v.borrow();
-            ids.iter().map(|&id| (id, v.get(id as usize).copied().unwrap_or(0))).collect()
+            ids.iter().map(|&id| (id, v.get(id as usize).copied().unwrap_or(0) & !DEAD)).collect()
         })
         .unwrap_or_else(|_| ids.into_iter().map(|id| (id, 0)).collect())
 }
