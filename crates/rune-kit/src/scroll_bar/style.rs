@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use rune::{Anim, Blend, Color, Curve, Easing, Spring, Velocity};
+use rune::{Anim, Blend, Color, Curve, Easing, Spring, SystemContrast, Velocity};
 
 use crate::Kit;
 #[cfg(doc)]
@@ -77,6 +77,7 @@ pub(super) const KEPT: usize = 256;
 pub(super) struct ArrowColors {
     pub(super) ink: Color,
     pub(super) ink_hover: Color,
+    pub(super) ink_press: Option<Color>,
     pub(super) hover: Color,
     pub(super) press: Color,
 }
@@ -90,8 +91,10 @@ pub(super) struct ArrowColors {
 pub struct ScrollBarStyle {
     pub(super) thumb: Color,
     pub(super) thumb_hover: Color,
+    pub(super) thumb_press: Option<Color>,
     pub(super) track_fill: Option<Color>,
     pub(super) track_hover: Option<Color>,
+    pub(super) track_border: Option<(f32, Color)>,
     pub(super) arrows: Option<ArrowColors>,
     pub(super) width: f32,
     pub(super) hover_width: f32,
@@ -316,8 +319,10 @@ impl ScrollBarStyle {
         Self {
             thumb: k.c.border_base,
             thumb_hover: k.c.border_strong,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
             arrows: None,
             width: THUMB,
             hover_width: THUMB_HOVER,
@@ -332,8 +337,10 @@ impl ScrollBarStyle {
         Self {
             thumb: k.c.border_muted,
             thumb_hover: k.c.border_strong,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
             arrows: None,
             width: 4.0,
             hover_width: 4.0,
@@ -352,8 +359,10 @@ impl ScrollBarStyle {
         Self {
             thumb,
             thumb_hover,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
             arrows: None,
             width: 4.0,
             hover_width: 4.0,
@@ -369,8 +378,10 @@ impl ScrollBarStyle {
         Self {
             thumb,
             thumb_hover,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
             arrows: None,
             width: 4.0,
             hover_width: 4.0,
@@ -388,8 +399,10 @@ impl ScrollBarStyle {
         Self {
             thumb,
             thumb_hover,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
             arrows: None,
             width: 4.0,
             hover_width: 4.0,
@@ -407,6 +420,9 @@ impl ScrollBarStyle {
     /// arrow button at each end, a centred 6 point thumb at least 17 points long with 2 point
     /// rounded corners, repeating track paging, 40 point arrow line steps, and Shift+click jump.
     /// Pair with [`Self::horizontal`] or [`ScrollBar::scroll_bars_xy_styled`] for sideways bars.
+    /// When [`Kit::forced`] is set, colours automatically adapt to forced-colors mode; chain
+    /// [`Self::system_contrast`] with [`rune::Cx::system_contrast`] for the full OS contrast
+    /// palette.
     ///
     /// ```
     /// # use rune::{col, el, ScrollSpec};
@@ -420,20 +436,36 @@ impl ScrollBarStyle {
     /// # ;
     /// ```
     pub fn windows(k: &Kit) -> Self {
-        Self {
+        let base = Self {
             thumb: k.c.icon_muted,
             thumb_hover: k.c.icon_base,
+            thumb_press: None,
             track_fill: Some(k.c.layer_02),
             track_hover: None,
+            track_border: None,
             arrows: Some(ArrowColors {
                 ink: k.c.icon_muted,
                 ink_hover: k.c.icon_base,
+                ink_press: None,
                 hover: k.c.hover,
                 press: k.c.pressed,
             }),
             width: WINDOWS_THUMB,
             hover_width: WINDOWS_THUMB,
             track: WINDOWS_TRACK,
+        };
+        match k.forced {
+            Some(highlight) => base.system_contrast(Some(SystemContrast {
+                window: k.c.bg_base,
+                text: k.c.text_base,
+                highlight,
+                highlight_text: k.c.text_contrast,
+                disabled: k.c.text_faint,
+                button: k.c.bg_base,
+                button_text: k.c.text_base,
+                link: highlight,
+            })),
+            None => base,
         }
     }
 
@@ -492,9 +524,17 @@ impl ScrollBarStyle {
         self
     }
 
-    /// The thumb's colour while the pointer is over the bar or holds the thumb.
+    /// The thumb's colour while the pointer is over the bar or holds the thumb (unless
+    /// [`Self::thumb_press`] is set for an active drag).
     pub fn thumb_hover(mut self, c: Color) -> Self {
         self.thumb_hover = c;
+        self
+    }
+
+    /// The thumb's colour while actively pressed and dragged (including a Shift+click track jump
+    /// while held). Unset by default, falling back to [`Self::thumb_hover`].
+    pub fn thumb_press(mut self, c: Color) -> Self {
+        self.thumb_press = Some(c);
         self
     }
 
@@ -528,6 +568,85 @@ impl ScrollBarStyle {
     /// ```
     pub fn track_hover(mut self, c: Color) -> Self {
         self.track_hover = Some(c);
+        self
+    }
+
+    /// Paints an inner separator border along the viewport-facing edge of the scroll bar strip
+    /// (left in LTR and right in RTL for vertical bars; top for horizontal bars) without widening
+    /// [`Self::strip`]. Non-positive or non-finite `width` clears the border.
+    pub fn track_border(mut self, width: f32, c: Color) -> Self {
+        self.track_border = (width.is_finite() && width > 0.0).then_some((width, c));
+        self
+    }
+
+    /// Rest glyph ink colour for end arrow buttons. No-op on styles without end arrows.
+    pub fn arrow_ink(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.ink = c;
+        }
+        self
+    }
+
+    /// Hovered glyph ink colour for end arrow buttons (also used while pressed unless
+    /// [`Self::arrow_ink_press`] is set). No-op on styles without end arrows.
+    pub fn arrow_ink_hover(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.ink_hover = c;
+        }
+        self
+    }
+
+    /// Pressed glyph ink colour for end arrow buttons. Unset by default, falling back to
+    /// [`Self::arrow_ink_hover`]. No-op on styles without end arrows.
+    pub fn arrow_ink_press(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.ink_press = Some(c);
+        }
+        self
+    }
+
+    /// Background fill for an end arrow button while hovered. No-op on styles without end arrows.
+    pub fn arrow_hover(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.hover = c;
+        }
+        self
+    }
+
+    /// Background fill for an end arrow button while pressed. No-op on styles without end arrows.
+    pub fn arrow_press(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.press = c;
+        }
+        self
+    }
+
+    /// Adapts track, border, thumb, and end arrow colours to a Windows Contrast / CSS
+    /// `forced-colors` palette ([`rune::Cx::system_contrast`]), leaving `self` unchanged when
+    /// `contrast` is `None`. Chain [`Self::thumb_press`], [`Self::track_border`], or `arrow_*`
+    /// setters afterwards to override individual slots.
+    ///
+    /// - Track: `window` fill (clearing any `track_hover`) and a `1.0` pt `button_text` inner border.
+    /// - Thumb: `button_text` at rest, `highlight` on hover and press.
+    /// - Arrows (when present): `button_text` rest ink; `highlight` hover fill with `highlight_text`
+    ///   ink; `button_text` pressed fill with `button` ink.
+    pub fn system_contrast(mut self, contrast: Option<SystemContrast>) -> Self {
+        let Some(sc) = contrast else {
+            return self;
+        };
+        self.thumb = sc.button_text;
+        self.thumb_hover = sc.highlight;
+        self.thumb_press = Some(sc.highlight);
+        self.track_fill = Some(sc.window);
+        self.track_hover = None;
+        self.track_border = Some((1.0, sc.button_text));
+        if let Some(a) = &mut self.arrows {
+            a.ink = sc.button_text;
+            a.ink_hover = sc.highlight_text;
+            a.ink_press = Some(sc.button);
+            a.hover = sc.highlight;
+            a.press = sc.button_text;
+        }
         self
     }
 
