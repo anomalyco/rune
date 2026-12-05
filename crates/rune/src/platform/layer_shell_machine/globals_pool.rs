@@ -60,6 +60,12 @@ impl<T> DisplayPool<T> {
         Some(chosen)
     }
 
+    /// Returns the currently cached live entry for `key`, if any, without creating or evicting it.
+    pub(crate) fn get(&self, key: usize) -> Option<Arc<T>> {
+        let map = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key).and_then(Weak::upgrade)
+    }
+
     /// Removes `key` from the pool if and only if its stored weak entry still points to `ptr`,
     /// preventing a late-dropping evicted entry from removing a fresh replacement at the same
     /// display address.

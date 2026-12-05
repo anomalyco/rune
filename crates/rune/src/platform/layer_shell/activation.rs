@@ -193,6 +193,11 @@ impl PendingActivationToken {
     }
 
     fn teardown(&mut self) {
+        if self.globals.as_ref().is_some_and(|globals| globals.is_dead()) {
+            std::mem::forget(self.token.take());
+            self.globals = None;
+            return;
+        }
         // Drain before and after destroying every proxy so `EventQueueInner` retains no queued
         // events (each holds a `QueueHandle` cycle) when this queue drops, then flush best-effort.
         if let Some(globals) = &self.globals {

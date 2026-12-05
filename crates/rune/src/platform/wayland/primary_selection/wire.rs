@@ -526,6 +526,10 @@ impl Drop for Controller {
         if let Some((_, reader)) = self.state.reader.take() { reader.cancel_and_join(); }
         ActiveReader::cancel_and_join_all(self.state.cancelled_readers.drain(..));
         ActiveWriter::cancel_and_join_all(&mut self.state.writers);
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         let qh = self.queue.handle();
         let effects = machine::step(&mut self.state.machine, Event::Shutdown);

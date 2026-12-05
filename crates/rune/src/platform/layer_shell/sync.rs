@@ -139,6 +139,15 @@ impl HideSync {
 
 impl Drop for HideSync {
     fn drop(&mut self) {
+        if matches!(self.phase, Phase::Failed)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+        {
+            if let Phase::Pending(cb) = std::mem::replace(&mut self.phase, Phase::Failed) {
+                std::mem::forget(cb);
+            }
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
         let next = if self.state.answered { Phase::Answered } else { Phase::Failed };
         if let Phase::Pending(cb) = std::mem::replace(&mut self.phase, next)

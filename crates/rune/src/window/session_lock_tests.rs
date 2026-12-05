@@ -329,3 +329,34 @@ fn wayland_wire_lock_overlay_queued_during_earlier_batch_attaches_to_requested_l
     comp.finish(conn);
     Ok(())
 }
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn release_wayland_drops_wire_while_display_is_live() -> std::io::Result<()> {
+    use crate::platform::session_lock::tests::{MockLockCompositor, ServerEvent};
+
+    let (conn, _raw, wl_handle, comp) = MockLockCompositor::spawn(true, vec![10], true)?;
+    let mut ctrl = SessionLockController {
+        wire: SessionLockWire::new(wl_handle),
+        ..Default::default()
+    };
+    let handle = Arc::new(HandleState::default());
+    ctrl.handle_command(HubCommand::Lock {
+        on_event: Box::new(|_| {}),
+        handle,
+    });
+    assert!(matches!(comp.next_event(), ServerEvent::ManagerBound { .. }));
+    assert!(matches!(comp.next_event(), ServerEvent::LockRequested { .. }));
+
+    // Normal orderly exit releases `wire` before `conn` (`wl_display`) closes so manager teardown
+    // runs while the display is still valid (without sending unlock_and_destroy / destroy on lock).
+    ctrl.release_wayland();
+    assert!(ctrl.wire.is_none());
+    conn.roundtrip().expect("roundtrip while display is still live");
+    assert_eq!(comp.manager_destroyed(), 1, "live release_wayland tears down manager cleanly");
+    assert_eq!(comp.try_next_event(std::time::Duration::from_millis(40)), None);
+
+    comp.finish(conn);
+    drop(ctrl);
+    Ok(())
+}

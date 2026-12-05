@@ -263,6 +263,20 @@ impl DragSourceWire {
         wakers: &WakePool,
         needs_flush: &mut bool,
     ) {
+        if crate::platform::wayland::foreign_connection_is_dead(conn) {
+            self.pending_fds.clear();
+            for (_, mut live) in self.sources.drain() {
+                ActiveWriter::cancel_and_join_all(&mut live.writers);
+                std::mem::forget(live.icon);
+                std::mem::forget(live.source);
+            }
+            for (_, done) in self.pending_done.drain() {
+                report_done(done, DragOutcome::Cancelled);
+            }
+            std::mem::forget(self.shm.take());
+            std::mem::forget(self.compositor.take());
+            return;
+        }
         let effects = machine::step(&mut self.state, Event::Shutdown);
         for effect in effects {
             self.apply_effect(effect, wakers, needs_flush);

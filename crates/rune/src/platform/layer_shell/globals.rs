@@ -222,12 +222,27 @@ impl SharedGlobals {
         self.drain_tracker.has_pending(seen_gen, c_queue_pending)
     }
 
-    fn is_dead(&self) -> bool {
+    /// True once this shared connection has hit a fatal Wayland error or been marked dead on
+    /// display teardown. Never calls into `libwayland-client`.
+    pub(crate) fn is_dead(&self) -> bool {
         if self.fatal.load(Ordering::Acquire) {
             return true;
         }
         let (kind, _) = classify_turn_error(None, None, self.conn.backend().last_error());
         kind.is_some_and(connection::is_fatal)
+    }
+
+    /// Marks this shared foreign connection dead so `Drop` skips all `libwayland-client` calls.
+    pub(crate) fn mark_dead(&self) {
+        self.fatal.store(true, Ordering::Release);
+    }
+
+    /// Marks any live `SharedGlobals` pooled for `display` (`wl_display` pointer address) dead so
+    /// drops during error exit or after `wl_display_disconnect` never touch freed display memory.
+    pub(crate) fn mark_display_dead(display: usize) {
+        if let Some(shared) = pool().get(display) {
+            shared.mark_dead();
+        }
     }
 
     fn mark_blur_dead(&self, state: &mut GlobalsState) {
@@ -458,7 +473,31 @@ impl SharedGlobals {
 impl Drop for SharedGlobals {
     fn drop(&mut self) {
         pool().release(self.display, self);
+        let dead = self.is_dead();
         let inner = self.inner.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if dead {
+            std::mem::forget(inner.state.ext_blur.take());
+            std::mem::forget(inner.state.kde_blur.take());
+            std::mem::forget(inner.state.text_input_manager.take());
+            std::mem::forget(inner.state.cursor_shapes.take());
+            std::mem::forget(inner.state.pointer_gestures.take());
+            std::mem::forget(inner.state.fractional_scale_manager.take());
+            std::mem::forget(inner.state.viewporter.take());
+            std::mem::forget(inner.state.single_pixel_buffer_manager.take());
+            std::mem::forget(inner.state.data_device_manager.take());
+            std::mem::forget(inner.state.shm.take());
+            std::mem::forget(inner.state.idle_inhibit_manager.take());
+            std::mem::forget(inner.state.shortcuts_inhibit_manager.take());
+            std::mem::forget(inner.state.activation.take());
+            std::mem::forget(inner.state.session_lock_manager.take());
+            for (_, output) in inner.state.outputs.drain() {
+                std::mem::forget(output);
+            }
+            std::mem::forget(inner.state.shell.take());
+            std::mem::forget(inner.globals.take());
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         self.conn.backend().dispatch_inner_queue().ok();
         let _ = drain_queue(&mut inner.queue, &mut inner.state);
         let backend = self.conn.backend();

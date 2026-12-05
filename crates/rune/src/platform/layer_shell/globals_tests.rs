@@ -877,3 +877,65 @@ fn blur_works_without_layer_shell_and_tears_down_cleanly_without_shutdown() -> s
     assert_eq!(c.ext_blur_region_sets, 1);
     Ok(())
 }
+
+#[test]
+fn dead_display_drops_shared_globals_without_sending_destroys_or_touching_closed_display() -> std::io::Result<()> {
+    // 1. Marked dead while the socket is still readable: Drop must release the pool slot without
+    //    sending any destroy/release requests on the wire (fails on the unguarded drop).
+    let (client, server) = UnixStream::pair()?;
+    let (counts, server_thread) =
+        spawn_counting_compositor_with(server, true, true, MockBlur::Ext { initial_caps: 1 });
+    let Ok(host) = Connection::from_socket(client) else {
+        return Ok(());
+    };
+    let wl = WaylandDisplayHandle::new(NonNull::new(host.display().id().as_ptr().cast()).unwrap());
+    let key = wl.display.as_ptr() as usize;
+    let globals = super::SharedGlobals::acquire_display(wl).expect("acquire_display");
+    assert!(globals.layer_shell().is_some(), "layer shell bound");
+    let _ = globals.ensure_blur_bound();
+    assert!(globals.output(5).is_some(), "output 5 bound");
+    host.roundtrip().unwrap();
+
+    super::SharedGlobals::mark_display_dead(key);
+    assert!(globals.is_dead());
+    drop(globals);
+    assert!(super::pool().get(key).is_none(), "dead globals still release their pool entry");
+
+    host.roundtrip().unwrap();
+    drop(host);
+    server_thread.join().unwrap();
+    {
+        let c = counts.lock().unwrap();
+        assert_eq!(c.ext_blur_destroyed, 0, "dead drop must not destroy ext_background_effect_manager_v1");
+        assert_eq!(c.shell_destroyed, 0, "dead drop must not destroy zwlr_layer_shell_v1");
+        assert_eq!(c.outputs_released, 0, "dead drop must not release wl_output");
+        assert_eq!(c.fixes_destroy_registry, 0, "dead drop must not invoke wl_fixes.destroy_registry");
+        assert_eq!(c.fixes_destroyed, 0, "dead drop must not destroy wl_fixes");
+    }
+
+    // 2. Real compositor disconnect followed by closing the owning host Connection
+    //    (wl_display_disconnect) BEFORE dropping SharedGlobals: Drop must consult last_error()
+    //    via is_dead() and forget the foreign Connection instead of touching the freed wl_display.
+    let (client2, server2) = UnixStream::pair()?;
+    let server2_ctl = server2.try_clone()?;
+    let (_counts2, server_thread2) =
+        spawn_counting_compositor_with(server2, false, true, MockBlur::Ext { initial_caps: 1 });
+    let Ok(host2) = Connection::from_socket(client2) else {
+        return Ok(());
+    };
+    let wl2 = WaylandDisplayHandle::new(NonNull::new(host2.display().id().as_ptr().cast()).unwrap());
+    let globals2 = super::SharedGlobals::acquire_display(wl2).expect("acquire_display 2");
+    assert!(globals2.layer_shell().is_some());
+    let _ = globals2.ensure_blur_bound();
+
+    server2_ctl.shutdown(std::net::Shutdown::Both)?;
+    host_read_once(&host2);
+    assert!(globals2.dispatch_inner_queue().is_err(), "foreign backend observes fatal disconnect");
+    assert!(globals2.is_dead(), "is_dead reports fatal last_error without manual mark_dead");
+
+    drop(host2);
+    drop(globals2);
+    drop(server2_ctl);
+    server_thread2.join().unwrap();
+    Ok(())
+}

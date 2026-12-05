@@ -689,6 +689,10 @@ mod wayland {
 
     impl Drop for OutputWatch {
         fn drop(&mut self) {
+            if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+                crate::platform::wayland::forget_foreign_connection(&self.conn);
+                return;
+            }
             for (_, proxies) in self.state.outputs.drain() {
                 release_proxies(&self.conn, proxies);
             }

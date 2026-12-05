@@ -363,6 +363,13 @@ impl ApplicationHandler<WakeEvent> for Windows {
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let has_display_error = self.display_error.is_some();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if has_display_error
+            && let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
+            && let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw()
+        {
+            crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.display.as_ptr() as usize);
+        }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let has_display_error = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -420,6 +427,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 crate::tray::remove_all();
             },
             || {
+                self.session_lock.release_wayland();
                 app_events::finish_wayland_teardown(event_loop, has_display_error);
                 crate::marks::mark("windows.dropped");
                 crate::clipboard::shutdown();

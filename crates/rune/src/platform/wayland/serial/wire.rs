@@ -541,6 +541,10 @@ impl SerialListener {
 impl Drop for SerialListener {
     fn drop(&mut self) {
         self.state.tearing_down = true;
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         let qh = self.queue.handle();
         let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();

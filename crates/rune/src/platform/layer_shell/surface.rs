@@ -769,6 +769,7 @@ impl LayerSurface {
     }
 
     pub(super) fn fail_connection(&mut self, reason: Option<String>) {
+        self.globals.mark_dead();
         self.key_watchdog = None;
         let was_closed = self.state.readiness.closed();
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
@@ -823,6 +824,12 @@ impl Drop for LayerSurface {
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
         self.state.reset_text_input_gone();
+        if self.globals.is_dead() {
+            self.state.dnd.abandon_dead_display();
+            std::mem::forget(self.state.frame_callback.take());
+            std::mem::forget(std::mem::take(&mut self.state.close_sync));
+            return;
+        }
         // Drain pending events before destroying proxies so any queued `wl_keyboard.keymap` fd is
         // received and closed via `OwnedFd` rather than dropped open by libwayland.
         self.globals.dispatch_inner_queue().ok();
