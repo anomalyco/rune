@@ -16,7 +16,9 @@ use super::fonts::script_fonts::ScriptFallbackMap;
 use super::{InlineBox, InlineBoxRun, RichLayoutOptions, Span, SpanStyle, TextSystem};
 
 mod ink;
+mod middle;
 pub use ink::{TextInk, ink};
+pub use middle::{MiddleFit, MiddleTruncate, fit_middle};
 use rune_core::tok::TextStyle;
 
 /// The primary font's `(ascent, descent)` per em for `style`, or `None` if unavailable.
