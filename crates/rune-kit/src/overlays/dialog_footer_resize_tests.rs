@@ -243,10 +243,15 @@ fn footer_band_divider_padding_fill_corners_scrolling_and_rtl() {
     assert_eq!(f_filled.fill, custom_fill);
     assert_eq!(f_filled.inset, [20.0; 4]);
     assert_eq!(f_filled.border_color, Some(k.c.border_base));
+    let expected_fill = if rt_fill.srgb_blend() {
+        custom_fill.premul_srgb(1.0)
+    } else {
+        custom_fill.premul(1.0)
+    };
     let fill_inst = rt_fill
         .instances
         .iter()
-        .find(|i| i.fill == [custom_fill.r, custom_fill.g, custom_fill.b, custom_fill.a])
+        .find(|i| i.fill == expected_fill)
         .expect("filled footer quad instance");
     assert_eq!(
         fill_inst.radii,
@@ -301,10 +306,15 @@ fn footer_band_divider_padding_fill_corners_scrolling_and_rtl() {
     let fr = elem(&rt_rtl, "footer");
     let ar = elem(&rt_rtl, "actions");
     assert_near(ar.rect[0], fr.rect[0] + 20.0, "RTL footer actions align to physical left");
+    let rtl_expected_fill = if rt_rtl.srgb_blend() {
+        custom_fill.premul_srgb(1.0)
+    } else {
+        custom_fill.premul(1.0)
+    };
     let rtl_fill = rt_rtl
         .instances
         .iter()
-        .find(|i| i.fill == [custom_fill.r, custom_fill.g, custom_fill.b, custom_fill.a])
+        .find(|i| i.fill == rtl_expected_fill)
         .expect("RTL filled footer instance");
     assert_eq!(rtl_fill.radii, [0.0, 0.0, 14.0, 14.0], "RTL bottom corners stay rounded");
 }
