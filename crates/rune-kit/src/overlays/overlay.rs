@@ -270,6 +270,8 @@ pub struct Popover {
     placement: Placement,
     gutter: f32,
     padding: f32,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
     width: Option<f32>,
     surface: PopupSurface,
     modal_wheel_outside: bool,
@@ -292,6 +294,8 @@ impl Popover {
             placement: Placement::Bottom,
             gutter: 4.0,
             padding: 12.0,
+            min_width: None,
+            max_width: None,
             width: None,
             surface: PopupSurface::default(),
             modal_wheel_outside: false,
@@ -352,9 +356,25 @@ impl Popover {
         self.surface = self.surface.surface_fill(fill);
         self
     }
-    /// Fixes the surface width in points in place of the default 200..320 clamp.
-    pub(crate) fn width(mut self, w: f32) -> Self {
-        self.width = Some(w);
+    /// Minimum width of the popover surface in points (defaults to
+    /// [`Kit::metrics`](crate::Kit::metrics)'s `popover.min_width`, 200). Overridden by
+    /// [`Self::width`]; negative or non-finite values clamp to `0.0`.
+    pub fn min_width(mut self, w: f32) -> Self {
+        self.min_width = Some(crate::tokens::metrics::non_neg(w));
+        self
+    }
+    /// Maximum width of the popover surface in points (defaults to
+    /// [`Kit::metrics`](crate::Kit::metrics)'s `popover.max_width`, 320). Overridden by
+    /// [`Self::width`]; negative or non-finite values clamp to `0.0`.
+    pub fn max_width(mut self, w: f32) -> Self {
+        self.max_width = Some(crate::tokens::metrics::non_neg(w));
+        self
+    }
+    /// Fixes the surface width in points, overriding [`Self::min_width`], [`Self::max_width`],
+    /// and [`Kit::metrics`](crate::Kit::metrics)'s `popover` clamp. Negative or non-finite values
+    /// clamp to `0.0`.
+    pub fn width(mut self, w: f32) -> Self {
+        self.width = Some(crate::tokens::metrics::non_neg(w));
         self
     }
     /// Close requests: the close button and presses outside, and Escape when the kit asks
@@ -421,7 +441,15 @@ impl Popover {
         let pm = k.popover_metrics();
         content = match self.width {
             Some(w) => content.w(w),
-            None => content.min_w(pm.min_width).max_w(pm.max_width),
+            None => {
+                let (min_w, max_w) = match (self.min_width, self.max_width) {
+                    (Some(min), Some(max)) => (min, max.max(min)),
+                    (Some(min), None) => (min, pm.max_width.max(min)),
+                    (None, Some(max)) => (pm.min_width.min(max), max),
+                    (None, None) => (pm.min_width, pm.max_width),
+                };
+                content.min_w(min_w).max_w(max_w)
+            }
         };
         if let Some(l) = &self.label {
             content = content.label(l.clone());

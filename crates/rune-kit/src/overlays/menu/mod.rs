@@ -111,6 +111,9 @@ pub enum MenuEntry {
     Item(Box<MenuItem>),
     Separator,
     Label(String),
+    /// Arbitrary row content rendered directly inside the menu's row column (for example a live
+    /// progress indicator or read-only status prompt).
+    Custom(El),
 }
 
 impl MenuEntry {
@@ -138,7 +141,8 @@ pub struct Menu {
     standard: bool,
     placement: Placement,
     gutter: f32,
-    min_width: f32,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
     at: Option<(f32, f32)>,
     /// Explicit anchor rectangle `[x, y, w, h]` in view points (e.g. from `PopupMenuRequest`).
     anchor_rect: Option<[f32; 4]>,
@@ -185,7 +189,8 @@ impl Menu {
             standard: false,
             placement: Placement::BottomStart,
             gutter: 6.0,
-            min_width: 160.0,
+            min_width: None,
+            max_width: None,
             at: None,
             anchor_rect: None,
             focus_return: None,
@@ -309,6 +314,19 @@ impl Menu {
         self.entries.push(MenuEntry::Label(l.into()));
         self
     }
+    /// Appends arbitrary row content directly inside the menu's row column (for example a live
+    /// progress indicator or read-only status prompt).
+    ///
+    /// ```
+    /// use rune::text;
+    /// use rune_kit::Menu;
+    ///
+    /// let _menu = Menu::new("overflow").custom(text("Syncing…"));
+    /// ```
+    pub fn custom(mut self, row: El) -> Self {
+        self.entries.push(MenuEntry::Custom(row));
+        self
+    }
     pub fn open(mut self, o: bool) -> Self {
         self.open = o;
         self
@@ -316,7 +334,6 @@ impl Menu {
     /// The older bordered look (`appearance="standard"`).
     pub fn standard(mut self) -> Self {
         self.standard = true;
-        self.min_width = 128.0;
         self
     }
     pub fn placement(mut self, p: Placement) -> Self {
@@ -328,7 +345,19 @@ impl Menu {
         self
     }
     pub fn min_width(mut self, w: f32) -> Self {
-        self.min_width = w;
+        self.min_width = Some(crate::tokens::metrics::non_neg(w));
+        self
+    }
+    /// Maximum width of the menu surface in points (unbounded by default, aside from window
+    /// clamping). Negative or non-finite values clamp to `0.0`.
+    ///
+    /// ```
+    /// use rune_kit::Menu;
+    ///
+    /// let _menu = Menu::new("file").max_width(280.0);
+    /// ```
+    pub fn max_width(mut self, w: f32) -> Self {
+        self.max_width = Some(crate::tokens::metrics::non_neg(w));
         self
     }
     /// A context menu: open at a window point (where the secondary press landed).
@@ -413,7 +442,17 @@ impl Menu {
     fn surface(self, k: &Kit, tree: &Closers, layer: &mut Vec<El>) -> El {
         let c = &k.c;
         let standard = self.standard;
-        let mut frame = col().key(format!("{}-menu", self.key)).role("menu").focus_group().min_w(self.min_width).items_stretch();
+        let default_min: f32 = if standard { 128.0 } else { 160.0 };
+        let (min_w, max_w) = match (self.min_width, self.max_width) {
+            (Some(min), Some(max)) => (min, Some(max.max(min))),
+            (Some(min), None) => (min, None),
+            (None, Some(max)) => (default_min.min(max), Some(max)),
+            (None, None) => (default_min, None),
+        };
+        let mut frame = col().key(format!("{}-menu", self.key)).role("menu").focus_group().min_w(min_w).items_stretch();
+        if let Some(max_w) = max_w {
+            frame = frame.max_w(max_w);
+        }
         if let Some(label) = self.label {
             frame = frame.label(label);
         }
@@ -488,6 +527,7 @@ impl Menu {
                         e.h(row_m.height).px(12.0).child(text(l).font(k.ty.small_medium).color(c.text_faint))
                     }
                 }
+                MenuEntry::Custom(e) => e,
             });
         }
         frame.child(fit_scroll_bar(k, &self.key, list))
