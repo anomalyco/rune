@@ -261,7 +261,7 @@ impl Measurement<'_> {
     ) -> (El, cx::CxCore, crate::memo::Guard) {
         let fallback_emptied = emptied.emptied();
         let cx = fresh_cx(self);
-        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
         if self.app.has_panic_fallback() {
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::text::lend(&mut *text, || {
@@ -277,7 +277,7 @@ impl Measurement<'_> {
             drop(memo);
             self.abandon_build_staging();
             let cx = fresh_cx(self);
-            let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+            let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
             let (root, cx) = crate::text::lend(&mut *text, || {
                 let (root, cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
                 (self.build_tree(root, tx, force_all, keep_windows), cx)
@@ -419,7 +419,7 @@ impl Measurement<'_> {
                 let cache = std::mem::take(self.memo);
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, cache, fresh_cx)
             } else {
-                let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+                let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
                 // The view and the rows it builds measure text with the window's own text system.
                 // Index-built rows run the app's closures in `build_tree`, so panics there recover
                 // the same way as panics in `view`.
@@ -466,7 +466,7 @@ impl Measurement<'_> {
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
                         let cx = fresh_cx(self);
-                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
                         if recover {
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
                                 let (root, cx) = crate::hot::original_only(|| self.root_view(cx));

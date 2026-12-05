@@ -68,9 +68,42 @@ fn an_unchanged_version_reuses_the_subtree_and_a_new_version_or_theme_builds() {
 }
 
 #[test]
+fn increased_contrast_rebuilds_memo_that_reads_nothing() {
+    BUILDS.set(0);
+    fn empty_memo_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(memo("static", 0u32, || counted(text("hello").key("t"))))
+    }
+    let mut rt = Runtime::new((), empty_memo_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(BUILDS.get(), 1);
+
+    commit(&mut rt);
+    assert_eq!(BUILDS.get(), 1, "unrelated commit reuses memo");
+
+    rt.set_system_increased_contrast(false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(BUILDS.get(), 1, "unchanged increased contrast does not rebuild");
+
+    rt.set_system_increased_contrast(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(BUILDS.get(), 2, "turning increased contrast on rebuilds memo");
+
+    commit(&mut rt);
+    assert_eq!(BUILDS.get(), 2, "steady increased contrast reuses memo");
+
+    rt.set_system_increased_contrast(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(BUILDS.get(), 2, "redundant true does not rebuild");
+
+    rt.set_system_increased_contrast(false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(BUILDS.get(), 3, "turning increased contrast off rebuilds memo");
+}
+
+#[test]
 fn a_view_panicking_inside_a_memo_leaves_no_scope_for_the_next_build() {
     let panicked = std::panic::catch_unwind(|| {
-        let _scope = enter(MemoCache::default(), Env::new(true, 1.0), crate::SystemAccent::DEFAULT, false, false, 0, true, [0; 6], (200.0, 200.0), None, LayoutRects::default());
+        let _scope = enter(MemoCache::default(), Env::new(true, 1.0), crate::SystemAccent::DEFAULT, false, false, false, 0, true, [0; 6], (200.0, 200.0), None, LayoutRects::default());
         memo("outer", 0, || memo("inner", 0, || panic!("view panicked")))
     });
     assert!(panicked.is_err());
