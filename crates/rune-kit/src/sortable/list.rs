@@ -5,12 +5,14 @@ use std::rc::Rc;
 use rune::{Anim, El, Live, MotionIntent, ScrollSpec, Spring, Transition, Tx, col, el, text};
 
 use super::handlers::{
-    DragStartHandler, ItemBindCtx, MoveHandler, MultiMoveHandler, StateAccess, wire_item_handlers,
+    DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler, StateAccess,
+    wire_item_handlers,
 };
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
 use super::machine::{
-    SortableKeyboardMode, SortableMove, SortableMultiMove, SortablePhase, SortableState,
+    SortableDropOnto, SortableKeyboardMode, SortableMove, SortableMultiMove, SortablePhase,
+    SortableState,
 };
 use super::measure::{MeasuredGroup, MeasuredItem, SortableMeasure, for_list, watch_scroll_inner};
 use crate::Kit;
@@ -22,6 +24,10 @@ pub const DEFAULT_GHOST_SOURCE_OPACITY: f32 = 0.5;
 /// Opacity used for dimmed source rows in [`SortableDragPresentation::Indicator`] and secondary
 /// selected rows left in place during a multi-item [`SortableDragPresentation::Lift`] drag.
 const DIMMED_ROW_OPACITY: f32 = 0.45;
+/// Background tint alpha for highlighted drop targets (group headers and drop-onto items).
+const DROP_TARGET_FILL_ALPHA: f32 = 0.14;
+/// Focus-border width in points for highlighted drop targets (group headers and drop-onto items).
+const DROP_TARGET_BORDER_WIDTH: f32 = 1.5;
 
 /// How a pointer-dragged item is presented while dragging in a [`SortableList`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -109,13 +115,14 @@ pub struct SortableItem {
     label: String,
     content: El,
     selected: bool,
+    allow_drop_onto: Option<bool>,
 }
 
 impl SortableItem {
     /// Creates a sortable item with a stable `id`, accessible `label` (used for screen-reader
     /// announcements and `El::label`), and arbitrary `content` element.
     pub fn new(id: impl Into<String>, label: impl Into<String>, content: El) -> Self {
-        Self { id: id.into(), label: label.into(), content, selected: false }
+        Self { id: id.into(), label: label.into(), content, selected: false, allow_drop_onto: None }
     }
 
     /// Marks this item as selected for multi-item pointer drags (default `false`).
@@ -125,6 +132,17 @@ impl SortableItem {
     /// (or [`SortableList::on_move_multi_tx`]) to receive multi-item commits.
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Overrides [`SortableList::allow_drop_onto`] for this item.
+    ///
+    /// When `true`, pointer-dragging another item into the middle 50% band of this row targets it
+    /// for [`SortableList::on_drop_onto`] while the top and bottom 25% bands reorder before or
+    /// after it. When `false`, the entire row falls back to gap reordering (useful when inspecting
+    /// [`SortableState::dragging_ids`] to exclude descendants of a dragged row or locked items).
+    pub fn allow_drop_onto(mut self, allow: bool) -> Self {
+        self.allow_drop_onto = Some(allow);
         self
     }
 }
@@ -205,11 +223,13 @@ pub struct SortableList<S: 'static> {
     external_scroll_key: Option<String>,
     keyboard_mode: SortableKeyboardMode,
     presentation: SortableDragPresentation,
+    allow_drop_onto: bool,
     motion: Option<Spring>,
     snapshot: SortableState,
     access: Option<StateAccess<S>>,
     on_move: Option<MoveHandler<S>>,
     on_move_multi: Option<MultiMoveHandler<S>>,
+    on_drop_onto: Option<DropOntoHandler<S>>,
     on_drag_start: Option<DragStartHandler<S>>,
     labels: Option<LabelsFn>,
 }
@@ -227,11 +247,13 @@ impl<S: 'static> SortableList<S> {
             external_scroll_key: None,
             keyboard_mode: SortableKeyboardMode::Standard,
             presentation: SortableDragPresentation::default(),
+            allow_drop_onto: false,
             motion: None,
             snapshot: SortableState::default(),
             access: None,
             on_move: None,
             on_move_multi: None,
+            on_drop_onto: None,
             on_drag_start: None,
             labels: None,
         }
@@ -324,6 +346,18 @@ impl<S: 'static> SortableList<S> {
         self
     }
 
+    /// Sets the default drop-onto-item behaviour for items in this list (default `false`).
+    ///
+    /// When `true`, pointer-dragging onto the middle 50% band of any non-dragged item targets it
+    /// for [`Self::on_drop_onto`] (highlighting the row, hiding the insertion bar, and holding
+    /// sibling `Lift` shifts at `0`), while the top and bottom 25% bands reorder before or after
+    /// it. Override per row with [`SortableItem::allow_drop_onto`]. Pointer-only: keyboard lift
+    /// and `Alt+Arrow` reordering remain unchanged.
+    pub fn allow_drop_onto(mut self, allow: bool) -> Self {
+        self.allow_drop_onto = allow;
+        self
+    }
+
     /// Overrides the spring used for sibling displacement and drop settling in
     /// [`SortableDragPresentation::Lift`] (defaults to `kit.motion.control`).
     pub fn motion(mut self, spring: Spring) -> Self {
@@ -372,6 +406,25 @@ impl<S: 'static> SortableList<S> {
         f: impl Fn(&mut S, SortableMultiMove, &mut Tx) + 'static,
     ) -> Self {
         self.on_move_multi = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when a single- or multi-item pointer drag is released on the middle band of an item
+    /// with drop-onto enabled (via [`Self::allow_drop_onto`] or [`SortableItem::allow_drop_onto`]).
+    ///
+    /// Does not invoke [`Self::on_move`] or [`Self::on_move_multi`].
+    pub fn on_drop_onto(mut self, f: impl Fn(&mut S, SortableDropOnto) + 'static) -> Self {
+        self.on_drop_onto = Some(Rc::new(move |s, onto, _| f(s, onto)));
+        self
+    }
+
+    /// Like [`Self::on_drop_onto`], passing [`Tx`] so the caller can control motion or side
+    /// effects.
+    pub fn on_drop_onto_tx(
+        mut self,
+        f: impl Fn(&mut S, SortableDropOnto, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_drop_onto = Some(Rc::new(f));
         self
     }
 
@@ -567,14 +620,21 @@ impl<S: 'static> SortableList<S> {
             .drawn_rect_into(&header_rect)
             .child(header_content);
         if target_on_header {
-            header_el = header_el.fill(k.c.bg_accent.alpha(0.14)).border(1.5, k.c.border_focus);
+            header_el = header_el
+                .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+                .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
         }
 
         let (items_el, measured_items) = if collapsed {
             let m_items: Vec<MeasuredItem> = group
                 .items
                 .into_iter()
-                .map(|it| MeasuredItem { id: it.id, label: it.label, rect: Live::new([0.0; 4]) })
+                .map(|it| MeasuredItem {
+                    id: it.id,
+                    label: it.label,
+                    rect: Live::new([0.0; 4]),
+                    allow_drop_onto: false,
+                })
                 .collect();
             (None, m_items)
         } else if group.items.is_empty() {
@@ -677,16 +737,22 @@ impl<S: 'static> SortableList<S> {
         };
 
         for (index, item) in items.into_iter().enumerate() {
+            let allow_drop_onto = item.allow_drop_onto.unwrap_or(self.allow_drop_onto);
             let rect = Live::new([0.0; 4]);
             measured_items.push(MeasuredItem {
                 id: item.id.clone(),
                 label: item.label.clone(),
                 rect: rect.clone(),
+                allow_drop_onto,
             });
 
             let is_pointer_dragged = pointer_drag_id == Some(item.id.as_str());
             let is_in_drag_group = pointer_drag_id.is_some() && self.snapshot.is_dragging(&item.id);
             let is_secondary_dragged = is_in_drag_group && !is_pointer_dragged;
+            let is_drop_onto_target = allow_drop_onto
+                && !is_in_drag_group
+                && pointer_drag_id.is_some()
+                && self.snapshot.is_drop_onto_target(group_id, &item.id);
             let is_kbd_lifted = lifted_kbd_id == Some(item.id.as_str());
 
             if is_pointer_dragged && matches!(self.presentation, SortableDragPresentation::Ghost { .. }) {
@@ -715,6 +781,10 @@ impl<S: 'static> SortableList<S> {
                         );
                     } else if is_secondary_dragged {
                         inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);
+                    } else if is_drop_onto_target {
+                        inner = inner
+                            .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+                            .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
                     } else if is_kbd_lifted {
                         inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
                     }
@@ -728,6 +798,10 @@ impl<S: 'static> SortableList<S> {
                             DEFAULT_GHOST_SOURCE_OPACITY
                         };
                         inner = inner.opacity(alpha).motion_intent(MotionIntent::CUT);
+                    } else if is_drop_onto_target {
+                        inner = inner
+                            .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+                            .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
                     } else if is_kbd_lifted {
                         inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
                     }
@@ -736,6 +810,10 @@ impl<S: 'static> SortableList<S> {
                     inner = inner.opacity_motion(Anim::INSTANT);
                     if is_in_drag_group {
                         inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);
+                    } else if is_drop_onto_target {
+                        inner = inner
+                            .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+                            .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
                     } else if is_kbd_lifted {
                         inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
                     }
@@ -783,6 +861,7 @@ impl<S: 'static> SortableList<S> {
                         access,
                         on_move: &self.on_move,
                         on_move_multi: &self.on_move_multi,
+                        on_drop_onto: &self.on_drop_onto,
                         on_drag_start: &self.on_drag_start,
                         labels: &self.labels,
                         measure,
