@@ -158,6 +158,7 @@ pub struct SpanStyle {
     baseline_offset: Option<FinitePt>,
     expand_line_height: Option<bool>,
     line_height_mode: Option<LineHeightMode>,
+    letter_spacing: Option<FinitePt>,
 }
 
 impl SpanStyle {
@@ -171,6 +172,7 @@ impl SpanStyle {
             baseline_offset: None,
             expand_line_height: None,
             line_height_mode: None,
+            letter_spacing: None,
         }
     }
 
@@ -251,6 +253,20 @@ impl SpanStyle {
         self
     }
 
+    /// Overrides the element's tracking (`TextStyle::tracking`) with `points` logical points of
+    /// letter spacing over this range (added on top of any font `trak` table spacing, and
+    /// skipped on invisible zero-width formatting controls).
+    ///
+    /// Non-finite values (`NaN`, `±inf`) are ignored, and `-0.0` is normalized to `0.0`. Passing
+    /// `0.0` explicitly resets an earlier overlapping letter-spacing override or paragraph
+    /// tracking back to `0.0`.
+    pub fn letter_spacing(mut self, points: f32) -> Self {
+        if let Some(pt) = FinitePt::new(points) {
+            self.letter_spacing = Some(pt);
+        }
+        self
+    }
+
     /// Start UTF-8 byte offset of this range.
     pub const fn start(&self) -> u32 {
         self.start
@@ -298,15 +314,21 @@ impl SpanStyle {
         self.line_height_mode
     }
 
+    /// The per-range letter-spacing override in logical points, if any.
+    pub fn span_letter_spacing(&self) -> Option<f32> {
+        self.letter_spacing.map(FinitePt::get)
+    }
+
     /// Whether this range sets a font family, at least one OpenType feature, a baseline offset,
-    /// or a line-height mode override.
+    /// a line-height mode override, or letter spacing.
     pub fn has_effect(&self) -> bool {
         self.start < self.end
             && (self.family.is_some()
                 || !self.features.is_empty()
                 || self.baseline_offset.is_some()
                 || self.expand_line_height.is_some()
-                || self.line_height_mode.is_some())
+                || self.line_height_mode.is_some()
+                || self.letter_spacing.is_some())
     }
 
     /// Returns a clone of this override with its byte range replaced by `start..end`.
@@ -320,6 +342,7 @@ impl SpanStyle {
             baseline_offset: self.baseline_offset,
             expand_line_height: self.expand_line_height,
             line_height_mode: self.line_height_mode,
+            letter_spacing: self.letter_spacing,
         }
     }
 }
@@ -385,12 +408,14 @@ impl SpanStyle {
             baseline_offset,
             expand_line_height,
             line_height_mode,
+            letter_spacing,
         } = other;
         self.family == *family
             && self.features == *features
             && self.baseline_offset == *baseline_offset
             && self.expand_line_height == *expand_line_height
             && self.line_height_mode == *line_height_mode
+            && self.letter_spacing == *letter_spacing
     }
 }
 
@@ -455,6 +480,9 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
             }
             if s.line_height_mode.is_some() {
                 merged.line_height_mode = s.line_height_mode;
+            }
+            if s.letter_spacing.is_some() {
+                merged.letter_spacing = s.letter_spacing;
             }
         }
         if let Some(last) = out.last_mut()

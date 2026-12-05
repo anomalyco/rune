@@ -492,6 +492,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
         let mut span_baseline: Option<f32> = None;
         let mut span_expand_lh = false;
         let mut span_lhm: Option<crate::text::LineHeightMode> = None;
+        let mut span_letter_spacing: Option<f32> = None;
         for ss in &spec.cold.span_styles {
             if (ss.start() as usize) <= a && b <= ss.end() as usize {
                 if ss.span_family().is_some() {
@@ -508,6 +509,9 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
                 }
                 if ss.span_line_height_mode().is_some() {
                     span_lhm = ss.span_line_height_mode();
+                }
+                if let Some(ls) = ss.span_letter_spacing() {
+                    span_letter_spacing = Some(ls);
                 }
             }
         }
@@ -549,6 +553,9 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
                 }
             }
             style.push(';');
+        }
+        if let Some(ls) = span_letter_spacing {
+            write!(style, "letter-spacing:{};", px(ls)).ok();
         }
         if let Some(off) = span_baseline && off != 0.0 {
             write!(style, "vertical-align:{};", px(off)).ok();

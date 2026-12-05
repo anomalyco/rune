@@ -49,7 +49,7 @@ fn variations(style: TextStyle, size: f32) -> Vec<parley::FontVariation> {
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
 /// Excludes `Extend`/`ZWJ` controls such as U+200C (ZWNJ) and U+200D (ZWJ), which attach to
 /// neighbouring clusters and must never split a shaping item.
-fn is_zero_width_format_control(c: char) -> bool {
+pub(super) fn is_zero_width_format_control(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -288,15 +288,13 @@ impl TextSystem {
             OpticalSize::Fixed(o) if o.is_finite() && o > 0.0 && style.size > 0.0 => Some(o),
             _ => None,
         };
-        let spacing = |trak: Option<Rc<Trak>>, size: f32| {
+        let trak_spacing = |trak: Option<Rc<Trak>>, size: f32| {
             let px = size * scale;
-            let points = px / scale;
             // `o` itself at the style's size (a run's size comes back through device px).
-            let points = optical.map_or(points, |o| {
-                if (points - style.size).abs() <= style.size * 1e-6 { o } else { o * points / style.size }
-            });
-            style.tracking + trak.map_or(0.0, |t| t.spacing(px, points, tracked) / scale)
+            let points = optical.map_or(size, |o| if (size - style.size).abs() <= style.size * 1e-6 { o } else { o * size / style.size });
+            trak.map_or(0.0, |t| t.spacing(px, points, tracked) / scale)
         };
+        let spacing = |trak: Option<Rc<Trak>>, size: f32| style.tracking + trak_spacing(trak, size);
         let base_spacing = spacing(self.primary_trak(style.family, style.weight, style.italic), style.size);
         let span_spacing: Vec<Option<f32>> = spans
             .iter()
@@ -312,7 +310,7 @@ impl TextSystem {
         // Each style range's predicted first font at its weight, drawn at its named instance.
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         // The strut inline code keeps inside (`inline_fit`).
-        let strut = if mono_style || !has_mono_span { None } else { self.primary_extents(style.family, style.weight, style.italic) };
+        let strut = has_mono_span.then(|| self.primary_extents(style.family, style.weight, style.italic)).flatten();
         let has_text_center = inline_boxes.iter().any(|b| b.slot.alignment() == InlineAlign::TextCenter);
         let center_extents = if has_text_center {
             strut
@@ -480,6 +478,7 @@ impl TextSystem {
         let span_range = |s: &Span| (s.start as usize).min(text.len())..(s.end as usize).min(text.len());
         let resized_ranges = super::shape_styles::resized_span_ranges(text, spans, &flat_styles);
         let given_map = SpanMap::new(spans.iter().zip(&span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
+        let span_ls = super::shape_styles::SpanLetterSpacings::new(&resolved_styles.letter_spacings, style.tracking, |at| given_map.get(at).unwrap_or(base_spacing));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
         type Spacings = [(std::ops::Range<usize>, f32)];
         let build = |lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, bold: &[(std::ops::Range<usize>, u32)]| {
@@ -615,36 +614,21 @@ impl TextSystem {
             for (range, stack) in &routed {
                 b.push(FontFamily::from(stacks[*stack].as_deref().unwrap_or_default()), range.clone());
             }
-            for (range, v) in exact {
-                b.push(StyleProperty::LetterSpacing(*v), range.clone());
-            }
-            for (range, v) in widen {
-                b.push(StyleProperty::WordSpacing(*v), range.clone());
-            }
+            for (range, v) in &span_ls.pushed { b.push(StyleProperty::LetterSpacing(*v), range.clone()); }
+            for (range, v) in exact { b.push(StyleProperty::LetterSpacing(*v), range.clone()); }
+            for (range, v) in widen { b.push(StyleProperty::WordSpacing(*v), range.clone()); }
             // Blink widens each glyph in synthetic bold by a pixel (`SyntheticBoldOffset`).
-            let exact_map = if bold.is_empty() || exact.is_empty() {
-                SpanMap::empty()
-            } else {
-                SpanMap::new(exact.iter().map(|(r, v)| (r.clone(), *v)))
-            };
+            let exact_map = if bold.is_empty() || exact.is_empty() { SpanMap::empty() } else { SpanMap::new(exact.iter().map(|(r, v)| (r.clone(), *v))) };
             for (range, _) in bold {
                 let at = range.start;
-                let v = exact_map.get(at).or_else(|| given_map.get(at)).unwrap_or(base_spacing);
+                let v = exact_map.get(at).unwrap_or_else(|| span_ls.given_at(at, given_map.get(at).unwrap_or(base_spacing)));
                 b.push(StyleProperty::LetterSpacing(v + synthetic_bold::ADVANCE), range.clone());
             }
-            // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing does not apply to invisible zero-width
-            // formatting controls. Parley otherwise adds the run's letter spacing to every
-            // non-newline atom, giving controls a non-zero (and under negative tracking or
-            // `trak` correction, negative) advance.
+            // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing skips invisible zero-width format controls.
             if !zero_spacing.is_empty()
-                && (base_spacing != 0.0
-                    || span_spacing.iter().any(Option::is_some)
-                    || exact.iter().any(|&(_, v)| v != 0.0)
-                    || !bold.is_empty())
+                && (base_spacing != 0.0 || span_spacing.iter().any(Option::is_some) || !span_ls.is_empty() || exact.iter().any(|&(_, v)| v != 0.0) || !bold.is_empty())
             {
-                for range in &zero_spacing {
-                    b.push(StyleProperty::LetterSpacing(0.0), range.clone());
-                }
+                for range in &zero_spacing { b.push(StyleProperty::LetterSpacing(0.0), range.clone()); }
             }
             // Boxes before and after a pill's label make room for its chip. The label may break
             // like any text; `break_lines_with_blocks` moves a split pill whole to the next line
@@ -748,15 +732,11 @@ impl TextSystem {
             for run in line.runs() {
                 let font = run.font();
                 let trak = font_trak(&mut self.traks, &font.data, font.index);
-                let needed = spacing(trak, run.font_size() / scale);
                 let range = run.text_range();
-                if range.is_empty() {
-                    continue;
-                }
-                if !zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control) {
-                    continue;
-                }
-                mismatch |= (needed - given(range.start)).abs() > 1e-4;
+                if range.is_empty() { continue; }
+                if !zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control) { continue; }
+                let needed = span_ls.tracking_at(range.start, style.tracking) + trak_spacing(trak, run.font_size() / scale);
+                mismatch |= (needed - span_ls.given_at(range.start, given(range.start))).abs() > 1e-4;
                 match exact.last_mut() {
                     Some((last, v)) if last.end == range.start && *v == needed => last.end = range.end,
                     _ => exact.push((range, needed)),

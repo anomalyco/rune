@@ -271,6 +271,7 @@ pub use measure::advance;
 #[doc(hidden)]
 pub use measure::ascii_metrics;
 pub use measure::content_widths;
+pub use measure::content_widths_styled;
 pub use measure::content_widths_with;
 pub use measure::fit_middle;
 pub use measure::font_epoch;

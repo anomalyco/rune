@@ -831,3 +831,98 @@ fn decorations_boxes_and_hit_testing_follow_shifted_baselines() {
     assert!(r0[1].2 < r0[0].2, "line 0 superscript raised: {r0:?}");
     assert!(r1[1].2 > r1[0].2, "line 1 subscript lowered: {r1:?}");
 }
+#[test]
+fn span_style_letter_spacing_overrides_tracking_skips_controls_and_preserves_line_metrics() {
+    // 1. Builder, normalization, non-finite rejection, flattening, and shape-key hashing.
+    assert_eq!(SpanStyle::new(0, 4).span_letter_spacing(), None);
+    let zero = SpanStyle::new(0, 4).letter_spacing(-0.0);
+    assert!(zero.has_effect());
+    assert_eq!(zero.span_letter_spacing().map(f32::to_bits), Some(0.0_f32.to_bits()));
+    assert!(!SpanStyle::new(0, 4).letter_spacing(f32::NAN).has_effect());
+    assert!(!SpanStyle::new(0, 4).letter_spacing(f32::INFINITY).has_effect());
+    assert!(!SpanStyle::new(0, 4).letter_spacing(f32::NEG_INFINITY).has_effect());
+    assert_eq!(zero.with_range(2, 6).range(), 2..6);
+
+    let flat = crate::layout::span::flatten_span_styles(&[
+        SpanStyle::new(0, 8).letter_spacing(2.0),
+        SpanStyle::new(3, 6).letter_spacing(0.0),
+    ]);
+    assert_eq!(flat.len(), 3);
+    assert_eq!(flat[0].span_letter_spacing(), Some(2.0));
+    assert_eq!(flat[1].span_letter_spacing(), Some(0.0));
+    assert_eq!(flat[2].span_letter_spacing(), Some(2.0));
+
+    let style = TextStyle::new(14.0, 430.0).lh(23.0);
+    let k0 = shape_key("a\u{202f}\u{202f}b", &[], style, 1.0, false, &[]);
+    let k1 = mix_span_styles(k0, &[SpanStyle::new(1, 7).letter_spacing(3.0)]);
+    let k2 = mix_span_styles(k0, &[SpanStyle::new(1, 7).letter_spacing(6.0)]);
+    assert_ne!(k0, k1);
+    assert_ne!(k1, k2);
+
+    // 2. Two U+202F atoms expand by 2 * ls while zero-width controls (U+200B/U+2066/U+2069) stay
+    // zero-width, and line height + baseline stay bit-identical to unspaced text.
+    let mut ts = TextSystem::default();
+    let sample = "x\u{200b}\u{202f}\u{202f}\u{2066}code\u{2069}\u{202f}\u{202f}\u{200b}y";
+    let p1 = sample.find('\u{200b}').unwrap();
+    let p1_end = sample.find("code").unwrap();
+    let p2 = sample.find('\u{2069}').unwrap();
+    let p2_end = sample.len() - 1;
+    let base = ts.layout_rich(sample, &[], style, 1.0, None);
+    let ls = 3.5_f32;
+    let ss = [
+        SpanStyle::new(p1, p1_end).letter_spacing(ls),
+        SpanStyle::new(p2, p2_end).letter_spacing(ls),
+    ];
+    let wide = ts.layout_rich_styled(sample, &[], &ss, style, 1.0, None, RichLayoutOptions::new());
+    let growth = wide.full_width() - base.full_width();
+    assert!((growth - 4.0 * ls).abs() < 0.05, "4 U+202F atoms (controls skipped) should grow by {}, got {growth:.3}", 4.0 * ls);
+    let base_line = base.get(0).unwrap();
+    let wide_line = wide.get(0).unwrap();
+    let (bm, wm) = (base_line.metrics(), wide_line.metrics());
+    assert_eq!(wm.line_height.to_bits(), bm.line_height.to_bits());
+    assert_eq!(wm.baseline.to_bits(), bm.baseline.to_bits());
+
+    // 3. `content_widths_styled` reflects the exact per-range letter spacing.
+    let (min_b, max_b) = ts.content_widths(sample, &[], style);
+    let (min_w, max_w) = ts.content_widths_styled(sample, &[], &ss, style, RichLayoutOptions::new());
+    assert!(((max_w - max_b) - 4.0 * ls).abs() < 0.05, "max width delta: {}", max_w - max_b);
+    assert!(((min_w - min_b) - 4.0 * ls).abs() < 0.05, "min width delta: {}", min_w - min_b);
+
+    // 4. Synthetic primary font missing U+202F: letter spacing expands fallback U+202F without
+    // changing line height or baseline.
+    let ascii: Vec<char> = (' '..='~').collect();
+    let _fid = register_test_font(&mut ts, make_test_font("NoNarrowSpace", &ascii, false));
+    let custom = TextStyle::new(14.0, 400.0).lh(23.0).family(Family::Named("NoNarrowSpace"));
+    let cb = ts.layout_rich(sample, &[], custom, 1.0, None);
+    let cw = ts.layout_rich_styled(sample, &[], &ss, custom, 1.0, None, RichLayoutOptions::new());
+    assert!(((cw.full_width() - cb.full_width()) - 4.0 * ls).abs() < 0.05);
+    assert_eq!(cw.get(0).unwrap().metrics().line_height.to_bits(), cb.get(0).unwrap().metrics().line_height.to_bits());
+    assert_eq!(cw.get(0).unwrap().metrics().baseline.to_bits(), cb.get(0).unwrap().metrics().baseline.to_bits());
+}
+
+#[test]
+fn inline_fit_clamps_smaller_code_pad_with_bidi_isolates_inside_tight_strut() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(15.0);
+    let plain = ts.layout_rich("say ok now", &[], style, 1.0, None);
+    let s = "say \u{202f}\u{202f}\u{2066}ok\u{2069}\u{202f}\u{202f} now";
+    let open = "say ".len();
+    let code_start = s.find("ok").unwrap();
+    let code_end = code_start + 2;
+    let close_end = s.find(" now").unwrap();
+    let spans = [
+        Span::new(open, code_start).size(13.5),
+        Span::new(code_start, code_end).mono().size(11.0),
+        Span::new(code_end, close_end).size(13.5),
+    ];
+    let with_pad = ts.layout_rich(s, &spans, style, 1.0, None);
+    let plain_line = plain.get(0).unwrap();
+    let pad_line = with_pad.get(0).unwrap();
+    let (pm, wm) = (plain_line.metrics(), pad_line.metrics());
+    assert!(
+        wm.line_height <= pm.line_height + 1e-3,
+        "smaller isolated CodePad must stay within tight strut ({:.3} vs plain {:.3})",
+        wm.line_height, pm.line_height
+    );
+    assert!((wm.baseline - pm.baseline).abs() < 1e-3);
+}
