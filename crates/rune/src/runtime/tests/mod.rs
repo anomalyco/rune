@@ -86,6 +86,7 @@ mod text_gradient;
 mod hanging_indent;
 mod text_indent;
 mod text_keys;
+mod text_line_height_mode;
 mod text_no_wrap_range;
 mod text_quads;
 mod text_rebreak;

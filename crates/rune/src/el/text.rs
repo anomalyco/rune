@@ -380,6 +380,41 @@ impl El {
         }
         self
     }
+    /// Sets how Parley resolves line height and vertical run alignment for this text element
+    /// (default [`LineHeightMode::Relative`](crate::text::LineHeightMode::Relative)).
+    ///
+    /// - `Relative`: paragraph uses `style.line_px()`, resized spans scale proportionally
+    ///   (`style.line_px() / style.size`), and intrinsic height floors at `style.line_px()`.
+    /// - `Absolute`: inline runs keep `LineHeight::Absolute(style.line_px())` without resized-span
+    ///   proportional scaling, sharing the paragraph baseline.
+    /// - `FontMetrics`: runs use `LineHeight::MetricsRelative(1.0)` (their own font metrics) and
+    ///   non-empty layouts skip the `style.line_px()` minimum height floor.
+    /// - `TopAligned`: pairs `LineHeight::Absolute(style.line_px())` with `VerticalAlign::TOP` so
+    ///   mixed-size run boxes align flush to the line box's top edge.
+    ///
+    /// Passing the default (`Relative`) avoids allocating cold text state on plain text.
+    #[inline]
+    pub fn line_height_mode(mut self, mode: crate::text::LineHeightMode) -> Self {
+        self.set_line_height_mode(mode);
+        self
+    }
+    /// [`El::line_height_mode`] in place.
+    #[inline]
+    pub fn set_line_height_mode(&mut self, mode: crate::text::LineHeightMode) -> &mut Self {
+        if let Some(t) = &mut self.text
+            && t.cold.line_height_mode != mode
+        {
+            if mode == crate::text::LineHeightMode::Relative {
+                if let Some(cold) = t.cold.get_mut_if_some() {
+                    cold.line_height_mode = mode;
+                }
+            } else {
+                t.cold.line_height_mode = mode;
+            }
+            t.shape = None;
+        }
+        self
+    }
     /// Outlines each glyph by `width` points outside its contour in `color`, drawn behind the
     /// glyph fills (matching CSS `paint-order: stroke fill`) so neighbouring glyphs never cover
     /// each other's fills and thin strokes stay crisp.

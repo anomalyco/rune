@@ -71,7 +71,7 @@ impl TextSystem {
         let (content, style) = (spec.content, spec.style);
         let style_key = {
             let mut h = hash::KeyHasher::default();
-            (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.is_byte_order()).hash(&mut h);
+            (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.line_height_mode, spec.is_byte_order()).hash(&mut h);
             h.finish()
         };
         // An edit without pills, boxes, indent or non-paragraph blocks keys only the paragraphs it
@@ -93,7 +93,7 @@ impl TextSystem {
         // A min-content measure of a text whose lines wait keys an edit's lines into runs too,
         // however few: none of them is shown, and its run held them as one record.
         let measuring = prev.is_some_and(|p| p.waiting()) && max_width.is_some_and(|m| m < style.line_px() * scale);
-        let can_defer = no_pills_or_blocks && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
+        let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
         let ascii = (can_defer && (measuring || edited > LAZY_MIN * 8 && count_newlines(&bytes[at..at + edited]) > LAZY_MIN))
             .then(|| self.ascii_line(style, scale, spec.wrap_anywhere)).flatten()
@@ -217,7 +217,7 @@ impl TextSystem {
                     let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
                     let span_styles: Vec<SpanStyle> = span_styles_in(spec.span_styles, a, b, &isolates).collect();
                     let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(&text, &spans, style) };
+                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(&text, &spans, style) };
                     self.layout_input(&para_in, scale, max_width, align, Keep::Owned)
                 }
             };

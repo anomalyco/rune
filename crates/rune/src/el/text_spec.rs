@@ -196,6 +196,8 @@ pub(crate) struct TextCold {
     pub(crate) font_features: Vec<([u8; 4], u16)>,
     /// Width of each monospace tab stop in space columns (`El::mono_tab_columns`); defaults to 4.
     pub(crate) mono_tab_columns: std::num::NonZeroU8,
+    /// Paragraph line-height resolution and vertical run alignment (`El::line_height_mode`).
+    pub(crate) line_height_mode: crate::text::LineHeightMode,
     /// In-flow inline element slots over `content` (`El::inline`), keeping room for child elements.
     pub(crate) inline_boxes: Vec<crate::text::InlineBoxRun>,
     /// Authored byte anchors for `inline_boxes`, kept in lockstep so `El::live_text` updates
@@ -266,6 +268,7 @@ impl Empty for TextCold {
         span_styles: Vec::new(),
         font_features: Vec::new(),
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
+        line_height_mode: crate::text::LineHeightMode::Relative,
         inline_boxes: Vec::new(),
         inline_anchors: Vec::new(),
         trailing_last_line: None,
@@ -362,6 +365,7 @@ impl TextSpec {
             span_styles: &self.cold.span_styles,
             element_features: &self.cold.font_features,
             mono_tab_columns: self.cold.mono_tab_columns,
+            line_height_mode: self.cold.line_height_mode,
             text_indent: self.cold.text_indent,
             hanging_indent: self.cold.hanging_indent,
             style: self.style,
@@ -414,6 +418,7 @@ impl TextSpec {
         let key = crate::text::mix_span_styles(key, &self.cold.span_styles);
         let key = crate::text::mix_element_features(key, &self.cold.font_features);
         let key = crate::text::mix_mono_tab_columns(key, self.cold.mono_tab_columns);
+        let key = crate::text::mix_line_height_mode(key, self.cold.line_height_mode);
         let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
         crate::text::byte_ordered(crate::text::directed(key, self.base()), self.dir == TextDir::ByteOrder)
     }

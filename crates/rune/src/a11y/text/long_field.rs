@@ -238,7 +238,7 @@ impl RuntimeCore {
         let content = spec.content.as_str();
         let layout = tl.view();
         let (origin, px) = self.a11y_text_origin(i, spec, layout);
-        let layout_h = layout.spec_height(spec.style, self.env.scale, spec.exact_lines);
+        let layout_h = layout.spec_height_with_mode(spec.style, self.env.scale, spec.exact_lines, spec.cold.line_height_mode);
         let raw_top = (clip_y[0] - origin[1]) * px;
         let raw_bot = (clip_y[1] - origin[1]) * px;
         let mut out = Vec::new();

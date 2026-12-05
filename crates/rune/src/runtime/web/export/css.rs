@@ -343,7 +343,11 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     d.push(("font-family", family(s.family)));
     d.push(("font-size", px(s.size)));
     d.push(("font-weight", num(s.weight)));
-    d.push(("line-height", px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 })));
+    let line_height_css = match spec.cold.line_height_mode {
+        crate::text::LineHeightMode::FontMetrics => "normal".into(),
+        _ => px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 }),
+    };
+    d.push(("line-height", line_height_css));
     if s.tracking != 0.0 { d.push(("letter-spacing", px(s.tracking))); }
     if s.italic { d.push(("font-style", "italic".into())); }
     if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case) {
@@ -472,6 +476,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
         let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
         let mut span_baseline: Option<f32> = None;
         let mut span_expand_lh = false;
+        let mut span_lhm: Option<crate::text::LineHeightMode> = None;
         for ss in &spec.cold.span_styles {
             if (ss.start() as usize) <= a && b <= ss.end() as usize {
                 if ss.span_family().is_some() {
@@ -486,7 +491,29 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
                 if let Some(exp) = ss.span_expand_line_height() {
                     span_expand_lh = exp;
                 }
+                if ss.span_line_height_mode().is_some() {
+                    span_lhm = ss.span_line_height_mode();
+                }
             }
+        }
+        if let Some(mode) = span_lhm {
+            match mode {
+                crate::text::LineHeightMode::Relative => {
+                    let ratio = if spec.style.size > 0.0 { spec.style.line_px() / spec.style.size } else { 1.25 };
+                    write!(style, "line-height:{};", num(ratio)).ok();
+                }
+                crate::text::LineHeightMode::Absolute => {
+                    write!(style, "line-height:{};", px(spec.style.line_px())).ok();
+                }
+                crate::text::LineHeightMode::FontMetrics => {
+                    style.push_str("line-height:normal;");
+                }
+                crate::text::LineHeightMode::TopAligned => {
+                    write!(style, "line-height:{};vertical-align:top;", px(spec.style.line_px())).ok();
+                }
+            }
+        } else if spec.cold.line_height_mode == crate::text::LineHeightMode::TopAligned && !style.is_empty() {
+            style.push_str("vertical-align:top;");
         }
         if let Some(fam) = span_fam {
             match fam {

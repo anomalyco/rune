@@ -59,7 +59,8 @@ impl RuntimeCore {
                 crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
                 _ => crate::text::RichLayoutOptions::new(),
             }
-            .mono_tab_columns(spec.cold.mono_tab_columns);
+            .mono_tab_columns(spec.cold.mono_tab_columns)
+            .line_height_mode(spec.cold.line_height_mode);
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
             let pl_flow = crate::el::Flow::of_layout(&pl);
@@ -76,7 +77,7 @@ impl RuntimeCore {
             } else {
                 clip
             };
-            let pl_h = crate::text::spec_height(&pl, pl_style, s, spec.exact_lines) * tk;
+            let pl_h = crate::text::spec_height_with_mode(&pl, pl_style, s, spec.exact_lines, spec.cold.line_height_mode) * tk;
             let pl_vgap = if pl_code { (code_layout.margin_y_px(s) + code_layout.layout_pad_y_px(s)) * tk } else { 0.0 };
             let pl_origin = [pl_x, text_y(spec, y0 - off[1], y1 - off[1], pl_h) + pl_vgap];
             let pl_r_origin = match (scale_motion, leaf.still_origin) {

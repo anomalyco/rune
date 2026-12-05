@@ -114,7 +114,7 @@ pub(in crate::runtime) fn text_x(spec: &TextSpec, x0: f32, x1: f32, width: f32, 
 pub(in crate::runtime) fn text_height(spec: &TextSpec, flow: TextFlow<'_>, scale: f32) -> f32 {
     match flow {
         TextFlow::Single(l) => clamped_height(l, spec, scale),
-        TextFlow::Paragraphs(_) => flow.spec_height(spec.style, scale, spec.exact_lines),
+        TextFlow::Paragraphs(_) => flow.spec_height_with_mode(spec.style, scale, spec.exact_lines, spec.cold.line_height_mode),
     }
 }
 
@@ -313,7 +313,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
             let mut lw = text_width(if w.is_some() { l.width() } else { l.full_width() }) / scale;
             let mut lh = match laid.single() {
                 Some(l) => clamped_height(l, spec, scale),
-                None => l.spec_height(spec.style, scale, spec.exact_lines),
+                None => l.spec_height_with_mode(spec.style, scale, spec.exact_lines, spec.cold.line_height_mode),
             } / scale;
             if let Some(trailing) = spec.cold.trailing_last_line
                 && let Some(single) = laid.single()
@@ -365,7 +365,7 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
 
 /// The height (device px) of `l` as `spec` shows it: its first `max_lines` lines when set.
 pub(in crate::runtime) fn clamped_height(l: &Layout<Ink>, spec: &TextSpec, scale: f32) -> f32 {
-    let full = crate::text::spec_height(l, spec.style, scale, spec.exact_lines);
+    let full = crate::text::spec_height_with_mode(l, spec.style, scale, spec.exact_lines, spec.cold.line_height_mode);
     match spec.max_lines.checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines) {
         Some(line) => line.metrics().block_max_coord.ceil().min(full),
         None => full,

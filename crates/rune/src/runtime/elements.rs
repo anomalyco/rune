@@ -437,7 +437,7 @@ impl RuntimeCore {
                     } else {
                         text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
                     };
-                    let h = l.spec_height(spec.style, s, spec.exact_lines) / s;
+                    let h = l.spec_height_with_mode(spec.style, s, spec.exact_lines, spec.cold.line_height_mode) / s;
                     Some([w, h])
                 }).flatten();
                 Some(ElementInfo {
