@@ -38,13 +38,14 @@ impl tracks::MotionState {
         animated: bool,
         reduced_motion: bool,
         held: &mut Vec<bool>,
+        last: &mut paint_tracks::Finder,
     ) -> Vec<(usize, f32)> {
         held.clear();
         let mut out = Vec::new();
         if !animated || reduced_motion {
             return out;
         }
-        let mut last = paint_tracks::Finder::default();
+        last.rewind();
         for (i, n) in nodes.iter().enumerate() {
             if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || n.has_live_rect() || !scene.contains(n.id) {
                 continue;

@@ -139,3 +139,120 @@ fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
     text.rest();
     assert_eq!(text.cached_layout_count(), 1, "rest trims stale entries back to last commit");
 }
+
+#[test]
+fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
+    use super::{Cache, Entry, evict_to, take_shapes_retains};
+
+    // Running byte count stays exact across insert, overwrite, remove, retain, clear, and take.
+    let mut cache: Cache<u32> = Cache::default();
+    let e1 = Entry::new(1, 0, 10, 1);
+    let c1 = e1.cost as u64;
+    let e2 = Entry::new(2, 0, 50, 2);
+    let c2 = e2.cost as u64;
+    cache.insert(1, e1);
+    cache.insert(2, e2);
+    assert_eq!(cache.total_bytes(), c1 + c2);
+    // Overwrite key 1 with a larger cost.
+    let e1_big = Entry::new(10, 1, 200, 1);
+    let c1_big = e1_big.cost as u64;
+    cache.insert(1, e1_big);
+    assert_eq!(cache.total_bytes(), c1_big + c2);
+    // Remove key 2.
+    cache.remove(&2);
+    assert_eq!(cache.total_bytes(), c1_big);
+    // Insert a stale entry and confirm `evict_to` skips when within budget and evicts when over.
+    let e3 = Entry::new(3, 0, 100, 3);
+    let c3 = e3.cost as u64;
+    cache.insert(3, e3);
+    evict_to(&mut cache, 5, (c1_big + c3) as usize);
+    assert_eq!(cache.len(), 2, "fits inside total byte budget");
+    assert_eq!(cache.total_bytes(), c1_big + c3);
+    evict_to(&mut cache, 5, c1_big as usize);
+    assert_eq!(cache.len(), 1, "oldest stale entry evicted once over budget");
+    assert!(cache.contains_key(&1));
+    assert_eq!(cache.total_bytes(), c1_big);
+    // Retain & clear keep total_bytes in sync.
+    cache.retain(|_, _| false);
+    assert_eq!(cache.total_bytes(), 0);
+    cache.insert(9, Entry::new(9, 0, 20, 9));
+    let taken = std::mem::take(&mut cache);
+    assert_eq!(cache.total_bytes(), 0);
+    assert!(taken.total_bytes() > 0);
+    cache = taken;
+    cache.clear();
+    assert_eq!(cache.total_bytes(), 0);
+
+    // Steady-state commits with no supersede/eviction must skip `shapes.retain`.
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    for i in 0..8 {
+        text.layout_rich(&format!("steady label {i}"), &[], style, 1.0, None);
+    }
+    take_shapes_retains();
+    text.end_commit();
+    assert_eq!(take_shapes_retains(), 0, "no layout removed -> shapes.retain skipped");
+
+    // Reusing the same labels across commits continues skipping `shapes.retain`.
+    for _ in 0..3 {
+        text.layout_rich("steady label 0", &[], style, 1.0, None);
+        text.end_commit();
+    }
+    assert_eq!(take_shapes_retains(), 0, "within STALE_BYTES -> shapes.retain skipped");
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+    // Superseding a layout that was not used this commit shrinks `layouts` and runs `shapes.retain`.
+    let gone_shape = crate::shape_key("steady label 1", &[], style, 1.0, false, &[]);
+    text.supersede(gone_shape);
+    text.end_commit();
+    assert_eq!(take_shapes_retains(), 1, "superseded layout removed -> shapes.retain runs");
+    assert!(!text.shapes.contains_key(&gone_shape));
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+    // Superseding a shape that IS used this commit removes nothing -> `shapes.retain` skipped.
+    let kept_shape = crate::shape_key("steady label 0", &[], style, 1.0, false, &[]);
+    text.layout_rich("steady label 0", &[], style, 1.0, None);
+    text.supersede(kept_shape);
+    text.end_commit();
+    assert_eq!(take_shapes_retains(), 0, "used shape retained -> shapes.retain skipped");
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+    // Verify running `layouts.total_bytes()` matches exact sum of entry costs.
+    let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
+    assert_eq!(text.layouts.total_bytes(), expected);
+
+    // `evict` overflowing `STALE_BYTES` removes old layouts and runs `shapes.retain`.
+    let pad = "x".repeat(4000);
+    for i in 0..80 {
+        text.layout_rich(&format!("bulk {i:03} {pad}"), &[], style, 1.0, None);
+    }
+    text.end_commit();
+    // Advance two commits so the 80 bulk layouts become stale (> 16 MiB total).
+    text.layout_rich("tiny", &[], style, 1.0, None);
+    text.end_commit();
+    take_shapes_retains();
+    text.layout_rich("tiny", &[], style, 1.0, None);
+    text.end_commit();
+    assert_eq!(take_shapes_retains(), 1, "stale eviction shrank layouts -> shapes.retain runs");
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
+    assert_eq!(text.layouts.total_bytes(), expected);
+}
+
+#[test]
+fn layout_live_never_leaves_dangling_shape_after_inplace_rebreak() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "a wrapped label long enough to re-break when drawn live";
+    // Commit 0: cache a wrapped layout and drop our `Rc` so `strong_count == 1`.
+    drop(text.layout_rich(sample, &[], style, 1.0, Some(120.0)));
+    text.end_commit();
+    // Commit 1: `layout_live` asks for unwrapped (`None`), which moves & removes the wrapped entry.
+    let _live = text.layout_live(sample, style, 1.0);
+    assert!(
+        text.shapes.values().all(|k| text.layouts.contains_key(k)),
+        "layout_live must not restore a moved-out layout key into shapes",
+    );
+    text.end_commit();
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+}

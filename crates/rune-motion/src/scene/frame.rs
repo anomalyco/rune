@@ -16,7 +16,11 @@ impl Scene {
         self.store.tick();
         // Keep removals made since the last frame (matched geometry), drop last frame's.
         self.exited.begin();
-        self.to_remove.clear();
+        for i in self.to_remove.drain(..) {
+            if let Some(n) = self.nodes.get_mut(i as usize) {
+                n.retiring = false;
+            }
+        }
 
         // Presence settles: finish entrances, retire an exit that is still the node's own (a
         // node that revived and left again is a different exit, and its settle retires it then).
@@ -28,7 +32,8 @@ impl Scene {
                 let Some(&i) = self.index.get(&node.0) else { continue };
                 let acts = self.nodes[i as usize].phase_step(&mut self.exiting, PhaseEvent::Settle);
                 for act in acts {
-                    if let Act::Retire = act {
+                    if let Act::Retire = act && !self.nodes[i as usize].retiring {
+                        self.nodes[i as usize].retiring = true;
                         self.to_remove.push(i);
                     }
                 }
@@ -43,13 +48,14 @@ impl Scene {
                 continue;
             }
             let Some(&i) = self.index.get(&node.0) else { continue };
-            if !self.nodes[i as usize].presence.exiting() || retire.contains(&i) {
+            if !self.nodes[i as usize].presence.exiting() || self.nodes[i as usize].retiring {
                 continue;
             }
             let Some(&[presence, ..]) = self.store.values_of(t) else { continue };
             let acts = self.nodes[i as usize].phase_step(&mut self.exiting, PhaseEvent::Faded { p: presence });
             for act in acts {
-                if let Act::Retire = act {
+                if let Act::Retire = act && !self.nodes[i as usize].retiring {
+                    self.nodes[i as usize].retiring = true;
                     retire.push(i);
                 }
             }
@@ -96,8 +102,11 @@ impl Scene {
             let i = self.to_remove[k] as usize;
             if self.nodes[i].alive {
                 self.remove_now(i);
+            } else {
+                self.nodes[i].retiring = false;
             }
         }
+        self.to_remove.clear();
         self.exited.end();
         // A node still travelling waits on an active track of its own or an ancestor's, so this
         // covers it, and a frozen one doesn't keep the frames coming.

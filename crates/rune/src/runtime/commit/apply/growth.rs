@@ -139,22 +139,9 @@ impl RuntimeCore {
         let (mut opened, mut shut) = (Vec::new(), Vec::new());
         let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
         let mut order = std::mem::take(&mut scratch.order);
-        order.clear();
-        order.reserve(new_ids.len() + 4);
-        let mut ni = 0;
-        for &old in &stack.order {
-            if new_set.contains(&old) {
-                while ni < new_ids.len() && new_ids[ni] != old {
-                    if !order.contains(&new_ids[ni]) {
-                        order.push(new_ids[ni]);
-                    }
-                    ni += 1;
-                }
-                if !order.contains(&old) {
-                    order.push(old);
-                }
-                ni += 1;
-            } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && pinned_id != Some(old) && !(is_virtual && unseen_ids.contains(&old)) {
+        let mut order_seen = std::mem::take(&mut scratch.order_seen);
+        merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old| {
+            if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && pinned_id != Some(old) && !(is_virtual && unseen_ids.contains(&old)) {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
                 // An inked live tail keeps the faded row's visual on its parent so the hold has
@@ -164,17 +151,14 @@ impl RuntimeCore {
                 if hold > 0.0 && cut { exit_parents.insert(cid); }
                 if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
                 stack.closing.entry(old).or_insert(now + hold);
-                order.push(old);
+                true
             } else {
                 self.motion.grows.remove(&old);
                 stack.closing.remove(&old);
+                false
             }
-        }
-        for &id in &new_ids[ni.min(new_ids.len())..] {
-            if !order.contains(&id) {
-                order.push(id);
-            }
-        }
+        });
+        scratch.order_seen = order_seen;
         stack.viewport_height = list.map_or(0.0, |v| v.viewport);
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
@@ -221,7 +205,7 @@ impl RuntimeCore {
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
             }
-            let (duration, glide) = (tx.motion.map_or(0.0, |m| m.spring().duration * 1.15), nodes[j].glide.map(|s| (s, self.fold_limit(id))));
+            let (duration, glide) = (tx.motion.map_or(0.0, |m| m.spring().duration * 1.15), nodes[j].glide.map(|s| (s, self.fold_limit(id, j, &mut scratch.old_finder))));
             let hidden = if glide.is_some() { self.fold_hidden_above(nodes, j, h) } else { None };
             if existed && !cut && !nodes[j].virtual_mount && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let g = self.motion.grows.entry(id).or_insert_with(|| {
@@ -327,6 +311,65 @@ impl RuntimeCore {
     }
 }
 
+/// Above this combined row count, `merge_growth_order` tracks emitted ids in `order_seen` to avoid
+/// O(R²) `Vec::contains` scans while preserving exact element order and duplicate semantics.
+const ORDER_SET_THRESHOLD: usize = 8;
+
+#[inline]
+fn push_unique_order(order: &mut Vec<NodeId>, seen: &mut Option<&mut HashSet<NodeId>>, id: NodeId) {
+    let novel = match seen {
+        Some(set) => set.insert(id),
+        None => !order.contains(&id),
+    };
+    if novel {
+        order.push(id);
+    }
+}
+
+/// Merges `old_order` with `new_ids`, keeping removed rows where `on_removed(old)` returns `true`
+/// (preserving the unconditional push of kept leaving rows) and deduplicating all present rows in
+/// first-seen order.
+fn merge_growth_order(
+    old_order: &[NodeId],
+    new_ids: &[NodeId],
+    new_set: &HashSet<NodeId>,
+    order: &mut Vec<NodeId>,
+    order_seen: &mut HashSet<NodeId>,
+    mut on_removed: impl FnMut(NodeId) -> bool,
+) {
+    order.clear();
+    order.reserve(new_ids.len() + 4);
+    let mut seen = if old_order.len() + new_ids.len() > ORDER_SET_THRESHOLD {
+        order_seen.clear();
+        order_seen.reserve(old_order.len() + new_ids.len());
+        Some(order_seen)
+    } else {
+        None
+    };
+    let mut ni = 0;
+    for &old in old_order {
+        if new_set.contains(&old) {
+            while ni < new_ids.len() && new_ids[ni] != old {
+                push_unique_order(order, &mut seen, new_ids[ni]);
+                ni += 1;
+            }
+            push_unique_order(order, &mut seen, old);
+            ni += 1;
+        } else if on_removed(old) {
+            if let Some(set) = seen.as_deref_mut() {
+                set.insert(old);
+            }
+            order.push(old);
+        }
+    }
+    for &id in &new_ids[ni.min(new_ids.len())..] {
+        push_unique_order(order, &mut seen, id);
+    }
+    if let Some(set) = seen {
+        set.clear();
+    }
+}
+
 /// Whether a row growing at a pinned end rides up from its bottom (`ride_from_end`): a fold
 /// opening from rest or again while lifted. A streaming row, or one still climbing off its
 /// stream, follows its fill from the top instead; riding it would fight the pace.
@@ -340,6 +383,34 @@ mod tests {
     use crate::growth::{FoldGlide, GrowTrack};
     use rune_motion::Spring;
 
+    fn naive_merge(old_order: &[NodeId], new_ids: &[NodeId], keep_removed: &HashSet<NodeId>) -> Vec<NodeId> {
+        let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
+        let mut order = Vec::new();
+        let mut ni = 0;
+        for &old in old_order {
+            if new_set.contains(&old) {
+                while ni < new_ids.len() && new_ids[ni] != old {
+                    if !order.contains(&new_ids[ni]) {
+                        order.push(new_ids[ni]);
+                    }
+                    ni += 1;
+                }
+                if !order.contains(&old) {
+                    order.push(old);
+                }
+                ni += 1;
+            } else if keep_removed.contains(&old) {
+                order.push(old);
+            }
+        }
+        for &id in &new_ids[ni.min(new_ids.len())..] {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        order
+    }
+
     #[test]
     fn a_streaming_or_paced_row_never_rides_the_end() {
         let fold = Some((FoldGlide { spring: Spring::new(0.18, 0.0), feather: None }, 900.0));
@@ -352,5 +423,42 @@ mod tests {
         assert!(g.lift() > 0.0 && !rides_from_end(&g), "a streaming row keeps its lift but never rides the end: {g:?}");
         g.set_kind(false, true, fold);
         assert!(g.paced() && !rides_from_end(&g), "a row still climbing off its stream never rides the end");
+    }
+
+    #[test]
+    fn merge_growth_order_matches_linear_dedupe_across_threshold() {
+        let ids = |xs: &[u64]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
+        let cases: Vec<(Vec<NodeId>, Vec<NodeId>, Vec<NodeId>)> = vec![
+            // Empty / small (<= ORDER_SET_THRESHOLD)
+            (ids(&[]), ids(&[1, 2, 1, 3]), ids(&[])),
+            (ids(&[1, 2, 3, 4]), ids(&[4, 2, 5, 1]), ids(&[3])),
+            // Boundary (old + new == 8 vs 9)
+            (ids(&[1, 2, 3, 4]), ids(&[3, 1, 5, 4]), ids(&[2])),
+            (ids(&[1, 2, 3, 4, 5]), ids(&[4, 2, 6, 1]), ids(&[3, 5])),
+            // Duplicate leaving rows, duplicate new rows, and interleaved reorders (> threshold)
+            (
+                ids(&[10, 20, 30, 30, 40, 50, 60, 70]),
+                ids(&[99, 60, 20, 20, 88, 10, 40, 77, 10]),
+                ids(&[30, 70]),
+            ),
+            // Large reversed & interleaved stack with partial removals
+            (
+                (0u64..120).map(NodeId).collect(),
+                (0u64..120).rev().filter(|x| x % 3 != 0).chain(200..240).map(NodeId).collect(),
+                (0u64..120).filter(|x| x % 6 == 0).map(NodeId).collect(),
+            ),
+        ];
+        let mut order = Vec::new();
+        let mut order_seen = HashSet::default();
+        for (old_order, new_ids, kept) in cases {
+            let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
+            let keep_set: HashSet<NodeId> = kept.iter().copied().collect();
+            let expected = naive_merge(&old_order, &new_ids, &keep_set);
+            merge_growth_order(&old_order, &new_ids, &new_set, &mut order, &mut order_seen, |id| {
+                keep_set.contains(&id)
+            });
+            assert_eq!(order, expected, "mismatch for old={} new={}", old_order.len(), new_ids.len());
+            assert!(order_seen.is_empty(), "scratch set cleared after merge");
+        }
     }
 }
