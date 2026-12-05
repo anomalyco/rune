@@ -107,11 +107,15 @@ pub(crate) struct Env {
     pub(crate) recording: RefCell<Option<Resolved>>,
 }
 
-/// Cache of nodes decoded from `Object.freeze(...)` style objects, keyed by `(obj_id, kind)`.
+/// Cache of nodes decoded from `Object.freeze(...)` style objects, keyed by `(obj_id, kind)`,
+/// alongside parsed frozen style entries for custom [`host::HostNode`]s.
 #[derive(Default)]
-pub(crate) struct Templates(FxHashMap<(u64, u8), Template>);
+pub(crate) struct Templates {
+    nodes: FxHashMap<(u64, u8), Template>,
+    pub(crate) host: host::HostTemplates,
+}
 
-const TEMPLATES_CAP: usize = 1024;
+pub(crate) const TEMPLATES_CAP: usize = 1024;
 
 pub(crate) struct Template {
     el: El,
@@ -131,8 +135,18 @@ pub(crate) enum Reuse {
 }
 
 impl Templates {
+    pub(crate) fn sync_salt(&mut self, salt: u64) {
+        self.host.sync_salt(salt);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn clear(&mut self) {
+        self.nodes.clear();
+        self.host.clear();
+    }
+
     pub(crate) fn get(&self, key: (u64, u8), env: &Env, layered: bool) -> Option<Reuse> {
-        let t = self.0.get(&key)?;
+        let t = self.nodes.get(&key)?;
         if t.checked.get() != env.render {
             let holds = t.dark == env.dark
                 && t.reduced_motion == env.reduced_motion
@@ -163,12 +177,12 @@ impl Templates {
         props: props::Props,
         colors: Vec<(Box<str>, Color)>,
     ) {
-        if self.0.len() >= TEMPLATES_CAP {
-            self.0.clear();
+        if self.nodes.len() >= TEMPLATES_CAP {
+            self.nodes.clear();
         }
         let h = ctx.pin_val(style_val);
         let pinned = PinGuard::new(h.root(), env.vm, ctx.garbage());
-        self.0.insert(
+        self.nodes.insert(
             key,
             Template {
                 el,
@@ -512,6 +526,7 @@ pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnc
     }
     let generation = GENERATION.get().wrapping_add(1) & GEN_MASK;
     GENERATION.set(generation);
+    env.templates.borrow_mut().sync_salt(env.salt);
     let slots = POOL.with_borrow_mut(Vec::pop).unwrap_or_default();
     FRAMES.with_borrow_mut(|f| {
         f.push(Frame {
