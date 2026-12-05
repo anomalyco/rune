@@ -42,6 +42,7 @@ pub(crate) struct Props {
     sides: u8,
     role: Option<&'static str>,
     center: bool,
+    radius: Option<f32>,
     corners: Option<[f32; 4]>,
     selected: bool,
     pub(crate) disabled: bool,
@@ -82,6 +83,7 @@ impl Props {
             sides: 0,
             role: None,
             center: false,
+            radius: None,
             corners: None,
             selected: false,
             disabled: false,
@@ -247,7 +249,14 @@ impl Props {
         }
         match self.clip {
             Clip::None => {}
-            Clip::Soft => _ = e.set_clip_soft(0.0),
+            Clip::Soft => match self.corners {
+                Some(c) if c.iter().any(|&v| v > 0.0) => with(e, |e| e.clip_corners(c)),
+                Some(_) => _ = e.set_clip_soft(0.0),
+                None => match self.radius {
+                    Some(r) if r > 0.0 => with(e, |e| e.clip_rounded(r)),
+                    _ => _ = e.set_clip_soft(0.0),
+                },
+            },
             Clip::Rounded(r) => with(e, |e| e.clip_rounded(r)),
         }
         match self.scroll {
@@ -455,7 +464,11 @@ impl Props {
             Atom::Press => _ = e.set_press(color(v)?),
             Atom::Border => self.border.1 = Some(color(v)?),
             Atom::BorderWidth => self.border.0 = Some(num(v)?),
-            Atom::Radius => _ = e.set_radius(num(v)?),
+            Atom::Radius => {
+                let r = num(v)?;
+                self.radius = Some(r);
+                _ = e.set_radius(r);
+            }
             Atom::Clip => {
                 self.clip = match v {
                     Value::Bool(true) => Clip::Soft,

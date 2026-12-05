@@ -949,3 +949,53 @@ fn prop_key_with_interior_nul_reports_unknown_prop_instead_of_truncating() {
         );
     }
 }
+
+#[test]
+fn clip_bool_with_radius_and_corners_clips_children_without_diagnostics() {
+    let src = r#"
+const ui = require("@rune/ui");
+module.exports = {
+    render() {
+        return ui.col({ w: 200, gap: 4 }, [
+            ui.box({ key: "rad", w: 40, h: 40, radius: 8, clip: true }, [
+                ui.box({ key: "rad_child", w: 120, h: 120 }),
+            ]),
+            ui.box({ key: "cor", w: 40, h: 40, corners: [8, 4, 0, 0], radius: 12, clip: true }, [
+                ui.box({ key: "cor_child", w: 120, h: 120 }),
+            ]),
+            ui.box({ key: "zero_cor", w: 40, h: 40, corners: [0, 0, 0, 0], radius: 8, clip: true }, [
+                ui.box({ key: "zero_cor_child", w: 120, h: 120 }),
+            ]),
+            ui.box({ key: "neg_rad", w: 40, h: 40, radius: -4, clip: true }, [
+                ui.box({ key: "neg_rad_child", w: 120, h: 120 }),
+            ]),
+            ui.col({ key: "scroll_rad", w: 40, h: 40, radius: 8, clip: true, scrollY: true }, [
+                ui.box({ key: "scroll_rad_child", w: 120, h: 120 }),
+            ]),
+        ]);
+    },
+};
+"#;
+    let (rt, logged) = render_runtime(src, (240.0, 320.0));
+    assert!(
+        logged.borrow().is_empty(),
+        "unexpected logs: {:?}",
+        logged.borrow()
+    );
+    let els = rt.elements();
+    let find = |k: &str| els.iter().find(|e| e.key.as_deref() == Some(k)).expect(k);
+    for (parent, child) in [
+        ("rad", "rad_child"),
+        ("cor", "cor_child"),
+        ("zero_cor", "zero_cor_child"),
+        ("neg_rad", "neg_rad_child"),
+        ("scroll_rad", "scroll_rad_child"),
+    ] {
+        assert!(find(parent).clips, "{parent} should clip");
+        let v = find(child).visible;
+        assert!(
+            (v[2] - 40.0).abs() < 0.5 && (v[3] - 40.0).abs() < 0.5,
+            "{child} visible bounds expected 40x40, got {v:?}"
+        );
+    }
+}
