@@ -1,0 +1,1 @@
+- **`Loader` pacing and playback (`rune-kit`)**: added `Loader::fps(f32)` (forwarding to `LoopSpec::fps`, defaulting to `Cycle::DISPLAY_RATE` / full display rate), `Loader::period(f64)` (default `0.9` s), and `Loader::paused(bool)` (freezing the rotating arc in place with zero frames or timer wakes until unpaused).

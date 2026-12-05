@@ -29,6 +29,7 @@ mod keybind;
 mod kit_metrics;
 mod kit_motion;
 mod list_keyboard;
+mod loader_rate;
 mod menu_description;
 mod menu_look;
 mod menu_open;
