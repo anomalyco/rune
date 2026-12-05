@@ -65,15 +65,24 @@ jobs:
         with:
           shared-key: linux-tests
           cache-on-failure: true
+      - name: Add swap headroom for opt-level=2 test codegen
+        run: |
+          if [ -d /mnt ] && [ "$(df -BG --output=avail /mnt | tail -1 | tr -dc 0-9)" -ge 16 ]; then
+            sudo fallocate -l 8G /mnt/swapfile
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+            sudo swapon /mnt/swapfile
+          fi
       - name: Run unit test suites (lavapipe)
-        # Run rune and rune-kit test targets in separate invocations so their large rustc/lld jobs
-        # do not peak simultaneously and trip the 16 GB ubuntu-latest runner OOM killer (exit 143).
+        # Cap jobserver parallelism (-j 2) for rune and rune-kit because [profile.test] compiles
+        # with opt-level = 2: 4 concurrent LLVM codegen workers on rune (lib test) alone can trip
+        # the 16 GB ubuntu-latest runner OOM killer (exit 143).
         run: |
           status=0
           cargo test -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text --lib --no-fail-fast || status=1
-          cargo test -p rune --lib --no-fail-fast || status=1
+          cargo test -j 2 -p rune --lib --no-fail-fast || status=1
           cargo test -p rune-mermaid --lib --no-fail-fast || status=1
-          cargo test -p rune-kit --lib --no-fail-fast || status=1
+          cargo test -j 2 -p rune-kit --lib --no-fail-fast || status=1
           exit "$status"
       - name: Run rune-cli unit and integration tests
         run: cargo test -p rune-cli --all-targets --no-fail-fast

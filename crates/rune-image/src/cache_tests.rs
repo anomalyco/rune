@@ -552,10 +552,24 @@ fn load_keyed_eviction_reload_invalidation_and_poison_recovery() {
     assert_ne!(id_v1, img_v2.id());
     assert!(!Arc::ptr_eq(img_v1.state(), img_v2.state()));
 
+    // Image::wait wakes on the condvar inside State::finish before the worker drops its temporary
+    // Image(Arc<State>) handle at the end of the statement, so allow the worker to release it.
+    let wait_evicted = |id: ImageId| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while cache.entries.lock().unwrap().get(&id).and_then(Weak::upgrade).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropped handle must release strong State promptly",
+            );
+            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+
     // Eviction & re-load: dropping all handles for key_v1 releases the cached State so a fresh
     // load_keyed under key_v1 converts and decodes the new payload.
     drop(img_v1);
-    assert!(cache.entries.lock().unwrap().get(&id_v1).and_then(Weak::upgrade).is_none());
+    wait_evicted(id_v1);
 
     let conversions = Arc::new(AtomicUsize::new(0));
     let reloaded = cache.load_keyed(key_v1, CountingBytes { bytes: png_b.clone(), conversions: conversions.clone() });
@@ -569,7 +583,7 @@ fn load_keyed_eviction_reload_invalidation_and_poison_recovery() {
     assert!(bad.wait().is_err());
     let bad_id = bad.id();
     drop(bad);
-    assert!(cache.entries.lock().unwrap().get(&bad_id).and_then(Weak::upgrade).is_none());
+    wait_evicted(bad_id);
     let fixed = cache.load_keyed_with_limits(key_v1, png_b, custom);
     assert_eq!(fixed.id(), bad_id);
     assert_eq!(fixed.wait(), Ok([24, 12]));
