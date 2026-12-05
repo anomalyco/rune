@@ -7,7 +7,32 @@ use rune::time::Instant;
 use rune::{FrameStage, FrameStageEvent, StageBoundary};
 
 pub(crate) const KNOWN_STAGES: usize = 17;
-const MAX_STACK_DEPTH: usize = 64;
+/// Total stage slots exported in `dictionaries.stages` and `ExportFrame::stages_us`
+/// (17 known stages plus `"other"` at index `17`).
+pub const EXPORT_STAGE_COUNT: usize = KNOWN_STAGES + 1;
+pub(crate) const MAX_STACK_DEPTH: usize = 64;
+
+/// Canonical stable wire names matching [`ALL_STAGES`] at indices `0..17` plus `"other"` at `17`.
+pub const STAGE_NAMES: [&str; EXPORT_STAGE_COUNT] = [
+    "redraw",
+    "display_link",
+    "acquire",
+    "runtime",
+    "view",
+    "commit",
+    "layout",
+    "text",
+    "glyph_atlas",
+    "paint",
+    "apply",
+    "upload",
+    "encode",
+    "submit",
+    "present",
+    "text_warm",
+    "system_font_fallback",
+    "other",
+];
 
 /// Canonical table of known [`FrameStage`] variants. Never exposes enum discriminants as wire IDs.
 pub(crate) const ALL_STAGES: [FrameStage; KNOWN_STAGES] = [
@@ -52,6 +77,16 @@ pub(crate) fn stage_index(stage: FrameStage) -> Option<usize> {
         FrameStage::SystemFontFallback => Some(16),
         _ => None,
     }
+}
+
+#[inline]
+pub(crate) fn stage_name_by_index(idx: usize) -> &'static str {
+    STAGE_NAMES.get(idx).copied().unwrap_or("other")
+}
+
+#[inline]
+pub(crate) fn stage_name(stage: FrameStage) -> &'static str {
+    stage_index(stage).map_or("other", stage_name_by_index)
 }
 
 /// Optional default UI presentation grouping over raw exclusive [`FrameStage`] durations.
@@ -182,6 +217,19 @@ impl StageTimes {
         &self.known
     }
 
+    pub(crate) fn total_exclusive_nanos(&self) -> u128 {
+        let mut sum = self.other.as_nanos();
+        for d in &self.known {
+            sum = sum.saturating_add(d.as_nanos());
+        }
+        sum
+    }
+
+    /// Exclusive duration across non-pacing stages (`total - pacing_calls`).
+    pub(crate) fn work_exclusive_nanos(&self) -> u128 {
+        self.total_exclusive_nanos().saturating_sub(self.pacing_calls().as_nanos())
+    }
+
     pub(crate) fn from_mean_nanos(known_ns: &[u128; KNOWN_STAGES], other_ns: u128, count: usize) -> Self {
         let denom = count as u128;
         let to_dur = |ns: u128| {
@@ -220,7 +268,9 @@ enum AttemptPhase {
         times: StageTimes,
         ui_alloc: Option<ThreadTraffic>,
     },
-    Invalid,
+    Invalid {
+        seq: u64,
+    },
 }
 
 /// Explicit per-attempt stage-unwinding state machine with an in-place reusable stack buffer
@@ -244,7 +294,9 @@ impl AttemptReducer {
 
     pub(crate) fn on_interrupted(&mut self) {
         self.phase = match self.phase {
-            AttemptPhase::Collecting { .. } | AttemptPhase::Closed { .. } => AttemptPhase::Invalid,
+            AttemptPhase::Collecting { seq, .. } | AttemptPhase::Closed { seq, .. } => {
+                AttemptPhase::Invalid { seq }
+            }
             other => other,
         };
     }
@@ -284,21 +336,21 @@ impl AttemptReducer {
             return;
         };
         if *cur_seq != seq {
-            self.phase = AttemptPhase::Invalid;
+            self.phase = AttemptPhase::Invalid { seq: *cur_seq };
             return;
         }
 
         match boundary {
             StageBoundary::Begin => {
                 if *depth >= MAX_STACK_DEPTH {
-                    self.phase = AttemptPhase::Invalid;
+                    self.phase = AttemptPhase::Invalid { seq: *cur_seq };
                     return;
                 }
                 if *depth > 0
                     && let Some(parent) = self.stack[*depth - 1]
                     && at < parent.start
                 {
-                    self.phase = AttemptPhase::Invalid;
+                    self.phase = AttemptPhase::Invalid { seq: *cur_seq };
                     return;
                 }
                 self.stack[*depth] = Some(StackFrame {
@@ -310,21 +362,21 @@ impl AttemptReducer {
             }
             StageBoundary::End => {
                 if *depth == 0 {
-                    self.phase = AttemptPhase::Invalid;
+                    self.phase = AttemptPhase::Invalid { seq: *cur_seq };
                     return;
                 }
                 let Some(top) = self.stack[*depth - 1].take() else {
-                    self.phase = AttemptPhase::Invalid;
+                    self.phase = AttemptPhase::Invalid { seq: *cur_seq };
                     return;
                 };
                 *depth -= 1;
                 if top.stage != stage || at < top.start {
-                    self.phase = AttemptPhase::Invalid;
+                    self.phase = AttemptPhase::Invalid { seq: *cur_seq };
                     return;
                 }
                 let total = at.saturating_duration_since(top.start);
                 if top.child_elapsed > total {
-                    self.phase = AttemptPhase::Invalid;
+                    self.phase = AttemptPhase::Invalid { seq: *cur_seq };
                     return;
                 }
                 let exclusive = total.saturating_sub(top.child_elapsed);
@@ -356,12 +408,22 @@ impl AttemptReducer {
         &mut self,
         seq: u64,
     ) -> (Option<StageTimes>, Option<ThreadTraffic>) {
-        let prev = std::mem::take(&mut self.phase);
-        match prev {
+        match self.phase {
             AttemptPhase::Closed { seq: s, times, ui_alloc } if s == seq => {
+                self.phase = AttemptPhase::Idle;
                 (Some(times), ui_alloc)
             }
-            _ => (None, None),
+            AttemptPhase::Collecting { seq: s, .. } if s == seq => {
+                self.phase = AttemptPhase::Idle;
+                (None, None)
+            }
+            // Mismatched seq: keep the active/closed attempt intact for its own Encoded report.
+            AttemptPhase::Closed { .. } | AttemptPhase::Collecting { .. } => (None, None),
+            AttemptPhase::Invalid { seq: s } if s == seq => {
+                self.phase = AttemptPhase::Idle;
+                (None, None)
+            }
+            AttemptPhase::Invalid { .. } | AttemptPhase::Idle => (None, None),
         }
     }
 }

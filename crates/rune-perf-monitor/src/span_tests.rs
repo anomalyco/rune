@@ -1,0 +1,380 @@
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
+
+use rune::time::Instant;
+use rune::{FrameObservation, FrameOutcome, FrameStage, StageBoundary};
+
+use super::*;
+
+fn t(base: Instant, us: u64) -> Instant { base + Duration::from_micros(us) }
+fn tn(base: Instant, ns: u64) -> Instant { base + Duration::from_nanos(ns) }
+fn assert_send_sync<T: Send + Sync>() {}
+fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+
+#[test]
+fn thread_safety_frame_size_and_table_validation() {
+    assert_send_sync::<WindowMonitor>();
+    assert_send_sync::<HostSpanHandle>();
+    assert_send_sync_static::<CaptureExport>();
+    assert!(
+        std::mem::size_of::<ExportFrame>() <= 240,
+        "ExportFrame grew to {} bytes",
+        std::mem::size_of::<ExportFrame>()
+    );
+    assert_eq!(STAGE_NAMES.len(), EXPORT_STAGE_COUNT);
+    assert_eq!(STAGE_NAMES[17], "other");
+
+    assert!(HostSpanId::new(0).is_some());
+    assert!(HostSpanId::new((MAX_HOST_SPANS - 1) as u8).is_some());
+    assert!(HostSpanId::new(MAX_HOST_SPANS as u8).is_none());
+    assert_eq!(HostSpanTable::new(&[]), Err(HostSpanError::EmptyTable));
+    assert_eq!(HostSpanTable::new(&["ok", ""]), Err(HostSpanError::EmptyName { index: 1 }));
+    assert_eq!(
+        HostSpanTable::new(&["a", "b", "a"]),
+        Err(HostSpanError::DuplicateName { first: 0, duplicate: 2 })
+    );
+    static TOO_MANY: [&str; 17] = [
+        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13",
+        "s14", "s15", "s16",
+    ];
+    assert_eq!(
+        HostSpanTable::new(&TOO_MANY),
+        Err(HostSpanError::TooManySpans { count: 17, max: MAX_HOST_SPANS })
+    );
+    let table = HostSpanTable::new(&["servers.runtime", "run_per_server"]).unwrap();
+    assert_eq!(table.names(), &["servers.runtime", "run_per_server"]);
+}
+
+#[test]
+fn exclusive_parent_child_and_reentrant_host_span_subtraction() {
+    let table = HostSpanTable::new(&["servers.runtime", "run_per_server", "plugins.poll"]).unwrap();
+    let (s_srv, s_per, s_plug) = (
+        HostSpanId::new(0).unwrap(),
+        HostSpanId::new(1).unwrap(),
+        HostSpanId::new(2).unwrap(),
+    );
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap().with_host_span_table(table);
+    mon.set_visible(true);
+    let spans = mon.host_spans();
+    assert!(!spans.is_accum_allocated(), "scratch accumulator must be lazily allocated");
+    let base = rune::time::now();
+
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Runtime, StageBoundary::Begin, Some(1));
+
+    let res = spans.record_host_span_at(s_srv, t(base, 150), t(base, 950), || {
+        spans.record_host_span_at(s_per, t(base, 250), t(base, 450), || {
+            spans.record_host_span_at(s_srv, t(base, 300), t(base, 380), || {})
+        });
+        spans.record_host_span_at(s_plug, t(base, 600), t(base, 750), || 42)
+    });
+    assert_eq!(res, 42);
+    assert!(spans.is_accum_allocated());
+
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Runtime, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_100), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(t(base, 1_100), 1, FrameOutcome::Drawn, Some(0.9), Some(0.2), None, None);
+
+    let HostAttribution::Available(sum) = mon.last_host_attribution().unwrap() else {
+        panic!("expected Available host attribution");
+    };
+    let entries = sum.entries();
+    assert_eq!(entries.len(), 3);
+    assert_eq!((entries[0].span_id, entries[0].us), (0, 530));
+    assert_eq!((entries[1].span_id, entries[1].us), (2, 150));
+    assert_eq!((entries[2].span_id, entries[2].us), (1, 120));
+    assert_eq!(sum.runtime_attributed_us(), 800);
+    assert_eq!(sum.runtime_attributed_ns, 800_000);
+    assert_eq!(sum.omitted_us, 0);
+
+    // release_export_ring frees idle scratch accumulator.
+    mon.release_export_ring();
+    assert!(!spans.is_accum_allocated());
+
+    // set_host_span_table(empty) also frees scratch.
+    mon.observe_stage_parts(t(base, 2_000), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    spans.record_host_span_at(s_srv, t(base, 2_010), t(base, 2_050), || {});
+    mon.observe_stage_parts(t(base, 2_100), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(t(base, 2_100), 2, FrameOutcome::Drawn, Some(0.1), Some(0.0), None, None);
+    assert!(spans.is_accum_allocated());
+    mon.set_host_span_table(HostSpanTable::empty());
+    assert!(!spans.is_accum_allocated());
+}
+
+#[test]
+fn nested_rune_stage_suspends_and_resumes_runtime_host_span_with_reentrant_observe() {
+    let table = HostSpanTable::new(&["runtime.dispatch", "view.timeline"]).unwrap();
+    let (s_rt, s_view) = (HostSpanId::new(0).unwrap(), HostSpanId::new(1).unwrap());
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap().with_host_span_table(table);
+    mon.set_visible(true);
+    let spans = mon.host_spans();
+    let base = rune::time::now();
+
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(7));
+    mon.observe_stage_parts(t(base, 0), FrameStage::Runtime, StageBoundary::Begin, Some(7));
+
+    spans.record_host_span_at(s_rt, t(base, 100), t(base, 900), || {
+        mon.observe_stage_parts(t(base, 200), FrameStage::View, StageBoundary::Begin, Some(7));
+        spans.record_host_span_at(s_view, t(base, 250), t(base, 400), || {});
+        mon.observe_stage_parts(t(base, 500), FrameStage::View, StageBoundary::End, Some(7));
+
+        mon.observe_stage_parts(t(base, 500), FrameStage::Layout, StageBoundary::Begin, Some(7));
+        mon.observe_stage_parts(t(base, 550), FrameStage::Text, StageBoundary::Begin, Some(7));
+        mon.observe_stage_parts(t(base, 650), FrameStage::Text, StageBoundary::End, Some(7));
+        mon.observe_stage_parts(t(base, 700), FrameStage::Layout, StageBoundary::End, Some(7));
+    });
+
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Runtime, StageBoundary::End, Some(7));
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(7));
+    mon.observe_encoded_parts(t(base, 1_000), 7, FrameOutcome::Drawn, Some(1.0), Some(0.0), None, None);
+
+    let st = mon.snapshot(t(base, 1_000)).frames().next().unwrap().stages.unwrap();
+    assert_eq!(st.get(FrameStage::Runtime), Duration::from_micros(500));
+    assert_eq!(st.get(FrameStage::View), Duration::from_micros(300));
+    assert_eq!(st.get(FrameStage::Layout), Duration::from_micros(100));
+    assert_eq!(st.get(FrameStage::Text), Duration::from_micros(100));
+
+    let HostAttribution::Available(sum) = mon.last_host_attribution().unwrap() else {
+        panic!("expected Available");
+    };
+    assert_eq!(sum.runtime_attributed_us(), 300);
+    assert_eq!(sum.stage_attributed_us[4], 150);
+    assert_eq!(sum.stage_attributed_us[6], 0);
+    assert_eq!(sum.stage_attributed_us[7], 0);
+    assert_eq!(sum.entries().len(), 2);
+    assert_eq!((sum.entries()[0].stage_idx, sum.entries()[0].span_id, sum.entries()[0].us), (3, 0, 300));
+    assert_eq!((sum.entries()[1].stage_idx, sum.entries()[1].span_id, sum.entries()[1].us), (4, 1, 150));
+    assert_eq!(500 - sum.runtime_attributed_us(), 200);
+}
+
+#[test]
+fn poll_followups_raw_ns_top_system_empty_name_and_top_8_omitted_us() {
+    static NAMES: [&str; 10] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"];
+    let table = HostSpanTable::new(&NAMES).unwrap();
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap().with_host_span_table(table);
+    mon.set_visible(true);
+    let spans = mon.host_spans();
+    let base = rune::time::now();
+
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(0));
+    mon.observe_stage_parts(t(base, 0), FrameStage::Runtime, StageBoundary::Begin, Some(0));
+
+    let mut cur = 0u64;
+    for dur in [100u64, 250] {
+        spans.note_poll_pass();
+        spans.record_host_span_at(HostSpanId::new(0).unwrap(), t(base, cur), t(base, cur + dur), || {});
+        cur += dur;
+    }
+    for i in 1..10u8 {
+        let dur = u64::from(i) * 20;
+        spans.record_host_span_at(HostSpanId::new(i).unwrap(), t(base, cur), t(base, cur + dur), || {});
+        cur += dur;
+    }
+    // Empty name ignored even if huge; raw-ns comparison distinguishes sub-µs durations.
+    spans.record_system_sample("", Duration::from_millis(99));
+    spans.record_system_sample("sys_1100ns", Duration::from_nanos(1_100));
+    spans.record_system_sample("sys_1400ns", Duration::from_nanos(1_400));
+    spans.record_system_sample("sys_1400ns_tie", Duration::from_nanos(1_400));
+
+    mon.observe_stage_parts(t(base, cur), FrameStage::Runtime, StageBoundary::End, Some(0));
+    mon.observe_stage_parts(t(base, cur), FrameStage::Redraw, StageBoundary::End, Some(0));
+    mon.observe_encoded_parts(t(base, cur), 0, FrameOutcome::Drawn, Some(1.0), Some(0.2), None, None);
+
+    let HostAttribution::Available(sum) = mon.last_host_attribution().unwrap() else {
+        panic!("expected Available");
+    };
+    assert_eq!(sum.poll_count, 2);
+    assert_eq!(sum.top_system, Some("sys_1400ns"));
+    assert_eq!(sum.top_system_us, 1);
+    assert_eq!(sum.entries().len(), EXPORT_TOP_SPANS);
+    assert_eq!((sum.entries()[0].span_id, sum.entries()[0].us), (0, 350));
+    assert_eq!((sum.entries()[7].span_id, sum.entries()[7].us), (3, 60));
+    assert_eq!(sum.omitted_us, 60);
+    assert_eq!(sum.runtime_attributed_us(), 1_250);
+}
+
+#[test]
+fn invalid_host_spans_token_guards_backward_timestamps_and_non_consuming_mismatch() {
+    let table = HostSpanTable::new(&["a", "b"]).unwrap();
+    let (s_a, s_b, s_unknown) = (
+        HostSpanId::new(0).unwrap(),
+        HostSpanId::new(1).unwrap(),
+        HostSpanId::new(5).unwrap(),
+    );
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap().with_host_span_table(table);
+    mon.set_visible(true);
+    let spans = mon.host_spans();
+    let base = rune::time::now();
+
+    // 1. Unknown HostSpanId invalidates ONLY host attribution; stages and work stay valid.
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Runtime, StageBoundary::Begin, Some(1));
+    spans.record_host_span_at(s_unknown, t(base, 150), t(base, 250), || {});
+    mon.observe_stage_parts(t(base, 400), FrameStage::Runtime, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 500), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(t(base, 500), 1, FrameOutcome::Drawn, Some(0.5), Some(0.1), None, None);
+    assert_eq!(mon.last_host_attribution(), Some(HostAttribution::Unavailable(HostSpanInvalidReason::UnknownSpan)));
+    let f1 = mon.snapshot(t(base, 500)).frames().last().unwrap();
+    assert_eq!(f1.work, Some(Duration::from_micros(600)));
+    assert_eq!(f1.stages.unwrap().get(FrameStage::Runtime), Duration::from_micros(300));
+
+    // 2. Stack depth overflow (> MAX_SPAN_DEPTH).
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    for d in 0..=MAX_SPAN_DEPTH {
+        let _ = spans.enter_span_at(s_a, t(base, 1_000 + d as u64 * 10));
+    }
+    mon.observe_stage_parts(t(base, 1_500), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(t(base, 1_500), 2, FrameOutcome::Drawn, Some(0.4), Some(0.1), None, None);
+    assert_eq!(mon.last_host_attribution(), Some(HostAttribution::Unavailable(HostSpanInvalidReason::SpanDepthOverflow)));
+    assert!(mon.snapshot(t(base, 1_500)).frames().last().unwrap().stages.is_some());
+
+    // 3. Out-of-order manual exit & token replay at same depth.
+    mon.observe_stage_parts(t(base, 2_000), FrameStage::Redraw, StageBoundary::Begin, Some(3));
+    let tok1 = spans.enter_span_at(s_a, t(base, 2_050)).unwrap();
+    let replay = tok1.duplicate_for_test();
+    spans.exit_span_at(tok1, t(base, 2_100));
+    let _tok2 = spans.enter_span_at(s_b, t(base, 2_150)).unwrap(); // same depth 0, new entry_id!
+    spans.exit_span_at(replay, t(base, 2_200)); // must NOT pop _tok2; invalidates as UnbalancedSpan
+    mon.observe_stage_parts(t(base, 2_300), FrameStage::Redraw, StageBoundary::End, Some(3));
+    mon.observe_encoded_parts(t(base, 2_300), 3, FrameOutcome::Drawn, Some(0.3), Some(0.1), None, None);
+    assert_eq!(mon.last_host_attribution(), Some(HostAttribution::Unavailable(HostSpanInvalidReason::UnbalancedSpan)));
+
+    // 4. Cross-window token cannot pop another window's active span.
+    let mut other_mon = WindowMonitor::new(MonitorConfig::default()).unwrap().with_host_span_table(table);
+    other_mon.set_visible(true);
+    let other_spans = other_mon.host_spans();
+    other_mon.observe_stage_parts(t(base, 3_000), FrameStage::Redraw, StageBoundary::Begin, Some(4));
+    let foreign_tok = other_spans.enter_span_at(s_a, t(base, 3_010)).unwrap();
+
+    mon.observe_stage_parts(t(base, 3_000), FrameStage::Redraw, StageBoundary::Begin, Some(4));
+    let own_tok = spans.enter_span_at(s_a, t(base, 3_020)).unwrap();
+    spans.exit_span_at(foreign_tok, t(base, 3_050)); // ignored (wrong monitor_id)
+    spans.exit_span_at(own_tok, t(base, 3_120));
+    mon.observe_stage_parts(t(base, 3_200), FrameStage::Redraw, StageBoundary::End, Some(4));
+    mon.observe_encoded_parts(t(base, 3_200), 4, FrameOutcome::Drawn, Some(0.2), Some(0.0), None, None);
+    let HostAttribution::Available(sum) = mon.last_host_attribution().unwrap() else {
+        panic!("foreign token must not disrupt this window's span");
+    };
+    assert_eq!(sum.entries()[0].us, 100);
+
+    // 5. Stage-crossing exit rejected (UnbalancedSpan).
+    mon.observe_stage_parts(t(base, 4_000), FrameStage::Redraw, StageBoundary::Begin, Some(5));
+    mon.observe_stage_parts(t(base, 4_010), FrameStage::Runtime, StageBoundary::Begin, Some(5));
+    let cross_tok = spans.enter_span_at(s_a, t(base, 4_020)).unwrap();
+    mon.observe_stage_parts(t(base, 4_050), FrameStage::View, StageBoundary::Begin, Some(5));
+    spans.exit_span_at(cross_tok, t(base, 4_080)); // opened in Runtime, exited inside View!
+    mon.observe_stage_parts(t(base, 4_100), FrameStage::View, StageBoundary::End, Some(5));
+    mon.observe_stage_parts(t(base, 4_150), FrameStage::Runtime, StageBoundary::End, Some(5));
+    mon.observe_stage_parts(t(base, 4_200), FrameStage::Redraw, StageBoundary::End, Some(5));
+    mon.observe_encoded_parts(t(base, 4_200), 5, FrameOutcome::Drawn, Some(0.2), Some(0.0), None, None);
+    assert_eq!(mon.last_host_attribution(), Some(HostAttribution::Unavailable(HostSpanInvalidReason::UnbalancedSpan)));
+
+    // 6. Backward timestamps on SpanEnter and SpanExit -> NonMonotonicTimestamp (equal stays valid).
+    mon.observe_stage_parts(t(base, 5_000), FrameStage::Redraw, StageBoundary::Begin, Some(6));
+    let eq_tok = spans.enter_span_at(s_a, t(base, 5_000)).unwrap();
+    spans.exit_span_at(eq_tok, t(base, 5_000)); // equal timestamp valid
+    let _ = spans.enter_span_at(s_a, t(base, 4_999)); // backwards enter!
+    mon.observe_stage_parts(t(base, 5_100), FrameStage::Redraw, StageBoundary::End, Some(6));
+    mon.observe_encoded_parts(t(base, 5_100), 6, FrameOutcome::Drawn, Some(0.1), Some(0.0), None, None);
+    assert_eq!(mon.last_host_attribution(), Some(HostAttribution::Unavailable(HostSpanInvalidReason::NonMonotonicTimestamp)));
+
+    mon.observe_stage_parts(t(base, 5_200), FrameStage::Redraw, StageBoundary::Begin, Some(7));
+    let bw_tok = spans.enter_span_at(s_a, t(base, 5_250)).unwrap();
+    spans.exit_span_at(bw_tok, t(base, 5_240)); // backwards exit!
+    mon.observe_stage_parts(t(base, 5_300), FrameStage::Redraw, StageBoundary::End, Some(7));
+    mon.observe_encoded_parts(t(base, 5_300), 7, FrameOutcome::Drawn, Some(0.1), Some(0.0), None, None);
+    assert_eq!(mon.last_host_attribution(), Some(HostAttribution::Unavailable(HostSpanInvalidReason::NonMonotonicTimestamp)));
+
+    // 7. Interrupted.
+    mon.observe_stage_parts(t(base, 6_000), FrameStage::Redraw, StageBoundary::Begin, Some(8));
+    mon.observe(FrameObservation::Interrupted);
+    mon.observe_stage_parts(t(base, 6_100), FrameStage::Redraw, StageBoundary::End, Some(8));
+    mon.observe_encoded_parts(t(base, 6_100), 8, FrameOutcome::Drawn, Some(0.1), Some(0.0), None, None);
+    assert_eq!(mon.last_host_attribution(), Some(HostAttribution::Unavailable(HostSpanInvalidReason::Interrupted)));
+
+    // 8. Mismatched Encoded does NOT consume rightful attempt's stages or host spans!
+    mon.observe_stage_parts(t(base, 7_000), FrameStage::Redraw, StageBoundary::Begin, Some(9));
+    spans.record_host_span_at(s_a, t(base, 7_020), t(base, 7_120), || {});
+    mon.observe_stage_parts(t(base, 7_200), FrameStage::Redraw, StageBoundary::End, Some(9));
+    mon.observe_encoded_parts(t(base, 7_200), 999, FrameOutcome::Drawn, Some(0.2), Some(0.0), None, None);
+    assert_eq!(mon.last_host_attribution(), Some(HostAttribution::Unavailable(HostSpanInvalidReason::SequenceMismatch)));
+    assert!(mon.snapshot(t(base, 7_200)).frames().last().unwrap().stages.is_none());
+    // Now rightful Encoded(9) arrives and retrieves BOTH stages and host spans!
+    mon.observe_encoded_parts(t(base, 7_200), 9, FrameOutcome::Drawn, Some(0.2), Some(0.0), None, None);
+    assert!(mon.snapshot(t(base, 7_200)).frames().last().unwrap().stages.is_some());
+    let HostAttribution::Available(sum) = mon.last_host_attribution().unwrap() else {
+        panic!("rightful Encoded(9) must still retrieve host spans after mismatched Encoded(999)");
+    };
+    assert_eq!(sum.entries()[0].us, 100);
+
+    // 9. Repeated seq (e.g. web Unchanged closed without Encoded) resets cleanly, and panic unwind pops.
+    mon.observe_stage_parts(t(base, 8_000), FrameStage::Redraw, StageBoundary::Begin, Some(10));
+    spans.record_host_span_at(s_a, t(base, 8_050), t(base, 8_450), || {});
+    mon.observe_stage_parts(t(base, 8_500), FrameStage::Redraw, StageBoundary::End, Some(10));
+    mon.observe_stage_parts(t(base, 9_000), FrameStage::Redraw, StageBoundary::Begin, Some(10));
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        spans.record_host_span_at(s_b, t(base, 9_100), t(base, 9_250), || panic!("unwind"));
+    }));
+    assert!(panicked.is_err());
+    mon.observe_stage_parts(t(base, 9_300), FrameStage::Redraw, StageBoundary::End, Some(10));
+    mon.observe_encoded_parts(t(base, 9_300), 10, FrameOutcome::Drawn, Some(0.3), Some(0.0), None, None);
+    let HostAttribution::Available(sum) = mon.last_host_attribution().unwrap() else {
+        panic!("repeated seq + panic unwind should recover cleanly");
+    };
+    assert_eq!((sum.entries()[0].span_id, sum.entries()[0].us), (1, 150));
+
+    // 10. Exact nanosecond runtime residual: 1400 ns runtime - 600 ns attributed = 800 ns -> 1 us.
+    mon.set_export_recording(true);
+    let b2 = t(base, 10_000);
+    mon.observe_stage_parts(tn(b2, 0), FrameStage::Redraw, StageBoundary::Begin, Some(11));
+    mon.observe_stage_parts(tn(b2, 0), FrameStage::Runtime, StageBoundary::Begin, Some(11));
+    spans.record_host_span_at(s_a, tn(b2, 100), tn(b2, 700), || {});
+    mon.observe_stage_parts(tn(b2, 1_400), FrameStage::Runtime, StageBoundary::End, Some(11));
+    mon.observe_stage_parts(tn(b2, 1_400), FrameStage::Redraw, StageBoundary::End, Some(11));
+    mon.observe_encoded_parts(tn(b2, 1_400), 11, FrameOutcome::Drawn, Some(6.0), Some(0.0), None, None);
+    let raw = mon.capture_export_at(tn(b2, 1_400), ExportMeta::default(), None, "off").to_json_string();
+    assert!(raw.contains("\"uninstrumentedRuntimeMs\": 0.001"), "raw={raw}");
+    assert!(raw.contains(",0,1,null,null]"), "expected rtUninstrUs=1 in frame row: {raw}");
+}
+
+#[test]
+fn gate_disabled_and_monitor_drop_detach_perform_zero_clock_reads() {
+    let table = HostSpanTable::new(&["work"]).unwrap();
+    let id = HostSpanId::new(0).unwrap();
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap().with_host_span_table(table);
+    let spans = mon.host_spans();
+    let base = rune::time::now();
+    let clock_calls = Cell::new(0usize);
+    let ran = Cell::new(0usize);
+    let clock = || {
+        clock_calls.set(clock_calls.get() + 1);
+        t(base, clock_calls.get() as u64 * 100)
+    };
+
+    let v = spans.record_host_span_with_clock(id, clock, || { ran.set(ran.get() + 1); 123 });
+    assert_eq!((v, ran.get(), clock_calls.get()), (123, 1, 0));
+
+    mon.set_visible(true);
+    let _ = spans.record_host_span_with_clock(id, clock, || 456);
+    assert_eq!(clock_calls.get(), 0);
+
+    // Gate turned OFF mid-closure: drop reads ZERO times.
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    spans.record_host_span_with_clock(id, clock, || {
+        assert_eq!(clock_calls.get(), 1);
+        mon.set_visible(false);
+    });
+    assert_eq!(clock_calls.get(), 1);
+
+    // Drop monitor while Collecting with gate still enabled -> detached, ZERO clock reads!
+    mon.set_visible(true);
+    mon.observe_stage_parts(t(base, 500), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    drop(mon);
+    let after = spans.record_host_span_with_clock(id, clock, || 789);
+    assert_eq!(after, 789);
+    assert_eq!(clock_calls.get(), 1, "detached handle must not read clock after monitor drop");
+}

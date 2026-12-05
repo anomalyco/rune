@@ -8,6 +8,9 @@ use rune_perf::live::RssTrend;
 
 const HISTORY_CAPACITY: usize = 24;
 
+/// Capacity of the lazily allocated process memory export ring (~4 min at 1 Hz).
+pub const EXPORT_MEMORY_CAPACITY: usize = 240;
+
 /// One point-in-time process memory reading stamped at acquisition time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemorySample {
@@ -304,8 +307,55 @@ impl Drop for SamplingLease {
     }
 }
 
-/// Bounded per-process memory history shared across windows, with OLS resident memory trend and
-/// signed rest-reclaim delta tracking.
+#[derive(Clone, Debug)]
+struct ExportMemoryRing {
+    samples: Vec<MemorySample>,
+    head: usize,
+    len: usize,
+}
+
+impl ExportMemoryRing {
+    fn try_new() -> Option<Self> {
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(EXPORT_MEMORY_CAPACITY).ok()?;
+        Some(Self { samples, head: 0, len: 0 })
+    }
+
+    fn push(&mut self, sample: MemorySample) {
+        if self.len > 0 {
+            let back_idx = (self.head + self.len - 1) % self.samples.len();
+            let last = self.samples[back_idx];
+            if sample.at < last.at {
+                return;
+            }
+            if sample.at == last.at {
+                self.samples[back_idx] = sample;
+                return;
+            }
+        }
+        if self.samples.len() < EXPORT_MEMORY_CAPACITY {
+            self.samples.push(sample);
+            self.len = self.samples.len();
+        } else {
+            self.samples[self.head] = sample;
+            self.head = (self.head + 1) % EXPORT_MEMORY_CAPACITY;
+            self.len = EXPORT_MEMORY_CAPACITY;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum ExportMemoryState {
+    #[default]
+    Inactive,
+    Active(Box<ExportMemoryRing>),
+}
+
+/// Bounded per-process memory history shared across windows, with OLS resident memory trend,
+/// signed rest-reclaim delta tracking, and an opt-in lazily allocated 240-sample export ring.
+///
+/// The export ring starts [`ExportMemoryState::Inactive`] (zero heap bytes) until enabled via
+/// [`Self::set_export_recording`].
 #[derive(Clone, Debug)]
 pub struct ProcessHistory {
     samples: [Option<MemorySample>; HISTORY_CAPACITY],
@@ -314,6 +364,7 @@ pub struct ProcessHistory {
     origin: Option<Instant>,
     trend: RssTrend,
     last_rest: Option<RestReclaim>,
+    export: ExportMemoryState,
 }
 
 impl Default for ProcessHistory {
@@ -325,11 +376,27 @@ impl Default for ProcessHistory {
             origin: None,
             trend: RssTrend::new(Duration::from_secs(30), Duration::from_secs(2)),
             last_rest: None,
+            export: ExportMemoryState::Inactive,
         }
     }
 }
 
 impl ProcessHistory {
+    /// Enables (`active == true`) or disables (`active == false`) the lazily allocated 240-sample
+    /// export memory ring. Disabling frees its heap storage immediately; enabling uses fallible
+    /// `try_reserve_exact`. Subsequent [`Self::push`] calls never allocate while inactive.
+    pub fn set_export_recording(&mut self, active: bool) {
+        if active {
+            if matches!(self.export, ExportMemoryState::Inactive)
+                && let Some(ring) = ExportMemoryRing::try_new()
+            {
+                self.export = ExportMemoryState::Active(Box::new(ring));
+            }
+        } else {
+            self.export = ExportMemoryState::Inactive;
+        }
+    }
+
     pub fn push(&mut self, sample: MemorySample) {
         if self.len > 0 {
             let back_idx = (self.head + self.len - 1) % HISTORY_CAPACITY;
@@ -339,6 +406,9 @@ impl ProcessHistory {
                 }
                 if sample.at == last.at {
                     self.samples[back_idx] = Some(sample);
+                    if let ExportMemoryState::Active(exp) = &mut self.export {
+                        exp.push(sample);
+                    }
                     if let (Some(origin), Some(rss)) = (self.origin, sample.usage.resident) {
                         self.trend.push(sample.at.saturating_duration_since(origin), rss);
                     }
@@ -355,6 +425,9 @@ impl ProcessHistory {
             self.samples[idx] = Some(sample);
             self.len += 1;
         }
+        if let ExportMemoryState::Active(exp) = &mut self.export {
+            exp.push(sample);
+        }
         if let Some(rss) = sample.usage.resident {
             self.trend.push(sample.at.saturating_duration_since(origin), rss);
         }
@@ -362,6 +435,35 @@ impl ProcessHistory {
 
     pub fn samples(&self) -> impl Iterator<Item = &MemorySample> + '_ {
         HistoryIter { history: self, offset: 0 }
+    }
+
+    /// Chronological iterator over the opt-in 240-sample export history ring (empty when inactive).
+    pub fn export_samples(&self) -> impl Iterator<Item = &MemorySample> + '_ {
+        let ring = match &self.export {
+            ExportMemoryState::Active(r) => Some(r.as_ref()),
+            ExportMemoryState::Inactive => None,
+        };
+        ExportHistoryIter { ring, offset: 0 }
+    }
+
+    /// Number of deduplicated samples currently retained in the export history ring.
+    pub fn export_sample_count(&self) -> usize {
+        match &self.export {
+            ExportMemoryState::Active(r) => r.len,
+            ExportMemoryState::Inactive => 0,
+        }
+    }
+
+    /// Whether the opt-in export memory history ring currently holds allocated heap memory.
+    pub fn is_export_history_allocated(&self) -> bool {
+        matches!(self.export, ExportMemoryState::Active(_))
+    }
+
+    /// Transitions the export memory ring to inactive and frees its heap storage while leaving the
+    /// 24-sample live sparkline intact. Subsequent [`Self::push`] calls will not re-allocate until
+    /// [`Self::set_export_recording(true)`] is called again.
+    pub fn release_export_history(&mut self) {
+        self.export = ExportMemoryState::Inactive;
     }
 
     pub fn rss_bytes_per_second(&self) -> Option<f64> {
@@ -381,12 +483,39 @@ impl ProcessHistory {
         self.last_rest.map(|r| r.delta_bytes)
     }
 
+    /// Clears retained samples, trend, and rest-reclaim state across both the live sparkline and
+    /// export ring, preserving whether export recording is currently active (matching
+    /// [`crate::WindowMonitor::control`] with [`crate::Control::Clear`]).
     pub fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
         self.origin = None;
         self.trend.clear();
         self.last_rest = None;
+        if let ExportMemoryState::Active(exp) = &mut self.export {
+            exp.samples.clear();
+            exp.head = 0;
+            exp.len = 0;
+        }
+    }
+}
+
+struct ExportHistoryIter<'a> {
+    ring: Option<&'a ExportMemoryRing>,
+    offset: usize,
+}
+
+impl<'a> Iterator for ExportHistoryIter<'a> {
+    type Item = &'a MemorySample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let ring = self.ring?;
+        if self.offset >= ring.len {
+            return None;
+        }
+        let idx = (ring.head + self.offset) % ring.samples.len();
+        self.offset += 1;
+        Some(&ring.samples[idx])
     }
 }
 

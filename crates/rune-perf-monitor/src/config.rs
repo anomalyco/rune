@@ -6,6 +6,13 @@ use std::time::Duration;
 /// Maximum allowed [`MonitorConfig::minimum_samples`], matching [`rune_perf::live::LATENCY_WINDOW`].
 pub const MAX_MINIMUM_SAMPLES: u16 = 1_000;
 
+/// Default rolling export ring capacity (~16.7 s at 120 Hz / ~33.3 s at 60 Hz).
+pub const DEFAULT_EXPORT_CAPACITY: usize = 2_000;
+
+/// Default exclusive stage-time threshold (µs) below which non-drawn attempts are omitted from the
+/// rolling export ring and counted in `omittedQuietAttempts`.
+pub const DEFAULT_QUIET_ATTEMPT_THRESHOLD_US: u32 = 500;
+
 /// Configuration for one [`crate::WindowMonitor`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorConfig {
@@ -20,6 +27,12 @@ pub struct MonitorConfig {
     pub quiet_drawn_hz: f64,
     /// How long a held peak frame remains visible before expiring on read.
     pub peak_hold: Duration,
+    /// Maximum frames retained in the lazily allocated rolling export ring (`0` disables export
+    /// ring allocation).
+    pub export_capacity: usize,
+    /// Exclusive measured duration threshold (µs) below which `Unchanged`/`Skipped` attempts are
+    /// omitted from the export ring and counted in `omittedQuietAttempts`.
+    pub quiet_attempt_threshold_us: u32,
 }
 
 impl Default for MonitorConfig {
@@ -30,6 +43,8 @@ impl Default for MonitorConfig {
             unchanged_hz_threshold: 10.0,
             quiet_drawn_hz: 1.0,
             peak_hold: Duration::from_millis(1_500),
+            export_capacity: DEFAULT_EXPORT_CAPACITY,
+            quiet_attempt_threshold_us: DEFAULT_QUIET_ATTEMPT_THRESHOLD_US,
         }
     }
 }
