@@ -36,6 +36,11 @@ impl<S: 'static> HeadlessSharedState<S> {
             Self::Secondary { mutated } => *mutated = true,
         }
     }
+
+    #[inline]
+    pub(super) fn is_secondary(&self) -> bool {
+        matches!(self, Self::Secondary { .. })
+    }
 }
 
 /// Secondary shared windows owned by a headless primary [`Runtime<S>`].
@@ -521,6 +526,24 @@ impl<S: 'static> Runtime<S> {
         }
         let (closed, _) = self.close_secondary_by_index(idx);
         closed
+    }
+
+    /// Closes every currently open secondary shared window (bypassing their `on_close_request`
+    /// hooks and running each open window's `on_close`), as during an accepted application quit.
+    pub(super) fn close_all_secondary_windows(&mut self) {
+        let mut i = 0;
+        loop {
+            let hidden = self.headless_host().and_then(|h| h.windows.get(i).map(|w| w.hidden));
+            let Some(hidden) = hidden else { break };
+            if hidden {
+                i += 1;
+                continue;
+            }
+            let (_, removed) = self.close_secondary_by_index(i);
+            if !removed {
+                i += 1;
+            }
+        }
     }
 
     /// Closes an open secondary window: runs `on_close`, hides it, rescues any queued opens or

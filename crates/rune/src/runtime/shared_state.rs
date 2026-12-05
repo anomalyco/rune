@@ -15,7 +15,9 @@ use std::num::NonZeroU64;
 use std::rc::{Rc, Weak};
 
 mod headless;
+mod headless_lifecycle;
 pub(crate) use headless::HeadlessSharedState;
+pub(crate) use headless_lifecycle::HeadlessLifecycle;
 #[cfg(test)]
 #[path = "shared_state/turn_scope_tests.rs"]
 mod turn_scope_tests;
