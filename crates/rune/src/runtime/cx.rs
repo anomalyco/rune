@@ -708,6 +708,7 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn locale(&self) -> Option<&str> { self.core.locale() }
     /// The user's "Show scroll bars" preference (System Settings › Appearance on macOS;
+    /// Settings › Accessibility › Visual effects › "Always show scrollbars" on Windows;
     /// [`ScrollBars::WhenScrolling`](crate::ScrollBars::WhenScrolling) elsewhere and headless).
     /// The view and its memos re-run when it changes.
     #[inline(always)]
