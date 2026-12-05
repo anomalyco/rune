@@ -69,6 +69,7 @@ pub use containers::table::Cell;
 pub use containers::table::SortDir;
 pub use containers::table::Table;
 pub use containers::table::TableColumn;
+pub use containers::table::TableRowNesting;
 pub use containers::table::TableState;
 pub use containers::table::TableStyle;
 pub use controls::actions::Button;

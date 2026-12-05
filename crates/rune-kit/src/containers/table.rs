@@ -46,9 +46,11 @@ use crate::list_nav::{NavAction, NavPolicy, page_size};
 
 mod order;
 mod render;
+mod tree;
 mod view;
 mod window;
 
+pub use tree::TableRowNesting;
 pub use view::Table;
 
 /// Which way a column sorts.
@@ -522,6 +524,14 @@ impl TableState {
         let id = id.into();
         tx.scroll_into_view_in(self.key.clone(), id.clone());
         self.select(id);
+    }
+
+    /// Moves the cursor and single selection to row `target` (`id`) and scrolls it into view.
+    fn move_cursor_to(&mut self, target: usize, id: String, tx: &mut Tx) {
+        self.cursor_hint.set(target);
+        self.anchor_hint.set(target);
+        self.select(id.clone());
+        tx.scroll_into_view_in(self.key.clone(), id);
     }
 
     fn find_at(id: &str, hint: &std::cell::Cell<usize>, len: usize, id_at: &IdAt<'_>) -> Option<usize> {

@@ -2,6 +2,7 @@
 
 use rune::{Align, Color, Cursor, El, el, icon, row, text};
 
+use super::tree::{self, RowTreeBind, TreeVisuals};
 use super::view::{Layout, RowSpec, TableBind};
 use super::window::{self, ColumnItem, ColumnPlan};
 use super::{Cell, CellContent, SortDir, TableColumn, TableState, TableStyle, Width};
@@ -14,6 +15,7 @@ pub(super) fn build_row_el(
     spec: &RowSpec,
     cell: &dyn Fn(&str) -> Cell,
     bind_focus: &dyn Fn(El, &str, bool) -> El,
+    row_tree: Option<RowTreeBind<'_>>,
 ) -> El {
     let style = &spec.style;
     let selected = st.is_selected(id);
@@ -24,6 +26,12 @@ pub(super) fn build_row_el(
         .w_full()
         .h(style.row_height)
         .center_y();
+    if let Some(rt) = &row_tree {
+        r = r.level(rt.nesting.depth().saturating_add(1));
+        if let Some(open) = rt.nesting.expanded() {
+            r = r.expanded(open);
+        }
+    }
     if spec.plan.grid_coords {
         r = r.row_index(i + 1);
     }
@@ -46,6 +54,23 @@ pub(super) fn build_row_el(
     if spec.cursor_outline && st.multi && st.cursor.as_deref() == Some(id) {
         r = r.outline(1.0, -1.0, spec.focus);
     }
+    if let (Some(rt), Some(tv)) = (&row_tree, &spec.tree)
+        && rt.nesting.is_spanned()
+    {
+        if let Some(c) = spec.cols.get(tv.column_index) {
+            let mut el = spanned_cell_el(c, cell(&c.id), spec, tv, rt)
+                .key(c.id.clone())
+                .column_span(spec.cols.len());
+            if spec.plan.grid_coords {
+                el = el.column_index(1);
+            }
+            if spec.plan.windowing_active {
+                el = bind_focus(el, &c.id, true);
+            }
+            r = r.child(el);
+        }
+        return r;
+    }
     for item in &spec.plan.items {
         match item {
             ColumnItem::Spacer { key, width } => {
@@ -53,7 +78,8 @@ pub(super) fn build_row_el(
             }
             &ColumnItem::Col { index: j, sticky_left, frozen_last, in_base_window } => {
                 let c = &spec.cols[j];
-                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), style, spec.selectable_cells, spec.selection).key(c.id.clone());
+                let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
+                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), spec, col_tree).key(c.id.clone());
                 if spec.plan.grid_coords {
                     el = el.column_index(j + 1);
                 }
@@ -86,8 +112,8 @@ fn justify(e: El, a: Align) -> El {
     }
 }
 
-fn cell_el(c: &TableColumn, w: Width, cell: Cell, style: &TableStyle, selectable: bool, selection: Color) -> El {
-    let inner = match cell.content {
+fn cell_inner(c: &TableColumn, cell: Cell, style: &TableStyle, selectable: bool, selection: Color) -> El {
+    match cell.content {
         CellContent::Text(t) => {
             let color = cell.color.unwrap_or(if cell.muted { style.muted } else { style.text });
             let e = text(t.clone())
@@ -101,8 +127,24 @@ fn cell_el(c: &TableColumn, w: Width, cell: Cell, style: &TableStyle, selectable
             if selectable { e.selectable(true).selection_color(selection) } else { e }
         }
         CellContent::El(e) => e,
-    };
-    justify(sized(row().role("gridcell").h_full().px(style.cell_pad).center_y().clip_soft(0.0), c, w), c.align).child(inner)
+    }
+}
+
+fn cell_el(c: &TableColumn, w: Width, cell: Cell, spec: &RowSpec, row_tree: Option<&RowTreeBind<'_>>) -> El {
+    let style = &spec.style;
+    let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
+    let base = justify(sized(row().role("gridcell").h_full().px(style.cell_pad).center_y().clip_soft(0.0), c, w), c.align);
+    match (row_tree, &spec.tree) {
+        (Some(rt), Some(tv)) => tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner),
+        _ => base.child(inner),
+    }
+}
+
+fn spanned_cell_el(c: &TableColumn, cell: Cell, spec: &RowSpec, tv: &TreeVisuals, rt: &RowTreeBind<'_>) -> El {
+    let style = &spec.style;
+    let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
+    let base = justify(row().role("gridcell").w_full().h_full().px(style.cell_pad).center_y().clip_soft(0.0), c.align);
+    tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner)
 }
 
 pub(super) fn header_row(
