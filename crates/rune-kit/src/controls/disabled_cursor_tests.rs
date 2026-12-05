@@ -1,6 +1,6 @@
 use rune::{Cursor, Cx, El, Env, Runtime, TextEdit, col, row};
 
-use crate::{Button, Checkbox, IconButton, Kit, Menu, MenuItem, RadioGroup, RadioItem, Select, Slider, Switch, TextInput};
+use crate::{Button, Checkbox, IconButton, Kit, Link, Menu, MenuItem, RadioGroup, RadioItem, Select, Slider, Switch, TextInput};
 
 fn cursor_at<S: 'static>(rt: &mut Runtime<S>, key: &str) -> Cursor {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
@@ -86,6 +86,13 @@ fn disabled_kit_controls_show_not_allowed_without_becoming_pressable() {
                             .disabled(true)
                             .build(&k)
                             .key("trash"),
+                    )
+                    .child(
+                        Link::new("Docs")
+                            .disabled(true)
+                            .on_press(|s: &mut State| s.control_presses += 1)
+                            .build(&k)
+                            .key("lnk"),
                     ),
             )
             .child(
@@ -148,7 +155,7 @@ fn disabled_kit_controls_show_not_allowed_without_becoming_pressable() {
     // With Cx::disabled_cursor(Cursor::NotAllowed): all disabled kit controls show NotAllowed.
     rt.update(|s, _| s.disabled_cursor = true);
     rt.frame(0.0);
-    for key in ["undo", "redo", "trash", "cb", "sw", "sl", "select", "ti"] {
+    for key in ["undo", "redo", "trash", "lnk", "cb", "sw", "sl", "select", "ti"] {
         assert_eq!(cursor_at(&mut rt, key), Cursor::NotAllowed, "{key}");
     }
     assert_eq!(cursor_at(&mut rt, "help-btn"), Cursor::Help, "own El::cursor wins");

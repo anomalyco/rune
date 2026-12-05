@@ -1,6 +1,6 @@
 //! The small built-in glyphs components draw (check marks, chevrons, close, stars). Geometric
 //! shapes, not an icon catalog; a theme may replace any of them through `Kit::glyph`.
-//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS`, `PLUS`, `CLOCK`, `CALENDAR`, `CHEVRON_LEFT`, `CHEVRON_RIGHT`, `CHEVRONS_LEFT` and `CHEVRONS_RIGHT` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
+//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS`, `PLUS`, `CLOCK`, `CALENDAR`, `CHEVRON_LEFT`, `CHEVRON_RIGHT`, `CHEVRONS_LEFT`, `CHEVRONS_RIGHT`, `INFO`, `WARNING` and `CIRCLE_CHECK` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
 
 use rune::Icon;
 
@@ -179,6 +179,24 @@ pub static FIT: Icon = Icon {
     name: "kit-fit",
     view: 16.0,
     body: r#"<path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// A circled `i` for informational callouts. Not a `Glyphs` slot: `icon(&glyphs::INFO, 16.0)`.
+pub static INFO: Icon = Icon {
+    name: "kit-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M8 7.5V11.25M8 4.75V5.25" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+/// A warning triangle with an exclamation mark. Not a `Glyphs` slot: `icon(&glyphs::WARNING, 16.0)`.
+pub static WARNING: Icon = Icon {
+    name: "kit-warning",
+    view: 16.0,
+    body: r#"<path d="M8 2.25L14.25 13.5H1.75L8 2.25Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 6.5V9.5M8 11.25V11.75" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+/// A circled checkmark for success callouts. Not a `Glyphs` slot: `icon(&glyphs::CIRCLE_CHECK, 16.0)`.
+pub static CIRCLE_CHECK: Icon = Icon {
+    name: "kit-circle-check",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M5.25 8.25L7.25 10.5L11 5.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 const PAGE: &str = r#"<path d="M3.5 1.5H9.5L12.5 4.5V14.5H3.5V1.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M9.5 1.5V4.5H12.5" stroke="currentColor" stroke-linejoin="round"/>"#;
