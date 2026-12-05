@@ -1,7 +1,19 @@
 //! A decoded image's pixels read back as straight RGBA, for a copy to the clipboard or a save.
 use std::borrow::Cow;
 use super::{ColorGamut, Decoded, Image};
-use super::mips::{downsample_rgba_to, select_mip_level, straight_rgba_for_gamut};
+use super::mips::{downsample_rgba_to, select_mip_level, straight_rgba_for_gamut, straight_rgba_native};
+
+/// Straight-alpha 8-bit RGBA pixels of one decoded frame in its native [`ColorGamut`].
+///
+/// Returned by [`Image::frame_rgba`] so callers preserve wide-gamut [`ColorGamut::DisplayP3`]
+/// pixels without clipping to sRGB.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameRgba {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub gamut: ColorGamut,
+}
 
 /// Borrowed or owned pixel data ready for off-thread PNG encoding without running
 /// linear-premultiplied un-premultiplication on the UI thread.
@@ -179,6 +191,32 @@ impl Image {
         let decoded = self.decoded()?.ok()?;
         let mip = decoded.mips.get(level)?;
         Some((mip.width, mip.height, straight_rgba_for_gamut(&mip.pixels, decoded.gamut)))
+    }
+
+    /// Extracts frame `index` as straight-alpha 8-bit RGBA in the image's native [`ColorGamut`]
+    /// ([`ColorGamut::Srgb`] or [`ColorGamut::DisplayP3`]) without clipping Display P3 to sRGB.
+    ///
+    /// Returns `None` while decoding, when decoding failed, or when `index >= self.frame_count()`.
+    /// Frame `0` is read directly from mip 0 (at decoded resolution [`Image::size`]); eager
+    /// animations read frame `index`'s mip 0 directly; streamed animations check their held frames
+    /// first and otherwise decode synchronously on demand from the retained encoded bytes using an
+    /// isolated local decoder without disturbing live playback state.
+    ///
+    /// Opaque pixels (`alpha == 255`) pass through unchanged, translucent pixels (`1..=254`)
+    /// un-premultiply in linear light when read from mip 0, and fully transparent pixels
+    /// (`alpha == 0`) zero RGB.
+    ///
+    /// Like [`Image::to_rgba`], this is synchronous and may decode on demand for streamed
+    /// animations; call it off the UI thread.
+    pub fn frame_rgba(&self, index: usize) -> Option<FrameRgba> {
+        let decoded = self.decoded()?.ok()?;
+        let (width, height, rgba) = if index == 0 {
+            let mip = decoded.mips.first()?;
+            (mip.width, mip.height, straight_rgba_native(&mip.pixels))
+        } else {
+            decoded.motion.as_deref()?.frame_rgba(&decoded.mips, index)?
+        };
+        Some(FrameRgba { width, height, rgba, gamut: decoded.gamut })
     }
 
     /// Borrows mip-0 bytes (or straight RGBA for 2x SVGs downsampled to intrinsic size) for

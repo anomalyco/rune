@@ -517,6 +517,35 @@ fn downsample_rows_odd(
         out.extend_from_slice(&[srgb.encode(r, a), srgb.encode(g, a), srgb.encode(b, a), a]);
     }}
 }
+/// Chooses the mip level for `drawn` under `filter`, stepping down until both sides fit `limit`
+/// (or reaching the smallest available level).
+pub(crate) fn pick_mip_level(
+    mips: &[Mip],
+    drawn: [f32; 2],
+    filter: crate::place::ImageFilter,
+    limit: u32,
+) -> usize {
+    let mut level = if filter == crate::place::ImageFilter::Linear {
+        select_mip_level(mips, drawn).unwrap_or(0)
+    } else {
+        0
+    };
+    while mips[level].width.max(mips[level].height) > limit && level + 1 < mips.len() {
+        level += 1;
+    }
+    level
+}
+
+/// Linear-premultiplied mip bytes back to straight-alpha RGBA8 in the stored pixels' native
+/// [`ColorGamut`] (sRGB or Display P3, both sharing the sRGB transfer curve) without gamut
+/// conversion or Display P3 clipping.
+///
+/// Opaque pixels (`a == 255`) pass through unchanged, translucent pixels (`1..=254`) undo
+/// linear-light premultiplication, and fully transparent pixels (`a == 0`) zero RGB.
+pub(crate) fn straight_rgba_native(pixels: &[u8]) -> Vec<u8> {
+    straight_rgba_for_gamut(pixels, ColorGamut::Srgb)
+}
+
 /// Linear-premultiplied mip bytes back to straight-alpha sRGB RGBA8, undoing [`MipSteps::new`]:
 /// opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear light, and
 /// [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.

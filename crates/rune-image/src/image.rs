@@ -39,6 +39,16 @@ impl Image {
     /// any clone of it lives (an element drawing it), the cache hands back this image.
     pub(crate) fn state(&self) -> &Arc<State> { &self.0 }
     pub fn pixels(&self) -> &Pixels { &self.1 }
+    /// Returns a derived [`Pixels`] sharing this image's decoded frames and cache lifetime with a
+    /// dedicated atlas slot, wake source, and per-view [`AnimationControl`](crate::AnimationControl).
+    ///
+    /// Multiple views of the same cached `Image` can each attach their own `AnimationControl` (or
+    /// keep calling [`Image::pixels`] for zero-overhead autonomous playback) without duplicating
+    /// pixel buffers or disturbing one another. Transport calls issued on `control` before async
+    /// decode finishes take effect on the first rendered frame.
+    pub fn controlled(&self, control: &crate::AnimationControl) -> Pixels {
+        self.1.with_animation_control(control)
+    }
     pub fn id(&self) -> ImageId { self.0.id }
     pub fn size(&self) -> Option<[u32; 2]> {
         let mip = self.decoded()?.ok()?.mips.first()?;
@@ -105,6 +115,28 @@ impl Image {
     pub fn is_animated(&self) -> bool {
         self.decoded().and_then(Result::ok).is_some_and(|d| d.motion.is_some())
     }
+    /// Number of frames in this decoded image: `0` while pending or on decode error, `1` for
+    /// still images (including single-frame containers, `first_frame_only`, and fallback stills),
+    /// and `N >= 2` for multi-frame animations.
+    pub fn frame_count(&self) -> usize {
+        let Some(Ok(d)) = self.decoded() else { return 0; };
+        match &d.motion {
+            Some(motion) => motion.effective_ends().len(),
+            None if !d.mips.is_empty() => 1,
+            None => 0,
+        }
+    }
+    /// Total loop duration in seconds for multi-frame animations, or `None` for stills, pending
+    /// images, and decode errors.
+    pub fn duration(&self) -> Option<f64> {
+        self.frame_ends()?.last().copied()
+    }
+    /// Cumulative end timestamps in seconds for each frame of a multi-frame animation (frame 0's
+    /// end first, total loop duration last), or `None` for stills, pending images, and decode
+    /// errors.
+    pub fn frame_ends(&self) -> Option<&[f64]> {
+        self.decoded()?.ok()?.motion.as_deref().map(crate::animated::Motion::effective_ends)
+    }
     /// Colour gamut of the decoded image's stored pixels.
     ///
     /// Returns [`ColorGamut::DisplayP3`](crate::ColorGamut::DisplayP3) for decoded Display P3
@@ -169,7 +201,7 @@ impl Image {
             false
         };
         if self.0.decoded.set(decoded).is_ok() && has_mips {
-            self.0.pixels.source.notify();
+            self.0.pixels.notify_all();
         }
     }
 }

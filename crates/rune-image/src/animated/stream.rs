@@ -6,7 +6,7 @@
 //! `Trim` so stale completions never revive dropped frames or clear a newer request's wake,
 //! and stale releases never close a decoder that a newer request has since used.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rune_core::machine::Effects;
@@ -335,18 +335,41 @@ impl SlotState {
         frame_bytes(&self.shown).saturating_add(frame_bytes(&self.next))
     }
 
-    pub(crate) fn snapshot_or_fallback(&self, frame: usize) -> Snapshot {
+    pub(crate) fn cached_frame(&self, frame: usize) -> Option<Arc<Vec<Mip>>> {
         if let Some(f) = &self.shown && f.index == frame {
-            return Snapshot::Exact(Arc::clone(&f.mips));
+            return Some(Arc::clone(&f.mips));
         }
         if let Some(f) = &self.next && f.index == frame {
-            return Snapshot::Exact(Arc::clone(&f.mips));
+            return Some(Arc::clone(&f.mips));
+        }
+        None
+    }
+
+    pub(crate) fn snapshot_or_fallback(&self, frame: usize) -> Snapshot {
+        if let Some(mips) = self.cached_frame(frame) {
+            return Snapshot::Exact(mips);
         }
         if let Some(f) = &self.shown {
             return Snapshot::Fallback { actual_frame: f.index, mips: Some(Arc::clone(&f.mips)) };
         }
         Snapshot::Fallback { actual_frame: 0, mips: None }
     }
+}
+
+struct LockedSlot {
+    state: SlotState,
+    wait_base: bool,
+    waiters: Vec<Weak<rune_core::live::Source>>,
+    extra_sources: Vec<Weak<rune_core::live::Source>>,
+}
+
+fn push_unique_source(
+    list: &mut Vec<Weak<rune_core::live::Source>>,
+    source: &Arc<rune_core::live::Source>,
+) {
+    let weak = Arc::downgrade(source);
+    list.retain(|w| w.strong_count() > 0 && !w.ptr_eq(&weak));
+    list.push(weak);
 }
 
 /// Shared handle for a memory-bounded streamed animation.
@@ -358,9 +381,10 @@ pub(crate) struct StreamMotion {
     pub(super) limits: ImageLimits,
     pub(super) transform: Option<icc::Transform>,
     ends: Vec<f64>,
+    valid_frames: AtomicUsize,
     plays: Option<u32>,
     source: OnceLock<Weak<rune_core::live::Source>>,
-    slot: Mutex<SlotState>,
+    slot: Mutex<LockedSlot>,
 }
 
 impl StreamMotion {
@@ -383,52 +407,87 @@ impl StreamMotion {
             limits,
             transform,
             ends,
+            valid_frames: AtomicUsize::new(total_frames.max(1)),
             plays,
             source: OnceLock::new(),
-            slot: Mutex::new(SlotState::new(total_frames)),
+            slot: Mutex::new(LockedSlot {
+                state: SlotState::new(total_frames),
+                wait_base: false,
+                waiters: Vec::new(),
+                extra_sources: Vec::new(),
+            }),
         })
+    }
+
+    pub(crate) fn id(&self) -> u64 { self.id }
+
+    pub(crate) fn effective_ends(&self) -> &[f64] {
+        let valid = self.valid_frames.load(Ordering::Acquire).min(self.ends.len());
+        &self.ends[..valid]
     }
 
     pub(crate) fn attach_source(&self, source: &Arc<rune_core::live::Source>) {
         self.source.set(Arc::downgrade(source)).ok();
     }
 
+    pub(crate) fn attach_extra_source(&self, source: &Arc<rune_core::live::Source>) {
+        let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        push_unique_source(&mut locked.extra_sources, source);
+    }
+
+    /// Wakes only the sources waiting on an async worker decode (keeping paused controlled views
+    /// idle while another view streams forward).
     pub(crate) fn notify(&self) {
+        let (wake_base, waiters) = {
+            let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let wait_base = std::mem::take(&mut locked.wait_base);
+            let live: Vec<_> = locked.waiters.drain(..).filter_map(|w| w.upgrade()).collect();
+            (wait_base || live.is_empty(), live)
+        };
+        if wake_base && let Some(source) = self.source.get().and_then(Weak::upgrade) {
+            source.notify();
+        }
+        for source in waiters {
+            source.notify();
+        }
+    }
+
+    /// Wakes the base source and every derived controlled source (used after `Backing::Gpu`
+    /// reconstruction falls back on texture resize, wake, or device loss).
+    pub(crate) fn notify_all(&self) {
+        let extras = {
+            let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(locked.extra_sources.len());
+            locked.extra_sources.retain(|w| match w.upgrade() {
+                Some(s) => { live.push(s); true }
+                None => false,
+            });
+            live
+        };
         if let Some(source) = self.source.get().and_then(Weak::upgrade) {
+            source.notify();
+        }
+        for source in extras {
             source.notify();
         }
     }
 
     pub(super) fn is_generation(&self, generation: u64) -> bool {
-        self.slot.lock().unwrap_or_else(|e| e.into_inner()).generation() == generation
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).state.generation() == generation
     }
 
     pub(super) fn begin(&self, generation: u64) -> BeginDecision {
-        self.slot.lock().unwrap_or_else(|e| e.into_inner()).begin(generation)
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).state.begin(generation)
     }
 
     pub(super) fn finish(&self, generation: u64, outcome: FinishOutcome) -> Effects<SlotEffect> {
-        self.slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .step(SlotEvent::Finish { generation, outcome })
+        let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = locked.state.step(SlotEvent::Finish { generation, outcome });
+        self.valid_frames.store(locked.state.valid_frames(), Ordering::Release);
+        fx
     }
 
-    /// Selects the frame to show at animation time `t` and dispatches any prefetch/decode request.
-    pub(crate) fn select(self: &Arc<Self>, t: f64) -> (usize, Option<f64>, Option<Arc<Vec<Mip>>>) {
-        let (selected, change, effects) = {
-            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            let valid = slot.valid_frames().min(self.ends.len());
-            if valid <= 1 {
-                let (sel, fx) = slot.select(0, None);
-                (sel, None, fx)
-            } else {
-                let (target, change) = at_ends(&self.ends[..valid], self.plays, t);
-                let next_frame = change.map(|_| (target + 1) % valid);
-                let (sel, fx) = slot.select(target, next_frame);
-                (sel, change, fx)
-            }
-        };
+    fn dispatch(self: &Arc<Self>, effects: Effects<SlotEffect>) {
         for effect in effects {
             match effect {
                 SlotEffect::Enqueue { generation } => worker::enqueue(Arc::clone(self), generation),
@@ -436,20 +495,149 @@ impl StreamMotion {
                 SlotEffect::Notify => self.notify(),
             }
         }
+    }
+
+    /// Selects the frame to show at animation time `t` and dispatches any prefetch/decode request.
+    pub(crate) fn select(self: &Arc<Self>, t: f64) -> (usize, Option<f64>, Option<Arc<Vec<Mip>>>) {
+        let (selected, change, effects) = {
+            let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let valid = locked.state.valid_frames().min(self.ends.len());
+            if valid <= 1 {
+                let (sel, fx) = locked.state.select(0, None);
+                (sel, None, fx)
+            } else {
+                let (target, change) = at_ends(&self.ends[..valid], self.plays, t);
+                let next_frame = change.map(|_| (target + 1) % valid);
+                let (sel, fx) = locked.state.select(target, next_frame);
+                let got = match &sel {
+                    SelectedFrame::First => 0,
+                    SelectedFrame::Streamed { index, .. } => *index,
+                };
+                if got != target {
+                    locked.wait_base = true;
+                }
+                (sel, change, fx)
+            }
+        };
+        self.dispatch(effects);
         match selected {
             SelectedFrame::First => (0, change, None),
             SelectedFrame::Streamed { index, mips } => (index, change, Some(mips)),
         }
     }
 
+    /// Selects explicit frame `target` for a controlled view, registering `wake_source` if the
+    /// worker must decode `target` asynchronously. Returns `(index, mips, exact)`.
+    pub(crate) fn select_target(
+        self: &Arc<Self>,
+        target: usize,
+        next_frame: Option<usize>,
+        wake_source: &Arc<rune_core::live::Source>,
+    ) -> (usize, Option<Arc<Vec<Mip>>>, bool) {
+        let (selected, exact, effects) = {
+            let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let valid = locked.state.valid_frames().min(self.ends.len());
+            if valid <= 1 {
+                let (sel, fx) = locked.state.select(0, None);
+                (sel, true, fx)
+            } else {
+                let clamped = target.min(valid - 1);
+                let clamped_next = next_frame.map(|nf| nf % valid);
+                let (sel, fx) = locked.state.select(clamped, clamped_next);
+                let got = match &sel {
+                    SelectedFrame::First => 0,
+                    SelectedFrame::Streamed { index, .. } => *index,
+                };
+                let exact = got == clamped;
+                if !exact {
+                    push_unique_source(&mut locked.waiters, wake_source);
+                }
+                (sel, exact, fx)
+            }
+        };
+        self.dispatch(effects);
+        match selected {
+            SelectedFrame::First => (0, None, exact),
+            SelectedFrame::Streamed { index, mips } => (index, Some(mips), exact),
+        }
+    }
+
+    /// Requests silent background prefetch of `next_frame` without altering `shown`.
+    pub(crate) fn prefetch(self: &Arc<Self>, next_frame: usize) {
+        let effects = {
+            let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let valid = locked.state.valid_frames().min(self.ends.len());
+            if valid <= 1 {
+                Effects::none()
+            } else {
+                locked.state.step(SlotEvent::Request { target: next_frame % valid, wake: false })
+            }
+        };
+        self.dispatch(effects);
+    }
+
+    /// Extracts straight-alpha RGBA8 in the native gamut for frame `index > 0`.
+    ///
+    /// Fast-paths from `shown`/`next` when held; otherwise decodes synchronously using an
+    /// isolated local decoder without mutating or perturbing live `SlotState`.
+    pub(crate) fn decode_frame_rgba(&self, index: usize) -> Option<(u32, u32, Vec<u8>)> {
+        if index == 0 || index >= self.ends.len() {
+            return None;
+        }
+        let cached = self.slot.lock().unwrap_or_else(|e| e.into_inner()).state.cached_frame(index);
+        if let Some(mips) = cached {
+            let mip = mips.first()?;
+            return Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)));
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut frames, _) = super::open_frames(
+                self.kind,
+                Arc::clone(&self.bytes),
+                self.limits,
+                self.max_px.is_some(),
+            )
+            .ok()?;
+            for _ in 0..index {
+                frames.next()?.ok()?;
+            }
+            let mut buf = frames.next()?.ok()?.into_buffer();
+            if let Some(transform) = &self.transform {
+                transform.apply_rgba(&mut buf);
+            }
+            let (w, h) = (buf.width(), buf.height());
+            let max_source_side = if self.max_px.is_some() {
+                self.limits.max_source_side()
+            } else {
+                self.limits.max_side()
+            };
+            let (w, h, mut raw) = crate::mips::maybe_downsample_rgba_with_max_source(
+                w,
+                h,
+                buf.into_raw(),
+                self.max_px,
+                max_source_side,
+            )
+            .ok()?;
+            for p in raw.as_chunks_mut::<4>().0 {
+                if p[3] == 0 {
+                    *p = [0; 4];
+                }
+            }
+            Some((w, h, raw))
+        }))
+        .ok()
+        .flatten()
+    }
+
     /// Drops held decoded frames, bumps the generation, and asks the worker to close any older
     /// decoder for this animation.
     pub(crate) fn trim(&self) {
-        let effects = self
-            .slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .step(SlotEvent::Trim);
+        let effects = {
+            let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            locked.wait_base = false;
+            locked.waiters.clear();
+            locked.state.step(SlotEvent::Trim)
+        };
         for effect in effects {
             if let SlotEffect::Release { before_generation } = effect {
                 worker::release_if_running(self.id, before_generation);
@@ -460,24 +648,27 @@ impl StreamMotion {
     /// CPU bytes retained for this streamed animation beyond frame 0: its encoded bytes
     /// plus up to two currently decoded frames (`shown` and `next`).
     pub(crate) fn decoded_bytes(&self) -> usize {
-        let held = self.slot.lock().unwrap_or_else(|e| e.into_inner()).decoded_bytes();
+        let held = self.slot.lock().unwrap_or_else(|e| e.into_inner()).state.decoded_bytes();
         self.bytes.len().saturating_add(held)
     }
 
     pub(crate) fn snapshot_or_fallback(&self, frame: usize) -> Snapshot {
-        self.slot.lock().unwrap_or_else(|e| e.into_inner()).snapshot_or_fallback(frame)
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).state.snapshot_or_fallback(frame)
     }
 
     #[cfg(test)]
     pub(crate) fn test_slot(&self) -> (u64, usize, Phase, Option<usize>, Option<usize>) {
-        let s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &self.slot.lock().unwrap_or_else(|e| e.into_inner()).state;
         let (shown, next) = s.held_indices();
         (s.generation(), s.valid_frames(), s.phase(), shown, next)
     }
 
     #[cfg(test)]
     pub(crate) fn test_step(&self, event: SlotEvent) -> Effects<SlotEffect> {
-        self.slot.lock().unwrap_or_else(|e| e.into_inner()).step(event)
+        let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = locked.state.step(event);
+        self.valid_frames.store(locked.state.valid_frames(), Ordering::Release);
+        fx
     }
 }
 

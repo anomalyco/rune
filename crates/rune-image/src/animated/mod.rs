@@ -18,14 +18,19 @@ use std::sync::Weak;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use image::{AnimationDecoder, ImageDecoder};
 
+pub(crate) mod control;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod control_tests;
 pub(crate) mod scan;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod stream;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 pub(crate) mod web;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+
+pub use control::AnimationControl;
 
 use super::{Decoded, ImageError, ImageLimits, Mip};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
@@ -172,6 +177,61 @@ impl Motion {
         }
     }
 
+    /// Cumulative end timestamps in seconds for currently valid frames.
+    pub(crate) fn effective_ends(&self) -> &[f64] {
+        match self {
+            Motion::Eager(m) => &m.ends,
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => s.effective_ends(),
+        }
+    }
+
+    /// Selects an explicit frame index for a controlled view. Returns `(index, mips, exact)`.
+    pub(crate) fn select_controlled(
+        &self,
+        target: usize,
+        _prefetch: Option<usize>,
+        _wake_source: &Arc<rune_core::live::Source>,
+    ) -> (usize, Option<Arc<Vec<Mip>>>, bool) {
+        match self {
+            Motion::Eager(m) => (target.min(m.ends.len().saturating_sub(1)), None, true),
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => s.select_target(target, _prefetch, _wake_source),
+        }
+    }
+
+    /// Requests silent background prefetch on a streamed animation without altering `shown`.
+    pub(crate) fn prefetch_stream(&self, _next_frame: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Motion::Stream(s) = self {
+            s.prefetch(_next_frame);
+        }
+    }
+
+    /// Whether this animation is backed by a bounded `StreamMotion`.
+    pub(crate) fn is_stream_backed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { matches!(self, Motion::Stream(_)) }
+        #[cfg(target_arch = "wasm32")]
+        { false }
+    }
+
+    /// Extracts frame `index` as straight-alpha RGBA8 in the animation's native colour gamut.
+    pub(crate) fn frame_rgba(&self, first: &[Mip], index: usize) -> Option<(u32, u32, Vec<u8>)> {
+        if index == 0 {
+            let mip = first.first()?;
+            return Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)));
+        }
+        match self {
+            Motion::Eager(m) => {
+                let mip = m.frames.get(index - 1)?.first()?;
+                Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => s.decode_frame_rgba(index),
+        }
+    }
+
     pub(crate) fn attach_source(&self, _source: &Arc<rune_core::live::Source>) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Motion::Stream(s) = self {
@@ -179,10 +239,25 @@ impl Motion {
         }
     }
 
+    pub(crate) fn attach_extra_source(&self, _source: &Arc<rune_core::live::Source>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Motion::Stream(s) = self {
+            s.attach_extra_source(_source);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notify_stream(&self) {
         if let Motion::Stream(s) = self {
-            s.notify();
+            s.notify_all();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn stream_id(&self) -> Option<u64> {
+        match self {
+            Motion::Eager(_) => None,
+            Motion::Stream(s) => Some(s.id()),
         }
     }
 
