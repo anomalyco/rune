@@ -177,14 +177,14 @@ impl RuntimeCore {
 
         let can_skip_apply = !first && !tx.commit.lands() && !concealing && reduced_motion_unchanged && anchor_unchanged && !self.scene.tracing();
         let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
-        self.commit.clean_apply_spans(&self.tree, &self.scene, &self.motion, &nodes, &memo_reused, can_skip_apply && fit_ride == 0.0, |i| self.reorder_jump(&nodes, i), &mut skip_spans);
+        self.commit.clean_apply_spans(&self.tree, &self.scene, &self.motion, &live_by_id, &nodes, &memo_reused, can_skip_apply && fit_ride == 0.0, |i| self.reorder_jump(&nodes, i), &mut skip_spans);
         let unseen = self.unseen_before_and_after(&nodes, &skip_spans, &mut scratch.unseen);
         let mut unkeyed_snap = std::mem::take(&mut scratch.unkeyed_snap);
         unkeyed_snap.clear();
         if !first && !matches!(kind, relayout::CommitKind::Relayout) {
             let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
             unkeyed::check_unkeyed_shifts(
-                &self.tree.nodes[..old_present_len], &nodes, &self.tree.node_index, &taffy,
+                &self.tree.nodes[..old_present_len], &nodes, &memo_reused, &self.tree.node_index, &taffy,
                 &mut self.commit.key_warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
                 &mut unkeyed_snap,
             );

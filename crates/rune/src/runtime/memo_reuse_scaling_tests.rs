@@ -309,3 +309,266 @@ fn many_memo_rows_keep_flattened_entries_across_single_row_updates() {
     assert_eq!(rt.commit.memo_builds() - builds_before, 1);
     assert_eq!(rt.core().commit.memo.flattened.len(), N);
 }
+
+#[test]
+fn clean_apply_spans_emits_maximal_subruns_around_group_fade_matched_and_looping() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().child(memo("sidebar", 0u32, || {
+            col().w_full().children([
+                el().key("c0").size(20.0, 10.0),
+                el().key("c1").size(20.0, 10.0),
+                el().key("fade").size(20.0, 10.0).group_opacity(0.0, 1.0),
+                el().key("c3").size(20.0, 10.0),
+                el().key("match").size(20.0, 10.0).matched("pill"),
+                el().key("c5").size(20.0, 10.0),
+                el().key("c6").size(20.0, 10.0),
+                el().key("spin").size(20.0, 10.0).looping(crate::LoopSpec::rotation(1.0)),
+                el().key("c8").size(20.0, 10.0),
+            ])
+        }))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let idx_of = |nodes: &[Node], key: &str| {
+        nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key)
+    };
+    let sb = idx_of(&rt.core().tree.nodes, "sidebar");
+    let fade = idx_of(&rt.core().tree.nodes, "fade");
+    let matched = idx_of(&rt.core().tree.nodes, "match");
+    let spin = idx_of(&rt.core().tree.nodes, "spin");
+    let span_len = rt.core().tree.nodes.len() - sb;
+    assert_eq!(span_len, 10);
+
+    // Ensure `old.group_fade` is active on `fade` regardless of hover state.
+    rt.core_mut().tree.nodes[fade].group_fade = true;
+    let nodes = rt.core().tree.nodes.clone();
+    let reused = [ReusedSpan { new_start: sb, old_start: sb, len: span_len, same_path: true, moved: false }];
+    let empty_live = HashMap::default();
+    let mut out = Vec::new();
+    {
+        let core = rt.core();
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &nodes, &reused, true, |_| 0.0, &mut out);
+    }
+    let ranges: Vec<(usize, usize)> = out.iter().map(|s| (s.new_start, s.new_start + s.len)).collect();
+    assert_eq!(
+        ranges,
+        vec![
+            (sb, fade),
+            (fade + 1, matched),
+            (matched + 1, spin),
+            (spin + 1, sb + span_len),
+        ],
+        "clean_apply_spans must split around group_fade, matched, and looping instead of dropping the whole span",
+    );
+    for s in &out {
+        assert_eq!(s.new_start, s.old_start);
+    }
+    assert!(!is_in_clean_spans(&out, fade));
+    assert!(!is_in_clean_spans(&out, matched));
+    assert!(!is_in_clean_spans(&out, spin));
+    assert!(is_in_clean_spans(&out, sb));
+    assert!(is_in_clean_spans(&out, sb + 1));
+    assert!(is_in_clean_spans(&out, sb + span_len - 1));
+
+    // When the span root itself is unclean, interior clean sub-runs still survive.
+    let mut dirty_root_nodes = nodes.clone();
+    dirty_root_nodes[sb].local.x += 5.0;
+    {
+        let core = rt.core();
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &dirty_root_nodes, &reused, true, |_| 0.0, &mut out);
+    }
+    let ranges: Vec<(usize, usize)> = out.iter().map(|s| (s.new_start, s.new_start + s.len)).collect();
+    assert_eq!(
+        ranges,
+        vec![
+            (sb + 1, fade),
+            (fade + 1, matched),
+            (matched + 1, spin),
+            (spin + 1, sb + span_len),
+        ],
+    );
+}
+
+#[test]
+fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().child(memo("panel", 0u32, || {
+            col().w_full().children([
+                el().key("first").size(20.0, 10.0),
+                el().key("second").size(20.0, 10.0),
+                el().key("third").size(20.0, 10.0),
+            ])
+        }))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let p = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).unwrap();
+    let len = rt.core().tree.nodes.len() - p;
+    assert_eq!(len, 4);
+    let reused = [ReusedSpan { new_start: p, old_start: p, len, same_path: true, moved: false }];
+    let empty_live = HashMap::default();
+    let mut out = Vec::new();
+
+    // 1. Live row entry must stay unskipped so `apply` sets `live_row` for unclean descendants.
+    let mut live_rows = HashMap::default();
+    live_rows.insert(rt.core().tree.nodes[p].id, row_reorder::LiveRow { ink: true, shift: Some(0.0), joins: false });
+    let nodes = rt.core().tree.nodes.clone();
+    {
+        let core = rt.core();
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &live_rows, &nodes, &reused, true, |_| 0.0, &mut out);
+    }
+    assert_eq!(out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(), vec![(p + 1, 3)]);
+
+    // 2. Resting first `RowLayout::Snaps` child with `group_fade` still allows skipping later siblings.
+    rt.core_mut().tree.nodes[p + 1].group_fade = true;
+    let mut snaps_nodes = rt.core().tree.nodes.clone();
+    for k in 1..len {
+        snaps_nodes[p + k].in_row = RowLayout::Snaps;
+    }
+    {
+        let core = rt.core();
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &snaps_nodes, &reused, true, |_| 0.0, &mut out);
+    }
+    assert_eq!(
+        out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(),
+        vec![(p, 1), (p + 2, 2)],
+    );
+
+    // 3. Un-resting first `RowLayout::Snaps` child stops skipping remaining siblings in the span
+    //    so `top_moved[p]` -> `slide_with_row` runs on them.
+    rt.core_mut().tree.nodes[p + 1].group_fade = false;
+    snaps_nodes[p + 1].local.y += 12.0;
+    {
+        let core = rt.core();
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &snaps_nodes, &reused, true, |_| 0.0, &mut out);
+    }
+    assert_eq!(
+        out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(),
+        vec![(p, 1)],
+    );
+
+    // 4. Active matched flight inside the span prevents skipping its ancestors (`slid` propagation).
+    let flying_id = rt.core().tree.nodes[p + 2].id;
+    let flying_rect = rt.core().tree.nodes[p + 2].local;
+    rt.core_mut().motion.flying.push((flying_id, flying_rect));
+    {
+        let core = rt.core();
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &nodes, &reused, true, |_| 0.0, &mut out);
+    }
+    assert!(out.is_empty(), "span holding a flying node must not skip ancestors");
+}
+
+#[test]
+fn memo_with_text_input_reuses_flattened_slice_and_keeps_editing_identical_to_fresh() {
+    use crate::{Key, KeyEvent, Mods, TextEdit, TextStyle, text_input};
+
+    struct ComposerApp {
+        use_region: bool,
+        badge: Tracked<u32>,
+        draft: Tracked<TextEdit>,
+    }
+
+    fn view(s: &ComposerApp, _: &mut Cx<ComposerApp>) -> El {
+        let header = text(format!("unread {}", *s.badge)).key("badge").font(TextStyle::new(12.0, 400.0));
+        let build_dock = || {
+            col().w_full().gap(4.0).children([
+                text("Composer").key("dock-title").font(TextStyle::new(11.0, 400.0)),
+                text_input(&s.draft, TextStyle::new(13.0, 400.0))
+                    .key("prompt")
+                    .w_full()
+                    .h(48.0)
+                    .on_edit(|app: &mut ComposerApp| &mut *app.draft),
+                el().key("send-btn").size(40.0, 24.0),
+            ])
+        };
+        let dock = if s.use_region {
+            region("composer-dock", build_dock)
+        } else {
+            build_dock().key("composer-dock")
+        };
+        col().w_full().h_full().gap(6.0).children([header, dock])
+    }
+
+    let make = |use_region| ComposerApp {
+        use_region,
+        badge: Tracked::new(0),
+        draft: Tracked::new(TextEdit::new("line 1\nline 2")),
+    };
+    let mut rt_m = Runtime::new(make(true), view, (320.0, 200.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(make(false), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt_m.frame(0.0);
+    rt_f.frame(0.0);
+    assert_eq!(
+        rt_m.core().commit.memo.flattened.len(),
+        1,
+        "composer region containing a non-secure TextInput must be flatten-reusable",
+    );
+
+    // Unrelated commit must keep the composer region cached and reuse its flattened slice.
+    let builds_before = rt_m.commit.memo_builds();
+    for _ in 0..4 {
+        rt_m.update(|s, _| *s.badge += 1);
+        rt_f.update(|s, _| *s.badge += 1);
+        rt_m.frame(1.0 / 60.0);
+        rt_f.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt_m.commit.memo_builds(), builds_before);
+    assert_eq!(rt_m.core().commit.memo.flattened.len(), 1);
+
+    // Focus by click, type text, move caret, and verify identical state across memoized and fresh.
+    let (px, py) = rt_m.find("prompt").expect("prompt");
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text("!".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt_m.state.draft.text, rt_f.state.draft.text);
+    assert_eq!(rt_m.state.draft.focus, rt_f.state.draft.focus);
+    assert_eq!(rt_m.state.draft.anchor, rt_f.state.draft.anchor);
+    assert_eq!(rt_m.state.draft.focused, rt_f.state.draft.focused);
+    assert!(rt_m.state.draft.focused);
+    assert!(rt_m.state.draft.text.contains("?!"));
+
+    // Subsequent unrelated commit while focused still reuses the flattened slice.
+    let builds_after_edit = rt_m.commit.memo_builds();
+    rt_m.update(|s, _| *s.badge += 1);
+    rt_f.update(|s, _| *s.badge += 1);
+    rt_m.frame(1.0 / 60.0);
+    rt_f.frame(1.0 / 60.0);
+    assert_eq!(rt_m.commit.memo_builds(), builds_after_edit);
+    assert_eq!(rt_m.core().commit.memo.flattened.len(), 1);
+    let snap = |rt: &Runtime<ComposerApp>| -> Vec<_> {
+        rt.elements().into_iter().map(|e| (e.key, e.focused, e.text, e.rect)).collect()
+    };
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+}
+
+#[test]
+fn memo_with_secure_text_input_stays_non_reusable() {
+    use crate::{TextEdit, TextStyle, text_input};
+
+    struct App {
+        pw: TextEdit,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().w_full().child(memo("auth", 0u32, || {
+            col().child(text_input(&s.pw, TextStyle::new(13.0, 400.0)).secure().w(120.0).h(28.0))
+        }))
+    }
+    let mut pw = TextEdit::new("secret");
+    pw.set_secure(true);
+    let mut rt = Runtime::new(App { pw }, view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(
+        rt.core().commit.memo.flattened.is_empty(),
+        "memo holding a secure TextInput must not record a reusable flattened slice",
+    );
+}

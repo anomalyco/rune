@@ -679,7 +679,15 @@ fn paint_order_scratch_unresolved_anchor_and_scroll_paths_reuse_and_rest_cleanly
     assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
     let first_ptr = rt.paint.order_first.as_ptr();
     let ranks_ptr = rt.paint.order_ranks.as_ptr();
-    assert!(rt.paint.order_first.capacity() > 200 && rt.paint.order_ranks.capacity() > 200);
+    assert!(
+        rt.paint.order_first.capacity() > 200
+            && rt.paint.order_ranks.capacity() > 100
+            && rt.paint.order_ranks.len() < rt.paint.order_first.len(),
+        "order_ranks should retain only non-default-rank nodes (len={}, first_len={}, cap={})",
+        rt.paint.order_ranks.len(),
+        rt.paint.order_first.len(),
+        rt.paint.order_ranks.capacity(),
+    );
     let vscroll_ptr = rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr();
 
     rt.update(|s, tx| {

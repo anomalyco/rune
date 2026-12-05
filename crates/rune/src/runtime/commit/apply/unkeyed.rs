@@ -114,6 +114,110 @@ fn emit_warning(
     }
 }
 
+/// Ordered, pairwise-disjoint interior ranges `start + 1 .. start + len` of `same_path`
+/// [`memo_reuse::ReusedSpan`]s whose subtrees are identical between `old_nodes` and `nodes`.
+/// Keeping the span root `start` unskipped preserves sibling counts and shift detection under
+/// the span's parent outside the span.
+enum SkipRanges<'a> {
+    Inline {
+        reused: &'a [memo_reuse::ReusedSpan],
+        old_len: usize,
+        new_len: usize,
+        use_old: bool,
+    },
+    Sorted(Vec<(usize, usize)>),
+}
+
+impl<'a> SkipRanges<'a> {
+    #[inline]
+    fn active(s: &memo_reuse::ReusedSpan, old_len: usize, new_len: usize) -> bool {
+        s.same_path
+            && s.len > 1
+            && s.old_start.checked_add(s.len).is_some_and(|e| e <= old_len)
+            && s.new_start.checked_add(s.len).is_some_and(|e| e <= new_len)
+    }
+
+    fn build(reused: &'a [memo_reuse::ReusedSpan], old_len: usize, new_len: usize, use_old: bool) -> Self {
+        let mut prev_end = 0usize;
+        let mut ordered = true;
+        for s in reused {
+            if !Self::active(s, old_len, new_len) {
+                continue;
+            }
+            let start = if use_old { s.old_start } else { s.new_start };
+            if start < prev_end {
+                ordered = false;
+                break;
+            }
+            prev_end = start + s.len;
+        }
+        if ordered {
+            return Self::Inline { reused, old_len, new_len, use_old };
+        }
+        let mut ranges: Vec<(usize, usize)> = reused
+            .iter()
+            .filter(|s| Self::active(s, old_len, new_len))
+            .map(|s| {
+                let start = if use_old { s.old_start } else { s.new_start };
+                (start + 1, start + s.len)
+            })
+            .collect();
+        ranges.sort_unstable_by_key(|r| r.0);
+        Self::Sorted(ranges)
+    }
+
+    fn for_each_index(&self, len: usize, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Inline { reused, old_len, new_len, use_old } => {
+                let mut cur = 0usize;
+                let mut i = 0usize;
+                while i < len {
+                    while cur < reused.len() {
+                        let s = &reused[cur];
+                        if !Self::active(s, *old_len, *new_len) {
+                            cur += 1;
+                            continue;
+                        }
+                        let end = (if *use_old { s.old_start } else { s.new_start }) + s.len;
+                        if end <= i {
+                            cur += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(s) = reused.get(cur) {
+                        let start = if *use_old { s.old_start } else { s.new_start };
+                        if i > start && i < start + s.len {
+                            i = start + s.len;
+                            continue;
+                        }
+                    }
+                    f(i);
+                    i += 1;
+                }
+            }
+            Self::Sorted(ranges) => {
+                let mut cur = 0usize;
+                let mut i = 0usize;
+                while i < len {
+                    while cur < ranges.len() && ranges[cur].1 <= i {
+                        cur += 1;
+                    }
+                    if let Some(&(lo, hi)) = ranges.get(cur)
+                        && i >= lo
+                        && i < hi
+                    {
+                        i = hi;
+                        continue;
+                    }
+                    f(i);
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
 /// Detects parents whose unkeyed child count changed since the previous commit:
 /// - Marks reused unkeyed `Position::Absolute` siblings whose layout rect jumped in `snap` so
 ///   `apply` lands their `prop::FRAME` with `LayoutAnim::INSTANT` instead of sliding them across
@@ -121,10 +225,15 @@ fn emit_warning(
 /// - In debug builds (and whenever `key_warnings` is enabled), emits a one-time warning per parent
 ///   when a reused unkeyed child at unkeyed index `< min(old_unkeyed, new_unkeyed)` takes input
 ///   and moved/resized or changed its role or handler-kind mask.
+///
+/// Interior nodes (`1..span.len`) of `same_path` reused memo subtrees have identical internal
+/// children and keys between `old_nodes` and `nodes` and are skipped; each span root (`0`) stays
+/// checked under its parent.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_unkeyed_shifts(
     old_nodes: &[Node],
     nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
     taffy: &LayoutEngine,
     key_warnings: &mut Option<Vec<String>>,
@@ -142,23 +251,28 @@ pub(super) fn check_unkeyed_shifts(
     new_unkeyed.clear();
     new_unkeyed.resize(nodes.len(), 0);
 
-    for old in old_nodes {
-        let Some(op) = old.parent else { continue };
+    let old_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), true);
+    let new_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), false);
+
+    old_skip.for_each_index(old_nodes.len(), |o| {
+        let old = &old_nodes[o];
+        let Some(op) = old.parent else { return };
         if !old_is_unkeyed(old, nodes, node_index) {
-            continue;
+            return;
         }
-        let Some(old_parent) = old_nodes.get(op) else { continue };
+        let Some(old_parent) = old_nodes.get(op) else { return };
         if let Some(&new_p) = node_index.get(&old_parent.id) {
             old_unkeyed[new_p] = old_unkeyed[new_p].saturating_add(1);
         }
-    }
+    });
 
-    for n in nodes {
-        let Some(p) = n.parent else { continue };
+    new_skip.for_each_index(nodes.len(), |i| {
+        let n = &nodes[i];
+        let Some(p) = n.parent else { return };
         if n.key.is_none() {
             new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
         }
-    }
+    });
 
     let any_changed = old_unkeyed
         .iter()
@@ -169,18 +283,19 @@ pub(super) fn check_unkeyed_shifts(
     }
 
     let mut old_by_id: HashMap<NodeId, usize> = HashMap::default();
-    for (o, old) in old_nodes.iter().enumerate() {
-        let Some(op) = old.parent else { continue };
-        let Some(old_parent) = old_nodes.get(op) else { continue };
-        let Some(&new_p) = node_index.get(&old_parent.id) else { continue };
+    old_skip.for_each_index(old_nodes.len(), |o| {
+        let old = &old_nodes[o];
+        let Some(op) = old.parent else { return };
+        let Some(old_parent) = old_nodes.get(op) else { return };
+        let Some(&new_p) = node_index.get(&old_parent.id) else { return };
         let (oc, nc) = (old_unkeyed[new_p], new_unkeyed[new_p]);
         if oc == nc || oc == 0 || nc == 0 {
-            continue;
+            return;
         }
         if old_is_unkeyed(old, nodes, node_index) {
             old_by_id.insert(old.id, o);
         }
-    }
+    });
 
     if old_by_id.is_empty() {
         return;
@@ -190,23 +305,24 @@ pub(super) fn check_unkeyed_shifts(
     let mut seen_unkeyed: HashMap<usize, u32> = HashMap::default();
     let mut parent_warned_this_commit: HashSet<usize> = HashSet::default();
 
-    for (i, n) in nodes.iter().enumerate() {
-        let Some(p) = n.parent else { continue };
+    new_skip.for_each_index(nodes.len(), |i| {
+        let n = &nodes[i];
+        let Some(p) = n.parent else { return };
         if n.key.is_some() {
-            continue;
+            return;
         }
         let (oc, nc) = (old_unkeyed[p], new_unkeyed[p]);
         if oc == nc || oc == 0 || nc == 0 {
-            continue;
+            return;
         }
         let counter = seen_unkeyed.entry(p).or_insert(0);
         let ord = *counter;
         *counter += 1;
 
-        let Some(&o) = old_by_id.get(&n.id) else { continue };
+        let Some(&o) = old_by_id.get(&n.id) else { return };
         let old = &old_nodes[o];
         if old.parent.and_then(|op| old_nodes.get(op)).is_none_or(|op| op.id != nodes[p].id) {
-            continue;
+            return;
         }
 
         if taffy.style(n.taffy).position() == Position::Absolute && old.local != n.local {
@@ -234,7 +350,7 @@ pub(super) fn check_unkeyed_shifts(
                 emit_warning(&nodes[p].path, &n.path, oc, nc, key_warnings);
             }
         }
-    }
+    });
 }
 
 /// Isolates unkeyed-shift debug warn-once tracking on the current thread for the duration of a test.
