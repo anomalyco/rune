@@ -21,6 +21,15 @@ use super::pacing::{
 };
 use super::view::step_view_retained;
 
+#[link(name = "Foundation", kind = "framework")]
+unsafe extern "C" {
+    // SAFETY: `NSRunLoopCommonModes` is an immutable, non-null global `NSString * const` exported
+    // by Foundation (iOS 2.0+, toll-free bridged to `kCFRunLoopCommonModes`). `CFRunLoop` checks
+    // object identity rather than string value to recognize the common-modes pseudo-mode; a freshly
+    // allocated `NSString` with the same text is treated as an ordinary mode name and never ticks.
+    static NSRunLoopCommonModes: &'static NSString;
+}
+
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
 
@@ -209,7 +218,7 @@ impl DisplayLinkTarget {
     }
 }
 
-/// Owns a lazy `CADisplayLink` attached to `NSRunLoop.mainRunLoop` in common modes.
+/// Owns a lazy `CADisplayLink` attached to `NSRunLoop.mainRunLoop` in `NSRunLoopCommonModes`.
 ///
 /// On every iOS build (devices and simulators), runs a [`Pacer`] watchdog that falls back to
 /// 60 Hz main-queue ticks if `CADisplayLink` delivers no callbacks within 250 ms, yielding back to
@@ -256,8 +265,10 @@ impl DisplayLink {
             if let Some(rl_cls) = AnyClass::get(c"NSRunLoop") {
                 let run_loop: *mut AnyObject = msg_send![rl_cls, mainRunLoop];
                 if !run_loop.is_null() {
-                    let mode = NSString::from_str("kCFRunLoopCommonModes");
-                    let _: () = msg_send![&*link, addToRunLoop: run_loop, forMode: &*mode];
+                    // SAFETY: `NSRunLoopCommonModes` is the linked Foundation constant whose
+                    // pointer identity `CFRunLoop` requires for common-modes registration;
+                    // `link` and `run_loop` are live main-thread Objective-C objects.
+                    let _: () = msg_send![&*link, addToRunLoop: run_loop, forMode: NSRunLoopCommonModes];
                 }
             }
         }

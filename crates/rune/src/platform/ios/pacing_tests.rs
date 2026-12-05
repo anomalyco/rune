@@ -629,3 +629,61 @@ fn reentrant_pause_on_fallback_tick_stops_in_flight_timer_chain() {
     assert!(collect(&mut p, Event::TimerFired { attempt: a3, now: fg_at }).is_empty());
     assert_eq!(p.state, State::FallbackPaused { next_due: fg_at });
 }
+
+#[test]
+fn display_link_uses_linked_ns_run_loop_common_modes_constant() {
+    let src = include_str!("display_link.rs");
+    for forbidden in [
+        "NSString::from_str(\"kCFRunLoop",
+        "NSString::from_str(\"NSRunLoop",
+        "ns_string!(\"kCFRunLoop",
+        "ns_string!(\"NSRunLoop",
+    ] {
+        assert!(
+            !src.contains(forbidden),
+            "display_link.rs must pass the linked Foundation constant instead of constructing {forbidden}...)"
+        );
+    }
+    assert!(
+        src.contains("static NSRunLoopCommonModes: &'static NSString;"),
+        "display_link.rs must link Foundation's NSRunLoopCommonModes extern static"
+    );
+    assert!(
+        src.contains("forMode: NSRunLoopCommonModes"),
+        "display_link.rs must pass NSRunLoopCommonModes directly to addToRunLoop:forMode:"
+    );
+}
+
+#[test]
+fn frame_one_native_tick_locks_pacer_to_native_cadence_without_fallback_timers() {
+    let t0 = now();
+    let mut p = Pacer::default();
+    let mut target = TargetPacer::default();
+    let frame_120hz = Duration::from_secs_f64(1.0 / 120.0);
+
+    // Initial resume arms only the one-shot 250 ms watchdog safety net.
+    let (watchdog, delay) = expect_timer(&collect(&mut p, Event::Resume { now: t0 }));
+    assert_eq!(delay, WATCHDOG_TIMEOUT);
+
+    // First CADisplayLink callback arrives one 120 Hz frame later: switch straight to native.
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state, State::NativeRunning);
+    let f1 = target.next_target(t(t0, frame_120hz), 10.0, Some(10.0 + 1.0 / 120.0));
+    assert!(f1.from_display_link);
+
+    // Stale watchdog firing at 250 ms delivers no fallback tick and schedules no timer.
+    assert!(
+        collect(&mut p, Event::TimerFired { attempt: watchdog, now: t(t0, WATCHDOG_TIMEOUT) })
+            .is_empty()
+    );
+    assert_eq!(p.state, State::NativeRunning);
+
+    // Subsequent native frames and pause/resume cycles stay zero-timer on native vsync.
+    for i in 1..=3 {
+        assert!(collect(&mut p, Event::Pause).is_empty());
+        assert_eq!(p.state, State::NativePaused);
+        let resume_at = t(t0, Duration::from_secs(i));
+        assert!(collect(&mut p, Event::Resume { now: resume_at }).is_empty());
+        assert_eq!(p.state, State::NativeRunning);
+    }
+}
