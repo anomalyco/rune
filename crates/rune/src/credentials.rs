@@ -224,9 +224,15 @@ thread_local!(static HEADLESS_RUNTIME: std::cell::Cell<bool> = const { std::cell
 /// app's own `Runtime::new`.
 pub(crate) fn note_headless_runtime() {
     #[cfg(not(test))]
-    HEADLESS_RUNTIME.store(true, Ordering::Relaxed);
+    {
+        HEADLESS_RUNTIME.store(true, Ordering::Relaxed);
+        crate::audio::set_headless_audio(true);
+    }
     #[cfg(test)]
-    HEADLESS_RUNTIME.with(|h| h.set(true));
+    {
+        HEADLESS_RUNTIME.with(|h| h.set(true));
+        crate::audio::set_headless_audio_for_thread(Some(true));
+    }
 }
 
 /// Whether [`note_headless_runtime`] ran (in tests, on this thread).

@@ -96,6 +96,10 @@ impl<S: 'static> App<S> {
             None => Args::parse(),
         };
         if args.headless() {
+            #[cfg(not(test))]
+            crate::audio::set_headless_audio(true);
+            #[cfg(test)]
+            crate::audio::set_headless_audio_for_thread(Some(true));
             #[cfg(any(feature = "tooling", debug_assertions))]
             {
                 crate::render::discard_prewarm();

@@ -112,6 +112,8 @@ pub(crate) enum Event {
     DeviceUnderrun { now: Instant },
     /// Worker sampled device latency while `Draining` with an empty app ring.
     DrainPoll { latency: u64, now: Instant },
+    /// Worker transparently rebound the stream after a default output device change.
+    DeviceRebound { now: Instant, sample_rate: u32, channels: u16, format_changed: bool },
     /// Backend reported an unrecoverable device error.
     DeviceLost { reason: String, now: Instant },
 }
@@ -245,12 +247,42 @@ impl Phase {
         }
     }
 
+    /// Stored monotonic heard-frame floor without extrapolating against a clock.
+    pub(crate) fn heard_floor(&self) -> u64 {
+        match *self {
+            Self::Paused { heard, .. }
+            | Self::Playing { heard, .. }
+            | Self::Draining { heard, .. }
+            | Self::Ended { heard }
+            | Self::DeviceLost { heard, .. } => heard,
+        }
+    }
+
+    /// Cumulative frames confirmed accepted by the OS output device (rolled back on pause/rebind).
+    pub(crate) fn accepted_frames(&self) -> u64 {
+        match *self {
+            Self::Paused { heard, .. }
+            | Self::Ended { heard }
+            | Self::DeviceLost { heard, .. } => heard,
+            Self::Playing { heard, segment_base, written, pending, .. }
+            | Self::Draining { heard, segment_base, written, pending, .. } => {
+                if matches!(pending, Some(PendingDevice::FlushOnly)) {
+                    0
+                } else {
+                    segment_base.saturating_add(written).max(heard)
+                }
+            }
+        }
+    }
+
     /// Builds an `AudioPosition` snapshot at `now`.
     pub(crate) fn position(&self, now: Instant, sample_rate: u32, queued_frames: u64) -> AudioPosition {
         let heard_frames = self.heard_at(now, sample_rate);
         let latency_frames = self.latency_at(now, sample_rate);
+        let accepted_frames = self.accepted_frames().max(heard_frames);
         AudioPosition {
             heard_frames,
+            accepted_frames,
             sample_rate,
             queued_frames,
             latency: frames_to_duration(latency_frames, sample_rate),
@@ -586,6 +618,10 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             | Phase::DeviceLost { .. } => Effects::none(),
         },
 
+        Event::DeviceRebound { now, sample_rate: new_rate, channels, format_changed } => {
+            rebind_phase(phase, now, sample_rate, new_rate, channels, format_changed)
+        }
+
         Event::DeviceLost { reason, now } => {
             if phase.is_lost() {
                 return Effects::none();
@@ -686,6 +722,87 @@ fn finish_pause_rewind(phase: &mut Phase, latency: u64) -> Effects<Effect> {
             *anchor_heard = final_heard;
             *pending = None;
             rewind_unheard(total_written, final_heard)
+        }
+        Phase::Ended { .. } | Phase::DeviceLost { .. } => Effects::none(),
+    }
+}
+
+fn rebind_phase(
+    phase: &mut Phase,
+    now: Instant,
+    old_rate: u32,
+    new_rate: u32,
+    channels: u16,
+    format_changed: bool,
+) -> Effects<Effect> {
+    let event = Effect::Emit(AudioEvent::DeviceChanged { sample_rate: new_rate, channels });
+    match *phase {
+        Phase::Paused { heard, resume_draining, pending } => {
+            let unheard = match pending {
+                Some(PendingDevice::PauseRewind { total_written, heard_floor }) => {
+                    total_written.saturating_sub(heard_floor.max(heard))
+                }
+                _ => 0,
+            };
+            *phase = Phase::Paused { heard, resume_draining, pending: None };
+            if format_changed {
+                Effects::two(Effect::ClearBuffer, event)
+            } else if unheard > 0 {
+                Effects::two(Effect::RewindTail(unheard), event)
+            } else {
+                Effects::one(event)
+            }
+        }
+        Phase::Playing { written, segment_base, started, pending, .. } => {
+            let snapped = phase.heard_at(now, old_rate);
+            let total = match pending {
+                Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
+                _ => segment_base.saturating_add(written),
+            };
+            let unheard = total.saturating_sub(snapped);
+            *phase = Phase::Playing {
+                heard: snapped,
+                written: 0,
+                segment_base: snapped,
+                latency: 0,
+                anchor_at: now,
+                anchor_heard: snapped,
+                started,
+                underrun: false,
+                pending: None,
+            };
+            if format_changed {
+                Effects::two(Effect::ClearBuffer, event)
+            } else if unheard > 0 {
+                Effects::two(Effect::RewindTail(unheard), event)
+            } else {
+                Effects::one(event)
+            }
+        }
+        Phase::Draining { written, segment_base, pending, .. } => {
+            let snapped = phase.heard_at(now, old_rate);
+            let total = match pending {
+                Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
+                _ => segment_base.saturating_add(written),
+            };
+            let unheard = total.saturating_sub(snapped);
+            *phase = Phase::Draining {
+                heard: snapped,
+                written: 0,
+                segment_base: snapped,
+                latency: 0,
+                anchor_at: now,
+                anchor_heard: snapped,
+                drain_progress: None,
+                pending: None,
+            };
+            if format_changed {
+                Effects::two(Effect::ClearBuffer, event)
+            } else if unheard > 0 {
+                Effects::two(Effect::RewindTail(unheard), event)
+            } else {
+                Effects::one(event)
+            }
         }
         Phase::Ended { .. } | Phase::DeviceLost { .. } => Effects::none(),
     }

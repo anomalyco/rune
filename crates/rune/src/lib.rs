@@ -106,6 +106,8 @@ pub use audio::AudioOutputSpec;
 pub use audio::AudioOutputState;
 pub use audio::AudioPosition;
 pub use audio::AudioPushError;
+pub use audio::AudioRenderCallback;
+pub use audio::AudioRenderInfo;
 pub use audio::SampleFormat;
 pub use audio::list_audio_input_devices;
 pub use clipboard::ClipboardContent;

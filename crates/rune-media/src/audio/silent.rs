@@ -9,12 +9,13 @@ use std::time::Duration;
 /// `AudioPosition::latency`, pause-rewind, and drain behave like a real backend.
 const VIRTUAL_BUFFER_MS: u64 = 40;
 /// Maximum sleep between silent-sink writes while playing.
-const MAX_PACE: Duration = Duration::from_millis(10);
+const MAX_PACE_MS: u64 = 10;
 
 pub(crate) struct SilentDevice {
     sample_rate: u32,
     frame_bytes: usize,
     cap_frames: u64,
+    pace_delay: Duration,
     buffered_frames: u64,
     frac_nanos: u128,
     last_at: Option<Instant>,
@@ -23,11 +24,14 @@ pub(crate) struct SilentDevice {
 
 impl SilentDevice {
     pub(crate) fn new(spec: &ValidatedSpec, clock: ClockFn) -> Self {
-        let cap_frames = ((u64::from(spec.sample_rate) * VIRTUAL_BUFFER_MS) / 1_000).max(64);
+        let buffer_ms = spec.target_latency_ms(VIRTUAL_BUFFER_MS);
+        let cap_frames = ((u64::from(spec.sample_rate) * buffer_ms) / 1_000).max(64);
+        let pace_delay = Duration::from_millis((buffer_ms / 2).clamp(1, MAX_PACE_MS));
         Self {
             sample_rate: spec.sample_rate,
             frame_bytes: spec.frame_bytes,
             cap_frames,
+            pace_delay,
             buffered_frames: 0,
             frac_nanos: 0,
             last_at: None,
@@ -63,6 +67,12 @@ impl SinkDevice for SilentDevice {
         AudioBackend::Silent
     }
 
+    fn available_frames(&mut self) -> Result<Option<usize>, SinkError> {
+        self.advance();
+        let free = self.cap_frames.saturating_sub(self.buffered_frames);
+        Ok(Some(free.min(usize::MAX as u64) as usize))
+    }
+
     fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError> {
         self.advance();
         let frames = (pcm.len() / self.frame_bytes) as u64;
@@ -88,7 +98,7 @@ impl SinkDevice for SilentDevice {
         if self.buffered_frames < self.cap_frames {
             Duration::ZERO
         } else {
-            MAX_PACE
+            self.pace_delay
         }
     }
 }
