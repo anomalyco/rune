@@ -328,7 +328,9 @@ impl MarkdownStyle {
         self
     }
     /// Whether code blocks are coloured (on by default): fences in a language the highlighter
-    /// knows (see [`Markdown::highlight`]). Off, every code block draws in the text colour.
+    /// knows (see [`Markdown::highlight`]). Built-in colouring requires the default `syntax`
+    /// feature; when `syntax` is disabled without a custom highlighter, this is a no-op and
+    /// code blocks draw as plain monospace text. Off, every code block draws in the text colour.
     pub fn syntax_highlight(mut self, on: bool) -> Self {
         self.highlight = on;
         self

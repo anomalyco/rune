@@ -12,7 +12,9 @@ use std::path::PathBuf;
 
 use rune::text::TextSystem;
 use rune::{Cx, El, Env, Runtime, col};
+#[cfg(feature = "syntax")]
 use rune_kit::markdown::{Block, parse};
+#[cfg(feature = "syntax")]
 use rune_kit::syntax;
 use rune_kit::{Markdown, MarkdownStyle};
 
@@ -240,6 +242,7 @@ fn streaming_fence_light() { check("streaming-fence-light", render(STREAMING_FEN
 
 /// What the element tree can't show: each block's inline spans (emphasis, code, links) and the
 /// built-in highlighter's tokens for the first code fence.
+#[cfg(feature = "syntax")]
 #[test]
 fn parsed_blocks_and_highlights() {
     let blocks = parse(DOC);

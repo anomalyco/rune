@@ -1,7 +1,8 @@
 //! Regression and scaling tests for Markdown linear parsing, link-span merging, block-key
 //! resolution, tabbed code highlight shifting, and outside-list spacing.
 
-use std::cell::{Cell, RefCell};
+#[cfg(feature = "mermaid")]
+use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{Env, LinkPaint, Runtime, col};
@@ -229,6 +230,7 @@ fn tabbed_non_mono_code_shifts_highlights_without_losing_keys_or_styles() {
     );
 }
 
+#[cfg(feature = "mermaid")]
 #[test]
 fn frame_keys_memoise_settled_code_and_mermaid_blocks_across_streaming_tail() {
     use super::memo::{block_builds, reset_block_builds};

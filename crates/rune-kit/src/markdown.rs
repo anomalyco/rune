@@ -1,9 +1,9 @@
 //! Markdown (pulldown-cmark): headings, paragraphs, emphasis, inline code, code blocks, lists
 //! (with GFM task checkboxes; see [`Markdown::on_task`]), block quotes, rules, links, GFM tables,
 //! ```` ```diff ```` fences and (with the `mermaid` feature) ```` ```mermaid ```` diagrams,
-//! rendered from a [`MarkdownStyle`]. Fences in rust,
-//! js, ts, tsx, json, python, go, swift, sh, sql, html, css and yaml are syntax-coloured by
-//! [`crate::syntax`], or by an app's own highlighter ([`Markdown::highlight`]). Partial input
+//! rendered from a [`MarkdownStyle`]. Fences are syntax-coloured by [`crate::syntax`] when
+//! the default `syntax` feature is enabled (plain monospace otherwise), or by an app's own
+//! highlighter ([`Markdown::highlight`]). Partial input
 //! while streaming is fine: an unclosed fence is a code block that keeps growing (a diagram
 //! fence draws as it grows; see Diagrams).
 //!

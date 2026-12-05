@@ -357,8 +357,14 @@ impl Renderer<'_> {
     pub(in crate::markdown) fn syntax_spans(&self, code: &str, source: Option<&Source>) -> Vec<Span> {
         let Some(src) = source.filter(|_| self.s.highlight) else { return Vec::new() };
         let lang = src.lang.as_deref();
-        // The built-in highlighter leaves other languages plain; skip the cache for those.
+        // The built-in highlighter leaves other languages plain (and all languages plain without
+        // the `syntax` feature); skip the cache for those.
+        #[cfg(feature = "syntax")]
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return Vec::new();
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
             return Vec::new();
         }
         let Some(prefix) = code.get(..src.coloured) else { return Vec::new() };
