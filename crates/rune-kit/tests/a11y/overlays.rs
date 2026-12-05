@@ -476,6 +476,80 @@ fn toasts_announce_politely_and_their_buttons_reach_the_keyboard() {
 }
 
 #[test]
+fn toast_alert_role_live_override_and_custom_children_reach_a11y_and_web_mirror() {
+    #[derive(Default)]
+    struct Local {
+        role: Option<&'static str>,
+        live: Option<rune::LiveRegion>,
+        copies: usize,
+    }
+    fn view(s: &Local, _: &mut Cx<Local>) -> El {
+        let k = kit();
+        let mut toast = Toast::new("failed", "Export failed")
+            .description("Disk full")
+            .child(Progress::new(Some(0.5)).label("Export progress").build(&k).key("progress"))
+            .child(Button::new("Copy details").on_press(|s: &mut Local| s.copies += 1).build(&k).key("copy"))
+            .closable();
+        if let Some(r) = s.role {
+            toast = toast.role(r);
+        }
+        if let Some(live) = s.live {
+            toast = toast.live_region(live);
+        }
+        root(col(), [ToastRegion::new().toast(toast.build(&k)).build(&k)])
+    }
+    let mount_local = |role: Option<&'static str>, live: Option<rune::LiveRegion>| {
+        let mut rt = rune::Runtime::new(
+            Local { role, live, copies: 0 },
+            view,
+            (720.0, 480.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt
+    };
+
+    // role("alert") announces assertively in AccessKit and projects role="alert" to the web mirror;
+    // custom children remain accessible (outside the hidden header summary).
+    let mut rt_alert = mount_local(Some("alert"), None);
+    let tree = rt_alert.accessibility_json();
+    let toast = node(&tree, "failed");
+    assert_eq!(said(toast), ("alert", "Export failed"));
+    assert!(has(toast, "live-assertive"));
+    assert!(!has(toast, "live-polite"));
+    assert_eq!(node(toast, "progress")["role"], "progress-indicator");
+    let copy = node(toast, "copy");
+    assert_eq!(said(copy), ("button", "Copy details"));
+    assert!(can(copy, "focus"));
+    no_echo(&tree);
+    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt_alert.a11y_json()).unwrap();
+    assert!(
+        mirror.iter().any(|v| v["o"] == "alert" && v["t"] == "Export failed"),
+        "alert toast role and label reach web mirror: {mirror:?}",
+    );
+    assert!(rt_alert.accessibility_action("copy", Action::Click, None));
+    rt_alert.frame(0.0);
+    assert_eq!(rt_alert.state.copies, 1);
+
+    // Explicit LiveRegion::Off overrides the alert role's default assertive politeness.
+    let rt_muted = mount_local(Some("alert"), Some(rune::LiveRegion::Off));
+    let tree = rt_muted.accessibility_json();
+    let toast = node(&tree, "failed");
+    assert_eq!(said(toast), ("alert", "Export failed"));
+    assert!(!has(toast, "live-assertive"));
+    assert!(!has(toast, "live-polite"));
+
+    // Blank role is ignored and keeps the default polite status role.
+    let rt_blank = mount_local(Some("   "), None);
+    let tree = rt_blank.accessibility_json();
+    let toast = node(&tree, "failed");
+    assert_eq!(said(toast), ("status", "Export failed"));
+    assert!(has(toast, "live-polite"));
+}
+
+#[test]
 fn hover_card_role_and_label_reach_accessibility_tree_and_web_mirror() {
     struct Local {
         role: Option<&'static str>,
