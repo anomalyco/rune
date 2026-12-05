@@ -220,16 +220,64 @@ impl Default for TearOutSpec {
     }
 }
 
-/// One tab's place in the gesture: its index, the range it reorders in, and its pitch.
-#[derive(Clone, Copy, Debug)]
+/// One tab's place in the gesture: its index, the range it reorders in, its own pitch, and the
+/// strip's per-tab pitches for variable-width reordering.
+#[derive(Clone, Debug)]
 pub(super) struct Lane {
     pub index: usize,
     /// The partition it stays in: `lo..hi`.
     pub lo: usize,
     pub hi: usize,
     pub pitch: f32,
+    pub pitches: Rc<[f32]>,
     pub pinned: bool,
     pub tear: Option<TearOutSpec>,
+}
+
+impl Lane {
+    fn min_delta(&self) -> f32 {
+        let end = self.index.min(self.pitches.len());
+        let start = self.lo.min(end);
+        -self.pitches[start..end].iter().sum::<f32>()
+    }
+
+    fn max_delta(&self) -> f32 {
+        let end = self.hi.min(self.pitches.len());
+        let start = (self.index + 1).min(end);
+        self.pitches[start..end].iter().sum::<f32>()
+    }
+
+    /// Whether `along` is still over this partition (within one tab pitch of either end).
+    fn over(&self, along: f32) -> bool {
+        let margin = self.pitch.max(1.0);
+        (self.min_delta() - margin..=self.max_delta() + margin).contains(&along)
+    }
+
+    /// Resolves pointer travel `along` into `(to, clamped_delta)` using each neighbour's own
+    /// midpoint, matching [`GroupLane::resolve`] for variable-width tabs.
+    fn resolve(&self, along: f32) -> (usize, f32) {
+        let delta = along.clamp(self.min_delta().min(0.0), self.max_delta().max(0.0));
+        let mut to = self.index;
+        let len = self.pitches.len();
+        if delta > 0.0 {
+            let end = self.hi.min(len);
+            let mut acc = 0.0;
+            for j in (self.index + 1).min(end)..end {
+                let span = self.pitches[j];
+                if span == 0.0 { continue; }
+                if delta >= acc + span * 0.5 { acc += span; to = j; } else { break; }
+            }
+        } else if delta < 0.0 {
+            let end = self.index.min(len);
+            let mut acc = 0.0;
+            for j in (self.lo.min(end)..end).rev() {
+                let span = self.pitches[j];
+                if span == 0.0 { continue; }
+                if delta <= -(acc + span * 0.5) { acc += span; to = j; } else { break; }
+            }
+        }
+        (to, delta)
+    }
 }
 
 /// What a release did.
@@ -542,7 +590,7 @@ impl TabDragState {
         // A torn-out tab docks again only back over the strip: near it across, and along it
         // within a tab of its ends, not anywhere level with it.
         let pitch = lane.pitch.max(1.0);
-        let over = (((lane.lo as f32 - lane.index as f32) - 1.0) * pitch..=((lane.hi as f32 - lane.index as f32) * pitch)).contains(&along);
+        let over = lane.over(along);
         let detach = lane.tear.is_some_and(|t| if torn { across.abs() > t.reattach_distance || !over } else { across.abs() >= t.detach_distance });
         if detach {
             self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from: lane.index, offset }), grab, lifted };
@@ -553,10 +601,7 @@ impl TabDragState {
         if !reordering && along.hypot(across) < SLOP {
             return false;
         }
-        let min = (lane.lo as f32 - lane.index as f32) * pitch;
-        let max = (lane.hi.saturating_sub(1) as f32 - lane.index as f32) * pitch;
-        let delta = along.clamp(min.min(0.0), max.max(0.0));
-        let to = (lane.index as f32 + (delta / pitch).round()).max(0.0) as usize;
+        let (to, delta) = lane.resolve(along);
         let mode = TabDragMode::Reorder { from: lane.index, to, delta, pitch, pinned: lane.pinned };
         self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(mode), grab, lifted: Lifted::default() };
         true

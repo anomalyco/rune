@@ -16,11 +16,44 @@ const RADIUS: f32 = 6.0;
 /// The status and close slot (`tab-close`, 20 points, 4 in from the tab's end).
 const SLOT: f32 = 20.0;
 const SLOT_END: f32 = 4.0;
+/// Horizontal pill padding (`px(6.0)`), leading 16 pt mark, and 6 pt gap before the title.
+const LEAD_CHROME: f32 = 6.0 + 16.0 + 6.0 + 6.0;
+/// Trailing title margin reserving the status/close slot (`SLOT + SLOT_END`).
+const SLOT_ROOM: f32 = SLOT + SLOT_END;
+/// Trailing title margin under `hover_none` when both status mark and close button show at rest.
+const TOUCH_STATUS_ROOM: f32 = 44.0;
+/// Trailing title margin on a horizontal tab with no close button or status mark.
+const PLAIN_END: f32 = 4.0;
 /// Status dots: 7 points in the slot, 6 on an icon-only tab's avatar corner.
 const DOT: f32 = 7.0;
 const BADGE: f32 = 6.0;
 /// The title fades out over its last 16 points (`tab-nav.css`'s mask).
 const FADE: f32 = 16.0;
+
+/// The title font: `text-[13px] font-medium` with zero tracking (compact UI type has -0.04).
+pub(super) fn title_font(k: &Kit) -> rune::TextStyle {
+    rune::TextStyle { weight: k.ty.ui_medium.weight, tracking: 0.0, ..k.ty.ui_compact }
+}
+
+/// Trailing title margin for a horizontal content-sized tab: reserves the close/status slot at
+/// rest so hovering a short tab neither covers its label nor shifts neighbours.
+fn horizontal_trailing_margin(has_slot: bool, touch_status: bool) -> f32 {
+    if !has_slot {
+        PLAIN_END
+    } else if touch_status {
+        TOUCH_STATUS_ROOM
+    } else {
+        SLOT_ROOM
+    }
+}
+
+/// Intrinsic width in points of an unpinned horizontal tab from its shaped label and reserved
+/// trailing slot, before clamping to the strip's min/max bounds.
+pub(super) fn intrinsic_width(title: &str, has_slot: bool, touch_status: bool, font: rune::TextStyle) -> f32 {
+    let raw = rune::text::measure(title, &[], font, None).0;
+    let label_w = if raw.is_finite() { raw.max(0.0).ceil() } else { 0.0 };
+    LEAD_CHROME + label_w + horizontal_trailing_margin(has_slot, touch_status)
+}
 
 /// A prompt arriving in a background tab rings it once: in over 180 ms, out by 900 ms.
 static PULSE: [Beat; 3] = [
@@ -41,6 +74,8 @@ pub(super) struct Place {
     pub group_accent: Option<Color>,
     /// Its width across a horizontal strip; `None` fills a vertical one.
     pub width: Option<f32>,
+    /// Sized to its intrinsic label width (`TabOverflow::Scroll` in horizontal orientation).
+    pub content_width: bool,
     pub density: TabDensity,
     pub active: bool,
     /// A separator stands before it: neither it nor the tab before it is active. Either one's
@@ -118,8 +153,9 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     };
     // Without hover every closable tab shows its slot: the title fades 24 before the tab's end, 44 with a status mark beside the close button.
     let touch = st.hover_none && closable && !icon_only;
-    let room = if touch && status.is_some() { 44.0 } else { 24.0 };
-    let title = (!icon_only).then(|| title(&item.title, item.editor, &at, vertical, emphasized || touch, room, k));
+    let has_slot = closable || status.is_some();
+    let room = if touch && status.is_some() { TOUCH_STATUS_ROOM } else { SLOT_ROOM };
+    let title = (!icon_only).then(|| title(&item.title, item.editor, &at, TitleLook { vertical, emphasized: emphasized || touch, has_slot, room }, k));
     pill = match (item.subtitle, title) {
         (Some(sub), Some(t)) if vertical => {
             let sub = text(sub.into_owned()).key("subtitle").font(k.ty.ui_compact).color(c.text_muted).truncate_fade_width(FADE / k.ty.ui_compact.size).a11y_hidden();
@@ -255,6 +291,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
             select_early: st.select_on_drag_start,
             active: at.active,
             window_drag: item.window_drag,
+            drag_out: item.drag_out,
             scroll_key: &st.scroll_key,
             auto: &st.auto,
         });
@@ -285,11 +322,18 @@ fn lead(avatar: Option<El>, glyph: Option<&'static rune::Icon>, active: bool, ba
     )
 }
 
+struct TitleLook {
+    vertical: bool,
+    emphasized: bool,
+    has_slot: bool,
+    room: f32,
+}
+
 /// The title: clipped, never ellipsised, fading out before the status and close slot.
-fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized: bool, room: f32, k: &Kit) -> El {
+fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook, k: &Kit) -> El {
+    let TitleLook { vertical, emphasized, has_slot, room } = look;
     let c = &k.c;
-    // `text-[13px] font-medium` with no tracking, where the kit's compact UI type has -0.04.
-    let font = rune::TextStyle { weight: k.ty.ui_medium.weight, tracking: 0.0, ..k.ty.ui_compact };
+    let font = title_font(k);
     let ink = if at.active || editor.is_some() { c.text_base } else { c.text_faint };
     if let Some(field) = editor {
         return row().key("title").grow(1.0).shrink().min_w(0.0).mr(SLOT_END).child(field);
@@ -299,8 +343,24 @@ fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized
     // inherits it and the row's logical end fade (`clip_fade_linear(0, 0, FADE, 0)`) always
     // lands at the end of the title's own text, whether the strip runs LTR or RTL.
     let label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
-    // A compact tab hides its title while the status or close slot would cover it.
     let compact = at.density == TabDensity::Compact;
+    if at.content_width {
+        // Content-width tabs reserve the close/status slot at rest so hovering never covers a
+        // short label or shifts neighbours. Fade only when the label overflows its clamped box.
+        let margin = if has_slot { room } else { PLAIN_END };
+        let title_space = at.width.map_or(f32::INFINITY, |w| w - LEAD_CHROME - margin);
+        if compact && has_slot && title_space <= 0.0 {
+            if emphasized {
+                let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+                return row().key("title").grow(1.0).shrink().min_w(0.0).child(hidden(label.truncate_fade_width(0.0).opacity(0.0)).instant_changes());
+            }
+            let rest = label.dir(rune::Direction::Auto).truncate_fade_width(FADE / font.size);
+            return row().key("title").grow(1.0).shrink().min_w(0.0).mr(PLAIN_END).child(hidden(rest.group_opacity(1.0, 0.0)));
+        }
+        let fitted = label.dir(rune::Direction::Auto).truncate_fade_width(FADE / font.size);
+        return row().key("title").grow(1.0).shrink().min_w(0.0).mr(margin).child(fitted);
+    }
+    // A compact tab hides its title while the status or close slot would cover it.
     if compact && emphasized {
         // Hidden in place and in the rest colour, so nothing about it animates unseen.
         let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
@@ -316,7 +376,7 @@ fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized
     // At rest it fades only an overflowing title, 4 points from a horizontal tab's end. A compact
     // tab's hover hides it; a wider tab's hover shows it faded clear of the slot instead, in the
     // same place.
-    let end = if vertical { 0.0 } else { 4.0 };
+    let end = if vertical { 0.0 } else { PLAIN_END };
     let rest = label.clone().dir(rune::Direction::Auto).truncate_fade_width(FADE / font.size);
     if compact {
         return wrap.mr(end).child(hidden(rest.group_opacity(1.0, 0.0)));
