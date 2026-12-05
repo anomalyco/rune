@@ -183,6 +183,9 @@ fn wheel_event_metadata_reaches_on_wheel_and_on_wheel_any_unchanged() {
             .unrouted_dy(Some(-100.0))
             .page(false),
     );
+    // Advance past WHEEL_IDLE (0.1 s) so the consuming parent releases its unphased gesture lock
+    // and the next same-modifier wheel event bubbles from the child `on_wheel_any` again.
+    rt.frame(0.2);
     rt.wheel_event(
         WheelEvent::new(-350.0, 0.0)
             .at(50.0, 50.0)
@@ -191,6 +194,7 @@ fn wheel_event_metadata_reaches_on_wheel_and_on_wheel_any_unchanged() {
             .unrouted_dy(Some(-175.0))
             .page(true),
     );
+    rt.frame(0.2);
     rt.wheel_event(WheelEvent::new(0.0, -12.0).at(50.0, 50.0).precise(true));
     rt.frame(1.0 / 60.0);
 
