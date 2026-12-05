@@ -197,7 +197,8 @@ mod native {
                 }
                 Script::Accept(n) => {
                     let accepted = n.min(max_frames);
-                    s.captured.extend_from_slice(&pcm[..accepted * s.frame_bytes]);
+                    let bytes = accepted * s.frame_bytes;
+                    s.captured.extend_from_slice(&pcm[..bytes]);
                     self.0.1.notify_all();
                     Ok(accepted)
                 }
