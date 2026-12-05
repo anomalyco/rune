@@ -1,6 +1,6 @@
-//! Launch-at-login registration for desktop apps: [`status`], [`enable`], [`disable`] and
-//! [`set_enabled`] (also re-exported at the crate root as [`login_item_status`] and
-//! [`set_login_item`]).
+//! Launch-at-login registration for desktop apps: [`status`], [`enable`], [`disable`],
+//! [`set_enabled`] and [`open_settings`] (also re-exported at the crate root as
+//! [`login_item_status`] and [`set_login_item`]).
 //!
 //! Each desktop platform uses its native mechanism:
 //!
@@ -10,10 +10,12 @@
 //!   [`LoginItemOptions::macos_agent_plist`] is set. Launch arguments on macOS must live
 //!   statically in that bundled plist's `ProgramArguments` key (`LoginItemOptions::arg` / `args`
 //!   are Windows/Linux-only). When the person has disabled the app or agent in System Settings →
-//!   Login Items, `status` and `enable` report [`LoginItemStatus::RequiresApproval`]. Older macOS
-//!   releases return [`LoginItemStatus::Unsupported`]; unbundled binaries or a missing bundled
-//!   LaunchAgent plist report [`LoginItemStatus::NotFound`] from `status` and an error from
-//!   `enable` / `disable` (never falling back to `mainAppService`).
+//!   Login Items, `status` and `enable` report [`LoginItemStatus::RequiresApproval`], and
+//!   [`open_settings`] opens that System Settings pane via
+//!   `SMAppService.openSystemSettingsLoginItems`. Older macOS releases return
+//!   [`LoginItemStatus::Unsupported`] / [`LoginItemError::Unsupported`]; unbundled binaries or a
+//!   missing bundled LaunchAgent plist report [`LoginItemStatus::NotFound`] from `status` and an
+//!   error from `enable` / `disable` (never falling back to `mainAppService`).
 //! - **Windows**: the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` registry value
 //!   scoped to the app's id, quoting the running executable and any extra arguments for
 //!   `CommandLineToArgvW`. Also inspects `Explorer\StartupApproved\Run` so an entry disabled by
@@ -54,8 +56,9 @@ mod tests;
 #[cfg(any(test, target_os = "windows"))]
 mod windows;
 
-/// Environment variable that, when set to `memory`, switches [`status`], [`enable`] and
-/// [`disable`] to the process-wide in-memory backend instead of touching the host OS.
+/// Environment variable that, when set to `memory`, switches [`status`], [`enable`],
+/// [`disable`] and [`open_settings`] to the process-wide in-memory backend instead of touching the
+/// host OS.
 pub const MEMORY_ENV: &str = "RUNE_LOGIN_ITEM";
 
 /// Whether the app is currently registered to launch at login.
@@ -295,6 +298,24 @@ pub fn set_enabled_with(
     if enabled { enable_with(options) } else { disable_with(options) }
 }
 
+/// Opens the operating system's Login Items settings pane so the person can review or approve the
+/// app's launch-at-login entry (for example when [`status`] or [`enable`] reports
+/// [`LoginItemStatus::RequiresApproval`]).
+///
+/// - **macOS 13+**: calls `SMAppService.openSystemSettingsLoginItems`
+///   (`ServiceManagement.framework`).
+/// - **Older macOS, Windows, Linux, web, Android, iOS**: returns [`LoginItemError::Unsupported`].
+/// - **Headless / memory backend** ([`MEMORY_ENV`]`=memory`, tests, headless runs): returns
+///   `Ok(())` without launching system settings.
+///
+/// Blocks briefly while handing off to the OS; call off the UI thread.
+pub fn open_settings() -> Result<(), LoginItemError> {
+    if headless() {
+        return Ok(());
+    }
+    system::open_settings()
+}
+
 /// Crate-root alias for [`status`].
 pub fn login_item_status() -> LoginItemStatus {
     status()
@@ -472,5 +493,11 @@ mod system {
 
     pub(super) fn disable(_: &LoginItemOptions) -> Result<LoginItemStatus, LoginItemError> {
         Err(LoginItemError::Unsupported("this platform does not support login items".into()))
+    }
+
+    pub(super) fn open_settings() -> Result<(), LoginItemError> {
+        Err(LoginItemError::Unsupported(
+            "this platform does not support opening login item settings".into(),
+        ))
     }
 }
