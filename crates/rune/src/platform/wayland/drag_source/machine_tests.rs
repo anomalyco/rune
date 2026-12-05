@@ -283,7 +283,7 @@ fn compositor_event_order_variants_and_escape_after_hover_send_behave_per_protoc
     let cancel_fx = step(&mut state, Event::Cancelled { drag_id: 21 });
     assert!(cancel_fx.contains(&Effect::Complete { drag_id: 21, outcome: DragOutcome::Cancelled }));
 
-    // 3. v3 DropPerformed followed by target refusing (Cancelled instead of Finished) -> Cancelled.
+    // 3. v3 DropPerformed followed by target refusing (Cancelled instead of Finished) -> NotAccepted.
     let _ = step(&mut state, Event::Start {
         drag_id: 22, seat: 1, origin_surface: 1, serial: 3, version: 3,
         within_app: false, offers, actions_mask: DND_ACTION_COPY, with_icon: false,
@@ -291,7 +291,7 @@ fn compositor_event_order_variants_and_escape_after_hover_send_behave_per_protoc
     let _ = step(&mut state, Event::Action { drag_id: 22, mask: DND_ACTION_COPY });
     let _ = step(&mut state, Event::DropPerformed { drag_id: 22 });
     let drop_cancel_fx = step(&mut state, Event::Cancelled { drag_id: 22 });
-    assert!(drop_cancel_fx.contains(&Effect::Complete { drag_id: 22, outcome: DragOutcome::Cancelled }));
+    assert!(drop_cancel_fx.contains(&Effect::Complete { drag_id: 22, outcome: DragOutcome::NotAccepted }));
     assert_eq!(state, State::Idle);
 }
 
@@ -404,7 +404,7 @@ fn v3_ask_action_resolves_after_drop_performed_or_cancels_cleanly() {
     assert!(end_fx.contains(&Effect::Complete { drag_id: 41, outcome: DragOutcome::Copied }));
     assert_eq!(state, State::Idle);
 
-    // 3. Ask negotiated before drop -> DropPerformed -> user cancels menu (Cancelled) => Cancelled.
+    // 3. Ask negotiated before drop -> DropPerformed -> user cancels menu (Cancelled) => NotAccepted.
     let _ = step(&mut state, Event::Start {
         drag_id: 42, seat: 1, origin_surface: 5, serial: 12, version: 3,
         within_app: false, offers: offers.clone(), actions_mask: offered, with_icon: false,
@@ -412,7 +412,7 @@ fn v3_ask_action_resolves_after_drop_performed_or_cancels_cleanly() {
     let _ = step(&mut state, Event::Action { drag_id: 42, mask: DND_ACTION_ASK });
     let _ = step(&mut state, Event::DropPerformed { drag_id: 42 });
     let cancel_fx = step(&mut state, Event::Cancelled { drag_id: 42 });
-    assert!(cancel_fx.contains(&Effect::Complete { drag_id: 42, outcome: DragOutcome::Cancelled }));
+    assert!(cancel_fx.contains(&Effect::Complete { drag_id: 42, outcome: DragOutcome::NotAccepted }));
     assert_eq!(state, State::Idle);
 
     // 4. Unresolved Ask when Finished arrives falls back safely to Copied when Copy was offered.
@@ -439,4 +439,24 @@ fn report_done_delivers_outcome_and_catches_callback_panics() {
 
     // A panicking user callback must be caught rather than unwinding through Wayland dispatch.
     super::report_done(Box::new(|_| panic!("user drag callback panic")), DragOutcome::Cancelled);
+}
+
+#[test]
+fn v3_abort_after_drop_performed_still_reports_cancelled() {
+    let offers = assemble_offers([], &[], None, Some("payload"));
+    for (drag_id, ev) in [
+        (50, Event::WindowClosed { surface: 5 }),
+        (51, Event::DisplayLost),
+        (52, Event::Shutdown),
+    ] {
+        let mut state = State::Idle;
+        let _ = step(&mut state, Event::Start {
+            drag_id, seat: 1, origin_surface: 5, serial: 1, version: 3,
+            within_app: false, offers: offers.clone(), actions_mask: DND_ACTION_COPY, with_icon: false,
+        });
+        let _ = step(&mut state, Event::DropPerformed { drag_id });
+        let fx = step(&mut state, ev);
+        assert!(fx.contains(&Effect::Complete { drag_id, outcome: DragOutcome::Cancelled }));
+        assert_eq!(state, State::Idle);
+    }
 }
