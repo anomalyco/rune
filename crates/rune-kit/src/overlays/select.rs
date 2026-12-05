@@ -31,6 +31,74 @@ pub enum SelectAppearance {
     Field,
 }
 
+/// One option in a [`Select`] with a stable identifier distinct from its display label.
+///
+/// Use with [`Select::options`] when option labels can repeat or when application state stores
+/// a stable value ID independently of the visible text.
+///
+/// ```
+/// use rune_kit::{Select, SelectOption};
+///
+/// let options = [
+///     SelectOption::new("pool-a", "Fast").detail("Pool A"),
+///     SelectOption::new("pool-b", "Fast").detail("Pool B"),
+/// ];
+/// let _select = Select::options("storage", &options).current(Some("pool-b"));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectOption {
+    id: String,
+    label: String,
+    group: Option<String>,
+    detail: Option<String>,
+}
+
+impl SelectOption {
+    /// Creates an option with a stable `id` and display `label`.
+    ///
+    /// `id` should be unique within a [`Select`]: each option row is keyed `{key}-option-{id}`,
+    /// and [`Select::current`], [`Select::highlighted`], [`Select::step_closed`], and
+    /// [`Select::on_choose`] match and report `id` while the trigger and listbox display `label`.
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            group: None,
+            detail: None,
+        }
+    }
+
+    /// Optional section header this option appears under. Consecutive options with the same
+    /// group share one header row; blank values are ignored.
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = crate::nonblank(group);
+        self
+    }
+
+    /// Secondary description text exposed to assistive technology (matching [`Select::details`]).
+    /// Blank values are ignored.
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = crate::nonblank(detail);
+        self
+    }
+
+    /// Returns this option's stable identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns this option's display label.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+impl From<&SelectOption> for SelectOption {
+    fn from(option: &SelectOption) -> Self {
+        option.clone()
+    }
+}
+
 type Choose = Box<dyn Fn(&str) -> Box<dyn FnOnce(El) -> El>>;
 type StepClosed = Box<dyn FnOnce(El, Vec<String>, Option<String>) -> El>;
 
@@ -49,10 +117,13 @@ fn step_option<'a>(options: &'a [String], current: Option<&str>, down: bool) -> 
     Some(options[next].as_str())
 }
 
-/// `Select::new("fruit", &FRUITS).current(s.fruit.as_deref()).open(..).on_choose(|s, v| ..)`.
+/// `Select::new("fruit", &FRUITS).current(s.fruit.as_deref()).open(..).on_choose(|s, v, _| ..)`.
+///
+/// Use [`Select::options`] with [`SelectOption`] when labels can repeat or values have stable IDs.
 pub struct Select {
     key: String,
-    options: Vec<(Option<String>, String)>,
+    options: Vec<SelectOption>,
+    keyed_options: bool,
     details: Vec<Option<String>>,
     width: f32,
     fill: bool,
@@ -82,7 +153,14 @@ impl Select {
     pub fn new<S: AsRef<str>>(key: impl Into<String>, options: &[S]) -> Select {
         Select {
             key: key.into(),
-            options: options.iter().map(|o| (None, o.as_ref().to_owned())).collect(),
+            options: options
+                .iter()
+                .map(|o| {
+                    let label = o.as_ref().to_owned();
+                    SelectOption { id: label.clone(), label, group: None, detail: None }
+                })
+                .collect(),
+            keyed_options: false,
             details: Vec::new(),
             width: 280.0,
             fill: false,
@@ -108,10 +186,48 @@ impl Select {
             dismiss: None,
         }
     }
+    /// Options with stable IDs distinct from their display labels (following
+    /// [`crate::ComboboxOption`]).
+    ///
+    /// Selection ([`Self::current`]), highlighting ([`Self::highlighted`]), row element keys
+    /// (`{key}-option-{id}`), closed arrow stepping ([`Self::step_closed`]), and
+    /// [`Self::on_choose`] operate on each option's ID, while the trigger and listbox display
+    /// its label. When [`Self::current`] matches no option, the trigger shows
+    /// [`Self::placeholder`] with no accessibility value (matching [`crate::Combobox`]).
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Select, SelectOption};
+    /// # struct App { storage: String }
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// let options = [
+    ///     SelectOption::new("pool-a", "Fast").detail("Pool A"),
+    ///     SelectOption::new("pool-b", "Fast").detail("Pool B"),
+    /// ];
+    /// let _trigger = Select::options("storage", &options)
+    ///     .current(Some("pool-b"))
+    ///     .on_choose(|s: &mut App, id, _| s.storage = id.to_owned())
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn options(
+        key: impl Into<String>,
+        options: impl IntoIterator<Item = impl Into<SelectOption>>,
+    ) -> Select {
+        let mut s = Select::new::<&str>(key, &[]);
+        s.options = options.into_iter().map(Into::into).collect();
+        s.keyed_options = true;
+        s
+    }
     /// Options under section headers: `(group, option)` pairs, in order.
     pub fn grouped(key: impl Into<String>, options: &[(&str, &str)]) -> Select {
         let mut s = Select::new::<&str>(key, &[]);
-        s.options = options.iter().map(|(g, o)| (Some((*g).to_owned()), (*o).to_owned())).collect();
+        s.options = options
+            .iter()
+            .map(|(g, o)| {
+                let label = (*o).to_owned();
+                SelectOption { id: label.clone(), label, group: Some((*g).to_owned()), detail: None }
+            })
+            .collect();
         s
     }
     /// Secondary text after each option (in option order; `None` for none).
@@ -156,6 +272,8 @@ impl Select {
         self.menu_width = w.is_finite().then_some(w.max(0.0));
         self
     }
+    /// The currently chosen option (its display label for [`Self::new`]/[`Self::grouped`], or its
+    /// [`SelectOption::id`] for [`Self::options`]).
     pub fn current(mut self, c: Option<&str>) -> Self {
         self.current = c.map(str::to_owned);
         self
@@ -254,7 +372,8 @@ impl Select {
         self.appearance = a;
         self
     }
-    /// The keyboard-highlighted option while open.
+    /// The keyboard-highlighted option while open (its display label for
+    /// [`Self::new`]/[`Self::grouped`], or its [`SelectOption::id`] for [`Self::options`]).
     pub fn highlighted(mut self, o: Option<&str>) -> Self {
         self.highlighted = o.map(str::to_owned);
         self
@@ -337,7 +456,8 @@ impl Select {
         self.modal_wheel_outside = enabled;
         self
     }
-    /// Choosing an option: `f(state, option, tx)`.
+    /// Choosing an option: `f(state, value, tx)`, where `value` is the option label for
+    /// [`Self::new`]/[`Self::grouped`] or [`SelectOption::id`] for [`Self::options`].
     pub fn on_choose<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static) -> Self {
         let step = f.clone();
         self.choose = Some(Box::new(move |v: &str| {
@@ -384,9 +504,9 @@ impl Select {
         let mut group: Option<&str> = None;
         let mut after_item = false;
         let count = self.options.len();
-        for (i, (g, o)) in self.options.iter().enumerate() {
-            if g.as_deref() != group {
-                group = g.as_deref();
+        for (i, opt) in self.options.iter().enumerate() {
+            if opt.group.as_deref() != group {
+                group = opt.group.as_deref();
                 if let Some(g) = group {
                     list = list.child(
                         row()
@@ -399,12 +519,17 @@ impl Select {
                     after_item = false;
                 }
             }
-            let selected = self.current.as_deref() == Some(o.as_str());
+            let selected = self.current.as_deref() == Some(opt.id.as_str());
+            let row_key = if self.keyed_options {
+                format!("{}-option-{}", self.key, opt.id)
+            } else {
+                format!("option{i}")
+            };
             let mut item = row()
-                .key(format!("option{i}"))
+                .key(row_key)
                 .role("option")
                 .focusable(true).focus_selected(selected)
-                .label(o.clone())
+                .label(opt.label.clone())
                 .position_in_set(i + 1, count)
                 .h(row_m.height)
                 .pl(12.0)
@@ -414,21 +539,21 @@ impl Select {
                 .radius(row_m.radius)
                 .mt(if after_item { 2.0 } else { 0.0 })
                 .child(
-                    text(o.clone()).key("label").font(k.ty.ui_compact).color(c.text_base).grow(1.0).shrink().truncate().a11y_hidden(),
+                    text(opt.label.clone()).key("label").font(k.ty.ui_compact).color(c.text_base).grow(1.0).shrink().truncate().a11y_hidden(),
                 )
                 .child(el().key("indicator").size(16.0, 16.0).center().a11y_hidden().child(
                     icon(k.glyph.check_small, 14.0).color(c.icon_base).opacity(if selected { 1.0 } else { 0.0 }),
                 ));
-            if let Some(d) = self.details.get(i).cloned().flatten() {
+            if let Some(d) = self.details.get(i).and_then(|d| d.as_deref()).or(opt.detail.as_deref()) {
                 item = item.description(d);
             }
-            if self.highlighted.as_deref() == Some(o.as_str()) {
+            if self.highlighted.as_deref() == Some(opt.id.as_str()) {
                 item = item.fill(c.hover);
             } else {
                 item = item.focus_highlight(c.hover);
             }
             if let Some(f) = &self.choose {
-                item = f(o)(item);
+                item = f(&opt.id)(item);
             }
             list = list.child(item);
             after_item = true;
@@ -467,13 +592,20 @@ impl Select {
         let disabled = self.state == State::Disabled;
         let anchor_key = trigger_key(&self.key);
         let red = self.invalid && !disabled && k.invalid_text;
-        let (label, ink) = match &self.current {
+        let current_label = self.current.as_deref().and_then(|id| {
+            if self.keyed_options {
+                self.options.iter().find(|opt| opt.id == id).map(|opt| opt.label.clone())
+            } else {
+                Some(id.to_owned())
+            }
+        });
+        let (label, ink) = match &current_label {
             Some(v) => (v.clone(), if red { c.danger.fg } else { c.text_base }),
             None => (self.placeholder.clone(), if red { c.danger.fg } else { c.text_faint }),
         };
         let icon_ink = if red {
             c.danger.fg
-        } else if self.current.is_some() {
+        } else if current_label.is_some() {
             c.icon_base
         } else {
             c.icon_muted
@@ -486,7 +618,7 @@ impl Select {
         let mut trigger = row().key(anchor_key.clone()).role("combobox").label(name)
             .expanded(self.open).disabled(disabled).center_y()
             .focusable(!disabled);
-        if let Some(v) = &self.current {
+        if let Some(v) = &current_label {
             trigger = trigger.a11y_value(v.clone());
         }
         trigger = match self.appearance {
@@ -572,7 +704,7 @@ impl Select {
             trigger = f(trigger);
         }
         if self.step_closed && !self.open && let Some(step) = self.step_key.take() {
-            let options: Vec<String> = self.options.iter().map(|(_, o)| o.clone()).collect();
+            let options: Vec<String> = self.options.iter().map(|opt| opt.id.clone()).collect();
             trigger = step(trigger, options, self.current.clone());
         }
         trigger
