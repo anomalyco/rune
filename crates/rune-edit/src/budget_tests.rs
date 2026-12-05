@@ -240,12 +240,13 @@ fn multi_caret_shares_remaining_budget_for_typing_paste_and_ime() {
     e.ime(&Ime::Commit("z".into()));
     assert_eq!((e.text.as_str(), e.history_len()), ("🦀xab", hist));
 
-    // Shared budget across multi-caret paste (both broadcast and per-line).
+    // Shared budget across multi-caret per-line paste (carets at start and end of "ab").
     let mut p = TextEdit::new("ab").with_input_budget(InputBudget::utf16_user(5));
     p.set_caret(0);
     assert!(p.add_caret(2));
     p.paste("12\n34");
-    assert_eq!(p.text, "12a3b");
+    assert_eq!(p.text, "12ab3");
+    assert_eq!(p.carets(), vec![Caret::caret(2), Caret::caret(5)]);
     assert_eq!(p.text.encode_utf16().count(), 5);
 }
 
@@ -290,12 +291,12 @@ fn multi_caret_selections_pool_budget_and_preserve_unspent_or_rejected_selection
     assert_eq!(mixed.text, "bcd");
     assert_eq!(mixed.carets(), vec![Caret::caret(0), Caret::selection(1, 2)]);
 
-    // Multi-caret programmatic insert follows BudgetScope.
+    // Multi-caret programmatic insert follows BudgetScope (carets at start and end of "ab").
     let mut prog = TextEdit::new("ab").with_input_budget(InputBudget::utf16_user(3));
     prog.set_caret(0);
     assert!(prog.add_caret(2));
     prog.insert("🦀");
-    assert_eq!(prog.text, "🦀a🦀b", "UserInputOnly allows programmatic multi-caret insert");
+    assert_eq!(prog.text, "🦀ab🦀", "UserInputOnly allows programmatic multi-caret insert");
 
     let mut capped = TextEdit::new("ab").with_input_budget(InputBudget::utf16(4));
     capped.set_caret(0);
@@ -336,22 +337,23 @@ fn large_16384_utf16_prompt_budget_and_secure_field() {
 fn replace_text_recorded_creates_discrete_undo_step_and_restores_state() {
     let mut e = TextEdit::new("");
     typed(&mut e, "draft");
-    assert_eq!(e.history_len(), (2, 0)); // "d" (into empty) + "raft" (open typing run)
+    // Plain fields coalesce the whole typing run into one step (only rich fields split `into_empty`).
+    assert_eq!(e.history_len(), (1, 0));
 
     // Recall 1 does NOT coalesce into the open typing run for "draft".
     e.replace_text_recorded("git status");
     assert_eq!((e.text.as_str(), e.anchor, e.focus), ("git status", 10, 10));
-    assert_eq!(e.history_len(), (3, 0));
+    assert_eq!(e.history_len(), (2, 0));
 
     // Recall 2 adds its own step.
     e.replace_text_recorded("cargo build");
     assert_eq!((e.text.as_str(), e.anchor, e.focus), ("cargo build", 11, 11));
-    assert_eq!(e.history_len(), (4, 0));
+    assert_eq!(e.history_len(), (3, 0));
 
     // Subsequent typing starts a new step instead of merging into recall 2.
     typed(&mut e, "!");
     assert_eq!(e.text, "cargo build!");
-    assert_eq!(e.history_len(), (5, 0));
+    assert_eq!(e.history_len(), (4, 0));
 
     // Undo / redo step cleanly through every state.
     e.undo();
@@ -361,16 +363,16 @@ fn replace_text_recorded_creates_discrete_undo_step_and_restores_state() {
     e.undo();
     assert_eq!(e.text, "draft");
     e.undo();
-    assert_eq!(e.text, "d");
-    e.undo();
     assert_eq!(e.text, "");
 
     e.redo();
-    e.redo();
+    assert_eq!(e.text, "draft");
     e.redo();
     assert_eq!(e.text, "git status");
     e.redo();
     assert_eq!(e.text, "cargo build");
+    e.redo();
+    assert_eq!(e.text, "cargo build!");
 }
 
 #[test]
@@ -399,18 +401,22 @@ fn replace_text_recorded_edge_cases_selections_rich_ime_budget_group_secure() {
     assert_eq!(same.preedit(), None, "active IME composition is cancelled");
 
     // 3. Rich text marks/blocks/soft_breaks cleared on recall and restored on undo (even for same text).
+    // Place Mark::Bold on the Paragraph line ("body") because Heading lines strip redundant Bold.
+    let body_bold = MarkRange { start: 6, end: 10, mark: Mark::Bold };
     let mut rich = TextEdit::from_parts(
         "title\nbody",
-        vec![MarkRange { start: 0, end: 5, mark: Mark::Bold }],
+        vec![body_bold.clone()],
         vec![Block::Heading(1), Block::Paragraph],
     )
     .with_soft_breaks(vec![1]);
+    assert_eq!(rich.marks(), std::slice::from_ref(&body_bold));
     rich.replace_text_recorded("title\nbody");
     assert!(rich.marks().is_empty());
     assert_eq!(rich.blocks(), &[Block::Paragraph, Block::Paragraph]);
+    assert!(rich.soft_breaks().is_empty());
     assert_eq!(rich.history_len(), (1, 0));
     rich.undo();
-    assert_eq!(rich.marks().len(), 1);
+    assert_eq!(rich.marks(), &[body_bold]);
     assert_eq!(rich.blocks(), &[Block::Heading(1), Block::Paragraph]);
     assert_eq!(rich.soft_breaks(), &[1]);
 
