@@ -766,6 +766,13 @@ impl<S: 'static> Runtime<S> {
         let (core, app) = self.split();
         core.selection(&app)
     }
+    /// Logical endpoints of the active selection when both ends lie inside the same virtual list
+    /// (`El::virtual_rows` or `El::virtualize`), without building intermediate offscreen rows or
+    /// materializing the full selected string.
+    #[inline(always)]
+    pub fn virtual_document_selection(&self) -> Option<VirtualDocumentCopyRange> {
+        self.core().virtual_document_selection()
+    }
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn copy_text(&self) -> Option<String> {

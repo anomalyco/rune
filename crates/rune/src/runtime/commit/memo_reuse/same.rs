@@ -339,6 +339,7 @@ fn same_handlers(
         on_scroll_offset,
         selection_copy,
         selection_copy_html,
+        virtual_document_copy,
         on_selection_change,
         cursor,
         no_disabled_cursor,
@@ -425,6 +426,11 @@ fn same_handlers(
         && opt_rc_eq(&a.on_scroll_offset, on_scroll_offset)
         && opt_rc_eq(&a.selection_copy, selection_copy)
         && opt_rc_eq(&a.selection_copy_html, selection_copy_html)
+        && match (&a.virtual_document_copy, virtual_document_copy) {
+            (None, None) => true,
+            (Some(va), Some(vb)) => va.revision == vb.revision && Rc::ptr_eq(&va.call, &vb.call),
+            _ => false,
+        }
         && opt_rc_eq(&a.on_selection_change, on_selection_change)
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor

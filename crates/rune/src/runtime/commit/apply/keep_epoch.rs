@@ -350,7 +350,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         edge_drags, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom,
         on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
         on_drawn_layout, on_visible, on_mount, drawn_rect, on_scroll_offset, selection_copy,
-        selection_copy_html, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
+        selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
         #[cfg(debug_assertions)]
         sites: _,
     } = &**b;
@@ -426,6 +426,8 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
+        && a.virtual_document_copy.as_ref().map(|v| v.revision)
+            == virtual_document_copy.as_ref().map(|v| v.revision)
         && a.on_selection_change.is_some() == on_selection_change.is_some()
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor

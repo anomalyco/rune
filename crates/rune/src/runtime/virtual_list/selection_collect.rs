@@ -27,7 +27,7 @@ impl RuntimeCore {
         let f = self.focus_holder_end(h)?;
         let node_for = |e: EndRef| match e {
             EndRef::Mounted(i) => Some(i),
-            EndRef::Offscreen(vi, ti) => self.live(&self.offscreen_text(vi, ti).list_path),
+            EndRef::Offscreen(vi, ti) => self.selection_live(&self.offscreen_text(vi, ti).list_path),
         };
         let (n0, n1) = (node_for(h)?, node_for(f)?);
         if let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1) {

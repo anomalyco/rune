@@ -307,6 +307,10 @@ tx_cold_fields! {
             shortcut_activation_token: Option<String>,
             /// Focused mounted text field's layout snapshot during key dispatch, for [`Tx::input_visual_line`](super::Tx::input_visual_line) and [`Tx::input_at_visual_edge`](super::Tx::input_at_visual_edge).
             input_visual: Option<Rc<super::InputVisualSnapshot>>,
+            /// Logical endpoints (and lazy `TextSelection` materializer when covered by
+            /// `El::virtual_document_copy`) for `Tx::virtual_document_selection` and
+            /// `Tx::text_selection`.
+            virtual_selection: Option<Rc<crate::runtime::selectable::LazyVirtualSelection>>,
         }
     }
 

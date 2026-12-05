@@ -37,16 +37,29 @@ mod selection_toolbar;
 mod text_selection;
 pub(crate) use copy_join::CopyJoin;
 pub(crate) use selection_toolbar::OnPress;
-pub use text_selection::{SelectedText, SelectionChange, TextSelection};
+pub(crate) use text_selection::LazyVirtualSelection;
+pub use text_selection::{
+    SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
+};
 
 /// The commit, the selection's ends and whether a press is making it: what a selection read
 /// from them depends on.
 type Basis = (u64, Option<String>, usize, usize, Option<String>, bool);
 
-/// `Tx::text_selection`'s snapshot and what it was taken from.
+/// Cached snapshot for `Tx::text_selection` and `Tx::virtual_document_selection`.
 pub(in crate::runtime) struct Snapshot {
     from: Basis,
     selection: Option<Rc<TextSelection>>,
+    virtual_selection: Option<Rc<LazyVirtualSelection>>,
+}
+
+/// What an `El::on_selection_change` watcher last heard: either an eager `TextSelection` (plus
+/// optional virtual endpoints) or a lazy `El::virtual_document_copy` endpoint snapshot compared
+/// purely by logical range.
+#[derive(Clone)]
+pub(super) enum HeardSelection {
+    Full(Rc<TextSelection>, Option<Rc<LazyVirtualSelection>>),
+    Lazy(Rc<LazyVirtualSelection>),
 }
 
 /// What each `El::on_selection_change` element last heard, by path, and what that was checked
@@ -54,7 +67,7 @@ pub(in crate::runtime) struct Snapshot {
 #[derive(Default)]
 pub(in crate::runtime) struct Heard {
     from: Option<Basis>,
-    by_path: HashMap<String, Rc<TextSelection>>,
+    by_path: HashMap<String, HeardSelection>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,14 +276,25 @@ impl caret::TextInputState {
             sel.and_then(|s| s.far.as_ref()).map(|f| f.path.clone()), phase.dragging())
     }
 
-    pub(super) fn cached_selection_snapshot(&self, commits: u64) -> Option<Option<Rc<TextSelection>>> {
+    pub(super) fn cached_selection_snapshot(
+        &self,
+        commits: u64,
+    ) -> Option<(Option<Rc<TextSelection>>, Option<Rc<LazyVirtualSelection>>)> {
         let cache = self.sel_snapshot.borrow();
-        cache.as_ref().filter(|s| self.same_selection_basis(commits, &s.from)).map(|s| s.selection.clone())
+        cache
+            .as_ref()
+            .filter(|s| self.same_selection_basis(commits, &s.from))
+            .map(|s| (s.selection.clone(), s.virtual_selection.clone()))
     }
 
-    pub(super) fn cache_selection_snapshot(&self, commits: u64, selection: Option<Rc<TextSelection>>) {
+    pub(super) fn cache_selection_snapshot(
+        &self,
+        commits: u64,
+        selection: Option<Rc<TextSelection>>,
+        virtual_selection: Option<Rc<LazyVirtualSelection>>,
+    ) {
         let from = self.selection_basis(commits);
-        *self.sel_snapshot.borrow_mut() = Some(Snapshot { from, selection });
+        *self.sel_snapshot.borrow_mut() = Some(Snapshot { from, selection, virtual_selection });
     }
 }
 
@@ -411,6 +435,11 @@ impl RuntimeCore {
     /// The selection as [`Tx::text_selection`] reads it, `None` with nothing selected.
     pub(crate) fn selection(&self, app: &dyn ViewDriver) -> Option<TextSelection> {
         if self.selection_spans_unmounted() {
+            if let Some(lazy) = self.lazy_virtual_selection().filter(LazyVirtualSelection::has_provider)
+                && let Some(sel) = lazy.try_provider_selection()
+            {
+                return Some(sel);
+            }
             return self.collect_virtual_selection(app, None);
         }
         let ranges = self.selection_ranges();
@@ -419,15 +448,32 @@ impl RuntimeCore {
         Some(TextSelection { texts, text: self.joined(&ranges), backward: self.selection_backward(), truncated: false })
     }
 
-    /// [`Runtime::selection`] for a handler's `Tx`, kept until a commit or the selection changes.
-    pub(in crate::runtime) fn selection_snapshot(&self, app: &dyn ViewDriver) -> Option<Rc<TextSelection>> {
-        self.edit.selectable.phase.selection()?;
+    /// Cached selection snapshot for a handler's `Tx` and `El::on_selection_change`. When an
+    /// `El::virtual_document_copy` provider covers the selection, leaves `selection` as `None` and
+    /// returns the lazy endpoint wrapper so handlers never build intermediate rows or materialize
+    /// the full string unless they explicitly call `Tx::text_selection` / `SelectionChange::selection`.
+    pub(in crate::runtime) fn selection_state_snapshot(
+        &self,
+        app: &dyn ViewDriver,
+    ) -> (Option<Rc<TextSelection>>, Option<Rc<LazyVirtualSelection>>) {
+        if self.edit.selectable.phase.selection().is_none() {
+            return (None, None);
+        }
         if let Some(cached) = self.edit.cached_selection_snapshot(self.commit.commits) {
             return cached;
         }
-        let selection = self.selection(app).map(Rc::new);
-        self.edit.cache_selection_snapshot(self.commit.commits, selection.clone());
-        selection
+        let virtual_selection = self.lazy_virtual_selection().map(Rc::new);
+        let selection = if virtual_selection.as_ref().is_some_and(|v| v.has_provider()) {
+            None
+        } else {
+            self.selection(app).map(Rc::new)
+        };
+        self.edit.cache_selection_snapshot(
+            self.commit.commits,
+            selection.clone(),
+            virtual_selection.clone(),
+        );
+        (selection, virtual_selection)
     }
 
     /// The `El::on_selection_change` calls owed since the last check: each element whose part
@@ -461,17 +507,26 @@ impl RuntimeCore {
         if self.edit.sel_heard.by_path.is_empty() && !watchers.iter().any(|&w| selected.iter().any(|&j| inside(w, j))) {
             return Vec::new();
         }
-        let sel = (!selected.is_empty()).then(|| self.selection_snapshot(app)).flatten();
+        let (sel, vsel) = if !selected.is_empty() { self.selection_state_snapshot(app) } else { (None, None) };
         let (mut out, mut heard) = (Vec::new(), HashMap::default());
         for w in watchers {
             let path = self.tree.nodes[w].path.clone();
-            let now = sel.clone().filter(|_| selected.iter().any(|&j| inside(w, j)));
+            let now = if !selected.iter().any(|&j| inside(w, j)) {
+                None
+            } else if let Some(s) = sel.clone() {
+                Some(HeardSelection::Full(s, vsel.clone()))
+            } else {
+                vsel.clone().map(HeardSelection::Lazy)
+            };
             let before = self.edit.sel_heard.by_path.remove(&path).or_else(|| {
                 let k = self.edit.sel_heard.by_path.keys().find(|k| same_keyed_path(k, &path))?.clone();
                 self.edit.sel_heard.by_path.remove(&k)
             });
             let same = match (&before, &now) {
-                (Some(a), Some(b)) => {
+                (Some(HeardSelection::Lazy(a)), Some(HeardSelection::Lazy(b))) => {
+                    Rc::ptr_eq(a, b) || a.range == b.range
+                }
+                (Some(HeardSelection::Full(a, _)), Some(HeardSelection::Full(b, _))) => {
                     Rc::ptr_eq(a, b)
                         || (a.text == b.text
                             && a.backward == b.backward
@@ -486,10 +541,16 @@ impl RuntimeCore {
                                     && (x.path == y.path || same_keyed_path(&x.path, &y.path))
                             }))
                 }
-                (a, b) => a.is_none() && b.is_none(),
+                (None, None) => true,
+                _ => false,
             };
             if !same || (released && now.is_some()) {
-                let change = SelectionChange { selection: now.clone(), was: before.is_some(), dragging: self.edit.selectable.phase.dragging() };
+                let (selection, lazy) = match &now {
+                    Some(HeardSelection::Full(s, v)) => (Some(s.clone()), v.clone()),
+                    Some(HeardSelection::Lazy(v)) => (None, Some(v.clone())),
+                    None => (None, None),
+                };
+                let change = SelectionChange { selection, lazy, was: before.is_some(), dragging: self.edit.selectable.phase.dragging() };
                 out.push(Action::SelectionChange(path.clone(), change));
             }
             if let Some(now) = now { heard.insert(path, now); }
@@ -526,6 +587,9 @@ impl RuntimeCore {
     /// the selection when it answers, with its [`El::selection_copy_html`] when it has one (else
     /// the drawn text's HTML, as before), else the text as drawn and its HTML.
     pub(crate) fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
+        if let Some(text) = self.try_virtual_document_copy() {
+            return Some((text, None));
+        }
         if self.selection_spans_unmounted() {
             return self.copy_virtual_content(app);
         }
@@ -796,6 +860,9 @@ pub(crate) mod virtual_selection;
 #[cfg(test)]
 #[path = "../virtual_selection_tests.rs"]
 mod virtual_selection_tests;
+#[cfg(test)]
+#[path = "../virtual_document_copy_tests.rs"]
+mod virtual_document_copy_tests;
 
 #[cfg(test)]
 mod tests {

@@ -203,7 +203,9 @@ use scroll::mode::ScrollMode;
 pub(crate) use selection::links::count_span_box_queries;
 pub(crate) use selection::links::origin as text_origin;
 pub(crate) use selection::selectable;
-pub use selection::selectable::{SelectedText, SelectionChange, TextSelection};
+pub use selection::selectable::{
+    SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
+};
 pub use selection::field_lines::TextLine;
 pub use selection::image_menu::ImageMenu;
 pub use selection::text_marks::TextMark;

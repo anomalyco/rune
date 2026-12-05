@@ -1,0 +1,322 @@
+//! Endpoint-based document copy (`El::virtual_document_copy`) and lazy virtual-list selection
+//! snapshots (`Tx::virtual_document_selection`, `Tx::text_selection`, `El::on_selection_change`),
+//! resolving logical `(row_index, row_key, child_path, byte_offset)` endpoints without building
+//! intermediate offscreen rows.
+use super::{EndRef, offscreen_piece};
+use crate::el::VirtualDocumentCopy;
+use crate::runtime::RuntimeCore;
+use crate::runtime::selectable::{
+    LazyVirtualSelection, SelectedText, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
+};
+use crate::runtime::types::TreeState;
+
+struct ResolvedVirtualEnds {
+    list_node: usize,
+    list_path: String,
+    first_end: EndRef,
+    first_byte: usize,
+    last_end: EndRef,
+    last_byte: usize,
+    start: VirtualDocumentEndpoint,
+    end: VirtualDocumentEndpoint,
+    backward: bool,
+    inner_selection_copy: bool,
+}
+
+fn relative_path(path: &str, base: Option<&str>) -> String {
+    match base {
+        Some(b) if b == path => String::new(),
+        Some(b) => path
+            .strip_prefix(b)
+            .and_then(|p| p.strip_prefix('/'))
+            .unwrap_or(path)
+            .to_owned(),
+        None => path.to_owned(),
+    }
+}
+
+impl TreeState {
+    /// Nearest `virtual_document_copy` provider on `list_node` or an ancestor wrapping it.
+    fn virtual_document_copy_provider(&self, list_node: usize) -> Option<(usize, VirtualDocumentCopy)> {
+        let p = std::iter::successors(Some(list_node), |&p| self.nodes[p].parent)
+            .find(|&p| self.nodes[p].handlers.virtual_document_copy.is_some())?;
+        Some((p, self.nodes[p].handlers.virtual_document_copy.clone()?))
+    }
+}
+
+impl RuntimeCore {
+    /// Resolves the active non-empty selection's ordered logical endpoints when both ends lie
+    /// inside the same virtual list, without building any unmounted rows.
+    fn resolve_virtual_document_ends(&self) -> Option<ResolvedVirtualEnds> {
+        if self.commit.virtuals.is_empty() {
+            return None;
+        }
+        let sel = self.edit.selectable.phase.selection()?;
+        let h = self.selection_holder_end()?;
+        let f = self.focus_holder_end(h)?;
+        if h == f {
+            let len = self.end_content(h).len();
+            let (a, b) = (sel.anchor.min(sel.focus), sel.anchor.max(sel.focus));
+            if a >= b || b > len {
+                return None;
+            }
+            let va = self.virtual_end_of(h, a)?;
+            let list_node = self.selection_live(&va.list_path)?;
+            let inner_selection_copy = matches!(h, EndRef::Mounted(i)
+                if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+                    .take_while(|&p| p != list_node)
+                    .any(|p| self.tree.nodes[p].handlers.selection_copy.is_some()));
+            let start = VirtualDocumentEndpoint {
+                row_index: va.row_index,
+                row_key: va.row_key.clone(),
+                child_path: va.rel_path.clone(),
+                byte_offset: a,
+            };
+            let end = VirtualDocumentEndpoint {
+                row_index: va.row_index,
+                row_key: va.row_key,
+                child_path: va.rel_path,
+                byte_offset: b,
+            };
+            return Some(ResolvedVirtualEnds {
+                list_node,
+                list_path: va.list_path,
+                first_end: h,
+                first_byte: a,
+                last_end: h,
+                last_byte: b,
+                start,
+                end,
+                backward: sel.focus < sel.anchor,
+                inner_selection_copy,
+            });
+        }
+
+        let backward = self.tree_order(f) < self.tree_order(h);
+        let ((first_end, raw_first), (last_end, raw_last)) = if backward {
+            ((f, sel.focus), (h, sel.anchor))
+        } else {
+            ((h, sel.anchor), (f, sel.focus))
+        };
+        let first_byte = raw_first.min(self.end_content(first_end).len());
+        let last_byte = raw_last.min(self.end_content(last_end).len());
+        let va = self.virtual_end_of(first_end, first_byte)?;
+        let vb = self.virtual_end_of(last_end, last_byte)?;
+        if va.list_path != vb.list_path {
+            return None;
+        }
+        let list_node = self.selection_live(&va.list_path)?;
+        let inner_selection_copy = matches!((first_end, last_end), (EndRef::Mounted(i0), EndRef::Mounted(i1))
+            if std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent)
+                .take_while(|&p| p != list_node)
+                .any(|p| self.tree.nodes[p].handlers.selection_copy.is_some() && self.tree.is_descendant(i1, p)));
+        let start = VirtualDocumentEndpoint {
+            row_index: va.row_index,
+            row_key: va.row_key,
+            child_path: va.rel_path,
+            byte_offset: first_byte,
+        };
+        let end = VirtualDocumentEndpoint {
+            row_index: vb.row_index,
+            row_key: vb.row_key,
+            child_path: vb.rel_path,
+            byte_offset: last_byte,
+        };
+        Some(ResolvedVirtualEnds {
+            list_node,
+            list_path: va.list_path,
+            first_end,
+            first_byte,
+            last_end,
+            last_byte,
+            start,
+            end,
+            backward,
+            inner_selection_copy,
+        })
+    }
+
+    fn endpoint_piece(&self, end: EndRef, range: std::ops::Range<usize>) -> Option<SelectedText> {
+        if range.is_empty() {
+            return None;
+        }
+        Some(match end {
+            EndRef::Mounted(i) => self.selected_piece(i, range, None),
+            EndRef::Offscreen(vi, ti) => offscreen_piece(self.offscreen_text(vi, ti), range, None),
+        })
+    }
+
+    /// True when the already-mounted or pinned endpoint rows contain any non-empty selectable
+    /// group text strictly between `first_end` and `last_end`. Never builds unmounted rows.
+    fn has_group_text_between_endpoints(&self, list_node: usize, first_end: EndRef, last_end: EndRef) -> bool {
+        let Some(g_path) = self.end_group_path(first_end) else {
+            return false;
+        };
+        let (first_ord, last_ord) = (self.tree_order(first_end), self.tree_order(last_end));
+        let check = |end: EndRef| -> bool {
+            match end {
+                EndRef::Mounted(i) => {
+                    let Some(g) = self.selection_live(g_path) else { return false };
+                    let mut row_node = i;
+                    while let Some(p) = self.tree.nodes[row_node].parent {
+                        if p == list_node {
+                            break;
+                        }
+                        row_node = p;
+                    }
+                    let row_end = self.tree.subtree_end(row_node);
+                    (row_node..=row_end).any(|j| {
+                        self.member(j, g)
+                            && !self.content_of(j).is_empty()
+                            && {
+                                let ord = self.tree_order(EndRef::Mounted(j));
+                                ord > first_ord && ord < last_ord
+                            }
+                    })
+                }
+                EndRef::Offscreen(vi, ti) => {
+                    let Some((_, v)) = self.commit.virtuals.iter().nth(vi) else { return false };
+                    let texts = v.selection.pins.texts();
+                    let Some(anchor_t) = texts.get(ti) else { return false };
+                    let row_key = &anchor_t.row_key;
+                    texts.iter().enumerate().any(|(k, t)| {
+                        &t.row_key == row_key
+                            && t.group_path.as_deref() == Some(g_path)
+                            && !t.spec.content_str().is_empty()
+                            && {
+                                let ord = self.tree_order(EndRef::Offscreen(vi, k));
+                                ord > first_ord && ord < last_ord
+                            }
+                    })
+                }
+            }
+        };
+        check(first_end) || check(last_end)
+    }
+
+    /// Enclosing `El::virtual_document_copy` revision when both `first` and `last` belong to the
+    /// same virtual list under one.
+    pub(super) fn virtual_document_copy_revision_for(&self, first: EndRef, last: EndRef) -> Option<u64> {
+        if self.commit.virtuals.is_empty() {
+            return None;
+        }
+        let va = self.virtual_end_of(first, 0)?;
+        let vb = self.virtual_end_of(last, 0)?;
+        if va.list_path != vb.list_path {
+            return None;
+        }
+        let list_node = self.selection_live(&va.list_path)?;
+        let (_, provider) = self.tree.virtual_document_copy_provider(list_node)?;
+        Some(provider.revision)
+    }
+
+    /// Enclosing `El::virtual_document_copy` revision for the active selection, if any.
+    pub(in crate::runtime) fn virtual_document_copy_revision(&self) -> Option<u64> {
+        let resolved = self.resolve_virtual_document_ends()?;
+        if resolved.inner_selection_copy {
+            return None;
+        }
+        self.tree
+            .virtual_document_copy_provider(resolved.list_node)
+            .map(|(_, p)| p.revision)
+    }
+
+    /// True when the active non-empty selection is covered by an `El::virtual_document_copy`
+    /// provider (not shadowed by a closer inside-row `El::selection_copy`).
+    pub(in crate::runtime) fn has_virtual_document_copy_selection(&self) -> bool {
+        self.virtual_document_copy_revision().is_some()
+    }
+
+    /// Ordered logical endpoints of the active selection inside a virtual list, without building
+    /// intermediate offscreen rows or invoking any copy callback.
+    pub(crate) fn virtual_document_selection(&self) -> Option<VirtualDocumentCopyRange> {
+        let resolved = self.resolve_virtual_document_ends()?;
+        let (revision, base_path) = if resolved.inner_selection_copy {
+            (0, None)
+        } else {
+            match self.tree.virtual_document_copy_provider(resolved.list_node) {
+                Some((p, provider)) => (provider.revision, Some(self.tree.nodes[p].path.as_str())),
+                None => (0, None),
+            }
+        };
+        Some(VirtualDocumentCopyRange {
+            revision,
+            start: resolved.start,
+            end: resolved.end,
+            backward: resolved.backward,
+            list_path: relative_path(&resolved.list_path, base_path),
+        })
+    }
+
+    /// Invokes the nearest enclosing `El::virtual_document_copy` provider with the active
+    /// selection's ordered logical endpoints without building any unmounted intermediate rows.
+    /// Returns `None` when no provider applies, when an inner mounted `El::selection_copy` covers
+    /// both endpoints inside one row, or when the provider itself returns `None`.
+    pub(crate) fn try_virtual_document_copy(&self) -> Option<String> {
+        let resolved = self.resolve_virtual_document_ends()?;
+        if resolved.inner_selection_copy {
+            return None;
+        }
+        let (p, provider) = self.tree.virtual_document_copy_provider(resolved.list_node)?;
+        let range = VirtualDocumentCopyRange {
+            revision: provider.revision,
+            start: resolved.start,
+            end: resolved.end,
+            backward: resolved.backward,
+            list_path: relative_path(&resolved.list_path, Some(self.tree.nodes[p].path.as_str())),
+        };
+        (provider.call)(&range)
+    }
+
+    /// Builds a cached [`LazyVirtualSelection`] for `Tx` and `El::on_selection_change`. When an
+    /// `El::virtual_document_copy` provider covers the selection, collects only the 1–2 mounted or
+    /// pinned endpoint pieces so neither intermediate rows nor the full selected string are built
+    /// unless a handler explicitly calls `Tx::text_selection` / `SelectionChange::selection`.
+    pub(crate) fn lazy_virtual_selection(&self) -> Option<LazyVirtualSelection> {
+        let resolved = self.resolve_virtual_document_ends()?;
+        if !resolved.inner_selection_copy
+            && let Some((p, provider)) = self.tree.virtual_document_copy_provider(resolved.list_node)
+        {
+            let has_middle = if resolved.first_end == resolved.last_end {
+                false
+            } else if resolved.start.row_index + 1 < resolved.end.row_index {
+                true
+            } else {
+                self.has_group_text_between_endpoints(
+                    resolved.list_node,
+                    resolved.first_end,
+                    resolved.last_end,
+                )
+            };
+            let mut endpoints = Vec::with_capacity(if resolved.first_end == resolved.last_end { 1 } else { 2 });
+            if resolved.first_end == resolved.last_end {
+                if let Some(piece) = self.endpoint_piece(resolved.first_end, resolved.first_byte..resolved.last_byte) {
+                    endpoints.push(piece);
+                }
+            } else {
+                let first_len = self.end_content(resolved.first_end).len();
+                if let Some(piece) = self.endpoint_piece(resolved.first_end, resolved.first_byte..first_len) {
+                    endpoints.push(piece);
+                }
+                if let Some(piece) = self.endpoint_piece(resolved.last_end, 0..resolved.last_byte) {
+                    endpoints.push(piece);
+                }
+            }
+            let range = VirtualDocumentCopyRange {
+                revision: provider.revision,
+                start: resolved.start,
+                end: resolved.end,
+                backward: resolved.backward,
+                list_path: relative_path(&resolved.list_path, Some(self.tree.nodes[p].path.as_str())),
+            };
+            return Some(LazyVirtualSelection::with_provider(range, provider, endpoints, has_middle));
+        }
+        Some(LazyVirtualSelection::range_only(VirtualDocumentCopyRange {
+            revision: 0,
+            start: resolved.start,
+            end: resolved.end,
+            backward: resolved.backward,
+            list_path: resolved.list_path,
+        }))
+    }
+}

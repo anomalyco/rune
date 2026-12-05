@@ -405,6 +405,15 @@ impl std::fmt::Debug for PickRead {
 
 /// What an `El::selection_copy` element copies for a selection inside it.
 pub(crate) type SelectionCopy = Rc<dyn Fn(&crate::TextSelection) -> Option<String>>;
+/// What an `El::virtual_document_copy` element copies from logical virtual-row endpoints.
+pub(crate) type VirtualDocumentCopyFn = Rc<dyn Fn(&crate::VirtualDocumentCopyRange) -> Option<String>>;
+/// `El::virtual_document_copy` registration: the caller's backing-document revision plus its
+/// endpoint-based copy callback.
+#[derive(Clone)]
+pub(crate) struct VirtualDocumentCopy {
+    pub(crate) revision: u64,
+    pub(crate) call: VirtualDocumentCopyFn,
+}
 /// `El::on_selection_change`.
 pub(crate) type SelectionChangeFn = Rc<dyn Fn(crate::states::States<'_>, &crate::SelectionChange, &mut Tx)>;
 
