@@ -178,6 +178,73 @@ fn check_items_emit_toggle_properties_and_dispatch_clicks() {
 }
 
 #[test]
+fn about_to_show_emits_menu_opened_and_reports_synchronous_updates() {
+    let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4]))
+        .menu(vec![TrayItem::action("stale", "Stale")]);
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
+        pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
+        token: None,
+    }));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let should_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cb_model = model.clone();
+    let cb_events = events.clone();
+    let cb_update = should_update.clone();
+    let dbus_menu = Menu {
+        model: model.clone(),
+        on_event: Arc::new(move |ev| {
+            cb_events.lock().unwrap().push(ev.clone());
+            if ev == TrayEvent::MenuOpened && cb_update.load(Ordering::SeqCst) {
+                cb_model.lock().unwrap().menu.update(vec![TrayItem::action("fresh", "Fresh")]);
+            }
+        }),
+    };
+
+    // Non-root ids do not emit MenuOpened and never claim an update.
+    assert!(!dbus_menu.about_to_show(1));
+    assert_eq!(dbus_menu.about_to_show_group(vec![1, 2]), (Vec::new(), Vec::new()));
+    assert!(events.lock().unwrap().is_empty());
+
+    // Root AboutToShow emits MenuOpened and returns false when the menu did not change.
+    assert!(!dbus_menu.about_to_show(ROOT));
+    assert_eq!(dbus_menu.about_to_show_group(vec![ROOT, 1]), (Vec::new(), Vec::new()));
+    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::MenuOpened, TrayEvent::MenuOpened]);
+
+    // Synchronous menu update inside MenuOpened makes AboutToShow return true and is
+    // immediately visible to GetLayout.
+    should_update.store(true, Ordering::SeqCst);
+    assert!(dbus_menu.about_to_show(ROOT));
+    let (rev, _) = dbus_menu.get_layout(ROOT, -1, Vec::new());
+    assert_eq!(rev, 2);
+    let props = dbus_menu.get_group_properties(Vec::new(), Vec::new());
+    assert_eq!(props.len(), 1);
+    assert_eq!(<&str>::try_from(props[0].1.get("label").unwrap()).ok(), Some("Fresh"));
+
+    // Duplicate ROOT ids in AboutToShowGroup fire MenuOpened once and report ROOT as updated.
+    let before_count = events.lock().unwrap().len();
+    assert_eq!(dbus_menu.about_to_show_group(vec![ROOT, ROOT, 1]), (vec![ROOT], Vec::new()));
+    assert_eq!(events.lock().unwrap().len(), before_count + 1);
+}
+
+#[test]
+fn about_to_show_catches_panicking_callback() {
+    let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4]));
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
+        pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
+        token: None,
+    }));
+    let dbus_menu = Menu {
+        model,
+        on_event: Arc::new(|_| panic!("boom")),
+    };
+    assert!(!dbus_menu.about_to_show(ROOT));
+}
+
+#[test]
 fn remove_all_closes_live_channels_immediately() {
     let (tx, rx) = unbounded::<Command>();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);

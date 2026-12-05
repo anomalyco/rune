@@ -1,0 +1,1 @@
+- **Pre-open tray menu event**: added `TrayEvent::MenuOpened`, emitted right before the tray's context menu opens on macOS, Windows, and Linux (`com.canonical.dbusmenu` `AboutToShow`) so apps can lazily refresh menu items via `Tray::set_menu` before display.

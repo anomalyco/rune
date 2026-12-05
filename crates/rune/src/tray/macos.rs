@@ -1,7 +1,9 @@
 //! `NSStatusBar` / `NSStatusItem` on macOS. By default primary clicks send
-//! `TrayEvent::Activate` and secondary clicks / Control-clicks open the flat `NSMenu`, whose
-//! picks send `TrayEvent::Menu`. With `TraySpec::menu_on_primary_click` a long-lived `NSMenu`
-//! is attached to `NSStatusItem` while the menu has items so AppKit opens it on mouse-down.
+//! `TrayEvent::Activate` and secondary clicks / Control-clicks send `TrayEvent::MenuOpened`
+//! before opening the flat `NSMenu`, whose picks send `TrayEvent::Menu`. With
+//! `TraySpec::menu_on_primary_click` a long-lived `NSMenu` is attached to `NSStatusItem` while
+//! the menu has items so AppKit opens it on mouse-down (`menuNeedsUpdate:` emits
+//! `TrayEvent::MenuOpened` before refilling).
 //! `Tray::new` must run on the main thread; `set_menu`, `set_tooltip`, `set_accessibility_label`,
 //! `set_icon`, `set_icon_name`, `set_title`, `set_highlighted`, `rect` and `Drop` may be
 //! called from any thread (AppKit calls dispatch to the main queue when off the main thread).
@@ -311,6 +313,10 @@ impl ButtonTarget {
                 dispatch_event(&on_event, TrayEvent::Activate { token: None });
             }
             MacClickAction::ShowMenu => {
+                let _ = refresh_rect(id, mtm);
+                ivars.showing_menu.set(true);
+                let _guard = ShowingMenuGuard(&ivars.showing_menu);
+                dispatch_event(&on_event, TrayEvent::MenuOpened);
                 let items = model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
                 if !items.is_empty()
                     && let Some((host, _)) = live_entry(id)
@@ -320,9 +326,15 @@ impl ButtonTarget {
                     if let Some((old_menu, _)) = previous {
                         clear_menu_targets(&old_menu);
                     }
-                    ivars.showing_menu.set(true);
-                    let _guard = ShowingMenuGuard(&ivars.showing_menu);
                     host.pop_up_menu(&menu);
+                    // `pop_up_menu` clears `NSStatusItem.menu` after tracking; restore any
+                    // attached menu that `set_menu` installed during `MenuOpened` or a pick.
+                    let attached = ivars.attached_menu.borrow().as_ref().map(|(m, _)| m.clone());
+                    if let Some(attached) = attached
+                        && let Some((host, _)) = live_entry(id)
+                    {
+                        host.set_menu(Some(&attached));
+                    }
                 }
             }
         }
@@ -337,18 +349,34 @@ impl ButtonTarget {
     fn refill_attached_menu(&self, mtm: MainThreadMarker, menu: &NSMenu) {
         let _keep = self.retain();
         let ivars = self.ivars();
-        let is_attached = ivars
-            .attached_menu
-            .borrow()
-            .as_ref()
-            .is_some_and(|(attached, _)| std::ptr::eq(&**attached, menu));
-        if !is_attached {
+        if ivars.showing_menu.get() {
+            return;
+        }
+        let is_attached = || {
+            ivars
+                .attached_menu
+                .borrow()
+                .as_ref()
+                .is_some_and(|(attached, _)| std::ptr::eq(&**attached, menu))
+        };
+        if !is_attached() {
+            return;
+        }
+        let _ = refresh_rect(ivars.id, mtm);
+        ivars.showing_menu.set(true);
+        let _guard = ShowingMenuGuard(&ivars.showing_menu);
+        let on_event = ivars.on_event.clone();
+        dispatch_event(&on_event, TrayEvent::MenuOpened);
+        clear_menu_targets(menu);
+        menu.removeAllItems();
+        if !is_attached() {
             return;
         }
         let items = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
-        clear_menu_targets(menu);
-        menu.removeAllItems();
-        let menu_target = populate_menu(mtm, menu, &items, ivars.on_event.clone());
+        if items.is_empty() {
+            return;
+        }
+        let menu_target = populate_menu(mtm, menu, &items, on_event);
         if let Some((_, target_slot)) = ivars.attached_menu.borrow_mut().as_mut() {
             *target_slot = Some(menu_target);
         }

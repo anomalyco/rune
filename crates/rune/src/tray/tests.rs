@@ -7,6 +7,15 @@ fn tray_is_send() {
 }
 
 #[test]
+fn tray_event_menu_opened_is_clone_eq_and_distinct() {
+    let opened = TrayEvent::MenuOpened;
+    assert_eq!(opened.clone(), TrayEvent::MenuOpened);
+    assert_ne!(opened, TrayEvent::Activate { token: None });
+    assert_ne!(opened, TrayEvent::Menu("open".into()));
+    assert_eq!(format!("{opened:?}"), "MenuOpened");
+}
+
+#[test]
 fn tray_icon_template_defaults_false_and_toggles() {
     let plain = TrayIcon::rgba(2, 2, vec![0; 16]);
     assert!(!plain.template);

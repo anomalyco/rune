@@ -40,7 +40,7 @@ impl Model {
 type Shared = Arc<Mutex<Model>>;
 
 enum Command {
-    Menu(Vec<TrayItem>),
+    LayoutUpdated { item_is_menu_changed: bool },
     Tooltip(String),
     Icon(Pixmaps),
     IconName(String),
@@ -58,9 +58,15 @@ pub(super) fn remove_all() {
     }
 }
 
-pub(super) struct Native { id: u64, commands: Option<Sender<Command>>, worker: Option<JoinHandle<()>> }
+pub(super) struct Native { id: u64, model: Shared, commands: Option<Sender<Command>>, worker: Option<JoinHandle<()>> }
 
 fn backend(e: impl std::fmt::Display) -> TrayError { TrayError::Backend(e.to_string()) }
+
+fn dispatch_event(on_event: &Handler, event: TrayEvent) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_event(event))).is_err() {
+        eprintln!("rune: tray callback panicked");
+    }
+}
 
 /// ARGB32 in network byte order, as the spec's `IconPixmap` wants. Every non-empty bitmap on
 /// `icon` is included so tray hosts can pick the closest resolution for their panel.
@@ -106,8 +112,8 @@ struct Item { model: Shared, on_event: Handler }
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
 impl Item {
     fn activate(&self, _x: i32, _y: i32) {
-        let token = self.model.lock().unwrap().token.take();
-        (self.on_event)(TrayEvent::Activate { token });
+        let token = self.model.lock().unwrap_or_else(|e| e.into_inner()).token.take();
+        dispatch_event(&self.on_event, TrayEvent::Activate { token });
     }
     fn secondary_activate(&self, _x: i32, _y: i32) {}
     /// The host draws the menu from `Menu`.
@@ -150,8 +156,14 @@ struct Menu { model: Shared, on_event: Handler }
 impl Menu {
     fn clicked(&self, id: i32, event: &str) {
         if event != "clicked" || id <= ROOT { return; }
-        let Some(picked) = self.model.lock().unwrap().menu.action_id(id).map(str::to_owned) else { return };
-        (self.on_event)(TrayEvent::Menu(picked));
+        let Some(picked) = self.model.lock().unwrap_or_else(|e| e.into_inner()).menu.action_id(id).map(str::to_owned) else { return };
+        dispatch_event(&self.on_event, TrayEvent::Menu(picked));
+    }
+    fn open_root(&self) -> bool {
+        let before = self.model.lock().unwrap_or_else(|e| e.into_inner()).menu.revision();
+        dispatch_event(&self.on_event, TrayEvent::MenuOpened);
+        let after = self.model.lock().unwrap_or_else(|e| e.into_inner()).menu.revision();
+        after != before
     }
 }
 
@@ -176,8 +188,14 @@ impl Menu {
         for (id, event, _, _) in events { self.clicked(id, &event); }
         Vec::new()
     }
-    fn about_to_show(&self, _id: i32) -> bool { false }
-    fn about_to_show_group(&self, _ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) { (Vec::new(), Vec::new()) }
+    fn about_to_show(&self, id: i32) -> bool { id == ROOT && self.open_root() }
+    fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+        if ids.contains(&ROOT) && self.open_root() {
+            (vec![ROOT], Vec::new())
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
     #[zbus(property)]
     fn version(&self) -> u32 { 3 }
     #[zbus(property)]
@@ -214,6 +232,7 @@ impl Native {
             menu_on_primary_click: spec.menu_on_primary_click,
             token: None,
         }));
+        let shared = model.clone();
         let (commands, receiver) = unbounded();
         let (ready, result) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("rune-tray".into()).spawn(move || {
@@ -242,14 +261,8 @@ impl Native {
                         .or(async { Wake::Owner(owners.next().await) })
                         .await;
                     match next {
-                        Wake::Command(Some(Command::Menu(menu))) => {
-                            let (revision, item_is_menu_changed) = {
-                                let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
-                                let was_menu = m.item_is_menu();
-                                let revision = m.menu.update(menu);
-                                let is_menu = m.item_is_menu();
-                                (revision, was_menu != is_menu)
-                            };
+                        Wake::Command(Some(Command::LayoutUpdated { item_is_menu_changed })) => {
+                            let revision = model.lock().unwrap_or_else(|e| e.into_inner()).menu.revision();
                             if let Ok(emitter) = SignalEmitter::new(&conn, MENU_PATH) {
                                 Menu::layout_updated(&emitter, revision, ROOT).await.ok();
                             }
@@ -290,14 +303,22 @@ impl Native {
             Ok(Ok(())) => {
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                 LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((id, commands.clone()));
-                Ok(Self { id, commands: Some(commands), worker: Some(worker) })
+                Ok(Self { id, model: shared, commands: Some(commands), worker: Some(worker) })
             }
             Ok(Err(e)) => { worker.join().ok(); Err(e) }
             Err(_) => { worker.join().ok(); Err(backend("tray thread exited")) }
         }
     }
     pub(super) fn set_menu(&self, menu: Vec<TrayItem>) {
-        if let Some(c) = &self.commands { c.try_send(Command::Menu(menu)).ok(); }
+        let item_is_menu_changed = {
+            let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            let was_menu = m.item_is_menu();
+            m.menu.update(menu);
+            was_menu != m.item_is_menu()
+        };
+        if let Some(c) = &self.commands {
+            c.try_send(Command::LayoutUpdated { item_is_menu_changed }).ok();
+        }
     }
     pub(super) fn set_tooltip(&self, tooltip: String) {
         if let Some(c) = &self.commands { c.try_send(Command::Tooltip(tooltip)).ok(); }

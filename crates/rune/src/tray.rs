@@ -1,9 +1,10 @@
 //! A system tray icon with a flat menu: StatusNotifierItem and `com.canonical.dbusmenu` over
 //! zbus on Linux, `NSStatusBar` / `NSStatusItem` on macOS, and `Shell_NotifyIcon` on its own
 //! message-only window on Windows. By default a primary click sends [`TrayEvent::Activate`] and
-//! a secondary click (or Control-click on macOS) opens the menu, whose picks send
-//! [`TrayEvent::Menu`]; [`TraySpec::menu_on_primary_click`] opts into opening the menu on a
-//! primary click whenever the menu is non-empty. Dropping the [`Tray`] removes the icon.
+//! a secondary click (or Control-click on macOS) sends [`TrayEvent::MenuOpened`] before opening
+//! the menu, whose picks send [`TrayEvent::Menu`]; [`TraySpec::menu_on_primary_click`] opts into
+//! opening the menu on a primary click whenever the menu is non-empty. Dropping the [`Tray`]
+//! removes the icon.
 //!
 //! Linux and Windows run each tray on its own thread, so it needs no event loop of the app's
 //! and answers while the app's window is closed. On macOS [`Tray::new`] must run on the main
@@ -112,6 +113,12 @@ pub enum TrayEvent {
     /// The icon's primary click. `token` is the XDG activation token a Wayland tray host hands
     /// over with it, for showing a window with focus.
     Activate { token: Option<String> },
+    /// The tray's context menu is about to open.
+    ///
+    /// Calling [`Tray::set_menu`] synchronously from this callback updates the items before the
+    /// menu is shown on macOS, Windows, and Linux hosts that invoke `com.canonical.dbusmenu`
+    /// `AboutToShow`.
+    MenuOpened,
     /// A menu item's `id`.
     Menu(String),
 }

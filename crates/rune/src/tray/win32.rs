@@ -1,7 +1,7 @@
 //! `Shell_NotifyIcon` on a message-only window that owns its thread and message loop. By default
-//! a left click activates and a right click opens a `TrackPopupMenu` menu; with
-//! `TraySpec::menu_on_primary_click` a left click also opens the menu while it has items. The
-//! icon comes back when Explorer restarts (`TaskbarCreated`).
+//! a left click activates and a right click sends `TrayEvent::MenuOpened` before opening a
+//! `TrackPopupMenu` menu; with `TraySpec::menu_on_primary_click` a left click also opens the
+//! menu while it has items. The icon comes back when Explorer restarts (`TaskbarCreated`).
 
 #![allow(unsafe_code)]
 
@@ -20,7 +20,26 @@ struct Model {
     menu_on_primary_click: bool,
     pending_icon: Option<TrayIcon>,
 }
-struct Context { model: Arc<Mutex<Model>>, on_event: Handler, icon: Cell<HICON>, taskbar_created: u32 }
+struct Context {
+    model: Arc<Mutex<Model>>,
+    on_event: Handler,
+    icon: Cell<HICON>,
+    taskbar_created: u32,
+    showing_menu: Cell<bool>,
+}
+
+struct ShowingMenuGuard<'a>(&'a Cell<bool>);
+impl Drop for ShowingMenuGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+fn dispatch_event(on_event: &Handler, event: TrayEvent) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_event(event))).is_err() {
+        eprintln!("rune: tray callback panicked");
+    }
+}
 pub(super) struct Native { window: isize, model: Arc<Mutex<Model>>, worker: Option<JoinHandle<()>> }
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
@@ -136,41 +155,59 @@ fn notify(hwnd: HWND, context: &Context, message: NOTIFY_ICON_MESSAGE) -> bool {
     unsafe { Shell_NotifyIconW(message, &data) != 0 }
 }
 
+/// Emits [`TrayEvent::MenuOpened`], snapshots the resulting menu items, and invokes `show`
+/// while guarding against re-entrant opens. Skips `show` when the menu is empty.
+fn with_menu_open<R>(context: &Context, show: impl FnOnce(&[TrayItem]) -> R) -> Option<R> {
+    if context.showing_menu.get() {
+        return None;
+    }
+    context.showing_menu.set(true);
+    let _guard = ShowingMenuGuard(&context.showing_menu);
+    dispatch_event(&context.on_event, TrayEvent::MenuOpened);
+    let menu = context.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
+    if menu.is_empty() {
+        return None;
+    }
+    Some(show(&menu))
+}
+
 /// Shows the menu at the cursor and returns the picked item's id.
 fn pick(hwnd: HWND, context: &Context) -> Option<String> {
-    let menu = context.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
-    // SAFETY: The menu is created, shown and destroyed on this window's thread.
-    unsafe {
-        let popup = CreatePopupMenu();
-        if popup.is_null() { return None; }
-        for (index, item) in menu.iter().enumerate() {
-            match item {
-                TrayItem::Action { label, enabled, .. } => {
-                    let Ok(command) = u16::try_from(index + 1) else { break };
-                    let flags = menu_item_flags(*enabled, None);
-                    AppendMenuW(popup, flags, usize::from(command), wide(&super::win32_menu_label(label)).as_ptr());
+    with_menu_open(context, |menu| {
+        // SAFETY: The menu is created, shown and destroyed on this window's thread.
+        unsafe {
+            let popup = CreatePopupMenu();
+            if popup.is_null() { return None; }
+            for (index, item) in menu.iter().enumerate() {
+                match item {
+                    TrayItem::Action { label, enabled, .. } => {
+                        let Ok(command) = u16::try_from(index + 1) else { break };
+                        let flags = menu_item_flags(*enabled, None);
+                        AppendMenuW(popup, flags, usize::from(command), wide(&super::win32_menu_label(label)).as_ptr());
+                    }
+                    TrayItem::Check { label, enabled, checked, .. } => {
+                        let Ok(command) = u16::try_from(index + 1) else { break };
+                        let flags = menu_item_flags(*enabled, Some(*checked));
+                        AppendMenuW(popup, flags, usize::from(command), wide(&super::win32_menu_label(label)).as_ptr());
+                    }
+                    TrayItem::Separator => { AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()); }
                 }
-                TrayItem::Check { label, enabled, checked, .. } => {
-                    let Ok(command) = u16::try_from(index + 1) else { break };
-                    let flags = menu_item_flags(*enabled, Some(*checked));
-                    AppendMenuW(popup, flags, usize::from(command), wide(&super::win32_menu_label(label)).as_ptr());
-                }
-                TrayItem::Separator => { AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()); }
+            }
+            let mut at = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut at);
+            // Without the foreground, the menu doesn't close when the user clicks elsewhere.
+            SetForegroundWindow(hwnd);
+            let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | crate::popup_menu::layout();
+            let picked = TrackPopupMenu(popup, flags, at.x, at.y, 0, hwnd, ptr::null());
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(popup);
+            match menu.get((picked as usize).checked_sub(1)?) {
+                Some(TrayItem::Action { id, enabled: true, .. } | TrayItem::Check { id, enabled: true, .. }) => Some(id.clone()),
+                _ => None,
             }
         }
-        let mut at = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut at);
-        // Without the foreground, the menu doesn't close when the user clicks elsewhere.
-        SetForegroundWindow(hwnd);
-        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | crate::popup_menu::layout();
-        let picked = TrackPopupMenu(popup, flags, at.x, at.y, 0, hwnd, ptr::null());
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(popup);
-        match menu.get((picked as usize).checked_sub(1)?) {
-            Some(TrayItem::Action { id, enabled: true, .. } | TrayItem::Check { id, enabled: true, .. }) => Some(id.clone()),
-            _ => None,
-        }
-    }
+    })
+    .flatten()
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -186,7 +223,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         };
         match message {
             CALLBACK => {
-                let event = match l as u32 {
+                match l as u32 {
                     WM_LBUTTONUP => {
                         let open_menu = {
                             let model = context.model.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,16 +233,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                             )
                         };
                         if open_menu {
-                            pick(hwnd, context).map(TrayEvent::Menu)
+                            if let Some(id) = pick(hwnd, context) {
+                                dispatch_event(&context.on_event, TrayEvent::Menu(id));
+                            }
                         } else {
-                            Some(TrayEvent::Activate { token: None })
+                            dispatch_event(&context.on_event, TrayEvent::Activate { token: None });
                         }
                     }
-                    WM_RBUTTONUP => pick(hwnd, context).map(TrayEvent::Menu),
-                    _ => None,
-                };
-                if let Some(event) = event {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (context.on_event)(event))).ok();
+                    WM_RBUTTONUP => {
+                        if let Some(id) = pick(hwnd, context) {
+                            dispatch_event(&context.on_event, TrayEvent::Menu(id));
+                        }
+                    }
+                    _ => {}
                 }
                 0
             }
@@ -262,7 +302,7 @@ impl Native {
             let icon = create_icon(&spec.icon);
             // SAFETY: The name is NUL-terminated.
             let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
-            let mut context = Box::new(Context { model: shared, on_event, icon: Cell::new(icon), taskbar_created });
+            let mut context = Box::new(Context { model: shared, on_event, icon: Cell::new(icon), taskbar_created, showing_menu: Cell::new(false) });
             match create(&mut context) {
                 Ok(hwnd) => { ready.send(Ok(hwnd as isize)).ok(); }
                 Err(e) => {
@@ -456,5 +496,100 @@ mod tests {
         let mut d = data(ptr::null_mut(), NIF_TIP);
         set_tip(&mut d, super::super::win32_resolved_tip("", ""));
         assert_eq!(decode_tip(&d), "");
+    }
+
+    #[test]
+    fn menu_opened_refreshes_items_before_display_and_skips_empty() {
+        let model = Arc::new(Mutex::new(Model {
+            tooltip: String::new(),
+            accessibility_label: String::new(),
+            menu: Vec::new(),
+            menu_on_primary_click: false,
+            pending_icon: None,
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cb_model = model.clone();
+        let cb_events = events.clone();
+        let cb_phase = phase.clone();
+        let context = Context {
+            model,
+            on_event: Arc::new(move |ev| {
+                cb_events.lock().unwrap().push(ev.clone());
+                if ev == TrayEvent::MenuOpened {
+                    let step = cb_phase.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let next = match step {
+                        0 => vec![TrayItem::action("fresh", "Fresh")],
+                        1 => vec![TrayItem::check("sync", "Synced", true)],
+                        _ => Vec::new(),
+                    };
+                    cb_model.lock().unwrap().menu = next;
+                }
+            }),
+            icon: Cell::new(ptr::null_mut()),
+            taskbar_created: 0,
+            showing_menu: Cell::new(false),
+        };
+
+        // Starts empty, populated lazily during MenuOpened.
+        let shown = with_menu_open(&context, |items| items.to_vec());
+        assert_eq!(shown, Some(vec![TrayItem::action("fresh", "Fresh")]));
+
+        // Replaces stale items synchronously during MenuOpened.
+        let shown = with_menu_open(&context, |items| items.to_vec());
+        assert_eq!(shown, Some(vec![TrayItem::check("sync", "Synced", true)]));
+
+        // Clearing the menu during MenuOpened skips display.
+        let mut called_show = false;
+        let shown = with_menu_open(&context, |_| {
+            called_show = true;
+        });
+        assert_eq!(shown, None);
+        assert!(!called_show);
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![TrayEvent::MenuOpened, TrayEvent::MenuOpened, TrayEvent::MenuOpened]
+        );
+        assert!(!context.showing_menu.get());
+    }
+
+    #[test]
+    fn menu_opened_catches_panic_and_ignores_reentrant_open() {
+        let model = Arc::new(Mutex::new(Model {
+            tooltip: String::new(),
+            accessibility_label: String::new(),
+            menu: vec![TrayItem::action("open", "Open")],
+            menu_on_primary_click: false,
+            pending_icon: None,
+        }));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cb_calls = calls.clone();
+        let context = Context {
+            model,
+            on_event: Arc::new(move |_| {
+                cb_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("boom");
+            }),
+            icon: Cell::new(ptr::null_mut()),
+            taskbar_created: 0,
+            showing_menu: Cell::new(false),
+        };
+
+        // Panicking MenuOpened is caught, still opens the existing menu, and blocks re-entrancy.
+        let mut nested = Some(());
+        let shown = with_menu_open(&context, |items| {
+            nested = with_menu_open(&context, |_| ());
+            items.len()
+        });
+        assert_eq!(shown, Some(1));
+        assert_eq!(nested, None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!context.showing_menu.get());
+
+        // Subsequent open works after the guard resets.
+        let again = with_menu_open(&context, |items| items.len());
+        assert_eq!(again, Some(1));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

@@ -329,6 +329,7 @@ fn fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main(mtm: MainThreadMarke
         *events.lock().unwrap(),
         vec![
             TrayEvent::Activate { token: None },
+            TrayEvent::MenuOpened,
             TrayEvent::Menu("open".into()),
             TrayEvent::Menu("quit".into()),
         ]
@@ -380,6 +381,7 @@ fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main(mtm: Mai
     }));
     target.handle_click(mtm, MacClickAction::ShowMenu);
     assert_eq!(fake.popped_menus.borrow().len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     drop(native);
 }
 
@@ -456,7 +458,7 @@ fn fake_host_set_icon_set_title_rect_and_check_menu_items_on_main(mtm: MainThrea
         let locked_target = locked.target().unwrap();
         let _: () = msg_send![&*locked_target, runeTrayMenuPick: &*locked];
     }
-    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::Menu("hud".into())]);
+    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::MenuOpened, TrayEvent::Menu("hud".into())]);
 
     // Flipping checked state via set_menu updates subsequent pop-ups.
     native.set_menu(vec![TrayItem::check("hud", "Show HUD", true)]);
@@ -559,14 +561,19 @@ unsafe impl<T> Sync for OnMain<T> {}
 
 type Slot<T> = Arc<Mutex<Option<T>>>;
 
-/// A callback that drops the tray, then records whether the object `watch` points at is alive.
+/// A callback that drops the tray when `matches` returns true, then records whether the object
+/// `watch` points at is alive.
 fn drop_tray_then_check<T: Message + 'static>(
     tray: &Slot<Native>,
     watch: &Slot<OnMain<objc2::rc::Weak<T>>>,
     seen: &Arc<Mutex<Vec<bool>>>,
+    matches: impl Fn(&TrayEvent) -> bool + Send + Sync + 'static,
 ) -> impl Fn(TrayEvent) + Send + Sync + 'static {
     let (tray, watch, seen) = (tray.clone(), watch.clone(), seen.clone());
-    move |_| {
+    move |event| {
+        if !matches(&event) {
+            return;
+        }
         // Copied out first: the closure itself is freed with its target when the bug fires.
         let (tray, watch, seen) = (tray.clone(), watch.clone(), seen.clone());
         let native = tray.lock().unwrap().take();
@@ -587,7 +594,7 @@ fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click
 fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns_on_main(mtm: MainThreadMarker) {
     let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
     let spec = TraySpec::new("dev.rune.drop-activate", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
-    let on_event = drop_tray_then_check::<ButtonTarget>(&tray, &watch, &seen);
+    let on_event = drop_tray_then_check::<ButtonTarget>(&tray, &watch, &seen, |e| matches!(e, TrayEvent::Activate { .. }));
     let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
     *watch.lock().unwrap() = Some(OnMain(objc2::rc::Weak::from_retained(&target)));
     *tray.lock().unwrap() = Some(native);
@@ -609,7 +616,7 @@ fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_return
     let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
     let spec = TraySpec::new("dev.rune.drop-menu", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
         .menu(vec![TrayItem::action("a", "A")]);
-    let on_event = drop_tray_then_check::<MenuTarget>(&tray, &watch, &seen);
+    let on_event = drop_tray_then_check::<MenuTarget>(&tray, &watch, &seen, |e| matches!(e, TrayEvent::Menu(_)));
     let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
     *tray.lock().unwrap() = Some(native);
     let watch_menu = watch.clone();
@@ -690,7 +697,7 @@ fn menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight_on_ma
     }
     assert_eq!(
         *events.lock().unwrap(),
-        vec![TrayEvent::Menu("open".into()), TrayEvent::Menu("mute".into())]
+        vec![TrayEvent::MenuOpened, TrayEvent::Menu("open".into()), TrayEvent::Menu("mute".into())]
     );
 
     // menuDidClose: does nothing when not highlighted, and reapplies when highlighted.
@@ -783,7 +790,7 @@ fn tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns_o
     let spec = TraySpec::new("dev.rune.drop-attached", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
         .menu_on_primary_click(true)
         .menu(vec![TrayItem::action("a", "A")]);
-    let on_event = drop_tray_then_check::<MenuTarget>(&tray, &watch, &seen);
+    let on_event = drop_tray_then_check::<MenuTarget>(&tray, &watch, &seen, |e| matches!(e, TrayEvent::Menu(_)));
     let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
     let menu = fake.attached_menus.borrow()[0].clone().expect("attached menu");
     // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
@@ -806,6 +813,105 @@ fn tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns_o
     assert!(target.ivars().attached_menu.borrow().is_none());
 }
 
+#[test]
+fn menu_opened_refreshes_popup_and_attached_menus_before_display() { crate::testing::on_main(); }
+
+fn menu_opened_refreshes_popup_and_attached_menus_before_display_on_main(mtm: MainThreadMarker) {
+    let tray_slot: Slot<Native> = Default::default();
+    let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let (cb_tray, cb_events, cb_phase) = (tray_slot.clone(), events.clone(), phase.clone());
+    let spec = TraySpec::new("dev.rune.lazy", "Lazy", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
+    let (native, fake, target) = new_with_fake(mtm, spec, 22.0, move |ev| {
+        cb_events.lock().unwrap().push(ev.clone());
+        if ev == TrayEvent::MenuOpened
+            && let Some(native) = cb_tray.lock().unwrap().as_ref()
+        {
+            let next = match cb_phase.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![TrayItem::action("fresh", "Fresh")],
+                1 => vec![TrayItem::check("sync", "Synced", true)],
+                _ => Vec::new(),
+            };
+            native.set_menu(next);
+        }
+    })
+    .unwrap();
+    *tray_slot.lock().unwrap() = Some(native);
+
+    // Pop-up path: starts empty -> lazily populated -> refreshed -> cleared skips pop-up.
+    target.handle_click(mtm, MacClickAction::ShowMenu);
+    assert_eq!(fake.popped_menus.borrow().len(), 1);
+    assert_eq!(fake.popped_menus.borrow()[0].itemAtIndex(0).unwrap().title().to_string(), "Fresh");
+
+    target.handle_click(mtm, MacClickAction::ShowMenu);
+    assert_eq!(fake.popped_menus.borrow().len(), 2);
+    let synced = fake.popped_menus.borrow()[1].itemAtIndex(0).unwrap();
+    assert_eq!(synced.title().to_string(), "Synced");
+    assert_eq!(synced.state(), 1);
+
+    target.handle_click(mtm, MacClickAction::ShowMenu);
+    assert_eq!(fake.popped_menus.borrow().len(), 2);
+    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::MenuOpened; 3]);
+    let native = tray_slot.lock().unwrap().take();
+    drop(native);
+
+    // Attached menu path (menu_on_primary_click): menuNeedsUpdate: emits MenuOpened, refills
+    // with updated items, and clears items + detaches if the callback empties the menu.
+    let att_slot: Slot<Native> = Default::default();
+    let att_phase = Arc::new(AtomicUsize::new(0));
+    let (cb_att, cb_att_phase) = (att_slot.clone(), att_phase.clone());
+    let att_spec = TraySpec::new("dev.rune.lazy-att", "Lazy", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
+        .menu_on_primary_click(true)
+        .menu(vec![TrayItem::action("stale", "Stale")]);
+    let (att_native, att_fake, att_target) = new_with_fake(mtm, att_spec, 22.0, move |ev| {
+        if ev == TrayEvent::MenuOpened
+            && let Some(native) = cb_att.lock().unwrap().as_ref()
+        {
+            let next = if cb_att_phase.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![TrayItem::action("live", "Live")]
+            } else {
+                Vec::new()
+            };
+            native.set_menu(next);
+        }
+    })
+    .unwrap();
+    let menu = att_fake.attached_menus.borrow()[0].clone().expect("attached menu");
+    *att_slot.lock().unwrap() = Some(att_native);
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe { let _: () = msg_send![&*att_target, menuNeedsUpdate: &*menu]; }
+    assert_eq!(menu.numberOfItems(), 1);
+    assert_eq!(menu.itemAtIndex(0).unwrap().title().to_string(), "Live");
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe { let _: () = msg_send![&*att_target, menuNeedsUpdate: &*menu]; }
+    assert_eq!(menu.numberOfItems(), 0);
+    assert!(menu.delegate().is_none());
+    let att_native = att_slot.lock().unwrap().take();
+    drop(att_native);
+}
+
+#[test]
+fn tray_dropped_in_menu_opened_keeps_button_target_and_skips_popup() { crate::testing::on_main(); }
+
+fn tray_dropped_in_menu_opened_keeps_button_target_and_skips_popup_on_main(mtm: MainThreadMarker) {
+    let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
+    let spec = TraySpec::new("dev.rune.drop-open", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
+        .menu(vec![TrayItem::action("a", "A")]);
+    let on_event = drop_tray_then_check::<ButtonTarget>(&tray, &watch, &seen, |e| *e == TrayEvent::MenuOpened);
+    let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
+    *watch.lock().unwrap() = Some(OnMain(objc2::rc::Weak::from_retained(&target)));
+    *tray.lock().unwrap() = Some(native);
+    let raw = Retained::as_ptr(&target);
+    drop(target);
+    // SAFETY: `ITEMS` keeps the target alive at least until the callback drops the tray.
+    unsafe { (*raw).handle_click(mtm, MacClickAction::ShowMenu) };
+    assert_eq!(*seen.lock().unwrap(), [true], "the target outlives the callback that dropped the tray");
+    assert!(fake.removed.get());
+    assert!(fake.popped_menus.borrow().is_empty(), "removed tray must not pop up a menu");
+    let freed = watch.lock().unwrap().take().is_some_and(|w| w.0.load().is_none());
+    assert!(freed, "the target is released once the click returns");
+}
+
 crate::testing::register_main_thread_tests! {
     fake_host_lifecycle_menu_tooltip_clicks_and_drop => fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main,
     callback_panic_is_caught_and_reentrant_menu_click_is_ignored => callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main,
@@ -816,4 +922,6 @@ crate::testing::register_main_thread_tests! {
     menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight => menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight_on_main,
     set_accessibility_label_updates_host_with_spec_id_and_subsequent_icons => set_accessibility_label_updates_host_with_spec_id_and_subsequent_icons_on_main,
     tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns => tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns_on_main,
+    menu_opened_refreshes_popup_and_attached_menus_before_display => menu_opened_refreshes_popup_and_attached_menus_before_display_on_main,
+    tray_dropped_in_menu_opened_keeps_button_target_and_skips_popup => tray_dropped_in_menu_opened_keeps_button_target_and_skips_popup_on_main,
 }
