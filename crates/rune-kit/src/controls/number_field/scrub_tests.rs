@@ -2,9 +2,11 @@ use rune::{
     Cursor, Cx, El, Env, Key, KeyEvent, Mods, PhysicalInput, Runtime, ScrollSpec, TouchPhase, col, el, row,
 };
 
-use super::super::spec::Spec;
-use super::super::{NumberField, NumberFieldState, ScrubPhase};
-use super::{DEFAULT_SCRUB_RATE, ScrubContext, ScrubEffect, ScrubEvent, ScrubState, step};
+use super::{NumberField, NumberFieldState, ScrubPhase};
+use crate::headless::number_field::{
+    DEFAULT_SCRUB_RATE, NumberFieldSpec as Spec, ScrubContext, ScrubEffect, ScrubEvent, ScrubState,
+    step_scrub as step,
+};
 use crate::Kit;
 
 fn ctx<'a>(spec: Spec, rate: f32, value: Option<f64>, text: &'a str) -> ScrubContext<'a> {
