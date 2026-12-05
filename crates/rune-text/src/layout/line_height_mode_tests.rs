@@ -202,7 +202,7 @@ fn four_paragraph_modes_on_mixed_size_line() {
         let mid_x = ((boxes[0].0.x0 + boxes[0].0.x1) * 0.5) as f32;
         let mid_y = ((boxes[0].0.y0 + boxes[0].0.y1) * 0.5) as f32;
         let hit = TextFlow::Single(l).hit(mid_x, mid_y);
-        assert!((6..=9).contains(&hit.index), "hit {hit:?} outside BIG range");
+        assert!((6..=9).contains(&hit.index), "hit index {} outside BIG range", hit.index);
     }
 }
 

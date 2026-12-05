@@ -240,7 +240,7 @@ fn live_text_keeps_paragraph_mode_and_rejects_span_mode_and_exports_css() {
     let mut rt = Runtime::new(
         State {
             live: LiveText::new("init"),
-            edit: TextEdit::new("edit".into()),
+            edit: TextEdit::new("edit"),
         },
         view,
         (320.0, 200.0),
