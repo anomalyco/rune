@@ -4,19 +4,20 @@ use std::rc::Rc;
 use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
 
 use super::render::{build_row_el, header_row};
+use super::tree::{self, DEFAULT_TREE_INDENT, NestingFn, RowTreeBind, ToggleFn, TreeKeyCtx, TreeVisuals};
 use super::window::{self, BandParams, ColumnPlan};
 use super::{Cell, KeyOutcome, SortDir, TableColumn, TableState, TableStyle, Width};
 use crate::{Kit, ScrollBarStyle};
 
 type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
 type RowFn<S> = Rc<dyn Fn(&S, usize, El) -> El>;
-type GetFn<S> = Rc<dyn Fn(&S) -> &TableState>;
-type GetMutFn<S> = Rc<dyn Fn(&mut S) -> &mut TableState>;
-type LenFn<S> = Rc<dyn Fn(&S) -> usize>;
-type RowIdFn<S> = Rc<dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>>;
+pub(super) type GetFn<S> = Rc<dyn Fn(&S) -> &TableState>;
+pub(super) type GetMutFn<S> = Rc<dyn Fn(&mut S) -> &mut TableState>;
+pub(super) type LenFn<S> = Rc<dyn Fn(&S) -> usize>;
+pub(super) type RowIdFn<S> = Rc<dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>>;
 type ReorderFn<S> = Rc<dyn Fn(&mut S, usize, usize, &mut Tx)>;
 type SortFn<S> = Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>;
-type RowActFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
+pub(super) type RowActFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 type HeaderMenuFn<S> = Rc<dyn Fn(&mut S, &str, PointerPress, &mut Tx)>;
 
 pub(super) struct RowSpec {
@@ -31,6 +32,7 @@ pub(super) struct RowSpec {
     pub(super) selection: Color,
     pub(super) focus: Color,
     pub(super) hover_motion: Option<(Anim, Anim)>,
+    pub(super) tree: Option<TreeVisuals>,
 }
 
 pub(super) trait TableBind {
@@ -45,16 +47,18 @@ pub(super) trait TableBind {
     fn bind_root_key(&self, root: El, wide_scroll: Option<(String, f32)>) -> El;
 }
 
-struct TableHandlers<S> {
+pub(super) struct TableHandlers<S> {
     get: GetFn<S>,
     get_mut: GetMutFn<S>,
     len: LenFn<S>,
     row_id: RowIdFn<S>,
     cell: Option<CellFn<S>>,
     row: Option<RowFn<S>>,
+    pub(super) row_nesting: Option<NestingFn<S>>,
     on_sort: Option<SortFn<S>>,
     on_select: Option<RowActFn<S>>,
     on_open: Option<RowActFn<S>>,
+    pub(super) on_toggle: Option<ToggleFn<S>>,
     on_header_secondary_press: Option<HeaderMenuFn<S>>,
     on_column_fit: Option<RowActFn<S>>,
     on_reorder: Option<ReorderFn<S>>,
@@ -126,11 +130,17 @@ impl<S: 'static> TableBind for TableHandlers<S> {
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El {
         let (get, get_mut, len, row_id) = (self.get.clone(), self.get_mut.clone(), self.len.clone(), self.row_id.clone());
         let (cell, row_hook, sel, open) = (self.cell.clone(), self.row.clone(), self.on_select.clone(), self.on_open.clone());
+        let (row_nesting, on_toggle) = (self.row_nesting.clone(), self.on_toggle.clone());
         let row_height = spec.style.row_height;
         let build_row = move |s: &S, i: usize| -> El {
             let st = get(s);
             let id = row_id(s, i);
             let focus_gm = get_mut.clone();
+            let bind_toggle = |chev: El| match &row_nesting {
+                Some(nf) => tree::bind_chevron_toggle(chev, i, len.clone(), row_id.clone(), nf.clone(), on_toggle.clone()),
+                None => chev,
+            };
+            let row_tree = row_nesting.as_ref().map(|nf| RowTreeBind { nesting: nf(s, i), bind_toggle: &bind_toggle });
             let mut r = build_row_el(
                 st,
                 &id,
@@ -144,6 +154,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
                         gm(s).set_focused_column(&cid, within, in_base, tx);
                     })
                 },
+                row_tree,
             );
             let sel = sel.clone();
             let (get_mut, len_at, id_at) = (get_mut.clone(), len.clone(), row_id.clone());
@@ -200,7 +211,14 @@ impl<S: 'static> TableBind for TableHandlers<S> {
     fn bind_root_key(&self, root: El, wide_scroll: Option<(String, f32)>) -> El {
         let (get_mut, len, row_id) = (self.get_mut.clone(), self.len.clone(), self.row_id.clone());
         let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
+        let tree_ctx = self.row_nesting.clone().map(|nesting| TreeKeyCtx {
+            get: self.get.clone(), get_mut: get_mut.clone(), len: len.clone(),
+            row_id: row_id.clone(), nesting, on_select: on_select.clone(), on_toggle: self.on_toggle.clone(),
+        });
         root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if let Some(ctx) = &tree_ctx && tree::handle_tree_key(s, ev, ctx, tx) {
+                return true;
+            }
             if let Some((vp, total_w)) = &wide_scroll
                 && get_mut(s).handle_horizontal_key(ev, vp, *total_w, tx)
             {
@@ -241,7 +259,7 @@ enum TableScrollBar {
     Styled(ScrollBarStyle),
 }
 
-struct TableCore {
+pub(super) struct TableCore {
     columns: Vec<TableColumn>,
     zebra: bool,
     stick_bottom: bool,
@@ -252,6 +270,8 @@ struct TableCore {
     virtual_columns: bool,
     frozen_columns: usize,
     virtual_overscan: Option<(f32, f32)>,
+    pub(super) tree_column: Option<String>,
+    pub(super) tree_indent: f32,
     style: Option<TableStyle>,
     name: Option<String>,
 }
@@ -280,20 +300,11 @@ impl TableCore {
         header_row(k, state, &layout, &plan, &style, bind)
     }
 
-    fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind) -> El {
+    fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool) -> El {
         let TableCore {
-            columns,
-            zebra,
-            stick_bottom,
-            cursor_outline,
-            scroll_wide,
-            scroll_bar,
-            selectable_cells,
-            virtual_columns,
-            frozen_columns,
-            virtual_overscan,
-            style,
-            name,
+            columns, zebra, stick_bottom, cursor_outline, scroll_wide, scroll_bar,
+            selectable_cells, virtual_columns, frozen_columns, virtual_overscan,
+            tree_column, tree_indent, style, name,
         } = self;
         let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
         let bar_style = match scroll_bar {
@@ -326,22 +337,15 @@ impl TableCore {
         let col_count = layout.columns.len();
         let header = header_row(k, state, &layout, &plan, &style, bind);
         let Layout { columns, sizes, .. } = layout;
+        let tree = has_nesting.then(|| tree::resolve_tree_visuals(k, &columns, tree_column.as_deref(), tree_indent));
         let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
         let mut rows = bind.bind_virtual_rows(
             rows_base,
             count,
             RowSpec {
-                cols: columns,
-                sizes,
-                plan: Rc::clone(&plan),
-                style,
-                bg: k.c.bg_base,
-                zebra,
-                cursor_outline,
-                selectable_cells,
-                selection: k.selection(),
-                focus: k.c.border_focus,
-                hover_motion: k.motion.hover,
+                cols: columns, sizes, plan: Rc::clone(&plan), style, bg: k.c.bg_base,
+                zebra, cursor_outline, selectable_cells, selection: k.selection(),
+                focus: k.c.border_focus, hover_motion: k.motion.hover, tree,
             },
         );
         if let Some((overscan, edge)) = virtual_overscan {
@@ -349,7 +353,7 @@ impl TableCore {
         }
         let mut root = col()
             .key(state.key.clone())
-            .role("grid")
+            .role(if has_nesting { "treegrid" } else { "grid" })
             .focusable(true)
             .w_full()
             .clip_soft(0.0);
@@ -414,8 +418,8 @@ impl TableCore {
 
 /// A virtualised table over the app's rows in its state `S`.
 pub struct Table<S> {
-    core: TableCore,
-    handlers: TableHandlers<S>,
+    pub(super) core: TableCore,
+    pub(super) handlers: TableHandlers<S>,
 }
 
 impl<S: 'static> Table<S> {
@@ -430,20 +434,11 @@ impl<S: 'static> Table<S> {
         row_id: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
     ) -> Self {
         Table {
-            core: TableCore { columns: Vec::new(), zebra: false, stick_bottom: false, cursor_outline: true, scroll_wide: false, scroll_bar: TableScrollBar::None, selectable_cells: false, virtual_columns: false, frozen_columns: 0, virtual_overscan: None, style: None, name: None },
+            core: TableCore { columns: Vec::new(), zebra: false, stick_bottom: false, cursor_outline: true, scroll_wide: false, scroll_bar: TableScrollBar::None, selectable_cells: false, virtual_columns: false, frozen_columns: 0, virtual_overscan: None, tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None },
             handlers: TableHandlers {
-                get: Rc::new(get),
-                get_mut: Rc::new(get_mut),
-                len: Rc::new(len),
-                row_id: Rc::new(row_id),
-                cell: None,
-                row: None,
-                on_sort: None,
-                on_select: None,
-                on_open: None,
-                on_header_secondary_press: None,
-                on_column_fit: None,
-                on_reorder: None,
+                get: Rc::new(get), get_mut: Rc::new(get_mut), len: Rc::new(len), row_id: Rc::new(row_id),
+                cell: None, row: None, row_nesting: None, on_sort: None, on_select: None, on_open: None,
+                on_toggle: None, on_header_secondary_press: None, on_column_fit: None, on_reorder: None,
             },
         }
     }
@@ -767,7 +762,7 @@ impl<S: 'static> Table<S> {
     pub fn build(self, s: &S, k: &Kit) -> El {
         let state = (self.handlers.get)(s);
         let count = (self.handlers.len)(s);
-        self.core.build(state, count, k, &self.handlers)
+        self.core.build(state, count, k, &self.handlers, self.handlers.row_nesting.is_some())
     }
 }
 

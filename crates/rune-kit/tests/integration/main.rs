@@ -70,6 +70,7 @@ mod support;
 mod switch_snap;
 mod table;
 mod table_columns;
+mod table_nesting;
 mod table_reorder;
 mod table_virtual_columns;
 mod table_wide_controls;
