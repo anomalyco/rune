@@ -513,9 +513,9 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn node_hit_geom_same(&self, prev: &paint_keep::PrevHitGeom<'_>, i: usize) -> bool {
+    fn node_hit_geom_same(&self, prev: &paint_keep::PrevHitGeom<'_>, i: usize, any_turned: bool) -> bool {
         let (cur, was) = (&self.paint.inh_scratch[i], &prev.inh[i]);
-        if cur.turn != 0 || was.turn != 0 {
+        if any_turned && (cur.turn != 0 || was.turn != 0) {
             return false;
         }
         if (cur.opacity > 0.001) != (was.opacity > 0.001) {
@@ -534,11 +534,18 @@ impl RuntimeCore {
         true
     }
 
-    fn hover_nodes_geom_changed(&self, prev: &paint_keep::PrevHitGeom<'_>) -> bool {
+    fn hover_nodes_geom_changed(&self, prev: &paint_keep::PrevHitGeom<'_>, any_turned: bool) -> bool {
         let n = self.tree.nodes.len();
         for i in 0..n {
             let node = &self.tree.nodes[i];
-            if node.key.is_some() && !node.focus.hover_below && !self.node_hit_geom_same(prev, i) {
+            if node.key.is_some() && !node.focus.hover_below {
+                if !self.node_hit_geom_same(prev, i, any_turned) {
+                    return true;
+                }
+            } else if node.text.as_deref().is_some_and(|t| !t.cold.links.is_empty())
+                && (!same_f32_4(self.paint.drawn[i], prev.drawn[i])
+                    || self.paint.drawn_scale[i].to_bits() != prev.drawn_scale[i].to_bits())
+            {
                 return true;
             }
         }
@@ -547,7 +554,7 @@ impl RuntimeCore {
         {
             let mut cur = Some(cap_i);
             while let Some(i) = cur {
-                if !self.node_hit_geom_same(prev, i) {
+                if !self.node_hit_geom_same(prev, i, any_turned) {
                     return true;
                 }
                 cur = self.tree.nodes[i].parent;
@@ -555,11 +562,11 @@ impl RuntimeCore {
         }
         if let Some(scope) = self.kbd.modal_scope.as_ref() {
             for layer in &scope.layers {
-                if layer.index >= n || !self.node_hit_geom_same(prev, layer.index) {
+                if layer.index >= n || !self.node_hit_geom_same(prev, layer.index, any_turned) {
                     return true;
                 }
                 if let Some(h) = layer.host
-                    && (h >= n || !self.node_hit_geom_same(prev, h))
+                    && (h >= n || !self.node_hit_geom_same(prev, h, any_turned))
                 {
                     return true;
                 }
@@ -570,7 +577,7 @@ impl RuntimeCore {
                             || node.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                             || node.focus.get().is_some_and(|f| f.enabled));
                     let check_host = layer.host_nodes.as_ref().is_some_and(|hn| hn.get(j).copied().unwrap_or(false));
-                    if (check_own || check_host) && !self.node_hit_geom_same(prev, j) {
+                    if (check_own || check_host) && !self.node_hit_geom_same(prev, j, any_turned) {
                         return true;
                     }
                 }
@@ -584,6 +591,7 @@ impl RuntimeCore {
         &self,
         prev: &paint_keep::PrevHitGeom<'_>,
         hits_same: bool,
+        any_turned: bool,
         hit_has_turn: bool,
     ) -> bool {
         if self.has_window_modal() {
@@ -597,13 +605,13 @@ impl RuntimeCore {
             })
         };
         if hits_same && help_same {
-            return hit_has_turn || help_has_turn(&self.hit.help_hits);
+            return hit_has_turn || (any_turned && help_has_turn(&self.hit.help_hits));
         }
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut has_drag = false;
         for &(id, r) in self.hit.hits.iter().chain(prev.hits.iter()) {
             let Some(&i) = self.tree.node_index.get(&id) else { return true };
-            if self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0 {
+            if any_turned && (self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0) {
                 return true;
             }
             if self.tree.nodes[i].window_drag == crate::el::WindowDrag::Drag && r[2] > r[0] && r[3] > r[1] {
@@ -617,7 +625,7 @@ impl RuntimeCore {
         if !has_drag {
             return false;
         }
-        if help_has_turn(&self.hit.help_hits) || help_has_turn(prev.help) {
+        if any_turned && (help_has_turn(&self.hit.help_hits) || help_has_turn(prev.help)) {
             return true;
         }
         let overlaps = |r: [f32; 4]| {
@@ -663,22 +671,30 @@ impl RuntimeCore {
         const META_TEXT_ROWS: u8 = 1 << 1;
         const META_MODAL_SCOPE: u8 = 1 << 2;
         const META_WINDOW_MODAL: u8 = 1 << 3;
+        const META_TURNED: u8 = 1 << 4;
+        const META_COMPARE_MASK: u8 = !META_TURNED;
 
         let cur_flags = (u8::from(!self.motion.flying.is_empty()) * META_FLYING)
             | (u8::from(!self.paint.text_rows.is_empty()) * META_TEXT_ROWS)
             | (u8::from(self.kbd.modal_scope.is_some()) * META_MODAL_SCOPE)
-            | (u8::from(self.has_window_modal()) * META_WINDOW_MODAL);
+            | (u8::from(self.has_window_modal()) * META_WINDOW_MODAL)
+            | (u8::from(!self.paint.turn_scratch.is_empty()) * META_TURNED);
         let cur_meta = (self.env.scale.to_bits(), cur_flags);
         let prev_meta = self.tree.hit_geom_meta;
         self.tree.hit_geom_meta = cur_meta;
-        let meta_volatile = ((prev_meta.1 | cur_meta.1) & (META_FLYING | META_TEXT_ROWS)) != 0;
+        let both_flags = prev_meta.1 | cur_meta.1;
+        let meta_volatile = (both_flags & (META_FLYING | META_TEXT_ROWS)) != 0;
+        let any_turned = (both_flags & META_TURNED) != 0;
         let n = self.tree.nodes.len();
+        let hover_cached = self.pointer.pos.is_some()
+            && self.pointer.hover_cache.borrow().basis.is_some();
 
         #[cfg_attr(not(any(target_os = "windows", test)), allow(unused_variables))]
         let (hit_changed, drag_changed) = {
             let prev = self.paint.keep.prev_hit_geom();
             let base_changed = !was_built
-                || prev_meta != cur_meta
+                || prev_meta.0 != cur_meta.0
+                || (prev_meta.1 & META_COMPARE_MASK) != (cur_meta.1 & META_COMPARE_MASK)
                 || meta_volatile
                 || self.paint.drawn.len() != n
                 || prev.drawn.len() != n
@@ -688,34 +704,20 @@ impl RuntimeCore {
                 || prev.inh.len() != n;
             if base_changed {
                 (true, true)
+            } else if !hover_cached && !cfg!(any(target_os = "windows", test)) {
+                (true, false)
             } else {
                 let hits_same = hits_equal(&self.hit.hits, prev.hits);
-                let mut hit_has_turn = false;
-                let mut hit_link_changed = false;
-                if hits_same {
-                    for &(id, _) in &self.hit.hits {
-                        let Some(&i) = self.tree.node_index.get(&id) else {
-                            hit_has_turn = true;
-                            break;
-                        };
-                        if self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0 {
-                            hit_has_turn = true;
-                            break;
-                        }
-                        if self.tree.nodes[i].text.as_deref().is_some_and(|t| !t.cold.links.is_empty())
-                            && (!same_f32_4(self.paint.drawn[i], prev.drawn[i])
-                                || self.paint.drawn_scale[i].to_bits() != prev.drawn_scale[i].to_bits())
-                        {
-                            hit_link_changed = true;
-                        }
-                    }
-                }
-                let hit_changed = !hits_same
+                let hit_has_turn = any_turned && hits_same && self.hit.hits.iter().any(|&(id, _)| {
+                    let Some(&i) = self.tree.node_index.get(&id) else { return true };
+                    self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0
+                });
+                let hit_changed = !hover_cached
+                    || !hits_same
                     || hit_has_turn
-                    || hit_link_changed
-                    || self.hover_nodes_geom_changed(&prev);
+                    || self.hover_nodes_geom_changed(&prev, any_turned);
                 #[cfg(any(target_os = "windows", test))]
-                let drag_changed = self.drag_hits_changed(&prev, hits_same, hit_has_turn);
+                let drag_changed = self.drag_hits_changed(&prev, hits_same, any_turned, hit_has_turn);
                 #[cfg(not(any(target_os = "windows", test)))]
                 let drag_changed = false;
                 (hit_changed, drag_changed)
@@ -728,7 +730,6 @@ impl RuntimeCore {
         if drag_changed {
             self.tree.drag_hit_gen = self.tree.drag_hit_gen.wrapping_add(1);
         }
-
     }
 }
 

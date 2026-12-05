@@ -190,13 +190,22 @@ fn hover_snapshot_invalidates_on_scroll_and_drag_hit_gen_ignores_below_titlebar_
     rt.frame(0.0);
     assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("row-0"));
 
-    // Pure spinner opacity repaint leaves both hit_geom_gen and drag_hit_gen untouched.
+    // Pure spinner opacity repaint with a warm hover_cache leaves both gens untouched.
     let hit0 = rt.core().tree.hit_geom_gen;
     let drag0 = rt.core().tree.drag_hit_gen;
     rt.state.spinner_opacity.set(0.9);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().tree.hit_geom_gen, hit0);
     assert_eq!(rt.core().tree.drag_hit_gen, drag0);
+
+    // Clearing hover_cache short-circuits hit_geom_gen (O(1) bump) while drag_hit_gen stays flat.
+    rt.core().pointer.clear_hover_cache();
+    rt.state.spinner_opacity.set(0.7);
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.core().tree.hit_geom_gen, hit0, "uncached hover short-circuits with O(1) hit_geom_gen bump");
+    let hit0 = rt.core().tree.hit_geom_gen;
+    assert_eq!(rt.core().tree.drag_hit_gen, drag0, "drag_hit_gen ignores uncached hover short-circuit");
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("row-0"));
 
     // Scrolling the list below the titlebar invalidates hover_snapshot but keeps drag_hit_gen steady.
     rt.wheel(20.0, 100.0, -160.0);
