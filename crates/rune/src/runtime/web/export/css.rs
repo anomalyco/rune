@@ -470,6 +470,8 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
         }
         let mut span_fam: Option<&crate::text::SpanFamily> = None;
         let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
+        let mut span_baseline: Option<f32> = None;
+        let mut span_expand_lh = false;
         for ss in &spec.cold.span_styles {
             if (ss.start() as usize) <= a && b <= ss.end() as usize {
                 if ss.span_family().is_some() {
@@ -477,6 +479,12 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
                 }
                 for &(tag, val) in ss.span_features() {
                     crate::text::push_feature(&mut span_feats, tag, val);
+                }
+                if let Some(off) = ss.span_baseline_offset() {
+                    span_baseline = Some(off);
+                }
+                if let Some(exp) = ss.span_expand_line_height() {
+                    span_expand_lh = exp;
                 }
             }
         }
@@ -499,6 +507,12 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
                 }
             }
             style.push(';');
+        }
+        if let Some(off) = span_baseline && off != 0.0 {
+            write!(style, "vertical-align:{};", px(off)).ok();
+            if !span_expand_lh {
+                style.push_str("line-height:0;");
+            }
         }
         if style.is_empty() {
             out.push_str(&piece);

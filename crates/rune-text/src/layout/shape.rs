@@ -595,6 +595,12 @@ impl TextSystem {
             for (range, lh) in fits {
                 b.push(LineHeight::Absolute(*lh), range.clone());
             }
+            for (range, offset, expand) in &resolved_styles.baselines {
+                b.push(StyleProperty::VerticalAlign(parley::VerticalAlign::length(*offset)), range.clone());
+                if !expand {
+                    b.push(LineHeight::Absolute(0.0), range.clone());
+                }
+            }
             for (range, ink) in bold {
                 b.push(StyleProperty::Brush(Ink(*ink)), range.clone());
             }

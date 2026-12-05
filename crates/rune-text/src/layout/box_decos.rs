@@ -43,7 +43,8 @@ pub fn span_box_decorations(
             let (mut x0, mut x1) = (gx0, gx1);
             let mut lead_box = None;
             let mut trail_box = None;
-            let (mut asc, mut desc) = (0.0f32, 0.0f32);
+            let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut any_min_y, mut any_max_y) = (f32::INFINITY, f32::NEG_INFINITY);
             for item in line.items() {
                 match item {
                     PositionedLayoutItem::InlineBox(ib) if ib.id == lead_id => lead_box = Some(ib),
@@ -52,7 +53,14 @@ pub fn span_box_decorations(
                         let r = gr.run().text_range();
                         if r.start < b && a < r.end {
                             let fm = gr.run().font_metrics();
-                            (asc, desc) = (asc.max(fm.ascent), desc.max(fm.descent.abs()));
+                            let rb = gr.baseline();
+                            let (ry0, ry1) = (rb - fm.ascent, rb + fm.descent.abs());
+                            any_min_y = any_min_y.min(ry0);
+                            any_max_y = any_max_y.max(ry1);
+                            if gr.advance() <= 0.0 || (gr.offset() + gr.advance() > gx0 + 1e-3 && gr.offset() < gx1 - 1e-3) {
+                                min_y = min_y.min(ry0);
+                                max_y = max_y.max(ry1);
+                            }
                         }
                     }
                     _ => {}
@@ -72,13 +80,16 @@ pub fn span_box_decorations(
                     x0 = x0.min(tb.x);
                 }
             }
-            if asc == 0.0 {
-                (asc, desc) = (size * scale * 0.95, size * scale * 0.25);
-            }
-            let m = line.metrics();
-            let base = origin[1] + m.baseline;
-            let top = (base - asc - 1.0 * scale).round();
-            let bot = (base + desc + 1.0 * scale).round();
+            let (ry0, ry1) = if min_y <= max_y {
+                (min_y, max_y)
+            } else if any_min_y <= any_max_y {
+                (any_min_y, any_max_y)
+            } else {
+                let m = line.metrics();
+                (m.baseline - size * scale * 0.95, m.baseline + size * scale * 0.25)
+            };
+            let top = (origin[1] + ry0 - 1.0 * scale).round();
+            let bot = (origin[1] + ry1 + 1.0 * scale).round();
             let l = (origin[0] + x0).round();
             let r = (origin[0] + x1).round();
             let rect = [l, top, (r - l).max(0.0), (bot - top).max(0.0)];

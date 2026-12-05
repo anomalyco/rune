@@ -527,3 +527,307 @@ fn span_named_system_family_loads_lazily_when_installed() {
     assert_eq!(families_covering(&span, 0..3), vec!["Inter"]);
     assert_eq!(families_covering(&span, 3..6), elem_fams);
 }
+
+fn run_baselines(layout: &parley::Layout<Ink>) -> Vec<(f32, f32, f32)> {
+    let mut out = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(gr) = item {
+                out.push((gr.offset(), gr.advance(), gr.baseline()));
+            }
+        }
+    }
+    out
+}
+
+/// `SpanStyle::baseline_offset` validates finite inputs, normalizes `-0.0` to `0.0`, formats
+/// readably in `Debug`, stays `Eq + Hash`, and mixes into `shape_key`.
+#[test]
+fn span_baseline_offset_builder_sanitizes_and_hashes() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let empty = SpanStyle::new(0, 4);
+    assert_eq!(empty.span_baseline_offset(), None);
+    assert!(!empty.expands_line_height());
+    assert!(!empty.has_effect());
+
+    // Non-finite values are ignored without mutating existing state.
+    let nan = SpanStyle::new(0, 4).baseline_offset(f32::NAN);
+    let inf = SpanStyle::new(0, 4).baseline_offset(f32::INFINITY);
+    let ninf = SpanStyle::new(0, 4).baseline_offset(f32::NEG_INFINITY);
+    assert!(!nan.has_effect());
+    assert!(!inf.has_effect());
+    assert!(!ninf.has_effect());
+    let kept = SpanStyle::new(0, 4).baseline_offset(3.5).baseline_offset(f32::NAN);
+    assert_eq!(kept.span_baseline_offset(), Some(3.5));
+
+    // `-0.0` canonicalizes to `0.0` for Eq and Hash.
+    let pos_zero = SpanStyle::new(0, 4).baseline_offset(0.0);
+    let neg_zero = SpanStyle::new(0, 4).baseline_offset(-0.0);
+    assert_eq!(pos_zero, neg_zero);
+    assert_eq!(neg_zero.span_baseline_offset().unwrap().to_bits(), 0.0f32.to_bits());
+    let hash_of = |s: &SpanStyle| {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    };
+    assert_eq!(hash_of(&pos_zero), hash_of(&neg_zero));
+
+    // Readable Debug output prints logical points rather than raw IEEE bit integers.
+    let dbg = format!("{kept:?}");
+    assert!(dbg.contains("3.5"), "Debug should print readable points: {dbg}");
+
+    // `mix_span_styles` leaves non-finite/empty untouched and distinguishes offset & expand flag.
+    let style = TextStyle::new(14.0, 400.0);
+    let k0 = shape_key("x2", &[], style, 1.0, false, &[]);
+    assert_eq!(mix_span_styles(k0, &[nan, inf, ninf]), k0);
+    let k_up = mix_span_styles(k0, &[SpanStyle::new(1, 2).baseline_offset(4.0)]);
+    let k_dn = mix_span_styles(k0, &[SpanStyle::new(1, 2).baseline_offset(-4.0)]);
+    let k_exp = mix_span_styles(k0, &[SpanStyle::new(1, 2).baseline_offset(4.0).expand_line_height(true)]);
+    assert_ne!(k_up, k0);
+    assert_ne!(k_dn, k0);
+    assert_ne!(k_up, k_dn);
+    assert_ne!(k_up, k_exp);
+}
+
+/// Positive `baseline_offset` raises glyphs (smaller y), negative lowers glyphs (larger y), scales
+/// by device scale factor, keeps continuous single-run shaping, and preserves paragraph line height
+/// by default unless `expand_line_height(true)` is requested.
+#[test]
+fn span_baseline_offset_shifts_within_single_run_and_keeps_line_height() {
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let style = TextStyle::new(14.0, 400.0);
+
+    // 1. Plain vs superscript + subscript in one paragraph (`H2O x2`).
+    let text = "H2O x2";
+    let plain = ts.layout_rich(text, &[], style, 1.0, None);
+    let shifted = ts.layout_rich_styled(
+        text,
+        &[],
+        &[
+            SpanStyle::new(1, 2).baseline_offset(-3.0),
+            SpanStyle::new(5, 6).baseline_offset(4.0),
+        ],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    let p_line = plain.get(0).unwrap();
+    let s_line = shifted.get(0).unwrap();
+    assert_eq!(s_line.runs().count(), 1, "baseline-only shift must keep text in one shaped run");
+    assert_eq!(
+        s_line.metrics().line_height,
+        p_line.metrics().line_height,
+        "default LineHeight::Absolute(0.0) must not inflate surrounding line height",
+    );
+    assert_eq!(shifted.height(), plain.height());
+    let base = s_line.metrics().baseline;
+    let runs = run_baselines(&shifted);
+    // Runs: "H", "2" (-3pt), "O x", "2" (+4pt).
+    assert_eq!(runs.len(), 4, "expected 4 glyph runs: {runs:?}");
+    assert_eq!(runs[0].2, base);
+    assert!((runs[1].2 - (base + 3.0)).abs() <= 0.5, "subscript should move down by 3px: {runs:?}");
+    assert_eq!(runs[2].2, base);
+    assert!((runs[3].2 - (base - 4.0)).abs() <= 0.5, "superscript should move up by 4px: {runs:?}");
+
+    // 2. Scales cleanly at 2x DPI (4.5pt -> 9px).
+    let scaled = ts.layout_rich_styled(
+        "x2",
+        &[],
+        &[SpanStyle::new(1, 2).baseline_offset(4.5)],
+        style,
+        2.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    let sc_runs = run_baselines(&scaled);
+    assert_eq!(sc_runs.len(), 2);
+    assert!(((sc_runs[0].2 - sc_runs[1].2) - 9.0).abs() <= 0.5, "4.5pt at 2x = 9px: {sc_runs:?}");
+
+    // 3. Smaller resized superscript (`Span::size(10.0)`) still keeps line height stable by default.
+    let small_sup = ts.layout_rich_styled(
+        "x2",
+        &[Span::new(1, 2).size(10.0)],
+        &[SpanStyle::new(1, 2).baseline_offset(5.0)],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(small_sup.get(0).unwrap().metrics().line_height, p_line.metrics().line_height);
+
+    // 4. `expand_line_height(true)` expands the line box to cover a shifted span.
+    let expanded = ts.layout_rich_styled(
+        "x2",
+        &[],
+        &[SpanStyle::new(1, 2).baseline_offset(6.0).expand_line_height(true)],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert!(
+        expanded.get(0).unwrap().metrics().line_height > p_line.metrics().line_height,
+        "expand_line_height(true) must expand line height: got {} vs {}",
+        expanded.get(0).unwrap().metrics().line_height,
+        p_line.metrics().line_height,
+    );
+
+    // 5. A 100%-shifted line keeps the root paragraph strut height (never collapses to 0).
+    let whole_shifted = ts.layout_rich_styled(
+        "2",
+        &[],
+        &[SpanStyle::new(0, 1).baseline_offset(4.0)],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(whole_shifted.get(0).unwrap().metrics().line_height, p_line.metrics().line_height);
+
+    // 6. Emitted glyph quads follow shifted baselines (`bytes: true`).
+    let mut quads = Vec::new();
+    ts.glyphs_for_layout(&shifted, 1.0, [0.0, 0.0], true, &mut quads);
+    let q_h = quads.iter().find(|q| q.byte == 0).unwrap();
+    let q_sub = quads.iter().find(|q| q.byte == 1).unwrap();
+    let q_sup = quads.iter().find(|q| q.byte == 5).unwrap();
+    assert!(q_sub.rect[1] > q_h.rect[1], "subscript quad should sit lower than base: {q_sub:?} vs {q_h:?}");
+    assert!(q_sup.rect[1] < q_h.rect[1], "superscript quad should sit higher than base: {q_sup:?} vs {q_h:?}");
+}
+
+/// Overlapping `SpanStyle`s merge `baseline_offset` and `expand_line_height` cleanly (later wins,
+/// and an explicit `0.0` cancels an enclosing shift while keeping family/features intact).
+#[test]
+fn overlapping_span_baseline_offsets_flatten_and_reset() {
+    let mut ts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let style = TextStyle::new(14.0, 400.0);
+    let layout = ts.layout_rich_styled(
+        "abcdef",
+        &[],
+        &[
+            SpanStyle::new(0, 6).baseline_offset(5.0),
+            SpanStyle::new(2, 4).baseline_offset(0.0).family(SpanFamily::Mono),
+            SpanStyle::new(4, 6).baseline_offset(-3.0),
+        ],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    let line = layout.get(0).unwrap();
+    let base = line.metrics().baseline;
+    let runs = run_baselines(&layout);
+    assert_eq!(runs.len(), 3, "expected 3 merged intervals (0..2, 2..4, 4..6): {runs:?}");
+    assert!((runs[0].2 - (base - 5.0)).abs() <= 0.5);
+    assert_eq!(runs[1].2, base, "explicit 0.0 offset must reset enclosing shift");
+    assert!((runs[2].2 - (base + 3.0)).abs() <= 0.5);
+    assert_eq!(families_covering(&layout, 2..4), vec!["IBM Plex Mono"]);
+}
+
+/// Underlines, backgrounds (not merged across different baselines), strikethroughs, overlines,
+/// highlights, `span_box_decorations`, and `inline_range_boxes` follow shifted baselines; hit
+/// testing and selection boxes remain continuous across the paragraph.
+#[test]
+fn decorations_boxes_and_hit_testing_follow_shifted_baselines() {
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "ab";
+    let shift = 5.0f32;
+    let spans = [Span::new(0, 2).bg(Color::WHITE, 0.0).underline(Color::BLACK)];
+    let styles = [SpanStyle::new(1, 2).baseline_offset(shift)];
+    let layout = ts.layout_rich_styled(text, &spans, &styles, style, 1.0, None, RichLayoutOptions::default());
+
+    // 1. Span backgrounds split at the baseline change and underlines shift up with `b`.
+    let mut decos = Vec::new();
+    ts.decorations(&layout, &spans, 1.0, [0.0, 0.0], &mut decos);
+    let bgs: Vec<&Deco> = decos.iter().filter(|d| d.color == Color::WHITE).collect();
+    let uls: Vec<&Deco> = decos.iter().filter(|d| d.color == Color::BLACK).collect();
+    assert_eq!(bgs.len(), 2, "bg rects must not merge across differing baselines: {bgs:?}");
+    assert_eq!(uls.len(), 2, "expected separate underline per glyph run: {uls:?}");
+    assert!((bgs[0].rect[1] - bgs[1].rect[1] - shift).abs() <= 1.0, "bg y shift: {bgs:?}");
+    assert!((uls[0].rect[1] - uls[1].rect[1] - shift).abs() <= 1.0, "underline y shift: {uls:?}");
+
+    // 2. Strikethrough and overline on `b` (1..2) shift up relative to `a` (0..1).
+    let mut strikes = Vec::new();
+    ts.strike_decorations(&layout, &[], &[(0, 1, None), (1, 2, None)], Color::BLACK, 1.0, [0.0, 0.0], &mut strikes);
+    assert_eq!(strikes.len(), 2);
+    assert!(
+        (strikes[0].deco.rect[1] - strikes[1].deco.rect[1] - shift).abs() <= 1.0,
+        "strike y shift: {:?} vs {:?}",
+        strikes[0].deco.rect,
+        strikes[1].deco.rect,
+    );
+
+    let mut overs = Vec::new();
+    ts.overline_decorations(&layout, &[], &[(0, 1, None), (1, 2, None)], Color::BLACK, 1.0, [0.0, 0.0], &mut overs);
+    assert_eq!(overs.len(), 2);
+    assert!(
+        (overs[0].deco.rect[1] - overs[1].deco.rect[1] - shift).abs() <= 1.0,
+        "overline y shift: {:?} vs {:?}",
+        overs[0].deco.rect,
+        overs[1].deco.rect,
+    );
+
+    // 3. Single and cached multi-highlight boxes shift up on `b`.
+    let mut hl_a = Vec::new();
+    let mut hl_b = Vec::new();
+    ts.highlight_decorations(&layout, &[TextHighlight::new(0..1, Color::WHITE)], text.len(), 1.0, [0.0, 0.0], &mut hl_a);
+    ts.highlight_decorations(&layout, &[TextHighlight::new(1..2, Color::WHITE)], text.len(), 1.0, [0.0, 0.0], &mut hl_b);
+    assert!((hl_a[0].deco.rect[1] - hl_b[0].deco.rect[1] - shift).abs() <= 1.0);
+    let mut hl_both = Vec::new();
+    ts.highlight_decorations(
+        &layout,
+        &[TextHighlight::new(0..1, Color::WHITE), TextHighlight::new(1..2, Color::WHITE)],
+        text.len(),
+        1.0,
+        [0.0, 0.0],
+        &mut hl_both,
+    );
+    assert_eq!(hl_both.len(), 2);
+    assert!((hl_both[0].deco.rect[1] - hl_both[1].deco.rect[1] - shift).abs() <= 1.0);
+
+    // 4. `span_box_decorations` and `TextFlow::inline_range_boxes` shift up on `b`.
+    let sb = [
+        SpanBoxRun { start: 0, end: 1, style: SpanBox::new().bg(Color::WHITE) },
+        SpanBoxRun { start: 1, end: 2, style: SpanBox::new().bg(Color::WHITE) },
+    ];
+    let mut box_out = Vec::new();
+    span_box_decorations(&layout, &sb, style.size, 1.0, [0.0, 0.0], &mut box_out);
+    assert_eq!(box_out.len(), 2);
+    assert!((box_out[0].deco.rect[1] - box_out[1].deco.rect[1] - shift).abs() <= 1.0);
+
+    let flow = TextFlow::Single(&layout);
+    let ib_a = flow.inline_range_boxes(0, 1);
+    let ib_b = flow.inline_range_boxes(1, 2);
+    assert!(((ib_a[0].y0 - ib_b[0].y0) as f32 - shift).abs() <= 1.0);
+
+    // 5. Continuous selection `range_boxes` and hit-testing across shifted text.
+    let sel = range_boxes(&layout, 0, 2, false);
+    assert_eq!(sel.len(), 1, "selection across base + superscript stays one continuous rect");
+    let runs = run_baselines(&layout);
+    let mid_y = layout.get(0).unwrap().metrics().baseline * 0.5;
+    let hit_sup = cursor_from_point(&layout, runs[1].0 + runs[1].1 * 0.8, mid_y);
+    assert_eq!(hit_sup.index(), 2);
+
+    // 6. Multi-paragraph `by_line` clips and applies baseline offsets per paragraph.
+    let multi = "x2\nH2O";
+    let m_styles = [
+        SpanStyle::new(1, 2).baseline_offset(4.0),
+        SpanStyle::new(4, 5).baseline_offset(-3.0),
+    ];
+    let input = TextInput {
+        span_styles: &m_styles,
+        by_paragraph: true,
+        by_line: true,
+        ..TextInput::plain(multi, &[], style)
+    };
+    let TextLayout::Paragraphs(paras) = ts.layout_text(&input, false, 1.0, Some(200.0), Alignment::Start, None) else {
+        panic!("expected Paragraphs layout");
+    };
+    let r0 = run_baselines(&paras.paragraphs[0].layout);
+    let r1 = run_baselines(&paras.paragraphs[1].layout);
+    assert!(r0[1].2 < r0[0].2, "line 0 superscript raised: {r0:?}");
+    assert!(r1[1].2 > r1[0].2, "line 1 subscript lowered: {r1:?}");
+}

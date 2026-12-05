@@ -959,3 +959,22 @@ fn a_selectable_texts_link_shows_the_hand_unless_link_cursor_names_another_shape
         assert_eq!(rt.cursor(), Cursor::Text, "beside the link, link_cursor set: {plain}");
     }
 }
+
+#[test]
+fn link_decorations_follow_shifted_superscript_baseline() {
+    let mut ts = crate::text::TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let styles = [crate::SpanStyle::new(1, 2).baseline_offset(4.0)];
+    let layout = ts.layout_rich_styled("x2", &[], &styles, style, 1.0, None, crate::text::RichLayoutOptions::default());
+    let bg = Color { r: 0.2, g: 0.4, b: 0.8, a: 0.2 };
+    let paint = crate::text::LinkPaint::new().bg(bg).underline(Color::BLACK);
+    let fx = LinkFx(vec![(0, 1, paint, 0.0, false), (1, 2, paint, 0.0, false)]);
+    let mut decos = Vec::new();
+    fx.decos(&layout, 2, 1.0, [0.0, 0.0], &mut decos);
+    let uls: Vec<[f32; 4]> = decos.iter().filter(|d| d.deco.color == Color::BLACK).map(|d| d.deco.rect).collect();
+    let bgs: Vec<[f32; 4]> = decos.iter().filter(|d| d.deco.color == bg).map(|d| d.deco.rect).collect();
+    assert_eq!(uls.len(), 2, "expected 2 link underlines: {uls:?}");
+    assert_eq!(bgs.len(), 2, "expected 2 link backgrounds: {bgs:?}");
+    assert!((uls[0][1] - uls[1][1] - 4.0).abs() <= 1.0, "link underline y shift: {uls:?}");
+    assert!((bgs[0][1] - bgs[1][1] - 4.0).abs() <= 1.0, "link bg y shift: {bgs:?}");
+}

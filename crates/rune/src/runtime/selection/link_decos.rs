@@ -47,25 +47,26 @@ impl LinkFx {
             return;
         }
         let mut line_ends: HashMap<usize, f32> = HashMap::default();
+        let mut shifted_baselines: HashMap<usize, Vec<(f32, f32, f32)>> = HashMap::default();
         let mut line_metrics = (total_bg > 1).then(LineMetricsCache::default);
         let mut bg_index: Option<BgIndex> = None;
         let mut ul_index = (total_ul > 1).then(|| UnderlineIndex::build(out));
 
         for (a, b, p, bg_pad, has_rings, bs) in link_boxes {
             for (bb, line) in bs {
-                let (x0, w) = (origin[0] + bb.x0 as f32, (bb.x1 - bb.x0) as f32);
+                let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
+                let (x0, w) = (origin[0] + bx0, (bb.x1 - bb.x0) as f32);
                 if p.bg.is_some() || p.ring.is_some() {
                     let pad = bg_pad * s;
                     let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
                     if let Some(l) = layout.get(line) {
-                        let base = origin[1] + l.metrics().baseline;
-                        let (asc, desc) = match line_metrics.as_mut() {
-                            Some(cache) => cache.metrics(&l, line, a, b),
-                            None => scan_line_metrics(&l, a, b),
+                        let span_y = match line_metrics.as_mut() {
+                            Some(cache) => cache.metrics(&l, line, a, b, (bx0, bx1)),
+                            None => scan_line_metrics(&l, a, b, (bx0, bx1)),
                         };
-                        if asc > 0.0 || desc > 0.0 {
-                            y0 = (base - asc - 1.0 * s).round();
-                            y1 = (base + desc + 1.0 * s).round();
+                        if let Some((ry0, ry1)) = span_y {
+                            y0 = (origin[1] + ry0 - 1.0 * s).round();
+                            y1 = (origin[1] + ry1 + 1.0 * s).round();
                         }
                     }
                     let rect = [x0 - pad, y0, w + 2.0 * pad, y1 - y0];
@@ -79,7 +80,10 @@ impl LinkFx {
                     }
                 }
                 if let (Some(c), Some(l)) = (p.underline, layout.get(line)) {
-                    let y = (origin[1] + l.metrics().baseline + 2.0 * s).round();
+                    let line_base = l.metrics().baseline;
+                    let shifted = shifted_baselines.entry(line).or_insert_with(|| collect_shifted_baselines(&l, line_base));
+                    let run_base = dominant_baseline(shifted, line_base, bx0, bx1);
+                    let y = (origin[1] + run_base + 2.0 * s).round();
                     let end = *line_ends.entry(line).or_insert_with(|| {
                         #[cfg(test)]
                         count_link_line_end_visits(&l);
@@ -134,48 +138,113 @@ fn near_cells(v: f32) -> Option<(i64, Option<i64>)> {
     Some((c, if lo < c { Some(lo) } else if hi > c { Some(hi) } else { None }))
 }
 
-fn scan_line_metrics(line: &parley::Line<'_, Ink>, a: u32, b: u32) -> (f32, f32) {
-    let (mut asc, mut desc) = (0.0f32, 0.0f32);
-    for run in line.runs() {
+fn collect_shifted_baselines(line: &parley::Line<'_, Ink>, line_base: f32) -> Vec<(f32, f32, f32)> {
+    let mut out = Vec::new();
+    for item in line.items() {
+        let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        if crate::text::is_hidden_size(gr.run().font_size()) { continue; }
+        let base = gr.baseline();
+        if base != line_base && gr.advance() > 0.0 {
+            out.push((gr.offset(), gr.offset() + gr.advance(), base));
+        }
+    }
+    out
+}
+
+fn dominant_baseline(shifted: &[(f32, f32, f32)], line_base: f32, bx0: f32, bx1: f32) -> f32 {
+    if shifted.is_empty() || bx1 <= bx0 {
+        return line_base;
+    }
+    let mut total_shifted = 0.0f32;
+    let mut best: Option<(f32, f32)> = None;
+    for &(rx0, rx1, base) in shifted {
+        let ov = rx1.min(bx1) - rx0.max(bx0);
+        if ov > 0.0 {
+            total_shifted += ov;
+            if best.is_none_or(|(prev, _)| ov > prev) {
+                best = Some((ov, base));
+            }
+        }
+    }
+    let unshifted = (bx1 - bx0 - total_shifted).max(0.0);
+    match best {
+        Some((ov, base)) if ov > unshifted => base,
+        _ => line_base,
+    }
+}
+
+fn scan_line_metrics(line: &parley::Line<'_, Ink>, a: u32, b: u32, bx: (f32, f32)) -> Option<(f32, f32)> {
+    let line_base = line.metrics().baseline;
+    let mut has_shift = false;
+    let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut xy0, mut xy1) = (f32::INFINITY, f32::NEG_INFINITY);
+    for item in line.items() {
+        let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
         #[cfg(test)]
         count_link_bg_run_visit();
+        let run = gr.run();
         if crate::text::is_hidden_size(run.font_size()) { continue; }
+        let base = gr.baseline();
+        if base != line_base { has_shift = true; }
         let r = run.text_range();
         if r.start < b as usize && (a as usize) < r.end {
             let fm = run.font_metrics();
-            (asc, desc) = (asc.max(fm.ascent), desc.max(fm.descent.abs()));
+            let (ry0, ry1) = (base - fm.ascent, base + fm.descent.abs());
+            y0 = y0.min(ry0);
+            y1 = y1.max(ry1);
+            if bx.1 <= bx.0 || gr.advance() <= 0.0 || (gr.offset() + gr.advance() > bx.0 + 1e-3 && gr.offset() < bx.1 - 1e-3) {
+                xy0 = xy0.min(ry0);
+                xy1 = xy1.max(ry1);
+            }
         }
     }
-    (asc, desc)
+    if has_shift && xy0 <= xy1 {
+        Some((xy0, xy1))
+    } else {
+        (y0 <= y1).then_some((y0, y1))
+    }
 }
 
 struct LineRun {
     start: usize,
     end: usize,
     max_end: usize,
-    asc: f32,
-    desc: f32,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
 }
 
 #[derive(Default)]
 struct LineMetricsCache {
-    lines: HashMap<usize, Vec<LineRun>>,
-    ranges: HashMap<(usize, u32, u32), (f32, f32)>,
+    lines: HashMap<usize, (Vec<LineRun>, bool)>,
+    ranges: HashMap<(usize, u32, u32), Option<(f32, f32)>>,
 }
 
 impl LineMetricsCache {
-    fn metrics(&mut self, l: &parley::Line<'_, Ink>, line: usize, a: u32, b: u32) -> (f32, f32) {
-        if let Some(&m) = self.ranges.get(&(line, a, b)) {
-            return m;
-        }
-        let runs = self.lines.entry(line).or_insert_with(|| {
-            let mut v: Vec<LineRun> = l.runs().filter_map(|run| {
+    fn metrics(&mut self, l: &parley::Line<'_, Ink>, line: usize, a: u32, b: u32, bx: (f32, f32)) -> Option<(f32, f32)> {
+        let (runs, has_shift) = self.lines.entry(line).or_insert_with(|| {
+            let line_base = l.metrics().baseline;
+            let mut shifted = false;
+            let mut v: Vec<LineRun> = l.items().filter_map(|item| {
+                let parley::PositionedLayoutItem::GlyphRun(gr) = item else { return None };
                 #[cfg(test)]
                 count_link_bg_run_visit();
+                let run = gr.run();
                 if crate::text::is_hidden_size(run.font_size()) { return None; }
+                let base = gr.baseline();
+                if base != line_base { shifted = true; }
                 let r = run.text_range();
                 let fm = run.font_metrics();
-                Some(LineRun { start: r.start, end: r.end, max_end: r.end, asc: fm.ascent, desc: fm.descent.abs() })
+                Some(LineRun {
+                    start: r.start,
+                    end: r.end,
+                    max_end: r.end,
+                    x0: gr.offset(),
+                    x1: gr.offset() + gr.advance(),
+                    y0: base - fm.ascent,
+                    y1: base + fm.descent.abs(),
+                })
             }).collect();
             v.sort_unstable_by_key(|r| r.start);
             let mut max_end = 0;
@@ -183,21 +252,37 @@ impl LineMetricsCache {
                 max_end = max_end.max(r.end);
                 r.max_end = max_end;
             }
-            v
+            (v, shifted)
         });
+        if !*has_shift && let Some(&m) = self.ranges.get(&(line, a, b)) {
+            return m;
+        }
         let (a_us, b_us) = (a as usize, b as usize);
         let start = runs.partition_point(|r| r.max_end <= a_us);
-        let (mut asc, mut desc) = (0.0f32, 0.0f32);
+        let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut xy0, mut xy1) = (f32::INFINITY, f32::NEG_INFINITY);
         for r in &runs[start..] {
             if r.start >= b_us { break; }
             #[cfg(test)]
             count_link_bg_run_visit();
             if r.end > a_us {
-                (asc, desc) = (asc.max(r.asc), desc.max(r.desc));
+                y0 = y0.min(r.y0);
+                y1 = y1.max(r.y1);
+                if *has_shift && (bx.1 <= bx.0 || r.x1 <= r.x0 || (r.x1 > bx.0 + 1e-3 && r.x0 < bx.1 - 1e-3)) {
+                    xy0 = xy0.min(r.y0);
+                    xy1 = xy1.max(r.y1);
+                }
             }
         }
-        self.ranges.insert((line, a, b), (asc, desc));
-        (asc, desc)
+        let out = if *has_shift && xy0 <= xy1 {
+            Some((xy0, xy1))
+        } else {
+            (y0 <= y1).then_some((y0, y1))
+        };
+        if !*has_shift {
+            self.ranges.insert((line, a, b), out);
+        }
+        out
     }
 }
 

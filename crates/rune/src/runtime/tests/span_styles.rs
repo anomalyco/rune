@@ -251,3 +251,152 @@ fn span_styles_export_to_html_css() {
     assert!(html.contains("font-family:SBL Hebrew,var(--rune-sans)"), "html missing span family: {html}");
     assert!(html.contains("font-feature-settings:'zero' 1"), "html missing span feature: {html}");
 }
+
+fn glyph_baselines(layout: &parley::Layout<crate::text::Ink>) -> Vec<(f32, f32, f32)> {
+    let mut out = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(gr) = item {
+                out.push((gr.offset(), gr.advance(), gr.baseline()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure() {
+    let ts = crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        (),
+        |_: &(), _| {
+            col().w(300.0)
+                .child(
+                    text("H2O x2")
+                        .key("chem")
+                        .font(TextStyle::new(14.0, 400.0))
+                        .span_baseline_offsets([(1..2, -3.0), (5..6, 4.0)]),
+                )
+                .child(
+                    text("ß x2")
+                        .key("cased")
+                        .font(TextStyle::new(14.0, 400.0))
+                        .text_case(TextCase::Uppercase)
+                        .span_baseline_offset(4..5, 4.0),
+                )
+                .child(
+                    text("hi x2")
+                        .key("isolated")
+                        .font(TextStyle::new(14.0, 400.0))
+                        .isolate(3..5, Direction::Ltr)
+                        .span_baseline_offset(4..5, 4.0),
+                )
+                .child(
+                    text("x2 and a very long trailing clause that must truncate cleanly")
+                        .key("trunc")
+                        .w(80.0)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .truncate()
+                        .span_baseline_offset(1..2, 4.0),
+                )
+                .child(
+                    text("x2\nH2O")
+                        .key("lines")
+                        .font(TextStyle::new(14.0, 400.0))
+                        .wrap()
+                        .by_line()
+                        .span_baseline_offset(1..2, 4.0)
+                        .span_baseline_offset(4..5, -3.0),
+                )
+                .child(
+                    text("secret2")
+                        .key("sec")
+                        .font(TextStyle::new(14.0, 400.0))
+                        .span_baseline_offset(6..7, 4.0)
+                        .secure(),
+                )
+        },
+        (300.0, 300.0),
+        Env::default(),
+        ts,
+    );
+    rt.frame(0.0);
+
+    // 1. Subscript + superscript in one element, preserving UTF-8 copy text.
+    let chem_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("chem")).unwrap();
+    let chem_spec = chem_node.text.as_ref().unwrap();
+    assert_eq!(
+        chem_spec.extract_slice(0, chem_spec.content.len() as u32, crate::el::Extract::COPY).as_deref(),
+        Some("H2O x2"),
+    );
+    let chem_runs = glyph_baselines(single_layout(&rt, "chem"));
+    assert_eq!(chem_runs.len(), 4);
+    assert!(chem_runs[1].2 > chem_runs[0].2, "subscript lowered: {chem_runs:?}");
+    assert!(chem_runs[3].2 < chem_runs[2].2, "superscript raised: {chem_runs:?}");
+
+    // 2. Survives `text_case(Uppercase)` (`ß` -> `SS`).
+    let cased_runs = glyph_baselines(single_layout(&rt, "cased"));
+    assert!(cased_runs.len() >= 2);
+    assert!(cased_runs.last().unwrap().2 < cased_runs[0].2, "cased superscript raised: {cased_runs:?}");
+
+    // 3. Survives bidi `isolate`.
+    let iso_runs = glyph_baselines(single_layout(&rt, "isolated"));
+    assert!(iso_runs.len() >= 2);
+    assert!(iso_runs.iter().any(|r| r.2 < iso_runs[0].2), "isolated superscript raised: {iso_runs:?}");
+
+    // 4. Survives tail truncation (`x2` remains raised before ellipsis).
+    let trunc_runs = glyph_baselines(single_layout(&rt, "trunc"));
+    assert!(trunc_runs.len() >= 2);
+    assert!(trunc_runs[1].2 < trunc_runs[0].2, "truncated superscript raised: {trunc_runs:?}");
+
+    // 5. Multi-line `by_line` preserves both shifts.
+    let lines_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lines")).unwrap();
+    let crate::text::TextLayout::Paragraphs(paras) = lines_node.text_layout.as_ref().unwrap() else {
+        panic!("expected Paragraphs layout");
+    };
+    let l0 = glyph_baselines(&paras.paragraphs[0].layout);
+    let l1 = glyph_baselines(&paras.paragraphs[1].layout);
+    assert!(l0[1].2 < l0[0].2, "line 0 superscript raised: {l0:?}");
+    assert!(l1[1].2 > l1[0].2, "line 1 subscript lowered: {l1:?}");
+
+    // 6. Masked `secure` label clears `span_styles` on conceal.
+    let sec_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    assert!(sec_node.text.as_ref().unwrap().cold.span_styles.is_empty());
+
+    // 7. Incompatible with `live_text` (byte-indexed override disables live_text).
+    let mut rt_live = Runtime::new(
+        crate::LiveText::new("updated"),
+        |live: &crate::LiveText, _| text("hello").key("l").span_baseline_offset(1..2, 4.0).live_text(live),
+        (200.0, 60.0),
+        Env::default(),
+    );
+    rt_live.frame(0.0);
+    let l_node = rt_live.tree.nodes.iter().find(|n| n.key.as_deref() == Some("l")).unwrap();
+    assert!(l_node.text.as_ref().unwrap().cold.live.is_none());
+}
+
+#[test]
+fn span_baseline_offset_exports_css() {
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| {
+            col().w(300.0).child(
+                text("H2O x2 y3")
+                    .font(TextStyle::new(14.0, 400.0))
+                    .span_baseline_offset(1..2, -3.0)
+                    .span_baseline_offset(5..6, 4.0)
+                    .span_style(SpanStyle::new(8, 9).baseline_offset(5.0).expand_line_height(true)),
+            )
+        },
+        (300.0, 100.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let html: String = rt.core().export_nodes().into_iter().map(|n| n.inner).collect();
+    assert!(html.contains("vertical-align:-3px;line-height:0"), "html missing subscript CSS: {html}");
+    assert!(html.contains("vertical-align:4px;line-height:0"), "html missing superscript CSS: {html}");
+    assert!(
+        html.contains("style=\"vertical-align:5px\">3</span>"),
+        "expand_line_height(true) should omit line-height:0: {html}",
+    );
+}
