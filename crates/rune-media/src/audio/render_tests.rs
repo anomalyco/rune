@@ -371,13 +371,19 @@ fn pull_mode_rejects_pushes_allocates_no_ring_and_tracks_partial_and_zero_accept
 #[test]
 fn pull_mode_pause_rolls_back_to_heard_and_flush_resets_cursor() {
     let clock = TestClock::new();
-    let last_info: Arc<Mutex<Option<AudioRenderInfo>>> = Arc::new(Mutex::new(None));
-    let info_cb = last_info.clone();
+    // Captures the FIRST render call after each clear so a fast follow-up quantum cannot overwrite
+    // the resumed/post-flush `AudioRenderInfo` before the test thread inspects it.
+    let first_info: Arc<Mutex<Option<AudioRenderInfo>>> = Arc::new(Mutex::new(None));
+    let info_cb = first_info.clone();
 
     let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1)
         .volume(0.5)
         .on_render(move |out, info| {
-            *info_cb.lock().unwrap() = Some(info);
+            let mut slot = info_cb.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(info);
+            }
+            drop(slot);
             out.fill(1.0);
             out.len()
         })
@@ -391,7 +397,7 @@ fn pull_mode_pause_rolls_back_to_heard_and_flush_resets_cursor() {
     let audio = AudioOutput::from_device(spec, dev, clock.clock_fn()).unwrap();
     audio.play();
     mock.wait_for("first write accepted", |s| s.writes >= 1);
-    assert_eq!(audio.accepted_frames(), 240);
+    wait_until("first write committed", || audio.accepted_frames() == 240);
     assert_eq!(audio.heard_frames(), 60);
     // Post-render volume 0.5 applied.
     assert_eq!(mock.captured_f32()[0], 0.5);
@@ -401,14 +407,17 @@ fn pull_mode_pause_rolls_back_to_heard_and_flush_resets_cursor() {
     mock.wait_for("pause flush completed", |s| s.flushes >= 1);
     wait_until("accepted rolled back on pause", || audio.accepted_frames() == 60);
 
-    *last_info.lock().unwrap() = None;
+    *first_info.lock().unwrap() = None;
     mock.push_script(ScriptedWrite::Accept(240));
     audio.play();
-    wait_until("resumed render observed", || last_info.lock().unwrap().is_some());
-    let resumed = last_info.lock().unwrap().unwrap();
+    wait_until("resumed render observed", || first_info.lock().unwrap().is_some());
+    let resumed = first_info.lock().unwrap().unwrap();
     assert_eq!(resumed.frame_index(), 60);
     assert_eq!(resumed.last_accepted_frames(), 0);
     assert!(resumed.discontinuity());
+
+    // Wait for the resumed 240-frame quantum to commit so the second pause arms PauseRewind.
+    wait_until("resumed write committed", || audio.accepted_frames() == 300);
 
     // Flush resets frame_index back to 0 without discontinuity.
     audio.pause();
@@ -418,10 +427,10 @@ fn pull_mode_pause_rolls_back_to_heard_and_flush_resets_cursor() {
     assert_eq!(audio.accepted_frames(), 0);
     assert_eq!(audio.heard_frames(), 0);
 
-    *last_info.lock().unwrap() = None;
+    *first_info.lock().unwrap() = None;
     audio.play();
-    wait_until("post-flush render observed", || last_info.lock().unwrap().is_some());
-    let fresh = last_info.lock().unwrap().unwrap();
+    wait_until("post-flush render observed", || first_info.lock().unwrap().is_some());
+    let fresh = first_info.lock().unwrap().unwrap();
     assert_eq!(fresh.frame_index(), 0);
     assert!(!fresh.discontinuity());
 }
@@ -453,12 +462,14 @@ fn pull_mode_skips_callback_when_available_zero_and_handles_panic_and_finish() {
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(calls.load(Ordering::SeqCst), 0, "callback must not run when device reports 0 free frames");
 
-    // Allow 128 frames: first call panics safely, second renders 128 frames.
-    mock.set_available(Some(128));
+    // Configure mock before opening capacity so the worker cannot accept extra quanta early.
     mock.set_latency(128);
     mock.set_default_accept_zero(true);
     mock.push_script(ScriptedWrite::Accept(128));
+    // Allow 128 frames: first call panics safely, second renders 128 frames.
+    mock.set_available(Some(128));
     mock.wait_for("recovered after panic", |s| s.writes >= 1);
+    wait_until("recovered write committed", || audio.accepted_frames() == 128);
     assert_eq!(mock.captured_f32().len(), 128);
 
     // Finish drains without calling callback again and emits Ended once.
@@ -689,7 +700,7 @@ fn pull_callback_can_query_audio_output_without_deadlock() {
                 assert_eq!(audio.sample_rate(), info.sample_rate());
                 assert_eq!(audio.channels(), info.channels());
                 assert!((audio.volume() - 0.75).abs() < 1e-6);
-                drop(audio.position());
+                assert_eq!(audio.position().queued_frames(), 0);
                 probed_cb.store(true, Ordering::SeqCst);
             }
             out.len() / usize::from(info.channels())
