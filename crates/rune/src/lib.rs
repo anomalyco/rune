@@ -551,6 +551,7 @@ pub use rune_motion::Travel;
 pub use rune_motion::Vec2;
 pub use rune_motion::Velocity;
 pub use rune_spell as spell;
+pub use runtime::ClickError;
 pub use runtime::Cx;
 pub use runtime::ElementInfo;
 pub use runtime::Env;
