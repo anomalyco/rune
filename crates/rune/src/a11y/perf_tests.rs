@@ -379,6 +379,46 @@ fn scrolled_only_updates_sticky_left_nested_scroller_and_anchored_popup() {
 }
 
 #[test]
+fn scrolled_only_updates_anchored_popup_in_non_sticky_viewport() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col().w_full()
+            .child(el().key("row-0").role("region").label("Lead").w_full().h(100.0))
+            .child(el().key("trigger").role("button").label("Menu").size(80.0, 24.0).focusable(true));
+        for i in 1..15 {
+            list = list.child(text(format!("Item {i}")).key(format!("item-{i}")).w_full().h(30.0));
+        }
+        col().size(300.0, 200.0)
+            .child(
+                col().key("scroller").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false })
+                    .child(list),
+            )
+            .child(
+                el().key("pop").role("tooltip").label("Anchored").size(70.0, 20.0)
+                    .anchored("trigger", Side::Bottom, Align::Start, 0.0),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().tree.has_sticky(), "regression requires a non-sticky tree");
+    rt.a11y_activate("AnchoredScroll");
+    let init = rt.a11y_update().expect("initial full tree");
+    let before_y = ak_node(&init, "pop").1.bounds().expect("initial pop bounds").y0;
+
+    let down = scroll_offset_request(&rt, "scroller", 0.0, 60.0);
+    assert!(rt.a11y_action(&down));
+    rt.frame(0.0);
+    // `a11y_update()` runs `a11y_check_sent()` internally against `accessibility_tree()`.
+    let u = rt.a11y_update().expect("scroll update");
+    let keys: Vec<&str> = u.nodes.iter().filter_map(|(_, n)| n.author_id()).collect();
+    assert!(keys.contains(&"scroller"), "{keys:?}");
+    assert!(keys.contains(&"pop"), "anchored popup must update on non-sticky scroll: {keys:?}");
+    assert!(keys.iter().all(|k| !k.starts_with("item-")), "regular rows stay untouched: {keys:?}");
+    let after_y = ak_node(&u, "pop").1.bounds().expect("updated pop bounds").y0;
+    assert!(((before_y - after_y) - 60.0).abs() <= 0.1, "expected pop to move up 60 pt ({before_y} -> {after_y})");
+}
+
+#[test]
 fn desktop_throttle_state_machine_paces_motion_and_flushes_urgent_and_settle() {
     let t0 = crate::time::now();
     let mut state = State::default();

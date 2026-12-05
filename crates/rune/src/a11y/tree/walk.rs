@@ -78,7 +78,7 @@ impl RuntimeCore {
                 modal_gone: up.modal_gone,
                 shift: up.shift,
                 scrolled: up.scrolled,
-                in_sticky: up.in_sticky || (has_sticky && (self.sticky_of(i).is_some() || self.has_anchor(i))),
+                in_sticky: up.in_sticky || self.has_anchor(i) || (has_sticky && self.sticky_of(i).is_some()),
                 clip_y: up.clip_y,
                 secure: up.secure || n.is_secure(),
                 delegated_a11y: up.delegated_a11y,

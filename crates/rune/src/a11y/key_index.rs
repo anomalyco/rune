@@ -139,8 +139,11 @@ impl<'a> Relations<'a> {
 
 /// Pre-order subtree end offsets and key/path hash buckets for non-exiting nodes.
 struct KeyIndex {
-    /// For each node `s`, exclusive end of its contiguous pre-order subtree (matching the
-    /// live range reached by `(s + 1..nodes.len()).take_while(|j| is_descendant(j, s))`).
+    /// For each node `s`, exclusive end of its contiguous pre-order subtree over the present
+    /// live tree. Stops at the first trailing node whose parent was already closed on the
+    /// pre-order stack (such as an exiting tail whose `parent` points back into an earlier
+    /// branch), relying on trailing non-contiguous nodes being exiting and therefore excluded
+    /// from `by_key` and `by_path`.
     ends: Vec<usize>,
     /// True when node `i` or any of its ancestors is absent from `rt.scene`.
     unmounted: Vec<bool>,
@@ -178,8 +181,9 @@ impl KeyIndex {
                     ends[done] = i;
                 }
             }
-            // Exiting nodes sit after the live tree with `parent` pointing back into an earlier
-            // closed branch; leaving them unopened prevents stretching live sibling spans.
+            // Trailing nodes whose `parent` was already closed (exiting subtrees appended after
+            // `present_len`) drain `open` above so `ends[]` stops at the tail boundary; leaving
+            // them unopened prevents stretching live sibling spans.
             if n.parent.is_none() || open.last() == n.parent.as_ref() {
                 open.push(i);
             }

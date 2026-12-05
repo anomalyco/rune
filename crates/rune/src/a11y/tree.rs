@@ -213,8 +213,9 @@ pub(super) struct Walk {
     pub(super) shift: [f32; 2],
     /// Inside a scroll viewport, so it can be scrolled into view.
     pub(super) scrolled: bool,
-    /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left` or
-    /// a `Tx::keep_on_screen` hold), so its content-space box may counter-shift when scrolled.
+    /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left`,
+    /// a `Tx::keep_on_screen` hold) or anchored (`El::anchored` / `El::above`), so its
+    /// content-space box may move relative to enclosing scroll viewports on scroll.
     pub(super) in_sticky: bool,
     /// Vertical window-space clip band from clipping/scrolling ancestors, for a long field's
     /// drawn-line geometry.
