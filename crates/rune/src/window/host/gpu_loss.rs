@@ -190,6 +190,7 @@ impl Host {
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
+        self.app.share_cancel();
         self.app.frame_capture_cancel(crate::CaptureError::DeviceLost);
         self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();

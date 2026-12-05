@@ -138,6 +138,7 @@ impl RuntimeCore {
     /// on this frame.
     pub(crate) fn frame_split(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
         self.motion.clear_handovers();
+        let _ = self.take_share_answers();
         // Like a native shell: the logical clock follows host time (timers, poll), while
         // animations step by the frame's own dt, so idle time never lands on a fresh commit.
         let elapsed = catch_up + dt;

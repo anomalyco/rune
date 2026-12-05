@@ -499,6 +499,7 @@ impl<S: 'static> Runtime<S> {
             w.keys_lost();
             w.cancel_popups();
             w.cancel_file_dialogs();
+            w.cancel_shares();
             w.cancel_pointer();
             w.set_live_visible(false);
         });

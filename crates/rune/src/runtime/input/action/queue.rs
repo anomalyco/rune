@@ -128,6 +128,7 @@ impl Action {
             | Action::ClipboardFormats(..)
             | Action::ClipboardFormatRead(..)
             | Action::CopyImageDone(..)
+            | Action::Shared(..)
             | Action::UrlOpened(..)
             | Action::FrameCaptured(..)
             | Action::AfterPresented(..)
@@ -317,6 +318,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::ClipboardFormatRead(..) => "a `read_clipboard_format` callback",
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
+        Action::Shared(..) => "a `share` callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
         Action::FrameCaptured(..) => "a `capture_frame` callback",
         Action::AfterPresented(..) => "an `after_presented` callback",

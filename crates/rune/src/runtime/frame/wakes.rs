@@ -164,11 +164,12 @@ impl RuntimeCore {
         self.physical_input(crate::PhysicalInput::FocusLost);
     }
 
-    /// Keyboard input, a focus change, a file drag step, a file dialog answer or an
-    /// `open_url_then` result is queued for the next frame. A browser that comes to the front
-    /// can hide the window, and its result still has to reach the app.
+    /// Keyboard input, a focus change, a file drag step, a file dialog answer, a share answer or
+    /// an `open_url_then` result is queued for the next frame. A browser or share sheet that comes
+    /// to the front can hide the window, and its result still has to reach the app.
     pub(crate) fn keys_queued(&self) -> bool {
-        self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::UrlOpened(..)))
+        self.has_share_answers()
+            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UrlOpened(..)))
     }
 
     /// Host time on the logical clock.

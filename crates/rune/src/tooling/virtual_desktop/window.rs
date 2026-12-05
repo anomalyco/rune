@@ -136,6 +136,7 @@ impl dyn DesktopApp + '_ {
     fn set_live_visible(&mut self, visible: bool) { self.driver(|rt, app| rt.set_live_visible(app, visible)); }
     fn cancel_popups(&mut self) { self.driver(|rt, app| rt.cancel_popups(app)); }
     fn cancel_file_dialogs(&mut self) { self.driver(|rt, app| rt.cancel_file_dialogs(app)); }
+    fn cancel_shares(&mut self) { self.driver(|rt, app| rt.cancel_shares(app)); }
     fn open_popup_headless(&mut self) { self.driver(|rt, app| rt.open_popup_headless(app)); }
     fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
         self.driver(|rt, app| rt.resolve_popup(app, picked))
@@ -472,6 +473,7 @@ impl Window {
         self.app.rt_mut().keys_lost();
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
+        self.app.cancel_shares();
         self.app.rt_mut().cancel_pointer();
         self.publish();
     }
@@ -494,6 +496,7 @@ impl Window {
         if !self.keep_running {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
+            self.app.cancel_shares();
             self.life.finish();
         }
     }
