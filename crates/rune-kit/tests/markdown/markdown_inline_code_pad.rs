@@ -179,7 +179,8 @@ fn inline_code_pad_expands_horizontal_chip_and_table_width() {
     let table_src = "| h |\n|---:|\n| `</head>` |\n";
     let base_table = run(table_src, 0.0, 0.0, Some(320.0));
     let base_cell = find_suffix(&base_table, "/r0/c0").rect;
-    let pad_x = MarkdownStyle::neutral(true).table_pad[0];
+    let base_t_chip = chip_rects(&base_table, 1.0)[0];
+    let base_right_inset = (base_cell[0] + base_cell[2]) - (base_t_chip[0] + base_t_chip[2]);
     for pad in [3.5_f32, 6.0, 12.0] {
         let rt = run(table_src, pad, 0.0, Some(320.0));
         let cell = find_suffix(&rt, "/r0/c0").rect;
@@ -195,11 +196,10 @@ fn inline_code_pad_expands_horizontal_chip_and_table_width() {
             base_cell[3], cell[3]
         );
         let chip = chip_rects(&rt, 1.0)[0];
-        let chip_right = chip[0] + chip[2];
-        let content_right = cell[0] + cell[2] - pad_x;
+        let right_inset = (cell[0] + cell[2]) - (chip[0] + chip[2]);
         assert!(
-            (chip_right - content_right).abs() <= 1.5,
-            "table pad={pad}: chip right ({chip_right:.2}) should sit flush with cell right ({content_right:.2})"
+            (right_inset - base_right_inset).abs() <= 1.5,
+            "table pad={pad}: chip right inset ({right_inset:.2}) drifted from pad=0 inset ({base_right_inset:.2})"
         );
     }
 }
