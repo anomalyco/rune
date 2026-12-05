@@ -291,7 +291,7 @@ fn innermost_text_target_wins_and_outer_file_target_wins_dual_drag() {
 fn has_drop_targets_recognizes_on_drop_text_and_app_on_file_drag_skips_text() {
     let spec = AppSpec::new("text-drop", (200.0, 100.0), MixedApp::default, mixed_view);
     let app = App::new(spec).on_file_drag(|s, active, _| s.window_file_drags.push(active));
-    let mut rt = app.into_runtime(Env::new(true, 1.0));
+    let mut rt = app.headless_runtime((200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(rt.core().has_drop_targets(), "has_window_hook keeps has_drop_targets true");
 

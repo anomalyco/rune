@@ -8,7 +8,7 @@ use super::machine::{
     MAX_TEXT_DROP_BYTES, MAX_URI_LIST_BYTES, OfferSet, ReadOutcome, ReadPhase, SelectedAction,
     State, URI_LIST_MIME,
 };
-use super::text::{TextEncoding, decode_drop_text, text_mime_priority};
+use crate::platform::wayland::drop::text::{TextEncoding, decode_drop_text, text_mime_priority};
 use crate::Mods;
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::machine::{Attempt, Seq};
