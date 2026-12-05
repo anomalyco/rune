@@ -58,6 +58,14 @@ pub(crate) fn wipe_links(links: &mut Vec<Link>) {
     links.clear();
 }
 
+/// Wipes every tooltip string owned by `helps` and clears the list.
+fn wipe_text_helps(helps: &mut Vec<crate::el::TextHelp>) {
+    for help in helps.iter_mut() {
+        wipe_string(&mut help.text);
+    }
+    helps.clear();
+}
+
 impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
@@ -193,8 +201,10 @@ impl TextCold {
     pub(crate) fn clear_content_ranges(&mut self, wipe_sensitive: bool) {
         if wipe_sensitive {
             crate::el::wipe_links(&mut self.links);
+            wipe_text_helps(&mut self.helps);
         } else {
             self.links.clear();
+            self.helps.clear();
         }
         self.uncopied.clear();
         self.rings.clear();
@@ -232,6 +242,9 @@ impl TextSpec {
         if let Some(cold) = self.cold.get_mut_if_some() {
             for link in &mut cold.links {
                 (link.start, link.end) = map_range(link.start, link.end);
+            }
+            for help in &mut cold.helps {
+                (help.start, help.end) = map_range(help.start, help.end);
             }
             for r in &mut cold.uncopied {
                 *r = map_range(r.0, r.1);

@@ -143,6 +143,8 @@ pub(crate) struct TextCold {
     /// App-positioned glyph-less text layer (`rune::positioned_text`), shared via `Arc`.
     pub(crate) positioned: Option<crate::text::PositionedText>,
     pub(crate) links: Vec<Link>,
+    /// Range-scoped hover tooltips over `content` (`El::text_help`, `El::text_helps`).
+    pub(crate) helps: Vec<crate::el::TextHelp>,
     pub(crate) on_link: Option<LinkFn>,
     pub(crate) on_link_secondary: Option<LinkSecondaryFn>,
     pub(crate) on_link_hover: Option<LinkHoverFn>,
@@ -236,6 +238,7 @@ impl Empty for TextCold {
         live_source: None,
         positioned: None,
         links: Vec::new(),
+        helps: Vec::new(),
         on_link: None,
         on_link_secondary: None,
         on_link_hover: None,

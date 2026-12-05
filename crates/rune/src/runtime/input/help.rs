@@ -35,9 +35,36 @@ pub(in crate::runtime) struct HelpState {
     regions: Vec<([f32; 4], String)>,
 }
 
-/// A help hit's or target's `link` from here on names an inline icon of the text, by its
-/// pill's index, not one of its links.
+/// A help hit's or target's `link` in `ICON_HELP..TEXT_HELP` names an inline icon of the text,
+/// by its pill's index, not one of its links.
 pub(in crate::runtime) const ICON_HELP: usize = 1 << 24;
+
+/// A help hit's or target's `link` from here on names a range-scoped text tooltip
+/// (`El::text_help`), by its index in `TextCold::helps`.
+pub(in crate::runtime) const TEXT_HELP: usize = 1 << 25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpKind {
+    Node,
+    Link(usize),
+    Icon(usize),
+    Text(usize),
+}
+
+#[inline]
+fn decode_help(link: Option<usize>) -> HelpKind {
+    match link {
+        None => HelpKind::Node,
+        Some(k) if k >= TEXT_HELP => HelpKind::Text(k - TEXT_HELP),
+        Some(k) if k >= ICON_HELP => HelpKind::Icon(k - ICON_HELP),
+        Some(k) => HelpKind::Link(k),
+    }
+}
+
+#[inline]
+fn union_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
 
 /// A tooltip as drawn: its text, per-keycap icons, the box it hangs from (window points,
 /// x0 y0 x1 y1), the side of that box it asks for, and its opacity.
@@ -174,9 +201,13 @@ impl RuntimeCore {
         self.pointer.tooltip_waiting(self.clock, self.help_look().fade)
     }
 
-    /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` when set.
+    /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` / `TextHelp::delay` when set.
     fn help_delays(&self, node: Option<usize>, link: Option<usize>, look: &super::HelpLook) -> Delays {
-        let open = link.is_none().then(|| node.and_then(|i| self.tree.nodes.get(i)?.cold.get()?.help_delay)).flatten();
+        let open = match decode_help(link) {
+            HelpKind::Node => node.and_then(|i| self.tree.nodes.get(i)?.cold.get()?.help_delay),
+            HelpKind::Text(k) => node.and_then(|i| self.tree.nodes.get(i)?.text.as_deref()?.cold.helps.get(k)?.delay),
+            HelpKind::Link(_) | HelpKind::Icon(_) => None,
+        };
         Delays { open: open.unwrap_or_else(|| look.delay.unwrap_or(self.help_delay)), skip: look.skip }
     }
 
@@ -217,6 +248,46 @@ impl RuntimeCore {
         }
     }
 
+    /// Line boxes in window points `(x0, y0, x1, y1)` for every `TextHelp` range of node `i`.
+    pub(crate) fn text_help_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
+        let n = &self.tree.nodes[i];
+        let Some(spec) = n.text.as_deref() else { return Vec::new() };
+        if spec.cold.helps.is_empty() || n.is_secure() { return Vec::new(); }
+        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+        self.span_boxes_indexed(n, rect, z, spec.cold.helps.iter().enumerate().map(|(k, h)| (k, h.start, h.end)))
+    }
+
+    /// Line boxes in window points `(x0, y0, x1, y1)` for `TextHelp` range `k` of node `i`.
+    pub(crate) fn text_help_boxes_for(&self, i: usize, k: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
+        let n = &self.tree.nodes[i];
+        if n.is_secure() { return Vec::new(); }
+        let Some(h) = n.text.as_deref().and_then(|spec| spec.cold.helps.get(k)) else { return Vec::new() };
+        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+        self.span_boxes_indexed(n, rect, z, std::iter::once((k, h.start, h.end)))
+    }
+
+    /// Anchor box for `TextHelp` range `k` of node `i`, preferring this frame's clipped help hit
+    /// rects so partially scrolled ranges anchor to their visible box with zero extra layout queries.
+    fn text_help_anchor_box(&self, i: usize, k: usize, rect: [f32; 4]) -> Option<[f32; 4]> {
+        let id = self.tree.nodes[i].id;
+        let tag = Some(TEXT_HELP + k);
+        self.hit.help_hits().iter()
+            .filter(|&&(hid, _, _, link)| hid == id && link == tag)
+            .map(|&(_, r, _, _)| r)
+            .reduce(union_rect)
+            .or_else(|| self.text_help_boxes_for(i, k, rect).into_iter().map(|(_, r)| r).reduce(union_rect))
+    }
+
+    /// During `build`: the line boxes of node `i`'s `El::text_help` ranges, for border box `rect`
+    /// and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
+    pub(in crate::runtime) fn push_text_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
+        let id = self.tree.nodes[i].id;
+        for (k, r) in self.text_help_boxes(i, rect) {
+            let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
+            self.hit.push_help_hit(id, c, seq, Some(TEXT_HELP + k));
+        }
+    }
+
     /// During `build`: the squares of node `i`'s inline icons that have help, for border box
     /// `rect` and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
     pub(in crate::runtime) fn push_icon_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
@@ -228,12 +299,13 @@ impl RuntimeCore {
         }
     }
 
-    /// The help text of node `i`, or of its link or inline icon `link`.
+    /// The help text of node `i`, or of its link, inline icon, or `text_help` range `link`.
     fn help_text(&self, i: usize, link: Option<usize>) -> Option<&String> {
-        match link {
-            Some(k) if k >= ICON_HELP => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k - ICON_HELP)?.bare.as_deref()?.help.as_ref(),
-            Some(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_ref(),
-            None => self.tree.nodes[i].help.as_ref(),
+        match decode_help(link) {
+            HelpKind::Text(k) => self.tree.nodes[i].text.as_ref()?.cold.helps.get(k).map(|h| &h.text),
+            HelpKind::Icon(k) => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k)?.bare.as_deref()?.help.as_ref(),
+            HelpKind::Link(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_ref(),
+            HelpKind::Node => self.tree.nodes[i].help.as_ref(),
         }
     }
 
@@ -389,16 +461,12 @@ impl RuntimeCore {
             let node = under.or_else(|| self.hover_live(&target.path));
             if let Some(i) = node && let Some(text) = self.help_text(i, link).cloned() {
                 let e = self.drawn_box(i);
-                let anchor = match link {
-                    Some(k) => {
-                        let boxes = if k >= ICON_HELP {
-                            self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k - ICON_HELP).collect()
-                        } else {
-                            self.link_boxes_for(i, k, e)
-                        };
-                        boxes.into_iter().map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])
-                    }
-                    None => self.help_anchor_box(i),
+                let kind = decode_help(link);
+                let anchor = match kind {
+                    HelpKind::Text(k) => self.text_help_anchor_box(i, k, e),
+                    HelpKind::Icon(k) => self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k).map(|(_, r)| r).reduce(union_rect),
+                    HelpKind::Link(k) => self.link_boxes_for(i, k, e).into_iter().map(|(_, r)| r).reduce(union_rect),
+                    HelpKind::Node => self.help_anchor_box(i),
                 };
                 let box_rect = anchor.unwrap_or(e);
                 if box_rect[2] <= box_rect[0] && box_rect[3] <= box_rect[1] {
@@ -407,9 +475,12 @@ impl RuntimeCore {
                         eprintln!("rune: tooltip on {path:?} skipped because its anchor rect is empty (never drawn at origin)");
                     }
                 } else {
-                    let side = link.is_none()
-                        .then(|| self.tree.nodes[i].cold.get().and_then(|c| c.help_side))
-                        .flatten()
+                    let explicit_side = match kind {
+                        HelpKind::Node => self.tree.nodes[i].cold.get().and_then(|c| c.help_side),
+                        HelpKind::Text(k) => self.tree.nodes[i].text.as_deref().and_then(|t| t.cold.helps.get(k)?.side),
+                        HelpKind::Link(_) | HelpKind::Icon(_) => None,
+                    };
+                    let side = explicit_side
                         .unwrap_or_else(|| if self.tree.nodes[i].flow == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
@@ -704,3 +775,7 @@ mod wait_tests;
 #[cfg(test)]
 #[path = "help_anchor_tests.rs"]
 mod anchor_tests;
+
+#[cfg(test)]
+#[path = "text_help_tests.rs"]
+mod text_help_tests;

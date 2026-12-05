@@ -82,6 +82,14 @@ fn same_pill(a: &crate::text::PillChip, b: &crate::text::PillChip) -> bool {
         && same_bare_icon(&a.bare, bare)
 }
 
+fn same_text_help(a: &crate::el::TextHelp, b: &crate::el::TextHelp) -> bool {
+    a.start == b.start
+        && a.end == b.end
+        && a.text == b.text
+        && a.side == b.side
+        && a.delay.map(f64::to_bits) == b.delay.map(f64::to_bits)
+}
+
 fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::Cold<crate::el::TextCold>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
         return a.live.is_none();
@@ -90,7 +98,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         live,
         #[cfg(debug_assertions)]
         live_source: _,
-        positioned, links, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
+        positioned, links, helps, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
         caret, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
         text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, span_boxes, no_wrap_ranges,
@@ -109,6 +117,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
             _ => false,
         }
         && a.links == *links
+        && a.helps.len() == helps.len()
+        && a.helps.iter().zip(helps).all(|(x, y)| same_text_help(x, y))
         && a.on_link.is_some() == on_link.is_some()
         && a.on_link_secondary.is_some() == on_link_secondary.is_some()
         && a.on_link_hover.is_some() == on_link_hover.is_some()

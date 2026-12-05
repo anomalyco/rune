@@ -207,6 +207,7 @@ pub use el::Shell;
 pub use el::Side;
 pub use el::SwipeEdge;
 pub use el::TextGeometryLine;
+pub use el::TextHelp;
 pub use el::TextShadow;
 pub use el::TextStroke;
 pub use el::Tx;

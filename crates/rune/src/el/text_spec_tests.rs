@@ -107,6 +107,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
         .no_wrap_range(0..6)
         .span_family(0..6, "monospace")
         .text_highlight(crate::TextHighlight::new(0..6, Color::WHITE))
+        .text_help(0..6, "secret range tip")
         .line_fill(LineFill::new(0, 6).bg(Color::WHITE))
         .isolate(0..6, crate::Direction::Ltr)
         .inline(6, crate::InlineBox::new(10.0, 10.0), crate::el())
@@ -137,6 +138,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     assert!(c.no_wrap_ranges.is_empty());
     assert!(c.span_styles.is_empty());
     assert!(c.highlights.is_empty(), "conceal must clear plaintext highlights");
+    assert!(c.helps.is_empty(), "conceal must clear plaintext text_help ranges");
     assert!(c.line_fills.is_empty());
     assert!(c.isolates.is_empty(), "conceal must clear plaintext isolates");
     assert!(c.inline_boxes.is_empty());
@@ -149,6 +151,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     el.set_content("replacement");
     let c2 = el.text.as_ref().unwrap().cold.get().unwrap();
     assert!(c2.highlights.is_empty());
+    assert!(c2.helps.is_empty());
     assert!(c2.isolates.is_empty());
     assert!(c2.double_strikes.is_empty(), "set_content must clear double_strikes");
     assert!(c2.double_underlines.is_empty(), "set_content must clear double_underlines");
@@ -186,6 +189,7 @@ fn remap_byte_ranges_moves_line_widgets_under_case_and_isolates_while_keeping_in
     let mut cased = spec_of(
         text("İx")
             .inline(2, crate::InlineBox::new(8.0, 8.0), crate::el())
+            .text_help(2..3, "after i-dot")
             .text_case(TextCase::Lowercase),
     );
     cased.cold.line_widgets.push(crate::text::LineWidgetRun { at: 2, height: 20.0, child: 0 });
@@ -194,10 +198,12 @@ fn remap_byte_ranges_moves_line_widgets_under_case_and_isolates_while_keeping_in
     assert_eq!(cased.cold.inline_boxes[0].at, 3);
     assert_eq!(cased.cold.inline_anchors[0].at, 2, "inline_anchors stay in authored bytes");
     assert_eq!(cased.cold.line_widgets[0].at, 3, "line_widgets follow cased byte offsets");
+    assert_eq!(cased.cold.helps[0].range(), 3..4, "text_help follows cased byte offsets");
 
-    let mut isolated = spec_of(text("run npm now").isolate(4..7, crate::Direction::Ltr));
+    let mut isolated = spec_of(text("run npm now").isolate(4..7, crate::Direction::Ltr).text_help(8..11, "after iso"));
     isolated.cold.line_widgets.push(crate::text::LineWidgetRun { at: 8, height: 20.0, child: 0 });
     isolated.apply_isolates();
     // LRI (3 bytes) + PDI (3 bytes) inserted around 4..7 shift byte 8 -> 14.
     assert_eq!(isolated.cold.line_widgets[0].at, 14, "line_widgets shift across bidi isolate marks");
+    assert_eq!(isolated.cold.helps[0].range(), 14..17, "text_help shifts across bidi isolate marks");
 }

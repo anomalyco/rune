@@ -1,11 +1,11 @@
 //! Tooltip lifecycle state machine (`Tip`, `Over`, `Event`, `Effect`, `step`).
 use crate::machine::Effects;
 
-/// A help element, or one link or inline icon of its text, by path.
+/// A help element, or one link, inline icon, or `text_help` range of its text, by path.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Target {
     pub(super) path: String,
-    /// A link's index, or from [`ICON_HELP`](super::ICON_HELP) on an inline icon's (its pill's index).
+    /// A link's index, an inline icon's (`ICON_HELP + pill`), or a text help range's (`TEXT_HELP + idx`).
     pub(super) link: Option<usize>,
 }
 
