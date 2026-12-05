@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
 
-use super::{FocusAsk, FullScreenRequest, SelectRequest, Shell, SubtreeCaptureRequest};
+use super::{FocusAsk, FullScreenRequest, KeyedWake, KeyedWakeOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
 
 /// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
 #[derive(Clone)]
@@ -261,6 +261,9 @@ tx_cold_fields! {
         }
 
         custom {
+            /// Coalesced keyed timer wake requests (`Tx::wake_at_key`, `Tx::wake_after_key`,
+            /// `Tx::cancel_wake`); last operation per key wins.
+            keyed_wakes: Vec<KeyedWake>,
             /// Virtual growth stacks whose visible tail may grow for this commit alone: (selector,
             /// carry row ink).
             live_growth: Vec<(String, bool)>,
@@ -325,6 +328,7 @@ impl TxCold {
     /// selection only takes its `select_from_change` alongside it.
     fn merge_custom(&mut self, one: TxColdCustom) {
         let TxColdCustom {
+            keyed_wakes,
             live_growth,
             trace,
             hold_frame,
@@ -343,6 +347,7 @@ impl TxCold {
             select,
             select_from_change,
         } = one;
+        for wake in keyed_wakes { self.set_keyed_wake(wake.key, wake.op); }
         for (stack, ink) in live_growth { self.grow_live(stack, ink); }
         if let Some(one) = trace {
             let trace = self.trace.get_or_insert_with(Default::default);
@@ -385,6 +390,16 @@ impl TxCold {
         if select.is_some() {
             self.select = select;
             self.select_from_change = select_from_change;
+        }
+    }
+
+    /// Records the latest keyed wake mutation for `key`, overwriting any earlier request for
+    /// the same key in place so repeated calls within a turn do not grow the vector.
+    pub(crate) fn set_keyed_wake(&mut self, key: WakeKey, op: KeyedWakeOp) {
+        if let Some(entry) = self.keyed_wakes.iter_mut().find(|entry| entry.key == key) {
+            entry.op = op;
+        } else {
+            self.keyed_wakes.push(KeyedWake { key, op });
         }
     }
 

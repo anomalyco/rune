@@ -222,6 +222,7 @@ pub use el::TextShadow;
 pub use el::TextStroke;
 pub use el::Tx;
 pub use el::VirtualItems;
+pub use el::WakeKey;
 pub use el::anchor_rect;
 pub use el::anchor_rect_in;
 pub use el::auto_grow;
