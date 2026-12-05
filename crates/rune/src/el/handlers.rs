@@ -1,5 +1,15 @@
 //! Handlers: queued, run between frames with `&mut S`.
 
+mod handles;
+mod setters;
+#[cfg(test)]
+mod handles_tests;
+
+pub use handles::{
+    BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, StepHandler, TxHandler,
+    ValueHandler,
+};
+
 use super::*;
 
 impl El {
