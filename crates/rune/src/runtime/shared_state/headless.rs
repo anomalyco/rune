@@ -8,6 +8,7 @@
 //! revisions afterward only when a non-`local_only` mutation occurred.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{SharedWindowDefaults, shared_window_parts};
 use crate::app::WindowRequest;
@@ -43,17 +44,33 @@ impl<S: 'static> HeadlessSharedState<S> {
     }
 }
 
-/// Secondary shared windows owned by a headless primary [`Runtime<S>`].
+/// Secondary shared windows and `AppHandle` queue owned by a headless primary [`Runtime<S>`].
 pub(crate) struct HeadlessSharedWindows<S: 'static> {
+    shared: Arc<crate::app::Shared<S>>,
+    woken: Arc<AtomicBool>,
     defaults: SharedWindowDefaults,
     turn_scope: Option<crate::app::TurnScope<S>>,
     revision: u64,
     windows: Vec<HeadlessSecondaryWindow<S>>,
 }
 
+impl<S: 'static> Drop for HeadlessSharedWindows<S> {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.shared.close_shared_windows();
+    }
+}
+
 impl<S: 'static> HeadlessSharedWindows<S> {
-    fn new(defaults: SharedWindowDefaults, turn_scope: Option<crate::app::TurnScope<S>>) -> Self {
+    fn new(
+        shared: Arc<crate::app::Shared<S>>,
+        woken: Arc<AtomicBool>,
+        defaults: SharedWindowDefaults,
+        turn_scope: Option<crate::app::TurnScope<S>>,
+    ) -> Self {
         Self {
+            shared,
+            woken,
             defaults,
             turn_scope,
             revision: 0,
@@ -72,6 +89,30 @@ impl<S: 'static> HeadlessSharedWindows<S> {
 
     fn has_key(&self, key: &str) -> bool {
         self.windows.iter().any(|w| w.key == key)
+    }
+
+    fn push_spec(
+        &mut self,
+        primary_key: &str,
+        env: Env,
+        spec: SharedWindowSpec<S>,
+        handle: WindowHandle,
+    ) -> bool {
+        if spec.key.is_empty() || spec.key == primary_key || self.has_key(&spec.key) {
+            #[cfg(debug_assertions)]
+            eprintln!("rune: skipping invalid or duplicate shared window key {:?}", spec.key);
+            return false;
+        }
+        let win = HeadlessSecondaryWindow::from_spec(
+            spec,
+            handle,
+            &self.defaults,
+            self.turn_scope,
+            env,
+            self.revision,
+        );
+        self.windows.push(win);
+        true
     }
 }
 
@@ -202,33 +243,46 @@ impl<S: 'static> Drop for WindowSwapGuard<'_, S> {
 }
 
 impl<S: 'static> Runtime<S> {
-    /// Attaches headless shared-window hosting to a primary runtime built by
-    /// [`App::headless_runtime`](crate::App::headless_runtime) and materializes any startup
-    /// [`App::shared_window`](crate::App::shared_window) specs.
+    /// Attaches headless `AppHandle` delivery and shared-window hosting to a primary runtime built
+    /// by [`App::headless_runtime`](crate::App::headless_runtime) and materializes any startup
+    /// [`App::shared_window`](crate::App::shared_window) or
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) specs.
     pub(crate) fn attach_headless_shared_windows(
         &mut self,
+        shared: Arc<crate::app::Shared<S>>,
+        woken: Arc<AtomicBool>,
         defaults: SharedWindowDefaults,
         env: Env,
         startup: Vec<(SharedWindowSpec<S>, WindowHandle)>,
     ) {
         let primary_key = self.core().window_key().unwrap_or("main").to_owned();
-        let mut host = HeadlessSharedWindows::new(defaults, self.hooks.turn_scope);
+        let mut host = HeadlessSharedWindows::new(shared, woken, defaults, self.hooks.turn_scope);
         for (spec, handle) in startup {
-            if spec.key.is_empty() || spec.key == primary_key || host.has_key(&spec.key) {
-                #[cfg(debug_assertions)]
-                eprintln!("rune: skipping invalid or duplicate shared window key {:?}", spec.key);
-                continue;
-            }
-            let win = HeadlessSecondaryWindow::from_spec(spec, handle, &host.defaults, host.turn_scope, env, host.revision);
-            host.windows.push(win);
+            host.push_spec(&primary_key, env, spec, handle);
         }
         self.hooks.shared_windows = Some(Box::new(HeadlessSharedState::Host(host)));
         self.drain_headless_shared_windows();
     }
 
+    /// Fast inline guard draining queued `AppHandle` updates and wake requests on a headless
+    /// primary runtime before a frame runs. Zero-cost when no headless host is attached.
+    #[inline(always)]
+    pub(crate) fn drain_headless_handle_updates(&mut self) {
+        if self.hooks.shared_windows.is_some() {
+            self.drain_headless_handle_updates_cold();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headless_handle_woken(&self) -> bool {
+        self.headless_host()
+            .is_some_and(|host| host.woken.load(Ordering::Acquire))
+    }
+
     /// Keys of currently open secondary shared windows attached to this headless runtime (from
-    /// [`App::shared_window`](crate::App::shared_window) or
-    /// [`Tx::open_shared_window`](crate::Tx::open_shared_window)), in open order.
+    /// [`App::shared_window`](crate::App::shared_window),
+    /// [`Tx::open_shared_window`](crate::Tx::open_shared_window), or
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window)), in open order.
     ///
     /// Closed or hidden secondary windows are excluded. Always empty for a standalone
     /// [`Runtime::new`] without shared windows.
@@ -311,6 +365,22 @@ impl<S: 'static> Runtime<S> {
         f(guard.rt)
     }
 
+    fn drain_headless_handle_updates_cold(&mut self) {
+        let Some(shared) = self.headless_host().and_then(|host| {
+            host.woken
+                .swap(false, Ordering::AcqRel)
+                .then(|| Arc::clone(&host.shared))
+        }) else {
+            return;
+        };
+        for f in shared.take_updates() {
+            self.update_if(f);
+        }
+        if shared.core.take_window().woken {
+            self.core_mut().cancel_timer_frame();
+        }
+    }
+
     fn drain_headless_shared_windows_cold(&mut self) {
         if !matches!(self.hooks.shared_windows.as_deref(), Some(HeadlessSharedState::Host(_))) {
             return;
@@ -327,6 +397,10 @@ impl<S: 'static> Runtime<S> {
     }
 
     fn drain_pending_shared_opens(&mut self) -> bool {
+        let from_handle = self
+            .headless_host()
+            .map(|host| host.shared.take_shared_windows())
+            .unwrap_or_default();
         let mut pending = std::mem::take(&mut self.core_mut().host.pending_shared_windows);
         if let Some(host) = self.headless_host_mut() {
             for win in &mut host.windows {
@@ -335,12 +409,16 @@ impl<S: 'static> Runtime<S> {
                 }
             }
         }
-        if pending.is_empty() {
+        if from_handle.is_empty() && pending.is_empty() {
             return false;
         }
         let primary_key = self.core().window_key().unwrap_or("main").to_owned();
         let env = self.core().env;
         let mut added = false;
+        for (spec, handle) in from_handle {
+            let Some(host) = self.headless_host_mut() else { break };
+            added |= host.push_spec(&primary_key, env, spec, handle);
+        }
         for req in pending {
             let Some(boxed) = req.take() else { continue };
             let (spec, handle) = match boxed.downcast::<(SharedWindowSpec<S>, WindowHandle)>() {
@@ -355,14 +433,7 @@ impl<S: 'static> Runtime<S> {
                 }
             };
             let Some(host) = self.headless_host_mut() else { break };
-            if spec.key.is_empty() || spec.key == primary_key || host.has_key(&spec.key) {
-                #[cfg(debug_assertions)]
-                eprintln!("rune: skipping invalid or duplicate shared window key {:?}", spec.key);
-                continue;
-            }
-            let win = HeadlessSecondaryWindow::from_spec(spec, handle, &host.defaults, host.turn_scope, env, host.revision);
-            host.windows.push(win);
-            added = true;
+            added |= host.push_spec(&primary_key, env, spec, handle);
         }
         added
     }
@@ -604,6 +675,9 @@ impl<S: 'static> Runtime<S> {
     }
 }
 
+#[cfg(test)]
+#[path = "headless_handle_tests.rs"]
+mod handle_tests;
 #[cfg(test)]
 #[path = "headless_tests.rs"]
 mod tests;
