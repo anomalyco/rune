@@ -1,0 +1,304 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row, text};
+
+use super::{Combobox, ComboboxEvent, ComboboxOption, ComboboxState};
+use crate::{Kit, Placement, root};
+
+fn find_el<S>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing live element `{key}`"))
+}
+
+fn target_w<S>(rt: &Runtime<S>, key: &str) -> f32 {
+    find_el(rt, key).target[2]
+}
+
+struct ComboSpec {
+    combo: ComboboxState,
+    width: Option<f32>,
+    fill: bool,
+    width_after_fill: bool,
+    match_trigger: bool,
+    min_width: Option<f32>,
+    menu_width: Option<f32>,
+    menu_width_first: bool,
+    custom_trigger_w: Option<f32>,
+    placement: Placement,
+    container_w: Option<f32>,
+    in_row: bool,
+    split: bool,
+    mount_trigger: bool,
+}
+
+impl Default for ComboSpec {
+    fn default() -> Self {
+        let mut combo = ComboboxState::default();
+        combo.step(ComboboxEvent::Toggle { current: None });
+        Self {
+            combo,
+            width: None,
+            fill: false,
+            width_after_fill: false,
+            match_trigger: false,
+            min_width: None,
+            menu_width: None,
+            menu_width_first: false,
+            custom_trigger_w: None,
+            placement: Placement::BottomEnd,
+            container_w: Some(460.0),
+            in_row: false,
+            split: false,
+            mount_trigger: true,
+        }
+    }
+}
+
+fn configure_combo(spec: &ComboSpec, opts: &[ComboboxOption]) -> Combobox<ComboSpec> {
+    let mut c = Combobox::new("pick", &spec.combo, opts, |s: &mut ComboSpec| &mut s.combo)
+        .placement(spec.placement)
+        .placeholder("Pick");
+    if spec.width_after_fill {
+        if spec.fill { c = c.fill(); }
+        if let Some(w) = spec.width { c = c.width(w); }
+    } else {
+        if let Some(w) = spec.width { c = c.width(w); }
+        if spec.fill { c = c.fill(); }
+    }
+    if let Some(cw) = spec.custom_trigger_w {
+        c = c.trigger(el().key("custom-btn").w(cw).h(28.0));
+    }
+    if spec.menu_width_first
+        && let Some(w) = spec.menu_width
+    {
+        c = c.menu_width(w);
+    }
+    if spec.match_trigger {
+        c = c.match_trigger_width();
+    }
+    if let Some(m) = spec.min_width {
+        c = c.menu_min_width(m);
+    }
+    if !spec.menu_width_first
+        && let Some(w) = spec.menu_width
+    {
+        c = c.menu_width(w);
+    }
+    c
+}
+
+fn run_combo(spec: ComboSpec, window: (f32, f32)) -> Runtime<ComboSpec> {
+    fn view(spec: &ComboSpec, _: &mut Cx<ComboSpec>) -> El {
+        let k = Kit::neutral(true);
+        let opts = [
+            ComboboxOption::new("a", "Alpha"),
+            ComboboxOption::new("b", "Beta"),
+        ];
+        let mut layer = Vec::new();
+        let trigger = if spec.split {
+            configure_combo(spec, &opts).build_overlay(&k, &mut layer);
+            spec.mount_trigger.then(|| configure_combo(spec, &opts).build_trigger(&k))
+        } else {
+            Some(configure_combo(spec, &opts).build(&k, &mut layer))
+        };
+        let mut host = if spec.in_row {
+            let mut r = row().gap(12.0).center_y().child(text("Model").w(80.0));
+            if let Some(t) = trigger { r = r.child(t); }
+            r
+        } else {
+            let mut c = col();
+            if spec.custom_trigger_w.is_some() { c = c.items_start(); }
+            if let Some(t) = trigger { c = c.child(t); }
+            c
+        };
+        host = match spec.container_w {
+            Some(w) => host.w(w),
+            None => host.w_full().px(60.0),
+        };
+        root(col().w_full().h_full().items_start().child(host), layer)
+    }
+    let mut rt = Runtime::new(spec, view, window, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn default_width_behavior_is_unchanged() {
+    let default_rt = run_combo(ComboSpec { container_w: Some(500.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&default_rt, "pick-value-trigger").target[2], 280.0);
+    assert_eq!(find_el(&default_rt, "pick-content").target[2], 280.0);
+
+    let custom_w = run_combo(ComboSpec { width: Some(320.0), container_w: Some(500.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&custom_w, "pick-value-trigger").target[2], 320.0);
+    assert_eq!(find_el(&custom_w, "pick-content").target[2], 320.0);
+}
+
+#[test]
+fn fill_and_match_trigger_width_cover_narrow_wide_row_custom_and_clamp() {
+    // Narrow filled trigger (< 280 default) matches exact width.
+    let narrow = run_combo(ComboSpec { fill: true, match_trigger: true, container_w: Some(120.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(target_w(&narrow, "pick-value-trigger"), 120.0);
+    assert_eq!(target_w(&narrow, "pick-content"), 120.0);
+
+    // Wide filled trigger matches width and aligns both edges under BottomEnd (both target and settled rect).
+    let mut wide = run_combo(ComboSpec { fill: true, match_trigger: true, container_w: Some(460.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(target_w(&wide, "pick-content"), 460.0);
+    wide.settle_all();
+    wide.frame(0.0);
+    let trig = find_el(&wide, "pick-value-trigger").rect;
+    let menu = find_el(&wide, "pick-content").rect;
+    assert_eq!(trig[2], 460.0);
+    assert_eq!(menu[2], 460.0);
+    assert!((menu[0] - trig[0]).abs() < 0.5 && ((menu[0] + menu[2]) - (trig[0] + trig[2])).abs() < 0.5);
+
+    // fill() overrides width() regardless of call order.
+    for width_after_fill in [false, true] {
+        let rt = run_combo(
+            ComboSpec { fill: true, width: Some(180.0), width_after_fill, match_trigger: true, container_w: Some(410.0), ..ComboSpec::default() },
+            (800.0, 400.0),
+        );
+        assert_eq!(find_el(&rt, "pick-value-trigger").target[2], 410.0);
+        assert_eq!(find_el(&rt, "pick-content").target[2], 410.0);
+    }
+
+    // Horizontal row beside label: 360 - 80 - 12 = 268.
+    let row_rt = run_combo(ComboSpec { fill: true, match_trigger: true, container_w: Some(360.0), in_row: true, ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&row_rt, "pick-value-trigger").target[2], 268.0);
+    assert_eq!(find_el(&row_rt, "pick-content").target[2], 268.0);
+
+    // Fixed default field trigger inside a stretched 500pt column measures the field (220), not the 500pt wrapper.
+    let fixed_rt = run_combo(ComboSpec { width: Some(220.0), match_trigger: true, container_w: Some(500.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&fixed_rt, "pick-value-trigger").target[2], 220.0);
+    assert_eq!(find_el(&fixed_rt, "pick-content").target[2], 220.0);
+
+    // Custom trigger falls back to `{key}-trigger` anchor measurement.
+    let custom_rt = run_combo(ComboSpec { custom_trigger_w: Some(350.0), match_trigger: true, container_w: Some(500.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&custom_rt, "pick-content").target[2], 350.0);
+
+    // Trigger wider than viewport clamps popover to viewport minus 16pt margins.
+    let clamped_rt = run_combo(ComboSpec { fill: true, match_trigger: true, container_w: Some(1000.0), ..ComboSpec::default() }, (500.0, 400.0));
+    let clamped = find_el(&clamped_rt, "pick-content").target;
+    assert_eq!(clamped[2], 484.0);
+    assert!(clamped[0] >= 8.0 && clamped[0] + clamped[2] <= 492.0 + 0.5);
+}
+
+#[test]
+fn menu_min_width_floor_and_menu_width_override_precedence() {
+    let below = run_combo(ComboSpec { fill: true, match_trigger: true, min_width: Some(200.0), container_w: Some(120.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&below, "pick-content").target[2], 200.0);
+    let above = run_combo(ComboSpec { fill: true, match_trigger: true, min_width: Some(200.0), container_w: Some(350.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&above, "pick-content").target[2], 350.0);
+
+    // Standalone menu_min_width floors default width (280 -> 340).
+    let floor_only = run_combo(ComboSpec { min_width: Some(340.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&floor_only, "pick-content").target[2], 340.0);
+
+    // Explicit menu_width overrides match_trigger_width, menu_min_width, and width regardless of order.
+    for menu_width_first in [false, true] {
+        let ov = run_combo(
+            ComboSpec { fill: true, match_trigger: true, min_width: Some(240.0), menu_width: Some(130.0), menu_width_first, container_w: Some(440.0), ..ComboSpec::default() },
+            (800.0, 400.0),
+        );
+        assert_eq!(find_el(&ov, "pick-value-trigger").target[2], 440.0);
+        assert_eq!(find_el(&ov, "pick-content").target[2], 130.0);
+    }
+
+    // Negative floor clamps to 0.0; non-finite menu_width and menu_min_width clear cleanly.
+    let neg = run_combo(ComboSpec { fill: true, match_trigger: true, min_width: Some(-10.0), container_w: Some(120.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&neg, "pick-content").target[2], 120.0);
+    let nan_ov = run_combo(
+        ComboSpec { fill: true, match_trigger: true, min_width: Some(f32::NAN), menu_width: Some(f32::INFINITY), container_w: Some(330.0), ..ComboSpec::default() },
+        (800.0, 400.0),
+    );
+    assert_eq!(find_el(&nan_ov, "pick-content").target[2], 330.0);
+}
+
+#[test]
+fn unmeasured_and_zero_width_trigger_fall_back_without_collapsing() {
+    // True 0-width custom trigger (no padding) falls back cleanly to width/280 without collapsing.
+    let zero_rt = run_combo(ComboSpec { custom_trigger_w: Some(0.0), match_trigger: true, ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&zero_rt, "pick-trigger").target[2], 0.0);
+    assert_eq!(find_el(&zero_rt, "pick-content").target[2], 280.0);
+
+    let zero_w = run_combo(ComboSpec { width: Some(0.0), custom_trigger_w: Some(0.0), match_trigger: true, ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&zero_w, "pick-content").target[2], 280.0);
+
+    let zero_floor = run_combo(ComboSpec { custom_trigger_w: Some(0.0), match_trigger: true, min_width: Some(340.0), ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&zero_floor, "pick-content").target[2], 340.0);
+
+    let unmounted = run_combo(ComboSpec { split: true, mount_trigger: false, match_trigger: true, ..ComboSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&unmounted, "pick-content").target[2], 280.0);
+}
+
+#[test]
+fn split_build_inside_memo_and_resize_tracking() {
+    // Standard build tracks unclamped viewport resize via Runtime::set_viewport (w_full with px(60)).
+    let mut std_rt = run_combo(ComboSpec { fill: true, match_trigger: true, min_width: Some(180.0), container_w: None, ..ComboSpec::default() }, (600.0, 400.0));
+    assert_eq!(target_w(&std_rt, "pick-content"), 480.0);
+    std_rt.set_viewport((360.0, 400.0), 1.0);
+    std_rt.frame(1.0 / 60.0);
+    assert_eq!(target_w(&std_rt, "pick-content"), 240.0);
+    std_rt.set_viewport((260.0, 400.0), 1.0);
+    std_rt.frame(1.0 / 60.0);
+    assert_eq!(target_w(&std_rt, "pick-content"), 180.0);
+    std_rt.set_viewport((520.0, 400.0), 1.0);
+    std_rt.frame(1.0 / 60.0);
+    assert_eq!(target_w(&std_rt, "pick-content"), 400.0);
+
+    // Split build tracks custom trigger when build_overlay is not passed `.trigger(...)`.
+    struct MemoApp { combo: ComboboxState, panel_w: f32, custom: bool, memo_builds: Rc<Cell<usize>> }
+    fn memo_view(s: &MemoApp, _: &mut Cx<MemoApp>) -> El {
+        let k = Kit::neutral(true);
+        let opts = [ComboboxOption::new("wgs84", "WGS 84"), ComboboxOption::new("etrs89", "ETRS 89")];
+        let builds = s.memo_builds.clone();
+        let snap = s.combo.clone();
+        let custom = s.custom;
+        let km = k.clone();
+        let panel = rune::memo("cb-panel", (s.combo.is_open(), custom), move || {
+            builds.set(builds.get() + 1);
+            let mut cb = Combobox::new("mcb", &snap, &[], |s: &mut MemoApp| &mut s.combo).fill();
+            if custom {
+                cb = cb.trigger(el().key("mcb-custom").w_full().h(28.0));
+            }
+            col().w_full().clip().child(cb.build_trigger(&km))
+        });
+        let mut layer = Vec::new();
+        Combobox::new("mcb", &s.combo, &opts, |s: &mut MemoApp| &mut s.combo)
+            .match_trigger_width()
+            .menu_min_width(180.0)
+            .build_overlay(&k, &mut layer);
+        root(col().w_full().h_full().items_start().child(col().w(s.panel_w).child(panel)), layer)
+    }
+
+    for custom in [false, true] {
+        let mut combo = ComboboxState::default();
+        combo.step(ComboboxEvent::Toggle { current: None });
+        let builds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(MemoApp { combo, panel_w: 420.0, custom, memo_builds: builds.clone() }, memo_view, (800.0, 400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(find_el(&rt, "mcb-content").target[2], 420.0);
+        let settled_builds = builds.get();
+
+        // Typing filters without rebuilding memoized trigger.
+        rt.key(KeyEvent { key: Key::Text("etrs".into()), mods: Mods::default() });
+        rt.frame(0.0);
+        assert_eq!(builds.get(), settled_builds);
+        assert_eq!(find_el(&rt, "mcb-content").target[2], 420.0);
+
+        // Shrink below floor -> 180; collapse container to 0 (unpadded custom trigger hits 0 ->
+        // fallback 280; padded default field trigger hits 14 -> floored at 180); grow to 360 -> 360.
+        rt.update(|s, _| s.panel_w = 120.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(target_w(&rt, "mcb-content"), 180.0);
+        rt.update(|s, _| s.panel_w = 0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(target_w(&rt, "mcb-content"), if custom { 280.0 } else { 180.0 });
+        rt.update(|s, _| s.panel_w = 360.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(target_w(&rt, "mcb-content"), 360.0);
+        assert_eq!(builds.get(), settled_builds);
+    }
+}

@@ -7,7 +7,7 @@ use rune::machine::Effects;
 use rune::{Color, El, Icon, TextEdit, Tx, col, el, icon, row};
 use super::overlay::{anchor_trigger, trigger_key};
 use super::popup_list::{PopupHandlers, PopupListCore, PopupRows};
-use super::popover::PopupSurface;
+use super::popover::{MenuWidth, PopupSurface};
 use crate::list_nav::{NavAction, NavPolicy, page_size};
 use crate::{Kit, Placement, Popover, PopupItem, Select, SelectAppearance, TextInput};
 
@@ -388,6 +388,8 @@ struct ComboboxCore {
     search_label: Option<String>,
     empty: String,
     width: f32,
+    fill: bool,
+    menu_width: MenuWidth,
     max_height: f32,
     placement: Placement,
     trigger: Option<El>,
@@ -417,6 +419,8 @@ impl ComboboxCore {
             search_label: None,
             empty: "No results".into(),
             width: 280.0,
+            fill: false,
+            menu_width: MenuWidth::default(),
             max_height: 192.0,
             placement: Placement::BottomStart,
             trigger: None,
@@ -443,10 +447,12 @@ impl ComboboxCore {
         let trigger_label = self.current_label.as_deref().or_else(|| selected.map(|o| o.label.as_str()));
         let mut trigger = match self.trigger.take() {
             Some(trigger) => trigger,
-            None => Select::new::<&str>(format!("{}-value", self.key), &[])
-                .current(trigger_label).placeholder(self.placeholder.clone()).label(name)
-                .appearance(SelectAppearance::Field).width(self.width).disabled(self.disabled)
-                .trigger(k),
+            None => {
+                let s = Select::new::<&str>(format!("{}-value", self.key), &[])
+                    .current(trigger_label).placeholder(self.placeholder.clone()).label(name)
+                    .appearance(SelectAppearance::Field).width(self.width).disabled(self.disabled);
+                (if self.fill { s.fill() } else { s }).trigger(k)
+            }
         };
         if !self.disabled {
             trigger = bind.bind_trigger(trigger, self.current.clone(), self.key.clone());
@@ -456,8 +462,15 @@ impl ComboboxCore {
 
     fn build_open_popover(self, k: &Kit, trigger: Option<El>, bind: &dyn ComboboxBind) -> Popover {
         let name = self.name();
+        let menu_w = if self.menu_width.fixed.is_none() && self.menu_width.match_trigger {
+            let value_key = trigger_key(&format!("{}-value", self.key));
+            let anchor_key = trigger_key(&self.key);
+            self.menu_width.resolve_fixed(Some((&value_key, &anchor_key)), self.width, 280.0)
+        } else {
+            self.menu_width.resolve_fixed(None, self.width, 280.0)
+        };
         let mut popover = Popover::new(&self.key).label(name.clone()).placement(self.placement).padding(0.0)
-            .width(self.width)
+            .width(menu_w)
             .open(true);
         if let Some(trigger) = trigger { popover = popover.trigger(trigger); }
         if let Some(sigma) = self.surface.backdrop_blur { popover = popover.backdrop_blur(sigma); }
@@ -519,7 +532,8 @@ impl ComboboxCore {
     fn build_trigger(mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         let open = self.state.is_open() && !self.disabled;
         let trigger = self.make_trigger(k, bind);
-        anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(open)))
+        let anchor = anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(open)));
+        if self.fill { anchor.w_full().shrink() } else { anchor }
     }
 
     fn build_overlay(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn ComboboxBind) {
@@ -530,11 +544,14 @@ impl ComboboxCore {
     }
 
     fn build(mut self, k: &Kit, layer: &mut Vec<El>, bind: &dyn ComboboxBind) -> El {
+        let fill = self.fill;
         let trigger = self.make_trigger(k, bind);
-        if !self.state.is_open() || self.disabled {
-            return anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(false)));
-        }
-        self.build_open_popover(k, Some(trigger), bind).build(k, layer)
+        let anchor = if !self.state.is_open() || self.disabled {
+            anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(false)))
+        } else {
+            self.build_open_popover(k, Some(trigger), bind).build(k, layer)
+        };
+        if fill { anchor.w_full().shrink() } else { anchor }
     }
 }
 
@@ -692,8 +709,25 @@ impl<S: 'static> Combobox<S> {
         self.core.footer = Some(footer);
         self
     }
-    /// The popover's width, 280 by default; the trigger keeps its own.
+    /// The popover's width, 280 by default; a custom trigger keeps its own.
     pub fn width(mut self, width: f32) -> Self { self.core.width = width; self }
+    /// Makes the trigger anchor (and default field trigger) fill its parent's width instead of
+    /// using [`Self::width`] (taking precedence regardless of call order), shrinking inside a
+    /// horizontal row beside a label (matching [`Select::fill`]).
+    pub fn fill(mut self) -> Self { self.core.fill = true; self }
+    /// Explicit width in points for the open popover (clamped to `>= 0.0`; non-finite values
+    /// clear it), overriding [`Self::match_trigger_width`], [`Self::menu_min_width`], and
+    /// [`Self::width`] regardless of call order while leaving the trigger's own width unchanged.
+    pub fn menu_width(mut self, width: f32) -> Self { self.core.menu_width = self.core.menu_width.fixed(width); self }
+    /// Matches the open popover's width to the trigger's laid-out width (floored at
+    /// [`Self::menu_min_width`] when set and clamped to the viewport bounds), updating when the
+    /// trigger resizes. Works with both [`Self::build`] and split [`Self::build_trigger`] /
+    /// [`Self::build_overlay`]; overridden by explicit [`Self::menu_width`] regardless of order.
+    pub fn match_trigger_width(mut self) -> Self { self.core.menu_width = self.core.menu_width.match_trigger(); self }
+    /// Minimum width floor in points for the open popover (clamped to `>= 0.0`; non-finite values
+    /// clear it). Floors [`Self::match_trigger_width`] (`trigger_w.max(min_w)`) or [`Self::width`];
+    /// overridden by explicit [`Self::menu_width`].
+    pub fn menu_min_width(mut self, width: f32) -> Self { self.core.menu_width = self.core.menu_width.min(width); self }
     /// The tallest the result list grows, 192 by default. A window with less room below (or
     /// above) the trigger shortens it further, and it scrolls.
     pub fn max_height(mut self, height: f32) -> Self { self.core.max_height = height; self }
@@ -745,3 +779,7 @@ impl<S: 'static> Combobox<S> {
         self.core.build(k, layer, &self.handlers)
     }
 }
+
+#[cfg(test)]
+#[path = "combobox_tests.rs"]
+mod tests;
