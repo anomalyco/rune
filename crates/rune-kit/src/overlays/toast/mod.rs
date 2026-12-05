@@ -11,7 +11,7 @@ const DEFAULT_INSET_RIGHT: f32 = 32.0;
 const DEFAULT_INSET_BOTTOM: f32 = 48.0;
 const DEFAULT_ROLE: &str = "status";
 
-type Hook = Box<dyn FnOnce(El) -> El>;
+type ToastHook = Box<dyn FnOnce(crate::headless::Toast) -> crate::headless::Toast>;
 
 pub struct Toast {
     title: String,
@@ -24,8 +24,8 @@ pub struct Toast {
     width: f32,
     role: &'static str,
     live: Option<LiveRegion>,
-    hover: Option<Hook>,
-    focus_within: Option<Hook>,
+    hover: Option<ToastHook>,
+    focus_within: Option<ToastHook>,
     key: String,
 }
 
@@ -107,13 +107,13 @@ impl Toast {
     /// when it leaves ([`El::on_hover_change`](rune::El::on_hover_change)), for pausing
     /// auto-dismiss timers on hover.
     pub fn on_hover_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.hover = Some(Box::new(move |e: El| e.on_hover_change(f)));
+        self.hover = Some(Box::new(move |t| t.on_hover_change(f)));
         self
     }
     /// State-independent variant of [`Self::on_hover_change`]
     /// ([`El::on_hover_change_any`](rune::El::on_hover_change_any)).
     pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.hover = Some(Box::new(move |e: El| e.on_hover_change_any(f)));
+        self.hover = Some(Box::new(move |t| t.on_hover_change_any(f)));
         self
     }
     /// Called with `true` when focus enters any focusable descendant of the toast and `false` when
@@ -121,13 +121,13 @@ impl Toast {
     /// ([`El::on_focus_within_change`](rune::El::on_focus_within_change)), for pausing
     /// auto-dismiss timers while keyboard focus is inside.
     pub fn on_focus_within_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.focus_within = Some(Box::new(move |e: El| e.on_focus_within_change(f)));
+        self.focus_within = Some(Box::new(move |t| t.on_focus_within_change(f)));
         self
     }
     /// State-independent variant of [`Self::on_focus_within_change`]
     /// ([`El::on_focus_within_change_any`](rune::El::on_focus_within_change_any)).
     pub fn on_focus_within_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.focus_within = Some(Box::new(move |e: El| e.on_focus_within_change_any(f)));
+        self.focus_within = Some(Box::new(move |t| t.on_focus_within_change_any(f)));
         self
     }
     /// A primary (neutral) or secondary (ghost) small action button.
@@ -187,34 +187,34 @@ impl Toast {
             ));
             top = top.child(a.apply(b, true));
         }
-        let mut root = col()
-            .key(self.key)
-            .role(self.role)
-            .label(self.title)
-            .description(described)
-            .w(self.width)
-            .padding(12.0)
-            .gap(12.0)
-            .radius(8.0)
-            .fill(c.layer_01);
-        if let Some(live) = self.live {
-            root = root.live_region(live);
-        }
-        root = k.elevate(root, &k.elevation.floating).child(top);
+        let mut surface = k
+            .elevate(
+                col().w(self.width).padding(12.0).gap(12.0).radius(8.0).fill(c.layer_01),
+                &k.elevation.floating,
+            )
+            .child(top);
         if !self.children.is_empty() {
-            root = root.children(self.children);
+            surface = surface.children(self.children);
         }
         if !self.actions.is_empty() {
             let indent = 16.0 + 12.0;
-            root = root.child(row().key("actions").pl(indent).gap(8.0).flex_wrap().children(self.actions));
+            surface = surface.child(row().key("actions").pl(indent).gap(8.0).flex_wrap().children(self.actions));
+        }
+        let mut toast = crate::headless::Toast::new(self.key)
+            .role(self.role)
+            .label(self.title)
+            .description(described)
+            .content(surface);
+        if let Some(live) = self.live {
+            toast = toast.live_region(live);
         }
         if let Some(hover) = self.hover {
-            root = hover(root);
+            toast = hover(toast);
         }
         if let Some(focus_within) = self.focus_within {
-            root = focus_within(root);
+            toast = focus_within(toast);
         }
-        root.transition(Transition::move_edge(Edge::Bottom)).motion(rune::Spring::new(0.28, 0.0))
+        toast.build().transition(Transition::move_edge(Edge::Bottom)).motion(rune::Spring::new(0.28, 0.0))
     }
 }
 
@@ -257,13 +257,11 @@ impl ToastRegion {
     }
     pub fn build(self, _k: &Kit) -> El {
         let [left, top, right, bottom] = self.pin;
-        col()
-            .key("toast-region")
-            .role("region")
-            .label("Notifications")
+        crate::headless::ToastRegion::new()
             .pin(left, top, right, bottom)
             .gap(self.gap)
-            .children(self.toasts)
+            .toasts(self.toasts)
+            .build()
     }
 }
 

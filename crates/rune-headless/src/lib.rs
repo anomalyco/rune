@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod controls;
+mod dialog;
 mod disclosure;
 mod dismiss;
 mod floating;
@@ -25,11 +26,18 @@ mod radio;
 mod roving;
 mod segmented;
 mod tabs;
+pub mod toast;
+mod tooltip;
 
 pub use controls::Button;
 pub use controls::Checkbox;
 pub use controls::Switch;
 pub use controls::Toggle;
+pub use dialog::AlertDialog;
+pub use dialog::Dialog;
+pub use dialog::dialog_focus_shield;
+pub use dialog::dialog_key;
+pub use dialog::dialog_layer_key;
 pub use disclosure::Disclosure;
 pub use disclosure::DisclosureEffect;
 pub use disclosure::DisclosureEvent;
@@ -77,6 +85,28 @@ pub use tabs::TabActivation;
 pub use tabs::TabItem;
 pub use tabs::TabState;
 pub use tabs::Tabs;
+pub use toast::Toast;
+pub use toast::ToastEffect;
+pub use toast::ToastEntry;
+pub use toast::ToastEvent;
+pub use toast::ToastPage;
+pub use toast::ToastPlacement;
+pub use toast::ToastRegion;
+pub use toast::ToastStack;
+pub use toast::ToastStackState;
+pub use toast::ToastTimer;
+pub use tooltip::DEFAULT_HOVER_CARD_CLOSE_DELAY;
+pub use tooltip::DEFAULT_HOVER_CARD_OPEN_DELAY;
+pub use tooltip::DEFAULT_TOOLTIP_OPEN_DELAY;
+pub use tooltip::DEFAULT_TOOLTIP_SKIP_DELAY;
+pub use tooltip::HoverCard;
+pub use tooltip::Tooltip;
+pub use tooltip::TooltipEffect;
+pub use tooltip::TooltipEvent;
+pub use tooltip::TooltipPhase;
+pub use tooltip::TooltipState;
+pub use tooltip::hover_card_key;
+pub use tooltip::tooltip_key;
 
 use rune::{El, Tx};
 
