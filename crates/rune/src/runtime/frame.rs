@@ -266,7 +266,8 @@ impl RuntimeCore {
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock);
         let due_help = self.pointer.help_wait_due(self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due > 0 || due_touch || due_help, live_woke);
+        let due_repeat = self.pointer.press_repeat_due(self.clock);
+        self.frame.idle_frame_begins(self.animating, polled || due > 0 || due_touch || due_help || due_repeat, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
@@ -549,6 +550,10 @@ impl RuntimeCore {
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
+        }
+        let rechecks = tx.take_cold(|cold| &mut cold.recheck_held_drag);
+        if !rechecks.is_empty() {
+            self.arm_recheck_held_drags(rechecks);
         }
         if self.text_epoch_behind() {
             self.commit.relayout = true;

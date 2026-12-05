@@ -247,6 +247,7 @@ impl RuntimeCore {
         self.frame.next_wake_deadline().into_iter()
             .chain(self.pointer.touch_hold_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))
+            .chain(self.pointer.press_repeat_deadline())
             .min_by(f64::total_cmp)
     }
 

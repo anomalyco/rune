@@ -58,6 +58,82 @@ fn mac_screen_lock_and_unlock_map_independently_of_wake_state() {
 }
 
 #[test]
+fn mac_session_active_and_inactive_map_independently_of_wake_state() {
+    for initial in [
+        MacWakeState::Awake,
+        MacWakeState::Sleeping,
+        MacWakeState::WakingUser,
+        MacWakeState::DarkAwake,
+    ] {
+        let mut state = initial;
+        assert_eq!(
+            step_mac(&mut state, MacSignal::SessionInactive),
+            Some(PowerEvent::SessionInactive),
+        );
+        assert_eq!(state, initial);
+        assert_eq!(
+            step_mac(&mut state, MacSignal::SessionActive),
+            Some(PowerEvent::SessionActive),
+        );
+        assert_eq!(state, initial);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(unsafe_code)]
+fn mac_power_watch_observes_session_notifications_and_removes_on_drop() {
+    use std::sync::{Arc, Mutex};
+
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+
+    let center_cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
+    // SAFETY: `NSNotificationCenter` is a Foundation class whose `+new` returns a fresh retained instance.
+    let center: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
+    let events: Arc<Mutex<Vec<PowerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = events.clone();
+
+    let watch = macos::MacPowerWatch::from_centers(
+        Some(center.clone()),
+        None,
+        Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
+    )
+    .expect("create macOS power watch on test notification center");
+
+    let post = |name: &str| {
+        let ns_name = NSString::from_str(name);
+        // SAFETY: `center` is a live `NSNotificationCenter` owned by this test; posting with a
+        // null sender delivers synchronously to observers registered with `queue: nil`.
+        unsafe {
+            let _: () = msg_send![
+                &*center,
+                postNotificationName: &*ns_name,
+                object: std::ptr::null::<AnyObject>()
+            ];
+        }
+    };
+
+    post("NSWorkspaceSessionDidResignActiveNotification");
+    post("NSWorkspaceSessionDidBecomeActiveNotification");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![PowerEvent::SessionInactive, PowerEvent::SessionActive],
+    );
+
+    drop(watch);
+    post("NSWorkspaceSessionDidBecomeActiveNotification");
+    post("NSWorkspaceSessionDidResignActiveNotification");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![PowerEvent::SessionInactive, PowerEvent::SessionActive],
+        "observers must be removed when MacPowerWatch is dropped",
+    );
+}
+
+#[test]
 fn windows_power_broadcast_distinguishes_dark_and_user_wake_without_duplicates() {
     // 1. User wake: Suspend -> ResumeAutomatic(automatic=false) -> ResumeSuspend (deduped).
     let mut state = WinWakeState::default();

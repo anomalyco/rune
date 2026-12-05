@@ -129,6 +129,19 @@ pub fn mix_element_features(key: u64, features: &[([u8; 4], u16)]) -> u64 {
     h.finish()
 }
 
+/// Mixes a non-default monospace tab stop width into a [`shape_key`]. Returns `key` unchanged
+/// when `tab_columns` equals [`crate::DEFAULT_MONO_TAB_COLUMNS`], keeping plain text keys
+/// bit-identical.
+#[doc(hidden)]
+pub fn mix_mono_tab_columns(key: u64, tab_columns: std::num::NonZeroU8) -> u64 {
+    if tab_columns == crate::DEFAULT_MONO_TAB_COLUMNS {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x7461_6263_6f6c_7301u64, tab_columns.get()).hash(&mut h);
+    h.finish()
+}
+
 /// Mixes no-wrap byte ranges into a [`shape_key`]. Returns `key` unchanged when
 /// `no_wrap_ranges` is empty, keeping plain text keys bit-identical.
 #[doc(hidden)]

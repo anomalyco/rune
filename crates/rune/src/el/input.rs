@@ -247,6 +247,8 @@ pub struct InputSpec {
     pub(crate) paste: Option<InputPasteFn>,
     pub(crate) copy: Option<InputCopyFn>,
     pub(crate) field_menu: Option<(FieldMenuBuildFn, FieldMenuPickFn)>,
+    /// [`El::without_field_menu`]: suppress the built-in context menu while keeping secondary-click editing.
+    pub(crate) field_menu_disabled: bool,
     /// `El::spellcheck`: the platform's checker marks misspelled words.
     pub(crate) spellcheck: bool,
     /// [`El::reveal_caret_on_focus`]: scroll enclosing viewports to the caret when this field gains focus.
@@ -360,6 +362,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         paste: None,
         copy: None,
         field_menu: None,
+        field_menu_disabled: false,
         spellcheck: false,
         reveal_caret_on_focus: false,
         read_only: false,

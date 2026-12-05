@@ -349,28 +349,36 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Runs on the UI thread when the system sleeps, wakes, or locks/unlocks the screen:
+    /// Runs on the UI thread when the system sleeps, wakes, locks/unlocks the screen, or changes
+    /// the active console user session:
     /// [`PowerEvent::WillSleep`](crate::PowerEvent::WillSleep),
     /// [`PowerEvent::DidWake`](crate::PowerEvent::DidWake) (`user: false` for an automatic dark
     /// wake, `user: true` when the person is back),
-    /// [`PowerEvent::ScreenLocked`](crate::PowerEvent::ScreenLocked), and
-    /// [`PowerEvent::ScreenUnlocked`](crate::PowerEvent::ScreenUnlocked).
+    /// [`PowerEvent::ScreenLocked`](crate::PowerEvent::ScreenLocked),
+    /// [`PowerEvent::ScreenUnlocked`](crate::PowerEvent::ScreenUnlocked),
+    /// [`PowerEvent::SessionActive`](crate::PowerEvent::SessionActive), and
+    /// [`PowerEvent::SessionInactive`](crate::PowerEvent::SessionInactive).
     ///
     /// - **macOS:** `NSWorkspaceWillSleepNotification`, `NSWorkspaceDidWakeNotification`
     ///   (combined with display sleep state and `NSWorkspaceScreensDidWakeNotification` to
-    ///   separate dark wakes from interactive wakes), and `com.apple.screenIsLocked` /
-    ///   `com.apple.screenIsUnlocked`.
+    ///   separate dark wakes from interactive wakes),
+    ///   `NSWorkspaceSessionDidBecomeActiveNotification` /
+    ///   `NSWorkspaceSessionDidResignActiveNotification` (Fast User Switching), and
+    ///   `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`.
     /// - **Windows:** `WM_POWERBROADCAST` (`PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`,
     ///   `PBT_APMRESUMESUSPEND`, using `IsSystemResumeAutomatic` for `user`) and
-    ///   `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`).
+    ///   `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`). Does not currently
+    ///   emit `SessionActive` or `SessionInactive`.
     /// - **Linux:** systemd-logind D-Bus `PrepareForSleep` and session `LockedHint` (when built
-    ///   with the `dbus` feature and logind is reachable; no-op otherwise).
+    ///   with the `dbus` feature and logind is reachable; no-op otherwise). Does not currently emit
+    ///   `SessionActive` or `SessionInactive`.
     /// - **Web / mobile:** no-op.
     ///
     /// Runs inside a normal update transaction on every live window (including hidden and
     /// windowless apps). Headless scripts deliver it with `{"power": "sleep"}`,
     /// `{"power": "wake"}` (optional `"user": false`), `{"power": "dark-wake"}`,
-    /// `{"power": "lock"}`, and `{"power": "unlock"}`.
+    /// `{"power": "lock"}`, `{"power": "unlock"}`, `{"power": "session-active"}`, and
+    /// `{"power": "session-inactive"}`.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, PowerEvent, el};

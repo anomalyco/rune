@@ -91,7 +91,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         caret, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
         text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, span_boxes, no_wrap_ranges,
-        span_styles, font_features, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
+        span_styles, font_features, mono_tab_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
     } = &**b;
@@ -131,6 +131,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.no_wrap_ranges == *no_wrap_ranges
         && a.span_styles == *span_styles
         && a.font_features == *font_features
+        && a.mono_tab_columns == *mono_tab_columns
         && a.inline_boxes == *inline_boxes
         && a.inline_anchors == *inline_anchors
         && a.trailing_last_line == *trailing_last_line
@@ -191,7 +192,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         return true;
     }
     let crate::el::FocusSpec {
-        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, order, group,
+        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, tab_always, order, group,
         directional, selected, reveal_selected, selected_row, preserve_on_press, ring, ring_radius,
         within, ring_off, flat_within, within_keyboard, ring_for, default, press_on_return, highlight,
         fill, border, follows, return_to, below, hover_below, wheel_dismiss, set_value, step,
@@ -204,6 +205,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         && a.disabled == *disabled
         && a.press_focus == *press_focus
         && a.autofocus == *autofocus
+        && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
         && a.directional == *directional
@@ -404,7 +406,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_growth_settled.is_some() == on_growth_settled.is_some()
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
-            (Some((da, ua, _)), Some((db, ub, _))) => da.to_bits() == db.to_bits() && ua == ub,
+            (Some((da, ba, _)), Some((db, bb, _))) => da.to_bits() == db.to_bits() && ba == bb,
             _ => false,
         }
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()

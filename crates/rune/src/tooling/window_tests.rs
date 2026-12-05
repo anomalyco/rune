@@ -416,7 +416,9 @@ fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
             {"t": 0.02, "power": "dark-wake"},
             {"t": 0.04, "power": "wake"},
             {"t": 0.06, "power": "lock"},
-            {"t": 0.08, "power": "unlock"}
+            {"t": 0.08, "power": "unlock"},
+            {"t": 0.10, "power": "session-inactive"},
+            {"t": 0.12, "power": "session-active"}
         ]"#,
     ).unwrap();
 
@@ -435,13 +437,15 @@ fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
             crate::PowerEvent::DidWake { user: true } => "wake",
             crate::PowerEvent::ScreenLocked => "lock",
             crate::PowerEvent::ScreenUnlocked => "unlock",
+            crate::PowerEvent::SessionInactive => "session-inactive",
+            crate::PowerEvent::SessionActive => "session-active",
         };
         log.items.push(tag);
     });
     super::headless(app, super::Args {
         script: Some(script.clone()),
         tree: Some(tree.clone()),
-        frames: Some(8),
+        frames: Some(12),
         fps: 60.0,
         scale: Some(1.0),
         ..Default::default()
@@ -450,7 +454,7 @@ fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
     std::fs::remove_file(&script).ok();
     std::fs::remove_file(&tree).ok();
     assert!(
-        dump.contains("power:sleep,dark,wake,lock,unlock"),
+        dump.contains("power:sleep,dark,wake,lock,unlock,session-inactive,session-active"),
         "expected all scripted power events in order in tree dump: {dump}",
     );
     let run = super::headless_run().expect("headless run published");
@@ -466,6 +470,8 @@ fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
             crate::PowerEvent::DidWake { user: true },
             crate::PowerEvent::ScreenLocked,
             crate::PowerEvent::ScreenUnlocked,
+            crate::PowerEvent::SessionInactive,
+            crate::PowerEvent::SessionActive,
         ],
     );
 }

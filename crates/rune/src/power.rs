@@ -1,5 +1,5 @@
-//! System power and session-lock lifecycle events (`PowerEvent`) and the cross-platform watcher
-//! backing [`App::on_power`](crate::App::on_power).
+//! System power, screen-lock, and user-session lifecycle events (`PowerEvent`) and the
+//! cross-platform watcher backing [`App::on_power`](crate::App::on_power).
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[path = "power/linux.rs"]
@@ -11,7 +11,7 @@ mod macos;
 #[path = "power/win32.rs"]
 mod win32;
 
-/// System power and session-lock transitions delivered to
+/// System power, screen-lock, and user-session transitions delivered to
 /// [`App::on_power`](crate::App::on_power) and [`WindowSpec::on_power`](crate::WindowSpec::on_power).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -28,6 +28,19 @@ pub enum PowerEvent {
     ScreenLocked,
     /// The user's screen or session was unlocked.
     ScreenUnlocked,
+    /// The user's console session became active (for example, returning via Fast User Switching).
+    ///
+    /// Emitted on macOS via `NSWorkspaceSessionDidBecomeActiveNotification`. Windows and Linux
+    /// do not currently emit this event; headless scripts deliver it with
+    /// `{"power": "session-active"}`.
+    SessionActive,
+    /// The user's console session resigned active status (for example, switching away via Fast
+    /// User Switching).
+    ///
+    /// Emitted on macOS via `NSWorkspaceSessionDidResignActiveNotification`. Windows and Linux
+    /// do not currently emit this event; headless scripts deliver it with
+    /// `{"power": "session-inactive"}`.
+    SessionInactive,
 }
 
 /// [`App::on_power`](crate::App::on_power)'s hook signature.
@@ -75,6 +88,8 @@ pub(crate) enum MacSignal {
     ScreensDidWake,
     ScreenLocked,
     ScreenUnlocked,
+    SessionActive,
+    SessionInactive,
 }
 
 /// Pure transition function mapping a macOS workspace / distributed notification into a
@@ -104,6 +119,8 @@ pub(crate) fn step_mac(state: &mut MacWakeState, signal: MacSignal) -> Option<Po
         },
         MacSignal::ScreenLocked => Some(PowerEvent::ScreenLocked),
         MacSignal::ScreenUnlocked => Some(PowerEvent::ScreenUnlocked),
+        MacSignal::SessionActive => Some(PowerEvent::SessionActive),
+        MacSignal::SessionInactive => Some(PowerEvent::SessionInactive),
     }
 }
 

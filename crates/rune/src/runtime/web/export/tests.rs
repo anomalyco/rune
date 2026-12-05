@@ -137,6 +137,25 @@ fn text_that_wraps_anywhere_breaks_inside_a_long_word() {
 }
 
 #[test]
+fn mono_tab_columns_exports_css_tab_size_only_for_non_default_mono() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mono = crate::TextStyle::new(13.0, 400.0).family(crate::Family::Mono);
+        let two = std::num::NonZeroU8::new(2).unwrap();
+        crate::col().key("root").w_full().role("main")
+            .child(crate::text("\tcustom").key("c").font(mono).mono_tab_columns(two))
+            .child(crate::text("\tdefault").key("d").font(mono))
+            .child(crate::text("\tprose").key("p").mono_tab_columns(two))
+    }
+    let mut rt = Runtime::new((), view, (400.0, 600.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |needle: &str| nodes.iter().find(|n| n.inner.contains(needle)).map(|n| n.decls.clone()).unwrap_or_default();
+    assert!(decls("custom").contains(&("tab-size", "2".into())), "{:?}", decls("custom"));
+    assert!(!decls("default").iter().any(|d| d.0 == "tab-size"), "{:?}", decls("default"));
+    assert!(!decls("prose").iter().any(|d| d.0 == "tab-size"), "{:?}", decls("prose"));
+}
+
+#[test]
 fn an_image_source_set_gets_sizes_from_every_width() {
     let img = |w: f32| ExportNode { path: "0.0".into(), depth: 1, tag: "img", attrs: " src=\"a-640.avif\" srcset=\"a-640.avif 640w, a-1280.avif 1280w\"".into(), inner: String::new(), decls: vec![], width: w, text: false };
     let root = ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: String::new(), inner: String::new(), decls: vec![], width: 0.0, text: false };

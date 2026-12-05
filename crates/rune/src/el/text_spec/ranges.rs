@@ -308,6 +308,7 @@ impl TextSpec {
             cold.clear_content_ranges(true);
             cold.text_indent = 0.0;
             cold.hanging_indent = crate::text::HangingIndent::None;
+            cold.mono_tab_columns = crate::text::DEFAULT_MONO_TAB_COLUMNS;
         }
         self.wrap = false;
         self.wrap_anywhere = false;

@@ -195,10 +195,15 @@ impl RuntimeCore {
                 order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
             }
             if !self.kbd.tab_visits_all() && !option_tab {
-                // A control that owns its keyboard (`El::on_key`) is a list of its own.
-                order.retain(|&i| self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.key.is_some()
+                // A control that owns its keyboard (`El::on_key`) is a list of its own;
+                // `El::tab_always(true)` opts an individual control (or roving focus group) in.
+                order.retain(|&i| self.tree.nodes[i].input.is_some()
+                    || self.tree.nodes[i].focus.key.is_some()
+                    || self.tree.nodes[i].focus.tab_always
                     || self.is_caret_browsing_node(&self.tree.nodes[i])
-                    || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role)));
+                    || self.focus_group(i).is_some_and(|g| {
+                        LIST_ROLES.contains(&self.tree.nodes[g].role) || self.tree.nodes[g].focus.tab_always
+                    }));
             }
             if order.is_empty() {
                 if trap_modal.is_some() { tx.local_only = true; return true; }

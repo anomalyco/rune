@@ -188,6 +188,9 @@ tx_cold_fields! {
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
             /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
             shared_windows: Vec<SharedWindowRequest>,
+            /// [`Tx::recheck_held_drag`]: element selectors whose active held drag should hear a
+            /// post-layout recheck tick on the next frame.
+            recheck_held_drag: Vec<String>,
         }
 
         or {

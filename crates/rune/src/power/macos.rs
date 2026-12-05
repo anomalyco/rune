@@ -1,7 +1,10 @@
-//! macOS power and screen-lock observer via `NSWorkspace.sharedWorkspace.notificationCenter`
-//! (`NSWorkspaceWillSleepNotification`, `NSWorkspaceDidWakeNotification`,
-//! `NSWorkspaceScreensDidWakeNotification`) and `NSDistributedNotificationCenter.defaultCenter`
-//! (`com.apple.screenIsLocked`, `com.apple.screenIsUnlocked`).
+//! macOS power, screen-lock, and user-session observer via
+//! `NSWorkspace.sharedWorkspace.notificationCenter` (`NSWorkspaceWillSleepNotification`,
+//! `NSWorkspaceDidWakeNotification`, `NSWorkspaceScreensDidWakeNotification`,
+//! `NSWorkspaceSessionDidBecomeActiveNotification`,
+//! `NSWorkspaceSessionDidResignActiveNotification`) and
+//! `NSDistributedNotificationCenter.defaultCenter` (`com.apple.screenIsLocked`,
+//! `com.apple.screenIsUnlocked`).
 
 #![allow(unsafe_code)]
 
@@ -25,8 +28,8 @@ fn main_display_asleep() -> bool {
     unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
 }
 
-/// Active macOS workspace and distributed notification observers for system sleep, wake, and
-/// screen lock transitions. Removed cleanly on `Drop`.
+/// Active macOS workspace and distributed notification observers for system sleep, wake,
+/// screen lock, and user-session transitions. Removed cleanly on `Drop`.
 pub(super) struct MacPowerWatch {
     workspace_center: Option<Retained<AnyObject>>,
     workspace_tokens: Vec<Retained<AnyObject>>,
@@ -37,19 +40,35 @@ pub(super) struct MacPowerWatch {
 impl MacPowerWatch {
     pub(super) fn new(emit: PowerEmit) -> Option<Self> {
         let _mtm = MainThreadMarker::new()?;
-        let state = Arc::new(Mutex::new(MacWakeState::default()));
 
-        let workspace_center: Option<Retained<AnyObject>> = AnyClass::get(c"NSWorkspace").and_then(|cls| {
-            // SAFETY: called on the main thread; `NSWorkspace.sharedWorkspace` and its
-            // `notificationCenter` are AppKit singletons that live for the process lifetime.
-            unsafe {
-                let workspace: *mut AnyObject = msg_send![cls, sharedWorkspace];
-                if workspace.is_null() {
-                    return None;
+        let workspace_center: Option<Retained<AnyObject>> =
+            AnyClass::get(c"NSWorkspace").and_then(|cls| {
+                // SAFETY: called on the main thread; `NSWorkspace.sharedWorkspace` and its
+                // `notificationCenter` are AppKit singletons that live for the process lifetime.
+                unsafe {
+                    let workspace: *mut AnyObject = msg_send![cls, sharedWorkspace];
+                    if workspace.is_null() {
+                        return None;
+                    }
+                    msg_send![workspace, notificationCenter]
                 }
-                msg_send![workspace, notificationCenter]
-            }
-        });
+            });
+
+        let distributed_center: Option<Retained<AnyObject>> =
+            AnyClass::get(c"NSDistributedNotificationCenter").and_then(|cls| {
+                // SAFETY: called on the main thread; `defaultCenter` is a Foundation singleton.
+                unsafe { msg_send![cls, defaultCenter] }
+            });
+
+        Self::from_centers(workspace_center, distributed_center, emit)
+    }
+
+    pub(super) fn from_centers(
+        workspace_center: Option<Retained<AnyObject>>,
+        distributed_center: Option<Retained<AnyObject>>,
+        emit: PowerEmit,
+    ) -> Option<Self> {
+        let state = Arc::new(Mutex::new(MacWakeState::default()));
 
         let mut workspace_tokens = Vec::new();
         if let Some(center) = &workspace_center {
@@ -60,11 +79,20 @@ impl MacPowerWatch {
                 ),
                 (
                     "NSWorkspaceDidWakeNotification",
-                    (|| MacSignal::DidWake { display_asleep: main_display_asleep() }) as fn() -> MacSignal,
+                    (|| MacSignal::DidWake { display_asleep: main_display_asleep() })
+                        as fn() -> MacSignal,
                 ),
                 (
                     "NSWorkspaceScreensDidWakeNotification",
                     (|| MacSignal::ScreensDidWake) as fn() -> MacSignal,
+                ),
+                (
+                    "NSWorkspaceSessionDidBecomeActiveNotification",
+                    (|| MacSignal::SessionActive) as fn() -> MacSignal,
+                ),
+                (
+                    "NSWorkspaceSessionDidResignActiveNotification",
+                    (|| MacSignal::SessionInactive) as fn() -> MacSignal,
                 ),
             ] {
                 let state = state.clone();
@@ -82,12 +110,6 @@ impl MacPowerWatch {
                 }
             }
         }
-
-        let distributed_center: Option<Retained<AnyObject>> =
-            AnyClass::get(c"NSDistributedNotificationCenter").and_then(|cls| {
-                // SAFETY: called on the main thread; `defaultCenter` is a Foundation singleton.
-                unsafe { msg_send![cls, defaultCenter] }
-            });
 
         let mut distributed_tokens = Vec::new();
         if let Some(center) = &distributed_center {

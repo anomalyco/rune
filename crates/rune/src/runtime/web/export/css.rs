@@ -403,6 +403,12 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         if spec.wrap_anywhere { d.push(("overflow-wrap", "anywhere".into())); }
         if spec.pretty() { d.push(("text-wrap-style", "pretty".into())); }
     }
+    if spec.cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS
+        && (matches!(spec.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono)
+            || spec.spans.iter().any(|s| s.mono))
+    {
+        d.push(("tab-size", spec.cold.mono_tab_columns.get().to_string()));
+    }
 }
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
