@@ -52,6 +52,10 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) font_smoothing: Option<FontSmoothing>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: Option<bool>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) ambient_period: Option<Option<std::time::Duration>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) unfocused_period: Option<Option<std::time::Duration>>,
     pub(crate) resize_anchor: ResizeAnchor,
     pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) fit_content_height: bool,
@@ -113,6 +117,8 @@ impl<S: 'static> SharedWindowSpec<S> {
             srgb_blend: None,
             font_smoothing: None,
             vsync: None,
+            ambient_period: None,
+            unfocused_period: None,
             resize_anchor: ResizeAnchor::TopLeft,
             aspect_ratio: None,
             fit_content_height: false,
@@ -277,6 +283,32 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// iOS, Android, and the web.
     pub fn vsync(mut self, enabled: bool) -> Self {
         self.vsync = Some(enabled);
+        self
+    }
+
+    /// Caps frame pacing (Hz) for motion no recent user input is steering in this window
+    /// (defaults to the primary app's [`App::ambient_fps`](crate::App::ambient_fps); positive
+    /// finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values override an
+    /// inherited cap back to the uncapped display rate).
+    ///
+    /// Enforced on macOS `DisplayLink` windows today; ignored on Windows, Linux, web,
+    /// overlays, and headless runs.
+    pub fn ambient_fps(mut self, fps: f32) -> Self {
+        self.ambient_period = Some(crate::app::ambient_period_from_fps(fps));
+        self
+    }
+
+    /// Caps frame pacing (Hz) for unsteered motion while this window is visible but unfocused
+    /// (defaults to the primary app's [`App::unfocused_fps`](crate::App::unfocused_fps);
+    /// positive finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values
+    /// override an inherited cap to clear the extra unfocused cap).
+    ///
+    /// Keeps streaming updates live on secondary displays without pausing them; live input over
+    /// the unfocused window lifts the cap immediately. Composes monotonically with `ambient_fps`,
+    /// macOS Low Power Mode, and thermal pressure (lowest rate wins). Enforced on macOS
+    /// `DisplayLink` windows today.
+    pub fn unfocused_fps(mut self, fps: f32) -> Self {
+        self.unfocused_period = Some(crate::app::ambient_period_from_fps(fps));
         self
     }
 

@@ -1,6 +1,6 @@
-//! Unit and headless integration tests for shared secondary window `vsync` propagation/override
-//! and frame observability hooks (`on_frame_encoded`, `on_frame_presented`, `on_frame_drawn`,
-//! `on_frame_stage`).
+//! Unit and headless integration tests for shared secondary window `vsync`, `ambient_fps`, and
+//! `unfocused_fps` propagation/override and frame observability hooks (`on_frame_encoded`,
+//! `on_frame_presented`, `on_frame_drawn`, `on_frame_stage`).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -29,6 +29,8 @@ fn shared_window_spec_with_vsync_and_frame_hooks_is_send_even_for_non_send_state
 
     let spec = SharedWindowSpec::new("inspector", "Inspector", (200.0, 120.0), non_send_view)
         .vsync(false)
+        .ambient_fps(30.0)
+        .unfocused_fps(15.0)
         .on_frame_encoded(|_| {})
         .on_frame_presented(|_| {})
         .on_frame_drawn(|_| {})
@@ -76,6 +78,105 @@ fn shared_window_vsync_inherits_primary_app_and_allows_per_window_override() {
         take_shared_frame_config(&mut spec, &defaults_off, "s4").vsync,
         "SharedWindowSpec::vsync(true) must override primary vsync(false)"
     );
+}
+
+#[test]
+fn shared_window_ambient_and_unfocused_fps_inherit_primary_and_allow_override() {
+    use std::time::Duration;
+    use crate::app::ambient_period_from_fps;
+
+    let default_values = SharedWindowDefaults::default();
+    assert_eq!(default_values.ambient_period, None);
+    assert_eq!(default_values.unfocused_period, None);
+
+    let app_default = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view));
+    let defaults_none = SharedWindowDefaults::from_app(&app_default);
+    assert_eq!(defaults_none.ambient_period, None);
+    assert_eq!(defaults_none.unfocused_period, None);
+
+    let mut plain = SharedWindowSpec::new("s1", "S1", (100.0, 80.0), unit_view);
+    let plain_cfg = take_shared_frame_config(&mut plain, &defaults_none, "s1");
+    assert_eq!(plain_cfg.ambient_period, None);
+    assert_eq!(plain_cfg.unfocused_period, None);
+
+    let p60 = ambient_period_from_fps(60.0);
+    let p30 = ambient_period_from_fps(30.0);
+    let p20 = ambient_period_from_fps(20.0);
+    let p15 = ambient_period_from_fps(15.0);
+    let p1 = Some(Duration::from_secs(1));
+    assert_eq!(p30, Some(Duration::from_secs_f64(1.0 / 30.0)));
+    assert_eq!(p15, Some(Duration::from_secs_f64(1.0 / 15.0)));
+
+    // Inherit primary App::ambient_fps and App::unfocused_fps when SharedWindowSpec leaves them unset.
+    let app_capped = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view))
+        .ambient_fps(30.0)
+        .unfocused_fps(15.0);
+    let defaults_capped = SharedWindowDefaults::from_app(&app_capped);
+    assert_eq!(defaults_capped.ambient_period, p30);
+    assert_eq!(defaults_capped.unfocused_period, p15);
+
+    let mut inherited = SharedWindowSpec::new("s2", "S2", (100.0, 80.0), unit_view);
+    let inherited_cfg = take_shared_frame_config(&mut inherited, &defaults_capped, "s2");
+    assert_eq!(inherited_cfg.ambient_period, p30);
+    assert_eq!(inherited_cfg.unfocused_period, p15);
+
+    // Clearing caps on primary App resets inherited defaults back to None.
+    let app_cleared = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view))
+        .ambient_fps(30.0)
+        .ambient_fps(0.0)
+        .unfocused_fps(15.0)
+        .unfocused_fps(0.0);
+    let defaults_cleared = SharedWindowDefaults::from_app(&app_cleared);
+    assert_eq!(defaults_cleared.ambient_period, None);
+    assert_eq!(defaults_cleared.unfocused_period, None);
+
+    // Per-window overrides replace inherited caps (including independently per field).
+    let mut partial = SharedWindowSpec::new("s3", "S3", (100.0, 80.0), unit_view).ambient_fps(60.0);
+    let partial_cfg = take_shared_frame_config(&mut partial, &defaults_capped, "s3");
+    assert_eq!(partial_cfg.ambient_period, p60);
+    assert_eq!(partial_cfg.unfocused_period, p15);
+
+    let mut both = SharedWindowSpec::new("s4", "S4", (100.0, 80.0), unit_view)
+        .ambient_fps(60.0)
+        .unfocused_fps(20.0);
+    let both_cfg = take_shared_frame_config(&mut both, &defaults_none, "s4");
+    assert_eq!(both_cfg.ambient_period, p60);
+    assert_eq!(both_cfg.unfocused_period, p20);
+
+    // Positive sub-1 Hz clamps to 1 Hz, matching App and WindowSpec.
+    let mut clamped = SharedWindowSpec::new("s5", "S5", (100.0, 80.0), unit_view)
+        .ambient_fps(0.25)
+        .unfocused_fps(1e-38);
+    let clamped_cfg = take_shared_frame_config(&mut clamped, &defaults_none, "s5");
+    assert_eq!(clamped_cfg.ambient_period, p1);
+    assert_eq!(clamped_cfg.unfocused_period, p1);
+
+    // Non-positive, non-finite, or overflowing rates explicitly override inherited caps to None.
+    for raw in [0.0, -0.0, -30.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        let mut uncapped = SharedWindowSpec::new("s6", "S6", (100.0, 80.0), unit_view)
+            .ambient_fps(raw)
+            .unfocused_fps(raw);
+        let uncapped_cfg = take_shared_frame_config(&mut uncapped, &defaults_capped, "s6");
+        assert_eq!(uncapped_cfg.ambient_period, None, "raw={raw:?} must override inherited ambient_period to None");
+        assert_eq!(uncapped_cfg.unfocused_period, None, "raw={raw:?} must override inherited unfocused_period to None");
+    }
+
+    // Dynamic promotion (Owned -> Shared via Tx::open_shared_window) retains primary pacing defaults.
+    let dyn_app = App::new(AppSpec::new("dyn", (120.0, 80.0), || (), unit_view))
+        .ambient_fps(30.0)
+        .unfocused_fps(15.0);
+    let mut dyn_primary = TypedWindowApp::from_app(dyn_app, Arc::new(|| {}));
+    dyn_primary.rt.update(|_, tx| {
+        tx.open_shared_window(SharedWindowSpec::new("popup", "Popup", (80.0, 60.0), unit_view));
+    });
+    let pending = dyn_primary.take_pending_shared_windows();
+    assert_eq!(pending.len(), 1);
+    let promoted_defaults = match &dyn_primary.rt {
+        HostRuntime::Shared(s) => s.shared.defaults(),
+        _ => panic!("expected primary to promote to HostRuntime::Shared"),
+    };
+    assert_eq!(promoted_defaults.ambient_period, p30);
+    assert_eq!(promoted_defaults.unfocused_period, p15);
 }
 
 #[test]
