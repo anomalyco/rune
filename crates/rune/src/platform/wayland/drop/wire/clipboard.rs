@@ -1,36 +1,49 @@
-//! The clipboard over the display's shared `wl_data_device`, for compositors without
-//! data-control (GNOME): a window holds the device from its creation (`hold_clipboard`) so the
-//! compositor's focus-time `selection` reaches it, the clipboard worker (`clipboard::wayland`)
-//! sends `ClipboardCmd`s, and the UI thread answers them in `Controller::pump`, owning the selection
-//! with a `wl_data_source` and reading peers' offers on bounded worker threads.
+//! The clipboard over the display's shared `wl_data_device`, serving two roles:
+//!
+//! 1. **Focused clipboard writes on every Wayland compositor** (`ensure_clipboard_for_window`,
+//!    `ensure_clipboard_for_event_loop`, `try_write_focused`): owns a `wl_data_source` directly
+//!    on winit's `wl_display` with zero persistent threads and no second connection, driven by
+//!    `window::wayland_wake` strictly while a source is owned, and outliving closing overlays or
+//!    windows until another client replaces the selection or the app exits.
+//! 2. **Full clipboard fallback without data-control (GNOME)** (`hold_clipboard`,
+//!    `ClipboardCmd`): keeps the device linked for the clipboard worker's peer reads and writes.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::os::fd::{AsFd, OwnedFd};
+use std::collections::{HashMap, HashSet};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
-use wayland_backend::client::Backend;
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use wayland_backend::client::{Backend, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::super::machine::{ReadOutcome, WindowToken};
 use super::super::watch::{WakePool, destroy_globals, wayland_ids};
 use super::{CONTROLLERS, Controller, QueueState};
 use crate::ClipboardOffer;
 use crate::clipboard::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
+use crate::platform::wayland::{drain_queue, foreign_connection_is_dead, forget_foreign_connection};
 use crate::platform::wayland::pipe::unix::{CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded};
 use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
 use crate::platform::wayland::pipe_write::unix::{WriteCancel, write_fd_bounded};
-use crate::platform::wayland::serial;
+use crate::platform::wayland::serial::{self, CapturedSerial};
 use crate::runtime::Waker;
 
 thread_local! {
-    /// Whether each display offers data-control, where the clipboard has its own connection.
+    /// Whether each display offers data-control, where the clipboard worker reads on its own connection.
     static DATA_CONTROL: RefCell<HashMap<usize, bool>> = RefCell::new(HashMap::new());
+    /// Displays where `wl_data_device_manager` binding failed, avoiding repeated roundtrips.
+    static UNAVAILABLE_CLIPBOARD: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+pub(super) fn clear_probe_caches() {
+    DATA_CONTROL.try_with(|m| m.borrow_mut().clear()).ok();
+    UNAVAILABLE_CLIPBOARD.try_with(|m| m.borrow_mut().clear()).ok();
 }
 
 /// The clipboard worker's way to the data device a window holds for the clipboard: the display,
@@ -125,14 +138,184 @@ fn has_data_control(display_ptr: usize) -> Option<bool> {
     // registry are gone before the function returns.
     let backend = unsafe { Backend::from_foreign_display((display_ptr as *mut std::ffi::c_void).cast()) };
     let conn = Connection::from_backend(backend);
-    let (globals, queue) = registry_queue_init::<Globals>(&conn).ok()?;
+    let Ok((globals, queue)) = registry_queue_init::<Globals>(&conn) else {
+        if foreign_connection_is_dead(&conn) {
+            forget_foreign_connection(&conn);
+        }
+        return None;
+    };
     let found = globals.contents().with_list(|list| {
         list.iter().any(|g| g.interface == "ext_data_control_manager_v1" || g.interface == "zwlr_data_control_manager_v1")
     });
+    if foreign_connection_is_dead(&conn) {
+        std::mem::forget(globals);
+        forget_foreign_connection(&conn);
+        return None;
+    }
     destroy_globals(&conn, globals);
     queue.flush().ok();
     DATA_CONTROL.with(|known| known.borrow_mut().insert(display_ptr, found));
     Some(found)
+}
+
+/// Lazily binds the display's shared `wl_data_device` and unwatched `serial::wire` listener for
+/// focused clipboard writes on `window`'s `wl_display` (without spawning `WaylandWatch`).
+pub(crate) fn ensure_clipboard_for_window(window: &winit::window::Window) {
+    if let Ok(handle) = window.display_handle() {
+        ensure_clipboard_for_display(handle.as_raw());
+    }
+}
+
+/// Lazily binds the display's shared `wl_data_device` and unwatched `serial::wire` listener for
+/// focused clipboard writes on `event_loop`'s `wl_display` (covering layer-shell-only apps with
+/// no regular window, without spawning `WaylandWatch`).
+pub(crate) fn ensure_clipboard_for_event_loop(event_loop: &winit::event_loop::ActiveEventLoop) {
+    if let Ok(handle) = event_loop.display_handle() {
+        ensure_clipboard_for_display(handle.as_raw());
+    }
+}
+
+/// Lazily binds the display's shared `wl_data_device` and unwatched `serial::wire` listener for
+/// a raw Wayland display handle. Idempotent with zero syscalls after the first call per display.
+pub(crate) fn ensure_clipboard_for_display(display: RawDisplayHandle) {
+    let RawDisplayHandle::Wayland(display) = display else { return };
+    let display_ptr = display.display.as_ptr() as usize;
+    if UNAVAILABLE_CLIPBOARD.with(|set| set.borrow().contains(&display_ptr)) {
+        return;
+    }
+    CONTROLLERS.with(|map| {
+        use std::collections::hash_map::Entry;
+        let mut map = map.borrow_mut();
+        match map.entry(display_ptr) {
+            Entry::Occupied(mut entry) => {
+                let controller = entry.get_mut();
+                controller.display_clipboard = true;
+                if controller.clipboard_serial.is_none() && !controller.is_dead() {
+                    controller.clipboard_serial = serial::wire::attach(display_ptr);
+                }
+            }
+            Entry::Vacant(entry) => {
+                let Some(mut controller) = Controller::new(display_ptr as *mut std::ffi::c_void) else {
+                    UNAVAILABLE_CLIPBOARD.with(|set| { set.borrow_mut().insert(display_ptr); });
+                    return;
+                };
+                controller.display_clipboard = true;
+                controller.clipboard_serial = serial::wire::attach(display_ptr);
+                entry.insert(controller);
+            }
+        }
+    });
+}
+
+/// Attempts to own the Wayland clipboard selection on winit's shared display connection using the
+/// latest live seat input serial (keyboard, pointer, or touch). Returns `true` on success without
+/// spawning the clipboard worker, or `false` (leaving `offer`'s `on_lost` notice armed) so the
+/// caller falls back to the clipboard worker when off Wayland, unfocused, or on a dead display.
+pub(crate) fn try_write_focused(offer: &ClipboardOffer, secret: bool) -> bool {
+    CONTROLLERS.try_with(|map| {
+        let Ok(mut map) = map.try_borrow_mut() else { return false };
+        for controller in map.values_mut() {
+            if controller.is_dead() {
+                controller.mark_dead_and_abandon_clipboard(true);
+                continue;
+            }
+            if !drain_queue(&mut controller.queue, &mut controller.state)
+                || foreign_connection_is_dead(&controller.conn)
+            {
+                controller.mark_dead_and_abandon_clipboard(true);
+                continue;
+            }
+            let Some(input) = serial::wire::latest_input(controller.display_ptr) else {
+                continue;
+            };
+            if controller.state.manager.is_none() || !controller.state.seats.contains_key(&input.seat) {
+                continue;
+            }
+            if controller.write_clipboard_focused(offer.clone(), secret, input) {
+                return true;
+            }
+        }
+        false
+    }).unwrap_or(false)
+}
+
+/// Non-blocking dispatch of all shared Wayland data-device controllers on the UI thread, called at
+/// the end of each Wayland event-loop turn from `window::wayland_wake::dispatch_pending_queues`.
+/// Serves `wl_data_source.send` and `cancelled` even after the originating overlay/window closes.
+pub(crate) fn dispatch_pending_clipboard() {
+    CONTROLLERS.try_with(|map| {
+        if let Ok(mut map) = map.try_borrow_mut() {
+            for controller in map.values_mut() {
+                let _ = controller.pump();
+            }
+        }
+    }).ok();
+}
+
+/// True strictly while a live controller on this thread owns a clipboard `wl_data_source` without
+/// a `WaylandWatch` reader thread, so `window::wayland_wake` arms `wake_on_wayland_read`.
+pub(crate) fn needs_clipboard_wake() -> bool {
+    CONTROLLERS.try_with(|map| {
+        map.borrow().values().any(Controller::needs_clipboard_wake)
+    }).unwrap_or(false)
+}
+
+/// Syscall-free check for already-read events queued on a controller needing clipboard wake.
+pub(crate) fn has_pending_clipboard_events() -> bool {
+    CONTROLLERS.try_with(|map| {
+        map.borrow().values().any(Controller::has_pending_clipboard_events)
+    }).unwrap_or(false)
+}
+
+/// Whether a live controller on this thread currently owns the Wayland clipboard selection.
+pub(crate) fn owns_clipboard() -> bool {
+    CONTROLLERS.try_with(|map| {
+        map.borrow().values().any(|c| !c.is_dead() && c.state.clipboard.is_some())
+    }).unwrap_or(false)
+}
+
+/// Marks the controller for `display_ptr` dead so teardown skips all `libwayland-client` calls
+/// after a fatal display error or once winit closes `wl_display`.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    CONTROLLERS.try_with(|map| {
+        if let Ok(mut map) = map.try_borrow_mut()
+            && let Some(controller) = map.get_mut(&display_ptr)
+        {
+            controller.dead = true;
+        }
+    }).ok();
+}
+
+#[cfg(test)]
+pub(crate) fn has_watch(display_ptr: usize) -> bool {
+    CONTROLLERS.try_with(|map| {
+        map.borrow().get(&display_ptr).is_some_and(|c| c.watch.is_some())
+    }).unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn has_controller(display_ptr: usize) -> bool {
+    CONTROLLERS.try_with(|map| map.borrow().contains_key(&display_ptr)).unwrap_or(false)
+}
+
+/// Performs a single non-blocking socket read into libwayland's event queues when no
+/// `WaylandWatch` thread is active, used for synchronous UI-thread clipboard calls (`direct_wait`)
+/// and GNOME worker read commands woken by a user event rather than a Wayland fd read.
+#[allow(unsafe_code)]
+fn read_socket_nonblocking(queue: &EventQueue<QueueState>) {
+    let Some(guard) = queue.prepare_read() else { return };
+    let mut pfd = libc::pollfd {
+        fd: guard.connection_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd.fd` is the live Wayland display socket borrowed by `guard`.
+    let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if ret > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        guard.read().ok();
+    } else {
+        drop(guard);
+    }
 }
 
 /// The data-control lookup's registry queue.
@@ -142,13 +325,15 @@ impl Dispatch<WlRegistry, GlobalListContents> for Globals {
     fn event(_: &mut Self, _: &WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
-/// Runs the clipboard commands of the UI thread's data devices, for a synchronous clipboard call
-/// waiting on the clipboard worker (`clipboard_read_format` and kin) made on the UI thread, which
-/// would otherwise wait out its timeout. Off the UI thread there are none.
+/// Runs clipboard commands and answers `wl_data_source.send` on the UI thread's data devices while
+/// a synchronous clipboard call (`clipboard_read_format` and kin) waits on the clipboard worker.
 pub(crate) fn pump_clipboard() {
     CONTROLLERS.try_with(|map| {
         if let Ok(mut map) = map.try_borrow_mut() {
-            for controller in map.values_mut().filter(|c| c.clipboard_rx.is_some()) {
+            for controller in map.values_mut().filter(|c| c.clipboard_rx.is_some() || c.state.clipboard.is_some()) {
+                if !controller.is_dead() && controller.watch.is_none() {
+                    read_socket_nonblocking(&controller.queue);
+                }
                 let _ = controller.pump();
             }
         }
@@ -352,15 +537,118 @@ impl Controller {
         token
     }
 
+    pub(super) fn is_dead(&self) -> bool {
+        self.dead || foreign_connection_is_dead(&self.conn)
+    }
+
+    pub(super) fn needs_clipboard_wake(&self) -> bool {
+        !self.is_dead() && self.state.clipboard.is_some() && self.watch.is_none()
+    }
+
+    pub(super) fn has_pending_clipboard_events(&self) -> bool {
+        self.needs_clipboard_wake() && self.queue.prepare_read().is_none()
+    }
+
+    /// Flushes queued requests if `needs_flush` is set; returns `false` on fatal display errors.
+    pub(super) fn flush_queue(&mut self) -> bool {
+        if !self.state.needs_flush {
+            return true;
+        }
+        self.state.needs_flush = false;
+        match self.queue.flush() {
+            Ok(()) => true,
+            Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                self.state.needs_flush = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Marks this controller dead and drops any owned clipboard state without touching
+    /// `libwayland-client` (`wl_data_source.destroy`).
+    pub(super) fn mark_dead_and_abandon_clipboard(&mut self, fire_lost: bool) {
+        self.dead = true;
+        self.watch = None;
+        self.state.needs_flush = false;
+        if let Some(owned) = self.state.clipboard.take() {
+            std::mem::forget(owned.source);
+            if fire_lost {
+                owned.offer.fire_lost();
+            }
+        }
+        if let Some(rx) = &self.clipboard_rx {
+            for cmd in rx.try_iter() {
+                if let ClipboardCmd::Write { offer, reply, .. } = cmd {
+                    offer.fire_lost();
+                    reply.send(Err("Wayland display connection lost".into())).ok();
+                }
+            }
+        }
+    }
+
+    /// Forgets every remaining foreign-display proxy and retains the dead backend handle so
+    /// `Drop` never invokes `libwayland-client` teardown against a freed `wl_display`.
+    pub(super) fn abandon_dead_proxies(&mut self) {
+        for (_, seat_dev) in self.state.seats.drain() {
+            std::mem::forget(seat_dev.device);
+            std::mem::forget(seat_dev.seat);
+        }
+        for (_, offer) in self.state.offers.drain() {
+            std::mem::forget(offer);
+        }
+        self.state.offer_seat.clear();
+        self.state.selection.clear();
+        self.state.mimes.clear();
+        std::mem::forget(self.state.manager.take());
+        std::mem::forget(self.globals.take());
+        serial::wire::mark_display_dead(self.display_ptr);
+        forget_foreign_connection(&self.conn);
+    }
+
+    /// Drains up to 64 pending worker `ClipboardCmd`s, doing a non-blocking socket read first for
+    /// peer reads/format queries when no `WaylandWatch` thread is active. Returns `true` on error.
+    pub(super) fn pump_clipboard_cmds(&mut self) -> bool {
+        let cmds: Vec<ClipboardCmd> = self
+            .clipboard_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().take(64).collect())
+            .unwrap_or_default();
+        if cmds.is_empty() {
+            return false;
+        }
+        let needs_read = self.watch.is_none()
+            && cmds.iter().any(|c| matches!(c, ClipboardCmd::Formats { .. } | ClipboardCmd::Read { .. }));
+        if needs_read {
+            read_socket_nonblocking(&self.queue);
+            if !drain_queue(&mut self.queue, &mut self.state) || foreign_connection_is_dead(&self.conn) {
+                for cmd in cmds {
+                    if let ClipboardCmd::Write { offer, reply, .. } = cmd {
+                        offer.fire_lost();
+                        reply.send(Err("Wayland display connection lost".into())).ok();
+                    }
+                }
+                return true;
+            }
+        }
+        for cmd in cmds {
+            self.run_clipboard(cmd);
+        }
+        false
+    }
+
     fn release_clipboard(&mut self, token: WindowToken) {
         self.state.wakers.remove(token);
         self.clipboard_holds.retain(|t| *t != token);
         if self.clipboard_holds.is_empty() {
             self.unlink_clipboard();
-            self.state.drop_clipboard(true);
-            if self.state.needs_flush {
-                self.state.needs_flush = false;
-                self.queue.flush().ok();
+            if self.is_dead() {
+                self.mark_dead_and_abandon_clipboard(true);
+                return;
+            }
+            if !self.display_clipboard {
+                self.state.drop_clipboard(true);
+                let _ = self.flush_queue();
             }
         }
     }
@@ -373,16 +661,9 @@ impl Controller {
         }
     }
 
-    /// Owns the selection on the seat of the latest input, whose serial the compositor asks for.
-    fn write_clipboard(&mut self, offer: ClipboardOffer, secret: bool) -> Result<(), String> {
-        let input = serial::wire::latest_input(self.display_ptr);
-        let (Some(manager), Some(input)) = (&self.state.manager, input) else {
-            offer.fire_lost();
-            return Err("no Wayland input to own the clipboard with yet".into());
-        };
-        let Some(seat_dev) = self.state.seats.get(&input.seat) else {
-            offer.fire_lost();
-            return Err("no Wayland data device for the input's seat".into());
+    fn install_clipboard_source(&mut self, offer: ClipboardOffer, secret: bool, input: CapturedSerial) -> bool {
+        let (Some(manager), Some(seat_dev)) = (&self.state.manager, self.state.seats.get(&input.seat)) else {
+            return false;
         };
         let source = manager.create_data_source(&self.queue.handle(), ClipboardSource);
         if let Some(old) = self.state.clipboard.take() {
@@ -399,6 +680,36 @@ impl Controller {
         seat_dev.device.set_selection(Some(&source), input.serial);
         self.state.clipboard = Some(OwnedClipboard { offer, secret, source, newest: true });
         self.state.needs_flush = true;
+        true
+    }
+
+    fn write_clipboard_focused(&mut self, offer: ClipboardOffer, secret: bool, input: CapturedSerial) -> bool {
+        if !self.install_clipboard_source(offer, secret, input) {
+            return false;
+        }
+        if !self.flush_queue() || foreign_connection_is_dead(&self.conn) {
+            // Keep `offer`'s `on_lost` notice armed so the caller's worker fallback owns it.
+            self.mark_dead_and_abandon_clipboard(false);
+            return false;
+        }
+        true
+    }
+
+    /// Owns the selection on the seat of the latest input, whose serial the compositor asks for.
+    fn write_clipboard(&mut self, offer: ClipboardOffer, secret: bool) -> Result<(), String> {
+        let input = serial::wire::latest_input(self.display_ptr);
+        let Some(input) = input.filter(|_| self.state.manager.is_some()) else {
+            offer.fire_lost();
+            return Err("no Wayland input to own the clipboard with yet".into());
+        };
+        if !self.state.seats.contains_key(&input.seat) {
+            offer.fire_lost();
+            return Err("no Wayland data device for the input's seat".into());
+        }
+        if !self.install_clipboard_source(offer.clone(), secret, input) {
+            offer.fire_lost();
+            return Err("no Wayland data device for the input's seat".into());
+        }
         Ok(())
     }
 

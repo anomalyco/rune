@@ -16,9 +16,14 @@ mod wire;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) use wire::{
-    ClipboardCmd, ClipboardHold, DropTarget, begin_drag, finish_drop, has_active_drag, has_clipboard,
-    hold_clipboard, install, pump_clipboard, send_clipboard, set_feedback, shutdown, take,
+    ClipboardCmd, ClipboardHold, DropTarget, begin_drag, dispatch_pending_clipboard,
+    ensure_clipboard_for_event_loop, ensure_clipboard_for_window, finish_drop, has_active_drag,
+    has_clipboard, has_pending_clipboard_events, hold_clipboard, install, mark_display_dead,
+    needs_clipboard_wake, owns_clipboard, pump_clipboard, send_clipboard, set_feedback, shutdown,
+    take, try_write_focused,
 };
+#[cfg(all(test, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use wire::{ensure_clipboard_for_display, has_controller, has_watch};
 
 #[cfg(test)]
 #[path = "drop/tests.rs"]

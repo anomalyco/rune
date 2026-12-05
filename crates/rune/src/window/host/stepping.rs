@@ -297,6 +297,7 @@ impl Host {
         if !self.wayland { return; }
         if let Some(w) = &self.win {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
+            crate::platform::wayland::drop::ensure_clipboard_for_window(&w.window);
         }
     }
 

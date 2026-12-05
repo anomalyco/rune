@@ -112,6 +112,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
 ///
 /// - User-registered foreign display queues (`display_queue`)
 /// - Primary-selection controller queue (`primary_selection`), notifying hosts when ownership is lost
+/// - Shared data-device clipboard queue (`drop`), answering `wl_data_source.send` and `cancelled`
 /// - Unwatched seat serial listener queue (`serial`), so pointer motion and `wl_keyboard.keymap`
 ///   fds never pile up in libwayland for layer-shell-only apps that rarely read a serial
 pub(crate) fn dispatch_pending_queues(hosts: &mut [Option<Box<dyn AnyHost>>]) {
@@ -127,6 +128,10 @@ pub(crate) fn dispatch_pending_queues(hosts: &mut [Option<Box<dyn AnyHost>>]) {
             {
                 false
             }
+        },
+        || {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            crate::platform::wayland::drop::dispatch_pending_clipboard();
         },
         || {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -153,6 +158,7 @@ fn dispatch_pending_queues_with(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     dispatch_display_queue: impl FnOnce(),
     dispatch_primary_selection: impl FnOnce() -> bool,
+    dispatch_clipboard: impl FnOnce(),
     drain_serial: impl FnOnce(),
 ) {
     dispatch_display_queue();
@@ -164,6 +170,7 @@ fn dispatch_pending_queues_with(
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let _ = hosts;
     }
+    dispatch_clipboard();
     drain_serial();
 }
 

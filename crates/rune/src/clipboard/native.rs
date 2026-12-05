@@ -18,10 +18,22 @@ impl Client {
             slot.send_if_running(Request::Clear(None));
         }
         if let Some(mut copy) = rt.copy_request.take() {
-            if let Some(id) = copy.copy_image_id() {
-                copy.attach_copy_reply(CopyReply { id, sender: self.sender.clone(), wake: self.wake.clone() });
+            if try_write_wayland_focused(&copy) {
+                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+                if let Some(slot) = WORKER.get() {
+                    slot.note_external_write();
+                }
+                if let Some(id) = copy.copy_image_id()
+                    && self.sender.send(Reply::CopyImage { id, result: Ok(()) }).is_ok()
+                {
+                    (self.wake)();
+                }
+            } else {
+                if let Some(id) = copy.copy_image_id() {
+                    copy.attach_copy_reply(CopyReply { id, sender: self.sender.clone(), wake: self.wake.clone() });
+                }
+                global_slot().send_write(copy, Some(Notify { changed: self.changed.clone(), wake: self.wake.clone() }), revision());
             }
-            global_slot().send_write(copy, Some(Notify { changed: self.changed.clone(), wake: self.wake.clone() }), revision());
         }
         if let Some(target) = rt.edit.paste_request.take() { self.read_for(Purpose::paste(rt, target)); }
         for id in std::mem::take(&mut rt.edit.read_requests) { self.read_for(Purpose::Read(id)); }
@@ -58,12 +70,33 @@ impl Client {
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The clipboard worker's answer to a synchronous call. Where a window's data device carries the
-/// clipboard (`clipboard::wayland`), the UI thread answers the worker, so a call made on it runs
-/// the device while it waits instead of waiting out the timeout.
+/// Attempts to write `copy` directly through winit's Wayland `wl_data_device` when focused,
+/// avoiding spawning the clipboard worker or opening a second data-control connection.
+fn try_write_wayland_focused(copy: &ClipboardWrite) -> bool {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    {
+        if copy.is_secret() || copy.has_pending_image() || copy.has_own_pills() {
+            return false;
+        }
+        let offer = match copy.clipboard_offer() {
+            Some(offer) => offer.clone(),
+            None => ClipboardOffer::from_content(copy.content()),
+        };
+        crate::platform::wayland::drop::try_write_focused(&offer, false)
+    }
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+    {
+        let _ = copy;
+        false
+    }
+}
+
+/// The clipboard worker's answer to a synchronous call. Where the display's data device carries
+/// or owns the clipboard (`clipboard::wayland`), the UI thread answers the worker, so a call made
+/// on it pumps the device while it waits instead of waiting out the timeout.
 fn direct_wait<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    if crate::platform::wayland::drop::has_clipboard() {
+    if crate::platform::wayland::drop::has_clipboard() || crate::platform::wayland::drop::owns_clipboard() {
         let until = crate::time::now() + DIRECT_TIMEOUT;
         loop {
             match rx.recv_timeout(Duration::from_millis(5)) {
@@ -76,12 +109,20 @@ fn direct_wait<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
 }
 
 /// Writes every MIME format in `offer` to the OS clipboard in one atomic copy through the shared
-/// clipboard worker. Prefer [`Tx::copy_formats`](crate::Tx::copy_formats) inside UI handlers so
-/// the event thread never waits on OS clipboard I/O.
+/// clipboard worker (or directly on winit's `wl_data_device` when called on the Wayland UI thread
+/// with a live input serial). Prefer [`Tx::copy_formats`](crate::Tx::copy_formats) inside UI
+/// handlers so the event thread never waits on OS clipboard I/O.
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
     if offer.is_empty() {
         offer.fire_lost();
         return Err(CopyError::Failed("clipboard offer is empty".into()));
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    if crate::platform::wayland::drop::try_write_focused(&offer, false) {
+        if let Some(slot) = WORKER.get() {
+            slot.note_external_write();
+        }
+        return Ok(());
     }
     let (reply, rx) = mpsc::channel();
     if !global_slot().send_write_direct(offer.clone(), reply) {
@@ -167,7 +208,7 @@ pub(super) use super::worker::Worker;
 pub(super) use super::worker::WorkerSlot;
 
 static WORKER: OnceLock<WorkerSlot> = OnceLock::new();
-#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(test, any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
 pub(super) fn worker_started() -> bool { WORKER.get().is_some_and(WorkerSlot::is_running) }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]

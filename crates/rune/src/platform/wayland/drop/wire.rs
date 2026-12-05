@@ -2,11 +2,9 @@
 //! source on winit's display connection.
 //!
 //! One shared controller per `wl_display` binds a single `wl_data_device` per `wl_seat` across all
-//! windows (KWin only delivers drags to a client's first data device per seat), watches its
-//! private event queue with zero idle polling via `watch::WaylandWatch`, reads `text/uri-list`
-//! pipes and writes outgoing `wl_data_source.send` pipes on bounded cancellable worker threads,
-//! and destroys every proxy before winit closes `wl_display`. On compositors without data-control
-//! (GNOME), the same device carries the clipboard (`hold_clipboard`, `ClipboardCmd`).
+//! windows (KWin only delivers drags to a client's first data device per seat), spawns `WaylandWatch`
+//! only while drop targets are registered, and drives owned clipboard `wl_data_source`s through
+//! `window::wayland_wake` with zero background threads. Destroys every live proxy before exit.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -49,7 +47,14 @@ use crate::window::FileStep;
 
 mod clipboard;
 use clipboard::{ClipboardWorker, OwnedClipboard};
-pub(crate) use clipboard::{ClipboardCmd, ClipboardHold, has_clipboard, hold_clipboard, pump_clipboard, send_clipboard};
+pub(crate) use clipboard::{
+    ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_event_loop,
+    ensure_clipboard_for_window, has_clipboard, has_pending_clipboard_events, hold_clipboard,
+    mark_display_dead, needs_clipboard_wake, owns_clipboard, pump_clipboard, send_clipboard,
+    try_write_focused,
+};
+#[cfg(test)]
+pub(crate) use clipboard::{ensure_clipboard_for_display, has_controller, has_watch};
 
 thread_local! {
     /// One shared Wayland data-device controller per `wl_display` pointer, always touched on the UI thread.
@@ -68,15 +73,11 @@ impl Drop for DropTarget {
     fn drop(&mut self) {
         CONTROLLERS.try_with(|map| {
             let mut map = map.borrow_mut();
-            let remove = if let Some(controller) = map.get_mut(&self.display) {
-                controller.unregister(self.surface, self.token);
-                controller.is_empty()
-            } else {
-                false
-            };
-            if remove {
-                map.remove(&self.display);
-            }
+            let remove = map.get_mut(&self.display).is_some_and(|c| {
+                c.unregister(self.surface, self.token);
+                c.is_empty()
+            });
+            if remove { map.remove(&self.display); }
         }).ok();
     }
 }
@@ -161,7 +162,7 @@ pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&cra
     let accepted = !fb.accepted_operations().is_empty();
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
-        let Some(c) = map.get_mut(&display_ptr) else { return };
+        let Some(c) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return };
         let Some(token) = c.state.windows.token(surface_id) else { return };
         for seat in c.state.seats.keys().copied().collect::<Vec<_>>() {
             c.state.step_seat(seat, Event::SetFeedback { surface: surface_id, token, accepted, actions, preferred });
@@ -175,7 +176,7 @@ pub(crate) fn finish_drop(window: &winit::window::Window, action: Option<crate::
     let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
-        let Some(c) = map.get_mut(&display_ptr) else { return };
+        let Some(c) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return };
         let Some(token) = c.state.windows.token(surface_id) else { return };
         for seat in c.state.seats.keys().copied().collect::<Vec<_>>() {
             c.state.step_seat(seat, Event::FinishAsk { surface: surface_id, token, action });
@@ -203,17 +204,12 @@ pub(crate) fn take(window: &winit::window::Window) -> (Vec<FileStep>, bool) {
 
 /// Tears down any remaining Wayland data-device controllers and serial listeners before exit.
 pub(crate) fn shutdown() {
-    CONTROLLERS.try_with(|map| {
-        map.borrow_mut().clear();
-    }).ok();
+    CONTROLLERS.try_with(|map| { map.borrow_mut().clear(); }).ok();
+    clipboard::clear_probe_caches();
     serial::wire::shutdown();
 }
 
-struct WorkerReply {
-    seat: u32,
-    attempt: Attempt,
-    outcome: ReadOutcome,
-}
+struct WorkerReply { seat: u32, attempt: Attempt, outcome: ReadOutcome }
 
 struct SeatDevice {
     seat: WlSeat,
@@ -614,24 +610,38 @@ struct Controller {
     /// The last hold's token, above `WindowMap`'s, which count up from 1.
     clipboard_token: WindowToken,
     clipboard_rx: Option<mpsc::Receiver<ClipboardCmd>>,
+    /// Display-lifetime binding for focused clipboard writes (survives window/overlay close).
+    display_clipboard: bool,
+    clipboard_serial: Option<serial::wire::SerialGuard>,
+    dead: bool,
 }
 
 impl Controller {
     #[allow(unsafe_code)]
     fn new(display_ptr: *mut std::ffi::c_void) -> Option<Self> {
         // SAFETY: winit owns `wl_display` for the life of the event loop, and this controller is
-        // removed and dropped when the last window's `DropTarget` drops before `wl_display` closes.
+        // removed and dropped before `wl_display` closes (or marked dead on display teardown).
         let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
         let conn = Connection::from_backend(backend);
-        let (globals, mut queue) = registry_queue_init::<QueueState>(&conn).ok()?;
+        let Ok((globals, mut queue)) = registry_queue_init::<QueueState>(&conn) else {
+            if crate::platform::wayland::foreign_connection_is_dead(&conn) {
+                crate::platform::wayland::forget_foreign_connection(&conn);
+            }
+            return None;
+        };
         let qh = queue.handle();
         let (reply_tx, reply_rx) = mpsc::channel();
         let wakers = WakePool::default();
-        let mut state = QueueState::new(reply_tx, wakers.clone());
+        let mut state = QueueState::new(reply_tx, wakers);
         let Ok(manager) = globals.bind::<WlDataDeviceManager, _, _>(&qh, 1..=3, ()) else {
-            destroy_globals(&conn, globals);
-            state.tearing_down = true;
-            let _ = drain_queue(&mut queue, &mut state);
+            if crate::platform::wayland::foreign_connection_is_dead(&conn) {
+                std::mem::forget(globals);
+                crate::platform::wayland::forget_foreign_connection(&conn);
+            } else {
+                destroy_globals(&conn, globals);
+                state.tearing_down = true;
+                let _ = drain_queue(&mut queue, &mut state);
+            }
             return None;
         };
         state.manager = Some(manager);
@@ -640,45 +650,36 @@ impl Controller {
         }
         state.needs_flush = false;
         queue.flush().ok();
-        let watch = WaylandWatch::spawn(conn.clone(), wakers);
         Some(Self {
-            display_ptr: display_ptr as usize,
-            conn,
-            globals: Some(globals),
-            queue,
-            state,
-            reply_rx,
-            watch,
-            clipboard_holds: Vec::new(),
-            clipboard_token: 1 << 63,
-            clipboard_rx: None,
+            display_ptr: display_ptr as usize, conn, globals: Some(globals), queue, state,
+            reply_rx, watch: None, clipboard_holds: Vec::new(), clipboard_token: 1 << 63,
+            clipboard_rx: None, display_clipboard: false, clipboard_serial: None, dead: false,
         })
     }
 
     fn register(&mut self, surface: SurfaceId, wake: Waker) -> WindowToken {
         let token = self.state.windows.register(surface);
         self.state.wakers.add(token, wake);
+        if self.watch.is_none() && !self.is_dead() {
+            self.watch = WaylandWatch::spawn(self.conn.clone(), self.state.wakers.clone());
+        }
         token
     }
 
     fn unregister(&mut self, surface: SurfaceId, token: WindowToken) {
         self.state.wakers.remove(token);
-        if !self.state.windows.unregister(surface, token) {
-            return;
-        }
+        if !self.state.windows.unregister(surface, token) { return; }
         self.state.drag_source.on_window_closed(surface, &self.state.wakers, &mut self.state.needs_flush);
-        let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();
-        for seat_name in seat_names {
+        for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
             self.state.step_seat(seat_name, Event::UnregisterWindow { surface, token });
         }
-        if self.state.needs_flush {
-            self.state.needs_flush = false;
-            self.queue.flush().ok();
-        }
+        if self.state.windows.is_empty() && !self.state.drag_source.is_active() { self.watch = None; }
+        if !self.is_dead() && self.state.needs_flush { self.state.needs_flush = false; self.queue.flush().ok(); }
     }
 
     fn is_empty(&self) -> bool {
         self.state.windows.is_empty() && self.clipboard_holds.is_empty()
+            && !self.display_clipboard && self.state.clipboard.is_none()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -728,34 +729,23 @@ impl Controller {
 
     /// Pumps Wayland events and worker replies; returns `true` if the display connection failed.
     fn pump(&mut self) -> bool {
+        if self.is_dead() {
+            self.mark_dead_and_abandon_clipboard(true);
+            return true;
+        }
         let dispatch_err = self.queue.dispatch_pending(&mut self.state).is_err();
         self.state.drag_source.pump_writers(&self.state.wakers, &mut self.state.needs_flush);
         for _ in 0..64 {
-            let Ok(reply) = self.reply_rx.try_recv() else {
-                break;
-            };
-            if let Some(reader) = self.state.readers.remove(&reply.attempt) {
-                reader.join();
-            }
-            self.state.step_seat(reply.seat, Event::ReadComplete {
-                attempt: reply.attempt,
-                outcome: reply.outcome,
-            });
+            let Ok(reply) = self.reply_rx.try_recv() else { break };
+            if let Some(reader) = self.state.readers.remove(&reply.attempt) { reader.join(); }
+            self.state.step_seat(reply.seat, Event::ReadComplete { attempt: reply.attempt, outcome: reply.outcome });
         }
         self.state.reap_clipboard_workers();
-        let cmds: Vec<ClipboardCmd> = self.clipboard_rx.as_ref().map(|rx| rx.try_iter().take(64).collect()).unwrap_or_default();
-        for cmd in cmds {
-            self.run_clipboard(cmd);
-        }
-        let flush_err = if self.state.needs_flush {
-            self.state.needs_flush = false;
-            self.queue.flush().is_err()
-        } else {
-            false
-        };
-        let lost = dispatch_err || flush_err || self.conn.backend().last_error().is_some();
+        let cmds_err = self.pump_clipboard_cmds();
+        let flush_err = !self.flush_queue();
+        let lost = dispatch_err || cmds_err || flush_err || crate::platform::wayland::foreign_connection_is_dead(&self.conn);
         if lost {
-            self.watch = None;
+            self.mark_dead_and_abandon_clipboard(true);
             self.state.drag_source.on_display_lost(&self.state.wakers, &mut self.state.needs_flush);
         } else if let Some(watch) = &self.watch {
             watch.turned();
@@ -763,9 +753,7 @@ impl Controller {
         lost
     }
 
-    fn take(&mut self, surface: SurfaceId) -> Vec<FileStep> {
-        self.state.windows.take(surface)
-    }
+    fn take(&mut self, surface: SurfaceId) -> Vec<FileStep> { self.state.windows.take(surface) }
 }
 
 impl Drop for Controller {
@@ -773,15 +761,23 @@ impl Drop for Controller {
         // Stop and join the reader thread before draining or destroying proxies.
         self.watch = None;
         self.state.tearing_down = true;
-        let dead = crate::platform::wayland::foreign_connection_is_dead(&self.conn);
+        let dead = self.is_dead();
         self.unlink_clipboard();
-        if dead { std::mem::forget(self.state.clipboard.take()); } else { self.state.drop_clipboard(false); }
+        if dead {
+            if let Some(owned) = self.state.clipboard.take() { std::mem::forget(owned.source); }
+        } else {
+            self.state.drop_clipboard(false);
+        }
         let workers = std::mem::take(&mut self.state.clipboard_workers);
         workers.iter().for_each(ClipboardWorker::cancel);
         workers.into_iter().for_each(ClipboardWorker::cancel_and_join);
-        self.state.drag_source.on_shutdown(&self.conn, &self.state.wakers, &mut self.state.needs_flush);
+        if dead {
+            self.state.drag_source.abandon_dead_display();
+        } else {
+            self.state.drag_source.on_shutdown(&self.conn, &self.state.wakers, &mut self.state.needs_flush);
+        }
         ActiveReader::cancel_and_join_all(self.state.readers.drain().map(|(_, r)| r));
-        if dead { crate::platform::wayland::forget_foreign_connection(&self.conn); return; }
+        if dead { self.abandon_dead_proxies(); return; }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
             self.state.remove_seat(seat_name, &self.conn);
