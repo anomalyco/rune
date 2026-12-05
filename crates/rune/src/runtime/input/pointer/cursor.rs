@@ -229,7 +229,8 @@ impl RuntimeCore {
         self.pointer.pos()
     }
 
-    /// Native overlay regions from the most recent frame, in logical window points (x0,y0,x1,y1).
+    /// Native overlay regions from the most recent frame, in logical view points (`[x0, y0, x1, y1]`).
+    /// Map through [`Self::to_window`] before forwarding to a native surface or OS input shape.
     #[inline]
     pub fn hit_regions(&self) -> &[[f32; 4]] { self.hit.overlay_hits() }
 

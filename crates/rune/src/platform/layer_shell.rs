@@ -49,6 +49,8 @@ pub(crate) use activation::PendingActivationToken;
 pub(crate) use dead::classify_turn_error;
 pub(crate) use dead::display_error;
 pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
+#[cfg(test)]
+pub(crate) use surface::wayland_input_rect;
 pub(crate) use sync::{HideSync, SyncPoll};
 #[cfg_attr(wayland_only, allow(unused_imports))]
 pub(crate) use watch::Watch;

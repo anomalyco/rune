@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn wayland_input_rect(r: &[f32; 4]) -> Option<[i32; 4]> {
+pub(crate) fn wayland_input_rect(r: &[f32; 4]) -> Option<[i32; 4]> {
     if r.iter().any(|v| v.is_nan()) { return None; }
     let x0 = (r[0].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
     let y0 = (r[1].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
