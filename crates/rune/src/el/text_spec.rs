@@ -137,6 +137,9 @@ pub(crate) struct TrailingLastLine {
 pub(crate) struct TextCold {
     /// Plain live run. Layout is measured from the authored placeholder before latching it.
     pub(crate) live: Option<crate::LiveText>,
+    /// Caller site of `El::live_text`, used by debug warnings when an incompatible binding is dropped.
+    #[cfg(debug_assertions)]
+    pub(crate) live_source: Option<&'static std::panic::Location<'static>>,
     /// App-positioned glyph-less text layer (`rune::positioned_text`), shared via `Arc`.
     pub(crate) positioned: Option<crate::text::PositionedText>,
     pub(crate) links: Vec<Link>,
@@ -221,6 +224,8 @@ pub(crate) struct TextCold {
 impl Empty for TextCold {
     const EMPTY: &'static Self = &TextCold {
         live: None,
+        #[cfg(debug_assertions)]
+        live_source: None,
         positioned: None,
         links: Vec::new(),
         on_link: None,

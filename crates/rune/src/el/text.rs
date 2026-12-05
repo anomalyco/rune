@@ -95,7 +95,8 @@ impl El {
     /// offset stays at its authored byte clamped down to the nearest UTF-8 char boundary). Where
     /// plain string replacement cannot apply (a text editor, non-text element, [`El::spans`],
     /// [`El::reveal`], [`El::secure`], links, pills, or byte-indexed text decorations), the
-    /// binding is ignored and the element keeps its authored text without panicking.
+    /// binding is ignored and the element keeps its authored text without panicking (emitting a
+    /// once-per-site warning on stderr in debug builds unless `RUNE_PERF_WARN=0`).
     ///
     /// ```no_run
     /// # use rune::{LiveText, text};
@@ -103,11 +104,29 @@ impl El {
     /// let el = text("Placeholder").size(160.0, 40.0).max_lines(2).live_text(&caption);
     /// caption.set("Live caption that wraps and elides inside the box");
     /// ```
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn live_text(mut self, value: &crate::LiveText) -> Self {
         if self.cold.input.is_none()
             && let Some(spec) = &mut self.text
         {
             spec.cold.live = Some(value.clone());
+            #[cfg(debug_assertions)]
+            {
+                spec.cold.live_source = Some(std::panic::Location::caller());
+            }
+            return self;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let reason = if self.cold.input.is_some() {
+                "it is an editable text field"
+            } else {
+                "it is not a text element"
+            };
+            crate::tooling::perf_warn::live_text_ignored(
+                Some(std::panic::Location::caller()),
+                reason,
+            );
         }
         self
     }
