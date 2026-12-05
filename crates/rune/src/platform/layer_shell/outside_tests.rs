@@ -401,7 +401,8 @@ fn spawn_compositor(
                         let buffer_id = u32_at(&payload, 0);
                         out.update(|s| s.events.push(WireEvent::SurfaceAttach { surface_id: sender_id, buffer_id }));
                     }
-                    4 if payload.len() >= 4 => {
+                    // wl_surface.set_input_region is opcode 5 (opcode 4 is set_opaque_region).
+                    5 if payload.len() >= 4 => {
                         let region_id = u32_at(&payload, 0);
                         let rects = region_rects.get(&region_id).cloned().unwrap_or_default();
                         out.update(|s| s.events.push(WireEvent::SurfaceInputRegion { surface_id: sender_id, rects }));
@@ -500,9 +501,12 @@ fn catcher_maps_after_own_configure_updates_holes_alone_and_destroys_in_order() 
     host_read_once(&host);
     let _ = layer.dispatch();
 
+    // Wait for the map commit (2nd catcher commit) so attach, set_destination, and input region
+    // have all been read by the mock compositor thread before inspecting s2 or counting commits.
     let s2 = log.wait_for(|s| {
-        s.events.iter().any(|e| matches!(e, WireEvent::SurfaceAttach { surface_id, buffer_id } if *surface_id == catcher_surface && *buffer_id != 0))
+        s.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: catcher_surface }).count() >= 2
     });
+    assert!(s2.events.iter().any(|e| matches!(e, WireEvent::SurfaceAttach { surface_id, buffer_id } if *surface_id == catcher_surface && *buffer_id != 0)));
     assert!(s2.events.iter().any(|e| matches!(e, WireEvent::CreateSinglePixel { rgba: [0, 0, 0, 0], .. })));
     assert!(s2.events.iter().any(|e| matches!(e, WireEvent::SetDestination { width: 1920, height: 1080, .. })));
 
