@@ -11,8 +11,13 @@ impl TextEdit {
             return;
         }
         self.sync_invariants();
-        let before = self.snapshot();
         let (a, b) = self.range();
+        if let Some(budget) = self.active_budget(EditOrigin::User)
+            && self.fit_with(budget, a, b, "\n").is_empty()
+        {
+            return;
+        }
+        let before = self.snapshot();
         let inserted_marks = self.typing.take_at((self.anchor, self.focus)).unwrap_or_else(|| self.inherited_marks_at(a));
         self.apply_text_and_attr_replace((a, b), "\n", &inserted_marks, Some(block_for_new_line), soft);
         self.record_change_with_shifts(
@@ -141,7 +146,7 @@ impl TextEdit {
                     if !s.is_empty() {
                         let kind = if s.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };
                         if !self.secondary.is_empty() && !self.secure {
-                            self.multi_insert(&s, kind);
+                            self.multi_insert(&s, kind, EditOrigin::User);
                         } else {
                             self.replace(self.range(), &s, kind);
                         }
@@ -162,7 +167,7 @@ impl TextEdit {
                     }
                 } else if !self.secondary.is_empty() {
                     if m.shift || m.alt {
-                        self.multi_insert("\n", EditKind::LineBreak);
+                        self.multi_insert("\n", EditKind::LineBreak, EditOrigin::User);
                     } else {
                         out.submit = true;
                     }
@@ -404,9 +409,14 @@ impl TextEdit {
     /// one undo step.
     fn leave_trailing_block(&mut self) {
         self.sync_invariants();
+        let n = self.text.len();
+        if let Some(budget) = self.active_budget(EditOrigin::User)
+            && self.fit_with(budget, n, n, "\n").is_empty()
+        {
+            return;
+        }
         self.break_history_group();
         let before = self.snapshot();
-        let n = self.text.len();
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((n, n), "\n", &[], Some(Block::Paragraph), false);
         self.record_change_with_shifts(
@@ -522,10 +532,21 @@ impl TextEdit {
         if clean.is_empty() { return; }
         let kind = if clean.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };
         if !self.secondary.is_empty() && !self.secure {
-            self.multi_insert(&clean, kind);
+            self.multi_insert(&clean, kind, EditOrigin::User);
         } else {
             self.replace(self.range(), &clean, kind);
         }
+    }
+
+    /// Inserts `s` as user-originated input (subject to [`BudgetScope::UserInputOnly`]), used
+    /// by host bridges such as browser DOM input mirrors.
+    #[doc(hidden)]
+    pub fn insert_user(&mut self, s: &str) {
+        if !self.secondary.is_empty() && !self.secure {
+            self.multi_insert(s, EditKind::Other, EditOrigin::User);
+            return;
+        }
+        self.replace_with_origin(self.range(), s, EditKind::Other, EditOrigin::User);
     }
 
     pub fn paste(&mut self, s: &str) -> EditOutcome {
@@ -534,7 +555,7 @@ impl TextEdit {
         if !self.secondary.is_empty() && !self.secure {
             self.multi_paste(&s);
         } else {
-            self.insert(&s);
+            self.replace_with_origin(self.range(), &s, EditKind::Other, EditOrigin::User);
         }
         EditOutcome::default()
     }
@@ -556,7 +577,7 @@ impl TextEdit {
 
     fn paste_rich(&mut self, html_str: &str, plain: &str, pills: bool) -> EditOutcome {
         // A field with a limit takes the plain text, cut to fit (`replace`).
-        if self.secure || html_str.trim().is_empty() || self.max_len.is_some() {
+        if self.secure || html_str.trim().is_empty() || self.active_budget(EditOrigin::User).is_some() {
             return self.paste(plain);
         }
         let mut frag = html::parse_html(html_str).rich();
