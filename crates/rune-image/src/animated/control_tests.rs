@@ -710,8 +710,14 @@ fn stream_motion_controlled_step_wakes_only_waiting_source_and_gpu_fallback_wake
     let mut gpu_atlas = ImageAtlas::default();
     gpu_atlas.set_backing(Backing::Gpu);
     let (pg, _) = gpu_atlas.place_at(&view_b, [8.0, 8.0], Some(0.0)).unwrap();
+    // Drain the initial full-slot pending snapshot first so `force_full` reconstructs from the live slot after `trim()`.
+    let mut initial_px = None;
+    gpu_atlas.drain_page_uploads(pg.page, false, |_, _, _, _, bytes| initial_px = Some(bytes[..4].to_vec()));
+    assert_eq!(initial_px.as_deref(), Some(&[0, 0, 255, 255][..]));
     stream.trim();
-    gpu_atlas.drain_page_uploads(pg.page, true, |_, _, _, _, _| {});
+    let mut fallback_px = None;
+    gpu_atlas.drain_page_uploads(pg.page, true, |_, _, _, _, bytes| fallback_px = Some(bytes[..4].to_vec()));
+    assert_eq!(fallback_px.as_deref(), Some(&[255, 0, 0, 255][..]));
     assert_eq!(probe_b.reset(), 1);
     assert_eq!(probe_base.reset(), 1);
     assert_eq!(probe_c.reset(), 1);

@@ -246,7 +246,7 @@ fn inline_code_pad_stays_uncopied_at_large_padding() {
         );
         rt.frame(0.0);
         rt.update(|_, tx| tx.select_all_text("md"));
-        rt.settle_all();
+        rt.frame(1.0 / 60.0);
         let copied = rt.selected_text().expect("selected text");
         assert!(
             copied.contains("Put a small script before </head> on every page of example.com."),
