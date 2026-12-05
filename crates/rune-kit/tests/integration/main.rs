@@ -28,6 +28,7 @@ mod interactive;
 mod keybind;
 mod kit_metrics;
 mod kit_motion;
+mod link_callout;
 mod list_keyboard;
 mod loader_rate;
 mod menu_description;

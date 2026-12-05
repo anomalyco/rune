@@ -31,6 +31,7 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
             Combobox::new("combo", &s.combo, &[option], |s: &mut Demo| &mut s.combo)
                 .current(Some("disabled")).build(&k, &mut layers)
         }
+        11 => Link::new("Disabled link").trailing_icon(&glyphs::ARROW_RIGHT).disabled(true).build(&k),
         _ => unreachable!(),
     };
     root(body, layers)
@@ -39,7 +40,7 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
 #[test]
 fn disabled_controls_balance_their_compositing_scopes() {
     for dark in [false, true] {
-        for case in 0..11 {
+        for case in 0..12 {
             let mut s = Demo { case, ..Default::default() };
             s.combo.step(rune_kit::ComboboxEvent::Toggle { current: None });
             let mut rt = Runtime::new(s, view, (400.0, 600.0), Env { system_dark: dark, scale: 2.0 });

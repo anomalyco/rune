@@ -2,6 +2,7 @@
 
 pub(crate) mod accordion;
 pub(crate) mod badge;
+pub(crate) mod callout;
 pub(crate) mod card;
 pub(crate) mod collapsible;
 pub(crate) mod keybind;

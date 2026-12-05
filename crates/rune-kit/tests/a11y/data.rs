@@ -125,6 +125,60 @@ fn a_card_is_a_group_named_by_its_title() {
     golden("card", &tree);
 }
 
+#[test]
+fn a_callout_reads_its_role_title_body_actions_and_live_overrides() {
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = kit();
+        col()
+            .gap(8.0)
+            .child(
+                Callout::warning()
+                    .title("Unsaved changes")
+                    .description("Save before closing.")
+                    .action(Button::new("Save").on_press(|s: &mut App| s.presses += 1).build(&k))
+                    .on_close(|s: &mut App| s.open = true)
+                    .build(&k)
+                    .key("warn-callout"),
+            )
+            .child(
+                Callout::danger()
+                    .role("alert")
+                    .title("Save failed")
+                    .description("Disk full.")
+                    .build(&k)
+                    .key("alert-callout"),
+            )
+            .child(
+                Callout::success()
+                    .role("status")
+                    .description("All checks passed.")
+                    .build(&k)
+                    .key("status-callout"),
+            )
+    }
+
+    let mut rt = mount(App::default(), view);
+    let tree = rt.accessibility_json();
+
+    let warn = node(&tree, "warn-callout");
+    assert_eq!(said(warn), ("note", "Unsaved changes"));
+    assert!(find(warn, "icon").is_none() && with_role(warn, "image").is_empty(), "callout icon is decoration");
+    assert_eq!(said(node(warn, "description")), ("label", "Save before closing."));
+    assert_eq!(named(warn, "Save")[0]["role"], "button");
+    assert_eq!(said(node(warn, "close")), ("button", "Close"));
+
+    let alert = node(&tree, "alert-callout");
+    assert_eq!(said(alert), ("alert", "Save failed"));
+    assert!(has(alert, "live-assertive"));
+
+    let status = node(&tree, "status-callout");
+    assert_eq!(said(status).0, "status");
+    assert!(has(status, "live-polite"));
+
+    assert!(act(&mut rt, "close", Action::Click));
+    assert!(rt.state.open, "callout close button responds to assistive click");
+}
+
 fn diff(s: &App, _: &mut Cx<App>) -> El {
     let k = kit();
     col().w_full().h(400.0).child(DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff).build(s, &k)).child(text("end"))

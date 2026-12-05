@@ -146,6 +146,62 @@ fn button_with_show_shortcut_keeps_accessibility_tree_clean() {
     assert_eq!(rt.state.presses, 3);
 }
 
+#[test]
+fn standalone_link_reads_its_role_label_help_and_activates_by_assistive_click_enter_and_space() {
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = kit();
+        col()
+            .gap(8.0)
+            .child(
+                Link::new("See all")
+                    .trailing_icon(&glyphs::ARROW_RIGHT)
+                    .help("Show every item")
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("see-all"),
+            )
+            .child(
+                Link::new("Docs")
+                    .href("https://example.com/docs")
+                    .build(&k)
+                    .key("docs"),
+            )
+            .child(
+                Link::new("Unavailable")
+                    .disabled(true)
+                    .on_press(|s: &mut App| s.presses += 100)
+                    .build(&k)
+                    .key("link-off"),
+            )
+    }
+
+    let mut rt = mount(App::default(), view);
+    let tree = rt.accessibility_json();
+
+    let see_all = node(&tree, "see-all");
+    assert_eq!(said(see_all), ("link", "See all"));
+    assert_eq!(see_all["description"], "Show every item");
+    assert!(can(see_all, "click") && can(see_all, "focus"));
+    assert!(see_all["children"].is_null(), "link text and icon stay out of children: {see_all}");
+
+    let docs = node(&tree, "docs");
+    assert_eq!(said(docs), ("link", "Docs"));
+    assert!(can(docs, "click") && can(docs, "focus"));
+
+    let off = node(&tree, "link-off");
+    assert_eq!(said(off), ("link", "Unavailable"));
+    assert!(has(off, "disabled") && actions(off).is_empty());
+    assert!(with_role(&tree, "image").is_empty(), "link icons are decoration");
+
+    assert!(act(&mut rt, "see-all", Action::Click));
+    assert!(act(&mut rt, "see-all", Action::Focus));
+    assert_eq!(focused(&rt.accessibility_json()).as_deref(), Some("see-all"));
+    press_key(&mut rt, Key::Enter);
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert!(!act(&mut rt, "link-off", Action::Click), "disabled link rejects click");
+    assert_eq!(rt.state.presses, 3);
+}
+
 fn toggles(s: &App, _: &mut Cx<App>) -> El {
     let k = kit();
     col()
