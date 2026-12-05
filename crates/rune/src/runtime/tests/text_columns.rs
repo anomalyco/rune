@@ -64,17 +64,22 @@ fn size_invariants_and_zero_cold_alloc_when_single_column() {
 
 #[test]
 fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
+    // Compare 1, 2, and 3 columns at a shared per-column track width (140pt) so gutters do not
+    // reduce total horizontal text capacity below the single-column baseline.
+    const COL_W: f32 = 140.0;
+    const GAP2: f32 = 20.0;
+    const GAP3: f32 = 16.0;
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
-            .size(500.0, 600.0)
+            .size(500.0, 900.0)
             .items_start()
-            .child(text(ARTICLE).key("single").font(style()).w(360.0).wrap())
-            .child(text(ARTICLE).key("cols2").font(style()).w(360.0).text_columns(2, 20.0))
-            .child(text(ARTICLE).key("cols3").font(style()).w(360.0).text_columns(3, 16.0))
-            .child(text(ARTICLE).key("shrink2").font(style()).text_columns(2, 20.0))
+            .child(text(ARTICLE).key("single").font(style()).w(COL_W).wrap())
+            .child(text(ARTICLE).key("cols2").font(style()).w(COL_W * 2.0 + GAP2).text_columns(2, GAP2))
+            .child(text(ARTICLE).key("cols3").font(style()).w(COL_W * 3.0 + GAP3 * 2.0).text_columns(3, GAP3))
+            .child(text(ARTICLE).key("shrink2").font(style()).text_columns(2, GAP2))
     }
 
-    let mut rt = Runtime::new((), view, (500.0, 600.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new((), view, (500.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
     let h1 = node_by_key(&rt, "single").local.h;
@@ -86,6 +91,7 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
     assert_eq!(cl2.column_count(), 2);
     assert_eq!(cl3.column_count(), 3);
     assert!(c2_node.local.h < h1, "2-column height {} must be < single-column {h1}", c2_node.local.h);
+    assert!(c2_node.local.h < cl2.layout.height(), "2-column height {} must be < unwrapped-stack {}", c2_node.local.h, cl2.layout.height());
     assert!(c3_node.local.h <= c2_node.local.h, "3-column height {} must be <= 2-column {}", c3_node.local.h, c2_node.local.h);
 
     // Shrink-to-fit element matches its laid-out column height (no re-wrap mismatch between measure and layout).
