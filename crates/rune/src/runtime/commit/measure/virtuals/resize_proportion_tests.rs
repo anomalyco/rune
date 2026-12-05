@@ -369,7 +369,12 @@ fn internal_split_pane_resize_and_explicit_size_preserve_proportion_without_wind
     let ratio0 = scroll_offset(&rt, "scroll") / scroll_max(&rt, "scroll");
 
     // Collapse sidebar (pane grows 600 -> 1000 while window stays 1000x500).
-    rt.update(|s, _| s.sidebar_w = 0.0);
+    // Commit::Instant snaps the sidebar layout/growth springs while keeping lands() == false
+    // so resize_proportion still exercises its !rescaled full-overscan bypass.
+    rt.update(|s, tx| {
+        s.sidebar_w = 0.0;
+        tx.instant();
+    });
     let more = rt.frame(1.0 / 60.0);
     let ratio1 = scroll_offset(&rt, "scroll") / scroll_max(&rt, "scroll");
     assert!((ratio1 - ratio0).abs() < 1e-4, "split pane ratio1={ratio1}, ratio0={ratio0}");

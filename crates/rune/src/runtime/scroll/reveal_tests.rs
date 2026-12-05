@@ -118,7 +118,7 @@ mod stick_bottom_and_highlight {
     use std::cell::Cell;
 
     use crate::el::{col, el, text};
-    use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, TextHighlight};
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextHighlight};
 
     const DT: f64 = 1.0 / 60.0;
 
@@ -172,7 +172,7 @@ mod stick_bottom_and_highlight {
     fn chat_view(s: &ChatState, _: &mut Cx<ChatState>) -> El {
         s.views.set(s.views.get() + 1);
         let slash = s.slash_keys;
-        let list = col().key("rows").w_full().virtual_rows(
+        let list = col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
             s.rows,
             40.0,
             move |_: &ChatState, i| Cow::Owned(row_key_for(slash, i)),

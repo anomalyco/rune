@@ -441,6 +441,7 @@ fn tx_text_selection_and_on_selection_change_stay_lazy_until_read() {
 
     rt.update(|_, tx| tx.select_all_text("timeline"));
     tick(&mut rt);
+    tick(&mut rt);
     assert_eq!(rt.state.copy_calls.get(), 0, "on_selection_change reading endpoints must not materialize text");
     assert_eq!(rt.state.change_events.len(), 1);
     let (started, cleared, ref watched_range) = rt.state.change_events[0];
@@ -471,6 +472,7 @@ fn tx_text_selection_and_on_selection_change_stay_lazy_until_read() {
     // Clearing fires cleared=true without calling the provider.
     rt.state.reset_counters();
     rt.update(|_, tx| tx.clear_text_selection());
+    tick(&mut rt);
     tick(&mut rt);
     assert_eq!(rt.state.copy_calls.get(), 0);
     assert_eq!(rt.state.change_events.last().map(|&(s, c, _)| (s, c)), Some((false, true)));
@@ -541,9 +543,11 @@ fn prepend_updates_row_index_and_revision_bump_drops_stale_cross_row_selection()
 
     // Anchor row 2, Shift-click row 50 (cross-row selection).
     let r2 = glyphs_at(&rt, "chunk-2");
-    rt.pointer_move(before(r2[0]).0, before(r2[0]).1);
-    rt.pointer_down(before(r2[0]).0, before(r2[0]).1);
-    rt.pointer_up(before(r2[0]).0, before(r2[0]).1);
+    let p2 = before(r2[5]);
+    assert!(p2.0 > 0.0, "anchor point inside row 2: {p2:?}");
+    rt.pointer_move(p2.0, p2.1);
+    rt.pointer_down(p2.0, p2.1);
+    rt.pointer_up(p2.0, p2.1);
     tick(&mut rt);
     rt.update(|_, tx| tx.scroll_to_y("scroll", 48.0 * ROW_H));
     settle(&mut rt);
@@ -554,6 +558,8 @@ fn prepend_updates_row_index_and_revision_bump_drops_stale_cross_row_selection()
     rt.pointer_up(before(r50[4]).0, before(r50[4]).1);
     rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
     tick(&mut rt);
+    let initial = rt.virtual_document_selection().expect("selection established before prepend");
+    assert_eq!((initial.start().row_index(), initial.end().row_index()), (2, 50));
 
     // Prepend 3 rows above the selection without bumping revision -> indices shift by +3.
     rt.update(|s, _| {
@@ -596,6 +602,10 @@ fn primary_selection_claims_lazily_and_serves_via_virtual_document_copy() {
     rt.state.reset_counters();
 
     command(&mut rt, 'a');
+    {
+        let (core, mut app) = rt.split_mut();
+        core.note_primary_selection(&mut app);
+    }
     assert_eq!(rt.state.copy_calls.get(), 0, "primary claim must stay lazy until requested");
     rt.state.reset_counters();
 
