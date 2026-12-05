@@ -300,13 +300,14 @@ impl RuntimeCore {
         if matches!(link, Some(capture::SecondaryLink::Default(_))) {
             return if self.is_selectable(i) { "text" } else { "" };
         }
-        // On a misspelled word or a pill with a secondary handler, Rune's own menu wins over the browser's.
+        // On a misspelled word, a pill with a secondary handler, or a customized/disabled field
+        // menu, Rune claims the gesture so the browser's own context menu stays closed.
         if let Some(input) = n.input.as_deref()
             && input.access.is_some()
         {
             let on_pill = input.on_pill_secondary.is_some()
                 && self.pointer.pos.and_then(|(x, y)| self.input_pill_at(i, x, y)).is_some();
-            return if on_pill || input.field_menu.is_some() || self.on_misspelled_word(path) { "app" } else { "field" };
+            return if on_pill || input.field_menu.is_some() || input.field_menu_disabled || self.on_misspelled_word(path) { "app" } else { "field" };
         }
         "text"
     }

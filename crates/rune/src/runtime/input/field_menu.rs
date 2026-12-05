@@ -89,6 +89,9 @@ impl RuntimeCore {
         hit_offset: Option<usize>,
     ) -> Option<(PopupMenu, FieldMenu)> {
         let input = self.tree.nodes[i].input.as_deref()?;
+        if input.field_menu_disabled {
+            return None;
+        }
         let access = input.access.clone()?;
         let custom_hook = input.field_menu.clone();
         let secure = input.edit.is_secure();
@@ -164,6 +167,9 @@ impl RuntimeCore {
         } else {
             None
         };
+        if menu.entries().is_empty() {
+            return None;
+        }
         Some((menu, FieldMenu { path, word, suggestions, toggle, languages, custom_pick }))
     }
 
@@ -180,6 +186,7 @@ impl RuntimeCore {
         }
         let selection_change = input.selection_change.clone();
         let Some(access) = input.access.clone() else { return false };
+        let has_custom_menu = !input.field_menu_disabled && input.field_menu.is_some();
         let (single, secure) = (input.single_line, input.edit.is_secure());
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
@@ -187,7 +194,8 @@ impl RuntimeCore {
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
         let select_word = self.host.text_menus;
-        if self.kbd.focus.path() != Some(path.as_str()) {
+        let focus_changed = self.kbd.focus.path() != Some(path.as_str());
+        if focus_changed {
             self.set_focus(app, Some(path.clone()), false);
         }
         let (changed_sel, hit_offset) = {
@@ -225,7 +233,16 @@ impl RuntimeCore {
         if changed_sel && let Some(selection_change) = selection_change {
             selection_change(app.states(), one);
         }
-        let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else { return false };
+        let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else {
+            if focus_changed || changed_sel || has_custom_menu {
+                if self.host.text_menus && changed_sel {
+                    self.edit.bump_touch_selection_rev();
+                }
+                one.commit = one.commit.instant();
+                return true;
+            }
+            return false;
+        };
         if self.host.text_menus {
             self.edit.bump_touch_selection_rev();
         }
@@ -595,3 +612,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "field_menu_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "field_menu_disable_tests.rs"]
+mod disable_tests;

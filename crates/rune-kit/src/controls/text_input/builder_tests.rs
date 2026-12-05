@@ -441,3 +441,105 @@ fn text_input_clear_button_label_and_tooltip() {
     rt.frame(1.0);
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Clear layer filter"));
 }
+
+#[test]
+fn kit_fields_without_field_menu_suppresses_context_menu_and_keeps_focus() {
+    struct S {
+        ti: TextEdit,
+        ta: TextEdit,
+        tf: TextEdit,
+        ce: TextEdit,
+        normal: TextEdit,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .padding(8.0)
+            .gap(8.0)
+            .child(
+                TextInput::new(&s.ti)
+                    .label("TI")
+                    .without_field_menu()
+                    .on_edit(|s: &mut S| &mut s.ti)
+                    .build(&k)
+                    .key("ti"),
+            )
+            .child(
+                TextArea::new(&s.ta)
+                    .label("TA")
+                    .rows(1)
+                    .without_field_menu()
+                    .on_edit(|s: &mut S| &mut s.ta)
+                    .build(&k)
+                    .key("ta"),
+            )
+            .child(
+                TextField::new("TF", &s.tf)
+                    .without_field_menu()
+                    .on_edit(|s: &mut S| &mut s.tf)
+                    .build(&k)
+                    .key("tf"),
+            )
+            .child(
+                crate::CodeEditor::new(&s.ce)
+                    .label("CE")
+                    .rows(1)
+                    .without_field_menu()
+                    .on_edit(|s: &mut S| &mut s.ce)
+                    .build(&k)
+                    .key("ce"),
+            )
+            .child(
+                TextInput::new(&s.normal)
+                    .label("Normal")
+                    .on_edit(|s: &mut S| &mut s.normal)
+                    .build(&k)
+                    .key("normal"),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            ti: TextEdit::new("one"),
+            ta: TextEdit::new("two"),
+            tf: TextEdit::new("three"),
+            ce: TextEdit::new("four"),
+            normal: TextEdit::new("five"),
+        },
+        view,
+        (360.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    for key in ["ti", "ta", "tf", "ce"] {
+        let r = find(&rt, key).rect;
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] - 10.0);
+        rt.pointer_move(x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+        let is_focused = match key {
+            "ti" => rt.state.ti.focused,
+            "ta" => rt.state.ta.focused,
+            "tf" => rt.state.tf.focused,
+            "ce" => rt.state.ce.focused,
+            _ => unreachable!(),
+        };
+        assert!(is_focused, "{key}: secondary click must focus inner editor");
+        assert!(rt.popup_menu().is_none(), "{key}: secondary click must not open field menu");
+        rt.key(KeyEvent::from(Key::ContextMenu));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.popup_menu().is_none(), "{key}: Menu key must not open field menu");
+    }
+
+    // Sibling TextInput without `without_field_menu` still opens its context menu.
+    let nr = find(&rt, "normal").rect;
+    let (nx, ny) = (nr[0] + nr[2] * 0.5, nr[1] + nr[3] * 0.5);
+    rt.pointer_move(nx, ny);
+    rt.secondary_down(nx, ny);
+    rt.secondary_up(nx, ny);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.popup_menu().is_some(), "normal sibling TextInput still opens its menu");
+}
