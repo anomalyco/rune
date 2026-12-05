@@ -116,3 +116,44 @@ fn url_callback_delivery_handles_covered_minimized_hidden_drawable_and_terminal_
         UrlCallbackDelivery::RedrawWithStallFallback,
     );
 }
+
+#[test]
+fn vendored_winit_win32_unminimize_preserves_maximized_placement_and_patch() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let window_state_rs = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/windows/window_state.rs"),
+    )
+    .expect("read vendor/winit windows/window_state.rs");
+
+    for needle in [
+        "fn plan_show_commands(self, new: WindowFlags) -> ShowPlan",
+        "diff.contains(WindowFlags::VISIBLE) && new.contains(WindowFlags::VISIBLE)",
+        "diff.contains(WindowFlags::MAXIMIZED)",
+        "SW_SHOWNA",
+        "let show_plan = self.plan_show_commands(new);",
+    ] {
+        assert!(
+            window_state_rs.contains(needle),
+            "vendor/winit windows/window_state.rs must contain `{needle}` so unminimizing never precedes SW_RESTORE with SW_SHOWNOACTIVATE/SW_SHOW",
+        );
+    }
+
+    assert!(
+        !window_state_rs.contains("if diff.contains(WindowFlags::MAXIMIZED) || new.contains(WindowFlags::MAXIMIZED)"),
+        "vendor/winit windows/window_state.rs must not re-issue maximize/restore commands when MAXIMIZED did not change",
+    );
+
+    let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
+        .expect("read vendor/winit.patch");
+
+    for needle in [
+        "fn plan_show_commands(self, new: WindowFlags) -> ShowPlan",
+        "diff.contains(WindowFlags::VISIBLE) && new.contains(WindowFlags::VISIBLE)",
+        "SW_SHOWNA",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the fix",
+        );
+    }
+}

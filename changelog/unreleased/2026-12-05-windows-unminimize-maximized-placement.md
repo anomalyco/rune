@@ -1,0 +1,1 @@
+- Windows: plan `ShowWindow` commands only for changed `VISIBLE`/`MAXIMIZED`/`MINIMIZED` flags in vendored `winit`'s `WindowFlags::apply_diff` (and use `SW_SHOWNA` when showing a hidden minimized or maximized window without activation), so `AppHandle::focus()` / `open()` on a minimized window issues a single `SW_RESTORE` and preserves Windows' saved maximized placement.

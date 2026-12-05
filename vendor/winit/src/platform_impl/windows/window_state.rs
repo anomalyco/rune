@@ -12,14 +12,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GetMenu, GetSystemMenu, GetWindowLongW, SendMessageW,
     SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
     HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_STATICEDGE, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE,
-    WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX,
-    WS_SYSMENU, WS_VISIBLE,
+    SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
 
 /// Contains information about states and the window that the callback is going to use.
@@ -343,6 +343,54 @@ impl WindowFlags {
         (style, style_ex)
     }
 
+    /// Plans the `ShowWindow` commands for transitioning from `self` to `new` (both already
+    /// masked). Only transitions that actually changed emit commands: updating `MINIMIZED` or
+    /// `MAXIMIZED` on an already-visible window never emits `SW_SHOWNOACTIVATE`/`SW_SHOW` first,
+    /// because `SW_SHOWNOACTIVATE` restores an iconic window to normal bounds and discards
+    /// Windows' saved `WPF_RESTORETOMAXIMIZED` placement before `SW_RESTORE` runs.
+    fn plan_show_commands(self, new: WindowFlags) -> ShowPlan {
+        let diff = self ^ new;
+        if diff == WindowFlags::empty() {
+            return ShowPlan::empty();
+        }
+
+        let visible = if diff.contains(WindowFlags::VISIBLE) && new.contains(WindowFlags::VISIBLE) {
+            Some(if !self.contains(WindowFlags::MARKER_ACTIVATE) {
+                if new.intersects(WindowFlags::MINIMIZED | WindowFlags::MAXIMIZED) {
+                    SW_SHOWNA
+                } else {
+                    SW_SHOWNOACTIVATE
+                }
+            } else {
+                SW_SHOW
+            })
+        } else {
+            None
+        };
+
+        let maximized = if diff.contains(WindowFlags::MAXIMIZED) {
+            Some(if new.contains(WindowFlags::MAXIMIZED) { SW_MAXIMIZE } else { SW_RESTORE })
+        } else {
+            None
+        };
+
+        let minimized = if diff.contains(WindowFlags::MINIMIZED) {
+            if new.contains(WindowFlags::MINIMIZED) {
+                Some(SW_MINIMIZE)
+            } else if maximized == Some(SW_MAXIMIZE) {
+                None
+            } else {
+                Some(SW_RESTORE)
+            }
+        } else {
+            None
+        };
+
+        let hide = !new.contains(WindowFlags::VISIBLE);
+
+        ShowPlan { visible, maximized, minimized, hide }
+    }
+
     /// Adjust the window client rectangle to the return value, if present.
     fn apply_diff(mut self, window: HWND, mut new: WindowFlags) {
         self = self.mask();
@@ -354,13 +402,9 @@ impl WindowFlags {
             return;
         }
 
-        if new.contains(WindowFlags::VISIBLE) {
-            let flag = if !self.contains(WindowFlags::MARKER_ACTIVATE) {
-                self.set(WindowFlags::MARKER_ACTIVATE, true);
-                SW_SHOWNOACTIVATE
-            } else {
-                SW_SHOW
-            };
+        let show_plan = self.plan_show_commands(new);
+
+        if let Some(flag) = show_plan.visible {
             unsafe {
                 ShowWindow(window, flag);
             }
@@ -389,22 +433,18 @@ impl WindowFlags {
             }
         }
 
-        if diff.contains(WindowFlags::MAXIMIZED) || new.contains(WindowFlags::MAXIMIZED) {
+        if let Some(flag) = show_plan.maximized {
             unsafe {
-                ShowWindow(window, match new.contains(WindowFlags::MAXIMIZED) {
-                    true => SW_MAXIMIZE,
-                    false => SW_RESTORE,
-                });
+                ShowWindow(window, flag);
             }
         }
 
         // Minimize operations should execute after maximize for proper window animations
         if diff.contains(WindowFlags::MINIMIZED) {
-            unsafe {
-                ShowWindow(window, match new.contains(WindowFlags::MINIMIZED) {
-                    true => SW_MINIMIZE,
-                    false => SW_RESTORE,
-                });
+            if let Some(flag) = show_plan.minimized {
+                unsafe {
+                    ShowWindow(window, flag);
+                }
             }
 
             diff.remove(WindowFlags::MINIMIZED);
@@ -421,7 +461,7 @@ impl WindowFlags {
             }
         }
 
-        if !new.contains(WindowFlags::VISIBLE) {
+        if show_plan.hide {
             unsafe {
                 ShowWindow(window, SW_HIDE);
             }
@@ -683,6 +723,38 @@ impl CursorFlags {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShowPlan {
+    visible: Option<SHOW_WINDOW_CMD>,
+    maximized: Option<SHOW_WINDOW_CMD>,
+    minimized: Option<SHOW_WINDOW_CMD>,
+    hide: bool,
+}
+
+impl ShowPlan {
+    const fn empty() -> Self {
+        Self { visible: None, maximized: None, minimized: None, hide: false }
+    }
+
+    #[cfg(test)]
+    fn commands(self) -> Vec<SHOW_WINDOW_CMD> {
+        let mut out = Vec::new();
+        if let Some(cmd) = self.visible {
+            out.push(cmd);
+        }
+        if let Some(cmd) = self.maximized {
+            out.push(cmd);
+        }
+        if let Some(cmd) = self.minimized {
+            out.push(cmd);
+        }
+        if self.hide {
+            out.push(SW_HIDE);
+        }
+        out
+    }
+}
+
 /// Whether leaving fullscreen can restore the saved outer rect in one atomic `SetWindowPos`
 /// (normal window on a still-attached monitor), or must delegate to `SetWindowPlacement`
 /// (maximized/minimized state or a disconnected monitor).
@@ -739,5 +811,94 @@ mod tests {
         assert!(!can_restore_rect_directly(SW_RESTORE as u32, valid, false));
         let empty = RECT { left: 100, top: 80, right: 100, bottom: 720 };
         assert!(!can_restore_rect_directly(SW_RESTORE as u32, empty, true));
+    }
+
+    #[test]
+    fn unminimizing_visible_window_issues_only_sw_restore() {
+        let base = WindowFlags::RESIZABLE | WindowFlags::VISIBLE | WindowFlags::MARKER_DECORATIONS;
+
+        // Typical Rune window (`with_active(false)`): MARKER_ACTIVATE is unset.
+        // Restoring from minimized must emit only SW_RESTORE so Windows honors
+        // WPF_RESTORETOMAXIMIZED instead of first calling SW_SHOWNOACTIVATE.
+        assert_eq!(
+            (base | WindowFlags::MINIMIZED).plan_show_commands(base).commands(),
+            vec![SW_RESTORE],
+        );
+
+        // With MARKER_ACTIVATE set, unminimizing still emits only SW_RESTORE (no extra SW_SHOW).
+        let active = base | WindowFlags::MARKER_ACTIVATE;
+        assert_eq!(
+            (active | WindowFlags::MINIMIZED).plan_show_commands(active).commands(),
+            vec![SW_RESTORE],
+        );
+
+        // Even if MAXIMIZED remained set alongside MINIMIZED, unminimizing emits only SW_RESTORE.
+        assert_eq!(
+            (base | WindowFlags::MAXIMIZED | WindowFlags::MINIMIZED)
+                .plan_show_commands(base | WindowFlags::MAXIMIZED)
+                .commands(),
+            vec![SW_RESTORE],
+        );
+
+        // Simultaneously clearing MINIMIZED and setting MAXIMIZED emits only SW_MAXIMIZE.
+        assert_eq!(
+            (base | WindowFlags::MINIMIZED)
+                .plan_show_commands(base | WindowFlags::MAXIMIZED)
+                .commands(),
+            vec![SW_MAXIMIZE],
+        );
+    }
+
+    #[test]
+    fn minimizing_and_styling_maximized_window_avoid_extra_show_commands() {
+        let max = WindowFlags::VISIBLE | WindowFlags::MAXIMIZED | WindowFlags::MARKER_DECORATIONS;
+
+        // Minimizing a maximized window emits only SW_MINIMIZE (not SW_SHOWNOACTIVATE + SW_MAXIMIZE).
+        assert_eq!(
+            max.plan_show_commands(max | WindowFlags::MINIMIZED).commands(),
+            vec![SW_MINIMIZE],
+        );
+
+        // Hiding a maximized window emits only SW_HIDE (not SW_MAXIMIZE + SW_HIDE).
+        assert_eq!(
+            max.plan_show_commands(max - WindowFlags::VISIBLE).commands(),
+            vec![SW_HIDE],
+        );
+
+        // Style-only changes on a visible maximized window emit no ShowWindow calls.
+        assert_eq!(max.plan_show_commands(max | WindowFlags::RESIZABLE).commands(), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn showing_hidden_window_preserves_activation_and_placement_defaults() {
+        let hidden = WindowFlags::RESIZABLE | WindowFlags::MARKER_DECORATIONS;
+
+        // Normal first show with with_active(false) keeps SW_SHOWNOACTIVATE.
+        assert_eq!(
+            hidden.plan_show_commands(hidden | WindowFlags::VISIBLE).commands(),
+            vec![SW_SHOWNOACTIVATE],
+        );
+
+        // Normal first show with with_active(true) keeps SW_SHOW.
+        let hidden_active = hidden | WindowFlags::MARKER_ACTIVATE;
+        assert_eq!(
+            hidden_active.plan_show_commands(hidden_active | WindowFlags::VISIBLE).commands(),
+            vec![SW_SHOW],
+        );
+
+        // Showing a hidden minimized or maximized window without activation uses SW_SHOWNA
+        // so Windows keeps its minimized/maximized placement intact.
+        assert_eq!(
+            (hidden | WindowFlags::MINIMIZED)
+                .plan_show_commands(hidden | WindowFlags::MINIMIZED | WindowFlags::VISIBLE)
+                .commands(),
+            vec![SW_SHOWNA],
+        );
+        assert_eq!(
+            (hidden | WindowFlags::MAXIMIZED)
+                .plan_show_commands(hidden | WindowFlags::MAXIMIZED | WindowFlags::VISIBLE)
+                .commands(),
+            vec![SW_SHOWNA],
+        );
     }
 }
