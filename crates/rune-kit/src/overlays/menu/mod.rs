@@ -538,14 +538,14 @@ impl Menu {
         frame.child(fit_scroll_bar(k, &self.key, list))
     }
 
-    pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
+    fn trigger_el(&mut self) -> El {
         let anchor_key = trigger_key(&self.key);
         // A dropdown's trigger reads as open or closed; a context menu's is just where it opened.
         let open = self.open;
         let pointer = self.context || self.at.is_some();
         let menu_key = format!("{}-menu", self.key);
-        let trigger = anchor_trigger(
-            anchor_key.clone(),
+        anchor_trigger(
+            anchor_key,
             self.trigger.take().map(|t| {
                 if pointer {
                     t
@@ -553,10 +553,26 @@ impl Menu {
                     t.expanded(open).has_popup(rune::HasPopup::Menu).controls(menu_key)
                 }
             }),
-        );
+        )
+    }
+
+    /// Builds only the keyed trigger anchor (`{key}-trigger`) without mounting the menu surface or
+    /// any open submenus, for pairing with [`Self::build_overlay`] using the same `key` when the
+    /// trigger sits inside a clipped or `rune::memo` subtree and overlays mount at the window root
+    /// (matching [`crate::Combobox::build_trigger`]).
+    pub fn build_trigger(mut self, _k: &Kit) -> El {
+        self.trigger_el()
+    }
+
+    /// Pushes only the open menu's dismiss scrim, anchored surface (`{key}-menu`, anchored to
+    /// `{key}-trigger` unless positioned via [`Self::at`], with focus return), and any open
+    /// submenus into `layer`. Does nothing while closed. Pair with [`Self::build_trigger`] using
+    /// the same `key` (matching [`crate::Combobox::build_overlay`]).
+    pub fn build_overlay(mut self, k: &Kit, layer: &mut Vec<El>) {
         if !self.open {
-            return trigger;
+            return;
         }
+        let anchor_key = trigger_key(&self.key);
         let (placement, gutter, key) = match (self.anchor_rect, self.at) {
             (Some([x, y, w, h]), _) => {
                 let rect_key = format!("{}-anchor", self.key);
@@ -589,6 +605,11 @@ impl Menu {
         let surface = self.surface(k, &tree, &mut subs).focus_return(return_to);
         push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter, wheel_outside);
         layer.extend(subs);
+    }
+
+    pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
+        let trigger = self.trigger_el();
+        self.build_overlay(k, layer);
         trigger
     }
 }
