@@ -23,7 +23,7 @@ impl TempDir {
         Self(path)
     }
 
-    fn join(&self, name: &str) -> PathBuf {
+    fn join(&self, name: impl AsRef<std::path::Path>) -> PathBuf {
         self.0.join(name)
     }
 }

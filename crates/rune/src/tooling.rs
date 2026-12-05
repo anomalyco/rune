@@ -453,6 +453,7 @@ pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--sna
 /// 2), failed post-run checks (CLI exit 3), and `--help` (CLI exit 0) so fallible `try_run*` paths
 /// return `Result<(), String>` without terminating a test process while CLI `run*` entry points
 /// keep their exact exit codes and output.
+#[derive(Debug)]
 pub(crate) enum StartError {
     Window(String),
     Headless(String),

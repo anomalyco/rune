@@ -349,7 +349,8 @@ fn catalog_capture_idle_includes_queued_handle_updates() {
     let handle = app.handle();
     let mut win = super::super::windows::HostedWindow::from_app(
         "main".into(), app, Default::default(), None, false, &Args::defaults(),
-        true, true, 1.0, true, super::super::HeadlessWake::default());
+        true, true, 1.0, true, super::super::HeadlessWake::default(),
+    ).unwrap();
     for _ in 0..3 { win.app.frame(0.0); }
     win.idle = true;
     assert!(window_idle(&win));

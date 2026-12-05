@@ -569,7 +569,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
                     if frame == self.k
                         && let Err(err) = crate::tooling::try_write_tree_file(&crate::tooling::tree_at_path(base, idx), &text)
                     {
-                        s.record_error(err);
+                        s.error.get_or_insert(err);
                     }
                 }
             }

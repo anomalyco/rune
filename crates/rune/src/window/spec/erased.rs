@@ -201,7 +201,7 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     #[cfg(any(feature = "tooling", debug_assertions))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         let Erased { spec, handle, secondary } = *self;
-        Ok(Box::new(crate::desktop::Window::new(spec, handle, args, selected, !secondary, scale)?))
+        Ok(Box::new(crate::desktop::Window::try_new(spec, handle, args, selected, !secondary, scale)?))
     }
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool { self.spec.app.dev_state.is_some() }

@@ -301,7 +301,12 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    pub(crate) fn new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Result<Self, crate::tooling::StartError> {
+    #[cfg(test)]
+    pub(crate) fn new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Self {
+        Self::try_new(spec, handle, args, selected, main, scale).unwrap()
+    }
+
+    pub(crate) fn try_new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Result<Self, crate::tooling::StartError> {
         let WindowSpec { key, mut app, options, .. } = spec;
         let own = app.try_resolve_args(inherited_window_args(args, selected))?;
         let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
