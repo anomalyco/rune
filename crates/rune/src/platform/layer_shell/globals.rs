@@ -473,8 +473,9 @@ impl SharedGlobals {
 impl Drop for SharedGlobals {
     fn drop(&mut self) {
         pool().release(self.display, self);
+        let dead = self.is_dead();
         let inner = self.inner.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.is_dead() {
+        if dead {
             std::mem::forget(inner.state.ext_blur.take());
             std::mem::forget(inner.state.kde_blur.take());
             std::mem::forget(inner.state.text_input_manager.take());
