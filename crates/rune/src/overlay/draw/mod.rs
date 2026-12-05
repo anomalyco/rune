@@ -396,6 +396,12 @@ impl OverlayCore {
     /// fading-out panel never becomes occluded (`Presence::set_occluded`).
     #[cfg(target_os = "macos")]
     pub(in crate::overlay) fn occluded(&mut self, app: &mut dyn OverlayApp, occluded: bool) {
+        self.occluded_at(app, occluded, crate::time::now());
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn occluded_at(&mut self, app: &mut dyn OverlayApp, occluded: bool, now: Instant) {
+        let prior = self.presence;
         if !self.presence.set_occluded(occluded) { return; }
         self.idle = true;
         // What it last presented may not be what shows once uncovered.
@@ -408,11 +414,13 @@ impl OverlayCore {
                 if let Some(pacing) = &mut live.pacing { pacing.stop(); }
             }
             app.set_live_visible(false);
-            self.rest_step(app, crate::window::RestEvent::Unseen, crate::time::now());
+            self.rest_step(app, crate::window::RestEvent::Unseen, now);
         } else if self.presence.drawing() {
             self.dirty = true;
             self.release_frame_hold();
-            self.backoff_step(crate::window::BackoffEvent::Revealed);
+            if let Some(event) = frame::uncover_backoff(prior, self.turn_frame.missed(), now) {
+                self.backoff_step(event);
+            }
             app.set_live_visible(true);
             self.ensure_pacing();
         }

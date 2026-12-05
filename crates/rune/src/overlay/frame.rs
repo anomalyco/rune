@@ -278,6 +278,34 @@ pub(super) fn turn(gate: Gate, now: impl Fn() -> Instant) -> Turn {
     Turn::Draw
 }
 
+/// Which backoff event, if any, an unoccluded reading emits given the overlay's prior
+/// `Presence` and whether this loop turn already recorded a missed frame.
+///
+/// Only a real shown covered-to-visible transition clears a pending occlusion retry (or pulls it
+/// to an immediate next-turn wake when the miss occurred in the same loop turn). A fading-out
+/// uncover keeps `BackoffEvent::Revealed` (preserving any pending deadline while resetting the
+/// next occluded wait). Duplicate visible reads and hidden states leave active backoff untouched.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn uncover_backoff(
+    prior: super::Presence,
+    missed_this_turn: bool,
+    now: Instant,
+) -> Option<crate::window::BackoffEvent> {
+    match prior {
+        super::Presence::Shown { occluded: true } => Some(
+            crate::window::BackoffEvent::OverlayUncovered {
+                immediate_wake: missed_this_turn.then_some(now),
+            },
+        ),
+        super::Presence::FadingOut { occluded: true, .. } => {
+            Some(crate::window::BackoffEvent::Revealed)
+        }
+        super::Presence::Shown { occluded: false }
+        | super::Presence::FadingOut { occluded: false, .. }
+        | super::Presence::Hidden { .. } => None,
+    }
+}
+
 /// Whether a Wayland layer surface must wait for its outstanding `wl_surface.frame` callback.
 /// Once the GPU device is lost, nothing was committed so the callback will never arrive and the
 /// surface must not wait on it.

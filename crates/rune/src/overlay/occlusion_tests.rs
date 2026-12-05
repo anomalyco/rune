@@ -68,38 +68,144 @@ fn overlay_occluded_runs_due_timers_without_frames() {
     assert!(deadline > crate::time::now() + Duration::from_secs(4), "{:?}", deadline - crate::time::now());
 }
 
-/// Uncovering an overlay keeps the retry a missed frame already asked for: the wait was set for
-/// a frame nobody could draw, and being uncovered doesn't show that the surface can. Only the
-/// wait after it starts over.
+/// Uncovering a shown overlay clears a pending occlusion retry so the next eligible draw attempts
+/// immediately, updating the policy previously locked in by `eec851cb7`. Staying covered still
+/// backs off (`250 ms -> 500 ms`), and a fresh miss after uncover restarts at `250 ms`.
 #[cfg(target_os = "macos")]
 #[test]
-fn uncovering_an_overlay_keeps_its_outstanding_retry() {
+fn uncovering_a_shown_overlay_clears_its_occlusion_retry() {
     use crate::window::{Missed, OCCLUDED_RETRY};
-    #[derive(Default)]
-    struct State;
-    fn view(_: &State, _: &mut Cx<State>) -> El { crate::el() }
-    fn poll(_: &mut State, _: f64, _: &mut Tx) -> bool { false }
-    let app = AppSpec { poll: Some(poll), ..AppSpec::new("uncovered", (30.0, 20.0), State::default, view) };
-    let (mut overlay, _handle) = Overlay::new(OverlaySpec::new("uncovered", app.size, view), State, &app);
+    let mut overlay = backoff_test_overlay("uncovered");
+    let t0 = crate::time::now();
     overlay.presence = Presence::Shown { occluded: false };
     overlay.rt.wall_start = None;
-    overlay.occluded(true);
-    // Two covered misses: the second waits longer than the first.
-    overlay.missed(Missed::Occluded, false, false);
+    overlay.occluded_at(true, t0);
+
+    // Two covered misses: the second waits twice as long while the overlay stays covered.
+    overlay.missed_at(Missed::Occluded, false, false, t0);
     let first = overlay.backoff.deadline().expect("a covered miss re-checks later");
-    overlay.missed(Missed::Occluded, false, false);
-    let retry = overlay.backoff.deadline().expect("so does the next");
-    assert!(retry > first, "the covered wait doubles while it stays covered");
-    assert_eq!(overlay.wake_deadline(), Some(retry), "frames wait for that re-check");
-    // Uncovered, the retry the missed frame set stands...
-    overlay.occluded(false);
-    assert_eq!(overlay.backoff.deadline(), Some(retry), "uncovering keeps the outstanding retry");
-    assert_eq!(overlay.wake_deadline(), Some(retry), "and the re-check it asks for is still due");
-    // ...and the wait after it starts over at the shortest occluded retry.
-    let now = crate::time::now();
-    overlay.missed(Missed::Occluded, false, false);
-    let next = overlay.backoff.deadline().expect("a covered miss waits again");
-    assert!(next >= now + OCCLUDED_RETRY && next < now + OCCLUDED_RETRY * 2, "{:?}", next - now);
+    assert_eq!(first, t0 + OCCLUDED_RETRY);
+    let t1 = first;
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    overlay.missed_at(Missed::Occluded, false, false, t1);
+    let second = overlay.backoff.deadline().expect("so does the next");
+    assert_eq!(second, t1 + OCCLUDED_RETRY * 2, "the covered wait doubles while it stays covered");
+    assert_eq!(overlay.wake_deadline(), Some(second), "frames wait for that re-check");
+
+    // Uncovered on a later turn at +3 ms: the pending occlusion retry clears immediately.
+    let t2 = t1 + Duration::from_millis(3);
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    overlay.occluded_at(false, t2);
+    assert_eq!(overlay.backoff.deadline(), None, "uncovering clears a pending occlusion retry");
+    assert_eq!(overlay.wake_deadline(), None, "no stale occlusion timer remains armed");
+    assert_eq!(gate_turn(&overlay, t2), frame::Turn::Draw, "visible overlay draws immediately at +3 ms");
+
+    // A subsequent miss restarts bounded backoff at 250 ms, then 500 ms if still covered.
+    overlay.occluded_at(true, t2);
+    overlay.missed_at(Missed::Occluded, false, false, t2);
+    assert_eq!(overlay.backoff.deadline(), Some(t2 + OCCLUDED_RETRY));
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    let t3 = t2 + OCCLUDED_RETRY;
+    overlay.missed_at(Missed::Occluded, false, false, t3);
+    assert_eq!(overlay.backoff.deadline(), Some(t3 + OCCLUDED_RETRY * 2));
+}
+
+/// Full `Overlay::occluded_at` coverage on macOS for same-turn uncover, duplicate visible reads,
+/// non-occlusion deadlines, hidden/fading-out states, and repeated cover/uncover/hide/reveal cycles.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_occluded_handler_narrow_recovery_policy() {
+    use crate::window::{BackoffEvent, Missed, OCCLUDED_RETRY, TIMEOUT_RETRY, TIMER_FRAME};
+    let mut overlay = backoff_test_overlay("macos-narrow-policy");
+    let t0 = crate::time::now();
+    overlay.rt.wall_start = None;
+    overlay.presence = Presence::Shown { occluded: false };
+
+    // Same-turn miss + uncover keeps the same-turn draw guard and arms an immediate next-turn wake.
+    overlay.occluded_at(true, t0);
+    overlay.missed_at(Missed::Occluded, false, false, t0);
+    let t1 = t0 + Duration::from_millis(3);
+    overlay.occluded_at(false, t1);
+    assert!(overlay.turn_frame.missed(), "same-turn miss guard must hold");
+    assert_eq!(gate_turn(&overlay, t1), frame::Turn::BackedOff, "same-turn draw must stay blocked");
+    assert_eq!(overlay.backoff.deadline(), Some(t1), "immediate next-turn wake must replace 250 ms wait");
+    assert_eq!(overlay.wake_deadline(), Some(t1));
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    overlay.wake_due(t1);
+    assert_eq!(overlay.backoff.deadline(), None);
+    assert_eq!(gate_turn(&overlay, t1), frame::Turn::Draw, "next turn permits immediate draw");
+
+    // Duplicate visible reads (visible -> visible) do not disturb active backoff.
+    let t2 = t1 + Duration::from_millis(10);
+    overlay.missed_at(Missed::Occluded, false, false, t2);
+    let before = overlay.backoff;
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    overlay.occluded_at(false, t2 + Duration::from_millis(2));
+    assert_eq!(overlay.backoff, before, "duplicate visible read must preserve deadline and interval");
+
+    // Non-occlusion deadlines stay intact across a real shown covered -> visible transition.
+    for (missed, expected_wait) in [
+        (Missed::Timeout, TIMEOUT_RETRY),
+        (Missed::Outdated, OCCLUDED_RETRY),
+        (Missed::Unconfigured, OCCLUDED_RETRY),
+    ] {
+        let base = t2 + Duration::from_secs(1);
+        overlay.backoff = Default::default();
+        overlay.presence = Presence::Shown { occluded: false };
+        overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+        overlay.occluded_at(true, base);
+        overlay.missed_at(missed, false, false, base);
+        let due = base + expected_wait;
+        overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+        overlay.occluded_at(false, base + Duration::from_millis(3));
+        assert_eq!(overlay.backoff.deadline(), Some(due), "{missed:?} deadline must survive uncover");
+    }
+    let at_due = t2 + Duration::from_secs(2) + TIMER_FRAME;
+    overlay.backoff = Default::default();
+    overlay.occluded_at(true, t2 + Duration::from_secs(2));
+    overlay.backoff_step(BackoffEvent::At(at_due));
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    overlay.occluded_at(false, t2 + Duration::from_secs(2) + Duration::from_millis(3));
+    assert_eq!(overlay.backoff.deadline(), Some(at_due), "timer-frame deadline must survive uncover");
+
+    // Fading-out and hidden overlays do not clear a pending occlusion retry.
+    let fade_t = t2 + Duration::from_secs(3);
+    overlay.backoff = Default::default();
+    overlay.presence = Presence::FadingOut {
+        until: fade_t + Duration::from_secs(1),
+        length: Duration::from_secs(1),
+        occluded: true,
+    };
+    overlay.missed_at(Missed::Occluded, false, false, fade_t);
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    overlay.occluded_at(false, fade_t + Duration::from_millis(3));
+    assert_eq!(overlay.backoff.deadline(), Some(fade_t + OCCLUDED_RETRY));
+
+    let hide_t = fade_t + Duration::from_secs(2);
+    overlay.hide();
+    overlay.backoff_step(BackoffEvent::Missed { missed: Missed::Occluded, paced: false, now: hide_t });
+    let hidden_before = overlay.backoff;
+    overlay.occluded_at(false, hide_t + Duration::from_millis(3));
+    assert_eq!(overlay.backoff, hidden_before, "hidden overlay must ignore uncover for backoff");
+
+    // Repeated cover/uncover/hide/reveal cycles keep resetting to 250 ms on real recovery.
+    let mut now = hide_t + Duration::from_secs(1);
+    for _ in 0..3 {
+        overlay.presence = Presence::Shown { occluded: false };
+        overlay.backoff_step(BackoffEvent::Revealed);
+        overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+        overlay.occluded_at(true, now);
+        overlay.missed_at(Missed::Occluded, false, false, now);
+        assert_eq!(overlay.backoff.deadline(), Some(now + OCCLUDED_RETRY));
+        now += Duration::from_millis(3);
+        overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+        overlay.occluded_at(false, now);
+        assert_eq!(overlay.backoff.deadline(), None);
+        assert_eq!(gate_turn(&overlay, now), frame::Turn::Draw);
+        overlay.hide();
+        assert_eq!(overlay.backoff.deadline(), None);
+        now += Duration::from_millis(50);
+    }
 }
 
 /// Any miss that sets a retry backs off: frames wait for it, a fading-out overlay's too,
@@ -178,4 +284,323 @@ fn a_turn_whose_frame_is_not_due_never_waits_on_the_present_thread() {
     assert_eq!(frame::claim(Some(Opportunity::UrgentNow), || waits += 1), Some(None));
     assert_eq!(frame::claim(None, || waits += 1), Some(None));
     assert_eq!(waits, 4);
+}
+
+#[derive(Default)]
+struct BackoffState;
+
+fn backoff_test_overlay(name: &'static str) -> Overlay<BackoffState> {
+    fn view(_: &BackoffState, _: &mut Cx<BackoffState>) -> El { crate::el() }
+    fn poll(_: &mut BackoffState, _: f64, _: &mut Tx) -> bool { false }
+    let app = AppSpec { poll: Some(poll), ..AppSpec::new(name, (30.0, 20.0), BackoffState::default, view) };
+    let (mut overlay, _handle) = Overlay::new(OverlaySpec::new(name, app.size, view), BackoffState, &app);
+    overlay.rt.wall_start = None;
+    overlay
+}
+
+fn gate_turn(overlay: &Overlay<BackoffState>, now: Instant) -> frame::Turn {
+    frame::turn(
+        frame::Gate {
+            prewarm: false,
+            occluded: overlay.presence.occluded(),
+            awaiting_frame: false,
+            dirty: overlay.dirty,
+            idle: overlay.idle,
+            retry: overlay.backoff.deadline(),
+            missed_this_turn: overlay.turn_frame.missed(),
+            held: false,
+        },
+        || now,
+    )
+}
+
+/// Applies the shared cross-platform occlusion-to-backoff transition used by `OverlayCore::occluded_at`.
+fn apply_occlusion_reading(overlay: &mut Overlay<BackoffState>, occluded: bool, now: Instant) {
+    let prior = overlay.presence;
+    if !overlay.presence.set_occluded(occluded) { return; }
+    overlay.idle = true;
+    overlay.quiet.step(frame::QuietEvent::Forget);
+    if !occluded && overlay.presence.drawing() {
+        overlay.dirty = true;
+        if let Some(event) = frame::uncover_backoff(prior, overlay.turn_frame.missed(), now) {
+            overlay.backoff_step(event);
+        }
+    }
+}
+
+/// Shown overlay records an occlusion miss at t = 0 and becomes visible on a later loop turn at
+/// +3 ms: drawing is permitted immediately at +3 ms instead of waiting until +250 ms (#3943).
+#[test]
+fn shown_overlay_uncover_on_later_turn_permits_draw_at_3ms() {
+    use crate::window::{Missed, OCCLUDED_RETRY};
+    let mut overlay = backoff_test_overlay("later-turn-3ms");
+    let t0 = crate::time::now();
+    overlay.presence = Presence::Shown { occluded: false };
+    apply_occlusion_reading(&mut overlay, true, t0);
+    overlay.missed_at(Missed::Occluded, false, false, t0);
+    assert_eq!(overlay.backoff.deadline(), Some(t0 + OCCLUDED_RETRY));
+    assert_eq!(overlay.wake_deadline(), Some(t0 + OCCLUDED_RETRY));
+
+    // Before uncovering on a later turn, an un-due check at +249 ms stays occluded without recheck.
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    assert_eq!(
+        gate_turn(&overlay, t0 + Duration::from_millis(249)),
+        frame::Turn::Occluded { recheck: false },
+    );
+
+    // Becoming visible on that later turn at +3 ms clears the occlusion retry immediately.
+    let t3 = t0 + Duration::from_millis(3);
+    apply_occlusion_reading(&mut overlay, false, t3);
+    assert_eq!(overlay.backoff.deadline(), None);
+    assert_eq!(overlay.wake_deadline(), None);
+    assert!(!overlay.backing_off(t3));
+    assert_eq!(gate_turn(&overlay, t3), frame::Turn::Draw);
+
+    // A fresh miss after recovery starts bounded backoff over at 250 ms (not 500 ms).
+    apply_occlusion_reading(&mut overlay, true, t3);
+    overlay.missed_at(Missed::Occluded, false, false, t3);
+    assert_eq!(overlay.backoff.deadline(), Some(t3 + OCCLUDED_RETRY));
+}
+
+/// Staying covered through consecutive occlusion misses keeps 250 ms -> 500 ms -> ... bounded backoff.
+#[test]
+fn covered_overlay_keeps_250ms_then_500ms_bounded_backoff() {
+    use crate::window::{Missed, OCCLUDED_MAX, OCCLUDED_RETRY};
+    let mut overlay = backoff_test_overlay("covered-backoff");
+    let mut now = crate::time::now();
+    overlay.presence = Presence::Shown { occluded: false };
+    apply_occlusion_reading(&mut overlay, true, now);
+
+    overlay.missed_at(Missed::Occluded, false, false, now);
+    assert_eq!(overlay.backoff.deadline(), Some(now + OCCLUDED_RETRY));
+    assert_eq!(overlay.wake_deadline(), Some(now + OCCLUDED_RETRY));
+
+    now += OCCLUDED_RETRY;
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    assert_eq!(gate_turn(&overlay, now), frame::Turn::Occluded { recheck: true });
+    overlay.missed_at(Missed::Occluded, false, false, now);
+    assert_eq!(overlay.backoff.deadline(), Some(now + OCCLUDED_RETRY * 2));
+    assert_eq!(overlay.wake_deadline(), Some(now + OCCLUDED_RETRY * 2));
+
+    // Additional misses stay capped at OCCLUDED_MAX (2 s).
+    for expected in [OCCLUDED_RETRY * 4, OCCLUDED_MAX, OCCLUDED_MAX] {
+        now = overlay.backoff.deadline().expect("covered miss keeps retry");
+        overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+        overlay.missed_at(Missed::Occluded, false, false, now);
+        assert_eq!(overlay.backoff.deadline(), Some(now + expected));
+    }
+}
+
+/// Repeated cover / uncover / hide / reveal cycles clear occlusion retries on real recovery and
+/// restart backoff cleanly at 250 ms without leaking stale deadlines.
+#[test]
+fn repeated_cover_uncover_hide_reveal_cycles_reset_cleanly() {
+    use crate::window::{BackoffEvent, Missed, OCCLUDED_RETRY};
+    let mut overlay = backoff_test_overlay("cycles");
+    let mut now = crate::time::now();
+
+    for _ in 0..4 {
+        overlay.presence = Presence::Shown { occluded: false };
+        overlay.backoff_step(BackoffEvent::Revealed);
+        overlay.dirty = true;
+        overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+
+        // Cover and hit two misses (250 ms then 500 ms).
+        apply_occlusion_reading(&mut overlay, true, now);
+        overlay.missed_at(Missed::Occluded, false, false, now);
+        assert_eq!(overlay.backoff.deadline(), Some(now + OCCLUDED_RETRY));
+        now += OCCLUDED_RETRY;
+        overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+        overlay.missed_at(Missed::Occluded, false, false, now);
+        assert_eq!(overlay.backoff.deadline(), Some(now + OCCLUDED_RETRY * 2));
+
+        // Uncover on a later turn: clears the 500 ms wait and draws immediately.
+        now += Duration::from_millis(3);
+        overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+        apply_occlusion_reading(&mut overlay, false, now);
+        assert_eq!(overlay.backoff.deadline(), None);
+        assert_eq!(overlay.wake_deadline(), None);
+        assert_eq!(gate_turn(&overlay, now), frame::Turn::Draw);
+
+        // Re-cover, miss (fresh 250 ms), then hide and reveal.
+        apply_occlusion_reading(&mut overlay, true, now);
+        overlay.missed_at(Missed::Occluded, false, false, now);
+        assert_eq!(overlay.backoff.deadline(), Some(now + OCCLUDED_RETRY));
+        overlay.hide();
+        assert_eq!(overlay.backoff.deadline(), None);
+        assert_eq!(overlay.wake_deadline(), None);
+        now += Duration::from_millis(100);
+    }
+}
+
+/// Duplicate visible reads (`visible -> visible`) must not clear an active deadline or reset its
+/// escalated backoff interval.
+#[test]
+fn duplicate_visible_reads_do_not_disturb_active_backoff() {
+    use crate::window::{Missed, OCCLUDED_RETRY};
+    let mut overlay = backoff_test_overlay("dup-visible");
+    let t0 = crate::time::now();
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.missed_at(Missed::Occluded, false, false, t0);
+    let expected_due = t0 + OCCLUDED_RETRY;
+    let snapshot = overlay.backoff;
+
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    let t1 = t0 + Duration::from_millis(3);
+    apply_occlusion_reading(&mut overlay, false, t1);
+    apply_occlusion_reading(&mut overlay, false, t1 + Duration::from_millis(1));
+    assert_eq!(overlay.backoff, snapshot, "visible -> visible must leave deadline and interval untouched");
+    assert_eq!(overlay.backoff.deadline(), Some(expected_due));
+    assert_eq!(gate_turn(&overlay, t1 + Duration::from_millis(1)), frame::Turn::BackedOff);
+
+    // Next occlusion miss still sees the doubled 500 ms interval (was not reset by duplicate read).
+    overlay.missed_at(Missed::Occluded, false, false, expected_due);
+    assert_eq!(overlay.backoff.deadline(), Some(expected_due + OCCLUDED_RETRY * 2));
+}
+
+/// Pending non-occlusion retry and pacing deadlines survive a shown `covered -> visible` transition
+/// on both later turns and the same turn as a miss — including `Outdated` / `Unconfigured`, whose
+/// duration matches `OCCLUDED_RETRY`.
+#[test]
+fn uncover_preserves_pending_non_occlusion_deadlines() {
+    use crate::window::{BackoffEvent, Missed, OCCLUDED_RETRY, TIMEOUT_RETRY, TIMER_FRAME};
+    let t0 = crate::time::now();
+    let cases: [(&str, BackoffEvent, Duration); 5] = [
+        ("timeout", BackoffEvent::Missed { missed: Missed::Timeout, paced: false, now: t0 }, TIMEOUT_RETRY),
+        ("outdated", BackoffEvent::Missed { missed: Missed::Outdated, paced: false, now: t0 }, OCCLUDED_RETRY),
+        ("unconfigured", BackoffEvent::Missed { missed: Missed::Unconfigured, paced: false, now: t0 }, OCCLUDED_RETRY),
+        ("hidden_missed", BackoffEvent::HiddenMissed { preparing: false, now: t0 }, TIMEOUT_RETRY),
+        ("timer_at", BackoffEvent::At(t0 + TIMER_FRAME), TIMER_FRAME),
+    ];
+
+    for same_turn in [false, true] {
+        for (label, event, wait) in cases {
+            let mut overlay = backoff_test_overlay("non-occlusion");
+            overlay.presence = Presence::Shown { occluded: false };
+            apply_occlusion_reading(&mut overlay, true, t0);
+            overlay.backoff_step(event);
+            if same_turn {
+                overlay.turn_frame.step(frame::TurnEvent::FrameMissed);
+            }
+            let due = t0 + wait;
+            let t_uncover = t0 + Duration::from_millis(3);
+            apply_occlusion_reading(&mut overlay, false, t_uncover);
+            assert_eq!(
+                overlay.backoff.deadline(),
+                Some(due),
+                "{label} (same_turn={same_turn}): non-occlusion deadline must survive uncover",
+            );
+            assert_eq!(overlay.wake_deadline(), Some(due));
+            assert_eq!(gate_turn(&overlay, t_uncover), frame::Turn::BackedOff);
+
+            overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+            assert_eq!(gate_turn(&overlay, due - Duration::from_millis(1)), frame::Turn::BackedOff);
+            assert_eq!(gate_turn(&overlay, due), frame::Turn::Draw);
+        }
+    }
+
+    // Overwriting an occlusion miss with a timeout tags the new deadline as non-occlusion;
+    // overwriting a timeout with an occlusion miss allows uncover to clear it.
+    let mut overlay = backoff_test_overlay("overwrite-cause");
+    overlay.presence = Presence::Shown { occluded: true };
+    overlay.missed_at(Missed::Occluded, false, false, t0);
+    let t1 = t0 + Duration::from_millis(1);
+    overlay.missed_at(Missed::Timeout, false, false, t1);
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    apply_occlusion_reading(&mut overlay, false, t1 + Duration::from_millis(2));
+    assert_eq!(overlay.backoff.deadline(), Some(t1 + TIMEOUT_RETRY));
+
+    apply_occlusion_reading(&mut overlay, true, t1 + Duration::from_millis(3));
+    overlay.missed_at(Missed::Occluded, false, false, t1 + Duration::from_millis(3));
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    apply_occlusion_reading(&mut overlay, false, t1 + Duration::from_millis(6));
+    assert_eq!(overlay.backoff.deadline(), None);
+}
+
+/// Hidden and fading-out overlays must never clear a pending occlusion retry deadline on an
+/// unoccluded reading.
+#[test]
+fn hidden_and_fading_out_overlays_preserve_occlusion_deadline() {
+    use crate::window::{BackoffEvent, Missed, OCCLUDED_RETRY};
+    let t0 = crate::time::now();
+    let t_uncover = t0 + Duration::from_millis(3);
+
+    // Hidden overlay leaves backoff completely untouched.
+    let mut hidden = backoff_test_overlay("hidden-preserve");
+    hidden.presence = Presence::Hidden { release_at: None };
+    hidden.backoff_step(BackoffEvent::Missed { missed: Missed::Occluded, paced: false, now: t0 });
+    let hidden_before = hidden.backoff;
+    apply_occlusion_reading(&mut hidden, false, t_uncover);
+    assert_eq!(hidden.backoff, hidden_before);
+
+    // Fading-out overlay (covered -> visible and visible -> visible) preserves pending occlusion retry.
+    for started_occluded in [true, false] {
+        let mut fading = backoff_test_overlay("fading-preserve");
+        fading.presence = Presence::FadingOut {
+            until: t0 + Duration::from_secs(1),
+            length: Duration::from_secs(1),
+            occluded: started_occluded,
+        };
+        fading.missed_at(Missed::Occluded, false, false, t0);
+        let due = t0 + OCCLUDED_RETRY;
+        fading.turn_frame.step(frame::TurnEvent::NewEvents);
+        apply_occlusion_reading(&mut fading, false, t_uncover);
+        assert!(!fading.presence.occluded());
+        assert_eq!(
+            fading.backoff.deadline(),
+            Some(due),
+            "fading-out (started_occluded={started_occluded}) must keep pending occlusion retry",
+        );
+        assert_eq!(gate_turn(&fading, t_uncover), frame::Turn::BackedOff);
+        assert_eq!(gate_turn(&fading, due), frame::Turn::Draw);
+    }
+}
+
+/// When a shown overlay uncovers in the same loop turn as an occlusion miss, the current-turn draw
+/// guard stays active (never spinning in one turn) while an immediate wake is scheduled for the
+/// next turn.
+#[test]
+fn same_turn_miss_and_uncover_guards_draw_and_schedules_immediate_wake() {
+    use crate::window::{Missed, OCCLUDED_RETRY};
+    let mut overlay = backoff_test_overlay("same-turn");
+    let t0 = crate::time::now();
+    overlay.presence = Presence::Shown { occluded: false };
+    apply_occlusion_reading(&mut overlay, true, t0);
+    overlay.missed_at(Missed::Occluded, false, false, t0);
+    assert_eq!(overlay.backoff.deadline(), Some(t0 + OCCLUDED_RETRY));
+
+    // Same loop turn (no NewEvents yet) at +3 ms.
+    let t1 = t0 + Duration::from_millis(3);
+    apply_occlusion_reading(&mut overlay, false, t1);
+    assert!(overlay.turn_frame.missed(), "same-turn miss guard must stay set");
+    assert_eq!(gate_turn(&overlay, t1), frame::Turn::BackedOff, "must not retry inside the miss turn");
+    assert_eq!(overlay.backoff.deadline(), Some(t1), "pending 250 ms wait pulls forward to an immediate wake");
+    assert_eq!(overlay.wake_deadline(), Some(t1), "event loop must wake immediately for the next turn");
+    assert!(!overlay.backing_off(t1));
+
+    // A duplicate visible read in the same turn must keep the immediate wake at t1.
+    apply_occlusion_reading(&mut overlay, false, t1 + Duration::from_millis(1));
+    assert_eq!(overlay.backoff.deadline(), Some(t1));
+
+    // Next turn without wake_due (e.g. WaitCancelled): gate already permits drawing at t1.
+    overlay.turn_frame.step(frame::TurnEvent::NewEvents);
+    assert_eq!(gate_turn(&overlay, t1), frame::Turn::Draw);
+
+    // Next turn with wake_due (ResumeTimeReached): lapses the immediate wake and keeps dirty set.
+    overlay.dirty = false;
+    overlay.wake_due(t1);
+    assert_eq!(overlay.backoff.deadline(), None);
+    assert_eq!(overlay.wake_deadline(), None);
+    assert!(overlay.dirty);
+    assert_eq!(gate_turn(&overlay, t1), frame::Turn::Draw);
+
+    // A fresh miss on the next turn starts over at 250 ms (not 500 ms).
+    apply_occlusion_reading(&mut overlay, true, t1);
+    overlay.missed_at(Missed::Occluded, false, false, t1);
+    assert_eq!(overlay.backoff.deadline(), Some(t1 + OCCLUDED_RETRY));
+
+    // If an occlusion deadline is already in the past on same-turn uncover, it is never pushed later.
+    let late = t1 + OCCLUDED_RETRY + Duration::from_millis(10);
+    apply_occlusion_reading(&mut overlay, false, late);
+    assert_eq!(overlay.backoff.deadline(), Some(t1 + OCCLUDED_RETRY));
 }
