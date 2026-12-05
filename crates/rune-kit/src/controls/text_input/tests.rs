@@ -585,3 +585,83 @@ fn caret_blink_opt_out_reaches_all_kit_text_fields() {
         assert_eq!(rt.wake_deadline(), None, "kit field {path} with caret_blink(false) must schedule zero wakes");
     }
 }
+
+#[test]
+fn caret_style_reaches_all_kit_text_fields() {
+    use std::time::Duration;
+    use crate::{CodeEditor, NumberField, NumberFieldState, TextArea, TextField, TextInput};
+
+    const ACCENT: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const STYLE: rune::CaretStyle = rune::CaretStyle::new()
+        .width(4.0)
+        .inset(1.0)
+        .radius(2.0)
+        .pulse(Duration::from_secs(1));
+
+    struct State {
+        ti: TextEdit,
+        ta: TextEdit,
+        tf: TextEdit,
+        nf: NumberFieldState,
+        ce: TextEdit,
+    }
+
+    let mut state = State {
+        ti: TextEdit::new("one"),
+        ta: TextEdit::new("two"),
+        tf: TextEdit::new("three"),
+        nf: NumberFieldState::new(Some(42.0)),
+        ce: TextEdit::new("let x = 1;"),
+    };
+    state.ti.focused = true;
+
+    let mut rt = Runtime::new(
+        state,
+        |s: &State, _| {
+            let k = Kit::neutral(true);
+            col()
+                .size(360.0, 420.0)
+                .child(TextInput::new(&s.ti).label("TI").caret_color(ACCENT).caret_style(STYLE).on_edit(|s: &mut State| &mut s.ti).build(&k).key("ti"))
+                .child(TextArea::new(&s.ta).label("TA").caret_color(ACCENT).caret_style(STYLE).rows(1).on_edit(|s: &mut State| &mut s.ta).build(&k).key("ta"))
+                .child(TextField::new("TF", &s.tf).caret_color(ACCENT).caret_style(STYLE).on_edit(|s: &mut State| &mut s.tf).build(&k).key("tf"))
+                .child(NumberField::new(&s.nf).label("NF").caret_color(ACCENT).caret_style(STYLE).on_edit(|s: &mut State| &mut s.nf).build(&k).key("nf"))
+                .child(CodeEditor::new(&s.ce).caret_color(ACCENT).caret_style(STYLE).rows(1).on_edit(|s: &mut State| &mut s.ce).build(&k).key("ce"))
+        },
+        (360.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    let ce_path = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.split('/').any(|seg| seg == "ce") && e.key.as_deref() == Some("input"))
+        .expect("CodeEditor inner input element")
+        .path;
+
+    for path in [
+        "ti/value/input".to_owned(),
+        "ta/input".to_owned(),
+        "tf/wrapper/input".to_owned(),
+        "nf/value/input".to_owned(),
+        ce_path,
+    ] {
+        let target = path.clone();
+        rt.update(move |_, tx| tx.focus(&target, false));
+        rt.frame(0.0);
+        let q = rt
+            .instances
+            .iter()
+            .find(|i| {
+                i.params[1] == rune::render::KIND_RECT
+                    && (i.rect[2] - 4.0).abs() < 0.01
+                    && (i.radii[0] - 2.0).abs() < 0.01
+                    && i.fill[0] > 0.9
+                    && i.fill[1] < 0.01
+            })
+            .unwrap_or_else(|| panic!("kit field {path} did not paint styled 4pt pill caret"));
+        assert_eq!(q.radii, [2.0; 4], "{path} radii");
+        assert!(rt.animating, "{path} pulse should animate continuously");
+    }
+}

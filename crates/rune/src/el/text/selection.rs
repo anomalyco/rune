@@ -189,6 +189,30 @@ impl El {
         }
         self
     }
+    /// Customizes the insertion caret's geometry (width, vertical inset, corner radius) and
+    /// optional smooth opacity pulse for a text field or [`El::caret_browsing`] selectable text.
+    ///
+    /// [`CaretStyle::default()`](crate::CaretStyle::default) preserves Rune's built-in 1.5 pt
+    /// sharp blinking caret without allocating extra text state. Non-finite and out-of-range
+    /// values are clamped via [`CaretStyle::sanitized`](crate::CaretStyle::sanitized). When
+    /// [`CaretStyle::pulse`](crate::CaretStyle::pulse) is `Some`, opacity eases smoothly with a
+    /// cosine curve and resets to full opacity on typing or caret movement, staying solid under
+    /// reduced motion, when the window is unfocused, when the OS disables caret blinking, when
+    /// [`El::caret_blink`]`(false)` is set, or after 60 s idle.
+    pub fn caret_style(mut self, style: crate::CaretStyle) -> Self {
+        let normalized = style.sanitized();
+        let stored = (!normalized.is_default()).then_some(normalized);
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.caret_style = stored;
+        }
+        if self.text.as_ref().is_some_and(|t| {
+            stored.is_some() || t.cold.get().is_some_and(|c| c.caret_style.is_some())
+        }) && let Some(t) = &mut self.text
+        {
+            t.cold.caret_style = stored;
+        }
+        self
+    }
     /// Lets people select this read-only text and copy it, as SwiftUI's
     /// `.textSelection(.enabled)`: drag across it, double-click a word, triple-click a paragraph,
     /// shift-click to extend; Cmd+C (Ctrl+C elsewhere) copies and Cmd+A selects all of it while it

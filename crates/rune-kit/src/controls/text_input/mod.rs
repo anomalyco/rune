@@ -213,6 +213,12 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.caret_blink(on));
             self
         }
+        /// Configures the insertion caret's geometry and optional smooth pulse animation
+        /// ([`El::caret_style`](rune::El::caret_style)).
+        pub fn caret_style(mut self, style: rune::CaretStyle) -> Self {
+            self.edits.visual(move |e| e.caret_style(style));
+            self
+        }
         /// The text selection highlight colour, keeping the caret colour
         /// ([`El::selection_color`](rune::El::selection_color)). Defaults to [`Kit::selection`].
         pub fn selection_color(mut self, color: Color) -> Self {

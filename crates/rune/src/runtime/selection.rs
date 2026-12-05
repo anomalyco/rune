@@ -19,6 +19,8 @@ pub(crate) mod touch_ui;
 pub(super) mod visibility;
 
 #[cfg(test)]
+mod caret_style_tests;
+#[cfg(test)]
 mod conceal_tests;
 #[cfg(test)]
 mod replace_tests;

@@ -34,8 +34,8 @@ use std::panic::Location;
 use std::rc::Rc;
 
 use rune::{
-    ClipboardContent, Color, FieldMenuContext, KeyEvent, LineFill, PointerPress, PopupMenu,
-    SelectionStyle, Span, TextEdit, TextStyle, Tx,
+    CaretStyle, ClipboardContent, Color, FieldMenuContext, KeyEvent, LineFill, PointerPress,
+    PopupMenu, SelectionStyle, Span, TextEdit, TextStyle, Tx,
 };
 
 use self::bind::{
@@ -116,6 +116,7 @@ pub struct CodeEditor {
     pub(super) line_fills: Vec<LineFill>,
     pub(super) caret_color: Option<Color>,
     pub(super) caret_blink: Option<bool>,
+    pub(super) caret_style: Option<CaretStyle>,
     pub(super) selection_color: Option<Color>,
     pub(super) selection_style: Option<SelectionStyle>,
     bind: Option<Rc<dyn Bind>>,
@@ -178,6 +179,7 @@ impl CodeEditor {
             line_fills: Vec::new(),
             caret_color: None,
             caret_blink: None,
+            caret_style: None,
             selection_color: None,
             selection_style: None,
             bind: None,
@@ -484,6 +486,12 @@ impl CodeEditor {
     /// Controls caret blinking while focused.
     pub fn caret_blink(mut self, on: bool) -> Self {
         self.caret_blink = Some(on);
+        self
+    }
+
+    /// Configures the insertion caret's geometry and optional smooth pulse animation.
+    pub fn caret_style(mut self, style: CaretStyle) -> Self {
+        self.caret_style = Some(style);
         self
     }
 

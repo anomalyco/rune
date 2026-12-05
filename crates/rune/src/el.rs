@@ -106,7 +106,7 @@ pub use scroll::ScrollFade;
 pub use scroll::ScrollSpec;
 pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, selection_off};
-pub use selection_style::SelectionStyle;
+pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::ElementShader;
 pub use shader::MAX_SHADER_UNIFORM_BYTES;
 pub use shader::MAX_SHADER_UNIFORM_FLOATS;

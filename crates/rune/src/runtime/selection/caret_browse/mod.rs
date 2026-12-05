@@ -298,11 +298,15 @@ impl RuntimeCore {
         let spec = n.text.as_ref()?;
         let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
+        let style = spec.cold.caret_style;
+        let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+        let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
         if let Some(pt) = spec.positioned() {
             let rect = [t[0], y, t[2], y + (t[3] - t[1])];
             let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, rect, 1.0);
             let c = pt.caret(byte)?;
-            return Some([tf.ox + c[0] * tf.sx, tf.oy + c[1] * tf.sy, 1.5, (c[3] * tf.sy).max(1.0)]);
+            let lx = if half > 0.0 { (c[0] * tf.sx - half).max(0.0) } else { c[0] * tf.sx };
+            return Some([tf.ox + lx, tf.oy + c[1] * tf.sy, width_pt, (c[3] * tf.sy).max(1.0)]);
         }
         let laid = n.text_layout.as_ref()?;
         let flow = laid.view();
@@ -312,9 +316,10 @@ impl RuntimeCore {
         let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / s, flow.flow());
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
-        let bb = flow.caret(drawn_byte, affinity, 1.5 * s);
+        let bb = flow.caret(drawn_byte, affinity, width_pt * s);
         let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-        Some([ox + bb.x0 as f32 / s, oy + bb.y0 as f32 / s, 1.5, h])
+        let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
+        Some([ox + lx, oy + bb.y0 as f32 / s, width_pt, h])
     }
 
     /// Unscrolled root-space text origin `[x, y]` in points for node `i`.

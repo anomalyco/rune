@@ -332,25 +332,30 @@ impl RuntimeCore {
         let n = &nodes[i];
         if let Some(inp) = n.input.as_ref() {
             if !inp.edit.focused { return None; }
+            let style = inp.caret_style;
+            let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+            let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
             if let Some(g) = inp.geometry.as_deref() {
                 let spec = n.text.as_ref()?;
                 let [x, y, h] = crate::el::TextGeometryLine::caret(g, &spec.content, caret_index(&inp.edit, &spec.content))?;
+                let lx = if half > 0.0 { (x - half).max(0.0) } else { x };
                 // From where the field is drawn (an ancestor's offset or live offset included), as
                 // its input method area and screen-reader runs are: the layout box leaves those
                 // out, and put the caret above the drawn line. The layout box before a first paint.
                 if let Some(r) = self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0) {
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-                    return Some([r[0] + x * z, r[1] + y * z, 1.5, h * z]);
+                    return Some([r[0] + lx * z, r[1] + y * z, width_pt, h * z]);
                 }
                 let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
-                return Some([t[0] + x, t[1] + self.stack_row_dy(nodes, i) + y, 1.5, h]);
+                return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
             }
             let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
-            let bb = laid.view().caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, 1.5 * s);
+            let bb = laid.view().caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, width_pt * s);
             let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-            return Some([x + bb.x0 as f32 / s, y + bb.y0 as f32 / s, 1.5, h]);
+            let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
+            return Some([x + lx, y + bb.y0 as f32 / s, width_pt, h]);
         }
         let (fi, byte, affinity) = self.caret_browse_focus_in(nodes)?;
         if fi != i { return None; }

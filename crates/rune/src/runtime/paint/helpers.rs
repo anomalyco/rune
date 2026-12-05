@@ -360,13 +360,99 @@ pub(in crate::runtime) fn emit_line_fills(instances: &mut Vec<Instance>, fills: 
     }
 }
 
+/// Horizontal centering shift (in device px or logical points matching `caret_w`'s units) for a
+/// custom-width caret. Returns `0.0` at the default 1.5 pt width so existing carets stay exact.
+#[inline]
+pub(in crate::runtime) fn caret_center_offset_px(style: Option<crate::CaretStyle>, caret_w: f32) -> f32 {
+    if style.is_some_and(|st| (st.width - crate::CaretStyle::DEFAULT_WIDTH).abs() > 1e-6) {
+        caret_w * 0.5
+    } else {
+        0.0
+    }
+}
+
+/// Applies the built-in 10% top/bottom line-box trim plus any extra [`crate::CaretStyle::inset`],
+/// clamping so the caret stays vertically centered with height at least `min(base_h, 1.0)` px.
+#[inline]
+pub(in crate::runtime) fn caret_vertical_span(
+    cy: f32,
+    h: f32,
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> (f32, f32) {
+    let base_inset = h * 0.1;
+    let base_h = h * 0.8;
+    let extra_pt = style.map_or(0.0, |st| st.inset);
+    if extra_pt <= 0.0 {
+        return (cy + base_inset, base_h);
+    }
+    let max_extra = (base_h - 1.0).max(0.0) * 0.5;
+    let extra = (extra_pt * s * scale).clamp(0.0, max_extra);
+    (cy + base_inset + extra, (base_h - 2.0 * extra).max(base_h.min(1.0)))
+}
+
+/// Computes the painted caret rectangle `[x, y, w, h]` in device pixels from layout origin
+/// `(origin_x, origin_y)` (device px), unscaled layout-space caret top-left `(bb_x0, bb_y0)` and
+/// `line_h`, element scale `scale`, display scale `s`, optional glide `glide_x`, and `style`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn caret_pixel_rect(
+    origin_x: f32,
+    origin_y: f32,
+    bb_x0: f32,
+    bb_y0: f32,
+    line_h: f32,
+    scale: f32,
+    s: f32,
+    glide_x: Option<f32>,
+    style: Option<crate::CaretStyle>,
+) -> [f32; 4] {
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    let caret_w = if (scale - 1.0).abs() <= 1e-5 {
+        (width_pt * s).round().max(1.0)
+    } else {
+        (width_pt * s * scale).max(1.0)
+    };
+    let half = caret_center_offset_px(style, caret_w);
+    let unshifted_x = bb_x0 * scale;
+    let local_x = if half > 0.0 { (unshifted_x - half).max(0.0) } else { unshifted_x };
+    let cx = origin_x + local_x;
+    let caret_x = if (scale - 1.0).abs() <= 1e-5 {
+        let gx = glide_x.unwrap_or(0.0);
+        (cx - gx).round() + gx
+    } else {
+        cx
+    };
+    let cy = origin_y + bb_y0 * scale;
+    let (caret_y, caret_h) = caret_vertical_span(cy, line_h * scale, scale, s, style);
+    [caret_x, caret_y, caret_w, caret_h]
+}
+
+/// Corner radius in device pixels for a painted caret rect, capped at half the shorter edge so
+/// radii `>= width * 0.5` yield pill caps.
+#[inline]
+pub(in crate::runtime) fn caret_radius_px(
+    rect: [f32; 4],
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> f32 {
+    let radius_pt = style.map_or(0.0, |st| st.radius);
+    if radius_pt <= 0.0 {
+        return 0.0;
+    }
+    (radius_pt * s * scale).clamp(0.0, rect[2].min(rect[3]).max(0.0) * 0.5)
+}
+
 /// Pixel caret and logical-point IME area use the same shaped cursor geometry.
 pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32, gliding: bool, scrolls: &mut HashMap<String, f32>) -> Option<([f32; 4], [f32; 4])> {
     let (spec, laid, input) = (n.text.as_ref()?, n.text_layout.as_ref()?, n.input.as_ref()?);
     let layout = laid.view();
     let e = &input.edit;
+    let style = input.caret_style;
     if let Some(g) = input.geometry.as_deref() {
-        return geometry_caret(g, &spec.content, e, r, scale, s);
+        return geometry_caret(g, &spec.content, e, r, scale, s, style);
     }
     let ins = n.inset.map(|v| v * scale * s);
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
@@ -377,15 +463,13 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
     if input.single_line && let Some(l) = laid.single() {
         x -= single_line_scroll(scrolls, &n.path, input, &spec.content, l, s, (x1 - x0) / scale.max(1e-4)) * scale;
     }
-    let bb = layout.caret(caret_index(e, &spec.content), e.affinity, 1.5 * s);
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    let bb = layout.caret(caret_index(e, &spec.content), e.affinity, width_pt * s);
     let (cx, cy) = (x + bb.x0 as f32 * scale, y + bb.y0 as f32 * scale);
-    let h = (if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s }) * scale;
-    let (caret_x, caret_w) = if (scale - 1.0).abs() <= 1e-5 {
-        let gx = if gliding { pixel_snap::text_glide(r[0]) } else { 0.0 };
-        ((cx - gx).round() + gx, (1.5 * s).round().max(1.0))
-    } else {
-        (cx, (1.5 * s * scale).max(1.0))
-    };
+    let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+    let h = line_h * scale;
+    let glide_x = gliding.then(|| pixel_snap::text_glide(r[0]));
+    let caret_rect = caret_pixel_rect(x, y, bb.x0 as f32, bb.y0 as f32, line_h, scale, s, glide_x, style);
     // The candidate window opens under the clause being converted, its left edge at the
     // clause's start, as it does in a native field; else at the caret.
     let area = match (e.preedit_target(), e.range().0) {
@@ -398,12 +482,20 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
         }
         (None, _) => [cx / s, cy / s, 2.0 * scale, h / s],
     };
-    Some(([caret_x, cy + h * 0.1, caret_w, h * 0.8], area))
+    Some((caret_rect, area))
 }
 
 /// `input_caret` for a field the app lays out (`El::text_geometry`): the caret and the input
 /// method's area from the app's lines, from the field's top-left `r` (device pixels).
-fn geometry_caret(g: &[crate::el::TextGeometryLine], content: &str, e: &crate::edit::TextEdit, r: [f32; 4], scale: f32, s: f32) -> Option<([f32; 4], [f32; 4])> {
+fn geometry_caret(
+    g: &[crate::el::TextGeometryLine],
+    content: &str,
+    e: &crate::edit::TextEdit,
+    r: [f32; 4],
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> Option<([f32; 4], [f32; 4])> {
     let at = |b: usize| crate::el::TextGeometryLine::caret(g, content, b.min(content.len()));
     let px = |v: f32| v * scale * s;
     let [gx, gy, gh] = at(caret_index(e, content))?;
@@ -417,7 +509,12 @@ fn geometry_caret(g: &[crate::el::TextGeometryLine], content: &str, e: &crate::e
         Some((Some(a), _)) => { let p = point(a); [p[0], p[1], 2.0 * scale, a[2] * scale] }
         _ => [cx / s, cy / s, 2.0 * scale, h / s],
     };
-    Some(([cx, cy + h * 0.1, (1.5 * s * scale).max(1.0), h * 0.8], area))
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    let caret_w = (width_pt * s * scale).max(1.0);
+    let half = caret_center_offset_px(style, caret_w);
+    let caret_x = if half > 0.0 { r[0] + (px(gx) - half).max(0.0) } else { cx };
+    let (caret_y, caret_h) = caret_vertical_span(cy, h, scale, s, style);
+    Some(([caret_x, caret_y, caret_w, caret_h], area))
 }
 
 /// Whether `looping`'s sampled value multiplies the element's opacity.

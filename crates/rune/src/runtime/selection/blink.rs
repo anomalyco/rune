@@ -1,13 +1,16 @@
-//! Explicit state machine (`rune::machine`) for focused text-caret blinking.
+//! Explicit state machine (`rune::machine`) for focused text-caret blinking and smooth pulsing.
 //!
 //! A focused text field (or `El::caret_browsing(true)` selectable text) paints its caret solid on
 //! focus and after every edit, caret move, selection change, IME update, or window refocus. While
 //! idle in an active window (`window_focused == Some(true)`) or a visible non-activating overlay
-//! (`KeyPolicy::None`) with reduced motion off, blinking
-//! enabled by both the OS and the element, and a collapsed non-composing caret, it alternates
-//! between `Visible` and `Hidden` at the platform's on/off periods, requesting one render-side
-//! wake per transition (`BlinkEffect::WakeAt`) and resting solid after `IDLE_TIMEOUT_SECS` so a
-//! forgotten window stops waking.
+//! (`KeyPolicy::None`) with reduced motion off, blinking enabled by both the OS and the element,
+//! and a collapsed non-composing caret:
+//! - Hard blink (`BlinkMode::Hard`) alternates between `Visible` and `Hidden` at the platform's
+//!   on/off periods, requesting one render-side wake per transition (`BlinkEffect::WakeAt`).
+//! - Smooth pulse (`BlinkMode::Pulse`, configured via `CaretStyle::pulse`) eases opacity with a
+//!   cosine curve in `[PULSE_MIN_ALPHA, 1.0]` driven continuously without view rebuilds.
+//!
+//! Both modes rest solid after `IDLE_TIMEOUT_SECS` so a forgotten window stops waking/drawing.
 
 use std::hash::{Hash, Hasher};
 
@@ -16,12 +19,39 @@ use rune_core::machine::{Attempt, Effects, Seq};
 use crate::NodeId;
 use crate::platform::caret_blink::CaretBlinkTiming;
 
-/// Seconds of caret inactivity after which blinking rests solid so a forgotten window stops waking.
+/// Seconds of caret inactivity after which blinking/pulsing rests solid so a forgotten window
+/// stops waking or animating.
 pub(crate) const IDLE_TIMEOUT_SECS: f64 = 60.0;
+/// Minimum opacity reached at the midpoint (`period * 0.5`) of a smooth caret pulse.
+pub(crate) const PULSE_MIN_ALPHA: f32 = 0.15;
 const EPS: f64 = 1e-9;
 
+/// Cosine-eased pulse opacity in `[PULSE_MIN_ALPHA, 1.0]`: starts at `1.0` when `elapsed == 0.0`,
+/// reaches `PULSE_MIN_ALPHA` at `elapsed == period * 0.5`, and returns smoothly to `1.0` at
+/// `elapsed == period`.
+#[inline]
+pub(crate) fn pulse_alpha(elapsed: f64, period: f64) -> f32 {
+    if !elapsed.is_finite() || !period.is_finite() || period <= 0.0 {
+        return 1.0;
+    }
+    let e = elapsed.max(0.0);
+    let phase = e.rem_euclid(period) / period;
+    let wave = 0.5 * (1.0 + (phase * std::f64::consts::TAU).cos());
+    let min = f64::from(PULSE_MIN_ALPHA);
+    (min + (1.0 - min) * wave).clamp(min, 1.0) as f32
+}
+
+/// How an eligible focused caret animates while idle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BlinkMode {
+    /// Discrete on/off blink using the platform timing (one wake per toggle, zero continuous frames).
+    Hard(CaretBlinkTiming),
+    /// Smooth cosine opacity pulse with full-cycle duration `period` in seconds.
+    Pulse { period: f64 },
+}
+
 /// Lightweight O(1) fingerprint of an active caret so focus switches, edits, caret moves, and
-/// selection changes restart the blink cycle to visible without scanning long drafts.
+/// selection changes restart the blink/pulse cycle to full opacity without scanning long drafts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CaretFingerprint {
     pub(crate) node: NodeId,
@@ -76,26 +106,33 @@ impl CaretFingerprint {
     }
 }
 
-/// Explicit phase of the caret blink state machine.
+/// Explicit phase of the caret blink/pulse state machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum BlinkState {
-    /// No blinking caret is active (unfocused, headless, reduced motion, OS blink disabled,
-    /// `El::caret_blink(false)`, range selection, IME composing, or caret clipped out of view).
+    /// No blinking or pulsing caret is active (unfocused, headless, reduced motion, OS blink
+    /// disabled, `El::caret_blink(false)`, range selection, IME composing, or caret clipped out).
     #[default]
     Inactive,
-    /// Caret is painted visible; flips to `Hidden` (or `Resting`) at `due`.
+    /// Hard blink: caret is painted visible; flips to `Hidden` (or `Resting`) at `due`.
     Visible {
         target: CaretFingerprint,
         started: f64,
         attempt: Attempt,
         due: f64,
     },
-    /// Caret is hidden in the off phase; flips to `Visible` (or `Resting`) at `due`.
+    /// Hard blink: caret is hidden in the off phase; flips to `Visible` (or `Resting`) at `due`.
     Hidden {
         target: CaretFingerprint,
         started: f64,
         attempt: Attempt,
         due: f64,
+    },
+    /// Smooth pulse (`CaretStyle::pulse`): opacity animates continuously with cosine easing.
+    Pulsing {
+        target: CaretFingerprint,
+        started: f64,
+        period: f64,
+        alpha: f32,
     },
     /// Caret was idle for `IDLE_TIMEOUT_SECS` and rests solid with zero wakes until `target`
     /// changes or explicit activity arrives.
@@ -111,13 +148,13 @@ pub(crate) enum BlinkEvent {
     Activity,
     /// Window lost focus, hid, or no blinking-eligible caret was painted this frame.
     Deactivate,
-    /// A blinking-eligible caret is being painted at `now` with `target` and `timing`.
+    /// A blinking- or pulsing-eligible caret is being painted at `now` with `target` and `mode`.
     Observe {
         target: CaretFingerprint,
-        timing: CaretBlinkTiming,
+        mode: BlinkMode,
         now: f64,
     },
-    /// Frame clock reached `now` for the armed timer `attempt`.
+    /// Frame clock reached `now` for the armed timer `attempt` (hard blink only).
     Tick {
         attempt: Attempt,
         now: f64,
@@ -155,7 +192,7 @@ fn sample_phase(started: f64, now: f64, timing: CaretBlinkTiming) -> Phase {
     }
 }
 
-/// Focused-caret blink state machine owned by `TextInputState`.
+/// Focused-caret blink/pulse state machine owned by `TextInputState`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CaretBlink {
     seq: Seq,
@@ -170,24 +207,51 @@ impl CaretBlink {
                 self.state = BlinkState::Inactive;
                 Effects::none()
             }
-            BlinkEvent::Observe { target, timing, now } => {
-                if !now.is_finite() || !timing.on.is_finite() || !timing.off.is_finite() || timing.on <= 0.0 || timing.off <= 0.0 {
+            BlinkEvent::Observe { target, mode, now } => {
+                if !now.is_finite() {
                     self.state = BlinkState::Inactive;
                     return Effects::none();
                 }
-                match self.state {
-                    BlinkState::Resting { target: prev } if prev == target => Effects::none(),
-                    BlinkState::Visible { target: prev, started, attempt, due }
-                        if prev == target && now + EPS >= started =>
-                    {
-                        self.advance_to(target, started, now, timing, Some((true, attempt, due)))
+                match mode {
+                    BlinkMode::Hard(timing) => {
+                        if !timing.on.is_finite() || !timing.off.is_finite() || timing.on <= 0.0 || timing.off <= 0.0 {
+                            self.state = BlinkState::Inactive;
+                            return Effects::none();
+                        }
+                        match self.state {
+                            BlinkState::Resting { target: prev } if prev == target => Effects::none(),
+                            BlinkState::Visible { target: prev, started, attempt, due }
+                                if prev == target && now + EPS >= started =>
+                            {
+                                self.advance_to(target, started, now, timing, Some((true, attempt, due)))
+                            }
+                            BlinkState::Hidden { target: prev, started, attempt, due }
+                                if prev == target && now + EPS >= started =>
+                            {
+                                self.advance_to(target, started, now, timing, Some((false, attempt, due)))
+                            }
+                            _ => self.start_visible(target, now, timing),
+                        }
                     }
-                    BlinkState::Hidden { target: prev, started, attempt, due }
-                        if prev == target && now + EPS >= started =>
-                    {
-                        self.advance_to(target, started, now, timing, Some((false, attempt, due)))
+                    BlinkMode::Pulse { period } => {
+                        if !period.is_finite() || period <= 0.0 {
+                            self.state = BlinkState::Inactive;
+                            return Effects::none();
+                        }
+                        match self.state {
+                            BlinkState::Resting { target: prev } if prev == target => Effects::none(),
+                            BlinkState::Pulsing { target: prev, started, period: prev_period, .. }
+                                if prev == target && (prev_period - period).abs() <= EPS && now + EPS >= started =>
+                            {
+                                self.advance_pulse(target, started, now, period);
+                                Effects::none()
+                            }
+                            _ => {
+                                self.state = BlinkState::Pulsing { target, started: now, period, alpha: 1.0 };
+                                Effects::none()
+                            }
+                        }
                     }
-                    _ => self.start_visible(target, now, timing),
                 }
             }
             BlinkEvent::Tick { attempt, now, timing } => {
@@ -212,6 +276,16 @@ impl CaretBlink {
         let attempt = self.seq.next();
         self.state = BlinkState::Visible { target, started: now, attempt, due };
         Effects::one(BlinkEffect::WakeAt(due))
+    }
+
+    fn advance_pulse(&mut self, target: CaretFingerprint, started: f64, now: f64, period: f64) {
+        let elapsed = (now - started).max(0.0);
+        if elapsed + EPS >= IDLE_TIMEOUT_SECS {
+            self.state = BlinkState::Resting { target };
+            return;
+        }
+        let alpha = pulse_alpha(elapsed, period);
+        self.state = BlinkState::Pulsing { target, started, period, alpha };
     }
 
     fn advance_to(
@@ -247,51 +321,74 @@ impl CaretBlink {
     }
 
     /// Whether the caret should be painted in the current state (`true` when solid, `Visible`,
-    /// or `Resting`; `false` only during the `Hidden` blink phase).
+    /// `Pulsing`, or `Resting`; `false` only during the hard-blink `Hidden` phase).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_visible(&self) -> bool {
         !matches!(self.state, BlinkState::Hidden { .. })
     }
 
-    /// Whether `node` is the currently tracked blinking caret target (so `CacheLayer` keeps it live).
+    /// Opacity multiplier in `[0.0, 1.0]` for the caret in the current state: `1.0` when solid,
+    /// `Visible`, or `Resting`; `0.0` during hard-blink `Hidden`; cosine-eased
+    /// `[PULSE_MIN_ALPHA, 1.0]` while `Pulsing`.
+    #[inline]
+    pub(crate) fn alpha(&self) -> f32 {
+        match self.state {
+            BlinkState::Inactive | BlinkState::Visible { .. } | BlinkState::Resting { .. } => 1.0,
+            BlinkState::Hidden { .. } => 0.0,
+            BlinkState::Pulsing { alpha, .. } => alpha,
+        }
+    }
+
+    /// Whether a smooth pulse animation is actively running this frame (requesting continuous
+    /// render-side repaints without view commits).
+    #[inline]
+    pub(crate) fn is_pulsing(&self) -> bool {
+        matches!(self.state, BlinkState::Pulsing { .. })
+    }
+
+    /// Whether `node` is the currently tracked blinking/pulsing caret target (so `CacheLayer`
+    /// keeps it live).
     #[inline]
     pub(crate) fn is_target_node(&self, node: NodeId) -> bool {
         match self.state {
             BlinkState::Visible { target, .. }
             | BlinkState::Hidden { target, .. }
+            | BlinkState::Pulsing { target, .. }
             | BlinkState::Resting { target } => target.node == node,
             BlinkState::Inactive => false,
         }
     }
 
-    /// Currently armed timer `(attempt, due)`, or `None` when inactive or resting.
+    /// Currently armed discrete blink timer `(attempt, due)`, or `None` when inactive, pulsing,
+    /// or resting.
     #[inline]
     pub(crate) fn due(&self) -> Option<(Attempt, f64)> {
         match self.state {
             BlinkState::Visible { attempt, due, .. } | BlinkState::Hidden { attempt, due, .. } => Some((attempt, due)),
-            BlinkState::Inactive | BlinkState::Resting { .. } => None,
+            BlinkState::Inactive | BlinkState::Pulsing { .. } | BlinkState::Resting { .. } => None,
         }
     }
 
-    /// Resets any active or resting blink on user or focus activity.
+    /// Resets any active or resting blink/pulse on user or focus activity.
     #[inline]
     pub(crate) fn activity(&mut self) {
-        let _ = self.step(BlinkEvent::Activity);
+        self.step(BlinkEvent::Activity);
     }
 
-    /// Deactivates blinking when no blinking-eligible caret is active.
+    /// Deactivates blinking/pulsing when no eligible caret is active.
     #[inline]
     pub(crate) fn deactivate(&mut self) {
-        let _ = self.step(BlinkEvent::Deactivate);
+        self.step(BlinkEvent::Deactivate);
     }
 
-    /// Advances an armed blink timer if `now` has reached its deadline.
+    /// Advances an armed hard-blink timer if `now` has reached its deadline.
     #[inline]
     pub(crate) fn tick_if_due(&mut self, now: f64, timing: Option<CaretBlinkTiming>) {
         if let (Some((attempt, due)), Some(timing)) = (self.due(), timing)
             && now + EPS >= due
         {
-            let _ = self.step(BlinkEvent::Tick { attempt, now, timing });
+            self.step(BlinkEvent::Tick { attempt, now, timing });
         }
     }
 
@@ -310,10 +407,11 @@ impl super::super::RuntimeCore {
         self.host.nonactivating_overlay || self.host.window_focused != Some(false)
     }
 
-    /// Whether this runtime's window and visibility state permit caret blinking: either natively
-    /// focused (`window_focused == Some(true)`) or a non-activating (`KeyPolicy::None`) overlay,
-    /// while visible (`live.visible()`) with reduced motion off and positive time scale. Headless
-    /// runtimes and unfocused regular/key-taking windows stay steady with zero wakes.
+    /// Whether this runtime's window and visibility state permit caret blinking or pulsing:
+    /// either natively focused (`window_focused == Some(true)`) or a non-activating
+    /// (`KeyPolicy::None`) overlay, while visible (`live.visible()`) with reduced motion off and
+    /// positive time scale. Headless runtimes and unfocused regular/key-taking windows stay steady
+    /// with zero wakes.
     #[inline]
     pub(in crate::runtime) fn caret_blink_eligible(&self) -> bool {
         (self.host.window_focused == Some(true) || self.host.nonactivating_overlay)
@@ -322,23 +420,34 @@ impl super::super::RuntimeCore {
             && self.time_scale > 0.0
     }
 
-    /// Steps the caret blink state machine for an on-screen caret and schedules its next
-    /// render-side wake when blinking is active. Returns whether the caret should paint this frame.
-    pub(in crate::runtime) fn caret_blink_visible(&mut self, target: CaretFingerprint, allow_blink: bool) -> bool {
-        let timing = (allow_blink && self.caret_blink_eligible())
+    /// Steps the caret blink/pulse state machine for an on-screen caret and schedules its next
+    /// discrete render-side wake when hard blinking is active (smooth pulse drives continuous
+    /// frames via `CaretBlink::is_pulsing()`). Returns the opacity multiplier in `[0.0, 1.0]`
+    /// (`0.0` means hidden this frame).
+    pub(in crate::runtime) fn caret_blink_alpha(
+        &mut self,
+        target: CaretFingerprint,
+        allow_blink: bool,
+        pulse: Option<std::time::Duration>,
+    ) -> f32 {
+        let mode = (allow_blink && self.caret_blink_eligible())
             .then_some(self.host.system_caret_blink)
-            .flatten();
-        let Some(timing) = timing else {
-            return true;
+            .flatten()
+            .map(|timing| match pulse {
+                Some(period) if !period.is_zero() => BlinkMode::Pulse { period: period.as_secs_f64() },
+                _ => BlinkMode::Hard(timing),
+            });
+        let Some(mode) = mode else {
+            return 1.0;
         };
         self.paint.caret_blink_seen = true;
         let now = self.clock;
-        for effect in self.edit.caret_blink.step(BlinkEvent::Observe { target, timing, now }) {
+        for effect in self.edit.caret_blink.step(BlinkEvent::Observe { target, mode, now }) {
             match effect {
                 BlinkEffect::WakeAt(due) => self.wake_for_clock(due),
             }
         }
-        self.edit.caret_blink.is_visible()
+        self.edit.caret_blink.alpha()
     }
 }
 

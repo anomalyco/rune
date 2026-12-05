@@ -170,6 +170,7 @@ pub use el::Anchor;
 pub use el::AutoComplete;
 pub use el::Autofill;
 pub use el::BoolHandler;
+pub use el::CaretStyle;
 pub use el::Current;
 pub use el::Cursor;
 pub use el::CursorImage;

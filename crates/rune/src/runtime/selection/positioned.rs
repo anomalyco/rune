@@ -158,25 +158,37 @@ impl RuntimeCore {
         } else if let Some((byte, aff)) = collapsed
             && let Some([cx_s, cy_s, _, ch_s]) = pt.caret(byte)
         {
-            let cx = tf.ox + cx_s * tf.sx;
+            let style = spec.cold.caret_style;
+            let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+            let caret_w = if (tk - 1.0).abs() <= 1e-5 {
+                (width_pt * s).round().max(1.0)
+            } else {
+                (width_pt * s * tk).max(1.0)
+            };
+            let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
+            let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
+            let cx = tf.ox + local_x;
+            let caret_x = if (tk - 1.0).abs() <= 1e-5 {
+                let gx = if b.gliding { crate::runtime::paint::pixel_snap::text_glide(b.r[0]) } else { 0.0 };
+                (cx - gx).round() + gx
+            } else {
+                cx
+            };
             let cy = tf.oy + cy_s * tf.sy;
             let ch = (ch_s * tf.sy).max(1.0);
-            let (caret_x, caret_w) = if (tk - 1.0).abs() <= 1e-5 {
-                let gx = if b.gliding { crate::runtime::paint::pixel_snap::text_glide(b.r[0]) } else { 0.0 };
-                ((cx - gx).round() + gx, (1.5 * s).round().max(1.0))
-            } else {
-                (cx, (1.5 * s * tk).max(1.0))
-            };
-            let caret_rect = [caret_x, cy + ch * 0.1, caret_w, ch * 0.8];
+            let (caret_y, caret_h) = crate::runtime::paint::helpers::caret_vertical_span(cy, ch, tk, s, style);
+            let caret_rect = [caret_x, caret_y, caret_w, caret_h];
             if super::visibility::rect_in_clip(caret_rect, b.clip) {
                 let caret_color = spec.cold.caret.unwrap_or_else(|| text_color.unwrap_or(spec.color));
                 let target = super::blink::CaretFingerprint::for_browse(n.id, byte, aff);
                 let allow_blink = !spec.flags.has(crate::el::TextFlags::NO_CARET_BLINK);
-                if self.caret_blink_visible(target, allow_blink) {
+                let blink_alpha = self.caret_blink_alpha(target, allow_blink, style.and_then(|st| st.pulse));
+                if blink_alpha > 0.0 {
+                    let radius = crate::runtime::paint::helpers::caret_radius_px(caret_rect, tk, s, style);
                     self.instances.push(rect_inst(
                         caret_rect,
-                        premul(caret_color, b.o, srgb),
-                        0.0,
+                        premul(caret_color, b.o * blink_alpha, srgb),
+                        radius,
                         b.clip,
                         b.fade,
                     ));
