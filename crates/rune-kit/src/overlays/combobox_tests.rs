@@ -263,7 +263,7 @@ fn split_build_inside_memo_and_resize_tracking() {
             if custom {
                 cb = cb.trigger(el().key("mcb-custom").w_full().h(28.0));
             }
-            col().w_full().clip().child(cb.build_trigger(&km))
+            col().w_full().clip_soft(0.0).child(cb.build_trigger(&km))
         });
         let mut layer = Vec::new();
         Combobox::new("mcb", &s.combo, &opts, |s: &mut MemoApp| &mut s.combo)

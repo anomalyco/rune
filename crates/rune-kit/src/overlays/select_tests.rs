@@ -897,7 +897,7 @@ fn match_trigger_width_tracks_resize_and_split_build_inside_memo() {
         let km = k.clone();
         let panel = rune::memo("sel-panel", open, move || {
             builds.set(builds.get() + 1);
-            col().w_full().clip().child(
+            col().w_full().clip_soft(0.0).child(
                 Select::new("msel", &["A", "B"])
                     .appearance(SelectAppearance::Field)
                     .fill()
