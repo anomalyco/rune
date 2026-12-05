@@ -77,7 +77,8 @@ pub(crate) fn el_flatten_reusable(e: &El) -> bool {
         && (c.growth.is_none() || indexed)
         && c.aspect_fit <= 0.0
         && c.above.is_none()
-        && c.input.is_none()
+        && !c.a11y.secure
+        && c.input.as_ref().is_none_or(|i| !i.edit.is_secure())
         && e.handlers.get().is_none_or(|h| h.modal.is_none())
         && e.text.as_ref().is_none_or(|t| !t.redacted)
         && e.memo_children().is_none_or(|m| m.reusable && !m.duplicate_keys)

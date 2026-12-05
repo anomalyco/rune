@@ -57,9 +57,10 @@ const LAYOUT_PER_BYTE: usize = 64;
 const LAYOUT_BASE: usize = 2048;
 
 /// Heap bytes of layouts kept after the commits that used them, so a view shown again after a
-/// while (a list returned to from a grid someone browsed) doesn't reshape: about 1,100 short
-/// labels or 48 KB of paragraphs.
-pub(crate) const STALE_BYTES: usize = 3 << 20;
+/// while (an inactive tab or a list returned to from a grid someone browsed) doesn't reshape:
+/// about 6,000 short labels or 256 KB of paragraphs. `TextSystem::rest` trims stale layouts when
+/// the window idles.
+pub(crate) const STALE_BYTES: usize = 16 << 20;
 
 /// Drops what `cache` hasn't used in the last two commits once it outgrows [`STALE_BYTES`],
 /// least recently used first. A view's layouts all share the commit it was last shown in, so

@@ -101,3 +101,41 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
     assert!(text.primary_traks.capacity() <= 64, "primary_traks shrank: {}", text.primary_traks.capacity());
     assert!(text.primary_axes.capacity() <= 64, "primary_axes shrank: {}", text.primary_axes.capacity());
 }
+
+#[test]
+fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0);
+    let pad = "a".repeat(440);
+    // 200 entries * (451 * 64 + 2048) = 6,182,400 B (~5.9 MiB): exceeds the former 3 MiB cap
+    // while fitting comfortably inside the 16 MiB STALE_BYTES budget.
+    let entries: Vec<String> = (0..200).map(|i| format!("entry {i:04} {pad}")).collect();
+    for s in &entries {
+        text.layout_rich(s, &[], style, 1.0, None);
+    }
+    let cost_before: usize = text.layouts.values().map(|e| e.cost as usize).sum();
+    assert!(cost_before > (3 << 20), "test corpus should exceed 3 MiB: {cost_before}");
+    assert!(cost_before < super::STALE_BYTES, "test corpus should fit inside STALE_BYTES: {cost_before}");
+    text.end_commit();
+
+    // Advance past the two-commit grace window while another tab is active.
+    for _ in 0..5 {
+        text.layout_rich("active tab header", &[], style, 1.0, None);
+        text.end_commit();
+    }
+    assert_eq!(text.cached_layout_count(), 201, "all 200 inactive-tab layouts stay cached past 2 commits");
+
+    // Switching back to the inactive tab must hit every layout without reshaping.
+    let shaped_before = text.shaped;
+    for s in &entries {
+        text.layout_rich(s, &[], style, 1.0, None);
+    }
+    assert_eq!(text.shaped, shaped_before, "warm tab switch reshaped zero entries");
+    text.end_commit();
+
+    // Another commit with a single label followed by rest drops every stale layout cleanly.
+    text.layout_rich("idle label", &[], style, 1.0, None);
+    text.end_commit();
+    text.rest();
+    assert_eq!(text.cached_layout_count(), 1, "rest trims stale entries back to last commit");
+}

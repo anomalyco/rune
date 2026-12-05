@@ -258,3 +258,175 @@ fn key_warning_handles_mixed_keyed_memo_and_unkeyed_siblings() {
     #[cfg(debug_assertions)]
     assert!(super::warned_at("#0"));
 }
+
+#[test]
+fn unkeyed_shift_beside_deep_reused_memo_still_warns_and_snaps() {
+    #[cfg(debug_assertions)]
+    let _scope = super::scope();
+    fn view(inserted: &bool, _: &mut Cx<bool>) -> El {
+        let card = memo("card", 0u32, || {
+            col().absolute(10.0, 10.0).size(80.0, 60.0).children([
+                el().size(20.0, 10.0),
+                row().children([
+                    el().size(10.0, 10.0),
+                    el().size(10.0, 10.0).on_press(|_: &mut bool| {}),
+                ]),
+            ])
+        });
+        let mut root = el().size(400.0, 300.0).child(card);
+        if *inserted {
+            root = root.child(el().absolute(300.0, 200.0).size(20.0, 20.0));
+        }
+        root.child(el().absolute(120.0, 100.0).size(60.0, 40.0).on_press(|_: &mut bool| {}))
+    }
+
+    let mut rt = Runtime::new(false, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+    let warnings = rt.commit.key_warnings().unwrap();
+    assert_eq!(warnings.len(), 1, "expected shift warning under #0: {warnings:?}");
+    assert!(warnings[0].contains("\"#0\""));
+}
+
+#[test]
+fn check_unkeyed_shifts_matches_full_scan_with_ordered_reordered_and_unkeyed_reused_spans() {
+    fn view(swapped: &bool, _: &mut Cx<bool>) -> El {
+        let a = memo("panel-a", 0u32, || {
+            col().size(80.0, 60.0).children([
+                el().size(10.0, 10.0),
+                el().size(10.0, 10.0),
+                el().size(10.0, 10.0).on_press(|_: &mut bool| {}),
+            ])
+        });
+        let b = memo("panel-b", 0u32, || {
+            col().size(80.0, 60.0).children([
+                el().size(10.0, 10.0),
+                el().size(10.0, 10.0),
+            ])
+        });
+        let mut root = el().size(400.0, 300.0);
+        if *swapped {
+            root = root
+                .child(b)
+                .child(el().absolute(10.0, 10.0).size(15.0, 15.0))
+                .child(a);
+        } else {
+            root = root.child(a).child(b);
+        }
+        // Unkeyed subtree whose root sits under #0 alongside shifted unkeyed siblings.
+        let unkeyed_box = col().absolute(120.0, if *swapped { 70.0 } else { 40.0 }).size(50.0, 30.0).children([
+            el().size(10.0, 10.0),
+            el().size(10.0, 10.0).on_press(|_: &mut bool| {}),
+        ]);
+        root.child(unkeyed_box)
+            .child(el().absolute(220.0, 80.0).size(50.0, 30.0).on_press(|_: &mut bool| {}))
+    }
+
+    let mut rt = Runtime::new(false, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let old_nodes = rt.core().tree.nodes.clone();
+    let old_a = old_nodes.iter().position(|n| n.key.as_deref() == Some("panel-a")).unwrap();
+    let old_b = old_nodes.iter().position(|n| n.key.as_deref() == Some("panel-b")).unwrap();
+
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+    let core = rt.core();
+    let new_nodes = &core.tree.nodes[..core.commit.memo.present_len];
+    let new_a = new_nodes.iter().position(|n| n.key.as_deref() == Some("panel-a")).unwrap();
+    let new_b = new_nodes.iter().position(|n| n.key.as_deref() == Some("panel-b")).unwrap();
+    assert!(new_b < new_a && old_a < old_b, "spans must be reordered in old_nodes");
+
+    let run = |reused: &[crate::runtime::memo_reuse::ReusedSpan]| {
+        #[cfg(debug_assertions)]
+        let _scope = super::scope();
+        let mut old_u = Vec::new();
+        let mut new_u = Vec::new();
+        let mut snap = Vec::new();
+        let mut warnings = Some(Vec::new());
+        super::check_unkeyed_shifts(
+            &old_nodes,
+            new_nodes,
+            reused,
+            &core.tree.node_index,
+            &core.commit.layout,
+            &mut warnings,
+            &mut old_u,
+            &mut new_u,
+            &mut snap,
+        );
+        (snap, warnings.unwrap())
+    };
+
+    let expected = run(&[]);
+    assert!(expected.0.iter().any(|&s| s), "expected at least one absolute unkeyed snap");
+    assert_eq!(expected.1.len(), 1, "expected shift warning: {:?}", expected.1);
+
+    // Reordered `old_start` (triggers `SkipRanges::Sorted`).
+    let reordered = [
+        crate::runtime::memo_reuse::ReusedSpan { new_start: new_b, old_start: old_b, len: 3, same_path: true, moved: false },
+        crate::runtime::memo_reuse::ReusedSpan { new_start: new_a, old_start: old_a, len: 4, same_path: true, moved: false },
+    ];
+    assert_eq!(run(&reordered), expected);
+
+    // Ordered spans including a non-`same_path` span (triggers `SkipRanges::Inline`).
+    let ordered = [
+        crate::runtime::memo_reuse::ReusedSpan { new_start: new_b, old_start: old_b, len: 3, same_path: false, moved: false },
+        crate::runtime::memo_reuse::ReusedSpan { new_start: new_a, old_start: old_a, len: 4, same_path: true, moved: false },
+    ];
+    assert_eq!(run(&ordered), expected);
+
+    // Unkeyed `same_path` span whose root moved when an unkeyed sibling was appended after it:
+    // the span root itself MUST still be counted, snapped, and scanned via `subtree_takes_input`.
+    fn append_view(extra: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = el().size(400.0, 300.0).child(
+            col().absolute(10.0, if *extra { 50.0 } else { 10.0 }).size(40.0, 20.0).children([
+                el().size(10.0, 10.0),
+                el().size(10.0, 10.0).on_press(|_: &mut bool| {}),
+            ]),
+        );
+        if *extra {
+            root = root.child(el().absolute(200.0, 10.0).size(20.0, 20.0));
+        }
+        root
+    }
+    let mut rt2 = Runtime::new(false, append_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt2.frame(0.0);
+    let old2 = rt2.core().tree.nodes.clone();
+    rt2.update(|s, _| *s = true);
+    rt2.frame(1.0 / 60.0);
+    let c2 = rt2.core();
+    let new2 = &c2.tree.nodes;
+    let run2 = |reused: &[crate::runtime::memo_reuse::ReusedSpan]| {
+        #[cfg(debug_assertions)]
+        let _scope = super::scope();
+        let mut old_u = Vec::new();
+        let mut new_u = Vec::new();
+        let mut snap = Vec::new();
+        let mut warnings = Some(Vec::new());
+        super::check_unkeyed_shifts(
+            &old2,
+            new2,
+            reused,
+            &c2.tree.node_index,
+            &c2.commit.layout,
+            &mut warnings,
+            &mut old_u,
+            &mut new_u,
+            &mut snap,
+        );
+        (snap, warnings.unwrap())
+    };
+    let unkeyed_span = [crate::runtime::memo_reuse::ReusedSpan {
+        new_start: 1,
+        old_start: 1,
+        len: 3,
+        same_path: true,
+        moved: false,
+    }];
+    let exp2 = run2(&[]);
+    assert_eq!(exp2.0.get(1).copied(), Some(true), "unkeyed span root must snap");
+    assert_eq!(exp2.1.len(), 1, "unkeyed span root with interactive child must warn");
+    assert_eq!(run2(&unkeyed_span), exp2);
+}
