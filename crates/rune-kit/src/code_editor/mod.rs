@@ -69,7 +69,7 @@ pub(super) enum EditorScrollBar {
 ///   auto-closing is opt-in ([`Self::auto_close_pairs`]).
 /// - Unwrapped lines with horizontal scrolling ([`Self::wrap`] defaults to `false`).
 /// - 4-space indentation with `Tab`/`Shift+Tab` indent/outdent and auto-indent on `Enter`.
-/// - Line-based `Home`/`End` on ([`Self::line_home_end`]) and spellcheck off.
+/// - Line-based `Home`/`End` on ([`Self::line_home_end`]), spellcheck off, and double-click trailing whitespace off on Windows ([`Self::trailing_space_on_double_click`]).
 pub struct CodeEditor {
     pub(super) edit: TextEdit,
     pub(super) site: &'static Location<'static>,
@@ -98,6 +98,7 @@ pub struct CodeEditor {
     pub(super) line_home_end: bool,
     pub(super) reveal_caret_on_focus: bool,
     pub(super) spellcheck: bool,
+    pub(super) trailing_space_on_double_click: bool,
     pub(super) invalid: bool,
     pub(super) read_only: bool,
     pub(super) state: State,
@@ -154,6 +155,7 @@ impl CodeEditor {
             line_home_end: true,
             reveal_caret_on_focus: false,
             spellcheck: false,
+            trailing_space_on_double_click: false,
             invalid: false,
             read_only: false,
             state: State::Rest,
@@ -378,6 +380,14 @@ impl CodeEditor {
     /// Enables or disables spellchecking (`false` by default for code).
     pub fn spellcheck(mut self, on: bool) -> Self {
         self.spellcheck = on;
+        self
+    }
+
+    /// Whether double-clicking a word on Windows also selects immediately following spaces and
+    /// tabs ([`El::trailing_space_on_double_click`](rune::El::trailing_space_on_double_click)).
+    /// Defaults to `false` for code.
+    pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
+        self.trailing_space_on_double_click = on;
         self
     }
 

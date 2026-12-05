@@ -500,7 +500,11 @@ impl RuntimeCore {
                                 // Not after a pill or replacement span: each is an atomic unit of its own.
                                 let is_atomic = e.pills().any(|(r, _)| (r.start, r.end) == origin)
                                     || e.replacements().iter().any(|(r, _)| (r.start, r.end) == origin);
-                                let origin = if unit == Unit::Word && !is_atomic { super::selectable::with_trailing_space(&e.text, origin) } else { origin };
+                                let origin = if unit == Unit::Word && !is_atomic && self.trailing_space_on_double_click_for(i) {
+                                    super::selectable::with_trailing_space(&e.text, origin)
+                                } else {
+                                    origin
+                                };
                                 self.edit.input_click.unit = unit;
                                 self.edit.input_click.origin = origin;
                                 e.set_selection(origin.0, origin.1);

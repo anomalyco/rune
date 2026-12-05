@@ -434,7 +434,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         transition, transition_motion, enter_in_instant, matched, matched_motion, above,
         above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, sticky,
         growth, glide, a11y, pixel_aspect, aspect_fit, material, help, help_icons, help_cut,
-        help_side, help_delay, help_anchor, help_open, data,
+        help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -484,6 +484,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && a.help_open == *help_open
         && a.data.len() == data.len()
         && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+        && a.trailing_space_on_double_click == *trailing_space_on_double_click
 }
 
 fn same_node(
