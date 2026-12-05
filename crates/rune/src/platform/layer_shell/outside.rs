@@ -1,10 +1,13 @@
-//! Wayland transparent outside-press catcher surface for a layer-shell overlay.
+//! Wayland transparent outside-press catcher surface(s) for a layer-shell overlay.
 //!
-//! Creates a second `wl_surface` / `zwlr_layer_surface_v1` on the overlay's own output and
-//! layer (all four edges anchored, size 0x0, exclusive zone `0` when the overlay resolves to
-//! `>= 0` or `-1` when `< 0`, `KeyboardInteractivity::None`, stretched 1x1 transparent pixel via
-//! `wp_viewporter` + `wp_single_pixel_buffer_manager_v1` or `wl_shm`, zero GPU texture) whose
-//! input region is the catcher's configured size minus caller-supplied holes and edge bands.
+//! Creates a `wl_surface` / `zwlr_layer_surface_v1` on the overlay's own output (or one per
+//! connected `wl_output` when `ConfiguredOverlay::outside_all_outputs(true)` is set), on the
+//! overlay's own layer or the fixed `ConfiguredOverlay::outside_layer` override (all four edges
+//! anchored, size 0x0, exclusive zone `0` when the overlay resolves to `>= 0` or `-1` when `< 0`,
+//! `KeyboardInteractivity::None`, stretched 1x1 transparent pixel via `wp_viewporter` +
+//! `wp_single_pixel_buffer_manager_v1` or `wl_shm`, zero GPU texture) whose input region is the
+//! catcher's configured size minus caller-supplied holes (overlay's own output only) and edge
+//! bands (every output).
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
@@ -14,7 +17,6 @@ use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1,
 };
@@ -22,21 +24,22 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
 use super::super::layer_shell_machine::outside as outside_machine;
 use super::globals::OutsidePixelSource;
 use super::{Input, LayerSurface, Over, State};
-use crate::OutsideArea;
+use crate::{OutsideArea, WaylandLayer};
 
-/// User data tag distinguishing the catcher's `wl_surface` from the overlay's own surface.
+/// User data tag distinguishing a catcher's `wl_surface` from the overlay's own surface.
 pub(super) struct CatcherSurface;
 
-/// User data tag distinguishing the catcher's `zwlr_layer_surface_v1` from the overlay's own role.
-pub(super) struct CatcherLayer;
+/// User data tag identifying a specific catcher's `zwlr_layer_surface_v1` instance across
+/// destroy/recreate turns.
+pub(super) struct CatcherLayer(u64);
 
 pub(super) enum CatcherWireEvent {
-    Configure { width: u32, height: u32 },
-    Closed,
+    Configure { id: u64, width: u32, height: u32 },
+    Closed { id: u64 },
 }
 
-/// Live Wayland protocol objects for an active catcher surface.
-pub(super) struct CatcherObjects {
+/// Live Wayland protocol objects for an active catcher surface on one output.
+struct CatcherObjects {
     surface: WlSurface,
     layer: ZwlrLayerSurfaceV1,
     viewport: WpViewport,
@@ -56,6 +59,51 @@ impl CatcherObjects {
     }
 }
 
+/// Per-output catcher lifecycle, gesture, and protocol state.
+struct CatcherSlot {
+    output: u32,
+    id: u64,
+    lifecycle: outside_machine::LifecycleState,
+    gesture: outside_machine::GestureState,
+    surface: Option<WlSurface>,
+    objects: Option<CatcherObjects>,
+    grown_holes: Vec<[i32; 4]>,
+    needs_commit: bool,
+}
+
+impl CatcherSlot {
+    fn new(output: u32) -> Self {
+        Self {
+            output,
+            id: 0,
+            lifecycle: outside_machine::LifecycleState::Inactive,
+            gesture: outside_machine::GestureState::default(),
+            surface: None,
+            objects: None,
+            grown_holes: Vec::new(),
+            needs_commit: false,
+        }
+    }
+}
+
+fn slot_ref(slots: &[CatcherSlot], output: u32) -> Option<&CatcherSlot> {
+    slots.iter().find(|s| s.output == output)
+}
+
+fn slot_mut(slots: &mut [CatcherSlot], output: u32) -> Option<&mut CatcherSlot> {
+    slots.iter_mut().find(|s| s.output == output)
+}
+
+fn ensure_slot(slots: &mut Vec<CatcherSlot>, output: u32) -> &mut CatcherSlot {
+    if let Some(idx) = slots.iter().position(|s| s.output == output) {
+        &mut slots[idx]
+    } else {
+        slots.push(CatcherSlot::new(output));
+        let last = slots.len() - 1;
+        &mut slots[last]
+    }
+}
+
 fn area_ref(area: Option<&OutsideArea>) -> outside_machine::AreaRef<'_> {
     match area {
         Some(area) => outside_machine::AreaRef { holes: area.holes.as_slice(), bands: area.bands },
@@ -67,25 +115,56 @@ fn area_ref(area: Option<&OutsideArea>) -> outside_machine::AreaRef<'_> {
 #[derive(Default)]
 pub(super) struct CatcherState {
     pub(super) namespace: Option<String>,
+    pub(super) all_outputs: bool,
+    pub(super) layer_override: Option<WaylandLayer>,
     pub(super) desired: Option<OutsideArea>,
-    pub(super) lifecycle: outside_machine::LifecycleState,
-    pub(super) gesture: outside_machine::GestureState,
-    pub(super) surface: Option<WlSurface>,
-    objects: Option<CatcherObjects>,
+    ended: bool,
+    next_id: u64,
+    slots: Vec<CatcherSlot>,
+    closed_outputs: Vec<u32>,
     pending_events: Vec<CatcherWireEvent>,
-    grown_holes: Vec<[i32; 4]>,
+}
+
+impl CatcherState {
+    pub(super) fn output_for_surface(&self, surface: &WlSurface) -> Option<u32> {
+        self.slots
+            .iter()
+            .find_map(|s| (s.surface.as_ref() == Some(surface)).then_some(s.output))
+    }
+
+    pub(super) fn touch_owner(&self, id: i32) -> Option<u32> {
+        self.slots.iter().find_map(|s| s.gesture.owns_touch(id).then_some(s.output))
+    }
+
+    pub(super) fn clear_surfaces(&mut self) {
+        for slot in &mut self.slots {
+            slot.surface = None;
+        }
+    }
+
+    fn output_for_id(&self, id: u64) -> Option<u32> {
+        self.slots.iter().find_map(|s| (s.objects.is_some() && s.id == id).then_some(s.output))
+    }
+
+    fn has_any_objects(&self) -> bool {
+        self.slots.iter().any(|s| s.objects.is_some())
+    }
+
+    fn suppress_output(&mut self, output: u32) {
+        if !self.all_outputs {
+            self.desired = None;
+        } else if !self.closed_outputs.contains(&output) {
+            self.closed_outputs.push(output);
+        }
+    }
+
+    fn remove_inactive_slot(&mut self, output: u32) {
+        self.slots.retain(|s| s.output != output || s.lifecycle.has_surface() || s.objects.is_some());
+    }
 }
 
 impl Dispatch<WlSurface, CatcherSurface> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlSurface,
-        _: wl_surface::Event,
-        _: &CatcherSurface,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
+    fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &CatcherSurface, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwlrLayerSurfaceV1, CatcherLayer> for State {
@@ -93,17 +172,17 @@ impl Dispatch<ZwlrLayerSurfaceV1, CatcherLayer> for State {
         state: &mut Self,
         layer: &ZwlrLayerSurfaceV1,
         event: zwlr_layer_surface_v1::Event,
-        _: &CatcherLayer,
+        &CatcherLayer(id): &CatcherLayer,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 layer.ack_configure(serial);
-                state.catcher.pending_events.push(CatcherWireEvent::Configure { width, height });
+                state.catcher.pending_events.push(CatcherWireEvent::Configure { id, width, height });
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                state.catcher.pending_events.push(CatcherWireEvent::Closed);
+                state.catcher.pending_events.push(CatcherWireEvent::Closed { id });
             }
             _ => {}
         }
@@ -111,43 +190,47 @@ impl Dispatch<ZwlrLayerSurfaceV1, CatcherLayer> for State {
 }
 
 impl Dispatch<WlBuffer, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlBuffer,
-        _: <WlBuffer as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
+    fn event(_: &mut Self, _: &WlBuffer, _: <WlBuffer as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WlShmPool, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlShmPool,
-        _: <WlShmPool as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
+    fn event(_: &mut Self, _: &WlShmPool, _: <WlShmPool as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl State {
-    pub(super) fn step_catcher_gesture(&mut self, event: outside_machine::GestureEvent) {
-        let Some(bounds) = self.catcher.lifecycle.mapped_size() else {
-            let _ = outside_machine::step_gesture(&mut self.catcher.gesture, event, (0, 0), &[]);
+    pub(super) fn step_catcher_gesture_on(
+        &mut self,
+        output: u32,
+        event: outside_machine::GestureEvent,
+    ) {
+        let Some(slot) = slot_mut(&mut self.catcher.slots, output) else {
+            return;
+        };
+        let Some(bounds) = slot.lifecycle.mapped_size() else {
+            for _ in outside_machine::step_gesture(&mut slot.gesture, event, (0, 0), &[]) {}
             return;
         };
         for effect in outside_machine::step_gesture(
-            &mut self.catcher.gesture,
+            &mut slot.gesture,
             event,
             bounds,
-            &self.catcher.grown_holes,
+            &slot.grown_holes,
         ) {
             let outside_machine::GestureEffect::Press(button) = effect;
             self.input.push(Input::OutsidePress(button));
+        }
+    }
+
+    pub(super) fn step_all_catcher_gestures(&mut self, event: outside_machine::GestureEvent) {
+        for slot in &mut self.catcher.slots {
+            let (bounds, holes) = match slot.lifecycle.mapped_size() {
+                Some(bounds) => (bounds, slot.grown_holes.as_slice()),
+                None => ((0, 0), &[][..]),
+            };
+            for effect in outside_machine::step_gesture(&mut slot.gesture, event, bounds, holes) {
+                let outside_machine::GestureEffect::Press(button) = effect;
+                self.input.push(Input::OutsidePress(button));
+            }
         }
     }
 }
@@ -187,9 +270,25 @@ fn create_transparent_buffer(source: OutsidePixelSource, qh: &QueueHandle<State>
 }
 
 impl LayerSurface {
-    /// Installs the catcher namespace and optional active area from `ConfiguredOverlay::outside`.
+    /// Installs the catcher namespace and optional active area with default single-output and
+    /// overlay-layer settings.
+    #[cfg(test)]
     pub fn configure_outside(&mut self, namespace: String, area: Option<OutsideArea>) {
+        self.configure_outside_with(namespace, area, false, None);
+    }
+
+    /// Installs the catcher namespace, optional active area, all-outputs coverage, and optional
+    /// fixed `WaylandLayer` override from `ConfiguredOverlay`.
+    pub fn configure_outside_with(
+        &mut self,
+        namespace: String,
+        area: Option<OutsideArea>,
+        all_outputs: bool,
+        layer: Option<WaylandLayer>,
+    ) {
         self.state.catcher.namespace = Some(namespace);
+        self.state.catcher.all_outputs = all_outputs;
+        self.state.catcher.layer_override = layer;
         self.set_outside(area);
     }
 
@@ -200,9 +299,12 @@ impl LayerSurface {
     }
 
     /// Sets or clears the active outside-press catcher area. Updating holes or edge bands on a
-    /// mapped catcher commits only the catcher surface and preserves an in-flight press outside
-    /// the new exclusions; `None` destroys the catcher.
+    /// mapped catcher commits only the affected catcher surface(s) and preserves an in-flight
+    /// press outside the new exclusions; `None` destroys all catchers.
     pub fn set_outside(&mut self, area: Option<OutsideArea>) {
+        if area.is_none() || self.state.catcher.desired.is_none() {
+            self.state.catcher.closed_outputs.clear();
+        }
         self.state.catcher.desired = area;
         self.reconcile_catcher();
     }
@@ -213,122 +315,223 @@ impl LayerSurface {
         )
     }
 
-    /// Stages `set_layer` on the catcher when its `zwlr_layer_surface_v1` supports v2+.
+    /// Stages `set_layer` on every live v2+ catcher unless pinned by `outside_layer`.
     /// Caller commits pending catcher state via [`Self::commit_catcher`].
-    pub(super) fn stage_catcher_layer(&mut self, layer: Layer) -> bool {
-        if let Some(objects) = &self.state.catcher.objects
-            && objects.layer.version() >= 2
-        {
-            objects.layer.set_layer(layer);
-            return true;
+    pub(super) fn stage_catcher_layer(&mut self, overlay_layer: WaylandLayer) -> bool {
+        if !outside_machine::catcher_follows_overlay_layer(self.state.catcher.layer_override) {
+            return false;
         }
-        false
+        let wl_layer = super::wayland_layer(overlay_layer);
+        let mut dirty = false;
+        for slot in &mut self.state.catcher.slots {
+            if let Some(objects) = &slot.objects
+                && objects.layer.version() >= 2
+            {
+                objects.layer.set_layer(wl_layer);
+                slot.needs_commit = true;
+                dirty = true;
+            }
+        }
+        dirty
     }
 
-    /// Stages `set_exclusive_zone` on the catcher when the resolved zone changed.
+    /// Stages `set_exclusive_zone` on every live catcher whose resolved zone changed.
     /// Caller commits pending catcher state via [`Self::commit_catcher`].
     pub(super) fn stage_catcher_exclusive_zone(&mut self) -> bool {
         let zone = self.desired_catcher_exclusive_zone();
-        if let Some(objects) = &mut self.state.catcher.objects
-            && objects.exclusive_zone != zone
-        {
-            objects.exclusive_zone = zone;
-            objects.layer.set_exclusive_zone(zone);
-            return true;
+        let mut dirty = false;
+        for slot in &mut self.state.catcher.slots {
+            if let Some(objects) = &mut slot.objects
+                && objects.exclusive_zone != zone
+            {
+                objects.exclusive_zone = zone;
+                objects.layer.set_exclusive_zone(zone);
+                slot.needs_commit = true;
+                dirty = true;
+            }
         }
-        false
+        dirty
     }
 
-    /// Commits pending catcher role state and flushes the Wayland connection.
+    /// Commits pending role state on every dirty catcher surface and flushes once.
     pub(super) fn commit_catcher(&mut self) {
-        let Some(objects) = &self.state.catcher.objects else {
-            return;
-        };
-        objects.surface.commit();
-        self.flush_checked();
+        let mut committed = false;
+        for slot in &mut self.state.catcher.slots {
+            if slot.needs_commit {
+                slot.needs_commit = false;
+                if let Some(objects) = &slot.objects {
+                    objects.surface.commit();
+                    committed = true;
+                }
+            }
+        }
+        if committed {
+            self.flush_checked();
+        }
     }
 
-    /// Updates the catcher's exclusive zone in place when the overlay's resolved zone changed.
+    /// Updates active catchers' exclusive zone in place when the overlay's resolved zone changed.
     pub(super) fn sync_catcher_exclusive_zone(&mut self) {
         if self.stage_catcher_exclusive_zone() {
             self.commit_catcher();
         }
     }
 
-    /// Permanently tears down the catcher when the owning overlay surface ends or drops.
+    /// Permanently tears down all catchers when the owning overlay surface ends or drops.
     pub(super) fn end_catcher(&mut self) -> bool {
+        self.state.catcher.ended = true;
         self.state.catcher.pending_events.clear();
-        let effects = outside_machine::step_lifecycle(
-            &mut self.state.catcher.lifecycle,
-            outside_machine::LifecycleEvent::End,
-        );
+        self.state.catcher.closed_outputs.clear();
+        let outputs: Vec<u32> = self.state.catcher.slots.iter().map(|s| s.output).collect();
         let mut destroyed = false;
-        for effect in effects {
-            if matches!(effect, outside_machine::LifecycleEffect::Destroy) {
-                self.destroy_catcher_objects();
-                destroyed = true;
+        for output in outputs {
+            if let Some(slot) = slot_mut(&mut self.state.catcher.slots, output) {
+                for effect in outside_machine::step_lifecycle(
+                    &mut slot.lifecycle,
+                    outside_machine::LifecycleEvent::End,
+                ) {
+                    if matches!(effect, outside_machine::LifecycleEffect::Destroy) {
+                        destroyed = true;
+                    }
+                }
             }
+            destroyed |= self.destroy_catcher_slot(output);
         }
-        if self.state.catcher.objects.is_some() {
-            self.destroy_catcher_objects();
-            destroyed = true;
-        }
+        self.state.catcher.slots.clear();
+        self.sync_catcher_seat();
         destroyed
     }
 
     pub(super) fn reconcile_catcher(&mut self) {
-        if self.state.readiness.closing() || self.state.readiness.closed() {
+        if self.state.catcher.ended
+            || self.state.readiness.closing()
+            || self.state.readiness.closed()
+        {
             if self.end_catcher() {
                 self.flush_checked();
             }
             return;
         }
 
+        let overlay_output = self.state.output.current();
         let mut sent = false;
         let pending = std::mem::take(&mut self.state.catcher.pending_events);
         for wire_event in pending {
-            let effects = match wire_event {
-                CatcherWireEvent::Closed => {
-                    // Compositor closed the catcher: clear desired area so we do not immediately
-                    // spin creating it again on the same turn.
-                    self.state.catcher.desired = None;
-                    outside_machine::step_lifecycle(
-                        &mut self.state.catcher.lifecycle,
-                        outside_machine::LifecycleEvent::CatcherClosed,
-                    )
+            match wire_event {
+                CatcherWireEvent::Closed { id } => {
+                    let Some(output) = self.state.catcher.output_for_id(id) else {
+                        continue;
+                    };
+                    // Compositor closed this catcher: suppress re-creation for this output so we
+                    // do not spin creating it again while leaving sibling outputs untouched.
+                    self.state.catcher.suppress_output(output);
+                    let effects = slot_mut(&mut self.state.catcher.slots, output).map(|slot| {
+                        outside_machine::step_lifecycle(
+                            &mut slot.lifecycle,
+                            outside_machine::LifecycleEvent::CatcherClosed,
+                        )
+                    });
+                    if let Some(effects) = effects {
+                        sent |= self.apply_catcher_effects(output, overlay_output, effects);
+                    }
+                    self.state.catcher.remove_inactive_slot(output);
                 }
-                CatcherWireEvent::Configure { width, height } => {
-                    let area = area_ref(self.state.catcher.desired.as_ref());
-                    outside_machine::step_lifecycle(
-                        &mut self.state.catcher.lifecycle,
-                        outside_machine::LifecycleEvent::Configure { width, height, area },
-                    )
+                CatcherWireEvent::Configure { id, width, height } => {
+                    let Some(output) = self.state.catcher.output_for_id(id) else {
+                        continue;
+                    };
+                    let effects = {
+                        let catcher = &mut self.state.catcher;
+                        let area = outside_machine::area_for_output(
+                            area_ref(catcher.desired.as_ref()),
+                            output,
+                            overlay_output,
+                        );
+                        slot_mut(&mut catcher.slots, output).map(|slot| {
+                            outside_machine::step_lifecycle(
+                                &mut slot.lifecycle,
+                                outside_machine::LifecycleEvent::Configure { width, height, area },
+                            )
+                        })
+                    };
+                    if let Some(effects) = effects {
+                        sent |= self.apply_catcher_effects(output, overlay_output, effects);
+                    }
+                    self.state.catcher.remove_inactive_slot(output);
                 }
-            };
-            sent |= self.apply_catcher_effects(effects);
+            }
         }
 
-        let area = self
-            .state
-            .catcher
-            .namespace
-            .as_ref()
-            .and(self.state.catcher.desired.as_ref())
-            .map(|area| outside_machine::AreaRef {
-                holes: area.holes.as_slice(),
-                bands: area.bands,
-            });
+        let overlay_ready = self.state.readiness.is_ready();
+        let has_active_area =
+            self.state.catcher.namespace.is_some() && self.state.catcher.desired.is_some();
         let protocols_available = self.globals.has_outside_catcher_protocols();
-        let sync_effects = outside_machine::step_lifecycle(
-            &mut self.state.catcher.lifecycle,
-            outside_machine::LifecycleEvent::Sync {
-                overlay_ready: self.state.readiness.is_ready(),
-                output: self.state.output.current(),
-                area,
-                protocols_available,
-            },
-        );
-        sent |= self.apply_catcher_effects(sync_effects);
+        let connected = if self.state.catcher.all_outputs && overlay_ready && has_active_area {
+            self.globals.output_ids()
+        } else {
+            Vec::new()
+        };
+        let targets = if overlay_ready && has_active_area {
+            outside_machine::target_outputs(
+                self.state.catcher.all_outputs,
+                overlay_output,
+                &connected,
+            )
+        } else {
+            Vec::new()
+        };
+        self.state.catcher.closed_outputs.retain(|id| targets.contains(id));
+
+        let existing: Vec<u32> = self.state.catcher.slots.iter().map(|s| s.output).collect();
+        for output in existing {
+            if !targets.contains(&output) || self.state.catcher.closed_outputs.contains(&output) {
+                let effects = slot_mut(&mut self.state.catcher.slots, output).map(|slot| {
+                    outside_machine::step_lifecycle(
+                        &mut slot.lifecycle,
+                        outside_machine::LifecycleEvent::Sync {
+                            overlay_ready: false,
+                            output: None,
+                            area: None,
+                            protocols_available,
+                        },
+                    )
+                });
+                if let Some(effects) = effects {
+                    sent |= self.apply_catcher_effects(output, overlay_output, effects);
+                }
+                self.state.catcher.remove_inactive_slot(output);
+            }
+        }
+
+        for output in targets {
+            if self.state.catcher.closed_outputs.contains(&output) {
+                continue;
+            }
+            let effects = {
+                let catcher = &mut self.state.catcher;
+                let area = catcher.desired.as_ref().map(|desired| {
+                    outside_machine::area_for_output(
+                        area_ref(Some(desired)),
+                        output,
+                        overlay_output,
+                    )
+                });
+                let slot = ensure_slot(&mut catcher.slots, output);
+                outside_machine::step_lifecycle(
+                    &mut slot.lifecycle,
+                    outside_machine::LifecycleEvent::Sync {
+                        overlay_ready,
+                        output: Some(output),
+                        area,
+                        protocols_available,
+                    },
+                )
+            };
+            sent |= self.apply_catcher_effects(output, overlay_output, effects);
+            self.state.catcher.remove_inactive_slot(output);
+        }
+
+        self.sync_catcher_seat();
         if sent {
             self.flush_checked();
         }
@@ -336,69 +539,76 @@ impl LayerSurface {
 
     fn apply_catcher_effects(
         &mut self,
+        output: u32,
+        overlay_output: Option<u32>,
         effects: crate::machine::Effects<outside_machine::LifecycleEffect>,
     ) -> bool {
         let mut sent = false;
         for effect in effects {
             match effect {
-                outside_machine::LifecycleEffect::Create { output } => {
-                    if self.create_catcher(output) {
+                outside_machine::LifecycleEffect::Create { output: target } => {
+                    if self.create_catcher(target) {
                         sent = true;
                     } else {
-                        let _ = outside_machine::step_lifecycle(
-                            &mut self.state.catcher.lifecycle,
-                            outside_machine::LifecycleEvent::CatcherClosed,
-                        );
-                        self.destroy_catcher_objects();
+                        self.abort_catcher_slot(target, false);
                     }
                 }
                 outside_machine::LifecycleEffect::Map { width, height, input_rects } => {
-                    if self.map_catcher(width, height, &input_rects) {
+                    if self.map_catcher(output, overlay_output, width, height, &input_rects) {
                         sent = true;
                     } else {
-                        let _ = outside_machine::step_lifecycle(
-                            &mut self.state.catcher.lifecycle,
-                            outside_machine::LifecycleEvent::CatcherClosed,
-                        );
-                        self.destroy_catcher_objects();
+                        self.abort_catcher_slot(output, true);
                         sent = true;
                     }
                 }
                 outside_machine::LifecycleEffect::Resize { width, height, input_rects } => {
-                    if let Some(objects) = &self.state.catcher.objects {
+                    if let Some(objects) = slot_ref(&self.state.catcher.slots, output).and_then(|s| s.objects.as_ref()) {
                         objects.viewport.set_destination(
                             width.min(i32::MAX as u32) as i32,
                             height.min(i32::MAX as u32) as i32,
                         );
                         self.apply_catcher_region(&objects.surface, &input_rects);
                         objects.surface.commit();
-                        let area = area_ref(self.state.catcher.desired.as_ref());
-                        self.state.catcher.grown_holes =
-                            outside_machine::normalize_area((width, height), area);
-                        self.state.step_catcher_gesture(outside_machine::GestureEvent::Invalidate);
+                        self.refresh_slot_exclusions(output, overlay_output, (width, height));
                         sent = true;
                     }
                 }
                 outside_machine::LifecycleEffect::UpdateRegion { input_rects } => {
-                    if let Some(objects) = &self.state.catcher.objects {
+                    if let Some(objects) = slot_ref(&self.state.catcher.slots, output).and_then(|s| s.objects.as_ref()) {
                         self.apply_catcher_region(&objects.surface, &input_rects);
                         objects.surface.commit();
-                        if let Some(size) = self.state.catcher.lifecycle.mapped_size() {
-                            let area = area_ref(self.state.catcher.desired.as_ref());
-                            self.state.catcher.grown_holes =
-                                outside_machine::normalize_area(size, area);
+                        if let Some(size) = slot_ref(&self.state.catcher.slots, output).and_then(|s| s.lifecycle.mapped_size()) {
+                            self.refresh_slot_exclusions(output, overlay_output, size);
                         }
-                        self.state.step_catcher_gesture(outside_machine::GestureEvent::Invalidate);
                         sent = true;
                     }
                 }
                 outside_machine::LifecycleEffect::Destroy => {
-                    self.destroy_catcher_objects();
+                    self.destroy_catcher_slot(output);
                     sent = true;
                 }
             }
         }
         sent
+    }
+
+    fn abort_catcher_slot(&mut self, output: u32, suppress: bool) {
+        if suppress {
+            self.state.catcher.suppress_output(output);
+        }
+        if let Some(slot) = slot_mut(&mut self.state.catcher.slots, output) {
+            for _ in outside_machine::step_lifecycle(&mut slot.lifecycle, outside_machine::LifecycleEvent::CatcherClosed) {}
+        }
+        self.destroy_catcher_slot(output);
+    }
+
+    fn refresh_slot_exclusions(&mut self, output: u32, overlay_output: Option<u32>, size: (u32, u32)) {
+        let catcher = &mut self.state.catcher;
+        let area = outside_machine::area_for_output(area_ref(catcher.desired.as_ref()), output, overlay_output);
+        if let Some(slot) = slot_mut(&mut catcher.slots, output) {
+            slot.grown_holes = outside_machine::normalize_area(size, area);
+        }
+        self.state.step_catcher_gesture_on(output, outside_machine::GestureEvent::Invalidate);
     }
 
     fn create_catcher(&mut self, output_id: u32) -> bool {
@@ -415,17 +625,23 @@ impl LayerSurface {
             return false;
         };
         let qh = self.queue.handle();
+        let id = self.state.catcher.next_id;
+        self.state.catcher.next_id = self.state.catcher.next_id.wrapping_add(1);
         let surface = self.globals.compositor().create_surface(&qh, CatcherSurface);
         let empty = self.globals.compositor().create_region(&qh, ());
         surface.set_input_region(Some(&empty));
         empty.destroy();
+        let wl_layer = super::wayland_layer(outside_machine::catcher_layer(
+            self.layer_config.layer,
+            self.state.catcher.layer_override,
+        ));
         let layer = shell.get_layer_surface(
             &surface,
             Some(&wl_output),
-            super::wayland_layer(self.layer_config.layer),
+            wl_layer,
             namespace,
             &qh,
-            CatcherLayer,
+            CatcherLayer(id),
         );
         let exclusive_zone = self.desired_catcher_exclusive_zone();
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
@@ -435,25 +651,28 @@ impl LayerSurface {
         let viewport = viewporter.get_viewport(&surface, &qh, ());
         // Initial bufferless commit; buffer attaches only after the catcher's first configure.
         surface.commit();
-        self.state.catcher.surface = Some(surface.clone());
-        self.state.catcher.objects = Some(CatcherObjects {
+        let slot = ensure_slot(&mut self.state.catcher.slots, output_id);
+        slot.id = id;
+        slot.surface = Some(surface.clone());
+        slot.objects = Some(CatcherObjects {
             surface,
             layer,
             viewport,
             buffer: None,
             exclusive_zone,
         });
-        self.state.want_catcher_pointer = true;
-        if self.seat.is_none() {
-            self.seat = self.globals.bind_seat(&qh);
-        }
-        if let Some(seat) = &self.seat {
-            self.state.update_seat(seat, &qh);
-        }
+        slot.needs_commit = false;
         true
     }
 
-    fn map_catcher(&mut self, width: u32, height: u32, input_rects: &[[i32; 4]]) -> bool {
+    fn map_catcher(
+        &mut self,
+        output_id: u32,
+        overlay_output: Option<u32>,
+        width: u32,
+        height: u32,
+        input_rects: &[[i32; 4]],
+    ) -> bool {
         let Some((_, source)) = self.globals.outside_catcher_globals() else {
             return false;
         };
@@ -465,7 +684,18 @@ impl LayerSurface {
         for &[x, y, w, h] in input_rects {
             region.add(x, y, w, h);
         }
-        let Some(objects) = &mut self.state.catcher.objects else {
+        let catcher = &mut self.state.catcher;
+        let area = outside_machine::area_for_output(
+            area_ref(catcher.desired.as_ref()),
+            output_id,
+            overlay_output,
+        );
+        let Some(slot) = slot_mut(&mut catcher.slots, output_id) else {
+            region.destroy();
+            buffer.destroy();
+            return false;
+        };
+        let Some(objects) = &mut slot.objects else {
             region.destroy();
             buffer.destroy();
             return false;
@@ -479,8 +709,7 @@ impl LayerSurface {
         region.destroy();
         objects.surface.commit();
         objects.buffer = Some(buffer);
-        let area = area_ref(self.state.catcher.desired.as_ref());
-        self.state.catcher.grown_holes = outside_machine::normalize_area((width, height), area);
+        slot.grown_holes = outside_machine::normalize_area((width, height), area);
         true
     }
 
@@ -494,21 +723,40 @@ impl LayerSurface {
         region.destroy();
     }
 
-    fn destroy_catcher_objects(&mut self) {
-        self.state.catcher.surface = None;
-        self.state.catcher.grown_holes.clear();
-        if self.state.over == Over::Catcher {
+    fn destroy_catcher_slot(&mut self, output: u32) -> bool {
+        if self.state.over == Over::Catcher(output) {
             self.state.over = Over::Outside;
         }
-        self.state.step_catcher_gesture(outside_machine::GestureEvent::Reset);
-        if let Some(objects) = self.state.catcher.objects.take() {
+        let Some(slot) = slot_mut(&mut self.state.catcher.slots, output) else {
+            return false;
+        };
+        slot.surface = None;
+        slot.grown_holes.clear();
+        slot.needs_commit = false;
+        for _ in outside_machine::step_gesture(
+            &mut slot.gesture,
+            outside_machine::GestureEvent::Reset,
+            (0, 0),
+            &[],
+        ) {}
+        if let Some(objects) = slot.objects.take() {
             objects.destroy();
+            return true;
         }
-        if self.state.want_catcher_pointer {
-            self.state.want_catcher_pointer = false;
-            if let Some(seat) = &self.seat {
-                self.state.update_seat(seat, &self.queue.handle());
-            }
+        false
+    }
+
+    fn sync_catcher_seat(&mut self) {
+        let want = self.state.catcher.has_any_objects();
+        if want == self.state.want_catcher_pointer {
+            return;
+        }
+        self.state.want_catcher_pointer = want;
+        if want && self.seat.is_none() {
+            self.seat = self.globals.bind_seat(&self.queue.handle());
+        }
+        if let Some(seat) = &self.seat {
+            self.state.update_seat(seat, &self.queue.handle());
         }
     }
 }

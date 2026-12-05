@@ -32,6 +32,75 @@ pub(crate) const fn catcher_exclusive_zone(overlay_exclusive_zone: i32) -> i32 {
     if overlay_exclusive_zone < 0 { -1 } else { 0 }
 }
 
+/// Resolves the `zwlr_layer_shell_v1` layer for outside-press catchers: returns `layer_override`
+/// when configured via `ConfiguredOverlay::outside_layer`, otherwise follows `overlay_layer`.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) const fn catcher_layer(
+    overlay_layer: crate::WaylandLayer,
+    layer_override: Option<crate::WaylandLayer>,
+) -> crate::WaylandLayer {
+    match layer_override {
+        Some(layer) => layer,
+        None => overlay_layer,
+    }
+}
+
+/// True when catchers should follow live `set_wayland_layer` updates on the owning overlay.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) const fn catcher_follows_overlay_layer(
+    layer_override: Option<crate::WaylandLayer>,
+) -> bool {
+    layer_override.is_none()
+}
+
+/// Returns the click-through exclusions for the catcher on `target_output`: `area.holes` apply
+/// only to the overlay's own output (`overlay_output == Some(target_output)`), while `area.bands`
+/// apply to every output.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) const fn area_for_output<'a>(
+    area: AreaRef<'a>,
+    target_output: u32,
+    overlay_output: Option<u32>,
+) -> AreaRef<'a> {
+    match overlay_output {
+        Some(own) if own == target_output => area,
+        _ => AreaRef { holes: &[], bands: area.bands },
+    }
+}
+
+/// Resolves the sorted, deduplicated `wl_output` global names that should host an outside-press
+/// catcher: only `overlay_output` when `all_outputs` is `false`, or every entry in
+/// `connected_outputs` when `all_outputs` is `true`.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) fn target_outputs(
+    all_outputs: bool,
+    overlay_output: Option<u32>,
+    connected_outputs: &[u32],
+) -> Vec<u32> {
+    if !all_outputs {
+        return overlay_output.into_iter().collect();
+    }
+    let mut out = connected_outputs.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Grows a catcher-local hole `[x, y, width, height]` (logical output/window points) outward to
 /// whole points and clips it to `[0, 0, bounds.0, bounds.1]`. Returns `None` for non-finite,
 /// non-positive, or out-of-bounds holes.

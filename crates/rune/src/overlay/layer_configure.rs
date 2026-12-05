@@ -297,7 +297,12 @@ impl OverlayCore {
             layer.uses_fractional_scale(),
         );
         if let Some(ns) = &self.outside_namespace {
-            layer.configure_outside(ns.clone(), showing.then(|| self.outside_area.clone()).flatten());
+            layer.configure_outside_with(
+                ns.clone(),
+                showing.then(|| self.outside_area.clone()).flatten(),
+                self.outside_all_outputs,
+                self.outside_layer,
+            );
         }
         layer.set_secure_focus(secure_focus);
         if let Some(wake) = crate::sync::lock_unpoisoned(&self.shared.wake).clone() {

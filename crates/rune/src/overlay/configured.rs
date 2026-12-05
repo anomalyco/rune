@@ -532,6 +532,33 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.on_outside_press = Some(on_press);
         self
     }
+    /// Covers every connected Wayland `wl_output` with its own outside-press catcher surface
+    /// instead of only the overlay's own output (default `false`).
+    ///
+    /// Requires [`Self::outside`]. Each output's catcher uses the same resolved exclusive zone
+    /// (`0` or `-1`) so panels and docks on every output keep their own clear area.
+    /// [`OutsideArea::holes`](crate::OutsideArea::holes) apply only to the overlay's own output;
+    /// [`OutsideArea::bands`](crate::OutsideArea::bands) apply to every output. Hot-plugged
+    /// outputs receive a catcher while the area is active, and removed outputs are torn down.
+    /// Ignored on other platforms.
+    pub fn outside_all_outputs(mut self, all: bool) -> Self {
+        self.outside_all_outputs = all;
+        self
+    }
+    /// Places the Wayland outside-press catcher on a fixed [`WaylandLayer`](crate::WaylandLayer)
+    /// instead of following the overlay's own layer (default: follow the overlay's layer).
+    ///
+    /// Requires [`Self::outside`]. Use [`WaylandLayer::Top`](crate::WaylandLayer::Top) while the
+    /// overlay sits on [`WaylandLayer::Overlay`](crate::WaylandLayer::Overlay) so other `Overlay`
+    /// surfaces (such as notification toasts or hot-corner strips) keep taking pointer input above
+    /// the catcher without manual holes; fullscreen windows still sit between `Top` and
+    /// `Overlay`. When set, catchers stay on `layer` across live
+    /// [`OverlayHandle::set_wayland_layer`](crate::OverlayHandle::set_wayland_layer) updates.
+    /// Ignored on other platforms.
+    pub fn outside_layer(mut self, layer: crate::WaylandLayer) -> Self {
+        self.outside_layer = Some(layer);
+        self
+    }
 }
 
 impl<T: 'static> OverlaySpec<T> {
@@ -547,7 +574,7 @@ impl<T: 'static> OverlaySpec<T> {
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
-            outside_namespace: None, on_outside_press: None,
+            outside_namespace: None, outside_all_outputs: false, outside_layer: None, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             wayland_surface: WaylandSurface::Layer,
         }

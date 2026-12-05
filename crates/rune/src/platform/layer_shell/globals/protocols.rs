@@ -316,6 +316,28 @@ impl SharedGlobals {
         Some(bound)
     }
 
+    /// Sorted, deduplicated registry global names for every `wl_output` currently advertised in
+    /// the shared registry. Reads the registry without binding any output.
+    pub(in crate::platform::layer_shell) fn output_ids(&self) -> Vec<u32> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        let mut ids: Vec<u32> = inner
+            .globals
+            .as_ref()
+            .map(|globals| {
+                globals.contents().with_list(|list| {
+                    list.iter()
+                        .filter(|g| g.interface == "wl_output")
+                        .map(|g| g.name)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Binds every currently advertised `wl_output` global (and any announced later) so surfaces
     /// created without an explicit output can identify outputs from `wl_surface.enter` / `leave`.
     pub(in crate::platform::layer_shell) fn bind_all_outputs(&self) {
