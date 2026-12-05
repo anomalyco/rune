@@ -14,12 +14,28 @@ use super::pacing::{Missed, OCCLUDED_MAX, OCCLUDED_RETRY, TIMEOUT_RETRY};
 use crate::machine::Effects;
 use crate::time::Instant;
 
+/// Why a pending retry deadline was armed, so a shown overlay uncovering can clear only an
+/// occlusion retry without dropping other retry or pacing waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryCause {
+    /// An occluded surface miss (`Missed::Occluded`).
+    Occluded,
+    /// A non-occlusion miss, hidden refresh, or unpaced timer-frame deadline.
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Retry {
+    at: Instant,
+    cause: RetryCause,
+}
+
 /// When the window may draw next, and the waits a miss of each kind gets. One miss is one
 /// `step`; the waits behind `at` are its only state that the deadline does not show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Backoff {
-    /// When the window may draw again; `None` when nothing waits.
-    at: Option<Instant>,
+    /// When the window may draw again and why; `None` when nothing waits.
+    at: Option<Retry>,
     /// The wait an occluded surface's miss gets, held to `OCCLUDED_RETRY..=OCCLUDED_MAX`.
     occluded: Duration,
     /// The wait a hidden launcher's refresh takes after no drawable, doubling likewise.
@@ -47,9 +63,15 @@ pub(crate) enum BackoffEvent {
     Lapsed,
     /// The window's occlusion changed: nothing waits, and the occluded wait starts over.
     Uncovered,
-    /// An overlay is shown or uncovered with a wait still set. It stands, so a covered frame's
-    /// re-check runs on time, and the occluded wait starts over.
+    /// An overlay is shown (or a fading-out overlay uncovers) with a wait still set. Any pending
+    /// deadline stands, and the occluded wait starts over.
     Revealed,
+    /// A shown overlay transitioned from occluded to visible: the occluded wait starts over and a
+    /// pending occlusion retry is cleared — or pulled forward to `immediate_wake` when a miss
+    /// already happened in the same event-loop turn, keeping the same-turn draw guard intact while
+    /// waking the next turn immediately. Non-occlusion deadlines stand unchanged.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    OverlayUncovered { immediate_wake: Option<Instant> },
     /// A frame presented: nothing waits, and both waits start over.
     Presented,
 }
@@ -65,7 +87,11 @@ impl Backoff {
     pub(crate) fn step(&mut self, event: BackoffEvent) -> Effects<BackoffEffect> {
         match event {
             BackoffEvent::Missed { missed, paced, now } => {
-                self.at = missed.retry(paced, now, &mut self.occluded);
+                let cause = match missed {
+                    Missed::Occluded => RetryCause::Occluded,
+                    Missed::Timeout | Missed::Outdated | Missed::Unconfigured => RetryCause::Other,
+                };
+                self.at = missed.retry(paced, now, &mut self.occluded).map(|at| Retry { at, cause });
                 match self.at {
                     Some(_) => Effects::one(BackoffEffect::StopPacing),
                     None => Effects::none(),
@@ -73,12 +99,12 @@ impl Backoff {
             }
             BackoffEvent::HiddenMissed { preparing, now } => {
                 // A first frame's deadline owns its retries; the window waits for none of its own.
-                self.at = (!preparing).then(|| now + self.hidden);
+                self.at = (!preparing).then(|| Retry { at: now + self.hidden, cause: RetryCause::Other });
                 if !preparing { self.hidden = (self.hidden * 2).min(OCCLUDED_MAX); }
                 Effects::none()
             }
             BackoffEvent::At(at) => {
-                self.at = Some(at);
+                self.at = Some(Retry { at, cause: RetryCause::Other });
                 Effects::none()
             }
             BackoffEvent::Lapsed => {
@@ -94,6 +120,18 @@ impl Backoff {
                 self.occluded = OCCLUDED_RETRY;
                 Effects::none()
             }
+            BackoffEvent::OverlayUncovered { immediate_wake } => {
+                self.occluded = OCCLUDED_RETRY;
+                if let Some(retry) = self.at
+                    && retry.cause == RetryCause::Occluded
+                {
+                    self.at = immediate_wake.map(|wake| Retry {
+                        at: retry.at.min(wake),
+                        cause: RetryCause::Occluded,
+                    });
+                }
+                Effects::none()
+            }
             BackoffEvent::Presented => {
                 self.at = None;
                 self.occluded = OCCLUDED_RETRY;
@@ -104,10 +142,10 @@ impl Backoff {
     }
 
     /// When the window may draw again, until it does.
-    pub(crate) fn deadline(&self) -> Option<Instant> { self.at }
+    pub(crate) fn deadline(&self) -> Option<Instant> { self.at.map(|retry| retry.at) }
 
     /// Whether the window is still waiting out a frame it couldn't draw at `now`.
-    pub(crate) fn waiting(&self, now: Instant) -> bool { self.at.is_some_and(|at| at > now) }
+    pub(crate) fn waiting(&self, now: Instant) -> bool { self.deadline().is_some_and(|at| at > now) }
 
     /// A window whose occluded and hidden waits start at `occluded` and `hidden`, as a long
     /// occluded spell or a test leaves them.
