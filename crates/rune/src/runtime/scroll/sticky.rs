@@ -351,7 +351,7 @@ impl RuntimeCore {
     /// Node `i`'s sticky edge, inset and whether the inset counts from its bottom: a `Hold`'s,
     /// else its own.
     #[inline]
-    pub(in crate::runtime) fn sticky_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
+    pub(crate) fn sticky_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
         self.scroll.sticky_of(&self.tree.nodes, i)
     }
 

@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use accesskit::{Action as Ak, Affine, Live, Node as AkNode, Role, Toggled};
 
+use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
 use super::tree::{Walk, element_id, hash_str, mix, rect};
 use crate::el::Checked;
@@ -92,7 +93,7 @@ impl RuntimeCore {
 
     /// A hash of everything [`Self::a11y_node`] and its text's lines and links read of node
     /// `i`, besides its children and the text inside it ([`Self::a11y_content_prints`]).
-    pub(super) fn a11y_print(&self, i: usize, role: Role, w: &Walk) -> u64 {
+    pub(super) fn a11y_print(&self, i: usize, role: Role, w: &Walk, rels: &Relations<'_>) -> u64 {
         let n = &self.tree.nodes[i];
         let mut h = rustc_hash::FxHasher::default();
         (role as u8).hash(&mut h);
@@ -113,11 +114,11 @@ impl RuntimeCore {
                 m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
             (m.row_span, m.column_span).hash(&mut h);
             (&m.role_description, m.multiselectable, m.required, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
-            [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| self.a11y_keyed(i, k)).map(|j| self.a11y_words(j))).hash(&mut h);
+            [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j))).hash(&mut h);
             if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
-            self.a11y_active_descendant(i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
-            m.controls.as_deref().and_then(|k| self.a11y_related_target(i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
-            m.owns.as_deref().and_then(|k| self.a11y_related_target(i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
+            rels.active_descendant(self, i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
+            m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
+            m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
         }
         n.text_cut(self.env.scale).hash(&mut h);
         let secure = n.is_secure();
@@ -237,7 +238,7 @@ impl RuntimeCore {
 
     /// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),
     /// independent of layout geometry. `None` when the element is not an active live root.
-    pub(super) fn a11y_live_sig(&self, i: usize, content_print: u64) -> Option<u64> {
+    pub(super) fn a11y_live_sig(&self, i: usize, content_print: u64, rels: &Relations<'_>) -> Option<u64> {
         let n = &self.tree.nodes[i];
         let live = n.a11y.live.or_else(|| roles::default_live(n.role))?;
         if live == crate::LiveRegion::Off { return None; }
@@ -248,7 +249,7 @@ impl RuntimeCore {
         n.label.hash(&mut h);
         if let Some(m) = n.a11y.more.as_deref() {
             m.value.hash(&mut h);
-            m.labelled_by.as_deref().and_then(|k| self.a11y_keyed(i, k)).map(|j| self.a11y_words(j)).hash(&mut h);
+            m.labelled_by.as_deref().and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j)).hash(&mut h);
             if let Some(r) = m.range { r.value.to_bits().hash(&mut h); }
         }
         if !secure {
@@ -279,7 +280,7 @@ impl RuntimeCore {
     }
 
     /// Node `i` as an AccessKit node of `role`, without its children.
-    pub(super) fn a11y_node(&self, i: usize, role: Role, w: &Walk) -> AkNode {
+    pub(super) fn a11y_node(&self, i: usize, role: Role, w: &Walk, rels: &Relations<'_>) -> AkNode {
         let n = &self.tree.nodes[i];
         let handlers = n.handlers.get();
         let input = n.input.as_deref();
@@ -297,7 +298,7 @@ impl RuntimeCore {
         let more = n.a11y.more.as_deref();
         // `El::labelled_by` and `El::described_by` read the words of the element they name, so
         // the relation holds wherever that element is, in or out of the tree sent.
-        let related = |k: Option<&str>| k.and_then(|k| self.a11y_keyed(i, k)).map(|j| self.a11y_words(j)).filter(|w| !w.is_empty());
+        let related = |k: Option<&str>| k.and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j)).filter(|w| !w.is_empty());
         let labelled = related(more.and_then(|m| m.labelled_by.as_deref()));
         let label = n.label.as_deref().filter(|l| !l.trim().is_empty()).or(labelled.as_deref());
         if let Some(label) = label { node.set_label(label); }
@@ -353,7 +354,7 @@ impl RuntimeCore {
                 Some(false) => node.set_sort_direction(accesskit::SortDirection::Descending),
                 None => {}
             }
-            if let Some(j) = self.a11y_active_descendant(i) { node.set_active_descendant(element_id(self.tree.nodes[j].id)); }
+            if let Some(j) = rels.active_descendant(self, i) { node.set_active_descendant(element_id(self.tree.nodes[j].id)); }
             if m.busy { node.set_busy(); }
             if m.multiselectable { node.set_multiselectable(); }
             if m.required { node.set_required(); }
@@ -389,10 +390,10 @@ impl RuntimeCore {
                     crate::Current::True => accesskit::AriaCurrent::True,
                 });
             }
-            if let Some(j) = m.controls.as_deref().and_then(|k| self.a11y_related_target(i, k)) {
+            if let Some(j) = m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)) {
                 node.set_controls(vec![element_id(self.tree.nodes[j].id)]);
             }
-            if let Some(j) = m.owns.as_deref().and_then(|k| self.a11y_related_target(i, k)) {
+            if let Some(j) = m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)) {
                 node.set_owns(vec![element_id(self.tree.nodes[j].id)]);
             }
         }
@@ -617,9 +618,8 @@ impl RuntimeCore {
         Some(A11yModalMask { included, outer_modal, ancestor })
     }
 
-    /// Whether node `j` appears in the accessibility tree (not hidden, exiting, unmounted,
-    /// transparent, inside a secure ancestor, occluded by a modal, or role-omitted).
-    pub(super) fn a11y_in_tree(&self, j: usize) -> bool {
+    /// Whether node `j` and its ancestors pass non-modal accessibility visibility checks.
+    pub(super) fn a11y_in_tree_visible(&self, j: usize) -> bool {
         let n = &self.tree.nodes[j];
         if n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || self.is_exiting(n.id) || !self.scene.contains(n.id) {
             return false;
@@ -631,6 +631,15 @@ impl RuntimeCore {
                 return false;
             }
             p = an.parent;
+        }
+        true
+    }
+
+    /// Whether node `j` appears in the accessibility tree (not hidden, exiting, unmounted,
+    /// transparent, inside a secure ancestor, occluded by a modal, or role-omitted).
+    pub(super) fn a11y_in_tree(&self, j: usize) -> bool {
+        if !self.a11y_in_tree_visible(j) {
+            return false;
         }
         if self.active_modal().is_some()
             && !self.modal_member(j)
@@ -653,13 +662,14 @@ impl RuntimeCore {
         static ON: OnceLock<bool> = OnceLock::new();
         static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
         if !*ON.get_or_init(|| std::env::var_os("RUNE_A11Y_WARN").is_none_or(|v| v != "0")) { return; }
+        let rels = Relations::lazy();
         for i in 0..self.tree.nodes.len() {
             let n = &self.tree.nodes[i];
             let field = n.input.is_some();
             if n.path.is_empty() || n.a11y.hidden || n.inert || !(field || roles::warn_nameless(n.role)) || !self.can_focus(i) { continue; }
             if n.label.as_deref().is_some_and(|l| !l.trim().is_empty()) { continue; }
             let more = n.a11y.more.as_deref();
-            if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| self.a11y_keyed(i, k)).is_some_and(|j| !self.a11y_words(j).is_empty()) { continue; }
+            if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| rels.keyed(self, i, k)).is_some_and(|j| !self.a11y_words(j).is_empty()) { continue; }
             if !field && (n.text.as_deref().is_some_and(|t| !super::text::spoken_text(t).trim().is_empty()) || !self.a11y_content_name(i).is_empty()) { continue; }
             if self.a11y_help_name(i).is_some() { continue; }
             let site: String = n.path.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
