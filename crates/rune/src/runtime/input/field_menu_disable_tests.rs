@@ -266,7 +266,7 @@ fn without_field_menu_suppresses_menus_across_triggers_while_keeping_caret_selec
         let rect = rt.drawn_box(i);
         let [ox, oy] = crate::runtime::text_origin(n, spec, flow, rect, s, 1.0);
         let pill = &spec.cold.pills[0];
-        let (bb, _) = flow.range_boxes(pill.start, pill.end, true)[0];
+        let (bb, _) = flow.range_boxes(pill.start as usize, pill.end as usize, true)[0];
         (ox + ((bb.x0 + bb.x1) * 0.5) as f32 / s, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
     };
     right_click_at(&mut rt, pill_pt.0, pill_pt.1);
