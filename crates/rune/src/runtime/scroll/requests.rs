@@ -228,8 +228,8 @@ pub(in crate::runtime) enum Event<'a> {
     Arrive(Request),
     /// A reveal placed its target: `from` and `to` are its viewport's offset before and after,
     /// and `first` says whether this is the placement that created it.
-    Place { first: bool, scope: Option<&'a str>, key: &'a str, viewport: &'a str,
-        center: bool, at_end: bool, from: f64, to: f64 },
+    Place { first: bool, scope: Option<&'a str>, key: &'a str, highlight: Option<&'a str>,
+        viewport: &'a str, center: bool, detach: bool, at_end: bool, from: f64, to: f64 },
     /// A virtual list's last row left the view: an end-pinned reveal follows the row that took
     /// its place.
     NewTail { viewport: &'a str, key: &'a str },
@@ -240,6 +240,9 @@ pub(in crate::runtime) enum Event<'a> {
     /// `Tx::stop_scroll` on `viewport`: drop any pending reveal targeting it, leaving other
     /// viewports' reveals and holds alone.
     Stop { viewport: &'a str },
+    /// `Tx::release_stick_bottom` on `viewport`: clear `at_end` and mark any pending reveal on
+    /// `viewport` detached so it does not re-pin `stick_bottom`.
+    ReleasePin { viewport: &'a str },
 }
 
 /// What placing a reveal asks of its viewport.
@@ -329,12 +332,14 @@ impl Transition for Event<'_> {
     fn apply(self, requests: &mut Requests) -> Effects<Effect> {
         match self {
             Event::Arrive(request) => requests.arrive(request),
-            Event::Place { first, scope, key, viewport, center, at_end, from, to } => {
+            Event::Place { first, scope, key, highlight, viewport, center, detach, at_end, from, to } => {
                 if first {
                     requests.arrive(Request::Reveal(Reveal { scope: scope.map(str::to_owned),
-                        key: key.to_owned(), viewport: viewport.to_owned(), center, at_end }));
+                        key: key.to_owned(), highlight: highlight.map(str::to_owned),
+                        viewport: viewport.to_owned(), center, detach, at_end }));
                 } else if let Some(r) = requests.reveals.iter_mut().find(|r| r.viewport == viewport) {
-                    r.at_end |= at_end;
+                    r.detach |= detach;
+                    r.at_end = !r.detach && (r.at_end || at_end);
                 }
                 if (to - from).abs() < 0.5 {
                     if first { return Effects::one(Effect::Rest); }
@@ -344,11 +349,20 @@ impl Transition for Event<'_> {
                 if let Some(r) = requests.reveals.iter_mut().find(|r| r.viewport == viewport && r.at_end) {
                     r.scope = None;
                     r.key = key.to_owned();
+                    r.highlight = None;
                 }
             }
             Event::Cancel => { requests.keeps.clear(); requests.reveals.clear(); }
             Event::Destination => requests.reveals.clear(),
             Event::Stop { viewport } => requests.reveals.retain(|r| r.viewport != viewport),
+            Event::ReleasePin { viewport } => {
+                for r in &mut requests.reveals {
+                    if r.viewport == viewport {
+                        r.at_end = false;
+                        r.detach = true;
+                    }
+                }
+            }
         }
         Effects::none()
     }
@@ -406,9 +420,15 @@ impl RuntimeCore {
         };
         let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty();
         if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
+        let released = if cold.scroll_releases.is_empty() {
+            Vec::new()
+        } else {
+            let keys = std::mem::take(&mut cold.scroll_releases);
+            self.release_stick_bottoms(&keys)
+        };
         if cold.scroll_to.is_empty() && !destination && !follow { return; }
         self.drop_scroll_holds();
-        for r in cold.scroll_to.drain(..) { self.reveal_row(app, &r, snaps); }
+        for r in cold.scroll_to.drain(..) { self.reveal_row(app, &r, snaps, &released); }
         if !destination && !follow { return; }
         self.step_scroll(0.0);
         if follow { self.follow_caret(app); }

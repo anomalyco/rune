@@ -101,6 +101,28 @@ impl RuntimeCore {
         }
     }
 
+    /// `Tx::release_stick_bottom`: detaches each named `stick_bottom` vertical viewport from
+    /// bottom-following without changing its scroll offset, halts any in-flight glide to the
+    /// bottom, and marks pending reveals on that viewport detached. Returns the released viewport
+    /// node IDs.
+    pub(in crate::runtime) fn release_stick_bottoms(&mut self, keys: &[String]) -> Vec<NodeId> {
+        let mut released = Vec::new();
+        for key in keys {
+            let Some(i) = self.scroll_viewport_on(key, false, true) else { continue };
+            if !self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom) { continue; }
+            let id = self.tree.nodes[i].id;
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.release_pin();
+            }
+            let viewport = self.tree.nodes[i].path.as_str();
+            self.scroll.requests.step(requests::Event::ReleasePin { viewport });
+            if !released.contains(&id) {
+                released.push(id);
+            }
+        }
+        released
+    }
+
     /// Each request moves the viewport keyed (or pathed) by its key, or the nearest one around
     /// it that scrolls an axis it asks for, clamped to its content. Axes the viewport doesn't
     /// scroll are left alone.
@@ -444,10 +466,29 @@ impl ScrollState {
     pub(in crate::runtime) fn still(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Still); }
 
     /// Follow the bottom from here (a pinned viewport keeps how its end last stepped).
-    pub(in crate::runtime) fn pin(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Pin); }
+    pub(in crate::runtime) fn pin(&mut self) {
+        self.let_down = false;
+        let _ = mode::step(&mut self.mode, mode::Event::Pin);
+    }
 
     /// Stop following the bottom, where it stands.
     pub(in crate::runtime) fn unpin(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Unpin); }
+
+    /// Stop following the bottom without changing the scroll offset, halting any in-flight glide
+    /// to the bottom and latching `let_down` so `step_scroll` does not immediately re-pin while
+    /// standing at `max` (including before content overflows).
+    pub(in crate::runtime) fn release_pin(&mut self) {
+        self.fold_slack();
+        if self.pinned() || matches!(self.mode, ScrollMode::Glide { to: GlideTo::Bottom, .. }) {
+            let _ = mode::step(&mut self.mode, mode::Event::Rest);
+            self.spring = None;
+        } else if let ScrollMode::Glide { to, .. } = &mut self.mode
+            && let GlideTo::Offset(y) = *to
+        {
+            *to = GlideTo::OffsetDetached(y);
+        }
+        self.let_down = true;
+    }
 
     /// Momentum and any glide stop; a pinned viewport stays pinned.
     pub(in crate::runtime) fn halt(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Halt); }
@@ -475,7 +516,7 @@ impl ScrollState {
             self.note_anchor_shift(actual);
             self.note_source(crate::ScrollSource::Programmatic);
         }
-        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::ShrunkEnd(to), .. } = &mut self.mode {
+        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to), .. } = &mut self.mode {
             *to = (*to + delta).max(0.0);
         }
     }

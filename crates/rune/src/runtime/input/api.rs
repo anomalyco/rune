@@ -286,6 +286,10 @@ impl<S: 'static> Runtime<S> {
     }
     #[inline(always)]
     pub fn scroll_at_bottom(&self, key: &str) -> Option<bool> { self.core().scroll_at_bottom(key) }
+    /// Whether the vertical scroll viewport keyed `key` (or the nearest one containing it) is
+    /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.
+    #[inline(always)]
+    pub fn scroll_pinned(&self, key: &str) -> Option<bool> { self.core().scroll_pinned(key) }
     /// Scrolls the focused element's enclosing vertical scroll container (or, when no focused
     /// ancestor is scrolled down, the largest visible scrolled-down vertical scroll container)
     /// back to `y = 0`, gliding smoothly unless reduced motion is active (such as an iOS

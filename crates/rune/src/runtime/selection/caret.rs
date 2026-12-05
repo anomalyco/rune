@@ -365,7 +365,7 @@ impl RuntimeCore {
         if self.focused_index().is_none()
             && let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p))
         {
-            self.reveal_row(app, &ScrollReveal::into_view(None, path), true);
+            self.reveal_row(app, &ScrollReveal::into_view(None, path), true, &[]);
             self.step_scroll(0.0);
         }
         let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {

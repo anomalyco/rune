@@ -389,6 +389,9 @@ pub(super) enum GlideTo {
     Bottom,
     /// An offset an app or a reveal asked for (`Tx::scroll_to`), while the content reaches it.
     Offset(f64),
+    /// Like [`Self::Offset`], but keeps a `stick_bottom` viewport detached if landing clamps to
+    /// the bottom (from a reveal composed with `Tx::release_stick_bottom`).
+    OffsetDetached(f64),
     /// The end a growth stack shrinks to under a reader who scrolled up (`ease_to_shrunk_end`),
     /// retargeted as its rows move.
     ShrunkEnd(f64),
@@ -399,7 +402,7 @@ impl GlideTo {
     pub(super) fn offset(self) -> Option<f64> {
         match self {
             GlideTo::Bottom => None,
-            GlideTo::Offset(to) | GlideTo::ShrunkEnd(to) => Some(to),
+            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) => Some(to),
         }
     }
 }

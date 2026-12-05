@@ -679,6 +679,9 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         { self.commit.last_commit_clock = self.clock; }
         self.commit.memo_since = self.commit.memo.next_pass();
+        if let Some(cold) = tx.cold().filter(|c| !c.scroll_releases.is_empty()) {
+            self.release_stick_bottoms(&cold.scroll_releases);
+        }
         for r in self.scroll.requests.reveals() {
             if r.at_end && let Some(&id) = self.tree.path_ids.get(&r.viewport)
                 && let Some(scroll) = self.scroll.scrolls.get_mut(&id)

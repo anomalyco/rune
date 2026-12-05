@@ -113,7 +113,10 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.scroll_input_begins();
-        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else { return };
+        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
+            return;
+        };
         self.interrupt_scroll_coast(Some((id, false)));
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         st.fold_slack();
@@ -128,6 +131,24 @@ impl RuntimeCore {
         log_event!(self, "wheel {dy:.1}");
         if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
+    }
+
+    /// When a downward wheel delta finds no viewport with room left to scroll (preserving outer
+    /// scroll chaining), re-arms `stick_bottom` follow on the innermost detached viewport sitting
+    /// at its bottom under `(x, y)`.
+    fn rearm_stick_bottom_on_wheel_down(&mut self, x: f32, y: f32, start: crate::runtime::gesture_dispatch::WheelStart) {
+        let at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+        };
+        let Some(id) = self.scroll_in_chain(at, false, |st| {
+            st.let_down && !st.pinned() && st.offset >= st.max - 0.5
+        }) else { return };
+        if self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom)
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+        {
+            st.pin();
+        }
     }
 
     /// A wheel, a notch, a hand glide or a fling lets go of the hover hold and scroll holds, and closes help.
@@ -191,6 +212,7 @@ impl RuntimeCore {
             return;
         }
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
             self.scroll_input_begins();
             return;
         };

@@ -75,6 +75,42 @@ impl Tx {
     pub fn scroll_center_in_instant(&mut self, scope: impl Into<String>, key: impl Into<String>) {
         self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center(Some(scope.into()), key.into(), false));
     }
+    /// Like [`Tx::scroll_center_in`], but skips scrolling when the target element or
+    /// [`crate::TextHighlight`] is already fully visible inside the viewport (clear of stuck
+    /// headers and [`El::scroll_margin`]). Glides on `tok::motion::GLIDE` when scrolling is
+    /// needed (a jump under [`Tx::instant`], reduced motion or a settled frame).
+    pub fn scroll_center_unless_visible_in(&mut self, scope: impl Into<String>, key: impl Into<String>) {
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center_unless_visible(Some(scope.into()), key.into(), true));
+    }
+    /// [`Tx::scroll_center_unless_visible_in`] without the glide.
+    pub fn scroll_center_unless_visible_in_instant(&mut self, scope: impl Into<String>, key: impl Into<String>) {
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center_unless_visible(Some(scope.into()), key.into(), false));
+    }
+    /// Atomically reveal the element or virtual row keyed `row` inside `scope` and vertically
+    /// centre the [`crate::TextHighlight`] keyed `highlight` anywhere inside `row`'s subtree
+    /// (even across keyed intermediate wrappers or when `row` contains `/`), falling back to
+    /// `row` when no highlight matches. Glides on `tok::motion::GLIDE` (a jump under
+    /// [`Tx::instant`], reduced motion or a settled frame).
+    ///
+    /// Compose with [`Tx::release_stick_bottom`] in the same transaction to keep a
+    /// `stick_bottom` viewport detached even if centring clamps to the bottom.
+    pub fn scroll_center_highlight_in(&mut self, scope: impl Into<String>, row: impl Into<String>, highlight: impl Into<String>) {
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center_highlight(Some(scope.into()), row.into(), highlight.into(), true));
+    }
+    /// [`Tx::scroll_center_highlight_in`] without the glide.
+    pub fn scroll_center_highlight_in_instant(&mut self, scope: impl Into<String>, row: impl Into<String>, highlight: impl Into<String>) {
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center_highlight(Some(scope.into()), row.into(), highlight.into(), false));
+    }
+    /// Like [`Tx::scroll_center_highlight_in`], but checks the highlight's laid-out bounds
+    /// against the viewport rect first and skips scrolling when it is already fully visible
+    /// (clear of stuck headers and [`El::scroll_margin`]).
+    pub fn scroll_center_highlight_unless_visible_in(&mut self, scope: impl Into<String>, row: impl Into<String>, highlight: impl Into<String>) {
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center_highlight_unless_visible(Some(scope.into()), row.into(), highlight.into(), true));
+    }
+    /// [`Tx::scroll_center_highlight_unless_visible_in`] without the glide.
+    pub fn scroll_center_highlight_unless_visible_in_instant(&mut self, scope: impl Into<String>, row: impl Into<String>, highlight: impl Into<String>) {
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center_highlight_unless_visible(Some(scope.into()), row.into(), highlight.into(), false));
+    }
     /// Glide the scroll viewport keyed `key` (or the one containing it) to its bottom, as a
     /// "jump to latest" button does. A `stick_bottom` viewport follows the end again once it
     /// lands. Long distances cut to two viewports from the end first; reduced motion jumps.
@@ -217,6 +253,30 @@ impl Tx {
     /// ```
     pub fn stop_scroll(&mut self, key: impl Into<String>) {
         self.cold_mut().scroll_stops.push(key.into());
+    }
+    /// Release `stick_bottom` bottom-following on the vertical scroll viewport keyed `key` (or
+    /// the nearest one containing it) without changing its current scroll offset. Also halts any
+    /// in-flight glide to the bottom ([`Tx::scroll_to_bottom`]) where it stands and prevents
+    /// pending reveals on that viewport from pinning to its end.
+    ///
+    /// Unlike [`Tx::stop_scroll`], which keeps an already-pinned viewport pinned, this detaches
+    /// even while standing at the bottom (including before content overflows), so newly appended
+    /// rows leave the reader where they are. Scrolling back to the bottom with the wheel,
+    /// trackpad, touch or keys (or calling [`Tx::scroll_to_bottom`]) re-arms `stick_bottom`
+    /// follow normally. Non-`stick_bottom` and missing viewports are quiet no-ops.
+    ///
+    /// Composing this with a reveal (such as [`Tx::scroll_center_in`] or
+    /// [`Tx::scroll_center_highlight_unless_visible_in_instant`]) in the same transaction keeps
+    /// the viewport detached even when the target is already visible or centring clamps to the
+    /// bottom.
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// // Hold the reader on the visible find match while new transcript output streams in.
+    /// tx.release_stick_bottom("chat");
+    /// ```
+    pub fn release_stick_bottom(&mut self, key: impl Into<String>) {
+        self.cold_mut().scroll_releases.push(key.into());
     }
     /// Keep the element keyed `key` (or at that path) where it shows on screen across the
     /// commit this handler causes, by moving the nearest vertical scroll viewport around it. A

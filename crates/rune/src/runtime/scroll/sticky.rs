@@ -57,8 +57,12 @@ pub(in crate::runtime) struct Hold {
 pub(in crate::runtime) struct Reveal {
     pub scope: Option<String>,
     pub key: String,
+    /// Optional `TextHighlight` key inside `key`'s subtree.
+    pub highlight: Option<String>,
     pub viewport: String,
     pub center: bool,
+    /// Keep a `stick_bottom` viewport detached even when landing clamps to its bottom.
+    pub detach: bool,
     /// Whether this reveal lands at the bottom of a `stick_bottom` viewport.
     pub at_end: bool,
 }
@@ -575,20 +579,18 @@ impl RuntimeCore {
             moved = true;
         }
         for r in self.scroll.requests.reveals() {
-            let target = (0..self.tree.nodes.len()).find(|&i| self.reveal_names(r, i))
-                .map(|i| (i, self.paint.drawn[i][1], self.paint.drawn[i][3]))
-                .or_else(|| {
-                    let (i, [_, y0, _, y1]) = self.highlight_target_in(&self.tree.nodes, r.scope.as_deref(), &r.key)?;
-                    if self.subtree_exiting(i) { return None; }
-                    let scale = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-                    let dy = (y0 - self.tree.nodes[i].target[1]) * scale;
-                    Some((i, self.paint.drawn[i][1] + dy, (y1 - y0).max(0.0) * scale))
-                });
-            let Some((i, drawn_top, drawn_h)) = target else { continue };
+            let Some((i, rect, is_whole_node)) = self.resolve_reveal_target(r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue };
+            let (drawn_top, drawn_h) = if is_whole_node {
+                (self.paint.drawn[i][1], self.paint.drawn[i][3])
+            } else {
+                let scale = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+                let dy = (rect[1] - self.tree.nodes[i].target[1]) * scale;
+                (self.paint.drawn[i][1] + dy, (rect[3] - rect[1]).max(0.0) * scale)
+            };
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.nodes[s].path == r.viewport) else { continue };
             let scale = self.paint.drawn_scale[s];
             if scale <= 1e-4 { continue; }
-            let Some(cover) = self.stuck_cover(&r.viewport, r.scope.as_deref(), &r.key) else { continue };
+            let Some(cover) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue };
             let cover = cover / f64::from(scale);
             let rel_top = f64::from((drawn_top - self.paint.drawn[s][1]) / scale) - cover;
             let height = f64::from(drawn_h / scale) + cover;
@@ -602,17 +604,25 @@ impl RuntimeCore {
             // A `Tx::scroll_center` glide follows its target once the target moves.
             if let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode {
                 if aim.offset().is_none_or(|g| (to - g).abs() >= 1.0 / 64.0) {
-                    let aim = if let GlideTo::ShrunkEnd(_) = aim { GlideTo::ShrunkEnd(to) } else { GlideTo::Offset(to) };
+                    let aim = match aim {
+                        GlideTo::ShrunkEnd(_) => GlideTo::ShrunkEnd(to),
+                        GlideTo::OffsetDetached(_) => GlideTo::OffsetDetached(to),
+                        GlideTo::Offset(_) | GlideTo::Bottom => if r.detach { GlideTo::OffsetDetached(to) } else { GlideTo::Offset(to) },
+                    };
                     st.mode = st.mode.to_glide_with(scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), aim, direct);
                 }
                 continue;
             }
             if (to - st.offset).abs() < 1.0 / 64.0 {
-                if growing { st.unpin(); }
+                if growing || r.detach {
+                    st.unpin();
+                    if r.detach && st.offset >= st.max - 0.5 { st.let_down = true; }
+                }
                 continue;
             }
             st.offset = to;
-            st.keep_land(stick && !growing);
+            st.keep_land(stick && !growing && !r.detach);
+            if r.detach && st.offset >= st.max - 0.5 { st.let_down = true; }
             st.moved();
             st.note_source(crate::ScrollSource::Programmatic);
             moved = true;
@@ -655,30 +665,27 @@ impl RuntimeCore {
         self.scroll.requests = requests;
     }
 
-    /// Whether node `i` is reveal `r`'s target element.
-    fn reveal_names(&self, r: &Reveal, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
-        n.named(&r.key) && !self.subtree_exiting(i)
-            && n.parent.is_none_or(|p| super::in_scope(&self.tree.nodes[p].path, r.scope.as_deref()))
-    }
-
     /// Whether reveal `r`'s target element or highlight is mounted in its viewport.
     fn reveal_mounted(&self, r: &Reveal) -> bool {
-        let in_viewport = |i: usize| self.viewport_of(i).is_some_and(|s| self.tree.nodes[s].path == r.viewport);
-        (0..self.tree.nodes.len()).any(|i| self.reveal_names(r, i) && in_viewport(i))
-            || self.highlight_target_in(&self.tree.nodes, r.scope.as_deref(), &r.key)
-                .is_some_and(|(i, _)| !self.subtree_exiting(i) && in_viewport(i))
+        self.resolve_reveal_target(r.scope.as_deref(), &r.key, r.highlight.as_deref())
+            .is_some_and(|(i, _, _)| self.viewport_of(i).is_some_and(|s| self.tree.nodes[s].path == r.viewport))
     }
 
     /// What a reveal of row `key` (within `scope`, when given) in viewport `path` must leave to
     /// stuck headers: `None` when the row is, or is inside, a header stuck in view (it shows
     /// already), else the height stuck headers cover at the viewport's top, which the reveal keeps
     /// the row clear of.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::runtime) fn stuck_cover(&self, path: &str, scope: Option<&str>, key: &str) -> Option<f64> {
+        self.stuck_cover_for(path, scope, key, None)
+    }
+
+    /// Like [`Self::stuck_cover`], also matching an optional `TextHighlight` key inside `key`.
+    pub(in crate::runtime) fn stuck_cover_for(&self, path: &str, scope: Option<&str>, key: &str, highlight: Option<&str>) -> Option<f64> {
         if !self.tree.has_sticky || self.scroll.stuck.len() != self.tree.nodes.len() || self.paint.drawn.len() != self.tree.nodes.len() { return Some(0.0) }
         let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
         let view = self.paint.drawn[s];
-        let row = self.live_named(scope, key).filter(|&r| self.viewport_of(r) == Some(s));
+        let row = self.resolve_reveal_target(scope, key, highlight).map(|(i, _, _)| i).filter(|&r| self.viewport_of(r) == Some(s));
         let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.nodes[p].parent).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p] != 0.0 && self.tree.nodes[p].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Left))));
         if let (Some(r), Some(_)) = (row, holder) {
             let d = self.paint.drawn[r];
