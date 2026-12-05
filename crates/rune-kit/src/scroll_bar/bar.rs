@@ -173,19 +173,8 @@ pub(super) fn thumb_on(at: ScrollPos, track: f32, min: f32) -> (f32, f32) {
 /// [`thumb_on`] along axis `a` (0 sideways, 1 down), in whole device pixels at `px` of them per
 /// point ([`ScrollBarStyle::device_pixels`]) when `px` isn't 0.
 pub(super) fn thumb_along(at: ScrollPos, track: f32, min: f32, a: usize, px: f32) -> (f32, f32) {
-    let (shown, max) = (at.viewport[a], at.max[a]);
-    // Chromium's (`ScrollbarTheme::ThumbLength`, `ThumbPosition`): the length rounded, the place
-    // truncated, and a thumb that has left the start by less than a pixel one pixel in.
-    if px > 0.0 {
-        let track = (track * px).round();
-        let len = (track * shown / (shown + max).max(1.0)).round().max((min * px).round()).min(track);
-        let pos = if max > 0.0 { (track - len) * (at.offset[a] / max).clamp(0.0, 1.0) } else { 0.0 };
-        let pos = if pos > 0.0 && pos < 1.0 { 1.0 } else { pos.trunc() };
-        return (pos / px, len / px);
-    }
-    let len = (track * shown / (shown + max).max(1.0)).max(min).min(track);
-    let top = if max > 0.0 { (track - len) * (at.offset[a] / max).clamp(0.0, 1.0) } else { 0.0 };
-    (top, len)
+    let g = rune_headless::scroll_bar::thumb_along(at, track, min, a, px);
+    (g.offset, g.length)
 }
 
 /// The content offset that puts the thumb's top at `top` on the track, clamped to the ends.
@@ -202,19 +191,14 @@ pub(super) fn offset_on(at: ScrollPos, track: f32, top: f32, min: f32) -> f32 {
 
 /// [`offset_on`] along axis `a`.
 pub(super) fn offset_along(at: ScrollPos, track: f32, top: f32, min: f32, a: usize, px: f32) -> f32 {
-    let travel = track - thumb_along(at, track, min, a, px).1;
-    if travel <= 0.0 {
-        return at.offset[a];
-    }
-    (top / travel * at.max[a]).clamp(0.0, at.max[a])
+    rune_headless::scroll_bar::offset_along(at, track, top, min, a, px)
 }
 
 /// The thumb track's length for a viewport at `at` leaving `corner` points clear at its far end
 /// (excluding any end arrow buttons), and whether a bar shows on it at all.
 pub(super) fn track_len_with(at: ScrollPos, t: &Track, corner: f32) -> (f32, bool) {
     let a = t.along();
-    let len = at.viewport[a] - t.top - 2.0 * t.inset - corner - 2.0 * t.arrow;
-    (len, at.max[a] > 0.5 && len >= t.min_thumb)
+    rune_headless::scroll_bar::track_length(at.viewport[a], at.max[a], t.top, t.inset, corner, t.arrow, t.min_thumb)
 }
 
 /// Corner clearance `(vertical, horizontal)` when both bars on an [`El::scroll_xy`] viewport

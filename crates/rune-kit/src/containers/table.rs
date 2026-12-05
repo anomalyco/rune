@@ -38,7 +38,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use rune::{Align, Color, Drag, El, KeyEvent, Phase, TextStyle, Tx};
+use rune::{Align, Color, Drag, El, KeyEvent, TextStyle, Tx};
+use rune_headless::table::{
+    self as htable, ColumnResizeDrag, ColumnResizeUpdate,
+};
 
 use crate::Kit;
 use crate::grip::Grip;
@@ -50,31 +53,9 @@ mod tree;
 mod view;
 mod window;
 
+pub use rune_headless::table::SortDir;
 pub use tree::TableRowNesting;
 pub use view::Table;
-
-/// Which way a column sorts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SortDir {
-    Ascending,
-    Descending,
-}
-
-impl SortDir {
-    pub fn flip(self) -> SortDir {
-        match self {
-            SortDir::Ascending => SortDir::Descending,
-            SortDir::Descending => SortDir::Ascending,
-        }
-    }
-    /// Applies the direction to an ascending comparison.
-    pub fn apply(self, o: std::cmp::Ordering) -> std::cmp::Ordering {
-        match self {
-            SortDir::Ascending => o,
-            SortDir::Descending => o.reverse(),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Width {
@@ -251,7 +232,7 @@ impl TableColumn {
     }
     /// `w` within the column's min and max.
     pub fn clamp(&self, w: f32) -> f32 {
-        w.max(self.min).min(self.max.max(self.min))
+        htable::clamp_column_width(w, self.min, self.max)
     }
     /// Sizes `el` (a header or body cell) to this column's declared width or flex weight and
     /// min/max bounds, using `override_width` (for example from [`TableState::column_width`])
@@ -349,7 +330,7 @@ pub struct TableState {
     reorder: Grip<order::ColumnLift>,
     /// Each column's laid-out width, for starting a drag.
     laid_out: HashMap<String, f32>,
-    resize: Grip<ColumnDrag>,
+    resize: Grip<ColumnResizeDrag>,
     selected: HashSet<String>,
     cursor: Option<String>,
     /// Where the cursor's row was last seen, to find it again without a scan.
@@ -419,10 +400,7 @@ impl TableState {
     /// What a click on `column`'s header sorts by: the other way if it's the sort column,
     /// otherwise ascending.
     pub fn next_sort(&self, column: &str) -> SortDir {
-        match &self.sort {
-            Some((c, d)) if c == column => d.flip(),
-            _ => SortDir::Ascending,
-        }
+        htable::next_sort(self.sort(), column)
     }
 
     /// The width the user gave `column` by dragging, if any.
@@ -555,21 +533,19 @@ impl TableState {
 
     /// A click on row `i` with `mods`, as [`Table`] handles it.
     fn click(&mut self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) {
-        let id = id_at(i).into_owned();
-        if self.multi && mods.shift {
-            return self.extend(i, len, id_at);
-        }
-        self.cursor_hint.set(i);
-        self.anchor_hint.set(i);
-        if self.multi && mods.cmd {
-            if !self.selected.remove(&id) {
-                self.selected.insert(id.clone());
-            }
-            self.cursor = Some(id.clone());
-            self.anchor = Some(id);
-            return;
-        }
-        self.select(id);
+        let anchor_idx = if self.multi && mods.shift { self.anchor_row(len, id_at) } else { None };
+        let (cur_idx, anc_idx) = htable::apply_row_click(
+            &mut self.selected,
+            &mut self.cursor,
+            &mut self.anchor,
+            anchor_idx,
+            i,
+            self.multi,
+            mods,
+            |j| id_at(j).into_owned(),
+        );
+        self.cursor_hint.set(cur_idx);
+        self.anchor_hint.set(anc_idx);
     }
 
     /// Selects from the anchor to row `i`.
@@ -683,23 +659,12 @@ impl TableState {
 
     fn resize_drag(&mut self, c: &TableColumn, d: &Drag) {
         let id = &c.id;
-        match d.phase {
-            Phase::Down => {
-                let (restore, laid_out) = (self.column_width(id), self.laid_out.get(id).copied());
-                self.resize.press(
-                    ColumnDrag { id: id.clone(), restore, from: restore.or(laid_out).unwrap_or(c.min) },
-                    Some(d.window_point()),
-                );
-            }
-            Phase::Move => if let Some(from) = self.resize.moved(d.window_point()).map(|drag| drag.from) {
-                self.set_column_width(id.clone(), c.clamp(from + d.dx));
-            },
-            Phase::Up => match self.resize.release() {
-                Some(ColumnDrag { restore: Some(w), .. }) if d.cancelled() => self.set_column_width(id.clone(), w),
-                Some(_) if d.cancelled() => self.reset_column_width(id),
-                Some(drag) => self.set_column_width(id.clone(), c.clamp(drag.from + d.dx)),
-                None => {}
-            },
+        let current = self.column_width(id);
+        let laid_out = self.laid_out.get(id).copied();
+        match htable::step_column_resize(&mut self.resize, id, current, laid_out, c.min, c.max, d) {
+            Some(ColumnResizeUpdate::Set(w)) => self.set_column_width(id.clone(), w),
+            Some(ColumnResizeUpdate::Reset) => self.reset_column_width(id),
+            None => {}
         }
     }
 }
@@ -710,11 +675,6 @@ enum KeyOutcome {
     Moved,
     Open(usize),
 }
-
-/// A drag on a column's edge: its column id, the width a cancel puts back (`None`: none of its
-/// own), and the width it started from.
-#[derive(Clone, Debug, PartialEq)]
-struct ColumnDrag { id: String, restore: Option<f32>, from: f32 }
 
 /// A table's metrics and colours. [`TableStyle::from_kit`] takes them from the theme;
 /// `MarkdownStyle::table_like` draws Markdown tables with the same font, padding and rules.

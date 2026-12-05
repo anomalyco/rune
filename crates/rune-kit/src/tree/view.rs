@@ -114,11 +114,9 @@ impl TreeItem {
         let c = &k.c;
         let pad = style.padding;
         let chevron_w = 16.0;
-        let mut e = row()
-            .role("treeitem")
-            .label(self.label.clone())
-            .level(r.depth + 1)
-            .focus_selected(r.selected)
+        let mut e = rune_headless::tree::TreeItemAria::from_row(r)
+            .label(&self.label)
+            .apply(row())
             .w_full()
             .h(style.row_height)
             .pl(pad + r.depth as f32 * style.indent)
@@ -127,9 +125,6 @@ impl TreeItem {
             .center_y()
             .radius(style.radius)
             .motion(k.motion.control);
-        if let Some(open) = r.expanded {
-            e = e.expanded(open);
-        }
         // What the trailing counts and badge show, said in words; the glyphs and dot stay out.
         let mut said = Vec::new();
         if let Some((add, del)) = self.changes {
@@ -139,7 +134,7 @@ impl TreeItem {
         said.extend(self.badge.clone());
         e = e.description(said.join(", "));
         e = if r.selected { e.fill(style.selected) } else { k.apply_hover_motion(e.hover(style.hover)) };
-        if r.cursor && r.multi {
+        if r.cursor && r.is_multi() {
             e = e.outline(1.0, -1.0, c.border_focus);
         }
         if style.guides {
@@ -497,10 +492,10 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             }
             let m = get_mut(s);
             m.set_right_to_left(rtl);
-            let before = m.meta.cursor;
+            let before = m.meta.cursor_index();
             let before_open = before.map(|c| m.meta.open(c));
             let out = m.handle_key(ev, |t| label(t), tx);
-            let moved = (before != m.meta.cursor).then(|| m.cursor().map(str::to_owned)).flatten();
+            let moved = (before != m.meta.cursor_index()).then(|| m.cursor().map(str::to_owned)).flatten();
             let toggled = before.and_then(|c| {
                 let now = m.meta.open(c);
                 (before_open != Some(now)).then(|| (m.meta.id_of(c).to_owned(), now))
@@ -558,16 +553,16 @@ impl TreeCore {
             TreeScrollBar::Kit => crate::ScrollBar::scroll_bar_styled(viewport, ScrollBarStyle::from_kit(k)),
             TreeScrollBar::Styled(bar) => crate::ScrollBar::scroll_bar_styled(viewport, bar),
         };
-        let mut root = col().key(tree_key).role("tree").focusable(true).w_full();
-        if let Some(n) = self.name {
-            root = root.label(n);
-        }
+        // Focus stays on the tree; the row under the cursor is what a screen reader follows.
+        let mut root = rune_headless::tree::aria_tree(
+            col().key(tree_key),
+            self.name.as_deref(),
+            false,
+            cursor.as_deref(),
+        )
+        .w_full();
         if style.guides_hover.is_some() {
             root = k.apply_hover_motion(root.hover_group());
-        }
-        // Focus stays on the tree; the row under the cursor is what a screen reader follows.
-        if let Some(id) = cursor {
-            root = root.active_descendant(id);
         }
         bind.bind_root_key(root, self.rtl).child(viewport)
     }
@@ -743,7 +738,7 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     /// The tree, filling the height its parent gives it (set one with `.h(..)` or `.grow(..)`).
     pub fn build(self, s: &S, k: &Kit) -> El {
         let model = (self.handlers.get)(s);
-        let (key, count, cursor) = (model.meta.key.clone(), model.visible_len(), model.cursor().map(str::to_owned));
+        let (key, count, cursor) = (model.meta.key_str().to_owned(), model.visible_len(), model.cursor().map(str::to_owned));
         self.core.build(key, count, cursor, k, &self.handlers)
     }
 }

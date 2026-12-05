@@ -238,9 +238,6 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // The separator after it hides with it.
         .hover_group_shared(hover_key(&st.list_key, &id))
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .position_in_set(at.index + 1, st.count)
-        .focusable(!editing)
-        .focus_selected(at.active)
         // Tabs step aside for a drag on the reorder spring; everything else (a drop, a tab opening,
         // closing or moving because another view reordered them) reflows.
         .motion(if reordering { st.spring } else { rune_motion::motion::REFLOW })
@@ -327,7 +324,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         slot = f(slot, at.density);
     }
     // After the handlers, which would make it a button.
-    (slot.role("tab"), ghost)
+    (rune_headless::tab_strip::aria_tab(slot, at.index, st.count, at.active, !editing), ghost)
 }
 
 /// The 16 point avatar, icon or empty mark, with an icon-only tab's status badge on its corner.
