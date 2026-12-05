@@ -165,7 +165,7 @@ fn encode_rgba_apng(
         seq += 1;
         let png = make_png(pixels);
         for (k, body) in png_chunks(&png) {
-            if k == b"IDAT" {
+            if k == *b"IDAT" {
                 let mut fdat = Vec::with_capacity(4 + body.len());
                 fdat.extend_from_slice(&seq.to_be_bytes());
                 fdat.extend_from_slice(&body);
@@ -815,7 +815,8 @@ fn frame_rgba_eager_streamed_native_display_p3_and_unpremultiply() {
     let gif = encode_solid_gif(8, 8, &[([255, 0, 0, 255], 100), ([0, 255, 0, 255], 100)]);
     let scaled = cache.load_scaled_with_limits(
         gif,
-        4,
+        4.0,
+        1.0,
         ImageLimits::new().with_stream_animations_over(0),
     );
     assert_eq!(scaled.wait(), Ok([4, 4]));
