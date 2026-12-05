@@ -141,9 +141,14 @@ fn changed_order_check_handles_inserts_deletes_duplicates_and_reorders() {
     let new_dup = [r(0.0), r(15.0), r(30.0), r(30.0), r(90.0)];
     assert!(matches!(changed(&old_dup, &new_dup, size, &mut s), Area::Rects(ref rs) if !rs.is_empty()));
 
-    // Swapping two unchanged instances triggers full redraw (`Area::All`).
+    // Swapping two nearby unchanged instances bounds to their union, excluding untouched siblings.
     let swapped = [r(0.0), r(60.0), r(30.0), r(90.0)];
-    assert_eq!(changed(&old, &swapped, size, &mut s), Area::All);
+    assert_eq!(changed(&old, &swapped, size, &mut s), Area::Rects(vec![[28, 8, 82, 32]]));
+
+    // Swapping two unchanged instances spanning > MOST of the target still falls back to `Area::All`.
+    let corner_a = Instance { rect: [0.0, 0.0, 20.0, 20.0], ..r(0.0) };
+    let corner_b = Instance { rect: [236.0, 236.0, 20.0, 20.0], ..r(0.0) };
+    assert_eq!(changed(&[corner_a, corner_b], &[corner_b, corner_a], size, &mut s), Area::All);
 }
 
 #[test]
@@ -723,12 +728,17 @@ fn present_damage_tracks_incremental_changes_and_whole_fallbacks() {
     atlas.resets = 2;
     assert!(planner.plan_and_commit_with(&f2, PresentInput { atlas, ..swap2 }, false).is_none());
 
-    // 7. Reorder of instances, >60% area change, and explicit reset all present whole.
+    // 7. Local reorder bounds to its union; surface-spanning reorder, >60% area, and reset present whole.
     let re_input = PresentInput { atlas, ..swap2 };
     // Replacing `bg` (100% > 60%) presents whole and seeds `[dot, digit_1]`.
     assert!(planner.plan_and_commit_with(&[dot, digit_1], re_input, false).is_none());
-    // Reordering the two remaining instances presents whole.
-    assert!(planner.plan_and_commit_with(&[digit_1, dot], re_input, false).is_none());
+    // Reordering two localized instances (24.5% of 400x40) bounds to their single union rect.
+    assert_eq!(planner.plan_and_commit_with(&[digit_1, dot], re_input, false), Some(vec![[18, 8, 214, 28]]));
+    // Reordering opposite corners (100% > 60%) presents whole.
+    let left = make_rect(0.0, 0.0, 10.0, 10.0, [1.0; 4]);
+    let right = make_rect(390.0, 30.0, 10.0, 10.0, [1.0; 4]);
+    assert!(planner.plan_and_commit_with(&[left, right], re_input, false).is_some());
+    assert!(planner.plan_and_commit_with(&[right, left], re_input, false).is_none());
     // Adding `bg` (100% > 60%) presents whole.
     assert!(planner.plan_and_commit_with(&[bg], re_input, false).is_none());
     // Small addition over `bg` stays partial.
@@ -814,4 +824,147 @@ fn present_damage_rects_cover_all_differing_pixels_against_cpu_painter() {
         }
     }
     assert!(diff_pixels > 0, "frames must actually differ in rendered pixels");
+}
+
+#[test]
+fn overlay_card_layout_change_bounds_reorder_and_many_to_single_union_rect() {
+    let size = (592u32, 1080u32);
+    let rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance {
+        rect: [x, y, w, h],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let glyph = |x: f32, y: f32| Instance {
+        rect: [x, y, 12.0, 16.0],
+        fill: [1.0; 4],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let header = rect(20.0, 8.0, 180.0, 24.0, [0.2, 0.2, 0.2, 0.9]);
+    let footer = rect(20.0, 1044.0, 180.0, 24.0, [0.2, 0.2, 0.2, 0.9]);
+    let row_a = rect(40.0, 90.0, 500.0, 32.0, [0.3, 0.3, 0.35, 1.0]);
+    let row_b = rect(40.0, 140.0, 500.0, 32.0, [0.35, 0.35, 0.4, 1.0]);
+    let row_new = rect(40.0, 190.0, 500.0, 32.0, [0.4, 0.45, 0.5, 1.0]);
+    let card_old = rect(23.0, 60.0, 546.0, 560.0, [0.1, 0.1, 0.12, 0.95]);
+    let card_new = rect(23.0, 60.0, 546.0, 608.0, [0.1, 0.1, 0.12, 0.95]);
+    let layer_old = Instance::begin_layer([23.0, 60.0, 546.0, 560.0], NO_CLIP, LayerSpec { opacity: 0.95, ..Default::default() });
+    let layer_new = Instance::begin_layer([23.0, 60.0, 546.0, 608.0], NO_CLIP, LayerSpec { opacity: 0.95, ..Default::default() });
+
+    // Card growing by one row (~52% of 592x1080) with reordered middle items and a balanced Layer
+    // whose matching LayerEnd lives in the common suffix -> single tight union rect; header/footer untouched.
+    let frame_a = vec![header, layer_old, card_old, row_a, row_b, Instance::end_layer(), footer];
+    let frame_b = vec![header, layer_new, card_new, row_b, row_new, row_a, Instance::end_layer(), footer];
+    let mut damage = Damage::default();
+    let atlas = GlyphAtlas::default();
+    assert!(matches!(damage.plan_with(&frame_a, size, [0.0; 4], 1, atlas, true, false), Plan::All(_)));
+    match damage.plan_with(&frame_b, size, [0.0; 4], 1, atlas, true, false) {
+        Plan::Part { draw, present } => {
+            assert_eq!(present, vec![[21, 58, 571, 670]]);
+            assert_eq!(draw, vec![[21, 58, 550, 612]]);
+            assert!(present[0][1] > 32 && present[0][3] < 1044, "outside chrome must stay untouched: {present:?}");
+        }
+        other => panic!("expected partial card union, got {other:?}"),
+    }
+
+    // > MANY (300 > 256) glyph instances added inside the card still bound to the card union.
+    let mut many_card = vec![header, card_new];
+    for row in 0..15u32 {
+        for col in 0..20u32 {
+            many_card.push(glyph(30.0 + col as f32 * 24.0, 70.0 + row as f32 * 36.0));
+        }
+    }
+    many_card.push(footer);
+    let mut s = Scratch::default();
+    assert_eq!(changed(&[header, card_old, footer], &many_card, size, &mut s), Area::Rects(vec![[21, 58, 571, 670]]));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let input = PresentInput { size, swap: 1, fade_stops: [0.0; 2], atlas, instances_only: true };
+        let mut planner = PresentDamage::default();
+        assert!(planner.plan_and_commit_with(&frame_a, input, false).is_none());
+        assert_eq!(planner.plan_and_commit_with(&frame_b, input, false), Some(vec![[21, 58, 571, 670]]));
+        assert_eq!(planner.plan_and_commit_with(&many_card, input, false), Some(vec![[21, 58, 571, 670]]));
+
+        // > MANY instances spanning > MOST of the surface (e.g. full scroll) fall back to whole.
+        let scrolled: Vec<Instance> = (0..300u32)
+            .map(|i| glyph(10.0 + (i % 2) as f32 * 550.0, 10.0 + i as f32 * 3.5))
+            .collect();
+        assert!(planner.plan_and_commit_with(&scrolled, input, false).is_none());
+
+        // Unrelated reorder spanning the whole surface still presents whole.
+        let top_left = rect(10.0, 10.0, 20.0, 20.0, [1.0; 4]);
+        let bot_right = rect(560.0, 1050.0, 20.0, 20.0, [1.0; 4]);
+        assert!(planner.plan_and_commit_with(&[top_left, bot_right], input, false).is_none());
+        assert!(planner.plan_and_commit_with(&[bot_right, top_left], input, false).is_none());
+    }
+}
+
+#[test]
+fn middle_union_falls_back_to_all_on_unsafe_layers_effects_and_nans() {
+    let size = (400u32, 400u32);
+    let rect = |x: f32, y: f32| Instance {
+        rect: [x, y, 20.0, 20.0],
+        fill: [1.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let layer = |clip: [f32; 4], spec: LayerSpec| Instance::begin_layer([10.0, 10.0, 60.0, 60.0], clip, spec);
+    let a = rect(10.0, 10.0);
+    let b = rect(40.0, 10.0);
+    let mut s = Scratch::default();
+
+    // Closing a prefix layer inside a reordered slice -> Area::All.
+    let p_layer = layer(NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    assert_eq!(changed(&[p_layer, a, Instance::end_layer(), b], &[p_layer, b, Instance::end_layer(), a], size, &mut s), Area::All);
+
+    // Mismatched suffix layer tail (old opens a layer that steals a LayerEnd from suffix) -> Area::All.
+    let inner = layer(NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() });
+    let suffix = rect(300.0, 300.0);
+    let old_mis = [p_layer, inner, a, b, Instance::end_layer(), suffix, Instance::end_layer()];
+    let new_mis = [p_layer, b, a, Instance::end_layer(), suffix, Instance::end_layer()];
+    assert_eq!(changed(&old_mis, &new_mis, size, &mut s), Area::All);
+
+    // Unclosed layer inside a > MANY insertion -> Area::All.
+    let mut many_unclosed = vec![inner];
+    many_unclosed.extend((0..270u32).map(|i| rect(10.0 + (i % 10) as f32 * 4.0, 10.0 + (i / 10) as f32 * 2.0)));
+    assert_eq!(changed(&[a], &many_unclosed, size, &mut s), Area::All);
+
+    // Non-pointwise layers (blur, rotation, custom element shader) in middle or open in prefix -> Area::All.
+    let blurred = layer(NO_CLIP, LayerSpec { blur: 4.0, ..Default::default() });
+    let turned = layer(NO_CLIP, LayerSpec::default()).turned(0.5, [40.0, 40.0]);
+    let mut shaded = layer(NO_CLIP, LayerSpec::default());
+    shaded.params[3] = crate::render::LAYER_SHADER_PARAM;
+    for unsafe_l in [blurred, turned, shaded] {
+        assert_eq!(changed(&[unsafe_l, a, b, Instance::end_layer()], &[unsafe_l, b, a, Instance::end_layer()], size, &mut s), Area::All);
+        assert_eq!(changed(&[a, unsafe_l, b, Instance::end_layer()], &[unsafe_l, b, Instance::end_layer(), a], size, &mut s), Area::All);
+    }
+
+    // BackdropBlur, Effect, and NaN rect/clip inside a reordered slice -> Area::All.
+    let blur_inst = Instance { params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0], ..a };
+    let fx_inst = Instance { params: [0.0, KIND_EFFECT, 4.0, 1.0], ..a };
+    let nan_rect = Instance { rect: [f32::NAN, 10.0, 20.0, 20.0], ..a };
+    let nan_clip = Instance { clip: [0.0, f32::NAN, 100.0, 100.0], ..a };
+    for bad in [blur_inst, fx_inst, nan_rect, nan_clip] {
+        assert_eq!(changed(&[bad, b], &[b, bad], size, &mut s), Area::All);
+    }
+
+    // Clipped balanced layer whose LayerEnd is in the suffix clips out an overflowing suffix child.
+    let clip = [10.0, 10.0, 80.0, 80.0];
+    let cl_a = layer(clip, LayerSpec { opacity: 0.5, ..Default::default() });
+    let cl_b = layer(clip, LayerSpec { opacity: 0.7, ..Default::default() });
+    let inside_suf = rect(55.0, 55.0);
+    let overflow_suf = rect(320.0, 320.0);
+    assert_eq!(
+        changed(
+            &[cl_a, a, b, inside_suf, overflow_suf, Instance::end_layer()],
+            &[cl_b, b, a, inside_suf, overflow_suf, Instance::end_layer()],
+            size,
+            &mut s,
+        ),
+        Area::Rects(vec![[9, 9, 77, 77]]),
+    );
 }
