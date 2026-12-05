@@ -557,7 +557,11 @@ impl Renderer<'_> {
                 Align::End if dir.is_some() && dir != table_dir => Align::Start,
                 a => a,
             };
-            let mut cell_text = rich(inl.text.clone(), self.spans_resolved(&resolved, font)).font(font).color(color).align(align).wrap_greedy();
+            let (spans, span_styles) = self.spans_resolved(&resolved, font);
+            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
+            if !span_styles.is_empty() {
+                cell_text = cell_text.span_styles(span_styles);
+            }
             if self.wrap_anywhere {
                 cell_text = cell_text.wrap_anywhere();
             }

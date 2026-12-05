@@ -22,8 +22,10 @@ pub(super) fn mono_fits(layout: &Layout<Ink>, text: &str, spans: &[Span], style:
     if !spans.iter().any(|s| s.mono) || style.size <= 0.0 || scale <= 0.0 {
         return Vec::new();
     }
-    // The smaller spaces that stand for the code's padding: they make room and show nothing.
-    let room = |s: &Span| !s.mono && s.size.is_some_and(|z| z < style.size) && text.get(s.start as usize..s.end as usize).is_some_and(|t| !t.is_empty() && t.chars().all(char::is_whitespace));
+    // The smaller spaces (plus any accompanying bidi isolates or ZWSP break markers) that stand
+    // for inline code's padding: they make room and show nothing.
+    let is_pad_char = |c: char| c.is_whitespace() || super::shape::is_zero_width_format_control(c);
+    let room = |s: &Span| !s.mono && s.size.is_some_and(|z| z < style.size) && text.get(s.start as usize..s.end as usize).is_some_and(|t| !t.is_empty() && t.chars().all(is_pad_char));
     let rooms = super::span_map::SpanMap::new(spans.iter().filter(|s| room(s)).map(|s| (s.start as usize..s.end as usize, ())));
     if rooms.is_empty() {
         return Vec::new();
@@ -44,9 +46,10 @@ pub(super) fn mono_fits(layout: &Layout<Ink>, text: &str, spans: &[Span], style:
                 continue;
             }
             // The span's line height as `layout_rich` gave it: the text's, scaled with a span size.
+            // Parley computes `StyleMetrics` for `FontSizeRelative` / `Absolute` from the style's
+            // first available font (not a fallback font that shaped U+202F), so scale `strut`.
             let own = line / (style.size * scale) * size;
-            let m = run.font_metrics();
-            let Some(fit) = fit(m.ascent.round(), m.descent.round(), own, over, under) else { continue };
+            let Some(fit) = fit((strut.0 * size).round(), (strut.1 * size).round(), own, over, under) else { continue };
             let lh = fit / scale;
             match out.last_mut() {
                 Some((last, v)) if last.end == range.start && *v == lh => last.end = range.end,
@@ -78,7 +81,7 @@ fn fit(a: f32, d: f32, own: f32, over: f32, under: f32) -> Option<f32> {
     for _ in 0..64 {
         let low = a + d + 2.0 * k;
         let h = own.min(under + a + k).min(low + 2.0 - 1.0 / 64.0);
-        if a + k <= over && h >= low && h > 0.0 {
+        if a + k <= over && h >= low + 1e-3 && h > 0.0 {
             return Some(h);
         }
         k -= 1.0;

@@ -34,6 +34,8 @@ pub(crate) struct ResolvedSpanStyles {
     pub(crate) features: Vec<(Range<usize>, Vec<FontFeature>)>,
     /// Per-`SpanStyle` non-zero baseline offsets `(clamped_range, offset_pt, expand_line_height)`.
     pub(crate) baselines: Vec<(Range<usize>, f32, bool)>,
+    /// Per-`SpanStyle` letter-spacing overrides `(clamped_range, spacing_pt)`.
+    pub(crate) letter_spacings: Vec<(Range<usize>, f32)>,
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
@@ -220,7 +222,10 @@ impl TextSystem {
             if let Some(offset) = s.span_baseline_offset()
                 && offset != 0.0
             {
-                resolved.baselines.push((range, offset, s.expands_line_height()));
+                resolved.baselines.push((range.clone(), offset, s.expands_line_height()));
+            }
+            if let Some(ls) = s.span_letter_spacing() {
+                resolved.letter_spacings.push((range, ls));
             }
         }
 
@@ -420,5 +425,44 @@ pub(crate) fn push_span_line_height_modes(
                 b.push(parley::StyleProperty::VerticalAlign(parley::VerticalAlign::TOP), range);
             }
         }
+    }
+}
+
+/// Precomputed per-`SpanStyle` letter-spacing overrides and the exact first-pass `LetterSpacing`
+/// values pushed onto Parley's `RangedBuilder` (override + predicted `trak` correction).
+pub(crate) struct SpanLetterSpacings {
+    pub(crate) pushed: Vec<(Range<usize>, f32)>,
+    pushed_map: SpanMap<f32>,
+    override_map: SpanMap<f32>,
+}
+
+impl SpanLetterSpacings {
+    pub(crate) fn new(
+        overrides: &[(Range<usize>, f32)],
+        base_tracking: f32,
+        given: impl Fn(usize) -> f32,
+    ) -> Self {
+        if overrides.is_empty() {
+            return Self { pushed: Vec::new(), pushed_map: SpanMap::empty(), override_map: SpanMap::empty() };
+        }
+        let pushed: Vec<(Range<usize>, f32)> = overrides
+            .iter()
+            .map(|(r, ls)| (r.clone(), *ls + (given(r.start) - base_tracking)))
+            .collect();
+        let pushed_map = SpanMap::new(pushed.iter().cloned());
+        let override_map = SpanMap::new(overrides.iter().cloned());
+        Self { pushed, pushed_map, override_map }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pushed.is_empty()
+    }
+
+    pub(crate) fn tracking_at(&self, at: usize, default_tracking: f32) -> f32 {
+        self.override_map.get(at).unwrap_or(default_tracking)
+    }
+
+    pub(crate) fn given_at(&self, at: usize, fallback: f32) -> f32 {
+        self.pushed_map.get(at).unwrap_or(fallback)
     }
 }

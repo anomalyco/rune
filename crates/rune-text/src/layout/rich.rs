@@ -314,7 +314,20 @@ impl TextSystem {
         style: TextStyle,
         options: RichLayoutOptions,
     ) -> (f32, f32) {
+        self.content_widths_styled(text, spans, &[], style, options)
+    }
+
+    /// Like [`Self::content_widths_with`], applying per-range [`SpanStyle`] overrides.
+    pub(crate) fn content_widths_styled(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        style: TextStyle,
+        options: RichLayoutOptions,
+    ) -> (f32, f32) {
         let input = TextInput {
+            span_styles,
             mono_tab_columns: options.mono_tab_columns,
             line_height_mode: options.line_height_mode,
             wrap_anywhere: options.wrap_anywhere,
