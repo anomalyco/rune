@@ -96,6 +96,8 @@ pub(super) trait IosApp {
     fn take_file_dialog(&mut self) -> Option<IosPickRequest>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
+    fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
+    fn cancel_shares(&mut self);
     fn shutdown(&mut self);
 }
 
@@ -275,6 +277,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
             picker::enable_host_file_dialogs(rt.core_mut());
+            rt.core_mut().host.share_sheets = true;
             rt.set_live_visible(true);
             rt.window_focus(true);
         }
@@ -596,9 +599,22 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
     }
 
+    fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown> {
+        let host = self.host.as_mut()?;
+        host.runtime_mut().core_mut().take_share(waker)
+    }
+
+    fn cancel_shares(&mut self) {
+        if let Some(host) = &mut self.host {
+            let (rt, mut app) = host.runtime_mut().split_mut();
+            rt.cancel_shares(&mut app);
+        }
+    }
+
     fn shutdown(&mut self) {
         self.incoming = Listeners::default();
         self.cancel_file_dialogs();
+        self.cancel_shares();
         self.will_terminate();
         self.detach_layer();
         self.ready_notified = false;

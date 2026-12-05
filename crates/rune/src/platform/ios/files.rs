@@ -366,7 +366,7 @@ unsafe fn resolve_ut_types(specs: &[ContentTypeSpec]) -> Option<Retained<NSArray
 
 /// Walks the `UIResponder` chain from `view`, falling back to `view.window.rootViewController`,
 /// then advances through any already-presented view controllers to find the topmost presenter.
-unsafe fn presenting_view_controller(view: &AnyObject) -> Option<*mut AnyObject> {
+pub(super) unsafe fn presenting_view_controller(view: &AnyObject) -> Option<*mut AnyObject> {
     let vc_cls = AnyClass::get(c"UIViewController")?;
     // SAFETY: responder-chain and window queries run on the UIKit main thread.
     unsafe {

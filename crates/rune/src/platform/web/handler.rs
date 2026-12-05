@@ -227,6 +227,7 @@ impl ApplicationHandler<Wake> for Browser {
             r.shortcuts.drain();
             r.clipboard.receive_core(r.app.rt_mut());
             r.frame_capture.receive_core(r.app.rt_mut());
+            let _ = r.app.rt_mut().take_share_answers();
             let newly_queued = r.app.take_queued_web_islands();
             for island in newly_queued {
                 if let Err(err) = self.islands.enqueue(island) {

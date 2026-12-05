@@ -737,6 +737,19 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn file_dialog_json(&self) -> Option<serde_json::Value> { self.core().file_dialog_json() }
 
+    /// Answers the pending system share sheet request in headless runs and tests.
+    #[inline(always)]
+    pub fn resolve_share(&mut self, result: crate::ShareResult) -> Result<(), crate::ShareError> {
+        self.core_mut().resolve_share(result)
+    }
+    #[inline(always)]
+    pub(crate) fn cancel_shares(&mut self) {
+        self.with_scoped_driver(|core, app| core.cancel_shares(app));
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn share_json(&self) -> Option<serde_json::Value> { self.core().share_json() }
+
     #[inline(always)]
     pub fn text_selection(&self) -> Option<(&str, std::ops::Range<usize>)> { self.core().text_selection() }
     #[inline(always)]

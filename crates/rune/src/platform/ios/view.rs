@@ -38,6 +38,7 @@ use super::text::undo::UndoGestureState;
 
 mod lifecycle;
 mod selection;
+mod share;
 mod step;
 mod tint;
 mod top;

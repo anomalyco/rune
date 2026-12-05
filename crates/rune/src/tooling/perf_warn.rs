@@ -3,8 +3,9 @@
 //! changed what shows when nothing did, a window that keeps drawing while idle, a slow first
 //! frame, something that commits the view on most frames of a scroll, an app stepping its own
 //! scroll glide, and (mistakes rather than slowness) a `memo` whose root already had another
-//! key, a `memo` id reused in the same view build, or `reveal_selected` on a `virtual_rows`
-//! list. Each warns once per site, on stderr; `RUNE_PERF_WARN=0` silences them. Release builds
+//! key, a `memo` id reused in the same view build, `reveal_selected` on a `virtual_rows`
+//! list, or a `live_text` binding dropped on an incompatible element. Each warns once per site,
+//! on stderr; `RUNE_PERF_WARN=0` silences them. Release builds
 //! contain none of it. `budget` is the exception: an opt-in line per slow commit, in any build.
 
 pub(crate) mod budget;
@@ -259,6 +260,24 @@ pub(crate) fn memo_id_reused(id: &str, site: &std::panic::Location) {
         "memo id {id:?} at {site} was already used in this build, so this call built uncached: \
          give each memo in the same scope a distinct id"
     ));
+}
+
+/// `.live_text(..)`, called at `site`, was ignored because of `reason` (non-text element,
+/// editable field, rich spans, links, pills, highlights, `secure()`, `reveal()`, etc.).
+#[cfg(debug_assertions)]
+pub(crate) fn live_text_ignored(site: Option<&std::panic::Location>, reason: &str) {
+    let dedup = match site {
+        Some(s) => format!("live_text {s} {reason}"),
+        None => format!("live_text {reason}"),
+    };
+    warn_once(dedup, || {
+        let at = site.map_or_else(String::new, |s| format!(" at {s}"));
+        format!(
+            "`.live_text(..)`{at} was ignored because {reason}: bind a plain `text(..)` \
+             element (wrap, truncate and `max_lines` are supported), or rebuild the rich text \
+             from the view when the value changes"
+        )
+    });
 }
 
 #[cfg(debug_assertions)]
