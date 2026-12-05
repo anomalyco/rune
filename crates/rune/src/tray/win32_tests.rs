@@ -1,0 +1,496 @@
+use super::*;
+use crate::tray::win32_state::{
+    WIN32_NIN_KEYSELECT, WIN32_WM_CONTEXTMENU, WIN32_WM_LBUTTONUP, WIN32_WM_RBUTTONUP,
+};
+use std::cell::RefCell;
+
+fn test_context(
+    menu: Vec<TrayItem>,
+    menu_on_primary_click: bool,
+    on_event: impl Fn(TrayEvent) + Send + Sync + 'static,
+) -> Context {
+    Context {
+        model: Arc::new(Mutex::new(Model {
+            tooltip: String::new(),
+            accessibility_label: String::new(),
+            menu,
+            menu_on_primary_click,
+            pending_icon: None,
+        })),
+        on_event: Arc::new(on_event),
+        icon: Cell::new(ptr::null_mut()),
+        taskbar_created: 0xC042,
+        icon_state: Cell::new(IconState::Pending),
+        menu_phase: Cell::new(MenuPhase::Idle),
+    }
+}
+
+#[test]
+fn win32_state_constants_match_windows_sys() {
+    assert_eq!(WIN32_WM_CONTEXTMENU, WM_CONTEXTMENU);
+    assert_eq!(WIN32_WM_LBUTTONUP, WM_LBUTTONUP);
+    assert_eq!(WIN32_WM_RBUTTONUP, WM_RBUTTONUP);
+    assert_eq!(WIN32_NIN_KEYSELECT, NIN_SELECT | NINF_KEY);
+}
+
+#[test]
+fn create_window_is_hidden_unparented_top_level_tool_popup() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cb_events = events.clone();
+    let mut context = Box::new(test_context(Vec::new(), false, move |ev| {
+        cb_events.lock().unwrap().push(ev);
+    }));
+    let hwnd = create_window(&mut context).expect("create hidden top-level tray window");
+    // SAFETY: `hwnd` is a live window owned by this thread until `DestroyWindow` below.
+    unsafe {
+        assert_eq!(IsWindowVisible(hwnd), 0, "tray window must remain hidden");
+        assert!(GetParent(hwnd).is_null(), "tray window must be unparented");
+        assert_eq!(
+            GetAncestor(hwnd, GA_PARENT),
+            GetDesktopWindow(),
+            "tray window must be top-level (not HWND_MESSAGE) so TaskbarCreated broadcasts arrive"
+        );
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        assert_ne!(style & WS_POPUP, 0, "tray window must have WS_POPUP");
+        assert_ne!(ex_style & WS_EX_TOOLWINDOW, 0, "tray window must have WS_EX_TOOLWINDOW");
+        assert_eq!(
+            ex_style & WS_EX_NOACTIVATE,
+            0,
+            "tray window must allow SetForegroundWindow for TrackPopupMenu dismissal"
+        );
+
+        // Wrong icon id is ignored.
+        SendMessageW(hwnd, CALLBACK, (ICON_ID + 1) as WPARAM, WM_LBUTTONUP as LPARAM);
+        SendMessageW(hwnd, CALLBACK, (ICON_ID + 1) as WPARAM, WM_CONTEXTMENU as LPARAM);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Left-click and keyboard NIN_KEYSELECT activate when menu_on_primary_click is false.
+        SendMessageW(hwnd, CALLBACK, ICON_ID as WPARAM, WM_LBUTTONUP as LPARAM);
+        SendMessageW(hwnd, CALLBACK, ICON_ID as WPARAM, WIN32_NIN_KEYSELECT as LPARAM);
+
+        // Keyboard WM_CONTEXTMENU emits MenuOpened (empty menu returns without TrackPopupMenu).
+        SendMessageW(hwnd, CALLBACK, ICON_ID as WPARAM, WM_CONTEXTMENU as LPARAM);
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                TrayEvent::Activate { token: None },
+                TrayEvent::Activate { token: None },
+                TrayEvent::MenuOpened,
+            ]
+        );
+
+        DestroyWindow(hwnd);
+        // Drain WM_QUIT posted by WM_DESTROY so other tests on this thread see a clean queue.
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE);
+    }
+    assert_eq!(context.menu_phase.get(), MenuPhase::Closing);
+    assert_eq!(context.icon_state.get(), IconState::Pending);
+}
+
+#[test]
+fn nin_keyselect_opens_menu_when_menu_on_primary_click_enabled() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cb_events = events.clone();
+    let model = Arc::new(Mutex::new(Model {
+        tooltip: String::new(),
+        accessibility_label: String::new(),
+        menu: vec![TrayItem::action("open", "Open")],
+        menu_on_primary_click: true,
+        pending_icon: None,
+    }));
+    let cb_model = model.clone();
+    let mut context = Box::new(Context {
+        model,
+        on_event: Arc::new(move |ev| {
+            cb_events.lock().unwrap().push(ev.clone());
+            // Clear menu inside MenuOpened so TrackPopupMenu does not block the test thread.
+            if ev == TrayEvent::MenuOpened {
+                cb_model.lock().unwrap().menu.clear();
+            }
+        }),
+        icon: Cell::new(ptr::null_mut()),
+        taskbar_created: 0,
+        icon_state: Cell::new(IconState::Pending),
+        menu_phase: Cell::new(MenuPhase::Idle),
+    });
+
+    let hwnd = create_window(&mut context).expect("create window");
+    // SAFETY: `hwnd` is owned by this thread until `DestroyWindow` below.
+    unsafe {
+        // WM_NULL must not match taskbar_created == 0.
+        SendMessageW(hwnd, WM_NULL, 0, 0);
+        SendMessageW(hwnd, CALLBACK, ICON_ID as WPARAM, WIN32_NIN_KEYSELECT as LPARAM);
+        DestroyWindow(hwnd);
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE);
+    }
+    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::MenuOpened]);
+}
+
+#[test]
+fn taskbar_created_deletes_before_adding_and_update_preserves_pending_icon() {
+    let first = 0x1111usize as HICON;
+    let second = 0x2222usize as HICON;
+    let context = test_context(Vec::new(), false, |_| {});
+    context.icon.set(first);
+    context.icon_state.set(IconState::Pending);
+
+    // Queue a replacement icon while Explorer is still unavailable.
+    context.model.lock().unwrap().pending_icon =
+        Some(TrayIcon::rgba(1, 1, vec![255, 0, 0, 255]));
+    let mut ops = Vec::new();
+    let mut destroyed = Vec::new();
+    handle_update(
+        &context,
+        |_| second,
+        |msg| {
+            ops.push((msg, context.icon.get()));
+            false
+        },
+        |old| destroyed.push(old),
+    );
+    assert_eq!(ops, vec![(NIM_ADD, second)]);
+    assert_eq!(destroyed, vec![first]);
+    assert_eq!(context.icon.get(), second);
+    assert_eq!(context.icon_state.get(), IconState::Pending);
+
+    // TaskbarCreated must delete before adding and register the swapped icon handle.
+    let mut sequence = Vec::new();
+    handle_taskbar_created(
+        &context,
+        || sequence.push((NIM_DELETE, context.icon.get())),
+        || {
+            sequence.push((NIM_ADD, context.icon.get()));
+            true
+        },
+    );
+    assert_eq!(sequence, vec![(NIM_DELETE, second), (NIM_ADD, second)]);
+    assert_eq!(context.icon_state.get(), IconState::Registered);
+
+    // Subsequent updates use NIM_MODIFY once registered.
+    let mut update_msgs = Vec::new();
+    handle_update(
+        &context,
+        |_| ptr::null_mut(),
+        |msg| {
+            update_msgs.push(msg);
+            true
+        },
+        |_| panic!("no icon replaced"),
+    );
+    assert_eq!(update_msgs, vec![NIM_MODIFY]);
+    assert_eq!(context.icon_state.get(), IconState::Registered);
+}
+
+#[test]
+fn cancel_active_menu_falls_back_to_cancel_mode_only_when_end_menu_fails() {
+    let mut log = Vec::new();
+    cancel_active_menu_with(
+        || {
+            log.push("end_menu_ok");
+            true
+        },
+        || log.push("cancel_mode"),
+    );
+    assert_eq!(log, vec!["end_menu_ok"]);
+
+    log.clear();
+    cancel_active_menu_with(
+        || {
+            log.push("end_menu_fail");
+            false
+        },
+        || log.push("cancel_mode"),
+    );
+    assert_eq!(log, vec!["end_menu_fail", "cancel_mode"]);
+}
+
+#[test]
+fn create_swap_and_destroy_icon_handles_valid_and_zero_dimensions() {
+    // Zero dimensions return null without calling CreateIcon.
+    assert!(create_icon(&TrayIcon::rgba(0, 0, Vec::new())).is_null());
+    assert!(create_icon(&TrayIcon::rgba(0, 16, Vec::new())).is_null());
+    assert!(create_icon(&TrayIcon::rgba(16, 0, Vec::new())).is_null());
+    assert!(create_icon(&TrayIcon::rgba(16, 16, vec![255; 15])).is_null());
+
+    // One pixel wide: each AND-mask row is a whole WORD, which `CreateIcon` reads in full.
+    let narrow = create_icon(&TrayIcon::rgba(1, 16, [0, 0, 0, 0, 255, 255, 255, 255].repeat(8)));
+    assert!(!narrow.is_null());
+    // SAFETY: `narrow` was created by `create_icon` and is owned by this test.
+    unsafe { assert_ne!(DestroyIcon(narrow), 0) };
+
+    // Creating, swapping, and destroying offscreen HICONs opens no window or taskbar item.
+    let first = create_icon(&TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
+    assert!(!first.is_null());
+    let slot = Cell::new(first);
+
+    // Null replacement keeps the existing handle.
+    assert!(swap_icon(&slot, ptr::null_mut()).is_none());
+    assert_eq!(slot.get(), first);
+
+    let second = create_icon(&TrayIcon::rgba(16, 16, vec![255, 64, 64, 255].repeat(16 * 16)));
+    assert!(!second.is_null());
+    let old = swap_icon(&slot, second);
+    assert_eq!(old, Some(first));
+    assert_eq!(slot.get(), second);
+
+    // SAFETY: Both HICONs were created by `create_icon` and are owned exclusively by this test.
+    unsafe {
+        assert_ne!(DestroyIcon(first), 0);
+        assert_ne!(DestroyIcon(second), 0);
+    }
+}
+
+#[test]
+fn create_icon_for_size_handles_multi_scale_and_rejects_invalid_variants() {
+    let multi = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4])
+        .with_rgba(32, 32, vec![128; 32 * 32 * 4]);
+    let small = create_icon_for_size(&multi, 16, 16);
+    let large = create_icon_for_size(&multi, 32, 32);
+    assert!(!small.is_null());
+    assert!(!large.is_null());
+    // SAFETY: Both HICONs were created by `create_icon_for_size` and are owned by this test.
+    unsafe {
+        assert_ne!(DestroyIcon(small), 0);
+        assert_ne!(DestroyIcon(large), 0);
+    }
+
+    let bad_zero = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]).with_rgba(0, 32, Vec::new());
+    assert!(create_icon_for_size(&bad_zero, 16, 16).is_null());
+
+    let bad_len = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]).with_rgba(32, 32, vec![0; 8]);
+    assert!(create_icon_for_size(&bad_len, 16, 16).is_null());
+
+    let bad_pt = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]).point_size(0.0, 16.0);
+    assert!(create_icon_for_size(&bad_pt, 16, 16).is_null());
+}
+
+#[test]
+fn icon_identifier_and_rect_conversion_match_win32_layout() {
+    let fake_hwnd = 0x1234usize as HWND;
+    let id = icon_identifier(fake_hwnd);
+    assert_eq!(id.cbSize, size_of::<NOTIFYICONIDENTIFIER>() as u32);
+    assert_eq!(id.hWnd, fake_hwnd);
+    assert_eq!(id.uID, ICON_ID);
+
+    assert_eq!(
+        rect_to_xywh(RECT { left: 1720, top: 1040, right: 1752, bottom: 1080 }),
+        Some([1720, 1040, 32, 40])
+    );
+    assert_eq!(
+        rect_to_xywh(RECT { left: -200, top: -40, right: -168, bottom: 0 }),
+        Some([-200, -40, 32, 40])
+    );
+    assert_eq!(rect_to_xywh(RECT { left: 10, top: 10, right: 10, bottom: 30 }), None);
+    assert_eq!(rect_to_xywh(RECT { left: 30, top: 10, right: 10, bottom: 30 }), None);
+    assert_eq!(rect_to_xywh(RECT { left: i32::MIN, top: 0, right: 10, bottom: 10 }), None);
+}
+
+#[test]
+fn menu_item_flags_set_checked_unchecked_and_grayed() {
+    assert_eq!(menu_item_flags(true, None), MF_STRING);
+    assert_eq!(menu_item_flags(false, None), MF_STRING | MF_GRAYED);
+    assert_eq!(menu_item_flags(true, Some(true)), MF_STRING | MF_CHECKED);
+    assert_eq!(menu_item_flags(true, Some(false)), MF_STRING | MF_UNCHECKED);
+    assert_eq!(menu_item_flags(false, Some(true)), MF_STRING | MF_GRAYED | MF_CHECKED);
+    assert_eq!(menu_item_flags(false, Some(false)), MF_STRING | MF_GRAYED | MF_UNCHECKED);
+}
+
+#[test]
+fn set_tip_uses_accessibility_label_when_tooltip_is_empty() {
+    let decode_tip = |d: &NOTIFYICONDATAW| {
+        let len = d.szTip.iter().position(|&c| c == 0).unwrap_or(d.szTip.len());
+        String::from_utf16(&d.szTip[..len]).unwrap()
+    };
+
+    let mut d = data(ptr::null_mut(), NIF_TIP);
+    set_tip(&mut d, super::super::win32_resolved_tip("", "Agent unavailable"));
+    assert_eq!(decode_tip(&d), "Agent unavailable");
+
+    let mut d = data(ptr::null_mut(), NIF_TIP);
+    set_tip(&mut d, super::super::win32_resolved_tip("Visible tip", "Agent unavailable"));
+    assert_eq!(decode_tip(&d), "Visible tip");
+
+    let mut d = data(ptr::null_mut(), NIF_TIP);
+    set_tip(&mut d, super::super::win32_resolved_tip("", ""));
+    assert_eq!(decode_tip(&d), "");
+}
+
+#[test]
+fn menu_opened_refreshes_items_before_foreground_admission_and_skips_empty_or_denied() {
+    let model = Arc::new(Mutex::new(Model {
+        tooltip: String::new(),
+        accessibility_label: String::new(),
+        menu: Vec::new(),
+        menu_on_primary_click: false,
+        pending_icon: None,
+    }));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cb_model = model.clone();
+    let cb_events = events.clone();
+    let cb_phase = phase.clone();
+    let context = Context {
+        model,
+        on_event: Arc::new(move |ev| {
+            cb_events.lock().unwrap().push(ev.clone());
+            if ev == TrayEvent::MenuOpened {
+                let step = cb_phase.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let next = match step {
+                    0 => vec![TrayItem::action("fresh", "Fresh")],
+                    1 => vec![TrayItem::check("sync", "Synced", true)],
+                    2 => vec![TrayItem::action("denied", "Denied")],
+                    _ => Vec::new(),
+                };
+                cb_model.lock().unwrap().menu = next;
+            }
+        }),
+        icon: Cell::new(ptr::null_mut()),
+        taskbar_created: 0xC042,
+        icon_state: Cell::new(IconState::Registered),
+        menu_phase: Cell::new(MenuPhase::Idle),
+    };
+
+    // Starts empty, populated lazily during MenuOpened.
+    let shown = run_menu_request(
+        &context,
+        MenuAnchor::Cursor,
+        || panic!("not tracking"),
+        || true,
+        |items, anchor| Some((items.to_vec(), anchor)),
+        || panic!("no reopen"),
+    );
+    assert_eq!(shown, Some((vec![TrayItem::action("fresh", "Fresh")], MenuAnchor::Cursor)));
+
+    // Replaces stale items synchronously during MenuOpened.
+    let shown = run_menu_request(
+        &context,
+        MenuAnchor::IconOrCursor,
+        || panic!("not tracking"),
+        || true,
+        |items, anchor| Some((items.to_vec(), anchor)),
+        || panic!("no reopen"),
+    );
+    assert_eq!(
+        shown,
+        Some((vec![TrayItem::check("sync", "Synced", true)], MenuAnchor::IconOrCursor))
+    );
+
+    // Denied foreground still emitted MenuOpened (lazy refresh ran), skips tracking cleanly.
+    let mut tracked_when_denied = false;
+    let shown = run_menu_request(
+        &context,
+        MenuAnchor::Cursor,
+        || panic!("not tracking"),
+        || false,
+        |_, _| {
+            tracked_when_denied = true;
+            Some("denied".to_string())
+        },
+        || panic!("no reopen"),
+    );
+    assert_eq!(shown, None);
+    assert!(!tracked_when_denied);
+    assert_eq!(
+        context.model.lock().unwrap().menu,
+        vec![TrayItem::action("denied", "Denied")]
+    );
+
+    // Clearing the menu during MenuOpened skips both foreground request and tracking.
+    let mut checked_foreground = false;
+    let shown = run_menu_request(
+        &context,
+        MenuAnchor::Cursor,
+        || panic!("not tracking"),
+        || {
+            checked_foreground = true;
+            true
+        },
+        |_, _| Some(()),
+        || panic!("no reopen"),
+    );
+    assert_eq!(shown, None);
+    assert!(!checked_foreground);
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            TrayEvent::MenuOpened,
+            TrayEvent::MenuOpened,
+            TrayEvent::MenuOpened,
+            TrayEvent::MenuOpened,
+        ]
+    );
+    assert_eq!(context.menu_phase.get(), MenuPhase::Idle);
+}
+
+#[test]
+fn reentrant_menu_request_cancels_discards_command_and_posts_reopen_after_wm_null() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cb_calls = calls.clone();
+    let context = test_context(vec![TrayItem::action("open", "Open")], false, move |_| {
+        cb_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Verify panicking MenuOpened is caught without blocking tracking or leaving state stuck.
+        panic!("boom");
+    });
+
+    let trace = RefCell::new(Vec::new());
+    let picked = run_menu_request(
+        &context,
+        MenuAnchor::Cursor,
+        || panic!("outer is not tracking yet"),
+        || true,
+        |items, _| {
+            trace.borrow_mut().push("track_start");
+            // Nested menu request arrives while TrackPopupMenu is active.
+            let nested: Option<String> = run_menu_request(
+                &context,
+                MenuAnchor::IconOrCursor,
+                || trace.borrow_mut().push("cancel_active"),
+                || panic!("nested must not request foreground"),
+                |_, _| panic!("nested must not re-enter TrackPopupMenu"),
+                || panic!("nested must not post reopen"),
+            );
+            assert_eq!(nested, None);
+            // Simulate WM_NULL posted immediately after TrackPopupMenu returns.
+            trace.borrow_mut().push("post_wm_null");
+            // Simulate a raced non-zero command id returned right as cancel hit.
+            picked_menu_item_id(items, 1)
+        },
+        || {
+            trace.borrow_mut().push("post_reopen");
+            true
+        },
+    );
+
+    // Raced command was discarded and reopen was posted strictly after WM_NULL.
+    assert_eq!(picked, None);
+    assert_eq!(
+        *trace.borrow(),
+        vec!["track_start", "cancel_active", "post_wm_null", "post_reopen"]
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        context.menu_phase.get(),
+        MenuPhase::ReopenPosted { anchor: MenuAnchor::IconOrCursor }
+    );
+
+    // Dispatching the deferred reopen emits a fresh MenuOpened with the latest anchor.
+    let mut phase = context.menu_phase.get();
+    let reopen_anchor = phase.take_reopen().expect("queued reopen");
+    context.menu_phase.set(phase);
+    let reopened = run_menu_request(
+        &context,
+        reopen_anchor,
+        || panic!("not tracking"),
+        || true,
+        |items, anchor| Some((picked_menu_item_id(items, 1), anchor)),
+        || panic!("no second reopen"),
+    );
+    assert_eq!(reopened, Some((Some("open".into()), MenuAnchor::IconOrCursor)));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(context.menu_phase.get(), MenuPhase::Idle);
+}
