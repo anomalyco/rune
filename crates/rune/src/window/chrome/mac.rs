@@ -684,3 +684,41 @@ pub fn titlebar_double_click(window: &Window) {
         DoubleClickAction::None => {}
     }
 }
+
+/// Triggers standard macOS window zoom (`-[NSWindow performZoom:]`), falling back to
+/// `-[NSWindow zoom:]` when standard traffic lights are hidden so custom chrome zooms without
+/// AppKit beeping. Returns `false` for adopted panels, borderless or non-resizable windows,
+/// full-screen windows, windows with a disabled zoom button, or off the main thread.
+pub fn zoom(window: &Window) -> bool {
+    let Some(_mtm) = MainThreadMarker::new() else { return false };
+    if is_panel(window) {
+        return false;
+    }
+    let Some(win) = ns_window(window) else { return false };
+    let mask = win.styleMask();
+    let zoom_button = win.standardWindowButton(NSWindowButton::ZoomButton);
+    let zoom_button_visible = zoom_button
+        .as_ref()
+        .is_some_and(|b| !b.isHiddenOrHasHiddenAncestor());
+    let zoom_button_enabled = zoom_button
+        .as_ref()
+        .is_none_or(|b| b.isEnabled());
+    match crate::window::handle::macos_zoom_action(
+        false,
+        mask.contains(NSWindowStyleMask::Titled),
+        mask.contains(NSWindowStyleMask::Resizable),
+        mask.contains(NSWindowStyleMask::FullScreen) || window.fullscreen().is_some(),
+        zoom_button_visible,
+        zoom_button_enabled,
+    ) {
+        crate::window::handle::MacZoomAction::PerformZoom => {
+            win.performZoom(None);
+            true
+        }
+        crate::window::handle::MacZoomAction::Zoom => {
+            win.zoom(None);
+            true
+        }
+        crate::window::handle::MacZoomAction::Ignore => false,
+    }
+}

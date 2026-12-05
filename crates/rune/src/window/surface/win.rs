@@ -698,6 +698,23 @@ impl Win {
         crate::window::chrome::toggle_maximized(&self.window);
     }
 
+    /// Triggers macOS standard window zoom (`performZoom:` / `zoom:`), or toggles maximized state
+    /// on other desktop platforms. Adopted macOS panels ignore it.
+    pub(in crate::window) fn zoom(&self) -> bool {
+        if self.is_panel() { return false; }
+        #[cfg(target_os = "macos")]
+        { crate::window::chrome::mac::zoom(&self.window) }
+        #[cfg(not(target_os = "macos"))]
+        { crate::window::chrome::toggle_maximized(&self.window); true }
+    }
+
+    /// Restores a maximized window before applying an explicit outer frame on non-macOS/non-Win32
+    /// desktop platforms.
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    pub(in crate::window) fn unmaximize(&self) {
+        if self.is_maximized() { self.window.set_maximized(false); }
+    }
+
     /// Sets this window's full-screen state (`true` to enter, `false` to exit). Adopted macOS
     /// panels ignore it.
     pub(in crate::window) fn set_full_screen(&self, full_screen: bool) {

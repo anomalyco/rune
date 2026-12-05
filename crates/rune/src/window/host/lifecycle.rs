@@ -29,6 +29,7 @@ use crate::window::win32::covered_draw::CoveredDrawEvent;
 
 mod appearance;
 mod close;
+mod outer_frame;
 mod show;
 
 #[cfg(test)]

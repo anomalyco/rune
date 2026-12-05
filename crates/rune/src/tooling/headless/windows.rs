@@ -365,6 +365,16 @@ impl HostedWindow {
                 }
                 WakeEvent::Position(_, p) => { self.app.rt_mut().set_window_origin(desktop.to_points(p)); }
                 WakeEvent::LogicalPosition(_, (x, y)) => { self.app.rt_mut().set_window_origin((x as f32, y as f32)); }
+                WakeEvent::OuterFrame(_, (x, y), size) => {
+                    self.frame_anim = None;
+                    let (w, h) = crate::window::frame::clamp_size(size, self.limits.0, self.limits.1);
+                    let rt = self.app.rt_mut();
+                    rt.host.window_frame = None;
+                    let scale = rt.window_scale();
+                    rt.set_window_origin((x as f32, y as f32));
+                    rt.set_viewport((w, h), scale);
+                }
+                WakeEvent::Zoom(_) => {}
                 WakeEvent::Focus(_) if self.life.shown() => {
                     changes.front = true;
                     changes.keys = true;

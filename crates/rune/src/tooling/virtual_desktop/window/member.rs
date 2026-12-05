@@ -85,6 +85,13 @@ impl Member for Window {
                 WakeEvent::Place(_, place) => self.place(desktop, &place, t),
                 WakeEvent::Position(_, p) => self.move_to(desktop.to_points(p)),
                 WakeEvent::LogicalPosition(_, (x, y)) => self.move_to((x as f32, y as f32)),
+                WakeEvent::OuterFrame(_, (x, y), size) => {
+                    self.frame_anim = None;
+                    self.app.rt_mut().host.window_frame = None;
+                    let (w, h) = crate::window::frame::clamp_size(size, self.limits.0, self.limits.1);
+                    self.resize([x as f32, y as f32, w, h]);
+                }
+                WakeEvent::Zoom(_) => {}
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
                 #[cfg(not(target_arch = "wasm32"))]
                 WakeEvent::Level(_, on) => self.on_top = on,
