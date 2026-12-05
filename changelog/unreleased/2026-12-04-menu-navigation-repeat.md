@@ -1,0 +1,1 @@
+- macOS: held navigation shortcuts on keys-first menu items reach the window without waiting for the menu-bar flash on every repeat. Menu labels and click actions are unchanged.

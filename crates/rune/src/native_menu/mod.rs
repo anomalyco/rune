@@ -31,6 +31,8 @@ mod tests;
 mod standard;
 #[cfg(target_os = "macos")]
 mod standard_macos;
+#[cfg(target_os = "macos")]
+mod repeat_macos;
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) mod win32;
 
