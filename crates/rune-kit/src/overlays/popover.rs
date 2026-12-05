@@ -81,6 +81,81 @@ impl PopupSurface {
     }
 }
 
+/// Optional fixed width, trigger-matching mode, and minimum width floor shared by `Select` and
+/// `Combobox` popups. Explicit `fixed` always takes precedence regardless of call order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MenuWidth {
+    pub(crate) fixed: Option<f32>,
+    pub(crate) min: Option<f32>,
+    pub(crate) match_trigger: bool,
+}
+
+fn trigger_width_bits(r: [f32; 4]) -> u32 {
+    if r[2].is_finite() && r[2] > 0.0 { r[2].to_bits() } else { 0 }
+}
+
+/// Reads the laid-out width (`r[2]`) of `primary_key` (falling back to `fallback_key` only when
+/// `primary_key` is unmounted) via `rune::memo::layout_with`. Returns `None` when unmeasured,
+/// outside a view build, or when width is non-positive/non-finite so popups never collapse to `0`.
+pub(crate) fn measured_trigger_width(primary_key: &str, fallback_key: Option<&str>) -> Option<f32> {
+    let bits = rune::memo::layout_with(primary_key, trigger_width_bits)
+        .or_else(|| fallback_key.and_then(|k| rune::memo::layout_with(k, trigger_width_bits)))?;
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
+impl MenuWidth {
+    pub(crate) fn fixed(mut self, w: f32) -> Self {
+        self.fixed = w.is_finite().then_some(w.max(0.0));
+        self
+    }
+
+    pub(crate) fn min(mut self, w: f32) -> Self {
+        self.min = w.is_finite().then_some(w.max(0.0));
+        self
+    }
+
+    pub(crate) fn match_trigger(mut self) -> Self {
+        self.match_trigger = true;
+        self
+    }
+
+    /// Applies width styling to a content-sized listbox (`Select`).
+    pub(crate) fn apply_listbox(self, el: El, anchor_key: &str, default_min: f32, default_max: f32) -> El {
+        if let Some(w) = self.fixed {
+            return el.w(w);
+        }
+        if self.match_trigger
+            && let Some(tw) = measured_trigger_width(anchor_key, None)
+        {
+            return el.w(self.min.map_or(tw, |m| tw.max(m)));
+        }
+        let min_w = if self.match_trigger {
+            self.min.filter(|&m| m > 0.0).unwrap_or(default_min)
+        } else {
+            self.min.unwrap_or(default_min)
+        };
+        el.min_w(min_w).max_w(default_max.max(min_w))
+    }
+
+    /// Resolves the surface width for a fixed-width popup (`Combobox`).
+    pub(crate) fn resolve_fixed(self, keys: Option<(&str, &str)>, fallback: f32, default_width: f32) -> f32 {
+        if let Some(w) = self.fixed {
+            return w;
+        }
+        let base = if self.match_trigger
+            && let Some((primary, secondary)) = keys
+            && let Some(tw) = measured_trigger_width(primary, Some(secondary))
+        {
+            tw
+        } else if self.match_trigger && (!fallback.is_finite() || fallback <= 0.0) {
+            default_width
+        } else {
+            fallback
+        };
+        self.min.map_or(base, |m| base.max(m))
+    }
+}
+
 pub(crate) fn raised_with(k: &Kit, el: El, radius: f32, surface: PopupSurface) -> El {
     let e = k.apply_popup_surface(
         el.radius(radius),

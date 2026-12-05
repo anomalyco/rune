@@ -9,8 +9,7 @@
 use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, text};
 
 use super::overlay::{Modal, Placement, content_key, dismissal, dismissal_tx, push_anchored_modal, scrim_key, trigger_key};
-use super::popover::PopupSurface;
-use super::popover::fit_scroll_bar;
+use super::popover::{MenuWidth, PopupSurface, fit_scroll_bar};
 use crate::{Kit, State, over};
 
 /// The listbox's tallest: its 4-point padding, six rows (2 points apart), and most of the
@@ -135,7 +134,7 @@ pub struct Select {
     details: Vec<Option<String>>,
     width: f32,
     fill: bool,
-    menu_width: Option<f32>,
+    menu_width: MenuWidth,
     current: Option<String>,
     current_label: Option<String>,
     placeholder: String,
@@ -173,7 +172,7 @@ impl Select {
             details: Vec::new(),
             width: 280.0,
             fill: false,
-            menu_width: None,
+            menu_width: MenuWidth::default(),
             current: None,
             current_label: None,
             placeholder: String::new(),
@@ -279,7 +278,22 @@ impl Select {
     ///     .menu_width(320.0);
     /// ```
     pub fn menu_width(mut self, w: f32) -> Self {
-        self.menu_width = w.is_finite().then_some(w.max(0.0));
+        self.menu_width = self.menu_width.fixed(w);
+        self
+    }
+    /// Matches the open listbox's width to the trigger's laid-out width (floored at
+    /// [`Self::menu_min_width`] when set and clamped to the viewport bounds), updating when the
+    /// trigger resizes. Works with both [`Self::build`] and split [`Self::build_trigger`] /
+    /// [`Self::build_overlay`]; overridden by explicit [`Self::menu_width`] regardless of order.
+    pub fn match_trigger_width(mut self) -> Self {
+        self.menu_width = self.menu_width.match_trigger();
+        self
+    }
+    /// Minimum width floor in points for the open listbox (clamped to `>= 0.0`; non-finite values
+    /// clear it). Floors [`Self::match_trigger_width`] (`trigger_w.max(min_w)`) or adjusts the
+    /// default 160-point content floor; overridden by explicit [`Self::menu_width`].
+    pub fn menu_min_width(mut self, w: f32) -> Self {
+        self.menu_width = self.menu_width.min(w);
         self
     }
     /// The currently chosen option (its display label for [`Self::new`]/[`Self::grouped`], or its
@@ -618,10 +632,7 @@ impl Select {
             .max_h(listbox_max_height(row_m.height))
             .min_h(0.0)
             .shrink();
-        let listbox = match self.menu_width {
-            Some(w) => listbox.w(w),
-            None => listbox.min_w(160.0).max_w(368.0),
-        };
+        let listbox = self.menu_width.apply_listbox(listbox, &anchor_key, 160.0, 368.0);
         let surface = k.apply_popup_surface(
             listbox.radius(k.radius_md()),
             c.layer_01,

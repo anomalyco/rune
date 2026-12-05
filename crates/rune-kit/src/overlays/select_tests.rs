@@ -640,3 +640,286 @@ fn select_option_equality_includes_disabled() {
         SelectOption::new("a", "A"),
     );
 }
+#[derive(Clone, Copy)]
+struct MatchSpec {
+    appearance: SelectAppearance,
+    fill: bool,
+    match_trigger: bool,
+    min_width: Option<f32>,
+    menu_width: Option<f32>,
+    menu_width_first: bool,
+    placement: Placement,
+    container_w: Option<f32>,
+    in_row: bool,
+    long_option: bool,
+    split: bool,
+    mount_trigger: bool,
+    open: bool,
+    pad_top: f32,
+}
+
+impl Default for MatchSpec {
+    fn default() -> Self {
+        Self {
+            appearance: SelectAppearance::Field,
+            fill: true,
+            match_trigger: false,
+            min_width: None,
+            menu_width: None,
+            menu_width_first: false,
+            placement: Placement::BottomEnd,
+            container_w: Some(460.0),
+            in_row: false,
+            long_option: false,
+            split: false,
+            mount_trigger: true,
+            open: true,
+            pad_top: 0.0,
+        }
+    }
+}
+
+fn configure_match_select(spec: &MatchSpec, opts: &[&str]) -> Select {
+    let mut s = Select::new("pick", opts)
+        .appearance(spec.appearance)
+        .placement(spec.placement)
+        .current(Some("A"))
+        .open(spec.open)
+        .on_close(|_: &mut MatchSpec| {});
+    if spec.fill {
+        s = s.fill();
+    }
+    if spec.menu_width_first
+        && let Some(w) = spec.menu_width
+    {
+        s = s.menu_width(w);
+    }
+    if spec.match_trigger {
+        s = s.match_trigger_width();
+    }
+    if let Some(m) = spec.min_width {
+        s = s.menu_min_width(m);
+    }
+    if !spec.menu_width_first
+        && let Some(w) = spec.menu_width
+    {
+        s = s.menu_width(w);
+    }
+    s
+}
+
+fn run_match_select(spec: MatchSpec, window: (f32, f32)) -> Runtime<MatchSpec> {
+    fn view(spec: &MatchSpec, _: &mut Cx<MatchSpec>) -> El {
+        let k = Kit::neutral(true);
+        let opts: &[&str] = if spec.long_option {
+            &["A", "An extraordinarily long option label that would normally widen an unconstrained dropdown well beyond 240 points"]
+        } else {
+            &["A", "B"]
+        };
+        let mut layer = Vec::new();
+        let trigger = if spec.split {
+            configure_match_select(spec, opts).build_overlay(&k, &mut layer);
+            spec.mount_trigger.then(|| configure_match_select(spec, opts).build_trigger(&k))
+        } else {
+            Some(configure_match_select(spec, opts).build(&k, &mut layer))
+        };
+        let mut host = if spec.in_row {
+            let mut r = rune::row().gap(12.0).center_y().child(rune::text("Theme").w(80.0));
+            if let Some(t) = trigger { r = r.child(t); }
+            r
+        } else {
+            let mut c = col().pt(spec.pad_top);
+            if spec.appearance == SelectAppearance::Inline { c = c.items_start(); }
+            if let Some(t) = trigger { c = c.child(t); }
+            c
+        };
+        host = match spec.container_w {
+            Some(w) => host.w(w),
+            None => host.w_full().px(60.0),
+        };
+        root(col().w_full().h_full().items_start().child(host), layer)
+    }
+    let mut rt = Runtime::new(spec, view, window, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn match_trigger_width_matches_narrow_and_wide_fill_triggers_and_preserves_default() {
+    // Default behavior (match_trigger_width unset) keeps content-sized 160..=368 listbox.
+    let default_rt = run_match_select(MatchSpec::default(), (800.0, 400.0));
+    assert_eq!(find_el(&default_rt, "pick-trigger").rect[2], 460.0);
+    let default_w = find_el(&default_rt, "pick-content").rect[2];
+    assert!((160.0..=368.0).contains(&default_w), "default width must stay in 160..=368: {default_w}");
+
+    // Narrow flexible trigger (< 160) matches trigger width exactly when no floor is set.
+    let narrow_rt = run_match_select(MatchSpec { match_trigger: true, container_w: Some(110.0), ..MatchSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&narrow_rt, "pick-trigger").rect[2], 110.0);
+    assert_eq!(find_el(&narrow_rt, "pick-content").rect[2], 110.0);
+
+    // Wide flexible trigger (> 368 default max) matches trigger width and aligns both edges under BottomEnd.
+    let wide_rt = run_match_select(MatchSpec { match_trigger: true, container_w: Some(460.0), ..MatchSpec::default() }, (800.0, 400.0));
+    let trig = find_el(&wide_rt, "pick-trigger").rect;
+    let menu = find_el(&wide_rt, "pick-content").rect;
+    assert_eq!(trig[2], 460.0);
+    assert_eq!(menu[2], 460.0);
+    assert!((menu[0] - trig[0]).abs() < 0.5 && ((menu[0] + menu[2]) - (trig[0] + trig[2])).abs() < 0.5);
+
+    // Long option label truncates rather than widening a matched listbox past its trigger.
+    let long_rt = run_match_select(MatchSpec { match_trigger: true, container_w: Some(240.0), long_option: true, ..MatchSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&long_rt, "pick-content").rect[2], 240.0);
+
+    // Horizontal row beside a label matches remaining trigger width (360 - 80 - 12 = 268).
+    let row_rt = run_match_select(MatchSpec { match_trigger: true, container_w: Some(360.0), in_row: true, ..MatchSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&row_rt, "pick-trigger").rect[2], 268.0);
+    assert_eq!(find_el(&row_rt, "pick-content").rect[2], 268.0);
+
+    // Inline trigger matches its intrinsic fit-content width.
+    let inline_rt = run_match_select(MatchSpec { appearance: SelectAppearance::Inline, fill: false, match_trigger: true, container_w: Some(400.0), ..MatchSpec::default() }, (800.0, 400.0));
+    let itrig = find_el(&inline_rt, "pick-trigger").rect[2];
+    assert!(itrig > 0.0 && itrig < 160.0, "inline trigger should stay fit-content: {itrig}");
+    assert!((find_el(&inline_rt, "pick-content").rect[2] - itrig).abs() < 0.5);
+
+    // Trigger wider than viewport clamps listbox to viewport minus 16pt margins.
+    let clamped_rt = run_match_select(MatchSpec { match_trigger: true, container_w: Some(1000.0), ..MatchSpec::default() }, (500.0, 400.0));
+    let clamped = find_el(&clamped_rt, "pick-content").rect;
+    assert_eq!(clamped[2], 484.0);
+    assert!(clamped[0] >= 8.0 && clamped[0] + clamped[2] <= 492.0 + 0.5);
+}
+
+#[test]
+fn match_trigger_width_honors_min_width_floor_and_explicit_menu_width_override() {
+    // trigger < min_w uses floor; trigger > min_w tracks trigger width.
+    let below = run_match_select(MatchSpec { match_trigger: true, min_width: Some(160.0), container_w: Some(110.0), ..MatchSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&below, "pick-content").rect[2], 160.0);
+    let above = run_match_select(MatchSpec { match_trigger: true, min_width: Some(160.0), container_w: Some(260.0), ..MatchSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&above, "pick-content").rect[2], 260.0);
+
+    // Standalone menu_min_width adjusts the default 160..=368 bounds (raising max_w when > 368).
+    let floor_mid = run_match_select(MatchSpec { min_width: Some(220.0), ..MatchSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&floor_mid, "pick-content").rect[2], 220.0);
+    let floor_wide = run_match_select(MatchSpec { min_width: Some(420.0), ..MatchSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&floor_wide, "pick-content").rect[2], 420.0);
+
+    // Explicit menu_width overrides match_trigger_width and menu_min_width in either call order.
+    for menu_width_first in [false, true] {
+        let ov = run_match_select(
+            MatchSpec { match_trigger: true, min_width: Some(240.0), menu_width: Some(130.0), menu_width_first, container_w: Some(460.0), ..MatchSpec::default() },
+            (800.0, 400.0),
+        );
+        assert_eq!(find_el(&ov, "pick-content").rect[2], 130.0);
+    }
+
+    // Negative floor clamps to 0.0; non-finite menu_width and menu_min_width clear to None.
+    let neg = run_match_select(MatchSpec { match_trigger: true, min_width: Some(-20.0), container_w: Some(110.0), ..MatchSpec::default() }, (800.0, 400.0));
+    assert_eq!(find_el(&neg, "pick-content").rect[2], 110.0);
+    let nan_ov = run_match_select(
+        MatchSpec { match_trigger: true, min_width: Some(f32::NAN), menu_width: Some(f32::INFINITY), container_w: Some(330.0), ..MatchSpec::default() },
+        (800.0, 400.0),
+    );
+    assert_eq!(find_el(&nan_ov, "pick-content").rect[2], 330.0);
+}
+
+#[test]
+fn match_trigger_width_handles_zero_and_unmounted_trigger_without_collapsing() {
+    // True 0-width anchor (no horizontal padding) falls back cleanly without collapsing to 0.
+    fn zero_anchor_view(min_w: &Option<f32>, _: &mut Cx<Option<f32>>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut s = Select::new("pick", &["A", "B"]).open(true).match_trigger_width();
+        if let Some(m) = *min_w {
+            s = s.menu_min_width(m);
+        }
+        s.build_overlay(&k, &mut layer);
+        root(col().w_full().h_full().items_start().child(rune::el().key("pick-trigger").size(0.0, 28.0)), layer)
+    }
+    let mut zero_rt = Runtime::new(None, zero_anchor_view, (800.0, 400.0), Env::new(true, 1.0));
+    zero_rt.frame(0.0);
+    assert_eq!(find_el(&zero_rt, "pick-trigger").rect[2], 0.0);
+    assert!(find_el(&zero_rt, "pick-content").rect[2] >= 160.0);
+
+    let mut zero_floor0 = Runtime::new(Some(0.0), zero_anchor_view, (800.0, 400.0), Env::new(true, 1.0));
+    zero_floor0.frame(0.0);
+    assert!(find_el(&zero_floor0, "pick-content").rect[2] >= 160.0);
+
+    let mut zero_floor220 = Runtime::new(Some(220.0), zero_anchor_view, (800.0, 400.0), Env::new(true, 1.0));
+    zero_floor220.frame(0.0);
+    assert_eq!(find_el(&zero_floor220, "pick-content").rect[2], 220.0);
+
+    // Split build_overlay with no trigger mounted falls back cleanly to default floor.
+    let unmounted = run_match_select(MatchSpec { split: true, mount_trigger: false, match_trigger: true, ..MatchSpec::default() }, (800.0, 400.0));
+    assert!(find_el(&unmounted, "pick-content").rect[2] >= 160.0);
+
+    // Outside a Runtime view build, building with match_trigger_width still emits a valid overlay.
+    let mut layer = Vec::new();
+    let solo_trigger = Select::new("solo", &["A", "B"]).open(true).match_trigger_width().build(&Kit::neutral(true), &mut layer);
+    assert_eq!(solo_trigger.key_ref(), Some("solo-trigger"));
+    assert_eq!(layer.len(), 1);
+}
+
+#[test]
+fn match_trigger_width_tracks_resize_and_split_build_inside_memo() {
+    // Standard build tracks unclamped viewport resize via Runtime::set_viewport (w_full with px(60)).
+    let mut std_rt = run_match_select(MatchSpec { match_trigger: true, min_width: Some(180.0), container_w: None, ..MatchSpec::default() }, (600.0, 400.0));
+    assert_eq!(find_el(&std_rt, "pick-content").rect[2], 480.0);
+    std_rt.set_viewport((360.0, 400.0), 1.0);
+    std_rt.frame(1.0 / 60.0);
+    assert_eq!(find_el(&std_rt, "pick-content").rect[2], 240.0);
+    std_rt.set_viewport((260.0, 400.0), 1.0);
+    std_rt.frame(1.0 / 60.0);
+    assert_eq!(find_el(&std_rt, "pick-content").rect[2], 180.0);
+    std_rt.set_viewport((520.0, 400.0), 1.0);
+    std_rt.frame(1.0 / 60.0);
+    assert_eq!(find_el(&std_rt, "pick-content").rect[2], 400.0);
+
+    // State-driven container resize + collapse + recovery on split build_trigger/build_overlay.
+    let mut split_rt = run_match_select(
+        MatchSpec { split: true, match_trigger: true, min_width: Some(180.0), container_w: Some(420.0), ..MatchSpec::default() },
+        (800.0, 400.0),
+    );
+    assert_eq!(find_el(&split_rt, "pick-content").rect[2], 420.0);
+    split_rt.update(|s, _| s.container_w = Some(120.0));
+    split_rt.frame(1.0 / 60.0);
+    assert_eq!(find_el(&split_rt, "pick-content").rect[2], 180.0);
+    split_rt.update(|s, _| s.container_w = Some(0.0));
+    split_rt.frame(1.0 / 60.0);
+    assert_eq!(find_el(&split_rt, "pick-content").rect[2], 180.0);
+    split_rt.update(|s, _| { s.container_w = Some(340.0); s.pad_top = 40.0; });
+    split_rt.frame(1.0 / 60.0);
+    assert_eq!(find_el(&split_rt, "pick-content").rect[2], 340.0);
+
+    // Split trigger inside a clipped rune::memo panel with root-mounted build_overlay.
+    struct MemoApp { open: bool, panel_w: f32, memo_builds: Rc<Cell<usize>> }
+    fn memo_view(s: &MemoApp, _: &mut Cx<MemoApp>) -> El {
+        let k = Kit::neutral(true);
+        let builds = s.memo_builds.clone();
+        let open = s.open;
+        let km = k.clone();
+        let panel = rune::memo("sel-panel", open, move || {
+            builds.set(builds.get() + 1);
+            col().w_full().clip_soft(0.0).child(
+                Select::new("msel", &["A", "B"])
+                    .appearance(SelectAppearance::Field)
+                    .fill()
+                    .open(open)
+                    .build_trigger(&km),
+            )
+        });
+        let mut layer = Vec::new();
+        Select::new("msel", &["A", "B"])
+            .open(s.open)
+            .match_trigger_width()
+            .menu_min_width(180.0)
+            .build_overlay(&k, &mut layer);
+        root(col().w_full().h_full().items_start().child(col().w(s.panel_w).child(panel)), layer)
+    }
+    let builds = Rc::new(Cell::new(0));
+    let mut mrt = Runtime::new(MemoApp { open: true, panel_w: 440.0, memo_builds: builds.clone() }, memo_view, (800.0, 400.0), Env::new(true, 1.0));
+    mrt.frame(0.0);
+    assert_eq!(find_el(&mrt, "msel-content").rect[2], 440.0);
+    let after_open = builds.get();
+    mrt.update(|s, _| s.panel_w = 290.0);
+    mrt.frame(1.0 / 60.0);
+    assert_eq!(find_el(&mrt, "msel-content").rect[2], 290.0);
+    assert_eq!(builds.get(), after_open, "resizing wrapper updates root overlay without rebuilding memoized trigger");
+}
