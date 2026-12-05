@@ -753,7 +753,7 @@ fn rebind_phase(
                 Effects::one(event)
             }
         }
-        Phase::Playing { written, segment_base, started, pending, .. } => {
+        Phase::Playing { written, segment_base, pending, .. } => {
             let snapped = phase.heard_at(now, old_rate);
             let total = match pending {
                 Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
@@ -767,7 +767,9 @@ fn rebind_phase(
                 latency: 0,
                 anchor_at: now,
                 anchor_heard: snapped,
-                started,
+                // The newly bound device has zero frames written yet; suppress spurious
+                // `Underrun` on an empty or format-cleared ring until the first write lands.
+                started: false,
                 underrun: false,
                 pending: None,
             };

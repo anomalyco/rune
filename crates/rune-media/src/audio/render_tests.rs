@@ -553,6 +553,9 @@ fn transparent_rebind_in_push_mode_rewinds_unheard_and_failure_falls_back_to_dev
     mock1.set_latency(280); // 480 written -> 200 heard, 280 unheard
     mock1.push_script(ScriptedWrite::Accept(480));
     mock1.push_script(ScriptedWrite::Err(SinkError::Rebind("switched default output".into())));
+    // Keep mock2 non-dry once it accepts the rewound + remaining frames so the worker does not
+    // race a legitimate DryPoll(latency=0) Underrun before take_events().
+    mock2.set_latency(760);
 
     let audio = AudioOutput::from_device_with_reopen(spec, dev1, reopen, clock.clock_fn()).unwrap();
     assert_eq!(audio.push_i16(&pcm), Ok(960));
@@ -576,6 +579,40 @@ fn transparent_rebind_in_push_mode_rewinds_unheard_and_failure_falls_back_to_dev
         matches!(audio.state(), AudioOutputState::DeviceLost(_))
     });
     assert!(matches!(audio.take_events().last(), Some(AudioEvent::DeviceLost(_))));
+}
+
+#[test]
+fn rebind_with_format_change_in_push_mode_does_not_emit_spurious_underrun() {
+    let clock = TestClock::new();
+    let spec = AudioOutputSpec::new(SampleFormat::I16, 48_000, 2)
+        .buffer_duration(Duration::from_millis(200))
+        .negotiate_format(true)
+        .validate()
+        .unwrap();
+    let (mock1, dev1) = MockHandle::new(spec.frame_bytes);
+    let (_mock2, dev2) = MockHandle::new(2); // 44.1 kHz mono i16
+    let dev2_slot = Arc::new(Mutex::new(Some(dev2)));
+    let reopen: ReopenFn = Arc::new(move |_| {
+        let dev = dev2_slot
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| AudioOutputError::OpenFailed("no device left".into()))?;
+        Ok(OpenedSink { device: dev, sample_rate: 44_100, channels: 1 })
+    });
+    mock1.set_latency(240);
+    mock1.push_script(ScriptedWrite::Accept(480));
+    mock1.push_script(ScriptedWrite::Err(SinkError::Rebind("switched to mono headset".into())));
+
+    let audio = AudioOutput::from_device_with_reopen(spec, dev1, reopen, clock.clock_fn()).unwrap();
+    assert_eq!(audio.push_i16(&vec![1i16; 960 * 2]), Ok(960));
+    audio.play();
+    wait_until("rebound to mono 44.1k", || audio.sample_rate() == 44_100 && audio.channels() == 1);
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(
+        audio.take_events(),
+        vec![AudioEvent::DeviceChanged { sample_rate: 44_100, channels: 1 }]
+    );
 }
 
 #[test]
