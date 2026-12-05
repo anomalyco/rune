@@ -12,7 +12,7 @@ impl RuntimeCore {
             && std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
     }
 
-    /// Monotonic counter incremented whenever keyboard focus moves to a different element path.
+    /// Wrapping counter incremented whenever keyboard focus moves to a different element path.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn focus_gen(&self) -> u64 { self.kbd.focus_gen }
@@ -217,9 +217,16 @@ impl RuntimeCore {
                 focus_machine::FocusEffect::Moved => {
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
                     self.ime_area = None;
-                    // Only ask the host to cancel/restart IME when leaving an active composition
-                    // (or on Android, where InputMethodManager caches the prior field's buffer).
-                    if had_composition || cfg!(target_os = "android") {
+                    // Only ask the host to cancel/restart IME when leaving an active composition,
+                    // on Android (InputMethodManager caches the prior field's buffer), or on
+                    // Linux/Unix (Wayland `zwp_text_input_v3` requires disable/enable/commit on
+                    // field-to-field focus moves even when idle).
+                    if had_composition
+                        || cfg!(any(
+                            target_os = "android",
+                            all(unix, not(target_os = "macos"), not(target_os = "ios")),
+                        ))
+                    {
                         self.edit.ime_reset = true;
                     }
                     self.edit.caret_blink.activity();

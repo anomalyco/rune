@@ -568,6 +568,17 @@ impl ImeSync {
         if let ImeAllowed::Enabled { sent } = &mut self.allowed { *sent = None; }
     }
 
+    /// Records a delivered IME event so same-turn focus moves or field unmounts preserve
+    /// host composition reset semantics across both winit and layer-shell overlays.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn note_ime(&mut self, ime: &Ime) {
+        match ime {
+            Ime::Preedit(s, ..) => self.composing = !s.is_empty(),
+            Ime::Commit(_) | Ime::Disabled => self.composing = false,
+            Ime::Enabled | Ime::Select(_) => {}
+        }
+    }
+
     /// Advances host IME state for one sync and returns the window calls to issue.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn step(&mut self, reset: bool, area: Option<[f32; 4]>, purpose: crate::ImePurpose, secure_focus: bool, focused: bool, scale: f32) -> ImeStep {
@@ -575,7 +586,9 @@ impl ImeSync {
         let allowed = area.is_some() && !secure_focus && focused;
         let active_reset = reset && (was_enabled || allowed);
         let changed = active_reset || allowed != was_enabled;
-        if reset || changed || !focused { self.dead_key.reset(); }
+        let reset_dk = reset || changed || !focused;
+        let cancel_dk = reset_dk && matches!(self.dead_key, super::dead_key::State::Pending);
+        if reset_dk { self.dead_key.reset(); }
         if active_reset || !allowed { self.composing = false; }
         let set_allowed = changed.then(|| {
             self.allowed = if allowed { ImeAllowed::Enabled { sent: None } } else { ImeAllowed::Disabled };
@@ -586,7 +599,7 @@ impl ImeSync {
             (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => { *sent = Some((a, scale)); Some(a) }
             _ => None,
         };
-        ImeStep { cancel: active_reset, set_allowed, set_purpose, cursor_area }
+        ImeStep { cancel: active_reset || cancel_dk, set_allowed, set_purpose, cursor_area }
     }
 }
 
@@ -614,14 +627,14 @@ pub(crate) fn ime(rt: &mut RuntimeCore, window: &Window, ime_state: &mut ImeSync
     let select = should_take_select(&ime).then(|| crate::platform::ime::take_select(window)).flatten();
     let event = match ime {
         WIme::Preedit(s, cur) => {
-            ime_state.composing = !s.is_empty();
             let clauses = crate::platform::ime::take_clauses(window, &s);
             Ime::Preedit(s, cur, clauses)
         }
-        WIme::Commit(s) => { ime_state.composing = false; Ime::Commit(s) }
+        WIme::Commit(s) => Ime::Commit(s),
         WIme::Enabled => Ime::Enabled,
-        WIme::Disabled => { ime_state.composing = false; Ime::Disabled }
+        WIme::Disabled => Ime::Disabled,
     };
+    ime_state.note_ime(&event);
     ime_core(rt, select, event);
 }
 
@@ -676,11 +689,14 @@ pub(crate) fn pointer_cancel(
 pub(crate) fn ime_sync_step(rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) -> ImeStep {
     let (mut reset, area) = ime_sync_state(rt);
     let focus_gen = rt.focus_gen();
-    if ime_state.focus_gen.replace(focus_gen).is_some_and(|prev| prev != focus_gen) {
-        reset |= ime_state.composing || matches!(ime_state.dead_key, super::dead_key::State::Pending);
+    let focus_moved = ime_state.focus_gen.replace(focus_gen).is_some_and(|prev| prev != focus_gen);
+    let had_pending_dead_key = focus_moved && matches!(ime_state.dead_key, super::dead_key::State::Pending);
+    if focus_moved {
+        reset |= ime_state.composing || had_pending_dead_key;
         ime_state.reset_dead_key();
     }
-    let step = ime_state.step(reset, area, rt.edit.ime_purpose, rt.has_secure_focus(), focused, rt.window_scale());
+    let mut step = ime_state.step(reset, area, rt.edit.ime_purpose, rt.has_secure_focus(), focused, rt.window_scale());
+    if had_pending_dead_key { step.cancel = true; }
     ime_state.composing = ime_state.is_enabled() && (rt.focused_preedit().is_some() || rt.edit.app_preedit().is_some());
     step
 }
@@ -724,13 +740,13 @@ pub(crate) enum ImeOp {
 }
 
 /// Expands `step` into the host window IME calls to issue, given whether IME was already enabled
-/// before `step`. Staying disabled emits zero ops, enabling from disabled skips a redundant
-/// `set_ime_allowed(false)`, and resetting an active session toggles `false -> true`.
+/// before `step`. Staying disabled emits no `SetAllowed(false)` (only `Cancel` when a pending
+/// dead key was cleared), enabling skips a redundant disable, and resetting toggles `false -> true`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn ime_ops(was_enabled: bool, step: ImeStep) -> crate::machine::Effects<ImeOp> {
     let mut ops = crate::machine::Effects::none();
-    if !was_enabled && step.set_allowed != Some(true) { return ops; }
     if step.cancel { ops.push(ImeOp::Cancel); }
+    if !was_enabled && step.set_allowed != Some(true) { return ops; }
     if let Some(allowed) = step.set_allowed {
         if !allowed || was_enabled { ops.push(ImeOp::SetAllowed(false)); }
         if allowed {

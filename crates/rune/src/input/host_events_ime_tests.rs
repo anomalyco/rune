@@ -496,44 +496,66 @@ fn should_take_select_waits_for_non_empty_preedit_or_commit() {
     assert_eq!(pending_select, None);
 }
 
-#[test]
-fn ime_sync_disabled_to_disabled_emits_zero_ops_even_with_reset() {
-    use super::ime_ops;
+const FOCUS_MOVE_ALWAYS_RESETS_IME: bool = cfg!(any(
+    target_os = "android",
+    all(unix, not(target_os = "macos"), not(target_os = "ios")),
+));
 
-    // Direct step + ime_ops guard: Disabled -> Disabled with reset == true emits nothing
-    // while still resetting any pending dead key.
+#[test]
+fn ime_sync_disabled_to_disabled_emits_zero_ops_without_dead_key_and_cancels_pending_dead_key() {
+    use super::{ImeOp, ime_ops};
+    use winit::keyboard::{Key as WKey, NamedKey};
+
+    // Direct step + ime_ops guard: Disabled -> Disabled with reset == true and no pending dead
+    // key emits nothing.
     let mut ime = ImeSync::default();
-    let _ = ime.step_dead_key_parts(&winit::keyboard::Key::Dead(Some('\'')), None, true, false);
     let step = ime.step(true, None, ImePurpose::Normal, false, true, 1.0);
     assert_eq!(
         step,
         ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None },
     );
     assert!(ime_ops(false, step).is_empty());
-    assert!(!ime.step_dead_key_parts(
-        &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape),
-        None,
-        true,
-        false,
-    ));
 
-    // Direct ime_ops defensive guard: caller-built Disabled -> Disabled step still emits 0 ops.
+    // Direct step + ime_ops guard: Disabled -> Disabled WITH a pending dead key emits Cancel
+    // (no SetAllowed(false)) so Linux/XKB resets its compose state alongside `ime.dead_key`.
+    let _ = ime.step_dead_key_parts(&WKey::Dead(Some('\'')), None, true, false);
+    let step = ime.step(true, None, ImePurpose::Normal, false, true, 1.0);
+    assert_eq!(
+        step,
+        ImeStep { cancel: true, set_allowed: None, set_purpose: None, cursor_area: None },
+    );
+    assert_eq!(ime_ops(false, step).into_iter().collect::<Vec<_>>(), vec![ImeOp::Cancel]);
+    assert!(!ime.step_dead_key_parts(&WKey::Named(NamedKey::Escape), None, true, false));
+
+    // Direct ime_ops defensive guard: drops redundant SetAllowed(false) while keeping Cancel.
     assert!(
+        ime_ops(
+            false,
+            ImeStep { cancel: false, set_allowed: Some(false), set_purpose: None, cursor_area: None },
+        )
+        .is_empty()
+    );
+    assert_eq!(
         ime_ops(
             false,
             ImeStep { cancel: true, set_allowed: Some(false), set_purpose: None, cursor_area: None },
         )
-        .is_empty()
+        .into_iter()
+        .collect::<Vec<_>>(),
+        vec![ImeOp::Cancel],
     );
-    assert!(
+    assert_eq!(
         ime_ops(
             false,
             ImeStep { cancel: true, set_allowed: None, set_purpose: None, cursor_area: None },
         )
-        .is_empty()
+        .into_iter()
+        .collect::<Vec<_>>(),
+        vec![ImeOp::Cancel],
     );
 
-    // End-to-end: moving focus between non-input controls keeps ime_reset false and emits 0 ops.
+    // End-to-end: moving focus between non-input controls emits 0 ops when no dead key is pending
+    // (even on Linux/Android where FocusEffect::Moved sets ime_reset = true).
     let mut rt = Runtime::new(
         (),
         |_: &(), _: &mut Cx<()>| {
@@ -565,6 +587,20 @@ fn ime_sync_disabled_to_disabled_emits_zero_ops_even_with_reset() {
         assert_eq!(s, ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None });
         assert!(ime_ops(was_enabled, s).is_empty(), "Disabled -> Disabled click on {key} emitted ops");
     }
+
+    // End-to-end Disabled -> Disabled focus move WITH a pending dead key emits [ImeOp::Cancel]
+    // and clears local dead-key tracking so subsequent Escape is not swallowed.
+    let _ = ime.step_dead_key_parts(&WKey::Dead(Some('\'')), None, true, false);
+    let (bx, by) = rt.find("b").unwrap();
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    let was_enabled = ime.is_enabled();
+    let s = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert!(!was_enabled && !ime.is_enabled());
+    assert_eq!(s, ImeStep { cancel: true, set_allowed: None, set_purpose: None, cursor_area: None });
+    assert_eq!(ime_ops(was_enabled, s).into_iter().collect::<Vec<_>>(), vec![ImeOp::Cancel]);
+    assert!(!ime.step_dead_key_parts(&WKey::Named(NamedKey::Escape), None, true, false));
 }
 
 #[test]
@@ -607,7 +643,7 @@ fn ime_sync_enabled_to_enabled_skips_cancel_without_preedit_and_resets_with_pree
     rt.frame(0.0);
     let mut ime = ImeSync::default();
 
-    // 1. Focus first field (Disabled -> Enabled, no prior composition -> no Cancel).
+    // 1. Focus first field (Disabled -> Enabled).
     let (fx, fy) = rt.find("first").unwrap();
     rt.pointer_down(fx, fy);
     rt.pointer_up(fx, fy);
@@ -615,11 +651,13 @@ fn ime_sync_enabled_to_enabled_skips_cancel_without_preedit_and_resets_with_pree
     let was = ime.is_enabled();
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
     let ops: Vec<_> = ime_ops(was, step).into_iter().collect();
-    assert!(!ops.contains(&ImeOp::Cancel) && !ops.contains(&ImeOp::SetAllowed(false)));
+    assert!(!ops.contains(&ImeOp::SetAllowed(false)));
     assert!(ops.contains(&ImeOp::SetAllowed(true)));
+    assert_eq!(ops.contains(&ImeOp::Cancel), FOCUS_MOVE_ALWAYS_RESETS_IME);
     let first_area = step.cursor_area.expect("first field cursor area");
 
-    // 2. Enabled -> Enabled without preedit: skips Cancel and SetAllowed toggle, updates cursor area only.
+    // 2. Enabled -> Enabled without preedit: Windows/macOS skip Cancel and SetAllowed toggle;
+    // Linux/Wayland (zwp_text_input_v3) and Android preserve the full disable/enable reset.
     let (sx, sy) = rt.find("second").unwrap();
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
@@ -629,9 +667,21 @@ fn ime_sync_enabled_to_enabled_skips_cancel_without_preedit_and_resets_with_pree
     let ops: Vec<_> = ime_ops(was, step).into_iter().collect();
     let second_area = step.cursor_area.expect("second field cursor area");
     assert_ne!(first_area, second_area);
-    assert_eq!(ops, vec![ImeOp::SetCursorArea(second_area)]);
-    assert!(!step.cancel);
-    assert_eq!(step.set_allowed, None);
+    if FOCUS_MOVE_ALWAYS_RESETS_IME {
+        assert_eq!(
+            ops,
+            vec![
+                ImeOp::Cancel,
+                ImeOp::SetAllowed(false),
+                ImeOp::SetAllowed(true),
+                ImeOp::SetCursorArea(second_area),
+            ],
+        );
+    } else {
+        assert_eq!(ops, vec![ImeOp::SetCursorArea(second_area)]);
+        assert!(!step.cancel);
+        assert_eq!(step.set_allowed, None);
+    }
 
     // 3. Enabled -> Enabled WITH active preedit: preserves full Cancel + SetAllowed(false -> true) + area.
     ime_core(rt.core_mut(), None, Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
@@ -679,7 +729,7 @@ fn ime_sync_enabled_to_enabled_skips_cancel_without_preedit_and_resets_with_pree
         ],
     );
 
-    // 5. Unmounting an IDLE field into another field at the same coordinates emits 0 ops.
+    // 5. Unmounting an IDLE field into another field at the same coordinates.
     rt.update(|s, _| {
         s.swap_to_replacement = false;
         s.replacement.focused = false;
@@ -689,17 +739,34 @@ fn ime_sync_enabled_to_enabled_skips_cancel_without_preedit_and_resets_with_pree
     rt.frame(0.0);
     let was = ime.is_enabled();
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(step, ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None });
-    assert!(ime_ops(was, step).is_empty());
+    if FOCUS_MOVE_ALWAYS_RESETS_IME {
+        assert_eq!(
+            ime_ops(was, step).into_iter().collect::<Vec<_>>(),
+            vec![
+                ImeOp::Cancel,
+                ImeOp::SetAllowed(false),
+                ImeOp::SetAllowed(true),
+                ImeOp::SetCursorArea(first_area),
+            ],
+        );
+    } else {
+        assert_eq!(step, ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None });
+        assert!(ime_ops(was, step).is_empty());
+    }
 
-    // 6. Enabled -> Disabled WITHOUT preedit emits only SetAllowed(false) (no Cancel).
+    // 6. Enabled -> Disabled WITHOUT preedit.
     let (bx, by) = rt.find("btn").unwrap();
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
     rt.frame(0.0);
     let was = ime.is_enabled();
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(ime_ops(was, step).into_iter().collect::<Vec<_>>(), vec![ImeOp::SetAllowed(false)]);
+    let expected_disable = if FOCUS_MOVE_ALWAYS_RESETS_IME {
+        vec![ImeOp::Cancel, ImeOp::SetAllowed(false)]
+    } else {
+        vec![ImeOp::SetAllowed(false)]
+    };
+    assert_eq!(ime_ops(was, step).into_iter().collect::<Vec<_>>(), expected_disable);
     assert!(!ime.is_enabled());
 
     // 7. Enabled -> Disabled WITH active preedit commits text and emits Cancel + SetAllowed(false).
@@ -763,7 +830,7 @@ fn ime_sync_enabled_to_enabled_updates_purpose_without_toggle_when_idle_and_canc
     let first = ime_sync_step(rt.core_mut(), &mut ime, true);
     assert_eq!(first.set_purpose, Some(ImePurpose::Terminal));
 
-    // Idle Terminal ime_cursor -> Normal text_input: updates purpose + cursor area, no Cancel/toggle.
+    // Idle Terminal ime_cursor -> Normal text_input: updates purpose + cursor area (no toggle on Windows/macOS).
     let (fx, fy) = rt.find("field").unwrap();
     rt.pointer_down(fx, fy);
     rt.pointer_up(fx, fy);
@@ -771,25 +838,41 @@ fn ime_sync_enabled_to_enabled_updates_purpose_without_toggle_when_idle_and_canc
     let was = ime.is_enabled();
     let to_field = ime_sync_step(rt.core_mut(), &mut ime, true);
     let field_area = to_field.cursor_area.expect("field cursor area");
-    assert_eq!(
-        ime_ops(was, to_field).into_iter().collect::<Vec<_>>(),
-        vec![ImeOp::SetPurpose(ImePurpose::Normal), ImeOp::SetCursorArea(field_area)],
-    );
+    let expected_to_field = if FOCUS_MOVE_ALWAYS_RESETS_IME {
+        vec![
+            ImeOp::Cancel,
+            ImeOp::SetAllowed(false),
+            ImeOp::SetPurpose(ImePurpose::Normal),
+            ImeOp::SetAllowed(true),
+            ImeOp::SetCursorArea(field_area),
+        ]
+    } else {
+        vec![ImeOp::SetPurpose(ImePurpose::Normal), ImeOp::SetCursorArea(field_area)]
+    };
+    assert_eq!(ime_ops(was, to_field).into_iter().collect::<Vec<_>>(), expected_to_field);
 
-    // Return to idle Terminal ime_cursor: no Cancel/toggle.
+    // Return to idle Terminal ime_cursor.
     rt.update(|s, _| { s.field.focused = false; });
     rt.frame(0.0);
     let was = ime.is_enabled();
     let back = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(
-        ime_ops(was, back).into_iter().collect::<Vec<_>>(),
+    let expected_back = if FOCUS_MOVE_ALWAYS_RESETS_IME {
+        vec![
+            ImeOp::Cancel,
+            ImeOp::SetAllowed(false),
+            ImeOp::SetPurpose(ImePurpose::Terminal),
+            ImeOp::SetAllowed(true),
+            ImeOp::SetCursorArea([16.0, 60.0, 2.0, 18.0]),
+        ]
+    } else {
         vec![
             ImeOp::SetPurpose(ImePurpose::Terminal),
             ImeOp::SetCursorArea([16.0, 60.0, 2.0, 18.0]),
-        ],
-    );
+        ]
+    };
+    assert_eq!(ime_ops(was, back).into_iter().collect::<Vec<_>>(), expected_back);
 
-    // App-owned ime_cursor WITH active preedit -> text_input: preserves full Cancel + reset toggle.
+    // App-owned ime_cursor WITH active preedit -> text_input: preserves full Cancel + reset toggle everywhere.
     ime_core(rt.core_mut(), None, Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
     rt.frame(0.0);
     rt.pointer_down(fx, fy);
@@ -807,4 +890,80 @@ fn ime_sync_enabled_to_enabled_updates_purpose_without_toggle_when_idle_and_canc
             ImeOp::SetCursorArea(field_area),
         ],
     );
+}
+
+#[test]
+fn ime_sync_note_ime_tracks_same_turn_preedit_and_commit_across_focus_moves() {
+    use super::{ImeOp, ime_ops};
+
+    #[derive(Default)]
+    struct S {
+        first: TextEdit,
+        second: TextEdit,
+        swap: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        if s.swap {
+            text_input(&s.second, st)
+                .key("second")
+                .size(200.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.second)
+        } else {
+            text_input(&s.first, st)
+                .key("first")
+                .size(200.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.first)
+        }
+    }
+
+    let mut first = TextEdit::default();
+    first.focused = true;
+    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 80.0), Env::default());
+    rt.frame(0.0);
+    let mut ime = ImeSync::default();
+    let area = ime_sync_step(rt.core_mut(), &mut ime, true).cursor_area.expect("initial cursor area");
+
+    // Same-turn Preedit (no intervening ime_sync_step) + unmount: note_ime forces Cancel + reset
+    // even when rt.edit.ime_reset is clear.
+    ime.note_ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+    rt.update(|s, _| { s.swap = true; s.second.focused = true; });
+    rt.frame(0.0);
+    rt.core_mut().edit.ime_reset = false;
+    let was = ime.is_enabled();
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert_eq!(
+        ime_ops(was, step).into_iter().collect::<Vec<_>>(),
+        vec![
+            ImeOp::Cancel,
+            ImeOp::SetAllowed(false),
+            ImeOp::SetAllowed(true),
+            ImeOp::SetCursorArea(area),
+        ],
+    );
+
+    // Same-turn Preedit cleared by Commit, empty Preedit, or Disabled resets composing back to false.
+    for clear_ev in [
+        Ime::Commit("日".into()),
+        Ime::Preedit(String::new(), None, Vec::new()),
+        Ime::Disabled,
+    ] {
+        ime.note_ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+        ime.note_ime(&clear_ev);
+        rt.update(|s, _| {
+            s.swap = !s.swap;
+            s.first.focused = !s.swap;
+            s.second.focused = s.swap;
+        });
+        rt.frame(0.0);
+        rt.core_mut().edit.ime_reset = false;
+        let was = ime.is_enabled();
+        let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+        assert_eq!(
+            step,
+            ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None },
+            "expected cleared composition after {clear_ev:?}",
+        );
+        assert!(ime_ops(was, step).is_empty());
+    }
 }

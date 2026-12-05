@@ -167,7 +167,7 @@ impl TextInputState {
     }
 
     #[inline]
-    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn app_preedit(&self) -> Option<&str> {
         self.app_ime_comp.preedit()
     }
