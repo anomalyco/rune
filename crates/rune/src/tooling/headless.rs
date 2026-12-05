@@ -763,3 +763,6 @@ mod shared_window_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/shared_window_local_tests.rs"]
 mod shared_window_local_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/scene_window_tests.rs"]
+mod scene_window_tests;

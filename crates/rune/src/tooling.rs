@@ -266,7 +266,7 @@ pub(crate) fn runtime_for_configured<S: 'static>(
             rt.hooks.setup = Some((f, waker.clone()));
         }
         crate::marks::mark("app.setup");
-        let ((), setup) = crate::with_scene_setup(|| {
+        let ((), setup, scene_windows) = crate::with_scene_setup_windows(|| {
             crate::text::lend(&mut rt.text, || {
                 #[cfg(feature = "hot")]
                 if crate::hot::enabled() {
@@ -277,6 +277,16 @@ pub(crate) fn runtime_for_configured<S: 'static>(
             })
         });
         rt.core_mut().frame.merge_scene_setup(setup);
+        #[cfg(not(target_arch = "wasm32"))]
+        for spec in crate::downcast_scene_windows::<S>(scene_windows) {
+            let handle = crate::WindowHandle::new(&spec.key);
+            rt.core_mut()
+                .host
+                .pending_shared_windows
+                .push(crate::el::SharedWindowRequest::new(spec, handle));
+        }
+        #[cfg(target_arch = "wasm32")]
+        drop(scene_windows);
         crate::marks::mark("app.setup.done");
     }
     rt

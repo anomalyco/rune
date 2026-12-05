@@ -1,4 +1,5 @@
-//! Logical scene clock and initial hover/focus setup for scene harness and Playground stories.
+//! Logical scene clock and initial hover, focus, and shared-window setup for scene harness and
+//! Playground stories.
 
 /// The logical clock a scene fn (`AppSpec::scenes`) builds its state against. `--scene` starts
 /// at time zero.
@@ -55,6 +56,15 @@ thread_local! {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Scoped buffer for [`scene_window`] calls. `None` outside any [`with_scene_setup_windows`]
+    /// scope so stray calls drop their spec immediately rather than pinning it in TLS.
+    static SCENE_WINDOWS: std::cell::RefCell<Option<Vec<Box<dyn std::any::Any>>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 /// Place the pointer at the shown centre of the element keyed `key` once the scene lays out,
 /// settling hover tracks, hover groups and `on_hover_change` before frame 0 renders or snaps.
 ///
@@ -75,13 +85,109 @@ pub fn scene_focus(key: impl Into<String>, ring: bool) {
     SCENE_SETUP.with(|cell| cell.borrow_mut().focus = Some((key.into(), ring)));
 }
 
-/// Runs `f` (a scene fn, `init`, `setup`, or Playground story) with a fresh scene setup buffer
-/// and returns its result alongside any [`scene_hover`] / [`scene_focus`] calls it recorded.
-pub(crate) fn with_scene_setup<T>(f: impl FnOnce() -> T) -> (T, SceneSetup) {
+/// Register a secondary window sharing the app's state `S` so it is hosted before frame 0 and
+/// selectable with `--scene <name> --window <key>`.
+///
+/// Callable from scene fns (`AppSpec::scenes`, `rune-register`), `AppSpec::init` and
+/// `AppSpec::setup`. Requested windows open in call order using the same key validation and
+/// duplicate-key handling as [`Tx::open_shared_window`](crate::Tx::open_shared_window) and
+/// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) (empty keys and keys
+/// already open are skipped). If `S` does not match the hosting app's state type, the spec is
+/// dropped cleanly (logging in debug builds). Outside a scene setup scope, in Playground previews,
+/// and on `wasm32`, the spec is dropped without opening a window.
+pub fn scene_window<S: 'static>(spec: crate::SharedWindowSpec<S>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut spec = Some(spec);
+        SCENE_WINDOWS.with(|cell| {
+            if let Some(windows) = &mut *cell.borrow_mut()
+                && let Some(spec) = spec.take()
+            {
+                windows.push(Box::new(spec));
+            }
+        });
+        drop(spec);
+    }
+    #[cfg(target_arch = "wasm32")]
+    drop(spec);
+}
+
+/// Downcasts type-erased [`scene_window`] specs recorded in a scope to `SharedWindowSpec<S>`,
+/// dropping mismatched specs cleanly (logging in debug builds).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn downcast_scene_windows<S: 'static>(
+    raw: Vec<Box<dyn std::any::Any>>,
+) -> Vec<crate::SharedWindowSpec<S>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for boxed in raw {
+        match boxed.downcast::<crate::SharedWindowSpec<S>>() {
+            Ok(spec) => out.push(*spec),
+            Err(other) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "rune: scene_window state type mismatch (expected {})",
+                    std::any::type_name::<S>()
+                );
+                drop(other);
+            }
+        }
+    }
+    out
+}
+
+/// Runs `f` (a scene fn, `init`, `setup`, or Playground story) with fresh scene setup and
+/// shared-window buffers, returning its result alongside any [`scene_hover`] / [`scene_focus`]
+/// and [`scene_window`] calls it recorded. Inner buffers are restored and dropped on panic so
+/// stray windows never leak across scenes or unwinds.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_scene_setup_windows<T>(
+    f: impl FnOnce() -> T,
+) -> (T, SceneSetup, Vec<Box<dyn std::any::Any>>) {
+    struct Restore {
+        setup: SceneSetup,
+        windows: Option<Vec<Box<dyn std::any::Any>>>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            struct RestoreWindows(Option<Vec<Box<dyn std::any::Any>>>);
+            impl Drop for RestoreWindows {
+                fn drop(&mut self) {
+                    let leftover = SCENE_WINDOWS.with(|cell| {
+                        std::mem::replace(&mut *cell.borrow_mut(), self.0.take())
+                    });
+                    drop(leftover);
+                }
+            }
+            let old_setup = SCENE_SETUP.with(|cell| {
+                std::mem::replace(&mut *cell.borrow_mut(), std::mem::take(&mut self.setup))
+            });
+            let _restore_windows = RestoreWindows(self.windows.take());
+            let old_windows = SCENE_WINDOWS.with(|cell| cell.borrow_mut().take());
+            drop(old_setup);
+            drop(old_windows);
+        }
+    }
+
+    let prev_setup = SCENE_SETUP.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let prev_windows = SCENE_WINDOWS.with(|cell| cell.borrow_mut().replace(Vec::new()));
+    let _restore = Restore { setup: prev_setup, windows: prev_windows };
+    let out = f();
+    let setup = SCENE_SETUP.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let windows = SCENE_WINDOWS.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+    (out, setup, windows)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn with_scene_setup_windows<T>(
+    f: impl FnOnce() -> T,
+) -> (T, SceneSetup, Vec<Box<dyn std::any::Any>>) {
     struct Restore(SceneSetup);
     impl Drop for Restore {
         fn drop(&mut self) {
-            SCENE_SETUP.with(|cell| *cell.borrow_mut() = std::mem::take(&mut self.0));
+            let old = SCENE_SETUP.with(|cell| {
+                std::mem::replace(&mut *cell.borrow_mut(), std::mem::take(&mut self.0))
+            });
+            drop(old);
         }
     }
 
@@ -89,5 +195,15 @@ pub(crate) fn with_scene_setup<T>(f: impl FnOnce() -> T) -> (T, SceneSetup) {
     let _restore = Restore(prev);
     let out = f();
     let setup = SCENE_SETUP.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    (out, setup, Vec::new())
+}
+
+/// Runs `f` (a scene fn, `init`, `setup`, or Playground story) with a fresh scene setup buffer
+/// and returns its result alongside any [`scene_hover`] / [`scene_focus`] calls it recorded.
+/// Any [`scene_window`] specs recorded inside `f` are scoped to `f` and dropped on return or
+/// unwind.
+pub(crate) fn with_scene_setup<T>(f: impl FnOnce() -> T) -> (T, SceneSetup) {
+    let (out, setup, windows) = with_scene_setup_windows(f);
+    drop(windows);
     (out, setup)
 }
