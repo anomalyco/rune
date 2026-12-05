@@ -652,7 +652,9 @@ impl RuntimeCore {
     }
 
     /// What [`Cx::scroll_bars`] reports. Native macOS windows set it from `AppleShowScrollBars` and
-    /// `NSPreferredScrollerStyleDidChangeNotification`; a change re-runs the view and its memos.
+    /// `NSPreferredScrollerStyleDidChangeNotification`, and native Windows windows set it from
+    /// `UISettings.AutoHideScrollBars` (`DynamicScrollbars` fallback); a change re-runs the view
+    /// and its memos.
     /// Headless runs default to [`ScrollBars::WhenScrolling`](crate::ScrollBars::WhenScrolling).
     #[inline]
     pub fn set_system_scroll_bars(&mut self, bars: crate::ScrollBars) {

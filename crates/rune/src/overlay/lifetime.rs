@@ -84,7 +84,7 @@ impl OverlayCore {
             self.dirty = true;
         }
         self.accent_changed(rt, crate::platform::accent::reread());
-        self.scroll_bars_changed(rt, crate::platform::scroll_bars::current());
+        self.scroll_bars_changed(rt, crate::platform::scroll_bars::reread());
     }
 
     pub(super) fn show_fading(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, fade: Duration) {
