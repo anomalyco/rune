@@ -16,6 +16,7 @@ fn test_context(
             menu,
             menu_on_primary_click,
             pending_icon: None,
+            registered: false,
         })),
         on_event: Arc::new(on_event),
         icon: Cell::new(ptr::null_mut()),
@@ -100,6 +101,7 @@ fn nin_keyselect_opens_menu_when_menu_on_primary_click_enabled() {
         menu: vec![TrayItem::action("open", "Open")],
         menu_on_primary_click: true,
         pending_icon: None,
+        registered: false,
     }));
     let cb_model = model.clone();
     let mut context = Box::new(Context {
@@ -327,6 +329,7 @@ fn menu_opened_refreshes_items_before_foreground_admission_and_skips_empty_or_de
         menu: Vec::new(),
         menu_on_primary_click: false,
         pending_icon: None,
+        registered: true,
     }));
     let events = Arc::new(Mutex::new(Vec::new()));
     let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -493,4 +496,49 @@ fn reentrant_menu_request_cancels_discards_command_and_posts_reopen_after_wm_nul
     assert_eq!(reopened, Some((Some("open".into()), MenuAnchor::IconOrCursor)));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(context.menu_phase.get(), MenuPhase::Idle);
+}
+
+#[test]
+fn host_shown_tracks_icon_state_transitions_and_deduplicates_events() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cb_events = events.clone();
+    let context = test_context(Vec::new(), false, move |ev| {
+        cb_events.lock().unwrap().push(ev);
+    });
+    assert!(!context.model.lock().unwrap().registered);
+
+    // Failed update while Pending emits nothing.
+    handle_update(&context, |_| ptr::null_mut(), |_| false, |_| {});
+    assert!(!context.model.lock().unwrap().registered);
+    assert!(events.lock().unwrap().is_empty());
+
+    // TaskbarCreated succeeds: Pending -> Registered emits HostChanged(true).
+    handle_taskbar_created(&context, || {}, || true);
+    assert!(context.model.lock().unwrap().registered);
+
+    // Subsequent update/re-add that stays Registered emits nothing.
+    handle_update(&context, |_| ptr::null_mut(), |_| true, |_| {});
+    handle_taskbar_created(&context, || {}, || true);
+    assert!(context.model.lock().unwrap().registered);
+
+    // TaskbarCreated fails: Registered -> Pending emits HostChanged(false).
+    handle_taskbar_created(&context, || {}, || false);
+    assert!(!context.model.lock().unwrap().registered);
+
+    // Later update recovers: Pending -> Registered emits HostChanged(true).
+    handle_update(&context, |_| ptr::null_mut(), |_| true, |_| {});
+    assert!(context.model.lock().unwrap().registered);
+
+    // Teardown clears registered without emitting HostChanged(false).
+    set_icon_state(&context, IconState::Pending, false);
+    assert!(!context.model.lock().unwrap().registered);
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            TrayEvent::HostChanged(true),
+            TrayEvent::HostChanged(false),
+            TrayEvent::HostChanged(true),
+        ]
+    );
 }

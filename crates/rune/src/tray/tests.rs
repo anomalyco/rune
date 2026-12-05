@@ -12,7 +12,19 @@ fn tray_event_menu_opened_is_clone_eq_and_distinct() {
     assert_eq!(opened.clone(), TrayEvent::MenuOpened);
     assert_ne!(opened, TrayEvent::Activate { token: None });
     assert_ne!(opened, TrayEvent::Menu("open".into()));
+    assert_ne!(opened, TrayEvent::HostChanged(true));
     assert_eq!(format!("{opened:?}"), "MenuOpened");
+}
+
+#[test]
+fn tray_event_host_changed_is_clone_eq_and_distinct() {
+    let shown = TrayEvent::HostChanged(true);
+    let hidden = TrayEvent::HostChanged(false);
+    assert_eq!(shown.clone(), TrayEvent::HostChanged(true));
+    assert_ne!(shown, hidden);
+    assert_ne!(shown, TrayEvent::MenuOpened);
+    assert_eq!(format!("{shown:?}"), "HostChanged(true)");
+    assert_eq!(format!("{hidden:?}"), "HostChanged(false)");
 }
 
 #[test]

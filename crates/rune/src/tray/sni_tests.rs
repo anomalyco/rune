@@ -42,6 +42,7 @@ fn menu_updates_preserve_item_ids_and_dispatch_clicks_by_assigned_id() {
         id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
         pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
         token: None,
+        host: HostState::Unknown,
     }));
     let events = Arc::new(Mutex::new(Vec::new()));
     let seen = events.clone();
@@ -100,7 +101,7 @@ fn item(icon_name: &str) -> Item {
     let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4])).icon_name(icon_name);
     let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
     let model = Model { id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
-        pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click, token: None };
+        pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click, token: None, host: HostState::Unknown };
     Item { model: Arc::new(Mutex::new(model)), on_event: Arc::new(|_| {}) }
 }
 
@@ -148,6 +149,7 @@ fn check_items_emit_toggle_properties_and_dispatch_clicks() {
         id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
         pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
         token: None,
+        host: HostState::Unknown,
     }));
     let events = Arc::new(Mutex::new(Vec::new()));
     let seen = events.clone();
@@ -186,6 +188,7 @@ fn about_to_show_emits_menu_opened_and_reports_synchronous_updates() {
         id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
         pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
         token: None,
+        host: HostState::Unknown,
     }));
     let events = Arc::new(Mutex::new(Vec::new()));
     let should_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -236,6 +239,7 @@ fn about_to_show_catches_panicking_callback() {
         id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
         pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
         token: None,
+        host: HostState::Unknown,
     }));
     let dbus_menu = Menu {
         model,
@@ -271,6 +275,7 @@ fn item_is_menu_tracks_flag_and_non_empty_menu() {
             menu: DbusMenu::new(spec.menu),
             menu_on_primary_click: spec.menu_on_primary_click,
             token: None,
+            host: HostState::Unknown,
         };
         Item { model: Arc::new(Mutex::new(model)), on_event: Arc::new(|_| {}) }
     };
@@ -288,4 +293,49 @@ fn item_is_menu_tracks_flag_and_non_empty_menu() {
 
     on.model.lock().unwrap().menu.update(Vec::new());
     assert!(!on.item_is_menu());
+}
+
+#[test]
+fn apply_host_input_unlocks_model_before_callback_deduplicates_and_catches_panics() {
+    let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4]));
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        id: spec.id,
+        title: spec.title,
+        tooltip: spec.tooltip,
+        icon_name: spec.icon_name,
+        pixmaps,
+        menu: DbusMenu::new(spec.menu),
+        menu_on_primary_click: spec.menu_on_primary_click,
+        token: None,
+        host: HostState::Unknown,
+    }));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let cb_model = model.clone();
+    let cb_seen = seen.clone();
+    let on_event: Handler = Arc::new(move |ev| {
+        // Reading host_shown inside the HostChanged callback must not deadlock and must see the
+        // updated value immediately.
+        let current = cb_model.lock().unwrap().host.host_shown();
+        cb_seen.lock().unwrap().push((ev, current));
+    });
+
+    assert_eq!(model.lock().unwrap().host.host_shown(), None);
+    apply_host_input(&model, &on_event, HostInput::WatcherAbsent);
+    apply_host_input(&model, &on_event, HostInput::WatcherQueried { host_registered: false });
+    apply_host_input(&model, &on_event, HostInput::HostRegistered);
+    apply_host_input(&model, &on_event, HostInput::WatcherQueried { host_registered: true });
+    apply_host_input(&model, &on_event, HostInput::WatcherAbsent);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (TrayEvent::HostChanged(false), Some(false)),
+            (TrayEvent::HostChanged(true), Some(true)),
+            (TrayEvent::HostChanged(false), Some(false)),
+        ]
+    );
+
+    let panicking: Handler = Arc::new(|_| panic!("boom"));
+    apply_host_input(&model, &panicking, HostInput::HostRegistered);
+    assert_eq!(model.lock().unwrap().host.host_shown(), Some(true));
 }

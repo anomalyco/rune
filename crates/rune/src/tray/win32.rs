@@ -43,6 +43,7 @@ struct Model {
     menu: Vec<TrayItem>,
     menu_on_primary_click: bool,
     pending_icon: Option<TrayIcon>,
+    registered: bool,
 }
 
 struct Context {
@@ -74,6 +75,17 @@ impl Drop for OwnedPopup {
 fn dispatch_event(on_event: &Handler, event: TrayEvent) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_event(event))).is_err() {
         eprintln!("rune: tray callback panicked");
+    }
+}
+
+fn set_icon_state(context: &Context, next: IconState, emit: bool) {
+    let prev = context.icon_state.replace(next);
+    if prev != next {
+        let shown = next == IconState::Registered;
+        context.model.lock().unwrap_or_else(|e| e.into_inner()).registered = shown;
+        if emit {
+            dispatch_event(&context.on_event, TrayEvent::HostChanged(shown));
+        }
     }
 }
 
@@ -249,7 +261,7 @@ fn handle_update(
         UpdateOp::Modify => NIM_MODIFY,
     };
     let ok = send_notify(message);
-    context.icon_state.set(icon_state_after_update(state, ok));
+    set_icon_state(context, icon_state_after_update(state, ok), true);
     if let Some(old) = replaced {
         destroy_icon(old);
     }
@@ -263,7 +275,7 @@ fn handle_taskbar_created(
     // Delete before re-adding so primary-display DPI changes (where Explorer broadcasts
     // `TaskbarCreated` while keeping the previous icon registered) do not fail with duplicate id.
     delete_icon();
-    context.icon_state.set(icon_state_after_add(add_icon()));
+    set_icon_state(context, icon_state_after_add(add_icon()), true);
 }
 
 /// Cancels this thread's active modal menu loop, falling back to `WM_CANCELMODE` if `EndMenu`
@@ -498,7 +510,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     EndMenu();
                 }
                 Shell_NotifyIconW(NIM_DELETE, &data(hwnd, 0));
-                context.icon_state.set(IconState::Pending);
+                set_icon_state(context, IconState::Pending, false);
                 PostQuitMessage(0);
                 0
             }
@@ -570,7 +582,7 @@ fn create_window(context: &mut Context) -> Result<HWND, TrayError> {
 fn create(context: &mut Context) -> Result<HWND, TrayError> {
     let hwnd = create_window(context)?;
     let added = notify(hwnd, context, NIM_ADD);
-    context.icon_state.set(icon_state_after_add(added));
+    set_icon_state(context, icon_state_after_add(added), false);
     if !added && !retain_window_on_add_failure(context.taskbar_created) {
         let err = last_error("Shell_NotifyIconW");
         // SAFETY: `hwnd` was created above on this thread and cannot recover without a registered
@@ -590,6 +602,7 @@ impl Native {
             menu: spec.menu.clone(),
             menu_on_primary_click: spec.menu_on_primary_click,
             pending_icon: None,
+            registered: false,
         }));
         let shared = model.clone();
         let (ready, result) = mpsc::sync_channel(1);
@@ -684,6 +697,10 @@ impl Native {
 
     pub(super) fn rect(&self) -> Option<[i32; 4]> {
         icon_rect(self.window as HWND)
+    }
+
+    pub(super) fn host_shown(&self) -> Option<bool> {
+        Some(self.model.lock().unwrap_or_else(|e| e.into_inner()).registered)
     }
 }
 
