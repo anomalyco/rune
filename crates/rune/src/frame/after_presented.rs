@@ -7,9 +7,12 @@
 //! Only a frame with at least one queued callback bypasses identical-frame skip and arms platform
 //! presentation feedback:
 //!
-//! - Wayland: `wp_presentation_feedback.presented` (`Presented(Some(at))`) or `discarded`
-//!   (`Discarded`), falling back to `wl_surface.frame` done (`Presented(None)`) on layer-shell
-//!   surfaces when the compositor does not advertise `wp_presentation`.
+//! - Wayland: `wp_presentation_feedback.presented` (`Presented(Some(at))`), falling back to
+//!   `wl_surface.frame` done (`Presented(None)`) on layer-shell surfaces when the compositor does
+//!   not advertise `wp_presentation`. If a subsequent `wl_surface.commit` on a still-shown surface
+//!   (such as a hit-region update before repaint) supersedes an in-flight feedback and the
+//!   compositor sends `discarded`, the callback stays pending and re-arms feedback onto the
+//!   superseding commit so `Discarded` only reports hide, close, or surface/GPU loss.
 //! - macOS windows: Metal drawable presentation feedback (`Presented(Some(at))` when displayed,
 //!   `Discarded` when Metal skips the drawable with `presentedTime == 0`), falling back to the
 //!   event-loop turn after present (`Presented(None)`) if the Metal layer cannot be hooked.
@@ -45,9 +48,12 @@ pub enum PresentedOutcome {
     /// Windows DXGI frame statistics), or `None` when presentation was confirmed without a
     /// scanout clock (Wayland `wl_surface.frame` fallback, X11, CPU renderers, web, or headless).
     Presented(Option<Instant>),
-    /// The frame was discarded by the compositor (`wp_presentation_feedback.discarded`),
-    /// skipped by macOS Metal (`presentedTime == 0`), or the overlay or window hid, closed, or
-    /// lost its surface or GPU device before the frame could present.
+    /// The frame was skipped by macOS Metal (`presentedTime == 0`), or the overlay or window
+    /// hid, closed, or lost its surface or GPU device before the frame could present.
+    ///
+    /// On Wayland, a `wp_presentation_feedback.discarded` caused by a superseding commit while
+    /// the surface stays shown (such as an input-region update before repaint) keeps the callback
+    /// pending on the superseding commit rather than reporting `Discarded`.
     Discarded,
 }
 
@@ -106,9 +112,10 @@ impl Tx {
     /// overlay has been shown by the display system.
     ///
     /// On Wayland, uses `wp_presentation_feedback` when the compositor offers it (reporting
-    /// [`PresentedOutcome::Presented(Some(at))`](PresentedOutcome::Presented) or
-    /// [`PresentedOutcome::Discarded`]) and falls back to `wl_surface.frame` done on layer-shell
-    /// surfaces (`Presented(None)`). On macOS, uses Metal drawable presentation feedback
+    /// [`PresentedOutcome::Presented(Some(at))`](PresentedOutcome::Presented), carrying callbacks
+    /// forward across superseding commits while the surface stays shown) and falls back to
+    /// `wl_surface.frame` done on layer-shell surfaces (`Presented(None)`). On macOS, uses Metal
+    /// drawable presentation feedback
     /// (`Presented(Some(at))` when displayed, [`PresentedOutcome::Discarded`] when Metal skips
     /// the drawable with `presentedTime == 0`), falling back to the next event-loop turn
     /// (`Presented(None)`) when the layer cannot be hooked. On Windows, uses DXGI presentation
@@ -227,8 +234,44 @@ pub(crate) fn wayland_layer_wait(wp_seq: Option<u64>, wl_frame_id: Option<u64>) 
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum TrackedWait {
+    /// Waiting on one or more Wayland `wp_presentation_feedback` sequences on a live, shown
+    /// surface. Superseding commits on the same shown surface append their sequence so a
+    /// `discarded` event for the superseded commit carries the batch forward rather than firing
+    /// `PresentedOutcome::Discarded`, while `presented` on the original sequence still completes
+    /// immediately if it already scanned out.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    WaylandPresentation { seqs: Vec<u64> },
+    /// A shown surface's `wp_presentation_feedback` was discarded without a pre-armed
+    /// superseding sequence; stays pending until the surface's next commit arms fresh feedback
+    /// (or hide/close/surface-loss calls `discard_all`).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    WaylandPresentationAwaitingCommit,
+    /// Waiting for Wayland layer-shell `wl_surface.frame` callback `id` (`Presented(None)`).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    WaylandFrame(u64),
+    /// Waiting for a platform drawable sequence (macOS Metal or Windows DXGI).
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
+    Drawable(u64),
+    /// Waiting for the next event-loop turn after `present` returned (`Presented(None)`).
+    NextTurn { ready: bool },
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl From<WaitKind> for TrackedWait {
+    fn from(wait: WaitKind) -> Self {
+        match wait {
+            WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: vec![seq] },
+            WaitKind::WaylandFrame(id) => Self::WaylandFrame(id),
+            WaitKind::Drawable(seq) => Self::Drawable(seq),
+            WaitKind::NextTurn { ready } => Self::NextTurn { ready },
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct InFlight {
-    wait: WaitKind,
+    wait: TrackedWait,
     ids: Vec<u64>,
 }
 
@@ -254,7 +297,7 @@ impl AfterPresentedTracker {
         } else {
             Vec::new()
         };
-        self.in_flight.push_back(InFlight { wait, ids });
+        self.in_flight.push_back(InFlight { wait: wait.into(), ids });
         evicted
     }
 
@@ -268,21 +311,64 @@ impl AfterPresentedTracker {
         self.in_flight.len()
     }
 
+    /// True while any Wayland `wp_presentation` batch is pending (either actively waiting on
+    /// in-flight feedback sequences or awaiting the surface's next commit to re-arm feedback).
     #[inline]
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn has_pending_wayland_presentation(&self) -> bool {
-        self.in_flight.iter().any(|entry| matches!(entry.wait, WaitKind::WaylandPresentation(_)))
+        self.in_flight.iter().any(|entry| {
+            matches!(
+                entry.wait,
+                TrackedWait::WaylandPresentation { .. }
+                    | TrackedWait::WaylandPresentationAwaitingCommit
+            )
+        })
+    }
+
+    /// True while at least one Wayland `wp_presentation_feedback` object is currently in flight
+    /// for a tracked batch and should be polled on the display connection.
+    #[inline]
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn has_in_flight_wayland_presentation(&self) -> bool {
+        self.in_flight
+            .iter()
+            .any(|entry| matches!(entry.wait, TrackedWait::WaylandPresentation { .. }))
+    }
+
+    /// Attaches a fresh `wp_presentation_feedback` sequence `seq` from a superseding commit on
+    /// the same shown Wayland surface to every pending Wayland presentation batch (both in-flight
+    /// and awaiting-next-commit).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn rearm_wayland_presentation(&mut self, seq: u64) {
+        for entry in &mut self.in_flight {
+            match &mut entry.wait {
+                TrackedWait::WaylandPresentation { seqs } => {
+                    if !seqs.contains(&seq) {
+                        if seqs.len() >= MAX_PENDING {
+                            seqs.remove(0);
+                        }
+                        seqs.push(seq);
+                    }
+                }
+                TrackedWait::WaylandPresentationAwaitingCommit => {
+                    entry.wait = TrackedWait::WaylandPresentation { seqs: vec![seq] };
+                }
+                TrackedWait::WaylandFrame(_)
+                | TrackedWait::Drawable(_)
+                | TrackedWait::NextTurn { .. } => {}
+            }
+        }
     }
 
     #[inline]
     pub(crate) fn has_pending_drawable(&self) -> bool {
-        self.in_flight.iter().any(|entry| matches!(entry.wait, WaitKind::Drawable(_)))
+        self.in_flight.iter().any(|entry| matches!(entry.wait, TrackedWait::Drawable(_)))
     }
 
     /// Marks every in-flight `NextTurn` entry ready to deliver once a new event-loop turn begins.
     pub(crate) fn on_new_turn(&mut self) {
         for entry in &mut self.in_flight {
-            if let WaitKind::NextTurn { ready } = &mut entry.wait {
+            if let TrackedWait::NextTurn { ready } = &mut entry.wait {
                 *ready = true;
             }
         }
@@ -292,7 +378,7 @@ impl AfterPresentedTracker {
     pub(crate) fn take_ready_next_turn(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
         let mut i = 0;
         while i < self.in_flight.len() {
-            if matches!(self.in_flight[i].wait, WaitKind::NextTurn { ready: true }) {
+            if matches!(self.in_flight[i].wait, TrackedWait::NextTurn { ready: true }) {
                 if let Some(entry) = self.in_flight.remove(i) {
                     out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
                 }
@@ -302,7 +388,12 @@ impl AfterPresentedTracker {
         }
     }
 
-    /// Completes any batch waiting on Wayland `wp_presentation_feedback` sequence `seq`.
+    /// Applies a Wayland `wp_presentation_feedback` outcome for `seq` on a live, shown surface.
+    ///
+    /// `Presented(_)` completes every batch tracking `seq` immediately. `Discarded` only removes
+    /// `seq` from matching batches (leaving them waiting on any superseding sequence, or on the
+    /// next commit if none was pre-armed) so `PresentedOutcome::Discarded` is reserved for hide,
+    /// close, or surface/GPU loss.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn complete_wayland_presentation(
         &mut self,
@@ -312,12 +403,29 @@ impl AfterPresentedTracker {
     ) {
         let mut i = 0;
         while i < self.in_flight.len() {
-            if self.in_flight[i].wait == WaitKind::WaylandPresentation(seq) {
-                if let Some(entry) = self.in_flight.remove(i) {
-                    out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
-                }
-            } else {
+            let matched = matches!(
+                &self.in_flight[i].wait,
+                TrackedWait::WaylandPresentation { seqs } if seqs.contains(&seq)
+            );
+            if !matched {
                 i += 1;
+                continue;
+            }
+            match outcome {
+                PresentedOutcome::Presented(_) => {
+                    if let Some(entry) = self.in_flight.remove(i) {
+                        out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
+                    }
+                }
+                PresentedOutcome::Discarded => {
+                    if let TrackedWait::WaylandPresentation { seqs } = &mut self.in_flight[i].wait {
+                        seqs.retain(|&s| s != seq);
+                        if seqs.is_empty() {
+                            self.in_flight[i].wait = TrackedWait::WaylandPresentationAwaitingCommit;
+                        }
+                    }
+                    i += 1;
+                }
             }
         }
     }
@@ -332,7 +440,7 @@ impl AfterPresentedTracker {
     ) {
         let mut i = 0;
         while i < self.in_flight.len() {
-            if self.in_flight[i].wait == WaitKind::WaylandFrame(frame_id) {
+            if matches!(self.in_flight[i].wait, TrackedWait::WaylandFrame(id) if id == frame_id) {
                 if let Some(entry) = self.in_flight.remove(i) {
                     out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
                 }
@@ -352,7 +460,7 @@ impl AfterPresentedTracker {
     ) {
         let mut i = 0;
         while i < self.in_flight.len() {
-            if self.in_flight[i].wait == WaitKind::Drawable(drawable_seq) {
+            if matches!(self.in_flight[i].wait, TrackedWait::Drawable(seq) if seq == drawable_seq) {
                 if let Some(entry) = self.in_flight.remove(i) {
                     out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
                 }
@@ -366,7 +474,7 @@ impl AfterPresentedTracker {
     #[cfg(any(test, target_os = "windows"))]
     pub(crate) fn extend_waiting_drawables(&self, out: &mut Vec<u64>) {
         for entry in &self.in_flight {
-            if let WaitKind::Drawable(seq) = entry.wait
+            if let TrackedWait::Drawable(seq) = entry.wait
                 && !out.contains(&seq)
             {
                 out.push(seq);
@@ -380,7 +488,7 @@ impl AfterPresentedTracker {
     pub(crate) fn resolve_drawables_without_clock(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
         let mut i = 0;
         while i < self.in_flight.len() {
-            if matches!(self.in_flight[i].wait, WaitKind::Drawable(_)) {
+            if matches!(self.in_flight[i].wait, TrackedWait::Drawable(_)) {
                 if let Some(entry) = self.in_flight.remove(i) {
                     out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
                 }

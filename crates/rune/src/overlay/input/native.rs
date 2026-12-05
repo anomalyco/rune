@@ -365,7 +365,7 @@ impl OverlayCore {
         }
         self.publish_regions(rt);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() { layer.commit(); }
+        self.commit_live_layer();
     }
 
     #[cfg(target_os = "macos")]

@@ -732,11 +732,11 @@ impl super::OverlayCore {
         }
         self.record_client_size(next);
         let (action, commit_target) = plan_wayland_content_resize(&mut self.wayland_resize, self.at.size, next);
-        if let Some(target) = commit_target
-            && let Some(super::Live { backing: super::Backing::Layer(layer), .. }) = self.surface.live_mut()
-        {
-            layer.place(super::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
-            layer.commit();
+        if let Some(target) = commit_target {
+            if let Some(super::Live { backing: super::Backing::Layer(layer), .. }) = self.surface.live_mut() {
+                layer.place(super::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
+            }
+            self.commit_live_layer();
         }
         action
     }

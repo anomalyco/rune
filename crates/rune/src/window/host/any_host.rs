@@ -788,8 +788,8 @@ impl Host {
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn poll_wayland_present(&mut self) {
-        if !self.wayland || (!self.frame_presented.wanted() && !self.after_presented.has_pending_wayland_presentation()) { return; }
-        let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) else { return };
+        let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation();
+        let Some(wp) = self.win.as_mut().filter(|_| self.wayland).and_then(|w| w.native.wayland_present.as_mut()).filter(|wp| waiting || wp.needs_wake_on_read()) else { return };
         let mut outcomes = Vec::new();
         wp.poll_outcomes(&mut outcomes);
         if !outcomes.is_empty() {

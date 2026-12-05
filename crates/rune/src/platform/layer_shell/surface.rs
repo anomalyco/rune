@@ -379,6 +379,18 @@ impl LayerSurface {
         self.sync_data_device();
     }
 
+    /// True when `request_keys` (`take == true`) or `release_keys` (`take == false`) will issue a
+    /// `wl_surface.commit()` on this surface.
+    pub fn will_commit_key_request(&self, take: bool) -> bool {
+        let Some(layer) = self.role.layer() else { return false };
+        if take {
+            keyboard::interactivity(self.options.keys, layer.version(), true)
+                != keyboard::Interactivity::None
+        } else {
+            keyboard::can_request_keys(self.options.keys, layer.version())
+        }
+    }
+
     /// Asks for keyboard interactivity: exclusive for `KeyPolicy::Exclusive`, else on demand.
     /// True when an earlier `release_keys` left the compositor's focus on our surface (no
     /// `wl_keyboard.leave` came), so the overlay is focused again at once, for the caller to
@@ -572,6 +584,11 @@ impl LayerSurface {
     /// Refresh rate in millihertz of the `wl_output` this surface is currently on, if known.
     pub fn refresh_rate_millihertz(&self) -> Option<u32> {
         self.state.output.current().and_then(|id| self.globals.output_refresh_mhz(id))
+    }
+
+    /// True when `commit()` will issue a bufferless `wl_surface.commit()` for this role.
+    pub fn can_commit_bufferless(&self) -> bool {
+        self.role.can_commit_bufferless(self.is_configured())
     }
 
     /// Commit role state (placement) without a new buffer; wgpu's present commits buffers.

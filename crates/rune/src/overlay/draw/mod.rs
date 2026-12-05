@@ -331,6 +331,24 @@ impl OverlayCore {
 
     /// A timer frame that would draw what's on screen: what a drawn frame does besides drawing.
     fn unchanged_frame(&mut self, app: &mut dyn OverlayApp) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.unchanged_frame_with_commit(app, false, Self::commit_live_layer)
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            self.unchanged_frame_with_commit(app, false, |_| {})
+        }
+    }
+
+    /// Runs `unchanged_frame`'s side effects and calls `commit_layer` when hit regions changed
+    /// (or when `force_regions_changed` is set by a test without a live Wayland connection).
+    pub(in crate::overlay) fn unchanged_frame_with_commit(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        force_regions_changed: bool,
+        commit_layer: impl FnOnce(&mut Self),
+    ) -> bool {
         self.take_window_requests(app.rt_mut());
         self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
@@ -338,10 +356,10 @@ impl OverlayCore {
         let ime_queued = self.sync_ime(app);
         // Hit regions paint nothing, so a frame can change only them (a full-screen drawing
         // surface turning on); no presentation follows to commit them.
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.publish_regions(app.rt()) && let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() { layer.commit(); }
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        self.publish_regions(app.rt());
+        let regions_changed = self.publish_regions(app.rt()) || force_regions_changed;
+        if regions_changed {
+            commit_layer(self);
+        }
         self.meter.redraw(true);
         self.dirty = ime_queued;
         self.idle = !ime_queued;

@@ -401,6 +401,11 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
         return crate::time::now();
     }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let want_present_feedback = !after_presented_ids.is_empty()
+        || (!overlay.prewarm && overlay.core.after_presented.has_pending_wayland_presentation());
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let want_present_feedback = !after_presented_ids.is_empty();
     let frame::PresentSubmitted { materials_ok, after_presented_wait } = frame::present_submitted(
         live,
         gpu,
@@ -408,7 +413,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         overlay.core.window_backdrop,
         frame,
         overlay.prewarm,
-        !after_presented_ids.is_empty(),
+        want_present_feedback,
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         present_input,
         &mut overlay.core.on_materials,
@@ -426,6 +431,12 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     }
     // `frame` was consumed by `queue.present`: release texture tracking before post-present poll.
     overlay.core.note_frame_texture_released(overlay.app);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if !overlay.prewarm
+        && let Some(crate::frame::after_presented::WaitKind::WaylandPresentation(seq)) = after_presented_wait
+    {
+        overlay.core.after_presented.rearm_wayland_presentation(seq);
+    }
     overlay.core.record_overlay_presented(overlay.app, after_presented_ids, after_presented_wait);
     if terminal {
         let _ = overlay.core.poll_device_for_terminal_loss(overlay.app);
