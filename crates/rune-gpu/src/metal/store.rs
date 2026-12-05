@@ -18,7 +18,7 @@ use super::resource::BufferRaw;
 /// Spares a written buffer keeps: one per frame the GPU may still be reading.
 const SPARES: usize = 2;
 /// Written ranges remembered, to bring a spare up to date by copying only what it misses.
-const LOG: usize = 8;
+const LOG: usize = 64;
 
 /// Swaps made in the process. A pass that sees it change rebinds its buffers' current storage.
 pub(super) static SWAPS: AtomicU64 = AtomicU64::new(0);

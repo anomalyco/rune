@@ -86,6 +86,9 @@ impl Host {
         } else {
             l.apply_cursor_core(app.rt(), l.window.has_focus());
         }
+        if redraw && crate::input::time::current().is_some() {
+            self.note_input_now();
+        }
     }
 
     pub(super) fn on_cursor_left(&mut self) {

@@ -52,6 +52,8 @@ impl Host {
                 super::super::render::poll_subtree_captures(self);
                 self.drain(event_loop, true);
             }
+            // `Windows::user_event` coalesces and defers `DisplayTick` to `about_to_wait` so
+            // same-turn input and wake events land in the current tick before drawing here.
             WakeEvent::DisplayTick(_) => {
                 #[cfg(target_os = "macos")]
                 self.sync_macos_full_screen_if_changed();

@@ -802,27 +802,42 @@ fn steering_state_machine_handles_boundaries_and_re_input() {
 }
 
 #[test]
-fn frames_inside_three_quarters_budget_admit_next_tick_while_bursts_skip() {
+fn heavy_60hz_frames_avoid_30hz_cliff_while_bursts_skip() {
     let t0 = crate::time::now();
     let period = Duration::from_nanos(1_000_000_000 / 60);
-    // CoreVideo's output.hostTime sits ~24 ms ahead of the tick. A frame finishing at 10 ms
-    // (60% of 16.67 ms budget) still leaves 6.67 ms (> period / 4 = 4.17 ms) before the next
-    // on-time tick and must admit it instead of dropping to 30 Hz.
+    // CoreVideo's output.hostTime sits ~24 ms ahead of the tick. Frames finishing at 10-14 ms
+    // (leaving 2.67-6.67 ms > 2 ms) must admit the next on-time 60 Hz tick instead of halving
+    // to 30 Hz.
     let first_target = t0 + Duration::from_millis(24);
-    let first_present = t0 + Duration::from_millis(10);
     let next_now = t0 + period;
     let next_target = first_target + period;
-    assert!(
-        permits(Some(first_present), Some(first_target), next_target, next_now, period),
-        "10 ms frame at 60 Hz leaves > period / 4 and must admit the next vsync tick"
-    );
+    for work_ms in [10u64, 13, 14] {
+        let first_present = t0 + Duration::from_millis(work_ms);
+        assert!(
+            permits(Some(first_present), Some(first_target), next_target, next_now, period),
+            "{work_ms} ms frame at 60 Hz leaves > 2 ms and must admit the next vsync tick"
+        );
+    }
 
-    // A genuinely late render finishing only 3 ms (<= period / 4) before the next tick still skips.
-    let late_present = next_now - Duration::from_millis(3);
-    assert!(
-        !permits(Some(late_present), Some(first_target), next_target, next_now, period),
-        "burst present <= period / 4 before next tick must still skip"
-    );
+    // Sustained 14 ms frames at 60 Hz hold 60/60 ticks without dropping to 30 Hz.
+    let mut core = DisplayLinkCore::new(period);
+    let (draws, waits) = drive_stream(&mut core, t0, period, Duration::from_millis(14), 60, 0..60, |_, _, _| {});
+    assert_eq!((draws, waits), (60, 0), "14 ms frames must stay at 60 Hz");
+
+    // Duplicate/burst presents <= 2 ms before the next tick still skip.
+    for gap_us in [1_500u64, 2_000] {
+        let late_present = next_now - Duration::from_micros(gap_us);
+        assert!(
+            !permits(Some(late_present), Some(first_target), next_target, next_now, period),
+            "burst present {gap_us} us (<= 2 ms) before next tick must still skip"
+        );
+    }
+
+    // Above 125 Hz (e.g. 240 Hz, period = 4.17 ms), min_present_gap scales down to period / 4 (~1.04 ms).
+    let p240 = Duration::from_nanos(1_000_000_000 / 240);
+    let t240_next = t0 + p240;
+    assert!(permits(Some(t240_next - Duration::from_micros(1_200)), Some(t0 + p240), t0 + p240 * 2, t240_next, p240));
+    assert!(!permits(Some(t240_next - Duration::from_micros(900)), Some(t0 + p240), t0 + p240 * 2, t240_next, p240));
 }
 
 #[test]

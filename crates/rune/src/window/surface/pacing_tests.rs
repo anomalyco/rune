@@ -165,6 +165,7 @@ fn acquire_checked_skips_zero_sized_surface_as_occluded_and_recovers_on_nonzero(
             1,
             &mut meter,
             false,
+            false,
             || {
                 get_calls += 1;
                 Ok(())
@@ -189,6 +190,7 @@ fn acquire_checked_skips_zero_sized_surface_as_occluded_and_recovers_on_nonzero(
         true,
         1,
         &mut meter,
+        false,
         false,
         || {
             get_calls += 1;
@@ -223,6 +225,7 @@ fn acquire_checked_counts_only_successful_outdated_reconfigures() {
         1,
         &mut meter,
         false,
+        false,
         || {
             attempts += 1;
             if attempts == 1 { Err(Missed::Outdated) } else { Ok("frame") }
@@ -240,6 +243,7 @@ fn acquire_checked_counts_only_successful_outdated_reconfigures() {
         0,
         &mut meter,
         false,
+        false,
         || Err(Missed::Outdated),
         || Ok(()),
     );
@@ -253,6 +257,7 @@ fn acquire_checked_counts_only_successful_outdated_reconfigures() {
         true,
         1,
         &mut meter,
+        false,
         false,
         || Err(Missed::Outdated),
         || Err("refused".to_owned()),
@@ -278,4 +283,43 @@ fn timer_wants_frame_keeps_f32_display_rate_loops_locked_to_display_link() {
     assert!(super::timer_wants_frame_core(rt.core(), Some(due - Duration::from_micros(100))));
     // A genuinely slower timer (e.g. 50 ms ahead of next tick) must not keep the display link active.
     assert!(!super::timer_wants_frame_core(rt.core(), Some(due - Duration::from_millis(50))));
+}
+
+#[test]
+fn acquire_checked_counts_native_metal_occluded_as_skipped_not_failed() {
+    use std::sync::Arc;
+    use super::{Missed, acquire_checked_with};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let valid = surface_config_sized(640, 480);
+    let mut meter = SurfaceMeter::new("native-metal-occ", Arc::default());
+    let res: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        || Err(Missed::Occluded),
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Occluded));
+    assert_eq!(meter.totals().skipped, 1);
+    assert_eq!(meter.totals().failed(), 0);
+
+    let res: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        || Err(Missed::Timeout),
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Timeout));
+    assert_eq!(meter.totals().skipped, 1);
+    assert_eq!(meter.totals().timeouts, 1);
 }

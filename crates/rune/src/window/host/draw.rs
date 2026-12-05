@@ -186,6 +186,13 @@ impl Host {
     /// Draws a frame. `resizing` draws one for a size the user just dragged the window to, at
     /// once: AppKit shows the new size when the event returns, with or without it.
     pub(in crate::window) fn draw(&mut self, resizing: bool) {
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing));
+        #[cfg(not(target_os = "macos"))]
+        self.draw_inner(resizing);
+    }
+
+    fn draw_inner(&mut self, resizing: bool) {
         self.reset_frame_hold();
         if self.poll_gpu_loss() { return; }
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
@@ -237,6 +244,8 @@ struct FrameState {
     profile: FrameProfile,
     post_acquire_done: bool,
     now: Option<Instant>,
+    quiet_step: Option<std::time::Duration>,
+    report_started: Option<Instant>,
     encoded: Option<Instant>,
     frame_scope: FrameStageScope,
     present_returned: Option<Instant>,
@@ -293,6 +302,28 @@ pub(super) fn prepare_window_acquire(
         AcquirePrep::Reconfigure(target.0, target.1)
     } else {
         AcquirePrep::Ready
+    }
+}
+
+/// Computes `(update_ms, report_started)` for `FrameReports::drawn_with_present`.
+///
+/// On `Gate::QuietTimer` frames that draw, the runtime stepped before `on_quiet_will_draw`
+/// (`DisplayLink`) and `acquire`. Adding the recorded `quiet_step` duration to the post-acquire
+/// span and shifting `report_started` back by `quiet_step` keeps both `update_ms` and
+/// `encode_ms = (encoded - started) - update_ms` free of `DisplayLink` and `Acquire` waits.
+pub(super) fn quiet_adjusted_timing(
+    post_acquire: Instant,
+    sync_at: Instant,
+    quiet_step: Option<std::time::Duration>,
+) -> (f64, Instant) {
+    let post_acquire_dur = sync_at.saturating_duration_since(post_acquire);
+    match quiet_step {
+        Some(quiet) => {
+            let total_update = quiet.saturating_add(post_acquire_dur);
+            let report_started = post_acquire.checked_sub(quiet).unwrap_or(post_acquire);
+            (total_update.as_secs_f64() * 1000.0, report_started)
+        }
+        None => (post_acquire_dur.as_secs_f64() * 1000.0, post_acquire),
     }
 }
 

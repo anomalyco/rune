@@ -371,3 +371,66 @@ fn a_submit_after_a_reaping_write_runs_the_queued_callback() {
     queue.submit([]);
     assert_eq!(heard.ran(), 1, "the submit ran it");
 }
+
+/// Multi-pane frames with more than 8 dirty spans (up to `LOG = 64`) keep copying only the missed
+/// hull rather than the full buffer, and exceeding `LOG` still falls back to a full copy cleanly.
+#[test]
+fn log_tracks_up_to_64_dirty_spans_before_falling_back_to_full_copy() {
+    use wgpu::BufferUsages as B;
+    const BYTES: u64 = 4096;
+    let (device, queue) = gpu();
+    let source = buffer(&device, BYTES, B::COPY_SRC | B::COPY_DST);
+    let out = buffer(&device, BYTES, B::COPY_DST | B::MAP_READ);
+    let store = &source.as_custom::<MetalBuffer>().unwrap().store;
+    let mut model = vec![0u8; BYTES as usize];
+    assert!(write_in_place(&source, 0, &model));
+
+    // Seed one idle spare buffer (swap once while holding a copy encoder).
+    let mut enc0 = device.create_command_encoder(&Default::default());
+    enc0.copy_buffer_to_buffer(&source, 0, &out, 0, BYTES);
+    let cb0 = enc0.finish();
+    model[0..4].fill(1);
+    assert!(write_in_place(&source, 0, &model[0..4]));
+    let idx0 = queue.submit([cb0]);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(idx0), timeout: None }).unwrap();
+
+    // Perform 20 distinct 4-byte writes inside the first 256 bytes while current is idle, then
+    // hold current in an encoder and write 4 bytes at offset 0: swap must copy only inside [0..256),
+    // well below the full 4096-byte buffer.
+    for k in 0..20usize {
+        let at = k * 8;
+        let bytes = [(k as u8) + 10; 4];
+        model[at..at + 4].copy_from_slice(&bytes);
+        assert!(write_in_place(&source, at as u64, &bytes));
+    }
+    let copied_before = store.copied();
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    enc1.copy_buffer_to_buffer(&source, 0, &out, 0, BYTES);
+    let cb1 = enc1.finish();
+    model[0..4].fill(99);
+    assert!(write_in_place(&source, 0, &model[0..4]));
+    let copied_20 = store.copied() - copied_before;
+    assert!(copied_20 < 256, "20 dirty spans must copy only their hull, copied {copied_20} bytes");
+    let idx1 = queue.submit([cb1]);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(idx1), timeout: None }).unwrap();
+
+    // Exceed LOG (70 writes): fallback copies the full buffer and preserves exact contents.
+    for k in 0..70usize {
+        let at = (k * 4) % 256;
+        let bytes = [(k as u8).wrapping_add(120); 4];
+        model[at..at + 4].copy_from_slice(&bytes);
+        assert!(write_in_place(&source, at as u64, &bytes));
+    }
+    let copied_before_overflow = store.copied();
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    enc2.copy_buffer_to_buffer(&source, 0, &out, 0, BYTES);
+    let cb2 = enc2.finish();
+    model[0..4].fill(222);
+    assert!(write_in_place(&source, 0, &model[0..4]));
+    assert_eq!(store.copied() - copied_before_overflow, BYTES - 4, "overflow past LOG falls back to full copy");
+    queue.submit([cb2]);
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    enc3.copy_buffer_to_buffer(&source, 0, &out, 0, BYTES);
+    queue.submit([enc3.finish()]);
+    assert_eq!(read(&device, &out), model);
+}

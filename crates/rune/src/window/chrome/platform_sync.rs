@@ -14,12 +14,15 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
     #[cfg(target_os = "macos")]
     {
         crate::platform::macos::drop::set_feedback(&l.window, rt.drop_feedback());
-        if rt.zoom() == 1.0 {
-            l.native.help.sync(&l.window, rt.help_regions());
-        } else {
-            // Window points: the view's times its zoom.
-            let regions: Vec<([f32; 4], String)> = rt.help_regions().iter().map(|(r, t)| (rt.to_window(*r), t.clone())).collect();
-            l.native.help.sync(&l.window, &regions);
+        let skip_help = should_skip_macos_help_sync(
+            rt.animating,
+            rt.scrolling(),
+            rt.is_app_dragging(),
+            rt.has_active_drag_out(),
+            rt.pointer_mode().grab != crate::PointerGrab::None,
+        );
+        if !skip_help {
+            l.native.help.sync(&l.window, rt.help_regions(), rt.zoom());
         }
     }
     // The process has one menu theme: the active window's, so its window menu matches it.
@@ -63,6 +66,22 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
     if !ime_waits { host_events::sync_ime(&l.window, rt, ime, focused); }
 }
 
+/// Whether macOS AppKit tooltip rect syncing should be skipped for this frame.
+///
+/// Tooltips never pop up during active scroll motion or pointer drags. Scroll skipping requires
+/// `animating` so the settling frame (where `animating` returns to `false`) is guaranteed to
+/// re-sync the final tooltip positions; drags always produce a follow-up frame on release.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn should_skip_macos_help_sync(
+    animating: bool,
+    scrolling: bool,
+    app_dragging: bool,
+    drag_out: bool,
+    pointer_grabbed: bool,
+) -> bool {
+    (animating && scrolling) || app_dragging || drag_out || pointer_grabbed
+}
+
 impl Win {
     /// The runtime's cursor while the pointer is in the window, the arrow once it leaves.
     /// `Hidden` needs focus, so it can't outlive the window being active.
@@ -70,5 +89,23 @@ impl Win {
         let want = crate::window::pointer_lock::resolve_cursor(rt.cursor(), rt.hides_cursor(), focused);
         let grabbed = focused && (rt.pointer_locked() || rt.pointer_mode().grab != crate::PointerGrab::None);
         self.cursor.apply(&self.window, want, rt.pointer().is_some() || grabbed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_macos_help_sync;
+
+    #[test]
+    fn macos_help_sync_skips_active_scroll_and_drags_but_runs_on_settle() {
+        assert!(!should_skip_macos_help_sync(false, false, false, false, false));
+        assert!(should_skip_macos_help_sync(true, true, false, false, false));
+        // Settled frame with latched hand.scrolling still syncs so tooltips never stay stale.
+        assert!(!should_skip_macos_help_sync(false, true, false, false, false));
+        // Non-scroll animation keeps syncing.
+        assert!(!should_skip_macos_help_sync(true, false, false, false, false));
+        assert!(should_skip_macos_help_sync(false, false, true, false, false));
+        assert!(should_skip_macos_help_sync(false, false, false, true, false));
+        assert!(should_skip_macos_help_sync(false, false, false, false, true));
     }
 }

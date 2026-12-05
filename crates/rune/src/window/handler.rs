@@ -4,6 +4,55 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::*;
 
+/// Per-turn deduplicated queue of deferred `WakeEvent::DisplayTick` host slots.
+///
+/// Deferring display ticks from `user_event` to `about_to_wait` lets same-turn input events and
+/// queued `App`/`Live`/`Window` wakes land in the **current** tick instead of waiting a full
+/// refresh interval, while coalescing duplicate ticks for the same window.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct PendingDisplayTicks {
+    slots: Vec<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingDisplayTicks {
+    fn push(&mut self, slot: usize) {
+        if !self.slots.contains(&slot) {
+            self.slots.push(slot);
+        }
+    }
+
+    fn take(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.slots)
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static PENDING_DISPLAY_TICKS: std::cell::RefCell<PendingDisplayTicks> =
+        const { std::cell::RefCell::new(PendingDisplayTicks { slots: Vec::new() }) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn defer_display_tick(slot: usize) {
+    PENDING_DISPLAY_TICKS.with(|q| q.borrow_mut().push(slot));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn take_pending_display_ticks() -> Vec<usize> {
+    PENDING_DISPLAY_TICKS.with(|q| q.borrow_mut().take())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_pending_display_ticks() {
+    PENDING_DISPLAY_TICKS.with(|q| q.borrow_mut().clear());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl ApplicationHandler<WakeEvent> for Windows {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
@@ -189,6 +238,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
             {
                 this.session_lock.poll(event_loop);
             }
+            if matches!(event, WakeEvent::DisplayTick(_)) {
+                defer_display_tick(slot);
+                return;
+            }
             if let Some(Some(host)) = this.hosts.get_mut(slot) {
                 host.user_event(event_loop, event);
             }
@@ -278,6 +331,19 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     crate::open_url::instance::served();
                 }
             }
+            if !event_loop.exiting() {
+                let pending = take_pending_display_ticks();
+                for slot in pending {
+                    if let Some(Some(host)) = this.hosts.get_mut(slot) {
+                        host.user_event(event_loop, WakeEvent::DisplayTick(slot));
+                    }
+                    if event_loop.exiting() {
+                        break;
+                    }
+                }
+            } else {
+                clear_pending_display_ticks();
+            }
             crate::marks::loop_waits();
             #[cfg(target_os = "macos")]
             crate::native_menu::settle_standard_menus();
@@ -347,6 +413,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
         });
     }
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        clear_pending_display_ticks();
         // A panic caught at the macOS callback boundary skips quit hooks, close hooks and fast exit
         // (matching Windows and Linux where `exiting` does not run on panic), then unwinds from
         // `run_configured`. `exiting` itself stays unguarded because `applicationWillTerminate:`
@@ -445,5 +512,27 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 crate::open_url::instance::exited();
             },
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::PendingDisplayTicks;
+
+    #[test]
+    fn pending_display_ticks_deduplicate_per_slot_and_preserve_order() {
+        let mut q = PendingDisplayTicks::default();
+        assert!(q.take().is_empty());
+        q.push(2);
+        q.push(0);
+        q.push(2);
+        q.push(1);
+        q.push(0);
+        assert_eq!(q.take(), vec![2, 0, 1]);
+        assert!(q.take().is_empty(), "take drains the queue");
+
+        q.push(3);
+        q.clear();
+        assert!(q.take().is_empty(), "clear discards pending ticks");
     }
 }
