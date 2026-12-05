@@ -215,7 +215,7 @@ struct ComboRows {
 
 impl PopupRows for ComboRows {
     fn len(&self) -> usize { self.choices.len() }
-    fn id(&self, i: usize) -> &str { &self.options[self.choices[i]].id }
+    fn id(&self, i: usize) -> Cow<'_, str> { Cow::Borrowed(&self.options[self.choices[i]].id) }
     fn disabled(&self, i: usize) -> bool { self.options[self.choices[i]].disabled }
     fn item(&self, i: usize) -> Cow<'_, PopupItem> {
         let option = &self.options[self.choices[i]];
@@ -262,6 +262,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         let (hover_access, choose_access, choose) = (self.access.clone(), self.access.clone(), self.choose.clone());
         let handlers: PopupHandlers<S> = PopupHandlers {
             on_active: Some(Rc::new(move |s: &mut S, i| on_option_hover(hover_access(s), &options, &choices, i))),
+            on_hover_change: None,
             on_choose: Some(Rc::new(move |s: &mut S, id: &str, tx: &mut Tx| {
                 choose_access(s).close();
                 if let Some(choose) = &choose { choose(s, id, tx); }
