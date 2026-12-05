@@ -4,10 +4,13 @@
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Anim, Color, Cursor, Direction, El, Icon, Key, KeyEvent, Spring, Tx, el, icon};
+use rune::{Anim, Color, Cursor, El, Icon, KeyEvent, Spring, Tx, el, icon};
+use rune_headless::table::{TreeGridKeyAction, decide_treegrid_key};
+
+pub use rune_headless::table::TableRowNesting;
 
 use super::view::{GetFn, GetMutFn, LenFn, RowActFn, RowIdFn, Table};
-use super::{TableColumn, TableState};
+use super::TableColumn;
 use crate::Kit;
 
 /// Default horizontal indentation added per nesting level (matches [`crate::TreeStyle::from_kit`]).
@@ -22,97 +25,7 @@ const TREE_GAP: f32 = 4.0;
 pub(super) type NestingFn<S> = Rc<dyn Fn(&S, usize) -> TableRowNesting>;
 pub(super) type ToggleFn<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
 
-/// Hierarchy metadata for one visible row in a nested [`Table`] (`role("treegrid")`).
-///
-/// Return this from [`Table::row_nesting`] to turn a flat grid into a collapsible treegrid.
-/// `depth` is 0-based (matching [`crate::TreeRow::depth`]) and maps to 1-based ARIA
-/// `aria-level` (`depth + 1`). `expanded` is `Some(true)` for an open branch, `Some(false)` for a
-/// closed branch, and `None` for a leaf row.
-///
-/// ```
-/// use rune_kit::TableRowNesting;
-///
-/// let group = TableRowNesting::branch(0, true);
-/// assert_eq!(group.depth(), 0);
-/// assert_eq!(group.expanded(), Some(true));
-/// assert!(group.is_branch());
-/// assert!(!group.is_spanned());
-///
-/// let leaf = TableRowNesting::leaf(1).parent(0);
-/// assert_eq!(leaf.depth(), 1);
-/// assert_eq!(leaf.expanded(), None);
-/// assert!(!leaf.is_branch());
-/// assert_eq!(leaf.parent_row(), Some(0));
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TableRowNesting {
-    depth: u32,
-    expanded: Option<bool>,
-    span_columns: bool,
-    parent: Option<usize>,
-}
 
-impl TableRowNesting {
-    /// Hierarchy metadata for a row at 0-based `depth` (`expanded`: `Some(open)` for a branch,
-    /// `None` for a leaf).
-    pub const fn new(depth: u32, expanded: Option<bool>) -> Self {
-        Self { depth, expanded, span_columns: false, parent: None }
-    }
-
-    /// A leaf row at 0-based `depth` (no disclosure chevron and no `aria-expanded` state).
-    pub const fn leaf(depth: u32) -> Self {
-        Self::new(depth, None)
-    }
-
-    /// A collapsible branch (group) row at 0-based `depth` (`expanded`: whether its children are
-    /// currently shown).
-    pub const fn branch(depth: u32, expanded: bool) -> Self {
-        Self::new(depth, Some(expanded))
-    }
-
-    /// Render this row as a single full-width `gridcell` carrying
-    /// [`El::column_span`](rune::El::column_span) across all visible columns, populated from the
-    /// tree column's [`Cell`](super::Cell) after its indent and disclosure chevron.
-    ///
-    /// Off by default so group rows keep normal per-column cells for column-aligned totals.
-    pub const fn span_columns(mut self, span: bool) -> Self {
-        self.span_columns = span;
-        self
-    }
-
-    /// Explicitly identify this row's visible parent row index for `Left` (or `Right` in RTL)
-    /// navigation, overriding the default backwards scan for the nearest preceding row with a
-    /// smaller depth.
-    pub const fn parent(mut self, row: usize) -> Self {
-        self.parent = Some(row);
-        self
-    }
-
-    /// 0-based nesting depth (`0` for top-level rows; exposed as 1-based `aria-level`).
-    pub const fn depth(self) -> u32 {
-        self.depth
-    }
-
-    /// `Some(true)` for an open branch, `Some(false)` for a closed branch, or `None` for a leaf.
-    pub const fn expanded(self) -> Option<bool> {
-        self.expanded
-    }
-
-    /// Whether this row is a collapsible branch (`expanded().is_some()`).
-    pub const fn is_branch(self) -> bool {
-        self.expanded.is_some()
-    }
-
-    /// Whether this row spans all visible columns via [`El::column_span`](rune::El::column_span).
-    pub const fn is_spanned(self) -> bool {
-        self.span_columns
-    }
-
-    /// Explicit visible parent row index set via [`Self::parent`], if any.
-    pub const fn parent_row(self) -> Option<usize> {
-        self.parent
-    }
-}
 
 /// Resolved tree presentation tokens shared across mounted rows in a single table build.
 #[derive(Clone, Copy)]
@@ -241,98 +154,6 @@ pub(super) struct TreeKeyCtx<S> {
     pub(super) on_toggle: Option<ToggleFn<S>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum TreeKeyAction {
-    Ignored,
-    Consume,
-    Toggle { id: String, open: bool },
-    Move { target: usize, id: String },
-}
-
-fn first_child<S>(
-    s: &S,
-    parent: usize,
-    parent_depth: u32,
-    len: usize,
-    nesting: &NestingFn<S>,
-) -> Option<usize> {
-    let next = parent + 1;
-    if next >= len {
-        return None;
-    }
-    let child = nesting(s, next);
-    let is_child = match child.parent_row() {
-        Some(p) => p == parent,
-        None => child.depth() > parent_depth,
-    };
-    is_child.then_some(next)
-}
-
-fn find_parent<S>(
-    s: &S,
-    cur_idx: usize,
-    cur: TableRowNesting,
-    len: usize,
-    nesting: &NestingFn<S>,
-) -> Option<usize> {
-    if let Some(p) = cur.parent_row() {
-        return (p < len && p != cur_idx).then_some(p);
-    }
-    if cur.depth() == 0 {
-        return None;
-    }
-    (0..cur_idx).rev().find(|&j| nesting(s, j).depth() < cur.depth())
-}
-
-fn decide_tree_key<S>(
-    s: &S,
-    ev: &KeyEvent,
-    st: &TableState,
-    len: usize,
-    row_id: &RowIdFn<S>,
-    nesting: &NestingFn<S>,
-    tx: &Tx,
-) -> TreeKeyAction {
-    if !matches!(ev.key, Key::Left | Key::Right)
-        || ev.mods.shift
-        || ev.mods.cmd
-        || ev.mods.alt
-        || ev.mods.ctrl
-    {
-        return TreeKeyAction::Ignored;
-    }
-    let Some(r) = st.cursor_row(len, &|j| row_id(s, j)) else {
-        return TreeKeyAction::Ignored;
-    };
-    let expand_key = match tx.key_direction() {
-        Direction::Rtl => ev.key == Key::Left,
-        Direction::Ltr | Direction::Auto => ev.key == Key::Right,
-    };
-    let cur = nesting(s, r);
-    if expand_key {
-        match cur.expanded() {
-            Some(false) if tx.key_repeat() => TreeKeyAction::Consume,
-            Some(false) => TreeKeyAction::Toggle { id: row_id(s, r).into_owned(), open: true },
-            Some(true) => match first_child(s, r, cur.depth(), len, nesting) {
-                Some(target) => TreeKeyAction::Move { target, id: row_id(s, target).into_owned() },
-                None => TreeKeyAction::Ignored,
-            },
-            None => TreeKeyAction::Ignored,
-        }
-    } else if cur.expanded() == Some(true) {
-        if tx.key_repeat() {
-            TreeKeyAction::Consume
-        } else {
-            TreeKeyAction::Toggle { id: row_id(s, r).into_owned(), open: false }
-        }
-    } else {
-        match find_parent(s, r, cur, len, nesting) {
-            Some(target) => TreeKeyAction::Move { target, id: row_id(s, target).into_owned() },
-            None => TreeKeyAction::Ignored,
-        }
-    }
-}
-
 /// Handles `Left` / `Right` tree navigation on a nested table, returning `false` so callers can
 /// fall back to sideways scrolling when the key has no tree action on the current cursor row.
 pub(super) fn handle_tree_key<S: 'static>(
@@ -345,21 +166,26 @@ pub(super) fn handle_tree_key<S: 'static>(
     if n == 0 {
         return false;
     }
-    match decide_tree_key(s, ev, (h.get)(s), n, &h.row_id, &h.nesting, tx) {
-        TreeKeyAction::Ignored => false,
-        TreeKeyAction::Consume => {
+    let Some(cursor) = (h.get)(s).cursor_row(n, &|j| (h.row_id)(s, j)) else {
+        return false;
+    };
+    match decide_treegrid_key(ev, tx.key_direction(), tx.key_repeat(), cursor, n, |j| (h.nesting)(s, j)) {
+        TreeGridKeyAction::Ignored => false,
+        TreeGridKeyAction::Consume => {
             tx.live_only();
             true
         }
-        TreeKeyAction::Toggle { id, open } => {
+        TreeGridKeyAction::Toggle { row, open } => {
             if let Some(f) = &h.on_toggle {
+                let id = (h.row_id)(s, row).into_owned();
                 f(s, &id, open, tx);
             } else {
                 tx.live_only();
             }
             true
         }
-        TreeKeyAction::Move { target, id } => {
+        TreeGridKeyAction::Move { target } => {
+            let id = (h.row_id)(s, target).into_owned();
             (h.get_mut)(s).move_cursor_to(target, id.clone(), tx);
             if let Some(f) = &h.on_select {
                 f(s, &id, tx);

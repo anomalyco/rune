@@ -1,12 +1,14 @@
 use rune::{GesturePhase, Tx, WheelEvent};
 use rune::machine::Effects;
 
-use super::gesture::{Effect, Event, Gesture, step};
-use super::{Geom, View, ZoomPan};
+use super::{
+    CanvasBounds, ZoomPan, ZoomPanEffect as Effect, ZoomPanEvent as Event, ZoomPanGeom as Geom,
+    ZoomPanGesture as Gesture, ZoomPanView as View, step_gesture as step,
+};
 
 /// A 784 × 600 tree in a 320 × 480 pane.
 fn tree(viewport: [f32; 2], min_scale: f32) -> Geom {
-    Geom { content: [784.0, 600.0], viewport, padding: 0.0, min_scale, max_scale: 8.0, grows: false }
+    Geom { content: [784.0, 600.0], viewport, padding: 0.0, min_scale, max_scale: 8.0, grows: false, bounds: CanvasBounds::Bounded }
 }
 
 fn close(a: f32, b: f32) -> bool { (a - b).abs() < 1e-3 }
@@ -98,21 +100,21 @@ fn touch_wheel_claims_zero_delta_and_clamped_pans_while_mouse_wheel_declines() {
     // Non-overflowing fit: mouse declines, touch claims without leaving fit.
     let mut z = ZoomPan::new();
     z.measure(tree([1000.0, 1000.0], 0.25));
-    assert!(!z.wheel(WheelEvent::new(0.0, 0.0).at(500.0, 500.0).phase(GesturePhase::Began), &mut Tx::default()));
-    assert!(!z.wheel(WheelEvent::new(20.0, 10.0).at(500.0, 500.0), &mut Tx::default()));
-    assert!(z.wheel(WheelEvent::new(0.0, 0.0).at(500.0, 500.0).phase(GesturePhase::Began).touch(true), &mut Tx::default()));
-    assert!(z.wheel(WheelEvent::new(20.0, 10.0).at(500.0, 500.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
+    assert!(!z.handle_wheel(WheelEvent::new(0.0, 0.0).at(500.0, 500.0).phase(GesturePhase::Began), &mut Tx::default()));
+    assert!(!z.handle_wheel(WheelEvent::new(20.0, 10.0).at(500.0, 500.0), &mut Tx::default()));
+    assert!(z.handle_wheel(WheelEvent::new(0.0, 0.0).at(500.0, 500.0).phase(GesturePhase::Began).touch(true), &mut Tx::default()));
+    assert!(z.handle_wheel(WheelEvent::new(20.0, 10.0).at(500.0, 500.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
     assert!(z.fitted());
 
     // Overflowing fit: zero-delta touch Began claims without leaving fit; clamped edge stays claimed.
     let mut z = ZoomPan::new();
     z.measure(tree([320.0, 480.0], 0.5));
-    assert!(!z.wheel(WheelEvent::new(0.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Began), &mut Tx::default()));
-    assert!(z.wheel(WheelEvent::new(0.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Began).touch(true), &mut Tx::default()));
+    assert!(!z.handle_wheel(WheelEvent::new(0.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Began), &mut Tx::default()));
+    assert!(z.handle_wheel(WheelEvent::new(0.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Began).touch(true), &mut Tx::default()));
     assert!(z.fitted());
-    assert!(z.wheel(WheelEvent::new(1000.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
+    assert!(z.handle_wheel(WheelEvent::new(1000.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
     assert!(!z.fitted());
     assert!(close(z.content_rect()[0], 0.0));
-    assert!(!z.wheel(WheelEvent::new(10.0, 0.0).at(160.0, 240.0), &mut Tx::default()));
-    assert!(z.wheel(WheelEvent::new(10.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
+    assert!(!z.handle_wheel(WheelEvent::new(10.0, 0.0).at(160.0, 240.0), &mut Tx::default()));
+    assert!(z.handle_wheel(WheelEvent::new(10.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
 }

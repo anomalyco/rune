@@ -351,15 +351,21 @@ impl TableCore {
         if let Some((overscan, edge)) = virtual_overscan {
             rows = rows.virtual_overscan(overscan, edge);
         }
-        let mut root = col()
-            .key(state.key.clone())
-            .role(if has_nesting { "treegrid" } else { "grid" })
-            .focusable(true)
-            .w_full()
-            .clip_soft(0.0);
-        if plan.grid_coords {
-            root = root.row_count(count).column_count(col_count);
-        }
+        let role = if has_nesting {
+            rune_headless::table::TableRole::TreeGrid
+        } else {
+            rune_headless::table::TableRole::Grid
+        };
+        let mut root = rune_headless::table::aria_table(
+            col().key(state.key.clone()),
+            role,
+            None,
+            plan.grid_coords.then_some(count),
+            plan.grid_coords.then_some(col_count),
+        )
+        .focusable(true)
+        .w_full()
+        .clip_soft(0.0);
         if let Some(n) = name {
             root = root.label(n);
         }

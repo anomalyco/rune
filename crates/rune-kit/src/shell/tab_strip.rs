@@ -94,12 +94,7 @@ impl TabOverflow {
     /// bound open. `f32::INFINITY` for `Scroll`.
     pub fn tab_width(&self, available: f32, unpinned: usize, pinned: usize, gap: f32) -> f32 {
         let Self::ShrinkThenScroll { min_width, max_width, pinned_width, .. } = *self else { return f32::INFINITY };
-        let hi = max_width.max(min_width);
-        if unpinned == 0 {
-            return hi;
-        }
-        let gaps = (unpinned + pinned).saturating_sub(1) as f32 * gap;
-        ((available - pinned as f32 * pinned_width - gaps) / unpinned as f32).max(min_width).min(hi)
+        rune_headless::tab_strip::shrink_tab_width(available, unpinned, pinned, pinned_width, min_width, max_width, gap)
     }
 
     pub(super) fn fade(&self) -> f32 {

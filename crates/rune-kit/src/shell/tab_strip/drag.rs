@@ -235,48 +235,16 @@ pub(super) struct Lane {
 }
 
 impl Lane {
-    fn min_delta(&self) -> f32 {
-        let end = self.index.min(self.pitches.len());
-        let start = self.lo.min(end);
-        -self.pitches[start..end].iter().sum::<f32>()
-    }
-
-    fn max_delta(&self) -> f32 {
-        let end = self.hi.min(self.pitches.len());
-        let start = (self.index + 1).min(end);
-        self.pitches[start..end].iter().sum::<f32>()
-    }
-
     /// Whether `along` is still over this partition (within one tab pitch of either end).
     fn over(&self, along: f32) -> bool {
-        let margin = self.pitch.max(1.0);
-        (self.min_delta() - margin..=self.max_delta() + margin).contains(&along)
+        let (min_d, max_d) = rune_headless::tab_strip::lane_delta_bounds(&self.pitches, self.index, self.lo, self.hi);
+        rune_headless::tab_strip::is_over_lane(along, min_d, max_d, self.pitch)
     }
 
     /// Resolves pointer travel `along` into `(to, clamped_delta)` using each neighbour's own
     /// midpoint, matching [`GroupLane::resolve`] for variable-width tabs.
     fn resolve(&self, along: f32) -> (usize, f32) {
-        let delta = along.clamp(self.min_delta().min(0.0), self.max_delta().max(0.0));
-        let mut to = self.index;
-        let len = self.pitches.len();
-        if delta > 0.0 {
-            let end = self.hi.min(len);
-            let mut acc = 0.0;
-            for j in (self.index + 1).min(end)..end {
-                let span = self.pitches[j];
-                if span == 0.0 { continue; }
-                if delta >= acc + span * 0.5 { acc += span; to = j; } else { break; }
-            }
-        } else if delta < 0.0 {
-            let end = self.index.min(len);
-            let mut acc = 0.0;
-            for j in (self.lo.min(end)..end).rev() {
-                let span = self.pitches[j];
-                if span == 0.0 { continue; }
-                if delta <= -(acc + span * 0.5) { acc += span; to = j; } else { break; }
-            }
-        }
-        (to, delta)
+        rune_headless::tab_strip::resolve_reorder_slot(&self.pitches, self.index, self.lo, self.hi, along)
     }
 }
 
