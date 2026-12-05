@@ -226,7 +226,7 @@ pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover};
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup};
-pub use elements::{ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
+pub use elements::{ClickError, ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]

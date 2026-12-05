@@ -4,6 +4,58 @@
 
 use super::*;
 
+/// Why [`Runtime::try_click`] could not click the element named `key`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ClickError {
+    /// No live (mounted, non-exiting) element, inline link, or text highlight matched `key`
+    /// after settling active animations and rendering a frame.
+    NotFound {
+        /// Key or key path passed to [`Runtime::try_click`].
+        key: String,
+    },
+    /// The element matched `key`, but its drawn box (`[x, y, width, height]` in view points)
+    /// has zero, non-positive, or non-finite size and therefore no clickable area.
+    ZeroSize {
+        /// Key or key path passed to [`Runtime::try_click`].
+        key: String,
+        /// Drawn rect `[x, y, width, height]` in view points.
+        rect: [f32; 4],
+    },
+    /// The element matched `key`, but none of its drawn box intersects its ancestors' clips
+    /// and the viewport (`visible_within`, `[x, y, width, height]` in view points).
+    NotVisible {
+        /// Key or key path passed to [`Runtime::try_click`].
+        key: String,
+        /// Drawn rect `[x, y, width, height]` in view points.
+        rect: [f32; 4],
+        /// Visible clip rect `[x, y, width, height]` in view points (ancestors' clips
+        /// intersected with the viewport).
+        visible_within: [f32; 4],
+    },
+}
+
+impl std::fmt::Display for ClickError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { key } => write!(f, "cannot click {key:?}: no live element with that key"),
+            Self::ZeroSize { key, rect } => write!(
+                f,
+                "cannot click {key:?}: element has zero or non-finite size [{}, {}, {}, {}] (x, y, width, height)",
+                rect[0], rect[1], rect[2], rect[3],
+            ),
+            Self::NotVisible { key, rect, visible_within } => write!(
+                f,
+                "cannot click {key:?}: element box [{}, {}, {}, {}] (x, y, width, height) is clipped outside visible bounds [{}, {}, {}, {}]",
+                rect[0], rect[1], rect[2], rect[3],
+                visible_within[0], visible_within[1], visible_within[2], visible_within[3],
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ClickError {}
+
 impl RuntimeCore {
     /// Index of the first live (non-exiting, mounted) node matching `key` within optional ancestor
     /// `scope`. Matches [`Node::named`] (key, full path, or keyed-ancestor suffix such as
@@ -68,6 +120,66 @@ impl RuntimeCore {
             "the element with key {key:?} is not shown: its box [{}, {}, {}, {}] (x, y, width, height) lies outside what is drawn of the window [{}, {}, {}, {}]; scroll it into view first, or aim at a point with \"x\" and \"y\"",
             r[0], r[1], r[2], r[3], within[0], within[1], (within[2] - within[0]).max(0.0), (within[3] - within[1]).max(0.0),
         ))
+    }
+
+    /// Visible click point in view points for [`Runtime::try_click`]: the centre of the part of
+    /// `key` (element, inline link, or text highlight) inside its ancestors' clips and the viewport.
+    /// Rejects missing/exiting targets, zero or non-finite boxes, and targets clipped completely
+    /// outside visible bounds.
+    pub(in crate::runtime) fn find_click_point(&self, key: &str) -> Result<(f32, f32), ClickError> {
+        if key.is_empty() {
+            return Err(ClickError::NotFound { key: String::new() });
+        }
+        if let Some(i) = self.live_named(None, key) {
+            let Some(r) = self.paint.drawn.get(i).copied() else {
+                return Err(ClickError::NotFound { key: key.to_owned() });
+            };
+            return self.click_point_in_node(key, i, r);
+        }
+        let inline = (0..self.tree.nodes.len())
+            .filter(|&i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
+            .find_map(|i| {
+                let k = self.tree.nodes[i].text.as_ref()?.cold.links.iter().position(|l| l.id == key)?;
+                let (_, b) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next()?;
+                Some((i, b))
+            })
+            .or_else(|| self.find_highlight_box(key).filter(|&(i, _)| !self.subtree_unmounted(i)));
+        if let Some((i, b)) = inline {
+            return self.click_point_in_node(key, i, [b[0], b[1], b[2] - b[0], b[3] - b[1]]);
+        }
+        Err(ClickError::NotFound { key: key.to_owned() })
+    }
+
+    fn click_point_in_node(&self, key: &str, i: usize, r: [f32; 4]) -> Result<(f32, f32), ClickError> {
+        if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
+            return Err(ClickError::ZeroSize { key: key.to_owned(), rect: r });
+        }
+        let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent).map(|v| v / self.env.scale);
+        let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
+        let within = intersect(clip, window);
+        let shown = intersect(edges, within);
+        if shown[2] > shown[0] && shown[3] > shown[1] {
+            if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
+                return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
+            }
+            let cx = (shown[0] + shown[2]) * 0.5;
+            let cy = (shown[1] + shown[3]) * 0.5;
+            return Ok((
+                if cx < shown[2] { cx } else { shown[0] },
+                if cy < shown[3] { cy } else { shown[1] },
+            ));
+        }
+        Err(ClickError::NotVisible {
+            key: key.to_owned(),
+            rect: r,
+            visible_within: [
+                within[0],
+                within[1],
+                (within[2] - within[0]).max(0.0),
+                (within[3] - within[1]).max(0.0),
+            ],
+        })
     }
 
     /// Index of the first node matching `selector` (key or key path) that is still presented in

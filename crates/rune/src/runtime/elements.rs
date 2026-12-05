@@ -3,6 +3,7 @@
 use super::*;
 
 mod queries;
+pub use queries::ClickError;
 
 /// Resolved typography of a text element ([`ElementInfo::text_style`]).
 #[derive(Clone, Debug, PartialEq)]

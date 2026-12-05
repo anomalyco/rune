@@ -180,8 +180,9 @@ impl RuntimeCore {
         None
     }
 
-    /// Centre of the first drawn line box of the highlight keyed `key`, in points.
-    pub(in crate::runtime) fn find_highlight(&self, key: &str) -> Option<(f32, f32)> {
+    /// Owning text node and first drawn line box `[x0, y0, x1, y1]` (in points) of the highlight
+    /// keyed `key`.
+    pub(in crate::runtime) fn find_highlight_box(&self, key: &str) -> Option<(usize, [f32; 4])> {
         (0..self.tree.nodes.len()).filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
             let n = &self.tree.nodes[i];
             let k = n.text.as_ref()?.cold.highlights.iter().position(|h| {
@@ -189,8 +190,13 @@ impl RuntimeCore {
             })?;
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
             let (_, r) = self.highlight_boxes_where(&self.tree.nodes, i, self.drawn_box(i), z, |j, _| j == k).into_iter().next()?;
-            Some(((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5))
+            Some((i, r))
         })
+    }
+
+    /// Centre of the first drawn line box of the highlight keyed `key`, in points.
+    pub(in crate::runtime) fn find_highlight(&self, key: &str) -> Option<(f32, f32)> {
+        self.find_highlight_box(key).map(|(_, r)| ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5))
     }
 
     /// Reports each text highlight as its own `"mark"` element after its text.
