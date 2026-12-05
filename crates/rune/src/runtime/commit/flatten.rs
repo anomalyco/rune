@@ -259,6 +259,7 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || c.transition_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
         || c.lead.is_some() || c.glide.is_some() || c.material.is_some()
         || c.help_cut || c.help_side.is_some() || c.help_delay.is_some() || c.help_anchor.is_some() || c.help_open || !c.data.is_empty()
+        || c.trailing_space_on_double_click.is_some()
         || c.scroll_axes != crate::el::ScrollAxes::Y
         || c.scroll_edges != crate::el::ScrollEdges::default()
         || c.a11y != crate::el::A11y::default();
@@ -276,6 +277,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
         scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, sticky: None, growth: None, glide: None,
         a11y: crate::el::A11y::EMPTY, pixel_aspect: meta.pixel_aspect, aspect_fit: meta.aspect_fit,
         material: None, help: None, help_icons: Vec::new(), help_cut: false, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
+        trailing_space_on_double_click: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
     }
@@ -309,6 +311,7 @@ macro_rules! node_cold_from {
             pixel_aspect: $m.pixel_aspect, aspect_fit: $m.aspect_fit, material: $c.material,
             help: take_field!($mode, $c.help), help_icons: take_field!($mode, $c.help_icons), help_cut: $c.help_cut, help_side, help_delay: $c.help_delay, help_anchor: take_field!($mode, $c.help_anchor), help_open: $c.help_open,
             data: take_field!($mode, $c.data),
+            trailing_space_on_double_click: $c.trailing_space_on_double_click,
             #[cfg(debug_assertions)]
             scroll_source: $c.scroll_source,
         }

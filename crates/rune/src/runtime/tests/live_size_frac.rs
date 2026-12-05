@@ -464,3 +464,78 @@ fn composes_with_scale_rotate_offset_hit_testing_and_drawn_rect_into() {
     assert_eq!(rt.state.presses, 1, "zero-height live_h_frac takes no hits");
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
+
+#[test]
+fn live_scale_w_frac_and_h_frac_reverse_proportionally_with_tween_proportional() {
+    struct S {
+        scale: Live<f32>,
+        wf: Live<f32>,
+        hf: Live<f32>,
+        builds: Arc<AtomicUsize>,
+    }
+    let builds = Arc::new(AtomicUsize::new(0));
+    let state = S {
+        scale: Live::new(1.0),
+        wf: Live::new(1.0),
+        hf: Live::new(1.0),
+        builds: builds.clone(),
+    };
+    const TWEEN: crate::Anim = crate::Curve::tween_proportional(0.1, crate::Easing::LINEAR);
+    let view = |s: &S, _: &mut Cx<S>| {
+        s.builds.fetch_add(1, Ordering::Relaxed);
+        row()
+            .size(300.0, 100.0)
+            .child(
+                el().key("sc")
+                    .size(100.0, 100.0)
+                    .origin(0.0, 0.0)
+                    .fill(WHITE)
+                    .live_scale(s.scale.smooth_with(TWEEN)),
+            )
+            .child(
+                el().key("wf")
+                    .size(100.0, 100.0)
+                    .origin(0.0, 0.0)
+                    .fill(WHITE)
+                    .live_w_frac(s.wf.smooth_with(TWEEN)),
+            )
+            .child(
+                el().key("hf")
+                    .size(100.0, 100.0)
+                    .origin(0.0, 0.0)
+                    .fill(WHITE)
+                    .live_h_frac(s.hf.smooth_with(TWEEN)),
+            )
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let commits0 = rt.stats.commits;
+    let builds0 = builds.load(Ordering::Relaxed);
+
+    // Start 100 ms linear tweens and advance 30 ms (30% traveled).
+    rt.state.scale.set(0.5);
+    rt.state.wf.set(0.0);
+    rt.state.hf.set(0.0);
+    assert!(rt.frame(0.03), "forward proportional tweens animate");
+    assert!((rect_of(&rt, "sc")[2] - 85.0).abs() < 1.0, "scale at 30%: {:?}", rect_of(&rt, "sc"));
+    assert!((rect_of(&rt, "wf")[2] - 70.0).abs() < 1.0, "w_frac at 30%: {:?}", rect_of(&rt, "wf"));
+    assert!((rect_of(&rt, "hf")[3] - 70.0).abs() < 1.0, "h_frac at 30%: {:?}", rect_of(&rt, "hf"));
+
+    // Reverse back to 1.0: return duration scales to 30 ms (halfway back at +15 ms, settled at +30 ms).
+    rt.state.scale.set(1.0);
+    rt.state.wf.set(1.0);
+    rt.state.hf.set(1.0);
+    assert!(rt.frame(0.015), "return proportional tweens active at midpoint");
+    assert!((rect_of(&rt, "sc")[2] - 92.5).abs() < 1.0, "scale halfway back: {:?}", rect_of(&rt, "sc"));
+    assert!((rect_of(&rt, "wf")[2] - 85.0).abs() < 1.0, "w_frac halfway back: {:?}", rect_of(&rt, "wf"));
+    assert!((rect_of(&rt, "hf")[3] - 85.0).abs() < 1.0, "h_frac halfway back: {:?}", rect_of(&rt, "hf"));
+
+    // Settled by t = 0.065 (well before full 0.130 s duration).
+    rt.frame(0.02);
+    assert!(!rt.animating, "proportional reversals settle after 30 ms return");
+    assert_rect_eq(rect_of(&rt, "sc"), [0.0, 0.0, 100.0, 100.0], "scale settled at 1.0");
+    assert_rect_eq(rect_of(&rt, "wf"), [100.0, 0.0, 100.0, 100.0], "w_frac settled at 1.0");
+    assert_rect_eq(rect_of(&rt, "hf"), [200.0, 0.0, 100.0, 100.0], "h_frac settled at 1.0");
+    assert_eq!(rt.stats.commits, commits0, "zero commits during live proportional reversal");
+    assert_eq!(builds.load(Ordering::Relaxed), builds0, "zero view rebuilds");
+}

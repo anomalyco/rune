@@ -282,6 +282,12 @@ pub(super) mod live {
         disable_in_dir(&dir, &id)
     }
 
+    pub(in super::super) fn open_settings() -> Result<(), LoginItemError> {
+        Err(LoginItemError::Unsupported(
+            "opening login item settings is not supported on Linux".into(),
+        ))
+    }
+
     #[cfg(feature = "dbus")]
     fn flatpak_request(
         enabled: bool,

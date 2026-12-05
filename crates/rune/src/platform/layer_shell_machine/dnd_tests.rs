@@ -93,9 +93,9 @@ fn layer_shell_drop_filters_non_uri_offers_and_parses_local_file_uris() {
     let mut offers = OfferSet::default();
     let mut state = DropState::Idle;
 
-    // Offer 1 carries only text/plain -> rejected on enter.
+    // Offer 1 carries an unsupported MIME -> rejected on enter.
     offers.insert(1, 3);
-    offers.add_mime(1, "text/plain");
+    offers.add_mime(1, "application/octet-stream");
     let info1 = offers.take(1);
     let effects: Vec<_> = drop_machine::step(&mut seq, &mut state, DropEvent::Enter {
         serial: 100,
@@ -124,7 +124,7 @@ fn layer_shell_drop_filters_non_uri_offers_and_parses_local_file_uris() {
         offer: info2,
     }).into_iter().collect();
     let attempt = effects.iter().find_map(|e| match e {
-        DropEffect::StartRead { offer: 2, attempt, phase: ReadPhase::Enter } => Some(*attempt),
+        DropEffect::StartRead { offer: 2, attempt, phase: ReadPhase::Enter, .. } => Some(*attempt),
         _ => None,
     }).expect("enter starts eager uri-list read");
 

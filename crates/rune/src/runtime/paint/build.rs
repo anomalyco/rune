@@ -181,6 +181,7 @@ impl RuntimeCore {
                 None => (pcold.pressed, pcold.press_to),
             };
             // Loops and reveals run on the node's clock (`El::time_scale`).
+            let base_own = own;
             let track = self.motion.loop_track(n.id);
             let lnow = if track.is_some() { self.scene.store().node_time(n.id) } else { self.t };
             let loop_value = track.map(|l| l.sample_at(lnow, self.clock, self.reduced_motion));
@@ -205,8 +206,9 @@ impl RuntimeCore {
             // A fading node with children, or a shape whose pieces overlap, takes its opacity
             // once as a layer rather than each primitive taking it over the ones beneath. So
             // does a layer opacity over two paints of the node's own (a label on its fill).
+            let cycle_iso = paint_keep::cycle::cycle_isolates(n, self.reduced_motion, loop_value);
             let mut isolate = effective_opacity > 0.001 && (p.blur > 0.0 || dissolve
-                || additive_parent || (paint_own > 0.001 && paint_own < 1.0
+                || additive_parent || (paint_own > 0.001 && (paint_own < 1.0 || cycle_iso)
                     && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
                         || n.vis.resolve_shape(shape_size, s).is_some_and(|sh| sh.overlaps())
                         || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
@@ -692,7 +694,7 @@ impl RuntimeCore {
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
-                m, effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
+                m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
                 additive_parent, is_flight, allow_cache: true, own_turn,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash, glyph_count,
@@ -750,7 +752,7 @@ impl RuntimeCore {
                     shape: (snaps, shape_origin, shape_size),
                     radii, w, h, sc,
                     o: o * hairline_alpha,
-                    effective_opacity, base_opacity,
+                    base_own, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,
                     m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion, scale_lands_at_one,

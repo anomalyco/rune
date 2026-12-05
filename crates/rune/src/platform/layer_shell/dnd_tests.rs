@@ -472,11 +472,11 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
         (s.data_device_id, s.surface_id)
     };
 
-    // 1. Send a non-URI offer (text/plain only) -> rejected with accept(None) + set_actions(0, 0).
+    // 1. Send an unsupported offer (application/octet-stream only) -> rejected with accept(None) + set_actions(0, 0).
     let bad_offer = 0xff00_0000u32;
     send_msg(&mut tx, dev_id, 0, &bad_offer.to_ne_bytes()).unwrap(); // data_offer
     let mut p = Vec::new();
-    push_str(&mut p, "text/plain");
+    push_str(&mut p, "application/octet-stream");
     send_msg(&mut tx, bad_offer, 0, &p).unwrap(); // offer
     let mut enter = Vec::new();
     push_u32(&mut enter, 10); // serial

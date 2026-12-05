@@ -34,9 +34,11 @@ use crate::platform::wayland::drag_source::machine::{
 };
 use crate::platform::wayland::drag_source::mime::{OfferedMime, dnd_action_mask, offers_from_item};
 use crate::platform::wayland::drag_source::report_done;
+use std::borrow::Cow;
+
 use crate::platform::wayland::drop::machine::{
-    self as drop_machine, Effect as DropEffect, Event as DropEvent, MAX_URI_LIST_BYTES, OfferId,
-    OfferSet, ReadOutcome, ReadPhase, SelectedAction, State as DropState, SurfaceId, URI_LIST_MIME,
+    self as drop_machine, Effect as DropEffect, Event as DropEvent, OfferId,
+    OfferSet, ReadOutcome, ReadPhase, SelectedAction, State as DropState, SurfaceId,
     WindowToken,
 };
 use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
@@ -183,7 +185,14 @@ impl DndState {
         }
     }
 
-    fn start_read(&mut self, offer: OfferId, attempt: Attempt, phase: ReadPhase) {
+    fn start_read(
+        &mut self,
+        offer: OfferId,
+        mime: Cow<'static, str>,
+        max_bytes: usize,
+        attempt: Attempt,
+        phase: ReadPhase,
+    ) {
         let Some(wl_offer) = self.offers.get(&offer) else {
             self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error }).ok();
             self.reply_pending.store(true, Ordering::Release);
@@ -196,7 +205,7 @@ impl DndState {
             self.wake();
             return;
         };
-        wl_offer.receive(URI_LIST_MIME.to_owned(), write_fd.as_fd());
+        wl_offer.receive(mime.into_owned(), write_fd.as_fd());
         drop(write_fd);
         self.needs_flush = true;
 
@@ -208,7 +217,7 @@ impl DndState {
             "rune-layer-drop-read",
             read_fd,
             cancel,
-            MAX_URI_LIST_BYTES,
+            max_bytes,
             phase.timeout(),
             move |outcome| {
                 if reply_tx.send(ReadReply { attempt, outcome }).is_ok() {
@@ -364,7 +373,13 @@ impl State {
     fn push_file_step(&mut self, mut step: FileStep) {
         let live_mods = self.xkb.as_ref().map(|xkb| super::key_mods(xkb, self.xkb_mod_masks)).unwrap_or_default();
         match &mut step {
-            FileStep::EnterWith { mods, .. } | FileStep::MoveWith { mods, .. } | FileStep::DropWith { mods, .. }
+            FileStep::EnterWith { mods, .. }
+            | FileStep::EnterTextWith { mods, .. }
+            | FileStep::EnterFilesAndTextWith { mods, .. }
+            | FileStep::MoveWith { mods, .. }
+            | FileStep::DropWith { mods, .. }
+            | FileStep::DropTextWith { mods, .. }
+            | FileStep::DropFilesAndTextWith { mods, .. }
                 if *mods == crate::Mods::default() => { *mods = live_mods; }
             _ => {}
         }
@@ -382,7 +397,7 @@ impl State {
             match effect {
                 DropEffect::AcceptOffer { offer, serial, mime } => {
                     if let Some(wl_offer) = self.dnd.offers.get(&offer) {
-                        wl_offer.accept(serial, mime.map(str::to_owned));
+                        wl_offer.accept(serial, mime.map(Cow::into_owned));
                     }
                 }
                 DropEffect::SetActions { offer, actions, preferred } => {
@@ -392,9 +407,9 @@ impl State {
                         wl_offer.set_actions(DndAction::from_bits_truncate(actions), DndAction::from_bits_truncate(preferred));
                     }
                 }
-                DropEffect::StartRead { offer, attempt, phase } => {
+                DropEffect::StartRead { offer, mime, max_bytes, attempt, phase } => {
                     if !self.dnd.tearing_down {
-                        self.dnd.start_read(offer, attempt, phase);
+                        self.dnd.start_read(offer, mime, max_bytes, attempt, phase);
                     }
                 }
                 DropEffect::CancelRead(attempt) => {

@@ -47,6 +47,15 @@ impl RuntimeCore {
         keeps.focus || keeps.selection
     }
 
+    /// Whether a double-click's word on node `i` widens over trailing spaces and tabs on Windows,
+    /// from the nearest [`El::trailing_space_on_double_click`] on `i` or its ancestors (`true`
+    /// when unset).
+    pub(in crate::runtime) fn trailing_space_on_double_click_for(&self, i: usize) -> bool {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+            .find_map(|p| self.tree.nodes[p].cold.trailing_space_on_double_click)
+            .unwrap_or(true)
+    }
+
     /// First selectable text of the list item whose non-selectable marker covers `(x, y)`,
     /// if no selectable text or overlying hit target sits above it. Works in both LTR and RTL
     /// lists and nested lists because it checks the marker node's own drawn box.
@@ -123,7 +132,11 @@ impl RuntimeCore {
             _ => {
                 let unit = match clicks { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Paragraph };
                 let origin = self.unit_in(i, at, unit);
-                let origin = if unit == Unit::Word { with_trailing_space(&content, origin) } else { origin };
+                let origin = if unit == Unit::Word && self.trailing_space_on_double_click_for(i) {
+                    with_trailing_space(&content, origin)
+                } else {
+                    origin
+                };
                 self.select_step(phase::Event::Press { path, content, unit, origin });
             }
         }
@@ -153,7 +166,11 @@ impl RuntimeCore {
             _ => {
                 let unit = if clicks == 2 { Unit::Word } else { Unit::Paragraph };
                 let origin = self.unit_in(i, 0, unit);
-                let origin = if unit == Unit::Word { with_trailing_space(&content, origin) } else { origin };
+                let origin = if unit == Unit::Word && self.trailing_space_on_double_click_for(i) {
+                    with_trailing_space(&content, origin)
+                } else {
+                    origin
+                };
                 self.select_step(phase::Event::Press { path, content, unit, origin });
             }
         }

@@ -184,4 +184,10 @@ pub(super) mod live {
             Err(e) => Err(map_reg_err("remove Run value", e.code().0, &e)),
         }
     }
+
+    pub(in super::super) fn open_settings() -> Result<(), LoginItemError> {
+        Err(LoginItemError::Unsupported(
+            "opening login item settings is not supported on Windows".into(),
+        ))
+    }
 }

@@ -168,7 +168,7 @@ impl View {
             t = t.live_offset(st.split_scroll_x());
         }
         if copy {
-            t = t.selectable(true).selection_color(l.selection);
+            t = t.selectable(true).trailing_space_on_double_click(self.trailing_space_on_double_click).selection_color(l.selection);
             t = pads.into_iter().fold(t, |t, r| t.uncopied(r));
         }
         let mut box_el = col().grow(1.0).min_w(0.0).pl(CODE_PAD.0).pr(CODE_PAD.1);

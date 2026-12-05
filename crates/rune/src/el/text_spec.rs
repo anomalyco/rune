@@ -171,6 +171,8 @@ pub(crate) struct TextCold {
     pub(crate) align_y: Align,
     /// The `truncate_fade` edge's width in ems (see [`El::truncate_fade_width`](crate::El::truncate_fade_width)).
     pub(crate) fade_em: f32,
+    /// Optional middle-truncation settings (see [`El::truncate_middle_with`](crate::El::truncate_middle_with)); `None` uses the default even split with "…".
+    pub(crate) middle_truncate: Option<crate::text::MiddleTruncate>,
     /// Strikethrough byte ranges `(start, end, color)` of `content`.
     pub(crate) strikes: Vec<(u32, u32, Option<Color>)>,
     /// Double-strikethrough byte ranges `(start, end, color)` of `content`.
@@ -244,6 +246,7 @@ impl Empty for TextCold {
         hanging_indent: crate::text::HangingIndent::None,
         align_y: Align::Start,
         fade_em: crate::el::TRUNCATE_FADE_EM,
+        middle_truncate: None,
         strikes: Vec::new(),
         double_strikes: Vec::new(),
         double_underlines: Vec::new(),

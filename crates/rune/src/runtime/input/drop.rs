@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 mod handles;
 mod hold;
+mod text;
 use handles::DragPayload;
 use hold::{FileHold, HoldEffect, HoldEvent, step_hold};
 
@@ -53,6 +54,23 @@ pub(crate) enum FileEvent {
     DropHandles {
         id: FileDragId,
         handles: Rc<[crate::FileHandle]>,
+        at: Option<(f32, f32)>,
+        meta: DragMeta,
+        operation: Option<DragOperation>,
+        prev_override: Option<(String, Option<DragOperation>)>,
+    },
+    DropText {
+        id: FileDragId,
+        text: Rc<str>,
+        at: Option<(f32, f32)>,
+        meta: DragMeta,
+        operation: Option<DragOperation>,
+        prev_override: Option<(String, Option<DragOperation>)>,
+    },
+    DropFilesAndText {
+        id: FileDragId,
+        paths: Rc<[PathBuf]>,
+        text: Rc<str>,
         at: Option<(f32, f32)>,
         meta: DragMeta,
         operation: Option<DragOperation>,
@@ -378,12 +396,7 @@ impl RuntimeCore {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let prev = self.pointer.file_drag.over.take();
-        let id = prev.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
-        let prev_override = prev.and_then(|o| {
-            let aim = o.aimed.flatten()?;
-            o.tx_op_override.map(|op| (aim.0, op))
-        });
+        let (id, prev_override) = self.take_over_for_drop();
         self.frame.queue.push(Action::Files(FileEvent::Drop {
             id,
             paths: paths.into(),
@@ -434,7 +447,7 @@ impl RuntimeCore {
             !self.subtree_exiting(i)
                 && self.allowed(i)
                 && self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| {
-                    d.takes_drop() || d.claims_rejects() || d.observes_within()
+                    d.takes_drop() || d.takes_text_drop() || d.claims_rejects() || d.observes_within()
                 })
         })
     }
@@ -488,6 +501,22 @@ impl RuntimeCore {
                 let drop = self.tree.nodes[i].handlers.drop.as_ref()?;
                 drop.takes_handle_drop().then_some(Target { i, files: Vec::new(), rejected: Vec::new(), opaque: true })
             }),
+            DragPayload::Text => self.text_target_in_chain(chain),
+            DragPayload::PathsAndText(paths) => chain.iter().copied().find_map(|i| {
+                let drop = self.tree.nodes[i].handlers.drop.as_ref()?;
+                let (files, rejected) = drop.split(states, paths);
+                (!files.is_empty() || (!rejected.is_empty() && drop.claims_rejects()))
+                    .then_some(Target { i, files, rejected, opaque: false })
+            }).or_else(|| self.text_target_in_chain(chain)),
+        }
+    }
+
+    fn payload_observes_within(&self, chain: &[usize], payload: &DragPayload) -> bool {
+        match payload {
+            DragPayload::Paths(paths) => !paths.is_empty(),
+            DragPayload::OpaqueHandles => true,
+            DragPayload::PathsAndText(paths) if !paths.is_empty() => true,
+            DragPayload::Text | DragPayload::PathsAndText(_) => self.text_target_in_chain(chain).is_some(),
         }
     }
 
@@ -500,7 +529,7 @@ impl RuntimeCore {
     }
 
     fn chain_within_hover_paths(&self, chain: &[usize], payload: &DragPayload) -> Vec<String> {
-        if payload.is_empty() { return Vec::new(); }
+        if !self.payload_observes_within(chain, payload) { return Vec::new(); }
         chain.iter().copied()
             .filter(|&i| self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| d.on_hover_within.is_some()))
             .map(|i| self.tree.nodes[i].path.clone())
@@ -508,7 +537,7 @@ impl RuntimeCore {
     }
 
     fn chain_has_move_within(&self, chain: &[usize], payload: &DragPayload) -> bool {
-        !payload.is_empty()
+        self.payload_observes_within(chain, payload)
             && chain.iter().any(|&i| self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| d.on_move_within.is_some()))
     }
 
@@ -527,7 +556,7 @@ impl RuntimeCore {
     fn drop_point(&self, path: &str, at: Option<(f32, f32)>) -> Option<PointerEvent> {
         let (x, y) = at?;
         let i = self.live_index(path)?;
-        Some(self.pointer_event(i, x, y))
+        Some(self.pointer_event(i, x, y).with_touch(false))
     }
 
     fn evaluate_target_feedback(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
@@ -535,7 +564,8 @@ impl RuntimeCore {
         let Some(drop) = self.tree.nodes[t.i].handlers.drop.as_deref() else { return DropFeedback::none() };
         if let Some(f) = &drop.feedback {
             let point = self.drop_point(&self.tree.nodes[t.i].path, at);
-            let info = DropInfo { id, paths, point, mods: meta.mods, allowed: meta.allowed };
+            let info_paths: &[PathBuf] = if t.opaque { &[] } else { paths };
+            let info = DropInfo { id, paths: info_paths, point, mods: meta.mods, allowed: meta.allowed };
             return f(states, &info).constrain(meta.allowed);
         }
         let accepts_drop = t.accepted() || (!t.rejected.is_empty() && (drop.on_reject.is_some() || drop.on_reject_handles.is_some()));
@@ -552,7 +582,8 @@ impl RuntimeCore {
         let target_info = self.drop_target_in_chain(&chain, Some(app.states_ref()), payload);
         let target = target_info.as_ref().map(|t| (self.tree.nodes[t.i].path.clone(), t.accepted()));
         let base_feedback = self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta);
-        let within: Vec<(String, DropHoverFn)> = if payload.is_empty() {
+        let observes_within = self.payload_observes_within(&chain, payload);
+        let within: Vec<(String, DropHoverFn)> = if !observes_within {
             Vec::new()
         } else {
             chain.iter().copied()
@@ -627,7 +658,7 @@ impl RuntimeCore {
         }
 
         let move_op = reported_hover_op(&feedback, meta);
-        if (moved || meta_changed) && !payload.is_empty() && at.is_some() {
+        if (moved || meta_changed) && observes_within && at.is_some() {
             let move_within: Vec<(String, DropMoveFn)> = chain.iter().copied()
                 .filter_map(|i| Some((self.tree.nodes[i].path.clone(), self.tree.nodes[i].handlers.drop.as_ref()?.on_move_within.clone()?)))
                 .collect();
@@ -723,76 +754,105 @@ impl RuntimeCore {
             FileEvent::DropHandles { id, handles, at, meta, operation, prev_override } => {
                 self.run_drop_handles(app, id, handles, at, meta, operation, prev_override, tx)
             }
-            FileEvent::Drop { id, paths, at, meta, operation, prev_override } => {
-                self.cancel_pending_ask();
+            FileEvent::DropText { id, text, at, meta, operation, prev_override } => {
+                self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
+            }
+            FileEvent::DropFilesAndText { id, paths, text, at, meta, operation, prev_override } => {
                 let chain = self.drop_hit_chain(at);
-                let payload = DragPayload::Paths(paths.clone());
-                let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &payload);
-                let base_feedback = self.evaluate_target_feedback(app.states_ref(), target.as_ref(), id, &paths, at, meta);
-                let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);
-                ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
-                let mut claimed = false;
-                let mut ask_armed = false;
-                if let Some(Target { i, files, rejected, .. }) = target
-                    && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
-                {
-                    let path = self.tree.nodes[i].path.clone();
-                    let mut resolved_op = operation.or_else(|| base_feedback.resolved_operation(meta.mods));
-                    let mut had_override = drop.feedback.is_some();
-                    if operation.is_none() && let Some((over_path, over_op)) = prev_override && over_path == path {
-                        resolved_op = over_op.filter(|&o| meta.allowed.contains(o));
-                        had_override = true;
-                    }
-                    let refused_by_feedback = operation.is_none() && had_override && resolved_op.is_none();
-                    if resolved_op == Some(DragOperation::Ask) && !files.is_empty() && !refused_by_feedback {
-                        self.pointer.file_drag.pending_ask_id = Some(id);
-                        ask_armed = true;
-                    }
-                    set_tx_drag(tx, Some(id), self.drop_point(&path, at), Some(paths), meta, resolved_op);
-                    if !files.is_empty() && !refused_by_feedback {
-                        if let Some(f) = &drop.on_drop {
-                            self.trace_event(format_args!("drop-files:{}:{path}", files.len()));
-                            f(app.states(), &files, tx);
-                            ran = true;
-                            claimed = true;
-                        }
-                        if let Some(f) = &drop.on_drop_handles {
-                            let handles: Vec<crate::FileHandle> = files.iter().map(crate::FileHandle::from_path).collect();
-                            self.trace_event(format_args!("drop-file-handles:{}:{path}", handles.len()));
-                            f(app.states(), &handles, tx);
-                            ran = true;
-                            claimed = true;
-                        }
-                    }
-                    if !rejected.is_empty() {
-                        if let Some(f) = &drop.on_reject {
-                            self.trace_event(format_args!("drop-rejected:{}:{path}", rejected.len()));
-                            f(app.states(), &rejected, tx);
-                            ran = true;
-                            claimed = true;
-                        }
-                        if let Some(f) = &drop.on_reject_handles {
-                            let handles: Vec<crate::FileHandle> = rejected.iter().map(crate::FileHandle::from_path).collect();
-                            self.trace_event(format_args!("drop-rejected-file-handles:{}:{path}", handles.len()));
-                            f(app.states(), &handles, tx);
-                            ran = true;
-                            claimed = true;
-                        }
-                        if drop.claims_rejects() && !refused_by_feedback {
-                            claimed = true;
-                        }
-                    }
-                    clear_tx_drag(tx);
+                let has_file_target = self
+                    .drop_target_in_chain(&chain, Some(app.states_ref()), &DragPayload::Paths(paths.clone()))
+                    .is_some();
+                if has_file_target {
+                    self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, tx)
+                } else {
+                    self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
                 }
-                if (!claimed || !ask_armed) && operation == Some(DragOperation::Ask) {
-                    self.pointer.file_drag.pending_ask_id = None;
-                    self.pointer.file_drag.pending_drop_finishes.push((id, None));
-                }
-                self.pointer.file_drag.last_drop_claimed = claimed;
-                ran |= self.notify_file_drag_leave(app, tx);
-                ran
+            }
+            FileEvent::Drop { id, paths, at, meta, operation, prev_override } => {
+                self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, tx)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_drop_paths(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: FileDragId,
+        paths: Rc<[PathBuf]>,
+        at: Option<(f32, f32)>,
+        meta: DragMeta,
+        operation: Option<DragOperation>,
+        prev_override: Option<(String, Option<DragOperation>)>,
+        tx: &mut Tx,
+    ) -> bool {
+        self.cancel_pending_ask();
+        let chain = self.drop_hit_chain(at);
+        let payload = DragPayload::Paths(paths.clone());
+        let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &payload);
+        let base_feedback = self.evaluate_target_feedback(app.states_ref(), target.as_ref(), id, &paths, at, meta);
+        let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);
+        ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
+        let mut claimed = false;
+        let mut ask_armed = false;
+        if let Some(Target { i, files, rejected, .. }) = target
+            && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
+        {
+            let path = self.tree.nodes[i].path.clone();
+            let mut resolved_op = operation.or_else(|| base_feedback.resolved_operation(meta.mods));
+            let mut had_override = drop.feedback.is_some();
+            if operation.is_none() && let Some((over_path, over_op)) = prev_override && over_path == path {
+                resolved_op = over_op.filter(|&o| meta.allowed.contains(o));
+                had_override = true;
+            }
+            let refused_by_feedback = operation.is_none() && had_override && resolved_op.is_none();
+            if resolved_op == Some(DragOperation::Ask) && !files.is_empty() && !refused_by_feedback {
+                self.pointer.file_drag.pending_ask_id = Some(id);
+                ask_armed = true;
+            }
+            set_tx_drag(tx, Some(id), self.drop_point(&path, at), Some(paths), meta, resolved_op);
+            if !files.is_empty() && !refused_by_feedback {
+                if let Some(f) = &drop.on_drop {
+                    self.trace_event(format_args!("drop-files:{}:{path}", files.len()));
+                    f(app.states(), &files, tx);
+                    ran = true;
+                    claimed = true;
+                }
+                if let Some(f) = &drop.on_drop_handles {
+                    let handles: Vec<crate::FileHandle> = files.iter().map(crate::FileHandle::from_path).collect();
+                    self.trace_event(format_args!("drop-file-handles:{}:{path}", handles.len()));
+                    f(app.states(), &handles, tx);
+                    ran = true;
+                    claimed = true;
+                }
+            }
+            if !rejected.is_empty() {
+                if let Some(f) = &drop.on_reject {
+                    self.trace_event(format_args!("drop-rejected:{}:{path}", rejected.len()));
+                    f(app.states(), &rejected, tx);
+                    ran = true;
+                    claimed = true;
+                }
+                if let Some(f) = &drop.on_reject_handles {
+                    let handles: Vec<crate::FileHandle> = rejected.iter().map(crate::FileHandle::from_path).collect();
+                    self.trace_event(format_args!("drop-rejected-file-handles:{}:{path}", handles.len()));
+                    f(app.states(), &handles, tx);
+                    ran = true;
+                    claimed = true;
+                }
+                if drop.claims_rejects() && !refused_by_feedback {
+                    claimed = true;
+                }
+            }
+            clear_tx_drag(tx);
+        }
+        if (!claimed || !ask_armed) && operation == Some(DragOperation::Ask) {
+            self.pointer.file_drag.pending_ask_id = None;
+            self.pointer.file_drag.pending_drop_finishes.push((id, None));
+        }
+        self.pointer.file_drag.last_drop_claimed = claimed;
+        ran |= self.notify_file_drag_leave(app, tx);
+        ran
     }
 }
 

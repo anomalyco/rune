@@ -6314,6 +6314,49 @@ test('web drop target takes precedence over focused text field and falls back to
     }
 });
 
+test('canvas text dragover/drop routes to text_drag_over and text_drop only when accepted/claimed', async () => {
+    const ctx = setup();
+    try {
+        const seen = [];
+        let dropEffect = 'copy';
+        let claim = true;
+        const h = bridge.mount(ctx.canvas, raw => {
+            const ev = JSON.parse(raw);
+            seen.push(ev);
+            if (ev.kind === 'text_drag_over') bridge.syncDrop(h, dropEffect);
+            if (ev.kind === 'text_drop') bridge.syncDropClaimed(h, claim);
+        }, false, false, false);
+        try {
+            let prevented = false;
+            const dt = { types: ['text/plain'], files: [], effectAllowed: 'copy', dropEffect: '', getData: t => t === 'text/plain' ? 'dragged snippet' : '' };
+            ctx.canvas.dispatchEvent({ type: 'dragover', clientX: 25, clientY: 15, dataTransfer: dt, preventDefault() { prevented = true; } });
+            assert.equal(seen.at(-1).kind, 'text_drag_over');
+            assert.equal(prevented, true);
+            assert.equal(dt.dropEffect, 'copy');
+
+            dropEffect = 'none';
+            prevented = false;
+            ctx.canvas.dispatchEvent({ type: 'dragover', clientX: 120, clientY: 80, dataTransfer: dt, preventDefault() { prevented = true; } });
+            assert.equal(prevented, false);
+
+            prevented = false;
+            ctx.canvas.dispatchEvent({ type: 'drop', clientX: 25, clientY: 15, dataTransfer: dt, preventDefault() { prevented = true; } });
+            assert.equal(seen.at(-1).kind, 'text_drop');
+            assert.equal(seen.at(-1).text, 'dragged snippet');
+            assert.equal(prevented, true);
+
+            claim = false;
+            prevented = false;
+            ctx.canvas.dispatchEvent({ type: 'drop', clientX: 120, clientY: 80, dataTransfer: dt, preventDefault() { prevented = true; } });
+            assert.equal(prevented, false);
+        } finally {
+            bridge.destroy(h);
+        }
+    } finally {
+        bridge.destroy(ctx.h);
+    }
+});
+
 test('syncA11y renders positioned_text runs as absolutely positioned spans and links with exact textContent and caret selection', () => {
     const { h, events } = setup();
     let baseAndExtent = null;

@@ -1,5 +1,5 @@
 //! Every type the re-exported motion API takes or returns can be named through `rune`.
-use rune::{AnimExt, Blend, CubicBezier, Decay, Easing, Edge, Effect, Reveal, Spring, StepPosition, Transition, Vec2, Velocity};
+use rune::{AnimExt, Blend, CubicBezier, Curve, Decay, Easing, Edge, Effect, Reveal, Spring, StepPosition, Transition, Vec2, Velocity};
 
 #[test]
 fn transition_and_anim_arguments_are_nameable_from_rune() {
@@ -12,4 +12,8 @@ fn transition_and_anim_arguments_are_nameable_from_rune() {
     let _ = Easing::Steps(4, StepPosition::End);
     let _ = Decay::IOS_NORMAL;
     let _ = Spring::from_response(0.3, 1.0).blend(Blend::Additive).velocity(Velocity::Zero);
+    let prop = Curve::tween_proportional(0.1, Easing::EASE_OUT);
+    assert_eq!(prop.blend, Blend::Proportional);
+    assert_eq!(prop.velocity, Velocity::Zero);
+    assert_eq!(Curve::tween(0.1, Easing::EASE_OUT).proportional().blend, Blend::Proportional);
 }

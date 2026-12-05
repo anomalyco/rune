@@ -253,15 +253,17 @@ impl<'a> DropInfo<'a> {
 
 pub(crate) type DropFilesFn = Rc<dyn Fn(crate::states::States<'_>, &[std::path::PathBuf], &mut Tx)>;
 pub(crate) type DropFileHandlesFn = Rc<dyn Fn(crate::states::States<'_>, &[crate::FileHandle], &mut Tx)>;
+pub(crate) type DropTextFn = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)>;
 
-/// [`El::on_drop_files`], [`El::on_drop_file_handles`], [`El::accepts_files`],
-/// [`El::accepts_drag`], [`El::drop_feedback`], [`El::on_drop_hover`], [`El::on_drop_move`],
-/// [`El::on_drop_rejected`], [`El::on_drop_rejected_file_handles`],
+/// [`El::on_drop_files`], [`El::on_drop_file_handles`], [`El::on_drop_text`],
+/// [`El::accepts_files`], [`El::accepts_drag`], [`El::drop_feedback`], [`El::on_drop_hover`],
+/// [`El::on_drop_move`], [`El::on_drop_rejected`], [`El::on_drop_rejected_file_handles`],
 /// [`El::on_drop_rejected_hover`], [`El::on_drop_hover_within`] and [`El::on_drop_move_within`].
 #[derive(Clone, Default)]
 pub(crate) struct DropSpec {
     pub on_drop: Option<DropFilesFn>,
     pub on_drop_handles: Option<DropFileHandlesFn>,
+    pub on_drop_text: Option<DropTextFn>,
     pub accepts: Option<AcceptsFn>,
     pub accepts_drag: Option<AcceptsDragFn>,
     pub feedback: Option<DropFeedbackFn>,
@@ -288,6 +290,10 @@ impl DropSpec {
     /// Whether this element accepts cross-target [`FileHandle`](crate::FileHandle) drops.
     pub(crate) fn takes_handle_drop(&self) -> bool {
         self.on_drop_handles.is_some()
+    }
+    /// Whether this element accepts plain-text drops ([`El::on_drop_text`]).
+    pub(crate) fn takes_text_drop(&self) -> bool {
+        self.on_drop_text.is_some()
     }
     /// The files of `paths` this element takes, when it's a drop target, and the rest. When
     /// `states` is `Some`, evaluates [`El::accepts_drag`] over the full drag slice first; if it
@@ -400,6 +406,34 @@ impl El {
         self.handlers.drop.get_or_insert_default().on_drop_handles = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
         self
     }
+    /// Take plain text dropped on this element from another app (such as a selection dragged out
+    /// of a browser or terminal). The innermost target under the pointer with `on_drop_text`
+    /// receives the text, with [`El::on_drop_hover`], [`El::on_drop_move`],
+    /// [`El::on_drop_hover_within`], [`El::on_drop_move_within`], [`El::drop_feedback`], and
+    /// [`Tx::drop_point`] firing alongside it.
+    ///
+    /// When a drag carries both files and text, files win for any target that accepts them
+    /// (including an element that registers both [`El::on_drop_files`] and `on_drop_text`), so
+    /// existing file-drop behaviour stays unchanged. File filters ([`El::accepts_files`],
+    /// [`El::accepts_extensions`], [`El::accepts_drag`]) apply to file drags only and do not
+    /// block pure text drops.
+    ///
+    /// Supported on Wayland (toplevel windows and layer-shell overlays), Windows, macOS, and web
+    /// (X11 XDND text drops are not wired yet).
+    ///
+    /// ```
+    /// # use rune::el::el;
+    /// # struct App { notes: Vec<String>, over: bool }
+    /// # let s = App { notes: Vec::new(), over: false };
+    /// el().fill(if s.over { rune::Color::WHITE.alpha(0.2) } else { rune::Color::TRANSPARENT })
+    ///     .on_drop_text(|s: &mut App, text, _| s.notes.push(text.to_owned()))
+    ///     .on_drop_hover(|s: &mut App, over, _| s.over = over);
+    /// ```
+    pub fn on_drop_text<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
+        self.handlers.drop.get_or_insert_default().on_drop_text =
+            Some(Rc::new(move |s, text, tx| f(downcast::<S>(s), text, tx)));
+        self
+    }
     /// Only the files `accepts` returns true for reach this element's [`El::on_drop_files`]. A
     /// drag carrying none of them passes this element over: the next accepting ancestor takes
     /// the drop and shows the drop hover.
@@ -436,8 +470,9 @@ impl El {
         }));
         self
     }
-    /// Called with `true` when a file drag over the window makes this element the drop target
-    /// (the innermost [`El::on_drop_files`] under the pointer that accepts the files), and with
+    /// Called with `true` when an external drag over the window makes this element the drop target
+    /// (the innermost [`El::on_drop_files`], [`El::on_drop_file_handles`], or
+    /// [`El::on_drop_text`] under the pointer that accepts it), and with
     /// `false` when the drag moves off it, leaves the window, or drops, or when the element goes
     /// away under the drag. Draw a drop highlight from it. With `true`, [`Tx::drop_point`] says
     /// where the drag came in.

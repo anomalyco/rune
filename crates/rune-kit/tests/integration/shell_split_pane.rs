@@ -444,3 +444,359 @@ fn keyless_split_pane_measures_and_clamps_via_layout_callback() {
     // 401 - 1 = 400 available, min_second = 100 -> max ratio 0.75.
     assert!((rt.state - 0.75).abs() < 1e-3, "keyless clamped ratio={}", rt.state);
 }
+
+struct OverlayApp {
+    axis: SplitAxis,
+    width: f32,
+    height: f32,
+    ratio: f32,
+    breakpoint: f32,
+    scrim: bool,
+    dismissable: bool,
+    tab_stop: bool,
+    rtl: bool,
+    nested: bool,
+    inner_ratio: f32,
+    first_clicks: usize,
+    first_moves: usize,
+    second_clicks: usize,
+    dismisses: usize,
+    resets: usize,
+}
+
+impl Default for OverlayApp {
+    fn default() -> Self {
+        Self {
+            axis: SplitAxis::Horizontal,
+            width: 1201.0,
+            height: 400.0,
+            ratio: 0.70,
+            breakpoint: 1024.0,
+            scrim: false,
+            dismissable: false,
+            tab_stop: false,
+            rtl: false,
+            nested: false,
+            inner_ratio: 0.5,
+            first_clicks: 0,
+            first_moves: 0,
+            second_clicks: 0,
+            dismisses: 0,
+            resets: 0,
+        }
+    }
+}
+
+fn overlay_view(s: &OverlayApp, _: &mut Cx<OverlayApp>) -> El {
+    let k = Kit::neutral(true);
+    let first = el()
+        .key("ov-first")
+        .focusable(true)
+        .hit()
+        .fill(Color::TRANSPARENT)
+        .on_press(|s: &mut OverlayApp| s.first_clicks += 1)
+        .on_pointer_move_local(|s: &mut OverlayApp, _, tx| {
+            s.first_moves += 1;
+            tx.live_only();
+        });
+    let second = if s.nested {
+        SplitPane::vertical(
+            s.inner_ratio,
+            el().key("ov-sub-top").hit().fill(Color::TRANSPARENT),
+            el().key("ov-sub-bot").hit().fill(Color::TRANSPARENT),
+        )
+        .key("ov-inner")
+        .min_sizes(60.0, 60.0)
+        .on_change(|s: &mut OverlayApp, r| s.inner_ratio = r)
+        .build(&k)
+    } else {
+        el()
+            .key("ov-second")
+            .focusable(true)
+            .child(
+                el().key("ov-second-btn")
+                    .w(60.0)
+                    .h(30.0)
+                    .on_press(|s: &mut OverlayApp| s.second_clicks += 1),
+            )
+    };
+    let mut split = SplitPane::new(s.axis, s.ratio, first, second)
+        .key("ov-split")
+        .min_sizes(480.0, 320.0)
+        .overlay_below(s.breakpoint)
+        .label("Resize inspector")
+        .tab_stop(s.tab_stop)
+        .step(0.05, 0.20)
+        .on_change(|s: &mut OverlayApp, r| s.ratio = r)
+        .on_double_press(|s: &mut OverlayApp| {
+            s.resets += 1;
+            s.ratio = 0.50;
+        });
+    if s.scrim {
+        split = split.overlay_scrim(k.c.scrim);
+    }
+    if s.dismissable {
+        split = split.on_overlay_dismiss_tx(|s: &mut OverlayApp, _| s.dismisses += 1);
+    }
+    let root = el().key("ov-frame").w(s.width).h(s.height).child(split.build(&k));
+    if s.rtl { root.dir(Direction::Rtl) } else { root }
+}
+
+fn mount_overlay(s: OverlayApp) -> Runtime<OverlayApp> {
+    let mut rt = Runtime::new(s, overlay_view, (1400.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn overlay_below_switches_between_inline_and_trailing_drawer_preserving_ratio_and_focus() {
+    let mut rt = mount_overlay(OverlayApp { dismissable: true, ..OverlayApp::default() });
+
+    // Above breakpoint (1201 >= 1024): inline split 0.70 * 1200 = 840 | 1 | 360, no scrim.
+    let f = find(&rt, "ov-first").rect;
+    let s = find(&rt, "ov-second").rect;
+    assert!((f[2] - 840.0).abs() < 0.5, "inline first w={}", f[2]);
+    assert!((s[0] - 841.0).abs() < 0.5, "inline second x={}", s[0]);
+    assert!((s[2] - 360.0).abs() < 0.5, "inline second w={}", s[2]);
+    assert!(rt.find("ov-split-scrim").is_none(), "no scrim in inline mode");
+
+    // Focus inside `first` and verify Escape does NOT dismiss while inline.
+    assert!(rt.accessibility_action("ov-first", Action::Focus, None));
+    rt.frame(0.0);
+    assert!(find(&rt, "ov-first").focused);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.dismisses, 0, "Escape in inline mode must not dismiss");
+
+    // Exact breakpoint (1024 == 1024) stays inline.
+    rt.update(|st, _| st.width = 1024.0);
+    rt.frame(0.0);
+    assert!(find(&rt, "ov-first").rect[2] < 1024.0, "exact breakpoint stays inline");
+    assert!(rt.find("ov-split-scrim").is_none());
+
+    // Below breakpoint (701 < 1024, where min_first 480 + min_second 320 = 800 > 700):
+    // `first` occupies full 701 pt, `second` floats on trailing edge at min_second = 320 pt.
+    rt.update(|st, _| st.width = 701.0);
+    rt.frame(0.0);
+    let f = find(&rt, "ov-first").rect;
+    let s = find(&rt, "ov-second").rect;
+    assert!((f[0] - 0.0).abs() < 0.5);
+    assert!((f[2] - 701.0).abs() < 0.5, "overlay first full w={}", f[2]);
+    assert!((s[0] - 381.0).abs() < 0.5, "overlay second x={}", s[0]);
+    assert!((s[2] - 320.0).abs() < 0.5, "overlay second min_second w={}", s[2]);
+    assert!(rt.find("ov-split-scrim").is_some(), "scrim mounts in overlay mode");
+    assert!(find(&rt, "ov-first").focused, "focus survives inline -> overlay transition");
+
+    // Narrower than min_second (241 < 320): drawer clamps cleanly to available (240 pt).
+    rt.update(|st, _| st.width = 241.0);
+    rt.frame(0.0);
+    let s = find(&rt, "ov-second").rect;
+    assert!((s[0] - 1.0).abs() < 0.5, "clamped drawer starts right after 1pt divider: {}", s[0]);
+    assert!((s[2] - 240.0).abs() < 0.5, "clamped drawer width={}", s[2]);
+
+    // Widen back above breakpoint (1201): restores original stored ratio 0.70 inline and keeps focus.
+    rt.update(|st, _| st.width = 1201.0);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.70).abs() < 1e-6, "stored ratio untouched across overlay");
+    assert!((find(&rt, "ov-first").rect[2] - 840.0).abs() < 0.5);
+    assert!((find(&rt, "ov-second").rect[2] - 360.0).abs() < 0.5);
+    assert!(rt.find("ov-split-scrim").is_none());
+    assert!(find(&rt, "ov-first").focused, "focus survives overlay -> inline transition");
+}
+
+#[test]
+fn overlay_drawer_supports_drag_keyboard_steps_double_press_and_a11y_bounds() {
+    let mut rt = mount_overlay(OverlayApp {
+        width: 801.0,
+        ratio: 0.70,
+        tab_stop: true,
+        dismissable: true,
+        ..OverlayApp::default()
+    });
+    // 800 available, min_first relaxed to 0, min_second = 320 -> bounds [0.0, 0.60], clamped 0.60.
+    let tree = rt.accessibility_json();
+    let handle = find_a11y(&tree, "ov-split-handle").expect("handle a11y");
+    let range = handle["range"].as_array().expect("range");
+    assert!((range[0].as_f64().unwrap() - 0.60).abs() < 1e-3);
+    assert!((range[1].as_f64().unwrap() - 0.0).abs() < 1e-3, "min_r relaxes to 0 in overlay");
+    assert!((range[2].as_f64().unwrap() - 0.60).abs() < 1e-3, "max_r enforces min_second");
+
+    // Drag handle left by 160 pt -> ratio 0.40, drawer width 480 pt (and grabbing handle over scrim does not dismiss).
+    let (hx, hy) = rt.find("ov-split-handle").expect("handle");
+    rt.pointer_down(hx - 1.5, hy);
+    rt.frame(0.0);
+    rt.pointer_move(hx - 161.5, hy);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.40).abs() < 1e-3, "ratio={}", rt.state.ratio);
+    assert!((find(&rt, "ov-second").rect[2] - 480.0).abs() < 0.5);
+    assert_eq!(rt.state.dismisses, 0, "dragging handle must not trigger dismiss");
+
+    // Escape mid-drag cancels drag back to 0.60 WITHOUT dismissing the overlay drawer.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.60).abs() < 1e-3, "Escape cancels drag");
+    assert_eq!(rt.state.dismisses, 0, "Escape during drag must not dismiss drawer");
+
+    // Drag past left edge clamps to ratio 0.0 (full available 800 pt).
+    let (hx, hy) = rt.find("ov-split-handle").expect("handle");
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    rt.pointer_move(hx - 700.0, hy);
+    rt.frame(0.0);
+    rt.pointer_up(hx - 700.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.0).abs() < 1e-3);
+
+    // Keyboard stepping + Home/End + Enter double-press reset.
+    assert!(rt.accessibility_action("ov-split-handle", Action::Focus, None));
+    rt.frame(0.0);
+    let step = |rt: &mut Runtime<OverlayApp>, key: Key, shift: bool| {
+        rt.key(KeyEvent { key, mods: Mods { shift, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+    };
+    step(&mut rt, Key::Right, false);
+    assert!((rt.state.ratio - 0.05).abs() < 1e-3);
+    step(&mut rt, Key::Right, true);
+    assert!((rt.state.ratio - 0.25).abs() < 1e-3);
+    step(&mut rt, Key::End, false);
+    assert!((rt.state.ratio - 0.60).abs() < 1e-3);
+    step(&mut rt, Key::Home, false);
+    assert!((rt.state.ratio - 0.0).abs() < 1e-3);
+    step(&mut rt, Key::Enter, false);
+    assert_eq!(rt.state.resets, 1);
+    assert!((rt.state.ratio - 0.50).abs() < 1e-6);
+}
+
+#[test]
+fn overlay_scrim_and_dismiss_callbacks_control_backdrop_interaction() {
+    // 1. Neither scrim nor dismiss: exposed `first` stays interactive; clicks inside `second` do not leak to `first`.
+    let mut rt = mount_overlay(OverlayApp { width: 801.0, ratio: 0.60, ..OverlayApp::default() });
+    assert!(rt.find("ov-split-scrim").is_none());
+    rt.pointer_move(100.0, 200.0);
+    rt.frame(0.0);
+    assert!(rt.state.first_moves > 0, "exposed first receives pointer moves without scrim");
+    rt.pointer_down(100.0, 200.0);
+    rt.pointer_up(100.0, 200.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.first_clicks, 1, "exposed first receives clicks without scrim");
+
+    rt.pointer_down(600.0, 200.0);
+    rt.pointer_up(600.0, 200.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.first_clicks, 1, "floating second blocks clicks from leaking to first");
+
+    // 2. Scrim without dismiss callback: intercepts clicks over exposed `first`.
+    rt.update(|st, _| st.scrim = true);
+    rt.frame(0.0);
+    assert!(rt.find("ov-split-scrim").is_some());
+    rt.pointer_down(100.0, 200.0);
+    rt.pointer_up(100.0, 200.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.first_clicks, 1, "scrim absorbs clicks over exposed first");
+    assert_eq!(rt.state.dismisses, 0);
+
+    // 3. Dismiss callback: primary/secondary press on scrim + Escape dismiss; clicks inside drawer do not.
+    rt.update(|st, _| st.dismissable = true);
+    rt.frame(0.0);
+    // Empty area inside drawer (primary & secondary) must not dismiss.
+    rt.pointer_down(650.0, 250.0);
+    rt.pointer_up(650.0, 250.0);
+    rt.frame(0.0);
+    rt.secondary_down(650.0, 250.0);
+    rt.secondary_up(650.0, 250.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dismisses, 0, "presses inside drawer must not dismiss");
+
+    // Interactive button inside drawer works normally.
+    let (bx, by) = rt.find("ov-second-btn").expect("drawer btn");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    assert_eq!(rt.state.second_clicks, 1);
+    assert_eq!(rt.state.dismisses, 0);
+
+    // Primary press on scrim dismisses.
+    rt.pointer_down(100.0, 200.0);
+    rt.pointer_up(100.0, 200.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dismisses, 1);
+
+    // Secondary press on scrim dismisses.
+    rt.secondary_down(100.0, 200.0);
+    rt.secondary_up(100.0, 200.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dismisses, 2);
+
+    // Escape (when not dragging) dismisses.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.dismisses, 3);
+}
+
+#[test]
+fn overlay_drawer_supports_rtl_vertical_keyless_and_nested_drag_cursor() {
+    // RTL horizontal: drawer anchors to the left (trailing) edge.
+    let mut rt = mount_overlay(OverlayApp { width: 801.0, ratio: 0.60, rtl: true, ..OverlayApp::default() });
+    let s = find(&rt, "ov-second").rect;
+    assert!((s[0] - 0.0).abs() < 0.5, "RTL overlay second anchors at x=0, got {}", s[0]);
+    assert!((s[2] - 320.0).abs() < 0.5);
+    let (hx, hy) = rt.find("ov-split-handle").expect("rtl handle");
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    rt.pointer_move(hx + 80.0, hy);
+    rt.frame(0.0);
+    rt.pointer_up(hx + 80.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.50).abs() < 1e-3, "RTL drag right widens trailing drawer: {}", rt.state.ratio);
+
+    // Vertical: collapses when height < breakpoint, anchoring `second` to the bottom edge.
+    let mut rt = mount_overlay(OverlayApp {
+        axis: SplitAxis::Vertical,
+        width: 500.0,
+        height: 601.0,
+        ratio: 0.70,
+        breakpoint: 700.0,
+        ..OverlayApp::default()
+    });
+    let f = find(&rt, "ov-first").rect;
+    let s = find(&rt, "ov-second").rect;
+    assert!((f[3] - 601.0).abs() < 0.5, "vertical overlay first full h={}", f[3]);
+    assert!((s[1] - 281.0).abs() < 0.5, "vertical overlay second y={}", s[1]);
+    assert!((s[3] - 320.0).abs() < 0.5, "vertical overlay second h={}", s[3]);
+
+    // Nested split drag inside overlay drawer holds ResizeNs cursor over scrim.
+    let mut rt = mount_overlay(OverlayApp {
+        width: 801.0,
+        ratio: 0.50,
+        scrim: true,
+        nested: true,
+        ..OverlayApp::default()
+    });
+    let (ix, iy) = rt.find("ov-inner-handle").expect("inner handle");
+    rt.pointer_down(ix, iy);
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 200.0);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNs, "scrim holds active inner drag cursor");
+    rt.pointer_up(100.0, 200.0);
+    rt.frame(0.0);
+
+    // Keyless SplitPane with overlay_below tracks default key and mounts `split-scrim`.
+    fn keyless_ov(_: &usize, _: &mut Cx<usize>) -> El {
+        let k = Kit::neutral(true);
+        SplitPane::horizontal(0.70, el().key("k-first"), el().key("k-second"))
+            .min_sizes(400.0, 200.0)
+            .overlay_below(600.0)
+            .on_overlay_dismiss(|d: &mut usize| *d += 1)
+            .build(&k)
+    }
+    let mut rt = Runtime::new(0_usize, keyless_ov, (501.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!((find(&rt, "k-first").rect[2] - 501.0).abs() < 0.5);
+    assert!((find(&rt, "k-second").rect[2] - 200.0).abs() < 0.5);
+    assert!(rt.find("split-scrim").is_some());
+    rt.pointer_down(50.0, 100.0);
+    rt.pointer_up(50.0, 100.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state, 1);
+}

@@ -12,7 +12,7 @@ use super::macos::{
     LAUNCH_AGENTS_REL_DIR, MacosServiceTarget, SM_ERROR_OPERATION_NOT_PERMITTED, SM_STATUS_ENABLED,
     SM_STATUS_NOT_FOUND, SM_STATUS_NOT_REGISTERED, SM_STATUS_REQUIRES_APPROVAL, SmBackend, SmError,
     agent_plist_path, app_bundle_path, classify_register_error, classify_unregister_error,
-    dispatch_disable, dispatch_enable, dispatch_status, map_sm_status,
+    dispatch_disable, dispatch_enable, dispatch_open_settings, dispatch_status, map_sm_status,
 };
 use super::windows::{
     HRESULT_ACCESS_DENIED, HRESULT_FILE_NOT_FOUND, HRESULT_PATH_NOT_FOUND,
@@ -21,8 +21,8 @@ use super::windows::{
 };
 use super::{
     LoginItemError, LoginItemOptions, LoginItemStatus, clear_memory_for_test, disable_with,
-    enable_with, login_item_status, resolve_app_id, resolve_display_name, set_enabled_with,
-    set_login_item, status_with, validate_macos_agent_plist,
+    enable_with, login_item_status, open_settings, resolve_app_id, resolve_display_name,
+    set_enabled_with, set_login_item, status_with, validate_macos_agent_plist,
 };
 
 #[test]
@@ -484,12 +484,14 @@ struct FakeSmServiceState {
 struct FakeSmBackend {
     supports_main: bool,
     supports_agent: bool,
+    supports_open_settings: bool,
     bundle_path: Option<PathBuf>,
     use_real_fs: bool,
     existing_plists: Vec<PathBuf>,
     nil_targets: Vec<RecordedTarget>,
     services: RefCell<BTreeMap<RecordedTarget, FakeSmServiceState>>,
     opened: RefCell<Vec<RecordedTarget>>,
+    open_settings_calls: RefCell<usize>,
 }
 
 impl FakeSmBackend {
@@ -497,13 +499,19 @@ impl FakeSmBackend {
         Self {
             supports_main: true,
             supports_agent: true,
+            supports_open_settings: true,
             bundle_path,
             use_real_fs: false,
             existing_plists: Vec::new(),
             nil_targets: Vec::new(),
             services: RefCell::new(BTreeMap::new()),
             opened: RefCell::new(Vec::new()),
+            open_settings_calls: RefCell::new(0),
         }
+    }
+
+    fn open_settings_calls(&self) -> usize {
+        *self.open_settings_calls.borrow()
     }
 
     fn set_service(&self, target: RecordedTarget, state: FakeSmServiceState) {
@@ -523,6 +531,10 @@ impl SmBackend for FakeSmBackend {
             MacosServiceTarget::MainApp => self.supports_main,
             MacosServiceTarget::AgentPlist(_) => self.supports_agent,
         }
+    }
+
+    fn supports_open_settings(&self) -> bool {
+        self.supports_open_settings
     }
 
     fn main_bundle_path(&self) -> Option<PathBuf> {
@@ -578,6 +590,10 @@ impl SmBackend for FakeSmBackend {
                 Err(err)
             }
         }
+    }
+
+    fn open_settings(&self) {
+        *self.open_settings_calls.borrow_mut() += 1;
     }
 }
 
@@ -765,4 +781,39 @@ fn macos_dispatch_handles_pre_macos13_unbundled_and_nil_service() {
             RecordedTarget::AgentPlist("com.example.job.plist".into()),
         ]
     );
+}
+
+#[test]
+fn open_settings_is_noop_in_headless_mode() {
+    assert_eq!(open_settings(), Ok(()));
+    assert_eq!(open_settings(), Ok(()));
+}
+
+#[test]
+fn macos_dispatch_open_settings_invokes_backend_and_gates_pre_macos13() {
+    let bundled = FakeSmBackend::new(Some(PathBuf::from("/Applications/Rune.app")));
+    assert_eq!(dispatch_open_settings(&bundled), Ok(()));
+    assert_eq!(bundled.open_settings_calls(), 1);
+    assert!(bundled.take_opened().is_empty());
+
+    // Opening System Settings is a class-level action and does not require a .app bundle.
+    let unbundled = FakeSmBackend::new(None);
+    assert_eq!(dispatch_open_settings(&unbundled), Ok(()));
+    assert_eq!(unbundled.open_settings_calls(), 1);
+    assert!(unbundled.take_opened().is_empty());
+
+    // Older macOS (< 13) where +[SMAppService openSystemSettingsLoginItems] is unavailable.
+    let mut old_macos = FakeSmBackend::new(Some(PathBuf::from("/Applications/Rune.app")));
+    old_macos.supports_open_settings = false;
+    assert!(matches!(
+        dispatch_open_settings(&old_macos),
+        Err(LoginItemError::Unsupported(msg)) if msg.contains("macOS 13")
+    ));
+    assert_eq!(old_macos.open_settings_calls(), 0);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn non_macos_live_open_settings_returns_unsupported() {
+    assert!(matches!(super::system::open_settings(), Err(LoginItemError::Unsupported(_))));
 }

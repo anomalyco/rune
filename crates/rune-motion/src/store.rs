@@ -156,6 +156,8 @@ pub struct AnimationStore {
     reduced_motion: bool,
 
     l_target: Vec<f32>,
+    /// Reversing-adjusted start value per lane for `Blend::Proportional` tween scaling.
+    l_origin: Vec<f32>,
     l_value: Vec<f32>,
     l_vel: Vec<f32>,
     l_layer: Vec<Layer>,
@@ -217,6 +219,7 @@ impl AnimationStore {
             pixel_scale: 2.0,
             reduced_motion: false,
             l_target: Vec::new(),
+            l_origin: Vec::new(),
             l_value: Vec::new(),
             l_vel: Vec::new(),
             l_layer: Vec::new(),
@@ -258,6 +261,7 @@ impl AnimationStore {
         let mut s = Self::new();
         let lanes = tracks * lanes_per_track;
         s.l_target.reserve(lanes);
+        s.l_origin.reserve(lanes);
         s.l_value.reserve(lanes);
         s.l_vel.reserve(lanes);
         s.l_layer.reserve(lanes);
@@ -474,6 +478,7 @@ impl AnimationStore {
             let l0 = self.l_target.len();
             let end = l0 + n;
             self.l_target.resize(end, 0.0);
+            self.l_origin.resize(end, 0.0);
             self.l_value.resize(end, 0.0);
             self.l_vel.resize(end, 0.0);
             self.l_layer.resize(end, Layer::REST);
@@ -485,6 +490,7 @@ impl AnimationStore {
         for (i, &x) in init.iter().enumerate() {
             let l = l0 as usize + i;
             self.l_target[l] = x;
+            self.l_origin[l] = x;
             self.l_value[l] = x;
             self.l_vel[l] = 0.0;
             self.l_layer[l] = Layer::REST;
@@ -556,6 +562,7 @@ impl AnimationStore {
             self.free_extra(l);
             self.l_layer[l] = Layer::REST;
             self.l_target[l] = x;
+            self.l_origin[l] = x;
             self.l_value[l] = x;
             self.l_vel[l] = 0.0;
             self.l_curve[l] = Curve::Instant;
@@ -586,6 +593,7 @@ impl AnimationStore {
         let blend = anim.resolved_blend();
         let l0 = self.t_lane0[t] as usize;
         let mut changed = false;
+        let mut max_end = now;
         for (i, &target) in targets.iter().enumerate() {
             let l = l0 + i;
             let vel = match (lane_vel, anim.velocity) {
@@ -595,7 +603,8 @@ impl AnimationStore {
                 (None, Velocity::Uniform(u)) => Some(u),
             };
             let decay = matches!(anim.curve, Curve::Decay(_));
-            if vel.is_none() && !decay && self.final_target(l) == target {
+            let impulse = lane_vel.is_some() || matches!(anim.velocity, Velocity::Uniform(_));
+            if !impulse && !decay && self.final_target(l) == target {
                 continue; // unchanged target: keep the running trajectory and any pending due time
             }
             changed = true;
@@ -609,11 +618,13 @@ impl AnimationStore {
                     blend,
                     next: NONE,
                 });
+                max_end = max_end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
             } else {
                 let before = (self.retarget_audit.is_some() && class == PropClass::Spatial
                     && matches!(anim.curve, Curve::Spring(_)) && vel.is_none()
                     && self.l_layer[l].end > now).then(|| self.sample_lane(l, now).1);
-                self.start_lane(l, now, target, anim.curve, blend, vel, eps);
+                let dur = self.start_lane(l, now, target, anim.curve, blend, vel, eps);
+                max_end = max_end.max(now + dur as f64);
                 if let Some(before) = before {
                     let error = (self.sample_lane(l, now).1 - before).abs();
                     if let Some(audit) = self.retarget_audit.as_mut() {
@@ -624,8 +635,7 @@ impl AnimationStore {
             }
         }
         if changed {
-            let end = now + anim.delay as f64 + anim.curve.logical_duration() as f64;
-            self.commit_scheduled(t, end, anim.token);
+            self.commit_scheduled(t, max_end, anim.token);
         } else if anim.token != 0 {
             if self.t_slot[t] == NONE {
                 let m = self.t_meta[t];
@@ -673,10 +683,11 @@ impl AnimationStore {
                     blend,
                     next: NONE,
                 });
+                end = end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
             } else {
-                self.start_lane(l, now, target, anim.curve, blend, Some(vel), eps);
+                let dur = self.start_lane(l, now, target, anim.curve, blend, Some(vel), eps);
+                end = end.max(now + dur as f64);
             }
-            end = end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
         }
         let token = if anims[1].token != 0 { anims[1].token } else { anims[0].token };
         self.commit_scheduled(t, end, token);

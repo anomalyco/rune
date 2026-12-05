@@ -2,14 +2,15 @@
 
 use super::{AnimationStore, Extra, MotionEvent, NONE, Pending};
 use crate::curve::{Blend, Curve};
-use crate::layer::{Eps, Kind, Layer};
+use crate::layer::{Eps, Kind, Layer, proportional_tween};
 use crate::props::NodeId;
 
 /// Most additive layers a lane keeps before it collapses them into one merged segment.
 const MAX_ADDITIVE: usize = 8;
 
 impl AnimationStore {
-    /// Starts a new segment on lane `l` at time `at` from its exact state there.
+    /// Starts a new segment on lane `l` at time `at` from its exact state there, returning its
+    /// effective logical duration in seconds (shortened on proportional tween reversals).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_lane(
         &mut self,
@@ -20,7 +21,7 @@ impl AnimationStore {
         blend: Blend,
         vel: Option<f32>,
         eps: Eps,
-    ) {
+    ) -> f32 {
         let (x, v) = self.sample_lane(l, at);
         self.l_curve[l] = curve;
         match curve {
@@ -28,25 +29,61 @@ impl AnimationStore {
                 self.free_extra(l);
                 self.l_layer[l] = Layer::REST;
                 self.l_target[l] = target;
+                self.l_origin[l] = target;
+                0.0
             }
             Curve::Decay(d) => {
                 let v = vel.unwrap_or(v);
                 self.free_extra(l);
+                self.l_origin[l] = x;
                 self.l_target[l] = x + v / d.k();
                 self.l_layer[l] = Layer::decay(d.k(), at, v, eps);
+                1.0 / d.k()
+            }
+            Curve::Tween { duration, easing } if blend == Blend::Proportional => {
+                let in_flight = self.lane_in_flight(l, at);
+                let old_target = self.l_target[l];
+                let (scaled, next_origin) =
+                    proportional_tween(duration, in_flight, self.l_origin[l], old_target, x, target);
+                self.free_extra(l);
+                self.l_target[l] = target;
+                self.l_origin[l] = next_origin;
+                let layer = Layer::tween(scaled, easing, at, x - target, vel.unwrap_or(v));
+                let effective = if layer.kind == Kind::Rest { 0.0 } else { scaled };
+                self.l_layer[l] = layer;
+                effective
             }
             _ if blend == Blend::Additive => {
                 let old = self.l_target[l];
+                self.l_origin[l] = old;
                 self.l_target[l] = target;
                 let layer = Layer::start(&curve, at, old - target, vel.map_or(0.0, |u| u - v), eps);
                 self.push_layer(l, layer, at, eps);
+                curve.logical_duration()
             }
             _ => {
                 self.free_extra(l);
+                self.l_origin[l] = x;
                 self.l_target[l] = target;
                 self.l_layer[l] = Layer::start(&curve, at, x - target, vel.unwrap_or(v), eps);
+                curve.logical_duration()
             }
         }
+    }
+
+    #[inline]
+    fn lane_in_flight(&self, l: usize, at: f64) -> bool {
+        if self.l_layer[l].kind != Kind::Rest && self.l_layer[l].end > at {
+            return true;
+        }
+        let mut m = self.l_more[l];
+        while m != NONE {
+            if self.extra[m as usize].layer.end > at {
+                return true;
+            }
+            m = self.extra[m as usize].next;
+        }
+        false
     }
 
     fn push_layer(&mut self, l: usize, layer: Layer, at: f64, eps: Eps) {
@@ -182,6 +219,7 @@ impl AnimationStore {
         for l in l0..l0 + n {
             self.free_extra(l);
             self.l_layer[l] = Layer::REST;
+            self.l_origin[l] = self.l_target[l];
             self.l_value[l] = self.l_target[l];
             self.l_vel[l] = 0.0;
         }

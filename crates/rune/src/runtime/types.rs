@@ -95,6 +95,8 @@ pub(crate) struct NodeCold {
     pub(super) help_open: bool,
     /// `El::data`.
     pub(super) data: Vec<crate::el::data::ElData>,
+    /// `El::trailing_space_on_double_click`.
+    pub(in crate::runtime) trailing_space_on_double_click: Option<bool>,
     #[cfg(debug_assertions)]
     pub(super) scroll_source: Option<&'static std::panic::Location<'static>>,
 }
@@ -140,6 +142,7 @@ impl crate::cold::Empty for NodeCold {
         help_anchor: None,
         help_open: false,
         data: Vec::new(),
+        trailing_space_on_double_click: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
     };

@@ -9,7 +9,8 @@ use super::bind::KeyFn;
 use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
 use super::gutter::{
-    GutterPlan, build_gutter, cached_wrap_width, gutter_width_for_lines, update_wrap_width,
+    GutterOptions, GutterPlan, active_line_bg, build_gutter, cached_wrap_width,
+    resolve_gutter_width, update_wrap_width,
 };
 use super::highlight::resolve_spans;
 use super::{CodeEditor, EditorScrollBar, PAD_X, PAD_Y};
@@ -59,6 +60,7 @@ impl CodeEditor {
             self.site.column(),
             self.label.as_deref(),
             self.language.as_deref(),
+            self.width.map(f32::to_bits),
         ));
         let runtime_id = rune::current_runtime_id();
         let show_active_line = self.highlight_active_line && !disabled;
@@ -72,7 +74,13 @@ impl CodeEditor {
             let wrap_width = if self.wrap {
                 cached_wrap_width(runtime_id, site_key).or_else(|| {
                     let estimated_gutter = if self.line_numbers {
-                        gutter_width_for_lines(line_count, style)
+                        resolve_gutter_width(
+                            self.first_line,
+                            line_count,
+                            style,
+                            self.gutter_digits,
+                            self.gutter_width,
+                        )
                     } else {
                         0.0
                     };
@@ -81,13 +89,20 @@ impl CodeEditor {
             } else {
                 None
             };
-            GutterPlan::build(
+            GutterPlan::build_with(
                 &display_text,
                 line_count,
                 style,
-                active_line,
-                wrap_width,
-                self.line_numbers,
+                GutterOptions {
+                    first_line: self.first_line,
+                    min_digits: self.gutter_digits,
+                    explicit_width: self.gutter_width,
+                    active_line: Some(active_line),
+                    wrap_width,
+                    wrap_anywhere: self.wrap_anywhere,
+                    line_starts: None,
+                    format_numbers: self.line_numbers,
+                },
             )
         } else {
             GutterPlan::default()
@@ -121,6 +136,7 @@ impl CodeEditor {
             .line_home_end(self.line_home_end)
             .reveal_caret_on_focus(self.reveal_caret_on_focus)
             .spellcheck(self.spellcheck)
+            .trailing_space_on_double_click(self.trailing_space_on_double_click)
             .invalid(self.invalid)
             .read_only(self.read_only);
         field = name_field(
@@ -133,6 +149,9 @@ impl CodeEditor {
         if !self.wrap {
             field = field.nowrap();
         } else {
+            if self.wrap_anywhere {
+                field = field.wrap_anywhere();
+            }
             field = field.on_layout_any(move |rect, tx| {
                 if !update_wrap_width(runtime_id, site_key, rect[2]) {
                     tx.live_only();
@@ -253,13 +272,7 @@ impl CodeEditor {
         }
 
         // Active-line highlight colour (subtle layer tint that works in light & dark themes).
-        let active_bg = (self.highlight_active_line && !disabled).then(|| {
-            c.hover.alpha(if k.dark {
-                (c.hover.a * 1.1).clamp(0.05, 0.14)
-            } else {
-                (c.hover.a * 1.1).clamp(0.04, 0.10)
-            })
-        });
+        let active_bg = (self.highlight_active_line && !disabled).then(|| active_line_bg(k));
 
         let mut code_pane = col()
             .key("code-pane")
@@ -308,36 +321,15 @@ impl CodeEditor {
         }
         body = body.child(code_slot);
 
-        let content = if let Some(h) = self.height {
-            let vp_h = h.max(line_px + 2.0 * PAD_Y);
-            let vp = col()
-                .key("scroll")
-                .w_full()
-                .h(vp_h)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(body);
-            match bar_style {
-                Some(s) => ScrollBar::scroll_bar_styled(vp, s),
-                None => vp,
-            }
-        } else if let Some(h) = self.max_height {
-            let max_h = h.max(line_px + 2.0 * PAD_Y);
-            let min_h = (min_inner + 2.0 * PAD_Y).min(max_h);
-            let vp = col()
-                .key("scroll")
-                .w_full()
-                .shrink()
-                .min_h(min_h)
-                .max_h(max_h)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(body);
-            match bar_style {
-                Some(s) => ScrollBar::scroll_bar_styled(vp, s),
-                None => vp,
-            }
-        } else {
-            body.min_h(min_inner + 2.0 * PAD_Y)
-        };
+        let content = wrap_scroll_content(
+            body,
+            self.height,
+            self.max_height,
+            min_inner,
+            line_px,
+            PAD_Y,
+            bar_style,
+        );
 
         let mut root = col().role("textbox").child(content);
         if !self.plain {
@@ -348,5 +340,48 @@ impl CodeEditor {
             None => root.w_full(),
         };
         field_shell(k, root, self.plain, self.state, self.invalid, edit.focused)
+    }
+}
+
+/// Wraps `body` in a vertical scroll viewport (with optional scroll bar) when `height` or
+/// `max_height` is specified; otherwise sets its minimum height directly.
+pub(super) fn wrap_scroll_content(
+    body: El,
+    height: Option<f32>,
+    max_height: Option<f32>,
+    min_inner: f32,
+    line_px: f32,
+    pad_y: f32,
+    bar_style: Option<ScrollBarStyle>,
+) -> El {
+    if let Some(h) = height {
+        let vp_h = h.max(line_px + 2.0 * pad_y);
+        let vp = col()
+            .key("scroll")
+            .w_full()
+            .h(vp_h)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(body);
+        match bar_style {
+            Some(s) => ScrollBar::scroll_bar_styled(vp, s),
+            None => vp,
+        }
+    } else if let Some(h) = max_height {
+        let max_h = h.max(line_px + 2.0 * pad_y);
+        let min_h = (min_inner + 2.0 * pad_y).min(max_h);
+        let vp = col()
+            .key("scroll")
+            .w_full()
+            .shrink()
+            .min_h(min_h)
+            .max_h(max_h)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(body);
+        match bar_style {
+            Some(s) => ScrollBar::scroll_bar_styled(vp, s),
+            None => vp,
+        }
+    } else {
+        body.min_h(min_inner + 2.0 * pad_y)
     }
 }

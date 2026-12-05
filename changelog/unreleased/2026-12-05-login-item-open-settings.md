@@ -1,0 +1,1 @@
+- macOS `login_item`: added `rune::login_item::open_settings()` to open **System Settings → Login Items** via `SMAppService.openSystemSettingsLoginItems` on macOS 13+, returning `LoginItemError::Unsupported` on older macOS and non-macOS platforms and acting as a no-op (`Ok(())`) in headless / `RUNE_LOGIN_ITEM=memory` mode.

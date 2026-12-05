@@ -28,6 +28,10 @@ struct Dest {
     steps: Vec<FileStep>,
     /// A drag this view takes is over it.
     over: bool,
+    /// Active drag carries plain text only (acceptance follows `set_feedback`).
+    over_text: bool,
+    /// Latest runtime `DropFeedback` acceptance for an active plain-text drag.
+    text_accepted: Option<bool>,
 }
 
 thread_local! {
@@ -56,7 +60,7 @@ fn register(key: usize) -> DropTarget {
         next
     });
     DESTS.with(|d| {
-        d.borrow_mut().insert(key, Dest { token, steps: Vec::new(), over: false });
+        d.borrow_mut().insert(key, Dest { token, steps: Vec::new(), over: false, over_text: false, text_accepted: None });
     });
     DropTarget { key, token }
 }
@@ -71,6 +75,8 @@ fn unregister(key: usize, token: u64) {
 }
 
 const FILE_URL: &str = "public.file-url";
+const UTF8_TEXT: &str = "public.utf8-plain-text";
+const PLAIN_TEXT: &str = "public.plain-text";
 const PROMISED_TYPE: &str = "com.apple.pasteboard.promised-file-content-type";
 /// Image data a drop writes to a file, by pasteboard type, with the file's extension. TIFF, what
 /// most Mac apps drag, is written as PNG.
@@ -157,12 +163,43 @@ fn take_key(key: usize) -> Vec<FileStep> {
     DESTS.with(|d| d.borrow_mut().get_mut(&key).map(|d| std::mem::take(&mut d.steps)).unwrap_or_default())
 }
 
+/// Syncs the runtime's hovered `DropFeedback` for an active plain-text drag on `window`.
+pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::el::DropFeedback>) {
+    let Some(fb) = feedback else { return };
+    let Some(view) = crate::platform::macos::content_view(window) else { return };
+    let key = Retained::as_ptr(&view) as usize;
+    let accepted = !fb.accepted_operations().is_empty();
+    DESTS.with(|d| {
+        if let Some(dest) = d.borrow_mut().get_mut(&key) && dest.over_text {
+            dest.text_accepted = Some(accepted);
+        }
+    });
+}
+
 fn push_into(dest: &mut Dest, step: FileStep) {
     // A move replaces the move before it: the host wants only the latest position.
     if matches!(step, FileStep::Move(_)) && matches!(dest.steps.last(), Some(FileStep::Move(_))) { dest.steps.pop(); }
     match step {
-        FileStep::Enter(..) | FileStep::EnterWith { .. } | FileStep::Move(_) | FileStep::MoveWith { .. } => dest.over = true,
-        FileStep::Drop(..) | FileStep::DropWith { .. } | FileStep::Leave => dest.over = false,
+        FileStep::Enter(..) | FileStep::EnterWith { .. } | FileStep::EnterFilesAndTextWith { .. } => {
+            dest.over = true;
+            dest.over_text = false;
+            dest.text_accepted = None;
+        }
+        FileStep::EnterTextWith { .. } => {
+            dest.over = true;
+            dest.over_text = true;
+            dest.text_accepted = None;
+        }
+        FileStep::Move(_) | FileStep::MoveWith { .. } => dest.over = true,
+        FileStep::Drop(..)
+        | FileStep::DropWith { .. }
+        | FileStep::DropTextWith { .. }
+        | FileStep::DropFilesAndTextWith { .. }
+        | FileStep::Leave => {
+            dest.over = false;
+            dest.over_text = false;
+            dest.text_accepted = None;
+        }
     }
     dest.steps.push(step);
 }
@@ -187,18 +224,51 @@ fn token(key: usize) -> Option<u64> {
     DESTS.with(|d| d.borrow().get(&key).map(|d| d.token))
 }
 
-fn over(key: usize) -> bool { DESTS.with(|d| d.borrow().get(&key).is_some_and(|d| d.over)) }
+fn drag_state(key: usize) -> (bool, bool, Option<bool>) {
+    DESTS.with(|d| d.borrow().get(&key).map_or((false, false, None), |d| (d.over, d.over_text, d.text_accepted)))
+}
+
+fn over(key: usize) -> bool { drag_state(key).0 }
 
 fn clear_over(key: usize) {
     DESTS.with(|d| {
         if let Some(dest) = d.borrow_mut().get_mut(&key) {
             dest.over = false;
+            dest.over_text = false;
+            dest.text_accepted = None;
         }
     });
 }
 
+fn has_text_item(pb: &NSPasteboard) -> bool {
+    let Some(list) = pb.pasteboardItems() else { return false };
+    list.to_vec().into_iter().any(|item| {
+        item.types().iter().any(|t| {
+            let s = t.to_string();
+            s == UTF8_TEXT || s == PLAIN_TEXT
+        })
+    })
+}
+
+fn text_from_pasteboard(pb: &NSPasteboard) -> Option<String> {
+    let list = pb.pasteboardItems()?;
+    let utf8 = NSString::from_str(UTF8_TEXT);
+    let plain = NSString::from_str(PLAIN_TEXT);
+    let mut out = String::new();
+    for item in list.to_vec() {
+        if let Some(s) = item.stringForType(&utf8).or_else(|| item.stringForType(&plain)) {
+            let s = s.to_string();
+            if !s.is_empty() {
+                if !out.is_empty() { out.push('\n'); }
+                out.push_str(&s);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn registered_types() -> Vec<Retained<NSString>> {
-    let mut types: Vec<Retained<NSString>> = [FILE_URL, "NSFilenamesPboardType"].into_iter()
+    let mut types: Vec<Retained<NSString>> = [FILE_URL, "NSFilenamesPboardType", UTF8_TEXT, PLAIN_TEXT].into_iter()
         .chain(IMAGES.iter().map(|(t, _)| *t)).map(NSString::from_str).collect();
     types.extend(promise_types());
     types
@@ -546,18 +616,31 @@ unsafe fn update(this: &AnyObject, info: &AnyObject) -> usize {
             let mask: usize = msg_send![info, draggingSourceOperationMask];
             let op = operation(mask);
             let at = location(view(this), info);
+            let (is_over, is_text, text_accepted) = drag_state(key);
             if op == 0 {
-                if over(key) { push(key, FileStep::Leave); }
+                if is_over { push(key, FileStep::Leave); }
                 return 0;
             }
-            if over(key) {
+            if is_over {
                 push(key, FileStep::Move(at));
+                return if is_text && text_accepted == Some(false) { 0 } else { op };
+            }
+            let pb = pasteboard(info);
+            let paths: Vec<PathBuf> = items(&pb).iter().map(|(_, item)| item.hover_path()).collect();
+            if !paths.is_empty() {
+                push(key, FileStep::Enter(paths, Some(at)));
                 return op;
             }
-            let paths: Vec<PathBuf> = items(&pasteboard(info)).iter().map(|(_, item)| item.hover_path()).collect();
-            if paths.is_empty() { return 0; }
-            push(key, FileStep::Enter(paths, Some(at)));
-            op
+            if has_text_item(&pb) {
+                push(key, FileStep::EnterTextWith {
+                    at,
+                    mods: crate::Mods::default(),
+                    allowed: crate::DragOperations::COPY,
+                    operation: None,
+                });
+                return op;
+            }
+            0
         }
     })
 }
@@ -616,7 +699,10 @@ unsafe extern "C" fn exited(this: &AnyObject, _: Sel, _info: *mut AnyObject) {
 }
 
 unsafe extern "C" fn prepare(this: &AnyObject, _: Sel, _info: &AnyObject) -> Bool {
-    contained(Bool::NO, || Bool::new(over(key(this))))
+    contained(Bool::NO, || {
+        let (is_over, is_text, text_accepted) = drag_state(key(this));
+        Bool::new(is_over && !(is_text && text_accepted == Some(false)))
+    })
 }
 
 /// The drop: files at once, image data copied synchronously from the live pasteboard and written
@@ -676,6 +762,16 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
             }
             let paths = plain_file_paths(&entries);
             if paths.is_empty() {
+                if drag_state(key).2 != Some(false) && let Some(text) = text_from_pasteboard(&pb) {
+                    push(key, FileStep::DropTextWith {
+                        text,
+                        at,
+                        mods: crate::Mods::default(),
+                        allowed: crate::DragOperations::COPY,
+                        operation: Some(crate::DragOperation::Copy),
+                    });
+                    return Bool::YES;
+                }
                 push(key, FileStep::Leave);
                 return Bool::NO;
             }

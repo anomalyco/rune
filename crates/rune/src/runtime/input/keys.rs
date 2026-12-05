@@ -246,17 +246,25 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn run_input_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
         if self.focused_input_disabled() { return false; }
-        let Some((f, access)) = self.focused_input().and_then(|input| Some((input.key.clone()?, input.access.clone()))) else {
+        let Some((f, access, input_budget)) = self.focused_input().and_then(|input| Some((input.key.clone()?, input.access.clone(), input.input_budget))) else {
             return false;
         };
         let before = (!self.edit.caret_follow && self.edit.caret_follow_check.is_none()).then(|| {
             let path = self.kbd.focus.owned()?;
-            Some(match access {
+            Some(match &access {
                 Some(access) => selection::caret::CaretFollowCheck::new(path, access(app.states())),
                 None => selection::caret::CaretFollowCheck::new(path, &self.focused_input()?.edit),
             })
         }).flatten();
-        if !Tx::took(f(app.states(), ev, one), one) {
+        let took = if let Some((access, budget)) = access.as_ref().zip(input_budget) {
+            let overrides = selection::click::ViewEditOverrides { input_budget: Some(budget), ..Default::default() };
+            let saved = selection::click::SavedEditOverrides::apply(access(app.states()), overrides);
+            let guard = selection::click::StateOverrideGuard::new(app, access, saved);
+            Tx::took(f(guard.app.states(), ev, one), one)
+        } else {
+            Tx::took(f(app.states(), ev, one), one)
+        };
+        if !took {
             return false;
         }
         if self.focused_input_local_only() { one.local_only = true; }
@@ -390,7 +398,7 @@ impl RuntimeCore {
     ) -> bool {
         if self.focused_input_disabled() { return false; }
         let Some(path) = self.kbd.focus.owned() else { return false };
-        let Some((access, submit, change, selection_change, animate_layout, single_line, max_len, secure, revealed_override, line_home_end_override, overrides)) =
+        let Some((access, submit, change, selection_change, animate_layout, single_line, secure, revealed_override, line_home_end_override, overrides)) =
             self.focused_input().map(|i| (
                 i.access.clone(),
                 i.submit.clone(),
@@ -398,7 +406,6 @@ impl RuntimeCore {
                 i.selection_change.clone(),
                 i.animate_layout,
                 i.single_line,
-                i.max_len,
                 i.edit.is_secure(),
                 i.revealed_override,
                 i.line_home_end_override,
@@ -413,7 +420,6 @@ impl RuntimeCore {
         let saved_overrides = {
             let edit = access(app.states());
             edit.set_single_line(single_line);
-            edit.set_max_len(max_len);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
