@@ -5,7 +5,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
-use super::{ExitFlags, ExitStep, cleanup_hosts, exiting_hosts, finish_orderly_exiting, is_error_exit, quit_hosts, run_display_close};
+use super::{ExitFlags, ExitStep, cleanup_hosts, exiting_hosts, finish_orderly_exiting, focus_requested_host, is_error_exit, quit_hosts, run_display_close};
 use crate::clipboard::MemoryClipboard;
 use crate::quit::{Effect, Event, State as QuitState, step as quit_step};
 use crate::runtime::{Env, Runtime};
@@ -671,4 +671,74 @@ fn cleanup_and_exiting_run_on_window_released_before_display_close_and_drop() {
             "b:drop",
         ],
     );
+}
+
+#[test]
+fn focus_requested_host_routes_by_key_honors_latest_order_and_closing_sender() {
+    use std::num::NonZeroU64;
+
+    struct FakeHost {
+        key: Option<&'static str>,
+        finished: bool,
+        shown: bool,
+        pending: Option<(NonZeroU64, String)>,
+        focus_calls: usize,
+    }
+
+    let order = |n| NonZeroU64::new(n).expect("nonzero");
+    let run = |hosts: &mut [Option<Box<FakeHost>>]| {
+        focus_requested_host(
+            hosts,
+            |h| h.pending.take(),
+            |h| h.finished,
+            |h| h.key,
+            |h| {
+                if !h.shown {
+                    return false;
+                }
+                h.focus_calls += 1;
+                true
+            },
+        )
+    };
+
+    // 1. Pop-out requests "main" -> slot 0 focused.
+    let mut hosts: Vec<Option<Box<FakeHost>>> = vec![
+        Some(Box::new(FakeHost { key: Some("main"), finished: false, shown: true, pending: None, focus_calls: 0 })),
+        Some(Box::new(FakeHost { key: None, finished: false, shown: true, pending: None, focus_calls: 0 })),
+        Some(Box::new(FakeHost { key: Some("popout"), finished: false, shown: true, pending: Some((order(1), "main".into())), focus_calls: 0 })),
+    ];
+    assert_eq!(run(&mut hosts), Some(0));
+    assert_eq!(hosts[0].as_deref().unwrap().focus_calls, 1);
+    assert!(hosts[2].as_deref().unwrap().pending.is_none());
+
+    // 2. Lower slot has newer monotonic order than higher slot -> newer wins.
+    hosts[0].as_deref_mut().unwrap().pending = Some((order(5), "popout".into()));
+    hosts[2].as_deref_mut().unwrap().pending = Some((order(3), "main".into()));
+    assert_eq!(run(&mut hosts), Some(2));
+    assert_eq!(hosts[0].as_deref().unwrap().focus_calls, 1);
+    assert_eq!(hosts[2].as_deref().unwrap().focus_calls, 1);
+    assert!(hosts[0].as_deref().unwrap().pending.is_none());
+    assert!(hosts[2].as_deref().unwrap().pending.is_none());
+
+    // 3. Focusing self succeeds.
+    hosts[2].as_deref_mut().unwrap().pending = Some((order(6), "popout".into()));
+    assert_eq!(run(&mut hosts), Some(2));
+    assert_eq!(hosts[2].as_deref().unwrap().focus_calls, 2);
+
+    // 4. Finished sender (`tx.focus_window("main"); tx.close_window()`) still focuses live target.
+    hosts[2].as_deref_mut().unwrap().finished = true;
+    hosts[2].as_deref_mut().unwrap().pending = Some((order(7), "main".into()));
+    assert_eq!(run(&mut hosts), Some(0));
+    assert_eq!(hosts[0].as_deref().unwrap().focus_calls, 2);
+
+    // 5. Finished target, unknown key, empty key, and hidden target are all safe no-ops.
+    for key in ["popout", "missing", ""] {
+        hosts[0].as_deref_mut().unwrap().pending = Some((order(8), key.into()));
+        assert_eq!(run(&mut hosts), None);
+    }
+    hosts[0].as_deref_mut().unwrap().shown = false;
+    hosts[0].as_deref_mut().unwrap().pending = Some((order(9), "main".into()));
+    assert_eq!(run(&mut hosts), None);
+    assert_eq!(hosts[0].as_deref().unwrap().focus_calls, 2);
 }

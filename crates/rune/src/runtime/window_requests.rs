@@ -216,6 +216,9 @@ pub(crate) struct HostState {
     /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
     /// promote state and launch them.
     pub(crate) pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
+    /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
+    /// call order so requests across windows resolve last-call-wins.
+    pub(crate) pending_focus_window: Option<(std::num::NonZeroU64, String)>,
 }
 
 impl HostState {
@@ -325,6 +328,15 @@ impl HostState {
             keyboard_inset: 0.0,
             visual_viewport_y: None,
             pending_shared_windows: Vec::new(),
+            pending_focus_window: None,
+        }
+    }
+
+    /// Records a `Tx::focus_window` request when its monotonic `order` is at least as recent as
+    /// any currently latched request.
+    pub(crate) fn queue_focus_window(&mut self, order: std::num::NonZeroU64, key: String) {
+        if self.pending_focus_window.as_ref().is_none_or(|(prev, _)| order >= *prev) {
+            self.pending_focus_window = Some((order, key));
         }
     }
 

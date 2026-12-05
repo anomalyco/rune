@@ -46,9 +46,15 @@ impl<S: 'static> Runtime<S> {
     /// Queue a native focus transition. Repeated notifications do not repeat the callback.
     #[inline(always)]
     pub fn window_focus(&mut self, focused: bool) {
-        self.with_scoped_driver(|core, app| core.window_focus(app, focused));
+        if self.with_scoped_driver(|core, app| core.window_focus(app, focused)) {
+            self.sync_headless_primary_focus(focused);
+        }
         self.drain_headless_shared_windows();
     }
+
+    /// Whether the last focus notification delivered to this window reported it as focused.
+    #[inline(always)]
+    pub fn window_focused(&self) -> bool { self.core().host.window_focused == Some(true) }
 
     #[inline(always)]
     pub(crate) fn keys_lost(&mut self) { self.core_mut().keys_lost(); }

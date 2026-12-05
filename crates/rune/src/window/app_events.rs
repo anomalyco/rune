@@ -2,6 +2,37 @@
 
 use super::*;
 
+/// Drains pending `Tx::focus_window(key)` requests across all hosts (including hosts that finished
+/// this turn, so `tx.focus_window("main"); tx.close_window();` or a call inside `on_close` still
+/// activates the target), picks the latest request by monotonic order, and focuses the matching
+/// live non-finished host. Returns the focused slot when `focus_host` targeted a shown window.
+pub(super) fn focus_requested_host<H: ?Sized>(
+    hosts: &mut [Option<Box<H>>],
+    mut take_request: impl FnMut(&mut H) -> Option<(std::num::NonZeroU64, String)>,
+    mut is_finished: impl FnMut(&H) -> bool,
+    mut key_of: impl Fn(&H) -> Option<&str>,
+    mut focus_host: impl FnMut(&mut H) -> bool,
+) -> Option<usize> {
+    let mut latest: Option<(std::num::NonZeroU64, String)> = None;
+    for host in hosts.iter_mut().flatten() {
+        if let Some((order, key)) = take_request(&mut **host)
+            && latest.as_ref().is_none_or(|(prev, _)| order >= *prev)
+        {
+            latest = Some((order, key));
+        }
+    }
+    let (_, target_key) = latest?;
+    if target_key.is_empty() {
+        return None;
+    }
+    let (slot, host) = hosts
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, h)| h.as_deref_mut().map(|h| (i, h)))
+        .find(|(_, h)| !is_finished(h) && key_of(h) == Some(target_key.as_str()))?;
+    focus_host(host).then_some(slot)
+}
+
 /// Syncs whether any live non-finished host currently has `App::on_quit_request` registered.
 pub(super) fn sync_quit_request_hooks(hosts: &[Option<Box<dyn AnyHost>>]) {
     let any = hosts.iter().flatten().any(|h| !h.finished() && h.has_quit_request());

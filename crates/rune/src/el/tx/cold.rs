@@ -258,6 +258,8 @@ tx_cold_fields! {
             rewind: Option<Option<crate::rewind::Rewind>>,
             /// `Tx::focus` and `Tx::return_focus`: the key, whether its ring shows, and which asked.
             focus_to: Option<(String, bool, FocusAsk)>,
+            /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
+            focus_window: Option<(std::num::NonZeroU64, String)>,
         }
 
         custom {

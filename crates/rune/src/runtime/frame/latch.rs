@@ -128,6 +128,9 @@ impl RuntimeCore {
         if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
         let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
         if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
+        if let Some((order, key)) = tx.take_cold(|cold| &mut cold.focus_window) {
+            self.host.queue_focus_window(order, key);
+        }
         if tx.take_cold(|cold| &mut cold.clear_secret) {
             if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
             self.edit.clear_secret_request = true;

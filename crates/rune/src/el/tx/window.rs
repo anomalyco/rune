@@ -63,6 +63,20 @@ impl Tx {
         handle
     }
 
+    /// Requests activation of the currently open window keyed `key` at the end of the turn,
+    /// restoring a minimized target and respecting the platform's activation rules.
+    ///
+    /// Matches the primary window key (for example `"main"`) and any open secondary shared window
+    /// key (from `App::shared_window`, `Tx::open_shared_window`, or `AppHandle::open_shared_window`).
+    /// Calling this with the running window's own key focuses or restores that window. Unknown,
+    /// empty, hidden, or already-closed keys are ignored as a no-op. When called more than once in
+    /// the same turn, the last call wins.
+    ///
+    /// Has no effect on single-canvas `wasm32` hosts.
+    pub fn focus_window(&mut self, key: impl Into<String>) {
+        self.cold_mut().focus_window = Some((crate::app::window_request_order(), key.into()));
+    }
+
     /// Close the window after this handler (`App::on_close` runs; bypasses
     /// `App::on_close_request` so an approved close completes without re-asking).
     pub fn close_window(&mut self) {

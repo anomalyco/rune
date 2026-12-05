@@ -51,6 +51,7 @@ pub(crate) struct HeadlessSharedWindows<S: 'static> {
     defaults: SharedWindowDefaults,
     turn_scope: Option<crate::app::TurnScope<S>>,
     revision: u64,
+    focused_window: Option<String>,
     windows: Vec<HeadlessSecondaryWindow<S>>,
 }
 
@@ -74,6 +75,7 @@ impl<S: 'static> HeadlessSharedWindows<S> {
             defaults,
             turn_scope,
             revision: 0,
+            focused_window: None,
             windows: Vec::new(),
         }
     }
@@ -298,6 +300,24 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
+    /// Key of the currently focused open window across the primary window and attached secondary
+    /// shared windows, or `None` when no open window holds focus.
+    ///
+    /// Updated by [`Runtime::window_focus`], [`Tx::focus_window`], and [`WindowHandle::focus`] on
+    /// runtimes built by [`App::headless_runtime`](crate::App::headless_runtime). For a standalone
+    /// [`Runtime::new`] without shared windows, returns [`Self::window_key`] while
+    /// [`Self::window_focused`] is `true`.
+    pub fn focused_window_key(&self) -> Option<&str> {
+        let Some(host) = self.headless_host() else { return self.window_focused().then(|| self.window_key()).flatten() };
+        let primary_key = self.core().window_key().unwrap_or("main");
+        let primary_ok = !self.window_closed() && !self.quitted() && self.core().live_visible() && self.window_focused();
+        if let Some(key) = host.focused_window.as_deref() {
+            if key == primary_key && primary_ok { return Some(primary_key); }
+            if let Some(w) = host.windows.iter().find(|w| !w.hidden && w.key == key && w.core.host.window_focused == Some(true)) { return Some(w.key.as_str()); }
+        }
+        host.windows.iter().find(|w| !w.hidden && w.core.host.window_focused == Some(true)).map(|w| w.key.as_str()).or_else(|| primary_ok.then_some(primary_key))
+    }
+
     /// Drives the open secondary shared window keyed `key` as a plain `&mut Runtime<S>` borrowing
     /// `self.state`.
     ///
@@ -305,14 +325,17 @@ impl<S: 'static> Runtime<S> {
     /// dirty. After `f` returns, peers (including the primary window) are marked dirty only when
     /// a non-`local_only` mutation occurred during `f` (honoring [`Tx::local_only`],
     /// [`El::local_only`](crate::El::local_only), [`Tx::live_only`], and pure-local focus/hover
-    /// interactions), and any [`Tx::open_shared_window`] or [`Tx::close_window`] requests queued
-    /// during `f` are drained immediately.
+    /// interactions), and any [`Tx::open_shared_window`], [`Tx::focus_window`], or
+    /// [`Tx::close_window`] requests queued during `f` are drained immediately.
     ///
     /// Returns `None` when no open secondary shared window with `key` exists.
     pub fn with_window<R>(&mut self, key: &str, f: impl FnOnce(&mut Runtime<S>) -> R) -> Option<R> {
         self.drain_headless_shared_windows();
         let idx = self.headless_host()?.open_index(key)?;
+        let was_focused = self.headless_host()?.windows[idx].core.host.window_focused == Some(true);
         let out = self.with_secondary_index(idx, true, f);
+        let now_focused = self.headless_host().and_then(|h| h.windows.get(idx)).is_some_and(|w| w.core.host.window_focused == Some(true));
+        if was_focused != now_focused { self.sync_headless_focus(Some(idx), now_focused); }
         self.drain_headless_shared_windows();
         Some(out)
     }
@@ -337,7 +360,14 @@ impl<S: 'static> Runtime<S> {
         closed
     }
 
-    /// Fast inline guard draining headless shared-window opens, closes, and handle requests.
+    /// Fast inline guard keeping headless multi-window focus mutually exclusive when the primary
+    /// window's focus changes. Zero-cost when no headless shared-window host is attached.
+    #[inline(always)]
+    pub(crate) fn sync_headless_primary_focus(&mut self, focused: bool) {
+        if self.hooks.shared_windows.is_some() { self.sync_headless_focus(None, focused); }
+    }
+
+    /// Fast inline guard draining headless shared-window opens, closes, focus, and handle requests.
     /// Zero-cost when `self` has no headless shared-window host attached.
     #[inline(always)]
     pub(crate) fn drain_headless_shared_windows(&mut self) {
@@ -390,6 +420,7 @@ impl<S: 'static> Runtime<S> {
             changed |= self.drain_pending_shared_opens();
             changed |= self.drain_secondary_handles();
             changed |= self.drain_secondary_shell_requests();
+            changed |= self.drain_pending_focus_window();
             if !changed {
                 break;
             }
@@ -481,6 +512,11 @@ impl<S: 'static> Runtime<S> {
                             let scale = host.windows[i].core.window_scale();
                             host.windows[i].core.set_window_origin((x as f32, y as f32));
                             host.windows[i].core.set_viewport(size, scale);
+                        }
+                    }
+                    WakeEvent::Focus(_) => {
+                        if let Some(key) = self.headless_host().and_then(|h| (!h.windows[i].hidden).then(|| h.windows[i].key.clone())) {
+                            changed |= self.focus_headless_window(&key);
                         }
                     }
                     WakeEvent::Zoom(_) => {}
@@ -575,7 +611,14 @@ impl<S: 'static> Runtime<S> {
             w.set_live_visible(false);
         });
         if let Some(host) = self.headless_host_mut() {
-            host.windows[idx].hidden = true;
+            let win = &mut host.windows[idx];
+            win.hidden = true;
+            if win.core.host.window_focused == Some(true) {
+                win.core.host.window_focused = Some(false);
+            }
+            if host.focused_window.as_deref() == Some(win.key.as_str()) {
+                host.focused_window = None;
+            }
         }
         true
     }
@@ -647,34 +690,108 @@ impl<S: 'static> Runtime<S> {
             });
         }
         self.hide_secondary_by_index(idx);
-        let (pending_opens, quit_req, keep_running) = {
+        let (pending_opens, pending_focus, quit_req, keep_running) = {
             let Some(host) = self.headless_host_mut() else { return (true, false) };
             let win = &mut host.windows[idx];
             let pending = std::mem::take(&mut win.core.host.pending_shared_windows);
+            let focus = win.core.host.pending_focus_window.take();
             let quit = match win.core.shell_request.take() {
                 Some(q @ (Shell::Quit | Shell::Relaunch)) => Some(q),
                 _ => None,
             };
             let _ = win.core.take_user_close_request();
-            (pending, quit, win.keep_running)
+            (pending, focus, quit, win.keep_running)
         };
         if !pending_opens.is_empty() {
             self.core_mut().host.pending_shared_windows.extend(pending_opens);
+        }
+        if let Some((order, key)) = pending_focus {
+            self.core_mut().host.queue_focus_window(order, key);
         }
         if let Some(q) = quit_req {
             self.shell_request = self.shell_request.max(Some(q));
         }
         if !keep_running {
-            if let Some(host) = self.headless_host_mut() {
-                host.windows.remove(idx);
-            }
+            if let Some(host) = self.headless_host_mut() { host.windows.remove(idx); }
             (true, true)
         } else {
             (true, false)
         }
     }
+
+    fn sync_headless_focus(&mut self, secondary: Option<usize>, focused: bool) {
+        let key = match secondary {
+            None if self.headless_host().is_some() => self.core().window_key().unwrap_or("main").to_owned(),
+            Some(idx) => match self.headless_host().and_then(|h| h.windows.get(idx)) {
+                Some(w) => w.key.clone(),
+                None => return,
+            },
+            None => return,
+        };
+        if focused {
+            self.blur_other_headless_windows(secondary);
+            if let Some(host) = self.headless_host_mut() { host.focused_window = Some(key); }
+        } else if let Some(host) = self.headless_host_mut() && host.focused_window.as_deref() == Some(key.as_str()) {
+            host.focused_window = None;
+        }
+    }
+
+    fn blur_other_headless_windows(&mut self, keep_secondary: Option<usize>) -> bool {
+        let mut changed = false;
+        if keep_secondary.is_some() && !self.window_closed() && !self.quitted() && self.window_focused() {
+            changed |= self.with_scoped_driver(|core, app| core.window_focus(app, false));
+        }
+        let len = self.headless_host().map_or(0, |h| h.windows.len());
+        for i in 0..len {
+            if keep_secondary == Some(i) { continue; }
+            if self.headless_host().and_then(|h| h.windows.get(i)).is_some_and(|w| !w.hidden && w.core.host.window_focused == Some(true)) {
+                changed |= self.with_secondary_index(i, true, |w| w.with_scoped_driver(|core, app| core.window_focus(app, false)));
+            }
+        }
+        changed
+    }
+
+    fn drain_pending_focus_window(&mut self) -> bool {
+        let mut latest = self.core_mut().host.pending_focus_window.take();
+        if let Some(host) = self.headless_host_mut() {
+            for win in &mut host.windows {
+                if let Some((order, key)) = win.core.host.pending_focus_window.take()
+                    && latest.as_ref().is_none_or(|(prev, _)| order >= *prev)
+                {
+                    latest = Some((order, key));
+                }
+            }
+        }
+        latest.is_some_and(|(_, key)| self.focus_headless_window(&key))
+    }
+
+    fn focus_headless_window(&mut self, key: &str) -> bool {
+        if key.is_empty() { return false; }
+        let target = if key == self.core().window_key().unwrap_or("main") {
+            if self.window_closed() || self.quitted() || !self.core().live_visible() { return false; }
+            None
+        } else {
+            Some(match self.headless_host().and_then(|h| h.open_index(key)) {
+                Some(idx) => idx,
+                None => return false,
+            })
+        };
+        let mut changed = self.blur_other_headless_windows(target);
+        match target {
+            None if !self.window_focused() => changed |= self.with_scoped_driver(|core, app| core.window_focus(app, true)),
+            Some(idx) if self.headless_host().and_then(|h| h.windows.get(idx)).is_some_and(|w| !w.hidden && w.core.host.window_focused != Some(true)) => {
+                changed |= self.with_secondary_index(idx, true, |w| w.with_scoped_driver(|core, app| core.window_focus(app, true)));
+            }
+            _ => {}
+        }
+        if let Some(host) = self.headless_host_mut() { host.focused_window = Some(key.to_owned()); }
+        changed
+    }
 }
 
+#[cfg(test)]
+#[path = "headless_focus_tests.rs"]
+mod focus_tests;
 #[cfg(test)]
 #[path = "headless_handle_tests.rs"]
 mod handle_tests;

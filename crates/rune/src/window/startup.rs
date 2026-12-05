@@ -259,6 +259,21 @@ impl Windows {
         }
     }
 
+    /// Drains any `Tx::focus_window(key)` requests queued this turn and activates the latest
+    /// matching live shown host via `Host::focus`.
+    pub(super) fn focus_requested(&mut self, event_loop: &ActiveEventLoop) {
+        if self.factory.is_some() { return; }
+        if let Some(slot) = app_events::focus_requested_host(
+            &mut self.hosts,
+            |h| h.take_pending_focus_window(),
+            |h| h.finished(),
+            |h| h.key(),
+            |h| h.focus(event_loop),
+        ) {
+            self.focus_order.promote(slot);
+        }
+    }
+
     pub(super) fn cleanup(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         if self.panic.is_panicking() {
@@ -268,6 +283,7 @@ impl Windows {
             self.session_lock.poll(event_loop);
             self.open_requested(event_loop);
             self.connect_requested_overlays(event_loop);
+            self.focus_requested(event_loop);
         }
         let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
         let ok = self.startup_error.is_none();

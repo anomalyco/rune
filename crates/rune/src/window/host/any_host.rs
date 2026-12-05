@@ -83,6 +83,15 @@ impl AnyHost for Host {
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
         self.app.take_pending_shared_windows()
     }
+    fn has_pending_focus_window(&self) -> bool { self.app.rt().host.pending_focus_window.is_some() }
+    fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> {
+        self.app.rt_mut().host.pending_focus_window.take()
+    }
+    fn focus(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if !self.started || self.life.finished() || self.shown_win().is_none() { return false; }
+        Host::focus(self, event_loop);
+        true
+    }
     fn has_shown(&self) -> bool { self.shown }
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
