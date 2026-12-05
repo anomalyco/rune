@@ -817,6 +817,7 @@ pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme:
     #[cfg(all(target_os = "linux", not(feature = "dbus")))]
     follow_fallback(window);
     crate::platform::text_scale::follow(window);
+    crate::platform::accent::follow(window);
     #[cfg(target_os = "linux")]
     {
         let _ = window;

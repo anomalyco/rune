@@ -437,6 +437,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     }
     if refresh_theme {
         dark_mode::with_system_theme_query_and_flush(|| {
+            crate::platform::accent::on_windows_setting_change();
             // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
             unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
         })

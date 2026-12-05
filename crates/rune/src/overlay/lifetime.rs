@@ -83,7 +83,7 @@ impl OverlayCore {
         if !was_dirty && rt.stale() {
             self.dirty = true;
         }
-        self.accent_changed(rt, crate::system_accent());
+        self.accent_changed(rt, crate::platform::accent::reread());
         self.scroll_bars_changed(rt, crate::platform::scroll_bars::current());
     }
 
