@@ -211,7 +211,7 @@ fn tracked_token_reuses_region_and_rebuilds_on_mutate_and_touch() {
         col().size(200.0, 200.0).children([
             region("tt-single-theme", || {
                 count_real_region_build(&s.builds);
-                text(theme_ref.palette().name).key("theme-label")
+                text(theme_ref.palette().name)
             }),
             text(format!("tick {}", s.unrelated)).key("tick"),
         ])
@@ -225,7 +225,7 @@ fn tracked_token_reuses_region_and_rebuilds_on_mutate_and_touch() {
     let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(rt.state.builds.get(), 1);
-    assert_eq!(element_text(&rt, "theme-label").as_deref(), Some("light"));
+    assert_eq!(element_text(&rt, "tt-single-theme").as_deref(), Some("light"));
 
     for _ in 0..3 {
         rt.state.unrelated += 1;
@@ -236,7 +236,7 @@ fn tracked_token_reuses_region_and_rebuilds_on_mutate_and_touch() {
     *rt.state.theme = Palette { name: "dark" };
     commit_frame(&mut rt);
     assert_eq!(rt.state.builds.get(), 2, "mutating Tracked must rebuild token region");
-    assert_eq!(element_text(&rt, "theme-label").as_deref(), Some("dark"));
+    assert_eq!(element_text(&rt, "tt-single-theme").as_deref(), Some("dark"));
 
     Tracked::touch(&rt.state.theme);
     commit_frame(&mut rt);
@@ -258,12 +258,12 @@ fn tracked_token_composed_context_invalidates_per_capability() {
 
     fn render_theme(ctx: &impl HasTheme, builds: &Cell<usize>) -> El {
         count_real_region_build(builds);
-        text(ctx.palette().name).key("ctx-theme")
+        text(ctx.palette().name)
     }
 
     fn render_density(ctx: &impl HasDensity, builds: &Cell<usize>) -> El {
         count_real_region_build(builds);
-        text(format!("gap {}", ctx.density().gap)).key("ctx-density")
+        text(format!("gap {}", ctx.density().gap))
     }
 
     // Pure unit usage without Tracked (`token: None`) works identically.
@@ -323,7 +323,7 @@ fn tracked_token_composed_context_invalidates_per_capability() {
         (1, 2),
         "mutating density must rebuild only the density region"
     );
-    assert_eq!(element_text(&rt, "ctx-density").as_deref(), Some("gap 12"));
+    assert_eq!(element_text(&rt, "tt-ctx-density").as_deref(), Some("gap 12"));
 
     *rt.state.theme = Palette { name: "slate" };
     commit_frame(&mut rt);
@@ -332,7 +332,7 @@ fn tracked_token_composed_context_invalidates_per_capability() {
         (2, 2),
         "mutating theme must rebuild only the theme region"
     );
-    assert_eq!(element_text(&rt, "ctx-theme").as_deref(), Some("slate"));
+    assert_eq!(element_text(&rt, "tt-ctx-theme").as_deref(), Some("slate"));
 
     commit_frame(&mut rt);
     assert_eq!((rt.state.theme_builds.get(), rt.state.density_builds.get()), (2, 2));
@@ -361,7 +361,7 @@ fn tracked_token_drop_invalidates_region_and_post_drop_record_stays_dirty() {
         region("tt-drop-theme", move || {
             count_real_region_build(&s.builds);
             token.record();
-            text(label).key("drop-label")
+            text(label)
         })
     }
 
@@ -376,7 +376,7 @@ fn tracked_token_drop_invalidates_region_and_post_drop_record_stays_dirty() {
     let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(rt.state.builds.get(), 1);
-    assert_eq!(element_text(&rt, "drop-label").as_deref(), Some("alive"));
+    assert_eq!(element_text(&rt, "tt-drop-theme").as_deref(), Some("alive"));
 
     commit_frame(&mut rt);
     assert_eq!(rt.state.builds.get(), 1, "reused while owning Tracked is alive");
@@ -385,13 +385,13 @@ fn tracked_token_drop_invalidates_region_and_post_drop_record_stays_dirty() {
     rt.state.theme = None;
     commit_frame(&mut rt);
     assert_eq!(rt.state.builds.get(), 2, "dropping Tracked must invalidate region");
-    assert_eq!(element_text(&rt, "drop-label").as_deref(), Some("fallback-1"));
+    assert_eq!(element_text(&rt, "tt-drop-theme").as_deref(), Some("fallback-1"));
 
     // Calling token.record() after drop does not panic and refuses to cache a stale snapshot.
     rt.state.fallback = "fallback-2";
     commit_frame(&mut rt);
     assert_eq!(rt.state.builds.get(), 3, "lingering dropped token must keep region rebuilding");
-    assert_eq!(element_text(&rt, "drop-label").as_deref(), Some("fallback-2"));
+    assert_eq!(element_text(&rt, "tt-drop-theme").as_deref(), Some("fallback-2"));
 
     // Replacing with a fresh Tracked and token restores caching.
     let replacement = Tracked::new(Palette { name: "reborn" });
@@ -399,7 +399,7 @@ fn tracked_token_drop_invalidates_region_and_post_drop_record_stays_dirty() {
     rt.state.theme = Some(replacement);
     commit_frame(&mut rt);
     assert_eq!(rt.state.builds.get(), 4);
-    assert_eq!(element_text(&rt, "drop-label").as_deref(), Some("reborn"));
+    assert_eq!(element_text(&rt, "tt-drop-theme").as_deref(), Some("reborn"));
 
     commit_frame(&mut rt);
     assert_eq!(rt.state.builds.get(), 4, "fresh token restores region reuse");

@@ -551,12 +551,13 @@ fn chain_on_layout_tx_and_drawn_layout_tx_deliver_rects_in_order() {
         assert!(layout_site.line() < drawn_site.line());
     }
 
-    // Move elements down and verify all chained layers fire again with the updated rect.
+    // Move elements down and let the default layout frame spring settle so `on_drawn_layout_tx`
+    // fires alongside `on_layout_tx` with the updated resting rect.
     rt.state.layout_log.clear();
     rt.state.drawn_log.clear();
     rt.update(|s, _| s.top = 50.0);
-    for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
+    for _ in 0..30 {
+        rt.frame(0.1);
     }
 
     assert_eq!(
