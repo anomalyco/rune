@@ -160,7 +160,7 @@ fn cull_runs_into_and_scratch_match_cull_runs_and_recycle_allocations() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn arm_damage_culled_matches_cull_runs_and_reuses_scratch_capacity() {
-    use super::super::{Gpu, KeptDraw, OFFSCREEN_FORMAT, Renderer, wgpu};
+    use super::super::{Gpu, KeptDraw, OFFSCREEN_FORMAT, Renderer};
 
     let Some(gpu) = Gpu::test_headless() else { return };
     let size = (640, 480);

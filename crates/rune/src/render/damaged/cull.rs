@@ -48,8 +48,14 @@ impl CullScratch {
                 std::sync::Arc::get_mut(&mut a).is_some().then_some(a)
             })
             .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
-        let runs = std::sync::Arc::get_mut(&mut arc).expect("unique runs arc");
-        let layers = cull_runs_into(instances, units, rects, always, runs, &mut self.spare);
+        let layers = if let Some(runs) = std::sync::Arc::get_mut(&mut arc) {
+            cull_runs_into(instances, units, rects, always, runs, &mut self.spare)
+        } else {
+            let mut runs = Vec::with_capacity(rects.len());
+            let layers = cull_runs_into(instances, units, rects, always, &mut runs, &mut self.spare);
+            arc = std::sync::Arc::new(runs);
+            layers
+        };
         (arc, layers)
     }
 
@@ -251,8 +257,7 @@ pub(super) fn cull_runs_into(
     spare: &mut Runs,
 ) -> bool {
     let holds = |u: &std::ops::Range<u32>| always.get(always.partition_point(|&a| a < u.start)).is_some_and(|&a| a < u.end);
-    while runs.len() > rects.len() {
-        let mut v = runs.pop().expect("checked len");
+    while runs.len() > rects.len() && let Some(mut v) = runs.pop() {
         v.clear();
         if spare.len() < MAX_RECTS {
             spare.push(v);
