@@ -480,8 +480,8 @@ fn live_scale_w_frac_and_h_frac_reverse_proportionally_with_tween_proportional()
         hf: Live::new(1.0),
         builds: builds.clone(),
     };
-    let tween = crate::Curve::tween_proportional(0.1, crate::Easing::LINEAR);
-    let view = move |s: &S, _: &mut Cx<S>| {
+    const TWEEN: crate::Anim = crate::Curve::tween_proportional(0.1, crate::Easing::LINEAR);
+    let view = |s: &S, _: &mut Cx<S>| {
         s.builds.fetch_add(1, Ordering::Relaxed);
         row()
             .size(300.0, 100.0)
@@ -490,21 +490,21 @@ fn live_scale_w_frac_and_h_frac_reverse_proportionally_with_tween_proportional()
                     .size(100.0, 100.0)
                     .origin(0.0, 0.0)
                     .fill(WHITE)
-                    .live_scale(s.scale.smooth_with(tween)),
+                    .live_scale(s.scale.smooth_with(TWEEN)),
             )
             .child(
                 el().key("wf")
                     .size(100.0, 100.0)
                     .origin(0.0, 0.0)
                     .fill(WHITE)
-                    .live_w_frac(s.wf.smooth_with(tween)),
+                    .live_w_frac(s.wf.smooth_with(TWEEN)),
             )
             .child(
                 el().key("hf")
                     .size(100.0, 100.0)
                     .origin(0.0, 0.0)
                     .fill(WHITE)
-                    .live_h_frac(s.hf.smooth_with(tween)),
+                    .live_h_frac(s.hf.smooth_with(TWEEN)),
             )
     };
     let mut rt = Runtime::new(state, view, (300.0, 100.0), Env::new(true, 1.0));
