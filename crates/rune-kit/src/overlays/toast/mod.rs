@@ -2,25 +2,58 @@
 
 pub mod stack;
 
-use rune::{Edge, El, Icon, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Edge, El, Icon, LiveRegion, TextStyle, Transition, Tx, col, el, icon, row, text};
 
 use crate::{Acts, Button, ButtonVariant, ControlSize, Kit};
+
+const DEFAULT_WIDTH: f32 = 320.0;
+const DEFAULT_INSET_RIGHT: f32 = 32.0;
+const DEFAULT_INSET_BOTTOM: f32 = 48.0;
+const DEFAULT_ROLE: &str = "status";
+
+type Hook = Box<dyn FnOnce(El) -> El>;
 
 pub struct Toast {
     title: String,
     description: Option<String>,
+    wrap_title: bool,
     icon: Option<El>,
+    children: Vec<El>,
     actions: Vec<El>,
     close: Option<Acts>,
+    width: f32,
+    role: &'static str,
+    live: Option<LiveRegion>,
+    hover: Option<Hook>,
+    focus_within: Option<Hook>,
     key: String,
 }
 
 impl Toast {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Toast {
-        Toast { key: key.into(), title: title.into(), description: None, icon: None, actions: Vec::new(), close: None }
+        Toast {
+            key: key.into(),
+            title: title.into(),
+            description: None,
+            wrap_title: false,
+            icon: None,
+            children: Vec::new(),
+            actions: Vec::new(),
+            close: None,
+            width: DEFAULT_WIDTH,
+            role: DEFAULT_ROLE,
+            live: None,
+            hover: None,
+            focus_within: None,
+        }
     }
     pub fn description(mut self, d: impl Into<String>) -> Self {
         self.description = Some(d.into());
+        self
+    }
+    /// Wraps the title across lines instead of truncating it to one line (`false` by default).
+    pub fn wrap_title(mut self, wrap: bool) -> Self {
+        self.wrap_title = wrap;
         self
     }
     /// A 16 point icon in the theme's base icon colour.
@@ -31,6 +64,70 @@ impl Toast {
     /// Any 16 point leading element (coloured icons, a loader).
     pub fn lead(mut self, e: El) -> Self {
         self.icon = Some(e);
+        self
+    }
+    /// Appends custom body content (a progress bar, error details, a countdown bar) between the
+    /// header row and any action buttons. Custom children stay outside the header's hidden
+    /// accessibility summary so interactive and live controls remain reachable.
+    pub fn child(mut self, child: El) -> Self {
+        self.children.push(child);
+        self
+    }
+    /// Fixes the toast width in points (default `320.0`). Non-finite values are ignored and
+    /// negative values clamp to `0.0`.
+    pub fn width(mut self, width: f32) -> Self {
+        if width.is_finite() {
+            self.width = width.max(0.0);
+        }
+        self
+    }
+    /// Accessible role for the toast (`"status"` by default, announcing politely). Pass `"alert"`
+    /// for error or failure toasts so assistive technology announces them assertively. Blank
+    /// values are ignored.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Toast};
+    /// # let kit = Kit::neutral(true);
+    /// let _toast = Toast::new("err", "Save failed").role("alert").build(&kit);
+    /// ```
+    pub fn role(mut self, role: &'static str) -> Self {
+        if !role.trim().is_empty() {
+            self.role = role;
+        }
+        self
+    }
+    /// Overrides the toast's live-region politeness ([`El::live_region`](rune::El::live_region)).
+    /// When unset, politeness follows [`Self::role`] (`Polite` for `"status"`, `Assertive` for
+    /// `"alert"`).
+    pub fn live_region(mut self, live: LiveRegion) -> Self {
+        self.live = Some(live);
+        self
+    }
+    /// Called with `true` when the pointer enters the toast (descendants included) and `false`
+    /// when it leaves ([`El::on_hover_change`](rune::El::on_hover_change)), for pausing
+    /// auto-dismiss timers on hover.
+    pub fn on_hover_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.hover = Some(Box::new(move |e: El| e.on_hover_change(f)));
+        self
+    }
+    /// State-independent variant of [`Self::on_hover_change`]
+    /// ([`El::on_hover_change_any`](rune::El::on_hover_change_any)).
+    pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.hover = Some(Box::new(move |e: El| e.on_hover_change_any(f)));
+        self
+    }
+    /// Called with `true` when focus enters any focusable descendant of the toast and `false` when
+    /// focus leaves the toast subtree
+    /// ([`El::on_focus_within_change`](rune::El::on_focus_within_change)), for pausing
+    /// auto-dismiss timers while keyboard focus is inside.
+    pub fn on_focus_within_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.focus_within = Some(Box::new(move |e: El| e.on_focus_within_change(f)));
+        self
+    }
+    /// State-independent variant of [`Self::on_focus_within_change`]
+    /// ([`El::on_focus_within_change_any`](rune::El::on_focus_within_change_any)).
+    pub fn on_focus_within_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.focus_within = Some(Box::new(move |e: El| e.on_focus_within_change_any(f)));
         self
     }
     /// A primary (neutral) or secondary (ghost) small action button.
@@ -61,13 +158,10 @@ impl Toast {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         // The status's name and description read the title and the line under it.
-        let mut content = col().key("content").grow(1.0).shrink().gap(4.0).a11y_hidden().child(
-            text(self.title.clone())
-                .key("title")
-                .font(TextStyle { line_height: 20.0, ..k.ty.ui_medium })
-                .color(c.text_base)
-                .truncate(),
-        );
+        let title =
+            text(self.title.clone()).key("title").font(TextStyle { line_height: 20.0, ..k.ty.ui_medium }).color(c.text_base);
+        let title = if self.wrap_title { title.wrap().w_full() } else { title.truncate() };
+        let mut content = col().key("content").grow(1.0).shrink().gap(4.0).a11y_hidden().child(title);
         let described = self.description.clone().unwrap_or_default();
         if let Some(d) = self.description {
             content = content.child(text(d).key("description").font(k.ty.ui).color(c.text_muted).wrap().w_full());
@@ -95,44 +189,80 @@ impl Toast {
         }
         let mut root = col()
             .key(self.key)
-            .role("status")
+            .role(self.role)
             .label(self.title)
             .description(described)
-            .w(320.0)
+            .w(self.width)
             .padding(12.0)
             .gap(12.0)
             .radius(8.0)
             .fill(c.layer_01);
+        if let Some(live) = self.live {
+            root = root.live_region(live);
+        }
         root = k.elevate(root, &k.elevation.floating).child(top);
+        if !self.children.is_empty() {
+            root = root.children(self.children);
+        }
         if !self.actions.is_empty() {
             let indent = 16.0 + 12.0;
             root = root.child(row().key("actions").pl(indent).gap(8.0).flex_wrap().children(self.actions));
+        }
+        if let Some(hover) = self.hover {
+            root = hover(root);
+        }
+        if let Some(focus_within) = self.focus_within {
+            root = focus_within(root);
         }
         root.transition(Transition::move_edge(Edge::Bottom)).motion(rune::Spring::new(0.28, 0.0))
     }
 }
 
-/// The bottom-right stack toasts live in (32 points from the right, 48 from the bottom,
-/// 12 apart). Mount it with `crate::root` as an overlay.
+/// The stack toasts live in (pinned 32 points from the right and 48 from the bottom, 12 points
+/// apart by default; override with [`Self::pin`] and [`Self::gap`]). Mount it with `crate::root`
+/// as an overlay.
 pub struct ToastRegion {
     toasts: Vec<El>,
+    pin: [Option<f32>; 4],
+    gap: f32,
 }
 
 impl ToastRegion {
     pub fn new() -> ToastRegion {
-        ToastRegion { toasts: Vec::new() }
+        ToastRegion {
+            toasts: Vec::new(),
+            pin: [None, None, Some(DEFAULT_INSET_RIGHT), Some(DEFAULT_INSET_BOTTOM)],
+            gap: stack::GAP,
+        }
     }
     pub fn toast(mut self, t: El) -> Self {
         self.toasts.push(t);
         self
     }
+    /// Pins the region to the given edges of the root container, matching
+    /// [`El::pin`](rune::El::pin) (default `(None, None, Some(32.0), Some(48.0))`). Non-finite
+    /// edge values are treated as `None`.
+    pub fn pin(mut self, left: Option<f32>, top: Option<f32>, right: Option<f32>, bottom: Option<f32>) -> Self {
+        let finite = |v: Option<f32>| v.filter(|x| x.is_finite());
+        self.pin = [finite(left), finite(top), finite(right), finite(bottom)];
+        self
+    }
+    /// Spacing in points between stacked toasts (default `12.0`). Non-finite values are ignored
+    /// and negative values clamp to `0.0`.
+    pub fn gap(mut self, gap: f32) -> Self {
+        if gap.is_finite() {
+            self.gap = gap.max(0.0);
+        }
+        self
+    }
     pub fn build(self, _k: &Kit) -> El {
+        let [left, top, right, bottom] = self.pin;
         col()
             .key("toast-region")
             .role("region")
             .label("Notifications")
-            .pin(None, None, Some(32.0), Some(48.0))
-            .gap(12.0)
+            .pin(left, top, right, bottom)
+            .gap(self.gap)
             .children(self.toasts)
     }
 }
