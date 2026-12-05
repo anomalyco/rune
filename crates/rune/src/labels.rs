@@ -166,6 +166,15 @@ pub enum Label<'a> {
     MoveUp,
     /// A sortable item's assistive action that moves it down one slot (English: `"Move down"`).
     MoveDown,
+    /// A find bar's previous-match button (English: `"Previous match"`).
+    PreviousMatch,
+    /// A find bar's next-match button (English: `"Next match"`).
+    NextMatch,
+    /// A find bar's status readout when a non-empty query matches nothing (English: `"No matches"`).
+    NoMatches,
+    /// A find bar's status readout for `current` (1-based, or `0` when no match is active) of
+    /// `total` matches (English: `"{current} of {total}"`).
+    MatchCount(usize, usize),
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -272,6 +281,10 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::ContextMenu => "Context menu".into(),
         Label::MoveUp => "Move up".into(),
         Label::MoveDown => "Move down".into(),
+        Label::PreviousMatch => "Previous match".into(),
+        Label::NextMatch => "Next match".into(),
+        Label::NoMatches => "No matches".into(),
+        Label::MatchCount(current, total) => format!("{current} of {total}"),
     }
 }
 

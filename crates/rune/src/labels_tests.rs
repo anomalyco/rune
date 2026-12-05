@@ -22,6 +22,10 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::ContextMenu), "Context menu");
     assert_eq!(label(Label::MoveUp), "Move up");
     assert_eq!(label(Label::MoveDown), "Move down");
+    assert_eq!(label(Label::PreviousMatch), "Previous match");
+    assert_eq!(label(Label::NextMatch), "Next match");
+    assert_eq!(label(Label::NoMatches), "No matches");
+    assert_eq!(label(Label::MatchCount(3, 12)), "3 of 12");
     assert_eq!(label(Label::Key("Ctrl")), "Ctrl");
 
     set_labels(|l| match l {
@@ -40,6 +44,10 @@ fn kit_label_defaults_and_overrides() {
         Label::ContextMenu => Some("Kontextmenü".into()),
         Label::MoveUp => Some("Nach oben".into()),
         Label::MoveDown => Some("Nach unten".into()),
+        Label::PreviousMatch => Some("Vorheriger Treffer".into()),
+        Label::NextMatch => Some("Nächster Treffer".into()),
+        Label::NoMatches => Some("Keine Treffer".into()),
+        Label::MatchCount(cur, total) => Some(format!("{cur} von {total}")),
         _ => None,
     });
 
@@ -58,6 +66,10 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::ContextMenu), "Kontextmenü");
     assert_eq!(label(Label::MoveUp), "Nach oben");
     assert_eq!(label(Label::MoveDown), "Nach unten");
+    assert_eq!(label(Label::PreviousMatch), "Vorheriger Treffer");
+    assert_eq!(label(Label::NextMatch), "Nächster Treffer");
+    assert_eq!(label(Label::NoMatches), "Keine Treffer");
+    assert_eq!(label(Label::MatchCount(3, 12)), "3 von 12");
 }
 
 #[test]

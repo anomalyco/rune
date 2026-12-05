@@ -96,6 +96,8 @@ pub use controls::date_picker::DatePickerState;
 pub use controls::date_picker::DatePopoverPhase;
 pub use controls::date_picker::MonthGrid;
 pub use controls::field::Field;
+pub use controls::find_bar::FindBar;
+pub use controls::find_bar::FindBarAppearance;
 pub use controls::link::Link;
 pub use controls::link::LinkUnderline;
 pub use controls::link::LinkVariant;
