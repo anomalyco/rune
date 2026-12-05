@@ -4,8 +4,9 @@ use super::*;
 
 impl El {
     /// The pointer's shape while it is over this element or a descendant that sets none.
-    /// Applies while the pointer is over a hit target (a pressable, draggable, hoverable or
-    /// text element) inside this one.
+    /// Applies when the pointer is over a hit target (a pressable, draggable, hoverable or
+    /// text element) at, inside, or beneath this live, visible element—or over a live, visible
+    /// disabled control—without needing an extra pointer handler.
     pub fn cursor(mut self, cursor: Cursor) -> Self {
         self.handlers.cursor = Some(cursor);
         // The app's own cursor, which `El::selection_enabled(false)` leaves alone.
