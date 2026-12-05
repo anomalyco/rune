@@ -19,6 +19,9 @@ fn listbox_max_height(row_height: f32) -> f32 {
     4.0 + 6.0 * (row_height + 2.0) + (row_height - 6.0).max(0.0)
 }
 
+/// Size of a leading [`Select::icon`] glyph in points (matches [`crate::MenuItem::icon`]).
+const TRIGGER_ICON: f32 = 14.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SelectAppearance {
     /// The trigger the kit renders today: borderless, 24 points tall.
@@ -57,6 +60,9 @@ pub struct Select {
     current: Option<String>,
     placeholder: String,
     name: Option<String>,
+    icon: Option<&'static Icon>,
+    leading: Option<El>,
+    trailing: Option<El>,
     open: bool,
     step_closed: bool,
     invalid: bool,
@@ -84,6 +90,9 @@ impl Select {
             current: None,
             placeholder: String::new(),
             name: None,
+            icon: None,
+            leading: None,
+            trailing: None,
             open: false,
             step_closed: false,
             invalid: false,
@@ -159,6 +168,56 @@ impl Select {
     /// chosen option as its value. Without it the placeholder names the select.
     pub fn label(mut self, l: impl Into<String>) -> Self {
         self.name = Some(l.into());
+        self
+    }
+    /// A 14 pt icon placed before the trigger label (after [`Self::leading`] when both are set),
+    /// hidden from assistive technology. Matches [`crate::MenuItem::icon`].
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Select};
+    /// # let k = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// let _trigger = Select::new("filter", &["All", "Open"])
+    ///     .current(Some("All"))
+    ///     .icon(k.glyph.search)
+    ///     .build(&k, &mut layer);
+    /// ```
+    pub fn icon(mut self, i: &'static Icon) -> Self {
+        self.icon = Some(i);
+        self
+    }
+    /// A custom element (such as a colour swatch, logo, or glyph) placed before the trigger label,
+    /// vertically centred and hidden from assistive technology.
+    ///
+    /// ```
+    /// # use rune::el;
+    /// # use rune_kit::{Kit, Select};
+    /// # let k = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// let swatch = el().size(10.0, 10.0).radius(5.0).fill(k.c.bg_accent);
+    /// let _trigger = Select::new("color", &["Blue", "Red"])
+    ///     .current(Some("Blue"))
+    ///     .leading(swatch)
+    ///     .build(&k, &mut layer);
+    /// ```
+    pub fn leading(mut self, e: El) -> Self {
+        self.leading = Some(e);
+        self
+    }
+    /// An optional compact element (such as a status badge or chip) placed between the trigger
+    /// label and the disclosure chevron, vertically centred and hidden from assistive technology.
+    ///
+    /// ```
+    /// # use rune_kit::{Badge, Kit, Select};
+    /// # let k = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// let _trigger = Select::new("origin", &["Default", "Custom"])
+    ///     .current(Some("Default"))
+    ///     .trailing(Badge::new("Layer").build(&k))
+    ///     .build(&k, &mut layer);
+    /// ```
+    pub fn trailing(mut self, e: El) -> Self {
+        self.trailing = Some(e);
         self
     }
     pub fn open(mut self, o: bool) -> Self {
@@ -412,6 +471,13 @@ impl Select {
             Some(v) => (v.clone(), if red { c.danger.fg } else { c.text_base }),
             None => (self.placeholder.clone(), if red { c.danger.fg } else { c.text_faint }),
         };
+        let icon_ink = if red {
+            c.danger.fg
+        } else if self.current.is_some() {
+            c.icon_base
+        } else {
+            c.icon_muted
+        };
         let sm = k.select_metrics();
         let chevron: &'static Icon = if self.open { k.glyph.chevron_up } else { k.glyph.chevron_down };
         // Named for what it chooses, its value the chosen option; the text and chevron inside
@@ -430,37 +496,58 @@ impl Select {
                 // select.css: the inline trigger takes the default ring, 2 out, while closed
                 // (opencode#64909).
                 let t = if self.open { trigger.no_focus_ring() } else { k.focus_ring_state(trigger, 2.0, 2.0, self.state == State::Focus) };
-                let t = t
+                let mut t = t
                     .h(24.0)
                     .pl(8.0)
                     .pr(4.0)
                     .py(4.0)
                     .gap(4.0)
-                    .radius(k.radius.sm)
-                    .child(text(label).key("value").font(font).color(ink).truncate().a11y_hidden())
-                    .child(icon(chevron, sm.chevron).key("chevron").color(c.icon_muted).a11y_hidden());
+                    .radius(k.radius.sm);
+                if let Some(leading) = self.leading.take() {
+                    t = t.child(row().key("leading").center_y().a11y_hidden().child(leading));
+                }
+                if let Some(ic) = self.icon {
+                    t = t.child(icon(ic, TRIGGER_ICON).key("icon").color(icon_ink).a11y_hidden());
+                }
+                t = t.child(text(label).key("value").font(font).color(ink).truncate().a11y_hidden());
+                if let Some(trailing) = self.trailing.take() {
+                    t = t.child(row().key("trailing").center_y().a11y_hidden().child(trailing));
+                }
+                t = t.child(icon(chevron, sm.chevron).key("chevron").color(c.icon_muted).a11y_hidden());
                 k.overlay_state(t, self.state, hover, !disabled)
             }
             SelectAppearance::Field => {
                 let t = if self.fill { trigger.w_full().shrink() } else { trigger.w(self.width) };
                 let mut t = t
                     .h(28.0)
+                    .pl(8.0)
                     .pr(6.0)
                     .gap(8.0)
                     .radius(k.radius.md)
-                    .fill(if self.open || self.state == State::Hover { over(c.hover, c.bg_base) } else { c.bg_base })
-                    .child(
-                        row()
-                            .key("value")
-                            .grow(1.0)
-                            .shrink()
-                            .pl(8.0)
-                            .child(text(label).font(k.ty.ui_compact).color(ink).truncate())
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        el().size(sm.chevron_box, sm.chevron_box).center().child(icon(chevron, sm.chevron).key("chevron").color(c.icon_muted)).a11y_hidden(),
-                    );
+                    .fill(if self.open || self.state == State::Hover { over(c.hover, c.bg_base) } else { c.bg_base });
+                if let Some(leading) = self.leading.take() {
+                    t = t.child(row().key("leading").center_y().a11y_hidden().child(leading));
+                }
+                if let Some(ic) = self.icon {
+                    t = t.child(icon(ic, TRIGGER_ICON).key("icon").color(icon_ink).a11y_hidden());
+                }
+                t = t.child(
+                    row()
+                        .key("value")
+                        .grow(1.0)
+                        .shrink()
+                        .child(text(label).font(k.ty.ui_compact).color(ink).truncate())
+                        .a11y_hidden(),
+                );
+                if let Some(trailing) = self.trailing.take() {
+                    t = t.child(row().key("trailing").center_y().a11y_hidden().child(trailing));
+                }
+                t = t.child(
+                    el().size(sm.chevron_box, sm.chevron_box)
+                        .center()
+                        .child(icon(chevron, sm.chevron).key("chevron").color(c.icon_muted))
+                        .a11y_hidden(),
+                );
                 // select.css:34-35, 100-108: a 1 point ring just inside the box, in place of the
                 // shadow, while focus is in the closed field (`:focus-within`) or it's invalid.
                 if self.invalid && !disabled {
