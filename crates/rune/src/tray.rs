@@ -1,10 +1,10 @@
 //! A system tray icon with a flat menu: StatusNotifierItem and `com.canonical.dbusmenu` over
 //! zbus on Linux, `NSStatusBar` / `NSStatusItem` on macOS, and `Shell_NotifyIcon` on its own
-//! message-only window on Windows. By default a primary click sends [`TrayEvent::Activate`] and
-//! a secondary click (or Control-click on macOS) sends [`TrayEvent::MenuOpened`] before opening
-//! the menu, whose picks send [`TrayEvent::Menu`]; [`TraySpec::menu_on_primary_click`] opts into
-//! opening the menu on a primary click whenever the menu is non-empty. Dropping the [`Tray`]
-//! removes the icon.
+//! hidden top-level window on Windows. By default a primary click sends [`TrayEvent::Activate`]
+//! and a secondary click (or Control-click on macOS, or keyboard `WM_CONTEXTMENU` on Windows)
+//! sends [`TrayEvent::MenuOpened`] before opening the menu, whose picks send [`TrayEvent::Menu`];
+//! [`TraySpec::menu_on_primary_click`] opts into opening the menu on a primary click whenever the
+//! menu is non-empty. Dropping the [`Tray`] removes the icon.
 //!
 //! Linux and Windows run each tray on its own thread, so it needs no event loop of the app's
 //! and answers while the app's window is closed. On macOS [`Tray::new`] must run on the main
@@ -15,7 +15,9 @@
 //!
 //! Linux shows the icon only where a tray host runs (KDE, waybar, most bars; GNOME needs an
 //! extension). Without one, [`Tray::new`] still succeeds and the icon appears once a host
-//! starts. The Linux backend needs the default `dbus` feature.
+//! starts; on Windows, if initial registration fails while Explorer is unavailable, the hidden
+//! top-level window stays alive and registers automatically once `TaskbarCreated` arrives. The
+//! Linux backend needs the default `dbus` feature.
 #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
 use std::sync::Arc;
 
@@ -28,6 +30,9 @@ mod native;
 #[cfg(target_os = "windows")]
 #[path = "tray/win32.rs"]
 mod native;
+#[cfg(any(target_os = "windows", test))]
+#[path = "tray/win32_state.rs"]
+mod win32_state;
 
 #[path = "tray/icon.rs"]
 mod icon;

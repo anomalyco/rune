@@ -1,0 +1,279 @@
+//! Pure state machines and classifiers for the Windows system tray backend (`win32.rs`).
+//!
+//! Kept free of Win32 handles so every transition compiles and runs under unit tests on all
+//! platforms.
+
+use super::TrayItem;
+
+/// Win32 ABI message constants delivered via `NOTIFYICONDATAW::uCallbackMessage` (default version).
+pub(super) const WIN32_WM_CONTEXTMENU: u32 = 0x007B;
+pub(super) const WIN32_WM_LBUTTONUP: u32 = 0x0202;
+pub(super) const WIN32_WM_RBUTTONUP: u32 = 0x0205;
+/// `NIN_SELECT | NINF_KEY` (`WM_USER + 1` in `shellapi.h`), not exported by `windows-sys`.
+pub(super) const WIN32_NIN_KEYSELECT: u32 = 0x0401;
+
+/// Where a tray popup menu should anchor when shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuAnchor {
+    /// Mouse-initiated open: prefer the live cursor position at show time.
+    Cursor,
+    /// Keyboard-initiated open: prefer the tray icon's bounding-box centre, falling back to the
+    /// live cursor position if `Shell_NotifyIconGetRect` is unavailable.
+    IconOrCursor,
+}
+
+/// How a default-version Win32 tray callback notification should be routed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallbackAction {
+    /// Primary click (`WM_LBUTTONUP`) or keyboard select (`NIN_KEYSELECT`).
+    Primary(MenuAnchor),
+    /// Secondary click (`WM_RBUTTONUP`) or keyboard context menu (`WM_CONTEXTMENU`).
+    ContextMenu(MenuAnchor),
+}
+
+/// Classifies a default-version `NOTIFYICONDATAW::uCallbackMessage` notification.
+///
+/// Rejects notifications whose `wParam` does not match `expected_icon_id`.
+pub(super) fn classify_callback(
+    wparam: usize,
+    expected_icon_id: u32,
+    lparam_msg: u32,
+) -> Option<CallbackAction> {
+    if wparam != expected_icon_id as usize {
+        return None;
+    }
+    match lparam_msg {
+        WIN32_WM_LBUTTONUP => Some(CallbackAction::Primary(MenuAnchor::Cursor)),
+        WIN32_NIN_KEYSELECT => Some(CallbackAction::Primary(MenuAnchor::IconOrCursor)),
+        WIN32_WM_RBUTTONUP => Some(CallbackAction::ContextMenu(MenuAnchor::Cursor)),
+        WIN32_WM_CONTEXTMENU => Some(CallbackAction::ContextMenu(MenuAnchor::IconOrCursor)),
+        _ => None,
+    }
+}
+
+/// Computes the popup menu screen point `[x, y]` from the requested [`MenuAnchor`], optional icon
+/// rectangle `[x, y, width, height]`, and optional cursor position `[x, y]`.
+pub(super) fn resolve_anchor_point(
+    anchor: MenuAnchor,
+    icon_rect: Option<[i32; 4]>,
+    cursor: Option<[i32; 2]>,
+) -> [i32; 2] {
+    let icon_center =
+        icon_rect.map(|[x, y, w, h]| [x.saturating_add(w / 2), y.saturating_add(h / 2)]);
+    match anchor {
+        MenuAnchor::Cursor => cursor.or(icon_center).unwrap_or([0, 0]),
+        MenuAnchor::IconOrCursor => icon_center.or(cursor).unwrap_or([0, 0]),
+    }
+}
+
+/// Resolves a `TrackPopupMenu(..., TPM_RETURNCMD, ...)` return value (`1`-based index) to the
+/// picked enabled item's id.
+pub(super) fn picked_menu_item_id(menu: &[TrayItem], picked: i32) -> Option<String> {
+    let index = usize::try_from(picked).ok()?.checked_sub(1)?;
+    match menu.get(index) {
+        Some(
+            TrayItem::Action { id, enabled: true, .. }
+            | TrayItem::Check { id, enabled: true, .. },
+        ) => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// Whether the notification icon is currently registered with Explorer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum IconState {
+    /// Initial `NIM_ADD` (or a `TaskbarCreated` re-add) failed while the shell was unavailable;
+    /// the hidden top-level window stays alive to register when `"TaskbarCreated"` arrives or on
+    /// a later tooltip/icon update.
+    #[default]
+    Pending,
+    /// `Shell_NotifyIconW(NIM_ADD, ...)` succeeded.
+    Registered,
+}
+
+/// Which `Shell_NotifyIconW` action an `UPDATE` message should execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UpdateOp {
+    Add,
+    Modify,
+}
+
+/// Returns whether an incoming Win32 message matches the registered `"TaskbarCreated"` broadcast.
+///
+/// Guards against `taskbar_created == 0` (when `RegisterWindowMessageW` failed), which would
+/// otherwise collide with `WM_NULL`.
+pub(super) fn is_taskbar_created(message: u32, taskbar_created: u32) -> bool {
+    taskbar_created != 0 && message == taskbar_created
+}
+
+/// Returns whether `create()` should keep the hidden top-level window alive after initial
+/// `NIM_ADD` fails so Explorer startup can register the icon via `"TaskbarCreated"`.
+pub(super) fn retain_window_on_add_failure(taskbar_created: u32) -> bool {
+    taskbar_created != 0
+}
+
+/// Updates [`IconState`] after an `NIM_ADD` attempt (initial creation or `"TaskbarCreated"`).
+pub(super) fn icon_state_after_add(added: bool) -> IconState {
+    if added { IconState::Registered } else { IconState::Pending }
+}
+
+/// Picks `NIM_ADD` while still [`IconState::Pending`] so live updates recover once Explorer is
+/// ready, and `NIM_MODIFY` once [`IconState::Registered`].
+pub(super) fn update_op(state: IconState) -> UpdateOp {
+    match state {
+        IconState::Pending => UpdateOp::Add,
+        IconState::Registered => UpdateOp::Modify,
+    }
+}
+
+/// Updates [`IconState`] after executing [`update_op`].
+pub(super) fn icon_state_after_update(state: IconState, succeeded: bool) -> IconState {
+    match state {
+        IconState::Pending => icon_state_after_add(succeeded),
+        IconState::Registered => IconState::Registered,
+    }
+}
+
+/// Explicit lifecycle state for the tray thread's modal `TrackPopupMenu` loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum MenuPhase {
+    #[default]
+    Idle,
+    /// Emitting `TrayEvent::MenuOpened` and checking `SetForegroundWindow` admission.
+    Preparing { anchor: MenuAnchor },
+    /// Inside `TrackPopupMenu`'s nested modal message loop.
+    Tracking,
+    /// A new menu request arrived during `Tracking`; cancellation was requested (`EndMenu` or
+    /// `WM_CANCELMODE`), any raced command must be discarded, and a deferred reopen message will
+    /// be posted after `WM_NULL`.
+    Cancelling { reopen: MenuAnchor },
+    /// `WM_NULL` and the deferred reopen message have been posted; awaiting dispatch.
+    ReopenPosted { anchor: MenuAnchor },
+    /// `WM_DESTROY` ran; suppress further opens, command dispatch, and deferred reopens.
+    Closing,
+}
+
+/// Immediate action returned by [`MenuPhase::request_open`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpenAction {
+    /// Proceed to emit `TrayEvent::MenuOpened`, snapshot items, check foreground, and track.
+    Start,
+    /// Cancel the active modal `TrackPopupMenu` loop (`EndMenu`, fallback `WM_CANCELMODE`).
+    CancelActive,
+    /// Coalesced into an active prepare, cancel, queued reopen, or teardown; no Win32 call now.
+    Coalesced,
+}
+
+/// Outcome returned by [`MenuPhase::finish_tracking`] after `TrackPopupMenu` exits and `WM_NULL`
+/// has been posted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FinishAction {
+    /// Normal exit: accept the picked command id if enabled.
+    AcceptCommand,
+    /// Cancelled for replacement: discard any raced command id and post `REOPEN_MENU`.
+    DiscardAndPostReopen,
+    /// Window is closing (or unexpected state): discard any returned command id.
+    Discard,
+}
+
+impl MenuPhase {
+    /// Handles a request to open the tray popup menu at `anchor`.
+    pub(super) fn request_open(&mut self, anchor: MenuAnchor) -> OpenAction {
+        match *self {
+            Self::Idle => {
+                *self = Self::Preparing { anchor };
+                OpenAction::Start
+            }
+            Self::Preparing { .. } => {
+                *self = Self::Preparing { anchor };
+                OpenAction::Coalesced
+            }
+            Self::Tracking => {
+                *self = Self::Cancelling { reopen: anchor };
+                OpenAction::CancelActive
+            }
+            Self::Cancelling { .. } => {
+                *self = Self::Cancelling { reopen: anchor };
+                OpenAction::Coalesced
+            }
+            Self::ReopenPosted { .. } => {
+                *self = Self::ReopenPosted { anchor };
+                OpenAction::Coalesced
+            }
+            Self::Closing => OpenAction::Coalesced,
+        }
+    }
+
+    /// Aborts preparation (empty menu or denied foreground admission), returning to [`Self::Idle`]
+    /// unless the window is already [`Self::Closing`].
+    pub(super) fn abort_prepare(&mut self) {
+        if matches!(*self, Self::Preparing { .. }) {
+            *self = Self::Idle;
+        }
+    }
+
+    /// Moves from [`Self::Preparing`] into [`Self::Tracking`], returning the latest anchor, or
+    /// `None` if teardown began during preparation.
+    pub(super) fn begin_tracking(&mut self) -> Option<MenuAnchor> {
+        match *self {
+            Self::Preparing { anchor } => {
+                *self = Self::Tracking;
+                Some(anchor)
+            }
+            _ => None,
+        }
+    }
+
+    /// Completes modal tracking after `TrackPopupMenu` returns and `WM_NULL` has been posted.
+    pub(super) fn finish_tracking(&mut self) -> FinishAction {
+        match *self {
+            Self::Tracking => {
+                *self = Self::Idle;
+                FinishAction::AcceptCommand
+            }
+            Self::Cancelling { reopen } => {
+                *self = Self::ReopenPosted { anchor: reopen };
+                FinishAction::DiscardAndPostReopen
+            }
+            Self::Closing => FinishAction::Discard,
+            Self::Idle | Self::Preparing { .. } | Self::ReopenPosted { .. } => {
+                *self = Self::Idle;
+                FinishAction::Discard
+            }
+        }
+    }
+
+    /// Resets [`Self::ReopenPosted`] back to [`Self::Idle`] if posting the deferred reopen fails.
+    pub(super) fn reopen_post_failed(&mut self) {
+        if matches!(*self, Self::ReopenPosted { .. }) {
+            *self = Self::Idle;
+        }
+    }
+
+    /// Consumes a queued deferred reopen when `REOPEN_MENU` is dispatched.
+    pub(super) fn take_reopen(&mut self) -> Option<MenuAnchor> {
+        match *self {
+            Self::ReopenPosted { anchor } => {
+                *self = Self::Idle;
+                Some(anchor)
+            }
+            _ => None,
+        }
+    }
+
+    /// Marks the tray window as destroying.
+    pub(super) fn mark_closing(&mut self) {
+        *self = Self::Closing;
+    }
+
+    /// Drop-guard safety reset if a panic unwinds mid-prepare or mid-track.
+    pub(super) fn unwind_reset(&mut self) {
+        if matches!(*self, Self::Preparing { .. } | Self::Tracking | Self::Cancelling { .. }) {
+            *self = Self::Idle;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "win32_state_tests.rs"]
+mod tests;
