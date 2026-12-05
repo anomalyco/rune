@@ -14,6 +14,13 @@ impl VirtualList {
         self.known.get(row).copied().flatten()
     }
 
+    /// Whether at least one row currently has an app-supplied known height
+    /// (`El::virtual_row_heights`).
+    #[inline]
+    pub(crate) fn has_known_heights(&self) -> bool {
+        !self.known.is_empty()
+    }
+
     /// Applies known per-item heights from `height_at` (`0..self.keys.len()`).
     ///
     /// - A row whose known height did not change keeps any measured layout height.

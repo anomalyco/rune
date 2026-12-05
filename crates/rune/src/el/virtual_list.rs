@@ -361,7 +361,7 @@ impl VirtualList {
     }
 
     /// The rows' extent, their padding included.
-    fn extent(&self) -> f32 {
+    pub(crate) fn extent(&self) -> f32 {
         self.pad_start() + self.prefix(self.row_count()) + self.pad_end()
     }
 

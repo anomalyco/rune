@@ -1,7 +1,8 @@
 use super::*;
 use crate::el::ElFlags;
 
-mod virtuals;
+pub(super) mod virtuals;
+pub(in crate::runtime) use virtuals::resize_proportion::ResizeProportions;
 
 /// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
 /// retry measures again because a virtual window fell short; past eight retries the pass is
@@ -155,6 +156,7 @@ impl RuntimeCore {
             next_id: &mut self.tree.next_id,
             scrolls: &mut self.scroll.scrolls,
             scroll_requests: &self.scroll.requests,
+            resize_proportions: &mut self.commit.resize_proportions,
             touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals,
             virtual_items: &mut self.commit.virtual_items,
@@ -326,7 +328,7 @@ impl Measurement<'_> {
             // Degenerate zero-height runs fall back to a full measurement instead of
             // an unbounded retry loop. Normal transcripts need one pass.
             let mut vm = self.measure_view(text, tx, self.pass.forced());
-            if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom()) { break vm; }
+            if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom(), Some(tx)) { break vm; }
             memo_reuse::restore_moved_nodes(self.nodes, &mut vm.nodes, &vm.reused, &vm.taken);
             vm.nodes.clear();
             *self.spare_nodes = vm.nodes;

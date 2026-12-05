@@ -3,11 +3,12 @@
 use super::*;
 
 mod keeps;
+pub(in crate::runtime) mod resize_proportion;
 
 impl Measurement<'_> {
     /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
     /// above the viewport adjust the scroll offset by exactly the same amount.
-    pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], pin_bottom: bool) -> bool {
+    pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
         let mut retry = false;
         for (path, v) in self.virtuals.iter_mut() {
             let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list) else { continue };
@@ -65,14 +66,10 @@ impl Measurement<'_> {
             let kept = self.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
             let held = !v.horizontal && ((pin_bottom && sticky) || (!kept && self.scrolls.get(&scroll.id).map_or(sticky, |s| s.pinned())));
             let owned = self.scroll_requests.owns(&v.scroll_path);
-            if !held && !owned {
-                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll.id, v.horizontal, v.anchor_delta());
-            }
-            let offset = self.scrolls.get(&scroll.id).map_or(0.0, |st| {
-                if v.horizontal { st.x.offset as f32 } else { st.offset as f32 }
-            });
-            let (offset, pinned) = v.locate(offset, held);
-            retry |= v.viewport_uncovered(offset, pinned);
+            retry |= resize_proportion::finish_measured(
+                self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
+                resize_proportion::ConfirmInput { committing: self.committing, nodes, scroll_idx: si, list_path: path, held, owned, tx, touch_scroll: *self.touch_scroll },
+            );
         }
         retry
     }
@@ -168,7 +165,7 @@ impl Measurement<'_> {
         // A virtual stack windows against the nearest scroll viewport around it, its rows' lists
         // included: a list in a row windows against the same viewport (`VirtualList::nested`).
         let scroll = match el.cold.scroll {
-            Some(s) => Some(ScrollCtx { path: path.as_str(), sticky: s.stick_bottom, axes: el.cold.scroll_axes, bound_w, bound, nested: false, no_anchor: el.cold.scroll_edges.no_anchor }),
+            Some(s) => Some(ScrollCtx::from_el(path.as_str(), s.stick_bottom, el, bound_w, bound)),
             None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, ..sc }),
         };
         let child_sx = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
@@ -191,14 +188,15 @@ impl Measurement<'_> {
             assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
         }
         let has_scroll = scroll.is_some();
-        let ScrollCtx { path: scroll_path, sticky, axes: scroll_axes, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor } = scroll.unwrap_or_else(|| {
+        let scroll_ctx = scroll.unwrap_or_else(|| {
             warn_virtual_once(
                 self.key_warnings,
                 format!("missing-scroll:{path}"),
                 format!("virtual stack at {path:?} is not inside a scroll viewport; wrap it in `.scroll(..)` or set `scrollY = true`"),
             );
-            ScrollCtx { path, sticky: false, axes: if horizontal { crate::el::ScrollAxes::X } else { crate::el::ScrollAxes::Y }, bound_w: self.viewport.0, bound: self.viewport.1, nested: false, no_anchor: true }
+            ScrollCtx { path, sticky: false, axes: if horizontal { crate::el::ScrollAxes::X } else { crate::el::ScrollAxes::Y }, bound_w: self.viewport.0, bound: self.viewport.1, exact_w: None, exact_h: None, nested: false, no_anchor: true, anchor: false, resize_proportion: false }
         });
+        let ScrollCtx { path: scroll_path, sticky, axes: scroll_axes, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, .. } = scroll_ctx;
         if has_scroll && horizontal && !scroll_axes.x() {
             warn_virtual_once(
                 self.key_warnings,
@@ -404,17 +402,30 @@ impl Measurement<'_> {
         let heights_changed = v.sync_known_heights(el.cold.virtual_row_heights.as_ref(), state, whole_rows);
         v.anchor = anchor;
         let owned = self.scroll_requests.owns(scroll_path);
-        let delta = if held || owned { 0.0 } else { v.anchor_delta() };
-        offset = (offset + delta).max(0.0);
-        if !held && !owned
-            && let Some(&scroll_id) = self.path_ids.get(scroll_path)
+        let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
+            && let Some(new_scroll) = self.resize_proportions.predict(resize_proportion::PredictInput {
+                committing: self.committing, hold_windows: self.hold_windows, trusts_estimates: self.pass.trusts_estimates(),
+                viewport: self.viewport, root_old_size: self.nodes.first().map(|r| (r.local.w, r.local.h)),
+                old_list_h: list.map(|li| self.nodes[li].local.h), scroll_id, scroll_ctx, list_path: path,
+                heights_changed, held, owned, tx, touch_scroll: *self.touch_scroll, nodes: self.nodes,
+            }, v, self.scrolls)
         {
-            scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
-        }
-        // Rows new since the last commit spread over frames, unless this pass is a retry to
-        // fill the viewport or a settle. A list's first showing is all new rows: it mounts
-        // its viewport and a budget of overscan, and the rest fills over the next frames.
-        let budget = v.indexed && self.pass.spreads_rows() && !tx.commit.lands();
+            v.anchor = None;
+            offset = v.locate(new_scroll, false).0;
+            true
+        } else {
+            let delta = if held || owned { 0.0 } else { v.anchor_delta() };
+            offset = (offset + delta).max(0.0);
+            if !held && !owned && let Some(&scroll_id) = self.path_ids.get(scroll_path) {
+                let before = self.scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
+                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
+                if !horizontal && let Some(st) = self.scrolls.get(&scroll_id) {
+                    self.resize_proportions.note_anchor_shift(scroll_id, st.offset - before);
+                }
+            }
+            false
+        };
+        let budget = v.indexed && self.pass.spreads_rows() && !tx.commit.lands() && !rescaled;
         let shown = std::mem::take(&mut v.shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
@@ -696,31 +707,30 @@ fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + '_ {
 /// windowed without expanding: a list built from children, or a memo given extra children.
 #[derive(Clone, Copy)]
 pub(super) struct ScrollCtx<'a> {
-    path: &'a str,
-    sticky: bool,
-    axes: crate::el::ScrollAxes,
-    bound_w: f32,
-    bound: f32,
-    nested: bool,
-    no_anchor: bool,
+    pub(super) path: &'a str, pub(super) sticky: bool, axes: crate::el::ScrollAxes,
+    pub(super) bound_w: f32, pub(super) bound: f32, pub(super) exact_w: Option<f32>, pub(super) exact_h: Option<f32>,
+    nested: bool, no_anchor: bool, pub(super) anchor: bool, pub(super) resize_proportion: bool,
+}
+
+impl<'a> ScrollCtx<'a> {
+    fn from_el(path: &'a str, sticky: bool, el: &El, bound_w: f32, bound: f32) -> Self {
+        let (exact_w, exact_h) = resize_proportion::exact_size(&el.style);
+        let e = el.cold.scroll_edges;
+        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion }
+    }
 }
 
 struct OwnedScrollCtx {
-    path: String,
-    sticky: bool,
-    axes: crate::el::ScrollAxes,
-    bound_w: f32,
-    bound: f32,
-    nested: bool,
-    no_anchor: bool,
+    path: String, sticky: bool, axes: crate::el::ScrollAxes, bound_w: f32, bound: f32,
+    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, no_anchor: bool, anchor: bool, resize_proportion: bool,
 }
 
 impl OwnedScrollCtx {
     fn from_ctx(c: ScrollCtx<'_>) -> Self {
-        Self { path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound, nested: c.nested, no_anchor: c.no_anchor }
+        Self { path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound, exact_w: c.exact_w, exact_h: c.exact_h, nested: c.nested, no_anchor: c.no_anchor, anchor: c.anchor, resize_proportion: c.resize_proportion }
     }
     fn as_ref(&self) -> ScrollCtx<'_> {
-        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, nested: self.nested, no_anchor: self.no_anchor }
+        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, exact_w: self.exact_w, exact_h: self.exact_h, nested: self.nested, no_anchor: self.no_anchor, anchor: self.anchor, resize_proportion: self.resize_proportion }
     }
 }
 
@@ -753,7 +763,7 @@ fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bou
     let bounds_x = crate::el::virtual_list::child_bounds_x(&el.style, scrolls_x, bound_w, kids);
     let bounds = crate::el::virtual_list::child_bounds(&el.style, scrolls_y, bound, kids);
     let scroll = match el.cold.scroll {
-        Some(s) => Some(ScrollCtx { path, sticky: s.stick_bottom, axes: el.cold.scroll_axes, bound_w, bound, nested: false, no_anchor: el.cold.scroll_edges.no_anchor }),
+        Some(s) => Some(ScrollCtx::from_el(path, s.stick_bottom, el, bound_w, bound)),
         None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, ..sc }),
     };
     kids.iter().enumerate().filter(|(_, c)| c.flags.has(ElFlags::HAS_VIRTUAL)).all(|(i, child)| {
