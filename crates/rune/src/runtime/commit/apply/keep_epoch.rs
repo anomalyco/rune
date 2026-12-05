@@ -188,7 +188,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         return true;
     }
     let crate::el::FocusSpec {
-        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, order, group,
+        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, tab_always, order, group,
         directional, selected, reveal_selected, selected_row, preserve_on_press, ring, ring_radius,
         within, ring_off, flat_within, within_keyboard, ring_for, default, press_on_return, highlight,
         fill, border, follows, return_to, below, hover_below, wheel_dismiss, set_value, step,
@@ -201,6 +201,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         && a.disabled == *disabled
         && a.press_focus == *press_focus
         && a.autofocus == *autofocus
+        && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
         && a.directional == *directional

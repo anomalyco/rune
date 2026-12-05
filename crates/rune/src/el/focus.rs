@@ -25,6 +25,8 @@ pub(crate) struct FocusSpec {
     pub press_focus: PressFocus,
     /// [`crate::El::autofocus`].
     pub autofocus: bool,
+    /// [`crate::El::tab_always`]: stay in `Tab` order even when Full Keyboard Access is off.
+    pub tab_always: bool,
     pub order: i32,
     pub group: bool,
     /// [`crate::El::directional_focus`]: unhandled arrow keys move focus geometrically among
@@ -93,6 +95,7 @@ impl crate::cold::Empty for FocusSpec {
         disabled: false,
         press_focus: PressFocus::Default,
         autofocus: false,
+        tab_always: false,
         order: 0,
         group: false,
         directional: false,
@@ -246,6 +249,39 @@ impl El {
     pub fn tab_index(mut self, order: i32) -> Self {
         if order != 0 || !self.cold.focus.is_empty() {
             self.cold_mut().focus.order = order;
+        }
+        self
+    }
+    /// Keep this control in the `Tab` / `Shift+Tab` order even when system Full Keyboard Access
+    /// is off and [`App::tab_visits_controls`](crate::App::tab_visits_controls) is `false`.
+    ///
+    /// On macOS with Keyboard navigation off, `Tab` visits only text fields, caret-browsing text,
+    /// list groups (`listbox`, `list`, `tree`, `grid`), and controls with [`El::on_key`]. Set this
+    /// to opt an individual focusable control (such as an [`El::press_on_return`] action) into
+    /// that restricted ring without turning on `App::tab_visits_controls(true)` window-wide or
+    /// attaching a dummy `on_key` handler. On a [`El::focus_group`] container, admits the group's
+    /// active Tab stop item as list groups do.
+    ///
+    /// Does not make an element focusable on its own, alter pointer-press focus or accessibility
+    /// roles, or bypass [`El::disabled`], [`El::focusable(false)`](Self::focusable),
+    /// [`El::tab_index(-1)`](Self::tab_index), [`El::inert`], or modal/key-layer boundaries.
+    /// Passing `false` clears an earlier `tab_always(true)`.
+    ///
+    /// ```
+    /// use rune::{El, el};
+    ///
+    /// struct App { refreshes: usize }
+    /// let _btn: El = el()
+    ///     .role("button")
+    ///     .label("Refresh")
+    ///     .focusable(true)
+    ///     .press_on_return()
+    ///     .tab_always(true)
+    ///     .on_press(|s: &mut App| s.refreshes += 1);
+    /// ```
+    pub fn tab_always(mut self, enabled: bool) -> Self {
+        if enabled || !self.cold.focus.is_empty() {
+            self.cold_mut().focus.tab_always = enabled;
         }
         self
     }
