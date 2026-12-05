@@ -197,10 +197,28 @@ fn gpu_limits_child() {
                 limits.max_immediate_size = u32::MAX;
             });
             let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-            assert_eq!(gpu.device.limits().max_immediate_size, 0, "IMMEDIATES was not requested");
+            let adapter_limits = gpu.adapter.limits();
+            let device_limits = gpu.device.limits();
+            if crate::gpu::backend::native(&gpu.device) {
+                // Rune's native Metal backend enables `IMMEDIATES` via `free_features`, so
+                // `max_immediate_size` clamps to the adapter's cap (4096) when enabled and still
+                // gates to 0 when `IMMEDIATES` is absent.
+                assert!(
+                    gpu.device.features().contains(wgpu::Features::IMMEDIATES),
+                    "free on the native backend, so always enabled",
+                );
+                assert_eq!(device_limits.max_immediate_size, adapter_limits.max_immediate_size);
+                assert_eq!(
+                    Gpu::required_device_limits_for(&adapter_limits, wgpu::Features::empty()).max_immediate_size,
+                    0,
+                    "IMMEDIATES was not requested",
+                );
+            } else {
+                assert_eq!(device_limits.max_immediate_size, 0, "IMMEDIATES was not requested");
+            }
             assert_eq!(
-                gpu.device.limits().max_texture_array_layers,
-                gpu.adapter.limits().max_texture_array_layers,
+                device_limits.max_texture_array_layers,
+                adapter_limits.max_texture_array_layers,
             );
         }
         "web-paths" => {

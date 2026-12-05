@@ -403,13 +403,17 @@ fn text_focused_reports_in_key_modifier_pointer_poll_and_update_handlers() {
     run_all_handlers(&mut rt, true, "focused editable field");
     assert!(!rt.state.key_preview.is_empty() && rt.state.key_preview.iter().all(|&v| v));
 
-    // 4. Ctrl+A inside the field followed by Ctrl release: window on_key sees text_focused == true
-    //    on the trailing Ctrl release so a lone-Ctrl tap handler ignores it.
+    // 4. Select All (Cmd+A on macOS/iOS, Ctrl+A elsewhere) inside the field followed by releasing
+    //    the primary modifier: the field consumes Select All, and window on_key sees
+    //    text_focused == true on both the modifier press and the trailing release so a lone-tap
+    //    modifier handler ignores it.
     rt.state.edit.insert("hello");
     rt.state.clear_logs();
-    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let mac = cfg!(any(target_os = "macos", target_os = "ios"));
+    let primary_key = if mac { PhysicalKeyCode::SuperLeft } else { PhysicalKeyCode::ControlLeft };
+    let primary = Mods { cmd: true, ctrl: !mac, logo: mac, ..Mods::default() };
     rt.physical_input(PhysicalInput::Key {
-        key: PhysicalKeyCode::ControlLeft,
+        key: primary_key,
         mods: Mods::default(),
         pressed: true,
         repeat: false,
@@ -420,26 +424,30 @@ fn text_focused_reports_in_key_modifier_pointer_poll_and_update_handlers() {
     rt.physical_key_input(
         PhysicalInput::Key {
             key: PhysicalKeyCode::KeyA,
-            mods: ctrl,
+            mods: primary,
             pressed: true,
             repeat: false,
             text: None,
             consumed_mods: Default::default(),
         },
-        KeyEvent { key: Key::Command('a'), mods: ctrl },
+        KeyEvent { key: Key::Command('a'), mods: primary },
         Some('a'),
     );
     rt.frame(0.0);
     rt.physical_input(PhysicalInput::Key {
-        key: PhysicalKeyCode::ControlLeft,
-        mods: ctrl,
+        key: primary_key,
+        mods: primary,
         pressed: false,
         repeat: false,
         text: None,
         consumed_mods: Default::default(),
     });
     rt.frame(0.0);
-    assert_eq!(rt.state.on_key, vec![true, true], "both Ctrl press and release after Ctrl+A see text_focused");
+    assert_eq!(
+        rt.state.on_key,
+        vec![true, true],
+        "both primary modifier press and release after Select All see text_focused",
+    );
 }
 
 #[test]
