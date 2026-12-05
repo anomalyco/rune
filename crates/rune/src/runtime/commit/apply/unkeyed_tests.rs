@@ -430,3 +430,32 @@ fn check_unkeyed_shifts_matches_full_scan_with_ordered_reordered_and_unkeyed_reu
     assert_eq!(exp2.1.len(), 1, "unkeyed span root with interactive child must warn");
     assert_eq!(run2(&unkeyed_span), exp2);
 }
+
+#[test]
+fn skip_ranges_handles_trailing_reordered_and_oob_spans_at_slice_end() {
+    use crate::runtime::memo_reuse::ReusedSpan;
+    let collect = |reused: &[ReusedSpan], old_len: usize, new_len: usize, use_old: bool| {
+        let skip = super::SkipRanges::build(reused, old_len, new_len, use_old);
+        let len = if use_old { old_len } else { new_len };
+        let mut out = Vec::new();
+        skip.for_each_index(len, |i| out.push(i));
+        out
+    };
+
+    // Ordered trailing span ending exactly at `len` (`Inline` path) plus ignored OOB span.
+    let inline = [
+        ReusedSpan { new_start: 1, old_start: 1, len: 3, same_path: true, moved: false },
+        ReusedSpan { new_start: 5, old_start: 5, len: 3, same_path: true, moved: false },
+        ReusedSpan { new_start: 6, old_start: 6, len: 4, same_path: true, moved: false },
+    ];
+    assert_eq!(collect(&inline, 8, 8, true), vec![0, 1, 4, 5]);
+    assert_eq!(collect(&inline, 8, 8, false), vec![0, 1, 4, 5]);
+
+    // Reordered trailing spans ending exactly at `len` (`Sorted` path).
+    let sorted = [
+        ReusedSpan { new_start: 1, old_start: 5, len: 3, same_path: true, moved: false },
+        ReusedSpan { new_start: 5, old_start: 1, len: 3, same_path: true, moved: false },
+    ];
+    assert_eq!(collect(&sorted, 8, 8, true), vec![0, 1, 4, 5]);
+    assert_eq!(collect(&sorted, 8, 8, false), vec![0, 1, 4, 5]);
+}
