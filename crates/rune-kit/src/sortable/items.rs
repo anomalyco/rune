@@ -1,7 +1,7 @@
 //! Item, group, drag-presentation builders, stable key helpers, and shared slot styling for
 //! [`SortableList`](super::SortableList).
 
-use rune::{Anim, El, MotionIntent, Spring, Transition, el, text};
+use rune::{Anim, El, LayoutHandler, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
 
 use super::machine::{SortableState, SortableTarget};
 use super::measure::SortableMeasure;
@@ -106,13 +106,23 @@ pub struct SortableItem {
     pub(crate) content: El,
     pub(crate) selected: bool,
     pub(crate) allow_drop_onto: Option<bool>,
+    pub(crate) on_press: Option<TxHandler>,
+    pub(crate) on_double_press: Option<TxHandler>,
 }
 
 impl SortableItem {
     /// Creates a sortable item with a stable `id`, accessible `label` (used for screen-reader
     /// announcements and `El::label`), and arbitrary `content` element.
     pub fn new(id: impl Into<String>, label: impl Into<String>, content: El) -> Self {
-        Self { id: id.into(), label: label.into(), content, selected: false, allow_drop_onto: None }
+        Self {
+            id: id.into(),
+            label: label.into(),
+            content,
+            selected: false,
+            allow_drop_onto: None,
+            on_press: None,
+            on_double_press: None,
+        }
     }
 
     /// Marks this item as selected for multi-item pointer drags (default `false`).
@@ -138,6 +148,47 @@ impl SortableItem {
         self.allow_drop_onto = Some(allow);
         self
     }
+
+    /// Runs when this row is clicked without dragging past click slop, installed directly on the
+    /// sortable item slot alongside `on_drag` so single clicks, double clicks, and drags in any
+    /// direction share one `"listitem"` target without adding an extra Tab stop.
+    pub fn on_press<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_press_tx(move |s: &mut S, _| f(s))
+    }
+
+    /// Like [`Self::on_press`], passing [`Tx`].
+    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_press = Some(TxHandler::new(f));
+        self
+    }
+
+    /// Runs on the second click of a double-click on this item slot (pointer only; suppressed when
+    /// either press drags past click slop).
+    pub fn on_double_press<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_double_press_tx(move |s: &mut S, _| f(s))
+    }
+
+    /// Like [`Self::on_double_press`], passing [`Tx`].
+    pub fn on_double_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_double_press = Some(TxHandler::new(f));
+        self
+    }
+}
+
+/// Attaches optional slot-level press and double-press handlers while keeping the slot's
+/// `"listitem"` role intact.
+pub(crate) fn attach_item_press_handlers(
+    mut slot: El,
+    on_press: Option<TxHandler>,
+    on_double_press: Option<TxHandler>,
+) -> El {
+    if let Some(h) = on_press {
+        slot = slot.on_press_handler(h);
+    }
+    if let Some(h) = on_double_press {
+        slot = slot.on_double_press_handler(h);
+    }
+    slot
 }
 
 /// A named group inside a [`SortableList`](super::SortableList), supporting cross-group moves,
@@ -379,19 +430,33 @@ pub(crate) fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
         .child(text(count.to_string()).font(k.ty.small_medium).color(k.c.text_contrast))
 }
 
+pub(crate) struct ScrollWrapOptions {
+    pub no_scroll_anchor: bool,
+    pub on_viewport_layout: Option<LayoutHandler>,
+    pub decorate_viewport: Option<Box<dyn FnOnce(El) -> El>>,
+}
+
 pub(crate) fn wrap_with_scroll(
     list_key: &str,
     list: El,
     ghost_el: Option<El>,
     scroll: Option<rune::ScrollSpec>,
+    opts: ScrollWrapOptions,
     measure: &std::rc::Rc<SortableMeasure>,
 ) -> El {
     if let Some(spec) = scroll {
         let sk = scroll_viewport_key(list_key);
-        let viewport = super::measure::watch_scroll_inner(
-            rune::col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list),
-            measure,
-        );
+        let mut viewport = rune::col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list);
+        if opts.no_scroll_anchor {
+            viewport = viewport.no_scroll_anchor();
+        }
+        if let Some(layout) = opts.on_viewport_layout {
+            viewport = viewport.chain_on_layout_handler(layout);
+        }
+        if let Some(decorate) = opts.decorate_viewport {
+            viewport = decorate(viewport);
+        }
+        let viewport = super::measure::watch_scroll_inner(viewport, measure);
         el().key(format!("{list_key}-host"))
             .w_full()
             .h_full()

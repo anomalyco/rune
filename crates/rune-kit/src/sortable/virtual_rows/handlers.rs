@@ -14,7 +14,7 @@ use super::super::handlers::{
 use super::super::items::{SortableDragPresentation, item_key};
 use super::super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::super::machine::{
-    PointerCommit, SortableEffect, SortableKeyboardMode, SortableMove, SortableMultiMove,
+    PointerCommit, SLOP, SortableEffect, SortableKeyboardMode, SortableMove, SortableMultiMove,
     SortablePhase, SortableState,
 };
 use super::super::measure::SortableMeasure;
@@ -278,12 +278,18 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
     }
 
     // Pointer drag handler (virtual-window midpoints + display-frame-paced edge auto-scroll).
+    // Claim vertical drags from pressable descendants (e.g. whole-row on_press/on_double_press)
+    // once pointer travel passes SLOP so clicks/double-clicks stay with the child while vertical
+    // drags reorder the slot.
     {
         let ctx = ctx.clone();
         let item = item.clone();
-        slot = slot.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            handle_virtual_drag(s, d, tx, &ctx, &item);
-        });
+        slot = slot
+            .claims_drag_axis(false)
+            .drag_threshold(SLOP)
+            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                handle_virtual_drag(s, d, tx, &ctx, &item);
+            });
     }
 
     if ctx.keyboard_mode == SortableKeyboardMode::Disabled {
