@@ -2,6 +2,8 @@
 
 use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 
+use super::super::key_index::Relations;
+use super::super::node::A11yModalMask;
 use super::{ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, element_id, hash_str, link_id, mix, rect, round};
 use crate::runtime::RuntimeCore;
 
@@ -10,11 +12,17 @@ impl RuntimeCore {
     /// says: a text its name already holds, or a nameless part. Chromium makes a button's or a
     /// link's content one leaf; a reader moving item by item would hear its words twice. What
     /// adds words, or takes a press or focus, stays.
-    fn a11y_repeats_control(&self, i: usize, slot: &Slot, spoken: &mut rustc_hash::FxHashMap<usize, Option<String>>) -> bool {
+    fn a11y_repeats_control(
+        &self,
+        i: usize,
+        slot: &Slot,
+        spoken: &mut rustc_hash::FxHashMap<usize, Option<String>>,
+        rels: &Relations<'_>,
+    ) -> bool {
         let Some(c) = slot.element.filter(|_| crate::a11y::roles::leaf_control(slot.role)) else { return false };
         let n = &self.tree.nodes[i];
         if n.is_secure() || n.input.is_some() || self.can_focus(i) || n.handlers.get().is_some_and(|h| h.has_primary()) { return false; }
-        let Some(name) = spoken.entry(c).or_insert_with(|| self.a11y_control_words(c, slot.role)).as_deref() else { return false };
+        let Some(name) = spoken.entry(c).or_insert_with(|| self.a11y_control_words(c, slot.role, rels)).as_deref() else { return false };
         match n.text.as_deref() {
             Some(t) => {
                 let spoken = super::super::text::spoken_text(t);
@@ -28,11 +36,11 @@ impl RuntimeCore {
 
     /// What control `c` says as its name, when the tree doesn't need its content to say it
     /// (AccessKit names an unlabelled button from the texts inside it, so those stay).
-    fn a11y_control_words(&self, c: usize, role: Role) -> Option<String> {
+    fn a11y_control_words(&self, c: usize, role: Role, rels: &Relations<'_>) -> Option<String> {
         let n = &self.tree.nodes[c];
         if n.is_secure() { return None; }
         n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
-            .or_else(|| n.a11y.more.as_deref().and_then(|m| m.labelled_by.as_deref()).and_then(|k| self.a11y_keyed(c, k)).map(|j| self.a11y_words(j)))
+            .or_else(|| n.a11y.more.as_deref().and_then(|m| m.labelled_by.as_deref()).and_then(|k| rels.keyed(self, c, k)).map(|j| self.a11y_words(j)))
             .or_else(|| crate::a11y::roles::named_from_content(role).then(|| self.a11y_words(c)))
             .filter(|w| !w.trim().is_empty())
             .or_else(|| {
@@ -43,7 +51,7 @@ impl RuntimeCore {
     }
 
     /// One pass over the elements: which are nodes, where they sit, and their fingerprints.
-    pub(super) fn a11y_walk(&self) -> Found {
+    pub(super) fn a11y_walk(&self, modal_mask: Option<&A11yModalMask>, rels: &Relations<'_>) -> Found {
         let n_nodes = self.tree.nodes.len();
         let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
         let root_walk = Walk { clip_y: [0.0, self.viewport.1], ..Walk::default() };
@@ -51,19 +59,30 @@ impl RuntimeCore {
         let mut kids = Vec::with_capacity(n_nodes / 2 + 2);
         let mut walk = vec![root_walk; n_nodes];
         let mut scrollers = Vec::new();
+        let mut sticky_nodes = Vec::new();
         let mut long_fields = Vec::new();
         let mut modal_hidden_live = Vec::new();
         let mut focus = ROOT;
         let focused = self.focused_index();
+        let has_sticky = self.tree.has_sticky();
         let content = self.a11y_content_prints();
         let mut spoken = rustc_hash::FxHashMap::default();
         // Behind an open modal the tree holds the modal, its ancestors, and (for an anchored
         // popup modal such as a menu or listbox) its anchor trigger and enclosing modal context.
-        let modal_mask = self.a11y_modal_mask();
         for i in 0..n_nodes {
             let n = &self.tree.nodes[i];
             let up = n.parent.map_or(root_walk, |p| walk[p]);
-            let mut w = Walk { slot: up.slot, gone: up.gone || up.secure, modal_gone: up.modal_gone, shift: up.shift, scrolled: up.scrolled, clip_y: up.clip_y, secure: up.secure || n.is_secure(), delegated_a11y: up.delegated_a11y };
+            let mut w = Walk {
+                slot: up.slot,
+                gone: up.gone || up.secure,
+                modal_gone: up.modal_gone,
+                shift: up.shift,
+                scrolled: up.scrolled,
+                in_sticky: up.in_sticky || self.has_anchor(i) || (has_sticky && self.sticky_of(i).is_some()),
+                clip_y: up.clip_y,
+                secure: up.secure || n.is_secure(),
+                delegated_a11y: up.delegated_a11y,
+            };
             if let Some(p) = n.parent {
                 let pn = &self.tree.nodes[p];
                 if !self.allowed(p) || self.subtree_exiting(p) {
@@ -87,17 +106,17 @@ impl RuntimeCore {
                     || crate::runtime::is_elided_inline_child(&self.tree.nodes, i);
             }
             if !w.gone && !w.modal_gone {
-                w.modal_gone = modal_mask.as_ref().is_some_and(|m| !m.visible(i));
+                w.modal_gone = modal_mask.is_some_and(|m| !m.visible(i));
             }
             let content_print = content.get(i).copied().unwrap_or(0);
-            if w.modal_gone && !w.gone && let Some(sig) = self.a11y_live_sig(i, content_print) {
+            if w.modal_gone && !w.gone && let Some(sig) = self.a11y_live_sig(i, content_print, rels) {
                 modal_hidden_live.push((element_id(n.id).0, sig));
             }
             let role = if w.gone || w.modal_gone { None } else { self.a11y_role(i) };
-            if let Some(role) = role.filter(|_| !self.a11y_repeats_control(i, &slots[w.slot], &mut spoken)) {
+            if let Some(role) = role.filter(|_| !self.a11y_repeats_control(i, &slots[w.slot], &mut spoken, rels)) {
                 let id = element_id(n.id);
-                let live_sig = self.a11y_live_sig(i, content_print);
-                let mut print = mix(self.a11y_print(i, role, &w), content_print);
+                let live_sig = self.a11y_live_sig(i, content_print, rels);
+                let mut print = mix(self.a11y_print(i, role, &w, rels), content_print);
                 let parent_slot = &slots[w.slot];
                 let parent_role = parent_slot.role;
                 let parent_element = parent_slot.element;
@@ -134,7 +153,12 @@ impl RuntimeCore {
                 ) {
                     print = mix(print, size as u64 + 1);
                 }
-                if n.scroll.is_some() && self.scroll.scrolls.contains_key(&n.id) { scrollers.push((i, w)); }
+                if n.scroll.is_some() && self.scroll.scrolls.contains_key(&n.id) {
+                    scrollers.push((i, w));
+                } else if w.in_sticky {
+                    let d = self.paint.drawn[i];
+                    sticky_nodes.push((i, [d[0] + w.shift[0], d[1] + w.shift[1]]));
+                }
                 if self.a11y_uses_long_field(i) { long_fields.push((i, w, self.a11y_lines_box_print(i, &w))); }
                 let explicit_size = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
                 let callback_size = virtual_pos
@@ -170,12 +194,19 @@ impl RuntimeCore {
         for (k, s) in slots.iter_mut().enumerate() {
             s.print = mix(mix(s.print, kid_prints[k]), s.set_size.map_or(0, |(n, _)| n as u64 + 1));
         }
-        Found { slots, kids, focus, scrollers, long_fields, modal_hidden_live }
+        Found { slots, kids, focus, scrollers, sticky_nodes, long_fields, modal_hidden_live }
     }
 
     /// The nodes of `found` whose `changed` flag is set, built, with their lines and links:
     /// (id, node, fingerprint). `hold_words`: the announcer goes without its words for now.
-    pub(super) fn a11y_build(&self, found: &Found, changed: &[bool], fallback_name: &str, hold_words: bool) -> Vec<(AkId, AkNode, u64)> {
+    pub(super) fn a11y_build(
+        &self,
+        found: &Found,
+        changed: &[bool],
+        fallback_name: &str,
+        hold_words: bool,
+        rels: &Relations<'_>,
+    ) -> Vec<(AkId, AkNode, u64)> {
         let mut children: Vec<Vec<AkId>> = vec![Vec::new(); found.slots.len()];
         for &(parent, id) in &found.kids {
             if changed[parent] { children[parent].push(id); }
@@ -211,7 +242,7 @@ impl RuntimeCore {
                 out.push((ROOT, root, s.print));
                 continue;
             };
-            let mut node = self.a11y_node(i, s.role, &s.walk);
+            let mut node = self.a11y_node(i, s.role, &s.walk, rels);
             let n = &self.tree.nodes[i];
             let parent_slot = &found.slots[s.walk.slot];
             let parent_role = parent_slot.role;

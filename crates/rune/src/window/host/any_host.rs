@@ -150,6 +150,7 @@ impl AnyHost for Host {
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable()))
+            .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline)))
             .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
             .min()
     }
