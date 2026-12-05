@@ -543,7 +543,7 @@ pub(super) fn submit_and_present_window(
         );
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if host.wayland && (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented()) {
+    if host.wayland && (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented() || host.after_presented.has_pending_wayland_presentation()) {
         if l.native.wayland_present.is_none() && !l.native.wayland_present_probed {
             l.native.wayland_present_probed = true;
             l.native.wayland_present = crate::platform::wayland::presentation::SurfacePresentation::for_window(&l.window);

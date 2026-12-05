@@ -112,50 +112,113 @@ fn wl_surface_frame_fallback_fires_presented_none_after_done_and_not_before() {
 }
 
 #[test]
-fn wp_presentation_presented_and_discarded_preserve_distinct_outcomes() {
+fn hit_region_only_commit_superseding_wp_presentation_fires_presented_not_discarded() {
     let (mut overlay, handle, _) = make_overlay();
     overlay.mark_shown_for_test();
     let scanout = crate::time::now() + Duration::from_millis(8);
 
-    // Frame 1: wp_presentation_feedback.presented with real scanout Instant.
+    // Frame 1 draws with Tx::after_presented on a shown layer-shell overlay (feedback seq 1).
     handle.after_presented(|s, outcome, _| s.outcomes.push(("f1", outcome)));
     overlay.sync_after_presented();
     let ids1 = overlay.rt.core_mut().take_after_presented();
     overlay.record_overlay_presented(ids1, Some(WaitKind::WaylandPresentation(1)));
 
-    // Frame 2: wp_presentation_feedback.discarded.
-    handle.after_presented(|s, outcome, _| s.outcomes.push(("f2", outcome)));
-    overlay.sync_after_presented();
-    let ids2 = overlay.rt.core_mut().take_after_presented();
-    overlay.record_overlay_presented(ids2, Some(WaitKind::WaylandPresentation(2)));
-
     // wl_surface.frame done must NOT fire wp_presentation waits.
-    overlay.on_layer_frames_done(&[1, 2]);
+    overlay.on_layer_frames_done(&[1]);
     assert!(overlay.rt.state.outcomes.is_empty());
 
-    // Deliver wp_presentation outcomes directly through tracker + deliver path.
-    let mut done = Vec::new();
-    overlay.core.after_presented.complete_wayland_presentation(1, PresentedOutcome::Presented(Some(scanout)), &mut done);
-    overlay.core.after_presented.complete_wayland_presentation(2, PresentedOutcome::Discarded, &mut done);
-    assert_eq!(done.len(), 2);
-    for (id, outcome) in done {
-        let mut temp = vec![(id, outcome)];
-        let ids_only: Vec<_> = temp.drain(..).collect();
-        // Exercise deliver via overlay core
-        let (core, app_rt) = (&mut overlay.core, &mut overlay.rt);
-        let (rt_core, mut driver) = app_rt.split_mut();
-        for (cb_id, res) in ids_only {
-            assert!(rt_core.deliver_after_presented(&mut driver, cb_id, res));
-        }
-        let _ = core;
-    }
+    // Before the compositor repaints, OverlayCore::unchanged_frame sees a hit-region-only change
+    // and performs a bufferless layer commit, re-arming wp_presentation_feedback onto seq 2.
+    let mut armed = None;
+    overlay.unchanged_frame_with_commit(|core| {
+        armed = core.rearm_wayland_presentation_with(|| Some(2));
+    });
+    assert_eq!(armed, Some(2), "hit-region-only commit on shown overlay must re-arm feedback");
 
+    // Compositor sends wp_presentation_feedback.discarded for superseded commit 1.
+    overlay.apply_wayland_presentation_outcomes(&[(1, PresentedOutcome::Discarded)]);
+    assert!(
+        overlay.rt.state.outcomes.is_empty(),
+        "superseded commit while overlay is still shown must not fire Discarded"
+    );
+    assert!(overlay.after_presented.has_in_flight_wayland_presentation());
+
+    // Compositor scans out commit 2 (showing Frame 1's buffer with updated hit regions).
+    overlay.apply_wayland_presentation_outcomes(&[(2, PresentedOutcome::Presented(Some(scanout)))]);
     assert_eq!(
         overlay.rt.state.outcomes,
-        vec![
-            ("f1", PresentedOutcome::Presented(Some(scanout))),
-            ("f2", PresentedOutcome::Discarded),
-        ]
+        vec![("f1", PresentedOutcome::Presented(Some(scanout)))]
+    );
+    assert!(overlay.after_presented.is_empty());
+}
+
+#[test]
+fn wp_presentation_discarded_while_shown_rearms_and_only_discards_on_hide_close_or_loss() {
+    let (mut overlay, handle, _) = make_overlay();
+    overlay.mark_shown_for_test();
+    let scanout = crate::time::now() + Duration::from_millis(12);
+
+    // 1. Unanticipated discarded while shown (no pre-armed seq) stays pending until next commit.
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("rearmed_after_discard", outcome)));
+    overlay.sync_after_presented();
+    let ids1 = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids1, Some(WaitKind::WaylandPresentation(1)));
+
+    overlay.apply_wayland_presentation_outcomes(&[(1, PresentedOutcome::Discarded)]);
+    assert!(overlay.rt.state.outcomes.is_empty());
+    assert!(overlay.after_presented.has_pending_wayland_presentation());
+    assert!(!overlay.after_presented.has_in_flight_wayland_presentation());
+
+    assert_eq!(overlay.rearm_wayland_presentation_with(|| Some(2)), Some(2));
+    assert!(overlay.after_presented.has_in_flight_wayland_presentation());
+    overlay.apply_wayland_presentation_outcomes(&[(2, PresentedOutcome::Presented(Some(scanout)))]);
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![("rearmed_after_discard", PresentedOutcome::Presented(Some(scanout)))]
+    );
+
+    // 2. Discarded while shown then hidden -> Discarded fires ONLY on hide.
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("hidden_after_supersede", outcome)));
+    overlay.sync_after_presented();
+    let ids2 = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids2, Some(WaitKind::WaylandPresentation(3)));
+    assert_eq!(overlay.rearm_wayland_presentation_with(|| Some(4)), Some(4));
+    overlay.apply_wayland_presentation_outcomes(&[(3, PresentedOutcome::Discarded)]);
+    assert_eq!(overlay.rt.state.outcomes.len(), 1, "still shown: must not fire Discarded yet");
+    overlay.hide();
+    assert_eq!(
+        overlay.rt.state.outcomes.last(),
+        Some(&("hidden_after_supersede", PresentedOutcome::Discarded))
+    );
+    assert!(overlay.after_presented.is_empty());
+
+    // 3. Discarded while shown then layer_closed (surface lost) -> Discarded fires on loss.
+    overlay.mark_shown_for_test();
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("lost_after_discard", outcome)));
+    overlay.sync_after_presented();
+    let ids3 = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids3, Some(WaitKind::WaylandPresentation(5)));
+    overlay.apply_wayland_presentation_outcomes(&[(5, PresentedOutcome::Discarded)]);
+    assert_eq!(overlay.rt.state.outcomes.len(), 2, "still shown: must not fire Discarded yet");
+    overlay.layer_closed(None);
+    assert_eq!(
+        overlay.rt.state.outcomes.last(),
+        Some(&("lost_after_discard", PresentedOutcome::Discarded))
+    );
+    assert!(overlay.after_presented.is_empty());
+
+    // 4. Discarded while shown then host closed -> Discarded fires on close.
+    overlay.mark_shown_for_test();
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("closed_after_discard", outcome)));
+    overlay.sync_after_presented();
+    let ids4 = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids4, Some(WaitKind::WaylandPresentation(6)));
+    overlay.apply_wayland_presentation_outcomes(&[(6, PresentedOutcome::Discarded)]);
+    assert_eq!(overlay.rt.state.outcomes.len(), 3, "still shown: must not fire Discarded yet");
+    overlay.close_host();
+    assert_eq!(
+        overlay.rt.state.outcomes.last(),
+        Some(&("closed_after_discard", PresentedOutcome::Discarded))
     );
     assert!(overlay.after_presented.is_empty());
 }

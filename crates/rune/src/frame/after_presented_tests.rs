@@ -82,7 +82,7 @@ fn wayland_layer_wait_prefers_wp_presentation_then_wl_frame_then_none() {
 }
 
 #[test]
-fn tracker_handles_wp_presentation_presented_and_discarded_without_conflation() {
+fn tracker_handles_wp_presentation_presented_and_superseded_discarded_without_conflation() {
     let base = crate::time::now() + Duration::from_secs(5);
     let mut tracker = AfterPresentedTracker::default();
     assert!(tracker.is_empty());
@@ -91,6 +91,7 @@ fn tracker_handles_wp_presentation_presented_and_discarded_without_conflation() 
     assert!(tracker.push(WaitKind::WaylandPresentation(11), vec![3]).is_empty());
     assert!(tracker.push(WaitKind::WaylandPresentation(12), vec![4]).is_empty());
     assert!(tracker.has_pending_wayland_presentation());
+    assert!(tracker.has_in_flight_wayland_presentation());
 
     let mut out = Vec::new();
     // Unrelated wl_surface.frame done must not prematurely fire wp_presentation waits.
@@ -108,16 +109,76 @@ fn tracker_handles_wp_presentation_presented_and_discarded_without_conflation() 
     );
     out.clear();
 
-    // Frame 11 discarded by compositor.
-    tracker.complete_wayland_presentation(11, PresentedOutcome::Discarded, &mut out);
-    assert_eq!(out, vec![(3, PresentedOutcome::Discarded)]);
-    out.clear();
-
     // Frame 12 presented when clock_gettime failed: Presented(None), NOT Discarded.
     tracker.complete_wayland_presentation(12, PresentedOutcome::Presented(None), &mut out);
     assert_eq!(out, vec![(4, PresentedOutcome::Presented(None))]);
+    out.clear();
+
+    // Frame 11 discarded while surface is still shown (no pre-armed superseding seq): stays
+    // pending awaiting the next commit instead of prematurely firing Discarded.
+    tracker.complete_wayland_presentation(11, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty(), "compositor discarded while shown must not fire Discarded");
+    assert!(tracker.has_pending_wayland_presentation());
+    assert!(!tracker.has_in_flight_wayland_presentation());
+
+    // Next commit re-arms feedback onto seq 13, and scanout delivers Presented(Some(at)).
+    tracker.rearm_wayland_presentation(13);
+    assert!(tracker.has_in_flight_wayland_presentation());
+    let scanout = base + Duration::from_millis(16);
+    tracker.complete_wayland_presentation(13, PresentedOutcome::Presented(Some(scanout)), &mut out);
+    assert_eq!(out, vec![(3, PresentedOutcome::Presented(Some(scanout)))]);
     assert!(tracker.is_empty());
     assert!(!tracker.has_pending_wayland_presentation());
+}
+
+#[test]
+fn tracker_rearm_carries_across_superseding_commits_and_keeps_early_presented() {
+    let t1 = crate::time::now() + Duration::from_secs(5);
+    let t2 = t1 + Duration::from_millis(8);
+    let t3 = t2 + Duration::from_millis(8);
+    let mut tracker = AfterPresentedTracker::default();
+    let mut out = Vec::new();
+
+    // Case 1: commit 1 superseded by two hit-region commits (2, 3) before repaint.
+    assert!(tracker.push(WaitKind::WaylandPresentation(1), vec![10]).is_empty());
+    tracker.rearm_wayland_presentation(2);
+    tracker.rearm_wayland_presentation(3);
+    tracker.complete_wayland_presentation(1, PresentedOutcome::Discarded, &mut out);
+    tracker.complete_wayland_presentation(2, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty(), "superseded commits must not fire Discarded");
+    assert!(tracker.has_in_flight_wayland_presentation());
+    tracker.complete_wayland_presentation(3, PresentedOutcome::Presented(Some(t3)), &mut out);
+    assert_eq!(out, vec![(10, PresentedOutcome::Presented(Some(t3)))]);
+    assert!(tracker.is_empty());
+    out.clear();
+
+    // Case 2: commit 4 already scanned out right before superseding commit 5 arrived.
+    assert!(tracker.push(WaitKind::WaylandPresentation(4), vec![20]).is_empty());
+    tracker.rearm_wayland_presentation(5);
+    tracker.complete_wayland_presentation(4, PresentedOutcome::Presented(Some(t1)), &mut out);
+    assert_eq!(out, vec![(20, PresentedOutcome::Presented(Some(t1)))]);
+    assert!(tracker.is_empty());
+    out.clear();
+    // Late outcome for commit 5 is a harmless no-op.
+    tracker.complete_wayland_presentation(5, PresentedOutcome::Discarded, &mut out);
+    tracker.complete_wayland_presentation(5, PresentedOutcome::Presented(Some(t2)), &mut out);
+    assert!(out.is_empty());
+
+    // Case 3: discard_all discards both in-flight re-armed batches and awaiting-commit batches.
+    assert!(tracker.push(WaitKind::WaylandPresentation(6), vec![30]).is_empty());
+    tracker.rearm_wayland_presentation(7);
+    assert!(tracker.push(WaitKind::WaylandPresentation(8), vec![31]).is_empty());
+    tracker.complete_wayland_presentation(8, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    tracker.discard_all(&mut out);
+    assert_eq!(
+        out,
+        vec![
+            (30, PresentedOutcome::Discarded),
+            (31, PresentedOutcome::Discarded),
+        ]
+    );
+    assert!(tracker.is_empty());
 }
 
 #[test]

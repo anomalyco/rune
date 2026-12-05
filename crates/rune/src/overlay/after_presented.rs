@@ -73,23 +73,97 @@ impl OverlayCore {
         }
     }
 
+    /// Re-arms pending Wayland `wp_presentation` batches onto a fresh feedback sequence from
+    /// `request_feedback` before a superseding commit while the overlay is shown.
+    #[cfg(test)]
+    pub(super) fn rearm_wayland_presentation_with(
+        &mut self,
+        request_feedback: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        if !self.presence.drawing() || !self.after_presented.has_pending_wayland_presentation() {
+            return None;
+        }
+        let seq = request_feedback()?;
+        self.after_presented.rearm_wayland_presentation(seq);
+        Some(seq)
+    }
+
+    /// Arms a fresh `wp_presentation_feedback` right before a live Wayland layer surface performs
+    /// a bufferless `wl_surface.commit()` while `after_presented` callbacks are waiting on a
+    /// prior commit. If the compositor discards the earlier feedback because this commit
+    /// superseded it before scanout, the callbacks carry forward to this commit's scanout.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn rearm_wayland_presentation_before_layer_commit(&mut self) {
+        if !self.presence.drawing() || !self.after_presented.has_pending_wayland_presentation() {
+            return;
+        }
+        let Some(wp) = self.surface.live_mut().and_then(|l| l.wayland_present.as_mut()) else {
+            return;
+        };
+        if let Some(seq) = wp.request_feedback() {
+            self.after_presented.rearm_wayland_presentation(seq);
+        }
+    }
+
+    /// Commits pending bufferless state (hit regions, placement, interactivity) on a live Wayland
+    /// layer surface, re-arming `wp_presentation_feedback` first whenever `after_presented`
+    /// callbacks are waiting on an earlier commit.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn commit_live_layer(&mut self) {
+        let can_commit = matches!(
+            self.surface.live(),
+            Some(Live { backing: Backing::Layer(layer), .. }) if layer.can_commit_bufferless()
+        );
+        if !can_commit {
+            return;
+        }
+        self.rearm_wayland_presentation_before_layer_commit();
+        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
+            layer.commit();
+        }
+    }
+
+    /// Applies completed Wayland `wp_presentation_feedback` outcomes to waiting overlay callbacks.
+    #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    pub(super) fn apply_wayland_presentation_outcomes(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        outcomes: &[(u64, PresentedOutcome)],
+    ) {
+        if outcomes.is_empty() || self.after_presented.is_empty() {
+            return;
+        }
+        let mut completed = Vec::new();
+        for &(seq, outcome) in outcomes {
+            self.after_presented.complete_wayland_presentation(seq, outcome, &mut completed);
+        }
+        if !completed.is_empty() {
+            self.deliver_after_presented(app, completed);
+        }
+    }
+
     /// Polls Wayland `wp_presentation_feedback` (when active) and ready next-turn waits,
     /// running completed callbacks on the UI thread.
     pub(super) fn poll_after_presented(&mut self, app: &mut dyn OverlayApp) {
+        // Also drain any trailing pre-armed feedback whose earlier commit already presented so
+        // `wp_presentation_feedback` proxies retire and `needs_wake_on_read` returns to false.
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let mut outcomes = Vec::new();
+            let waiting = self.after_presented.has_in_flight_wayland_presentation();
+            if let Some(wp) = self.surface.live_mut().and_then(|l| l.wayland_present.as_mut())
+                && (waiting || wp.needs_wake_on_read())
+            {
+                wp.poll_outcomes(&mut outcomes);
+            }
+            if !outcomes.is_empty() {
+                self.apply_wayland_presentation_outcomes(app, &outcomes);
+            }
+        }
         if self.after_presented.is_empty() {
             return;
         }
         let mut completed = Vec::new();
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.after_presented.has_pending_wayland_presentation()
-            && let Some(wp) = self.surface.live_mut().and_then(|l| l.wayland_present.as_mut())
-        {
-            let mut outcomes = Vec::new();
-            wp.poll_outcomes(&mut outcomes);
-            for (seq, outcome) in outcomes {
-                self.after_presented.complete_wayland_presentation(seq, outcome, &mut completed);
-            }
-        }
         self.after_presented.take_ready_next_turn(&mut completed);
         if !completed.is_empty() {
             self.deliver_after_presented(app, completed);

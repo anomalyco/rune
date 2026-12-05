@@ -1002,6 +1002,8 @@ impl OverlayCore {
             else { self.sync_origin(app.rt_mut(), &w); }
             return;
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let mut commit_layer = false;
         let Some(live) = self.surface.live_mut() else { return };
         match &mut live.backing {
             Backing::Window(w) => {
@@ -1011,7 +1013,7 @@ impl OverlayCore {
             Backing::Layer(layer) => {
                 self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
                 layer.place(self.at);
-                layer.commit();
+                commit_layer = true;
             }
             #[cfg(x11)]
             Backing::Xwayland(_) => {
@@ -1019,7 +1021,13 @@ impl OverlayCore {
                 return;
             }
         }
-        if let Some(gpu) = self.gpu.clone() {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if commit_layer {
+            self.commit_live_layer();
+        }
+        if let Some(gpu) = self.gpu.clone()
+            && let Some(live) = self.surface.live_mut()
+        {
             let scale = live.scale;
             live.scale = 0.0;
             self.rescale(app, &gpu, scale);

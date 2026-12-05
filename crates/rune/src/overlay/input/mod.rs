@@ -356,6 +356,8 @@ impl OverlayCore {
             if self.at.size != old_size {
                 self.resized(app, event_loop);
             } else {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                let mut commit_layer = false;
                 match self.surface.live_mut().map(|l| &mut l.backing) {
                     Some(Backing::Window(w)) => {
                         let w = w.clone();
@@ -365,7 +367,7 @@ impl OverlayCore {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     Some(Backing::Layer(layer)) => {
                         layer.place(self.at);
-                        layer.commit();
+                        commit_layer = true;
                     }
                     #[cfg(x11)]
                     Some(Backing::Xwayland(_)) => self.place_xwayland(app, Some(event_loop)),
@@ -379,6 +381,10 @@ impl OverlayCore {
                             self.rescale_cpu(app, crate::window::backing_scale(&w));
                         }
                     }
+                }
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if commit_layer {
+                    self.commit_live_layer();
                 }
             }
         }
@@ -473,6 +479,14 @@ impl OverlayCore {
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(req) = keys::should_apply_layer_key_request(had_live_layer, requests.keys, self.presence.shown(), self.options.keys) {
+            let will_commit = matches!(
+                self.surface.live(),
+                Some(Live { backing: Backing::Layer(layer), .. })
+                    if layer.will_commit_key_request(req == KeyRequest::Take)
+            );
+            if will_commit {
+                self.rearm_wayland_presentation_before_layer_commit();
+            }
             let layer = match self.surface.live_mut() {
                 Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_mut()),
                 _ => self.pending_layer.layer_mut(),

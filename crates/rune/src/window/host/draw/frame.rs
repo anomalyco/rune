@@ -629,6 +629,10 @@ impl FrameHost for WindowFrame<'_> {
         let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, now, info.update_ms, self.state.urgent_admitted);
         self.host.app.inspect_frame();
         let drawable = self.state.drawable;
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if !self.state.hidden && self.host.wayland && let Some(seq) = drawable {
+            self.host.rearm_window_wayland_presentation(seq);
+        }
         let after_ids = if self.state.hidden { Vec::new() } else { self.host.app.rt_mut().take_after_presented() };
         if !after_ids.is_empty() {
             let wait = {
@@ -668,7 +672,7 @@ impl FrameHost for WindowFrame<'_> {
             self.host.poll_dxgi_present();
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.host.frame_presented.has_pending() || self.host.after_presented.has_pending_wayland_presentation() {
+        if self.host.frame_presented.has_pending() || self.host.after_presented.has_in_flight_wayland_presentation() {
             self.host.poll_wayland_present();
         }
         let trace_drawable = if cfg!(target_os = "macos") { drawable } else { None };

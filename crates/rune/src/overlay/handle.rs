@@ -469,7 +469,9 @@ impl<T: 'static> OverlayHandle<T> {
 
     /// Runs `f` once on the UI thread after the next frame this overlay draws has been shown by
     /// the compositor, or with [`PresentedOutcome::Discarded`](crate::PresentedOutcome::Discarded)
-    /// if that frame is discarded or the overlay hides, closes, or loses its surface first.
+    /// if the overlay hides, closes, or loses its surface or GPU before presenting (on Wayland,
+    /// superseding commits while the overlay stays shown carry `f` forward rather than reporting
+    /// `Discarded`).
     ///
     /// Designed to pair with [`show`](Self::show) without an extra [`update`](Self::update):
     /// calling `overlay.show(); overlay.after_presented(f)` binds `f` to the show's frame. Queued
