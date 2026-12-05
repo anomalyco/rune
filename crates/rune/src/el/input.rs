@@ -275,6 +275,8 @@ pub struct InputSpec {
     pub(crate) line_fills: Vec<LineFill>,
     /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
     pub(crate) line_widgets: Vec<crate::text::LineWidgetRun>,
+    /// [`El::line_layouts`] committed per-source-line overrides, remapped across IME preedit.
+    pub(crate) line_layouts: Vec<crate::text::LineLayout>,
     pub(crate) rich_style: crate::edit::RichStyle,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
@@ -391,6 +393,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         decoration_overlines: Vec::new(),
         line_fills: Vec::new(),
         line_widgets: Vec::new(),
+        line_layouts: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,

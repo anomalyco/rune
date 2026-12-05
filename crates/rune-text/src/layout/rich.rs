@@ -27,6 +27,7 @@ pub struct TextInput<'a> {
     pub line_height_mode: LineHeightMode,
     pub text_indent: f32,
     pub hanging_indent: HangingIndent,
+    pub line_layouts: &'a [LineLayout],
     pub style: TextStyle,
     pub shape_key: Option<u64>,
     pub wrap_anywhere: bool,
@@ -48,7 +49,7 @@ fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secr
 
 impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS, line_height_mode: LineHeightMode::Relative, text_indent: 0.0, hanging_indent: HangingIndent::None, style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS, line_height_mode: LineHeightMode::Relative, text_indent: 0.0, hanging_indent: HangingIndent::None, line_layouts: &[], style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cut(

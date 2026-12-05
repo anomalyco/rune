@@ -171,6 +171,11 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.line_fills(fills));
             self
         }
+        /// See [`El::line_layouts`](rune::El::line_layouts).
+        pub fn line_layouts(mut self, layouts: Vec<rune::LineLayout>) -> Self {
+            self.edits.visual(move |e| e.line_layouts(layouts));
+            self
+        }
         /// See [`El::pill_icon`](rune::El::pill_icon).
         pub fn pill_icon(mut self, icon: impl Fn(&str) -> Option<&'static Icon> + 'static) -> Self {
             self.edits.visual(move |e| e.pill_icon(icon));

@@ -173,6 +173,8 @@ pub(crate) struct TextCold {
     pub(crate) text_indent: f32,
     /// Continuation-line hanging indent for wrapped paragraphs; see [`El::hanging_indent`](crate::El::hanging_indent).
     pub(crate) hanging_indent: crate::text::HangingIndent,
+    /// Per-source-line horizontal layout overrides (normalized, trailing defaults trimmed); see [`El::line_layouts`](crate::El::line_layouts).
+    pub(crate) line_layouts: Vec<crate::text::LineLayout>,
     /// Vertical alignment of laid-out text inside a taller content box; see [`El::align_y`](crate::El::align_y).
     pub(crate) align_y: Align,
     /// The `truncate_fade` edge's width in ems (see [`El::truncate_fade_width`](crate::El::truncate_fade_width)).
@@ -249,6 +251,20 @@ pub(crate) struct TextCold {
     pub(crate) secure_revealed: bool,
 }
 
+impl TextCold {
+    /// Whether any per-source-line layout override has a negative horizontal offset (outdent).
+    #[inline]
+    pub(crate) fn has_negative_line_layout(&self) -> bool {
+        self.line_layouts.iter().any(|ll| ll.has_negative_offset())
+    }
+
+    /// Whether any per-source-line layout override disables soft wrapping (`nowrap: true`).
+    #[inline]
+    pub(crate) fn has_nowrap_line_layout(&self) -> bool {
+        self.line_layouts.iter().any(|ll| ll.nowrap)
+    }
+}
+
 impl Empty for TextCold {
     const EMPTY: &'static Self = &TextCold {
         live: None,
@@ -273,6 +289,7 @@ impl Empty for TextCold {
         span_radius: crate::text::SPAN_RADIUS,
         text_indent: 0.0,
         hanging_indent: crate::text::HangingIndent::None,
+        line_layouts: Vec::new(),
         align_y: Align::Start,
         fade_em: crate::el::TRUNCATE_FADE_EM,
         middle_truncate: None,
@@ -400,6 +417,7 @@ impl TextSpec {
             line_height_mode: self.cold.line_height_mode,
             text_indent: self.cold.text_indent,
             hanging_indent: self.cold.hanging_indent,
+            line_layouts: &self.cold.line_layouts,
             style: self.style,
             shape_key: self.shape_key(scale),
             wrap_anywhere: self.wrap_anywhere,
@@ -480,7 +498,7 @@ impl TextSpec {
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()
-            && (self.by_line || (input && !self.cold.line_widgets.is_empty()) || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
+            && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 }
 

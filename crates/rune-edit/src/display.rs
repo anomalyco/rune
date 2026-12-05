@@ -330,6 +330,56 @@ impl TextEdit {
         out
     }
 
+    /// Remaps committed per-source-line entries onto `self.display().0` paragraphs across active
+    /// IME preedit (spanning or inserting newlines) and display transforms (`conceal` /
+    /// `replace_range`) without shifting later untouched lines onto wrong indices.
+    ///
+    /// Returns an empty `Vec` when `items` is empty or the field is secure.
+    #[doc(hidden)]
+    pub fn remap_lines<T: Copy>(&self, items: &[T], default: T) -> Vec<T> {
+        if items.is_empty() || self.secure {
+            return Vec::new();
+        }
+        if self.has_display_transforms() {
+            let (disp_text, _) = self.display();
+            let map = self.display_map_cow();
+            let line_count = 1 + count_newlines(disp_text.as_bytes());
+            let mut out = Vec::with_capacity(line_count);
+            let mut line_start = 0usize;
+            let mut cursor = LineCursor::new(&self.text);
+            for (i, b) in disp_text.bytes().enumerate() {
+                if b == b'\n' {
+                    let ml = cursor.line_of_byte(map.display_to_model(line_start));
+                    out.push(items.get(ml).copied().unwrap_or(default));
+                    line_start = i + 1;
+                }
+            }
+            let ml = cursor.line_of_byte(map.display_to_model(line_start));
+            out.push(items.get(ml).copied().unwrap_or(default));
+            return out;
+        }
+        let Some((pre, _)) = self.preedit() else {
+            return items.to_vec();
+        };
+        let (a, b) = self.range();
+        let line_a = self.line_of_byte(a);
+        let line_b = self.line_of_byte(b);
+        let pre_newlines = count_newlines(pre.as_bytes());
+        let removed = line_b.saturating_sub(line_a) + 1;
+        let inserted = 1 + pre_newlines;
+        if removed == inserted || line_a >= items.len() {
+            return items.to_vec();
+        }
+        let base = items[line_a];
+        let suffix_start = line_b + 1;
+        let suffix = items.get(suffix_start..).unwrap_or(&[]);
+        let mut out = Vec::with_capacity(line_a + inserted + suffix.len());
+        out.extend_from_slice(&items[..=line_a]);
+        out.resize(line_a + inserted, base);
+        out.extend_from_slice(suffix);
+        out
+    }
+
     /// Soft-break line indices mapped into `self.display().0` when whole lines are concealed.
     #[doc(hidden)]
     pub fn display_soft_breaks(&self) -> Vec<u32> {

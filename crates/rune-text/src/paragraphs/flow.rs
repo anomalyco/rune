@@ -156,19 +156,25 @@ impl<'a> TextFlow<'a> {
     /// Where an empty paragraph's caret or newline box, `size` px wide, starts: after its left
     /// indent when reading left to right, or inside its right padding from the wrap width when
     /// reading right to left.
-    pub(crate) fn blank_start(self, p: &Piece<'_>, size: f32) -> f32 {
-        let indent = if p.index == 0 {
-            match self {
-                TextFlow::Paragraphs(pl) => pl.text_indent_px,
-                TextFlow::Single(_) | TextFlow::Columns(_) => 0.0,
+    #[doc(hidden)]
+    pub fn blank_start(self, p: &Piece<'_>, size: f32) -> f32 {
+        let indent = match self {
+            TextFlow::Paragraphs(pl) => {
+                (if p.index == 0 { pl.text_indent_px } else { 0.0 }) + pl.line_layout_first_px(p.index)
             }
-        } else {
-            0.0
+            TextFlow::Single(_) | TextFlow::Columns(_) => 0.0,
         };
         match (p.flow, self) {
             (Flow::Rtl, TextFlow::Paragraphs(pl)) => (pl.max_width.unwrap_or(pl.width) - p.pad[1] - indent - size).max(p.pad[0]),
             _ => p.pad[0] + indent,
         }
+    }
+
+    /// Horizontal origin (device px) for a blank paragraph with a non-zero `LineLayout::first_line_x`.
+    #[doc(hidden)] #[inline] pub fn blank_line_layout_x(self, p: &Piece<'_>) -> f32 {
+        let TextFlow::Paragraphs(pl) = self else { return 0.0 };
+        let dx = pl.line_layout_first_px(p.index);
+        if dx == 0.0 { 0.0 } else if p.flow == Flow::Rtl { self.blank_start(p, 0.0) } else { p.pad[0] + dx }
     }
 
     /// The caret's box at content byte `at`, on `side` of it, `size` px wide.

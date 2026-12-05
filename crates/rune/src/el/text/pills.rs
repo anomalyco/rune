@@ -208,6 +208,7 @@ impl El {
             && inp.decoration_overlines.is_empty()
             && inp.line_fills.is_empty()
             && inp.line_widgets.is_empty()
+            && inp.line_layouts.is_empty()
         {
             // A plain field lays out and draws exactly as before rich editing existed.
             t.spans.clear();
@@ -217,6 +218,7 @@ impl El {
             t.cold.overlines.clear();
             t.cold.line_fills.clear();
             t.cold.line_widgets.clear();
+            t.cold.line_layouts.clear();
             t.cold.blocks.clear();
             t.cold.soft_breaks.clear();
             t.cold.pills.clear();
@@ -296,8 +298,16 @@ impl El {
                 line_widgets.push(crate::text::LineWidgetRun { at: at as u32, ..w });
             }
         }
+        let mut line_layouts = if inp.line_layouts.is_empty() || inp.edit.is_secure() {
+            Vec::new()
+        } else {
+            inp.edit.remap_lines(&inp.line_layouts, crate::text::LineLayout::default())
+        };
+        let ll_len = crate::text::trim_line_layouts(&line_layouts).len();
+        line_layouts.truncate(ll_len);
         t.cold.line_fills = line_fills;
         t.cold.line_widgets = line_widgets;
+        t.cold.line_layouts = line_layouts;
         t.cold.blocks = blocks;
         t.cold.soft_breaks = inp.edit.display_soft_breaks();
         // Replace links generated from `Mark::Link` while keeping any explicit `.link(...)` calls.

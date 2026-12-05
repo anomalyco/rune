@@ -218,11 +218,12 @@ impl TextSystem {
                 continue;
             }
             let para_indent = if k == 0 { laid.text_indent } else { 0.0 };
+            let para_ll = laid.line_layouts.get(k).map_or(&[][..], std::slice::from_ref);
             let p = &mut paragraphs[k];
             let words = &lazy.content[p.start..p.end];
             let spans: Vec<Span> = spans_in(&lazy.spans, p.start, p.end, &[], lazy.disjoint_spans).collect();
             let dir = if lazy.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(p.flow) };
-            let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: laid.hanging_indent, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(words, &spans, lazy.style) };
+            let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: laid.hanging_indent, line_layouts: para_ll, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(words, &spans, lazy.style) };
             let l = self.layout_input(&para_in, lazy.scale, laid.max_width, laid.align, Keep::Owned);
             moved |= l.height() != p.height;
             (p.height, p.widths, p.layout, p.shaped) = (l.height(), [l.width(), l.full_width()], l, true);
@@ -234,7 +235,8 @@ impl TextSystem {
             if p.shaped && (want_frac - p.y_frac).abs() > 1e-5 {
                 let para_indent = if k == 0 { laid.text_indent } else { 0.0 };
                 let words = &lazy.content[p.start..p.end];
-                line_break::rebreak_at_y(Rc::make_mut(&mut p.layout), words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, laid.hanging_indent, lazy.style.size, lazy.scale, laid.max_width, lazy.wrap_anywhere, laid.align, f64::from(want_frac));
+                let para_ll = laid.line_layouts.get(k).map_or(&[][..], std::slice::from_ref);
+                line_break::rebreak_at_y(Rc::make_mut(&mut p.layout), words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, laid.hanging_indent, para_ll, lazy.style.size, lazy.scale, laid.max_width, lazy.wrap_anywhere, laid.align, f64::from(want_frac));
                 self.layout_ids.build(&p.layout);
                 (p.height, p.widths) = (p.layout.height(), [p.layout.width(), p.layout.full_width()]);
             }

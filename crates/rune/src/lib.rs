@@ -663,6 +663,7 @@ pub use text::Icon;
 pub use text::InlineAlign;
 pub use text::InlineBox;
 pub use text::LineHeightMode;
+pub use text::LineLayout;
 pub use text::Link;
 pub use text::LinkPaint;
 pub use text::MiddleFit;

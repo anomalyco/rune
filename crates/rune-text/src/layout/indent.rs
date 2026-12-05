@@ -59,6 +59,106 @@ impl HangingIndent {
     }
 }
 
+/// Per-source-line horizontal layout override for multi-line text and editable text fields
+/// (`El::line_layouts`).
+///
+/// Entries are indexed by zero-based `\n`-delimited source line; lines beyond the supplied slice
+/// use [`LineLayout::default()`] (zero offsets, soft-wrapping enabled).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LineLayout {
+    /// Horizontal offset in logical points for the first visual line (may be negative for gutter
+    /// outdents). Mirrors from the inline-start edge in right-to-left text.
+    pub first_line_x: f32,
+    /// Horizontal offset in logical points for wrapped continuation lines (visual lines >= 1).
+    /// Mirrors from the inline-start edge in right-to-left text.
+    pub wrap_x: f32,
+    /// When `true`, this source line does not soft-wrap and may overflow horizontally.
+    pub nowrap: bool,
+}
+
+impl LineLayout {
+    /// Returns a copy with non-finite offsets replaced by `0.0` and `-0.0` canonicalised to `0.0`.
+    #[inline]
+    pub fn normalized(self) -> Self {
+        let norm = |v: f32| if !v.is_finite() || v == 0.0 { 0.0 } else { v };
+        Self { first_line_x: norm(self.first_line_x), wrap_x: norm(self.wrap_x), nowrap: self.nowrap }
+    }
+
+    /// Whether this entry matches [`LineLayout::default()`] (treating non-finite and `-0.0` as `0.0`).
+    #[inline]
+    pub fn is_default(self) -> bool {
+        let n = self.normalized();
+        n.first_line_x == 0.0 && n.wrap_x == 0.0 && !n.nowrap
+    }
+
+    /// Whether either horizontal offset is finite and strictly negative (gutter outdent).
+    #[inline]
+    pub fn has_negative_offset(self) -> bool {
+        (self.first_line_x.is_finite() && self.first_line_x < 0.0)
+            || (self.wrap_x.is_finite() && self.wrap_x < 0.0)
+    }
+
+    /// Canonical bit representation for layout cache hashing and equality.
+    #[inline]
+    pub fn hash_bits(self) -> (u32, u32, bool) {
+        let n = self.normalized();
+        (n.first_line_x.to_bits(), n.wrap_x.to_bits(), n.nowrap)
+    }
+}
+
+/// Drops trailing default [`LineLayout`] entries so empty and all-default slices key identically.
+#[doc(hidden)]
+#[inline]
+pub fn trim_line_layouts(layouts: &[LineLayout]) -> &[LineLayout] {
+    let mut end = layouts.len();
+    while end > 0 && layouts[end - 1].is_default() {
+        end -= 1;
+    }
+    &layouts[..end]
+}
+
+/// Normalized [`LineLayout`] for source line `para_idx` (`Default` past `layouts.len()`).
+#[inline]
+pub(crate) fn line_layout_at(layouts: &[LineLayout], para_idx: usize) -> LineLayout {
+    layouts.get(para_idx).copied().unwrap_or_default().normalized()
+}
+
+/// Canonical bit-equality of two [`LineLayout`] slices ignoring trailing defaults and `-0.0`/`NaN`.
+#[inline]
+pub(crate) fn same_line_layouts(a: &[LineLayout], b: &[LineLayout]) -> bool {
+    let (a, b) = (trim_line_layouts(a), trim_line_layouts(b));
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.hash_bits() == y.hash_bits())
+}
+
+/// Resolves per-visual-line horizontal origin and wrap width in device px.
+/// Returns `(line_x, line_max, nowrap)`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn resolve_line_box(
+    line_layouts: &[LineLayout],
+    para_idx: usize,
+    line_in_para: usize,
+    blk_indent: f32,
+    right_pad: f32,
+    extra_hang: f32,
+    is_rtl: bool,
+    scale: f32,
+    max_width: Option<f32>,
+    layout_max: f32,
+) -> (f32, f32, bool) {
+    let ll = line_layout_at(line_layouts, para_idx);
+    let ll_px = indent_px(if line_in_para == 0 { ll.first_line_x } else { ll.wrap_x }, scale);
+    let total_extra = extra_hang + ll_px;
+    let line_x = blk_indent + if is_rtl { 0.0 } else { total_extra };
+    let line_max = if total_extra != 0.0 || ll.nowrap {
+        // Negative offsets widen available advance past `layout_max` so the opposite edge stays aligned.
+        max_width.map_or(f32::MAX, |w| (w - blk_indent - right_pad - total_extra).max(0.0))
+    } else {
+        max_width.map_or(f32::MAX, |w| (w - blk_indent - right_pad).max(1.0)).min(layout_max)
+    };
+    (line_x, line_max, ll.nowrap)
+}
+
 /// First-line `text_indent` in whole device pixels (finite and clamped to keep layout arithmetic
 /// finite even for huge inputs).
 pub(crate) fn indent_px(text_indent: f32, scale: f32) -> f32 {
@@ -118,6 +218,7 @@ pub(crate) fn resolve_hanging(
     code_block: crate::CodeBlockLayout,
     first_indent: f32,
     hanging: HangingIndent,
+    line_layouts: &[LineLayout],
     font_size: f32,
     scale: f32,
     max_width: Option<f32>,
@@ -162,8 +263,13 @@ pub(crate) fn resolve_hanging(
                 } else {
                     0
                 };
+                let ll = line_layout_at(line_layouts, para_idx);
+                if ll.nowrap {
+                    widths.push(0.0);
+                    continue;
+                }
                 let [blk_indent, right_pad] = blk.pad_px_with(font_size, scale, code_block, digits);
-                let line0_indent = if para_idx == 0 { first_indent } else { 0.0 };
+                let line0_indent = (if para_idx == 0 { first_indent } else { 0.0 }) + indent_px(ll.first_line_x, scale);
                 let line0_room = (w - blk_indent - right_pad - line0_indent).max(0.0);
                 let m = line.metrics();
                 let might_wrap = has_boxes || (m.advance - m.hanging_advance) > line0_room - 1.0;
@@ -260,3 +366,7 @@ fn line_prefix_width(
 #[cfg(test)]
 #[path = "hanging_indent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "line_layout_tests.rs"]
+mod line_layout_tests;

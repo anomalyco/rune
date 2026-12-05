@@ -333,6 +333,7 @@ fn measure_inline_matches_layout_to_the_bit() {
         no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
             text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
             style,
             shape_key: None,
             wrap_anywhere: false,

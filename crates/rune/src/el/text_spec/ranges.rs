@@ -405,6 +405,7 @@ impl TextSpec {
             cold.clear_content_ranges(true);
             cold.text_indent = 0.0;
             cold.hanging_indent = crate::text::HangingIndent::None;
+            cold.line_layouts.clear();
             cold.mono_tab_columns = crate::text::DEFAULT_MONO_TAB_COLUMNS;
             cold.line_height_mode = crate::text::LineHeightMode::Relative;
         }

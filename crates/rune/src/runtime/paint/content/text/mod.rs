@@ -343,6 +343,7 @@ impl RuntimeCore {
                         }
                         None => {
                             let ltr_unindented = spec.cold.text_indent >= 0.0
+                                && !spec.cold.has_negative_line_layout()
                                 && !layout.is_rtl()
                                 && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
                             let lead = band_pen_lead(layout, band_key);

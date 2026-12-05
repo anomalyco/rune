@@ -543,3 +543,15 @@ fn kit_fields_without_field_menu_suppresses_context_menu_and_keeps_focus() {
     rt.frame(1.0 / 60.0);
     assert!(rt.popup_menu().is_some(), "normal sibling TextInput still opens its menu");
 }
+
+#[test]
+fn text_input_and_text_area_forward_line_layouts() {
+    let k = Kit::neutral(true);
+    let edit = TextEdit::new("line0\nline1");
+    let layouts = vec![
+        rune::LineLayout { first_line_x: -16.0, wrap_x: 0.0, nowrap: false },
+        rune::LineLayout { first_line_x: 0.0, wrap_x: 24.0, nowrap: true },
+    ];
+    let _ti = TextInput::new(&edit).line_layouts(layouts.clone()).build(&k);
+    let _ta = TextArea::new(&edit).line_layouts(layouts).build(&k);
+}
