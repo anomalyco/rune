@@ -3,6 +3,7 @@
 //! (a fresh scene state or a page's own), beside the playground's own controls.
 
 use std::any::Any;
+use std::fmt;
 
 /// The states one handler call can reach; [`States::cast`] picks the handler's own.
 pub(crate) struct States<'a> {
@@ -53,7 +54,63 @@ impl<'a> StatesRef<'a> {
     }
 }
 
-pub(crate) fn downcast<S: 'static>(s: States<'_>) -> &mut S {
+/// Opaque mutable access to the active handler's type-erased state slots (the application's state
+/// and, while a [`Playground`](crate::Playground) shows a stage, the stage's state alongside it).
+///
+/// Keeps the internal two-slot state layout encapsulated while allowing component libraries to
+/// synthesize single-`Rc` handler handles via `from_erased` constructors and compose sub-handlers
+/// without per-state monomorphization.
+pub struct StateAccess<'a> {
+    inner: States<'a>,
+}
+
+impl<'a> StateAccess<'a> {
+    #[inline]
+    pub(crate) fn new(inner: States<'a>) -> Self {
+        Self { inner }
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> States<'a> {
+        self.inner
+    }
+
+    /// Downcasts to `&'a mut S` when a reachable state slot holds an `S`, returning `None`
+    /// otherwise (for example, when a deferred callback's playground stage has been dropped).
+    ///
+    /// Takes `self` by value so the returned borrow keeps the full `'a` lifetime (as required by
+    /// [`EditLens::from_erased`](crate::EditLens::from_erased)). Call [`Self::reborrow`] first
+    /// when accessing state more than once inside the same handler.
+    #[inline]
+    pub fn cast<S: 'static>(self) -> Option<&'a mut S> {
+        self.inner.cast::<S>()
+    }
+
+    /// Downcasts to `&'a mut S`, panicking with the standard handler-state mismatch message if no
+    /// reachable state slot holds an `S`.
+    ///
+    /// Takes `self` by value so the returned borrow keeps the full `'a` lifetime. Call
+    /// [`Self::reborrow`] first when accessing state more than once inside the same handler.
+    #[inline]
+    pub fn downcast<S: 'static>(self) -> &'a mut S {
+        downcast::<S>(self.inner)
+    }
+
+    /// Reborrows the active state slots for a shorter lifetime so a handler can inspect state
+    /// multiple times or invoke composed handles sequentially.
+    #[inline]
+    pub fn reborrow(&mut self) -> StateAccess<'_> {
+        StateAccess { inner: self.inner.reborrow() }
+    }
+}
+
+impl fmt::Debug for StateAccess<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateAccess").finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn downcast<'a, S: 'static>(s: States<'a>) -> &'a mut S {
     s.cast::<S>().expect("handler registered for a different state type than the app's")
 }
 

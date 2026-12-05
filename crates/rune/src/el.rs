@@ -75,6 +75,7 @@ pub(crate) use crate::clipboard::tx::{
     FormatReadFn, FormatsFn, PrimaryReadFn, PrimarySelectionRead, ReadFn,
 };
 pub use crate::cursor::{Cursor, CursorImage};
+pub use crate::states::StateAccess;
 pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
@@ -82,7 +83,10 @@ pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
 pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers};
 pub use grid::{GridRow, grid};
-pub use handlers::{Drag, Phase, PointerEvent, PointerPress, SwipeEdge};
+pub use handlers::{
+    BoolHandler, Drag, DragHandler, EditLens, KeyHandler, LayoutHandler, Phase, PointerEvent,
+    PointerPress, StepHandler, SwipeEdge, TxHandler, ValueHandler,
+};
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
