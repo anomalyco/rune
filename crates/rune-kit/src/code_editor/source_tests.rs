@@ -304,6 +304,25 @@ fn code_view_renders_readonly_str_with_wrap_anywhere_and_first_line() {
 
 #[test]
 fn code_view_explicit_wrap_width_aligns_on_first_frame() {
+    struct S {
+        src: String,
+        outer_w: f32,
+        shared_gutter: f32,
+        text_w: f32,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        CodeView::new(&s.src)
+            .plain()
+            .pad_y(0.0)
+            .width(Some(s.outer_w))
+            .first_line(10_001)
+            .gutter_width(s.shared_gutter)
+            .wrap_anywhere(true)
+            .wrap_width(Some(s.text_w))
+            .build(&k)
+    }
+
     let k = Kit::neutral(true);
     let style = k.ty.mono;
     let shared_gutter = gutter_width_for_lines(100_000, style);
@@ -312,19 +331,8 @@ fn code_view_explicit_wrap_width_aligns_on_first_frame() {
     let src = format!("{}\nline_two", "m".repeat(80));
 
     let mut rt = Runtime::new(
-        src,
-        move |s, _| {
-            let k = Kit::neutral(true);
-            CodeView::new(s)
-                .plain()
-                .pad_y(0.0)
-                .width(Some(outer_w))
-                .first_line(10_001)
-                .gutter_width(shared_gutter)
-                .wrap_anywhere(true)
-                .wrap_width(Some(text_w))
-                .build(&k)
-        },
+        S { src, outer_w, shared_gutter, text_w },
+        view,
         (280.0, 260.0),
         Env::new(true, 1.0),
     );
