@@ -586,8 +586,10 @@ fn drag_press_mods_for_secondary_and_middle_buttons() {
         rt.state.seen,
         [
             (PointerButton::Secondary, Phase::Down, shift),
+            (PointerButton::Secondary, Phase::Move, shift),
             (PointerButton::Secondary, Phase::Up, shift),
             (PointerButton::Middle, Phase::Down, alt),
+            (PointerButton::Middle, Phase::Move, alt),
             (PointerButton::Middle, Phase::Up, alt),
         ]
     );

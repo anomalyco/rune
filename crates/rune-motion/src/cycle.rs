@@ -18,7 +18,7 @@ impl Cycle {
     pub const DISPLAY_RATE: f32 = 0.0;
 
     pub(crate) fn frame_interval(self) -> Option<f64> {
-        (self.fps != Self::DISPLAY_RATE).then(|| f64::from(1.0 / self.fps.max(1.0)))
+        (self.fps != Self::DISPLAY_RATE).then(|| 1.0 / f64::from(self.fps.max(1.0)))
     }
 
     pub fn sample(&self, t: f64) -> f32 {

@@ -218,8 +218,14 @@ impl RuntimeCore {
             let next = match (current, from) {
                 (Some(i), _) if ev.mods.shift => (i + order.len() - 1) % order.len(),
                 (Some(i), _) => (i + 1) % order.len(),
-                (None, Some(k)) if ev.mods.shift => order.iter().rposition(|&j| j < k).unwrap_or(order.len() - 1),
-                (None, Some(k)) => order.iter().position(|&j| j > k).unwrap_or(0),
+                (None, Some(k)) if ev.mods.shift => {
+                    let key = tab_sort_key(&self.tree.nodes, k);
+                    order.iter().rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key).unwrap_or(order.len() - 1)
+                }
+                (None, Some(k)) => {
+                    let key = tab_sort_key(&self.tree.nodes, k);
+                    order.iter().position(|&j| tab_sort_key(&self.tree.nodes, j) > key).unwrap_or(0)
+                }
                 (None, None) if ev.mods.shift => order.len() - 1,
                 (None, None) => 0,
             };
