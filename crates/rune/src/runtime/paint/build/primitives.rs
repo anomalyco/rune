@@ -19,6 +19,8 @@ pub(super) struct NodePaint<'a> {
     pub(super) h: f32,
     pub(super) sc: f32,
     pub(super) o: f32,
+    pub(super) base_own: f32,
+    pub(super) hairline_alpha: f32,
     pub(super) effective_opacity: f32,
     pub(super) base_opacity: f32,
     pub(super) draw: f32,
@@ -93,7 +95,7 @@ impl RuntimeCore {
     pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
         let NodePaint {
             i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
-            radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
+            radii, w, h, sc, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
             loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
@@ -296,6 +298,8 @@ impl RuntimeCore {
             .filter(|b| (n.vis.border_bottom.is_some() && border_replace_w < 1.0) || *b != border);
         let (border_kind, border_uv) = border_bottom.map_or((KIND_RECT, [0.0; 4]), |b| (KIND_GRADIENT, b));
         let border_a = border[3].max(border_uv[3]);
+        let raw_border_a = if bw > 0.0 && o > 0.0 { border_a / o } else { 0.0 };
+        let mut recorded_plain_rect = false;
         // A box with zero width or height has no area to fill or border; emitting it lets
         // `sd_rounded` shade a one-pixel line at up to half strength on fractional device pixels.
         let has_area = w > 0.0 && h > 0.0;
@@ -478,18 +482,28 @@ impl RuntimeCore {
                 bands::push_ring(&mut self.instances, ring);
             } else {
                 if let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind)
-                    && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
+                    && !self.reduced_motion && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
                     && !isolate && !in_cache && !skip_paint && loop_vis && base_opacity > 0.0
+                    && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
                     && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
-                    && n.vis.paint_alpha == 1.0 && bw == 0.0 && overlay == [0.0; 4]
+                    && n.vis.paint_alpha == 1.0 && bw == 0.0 && raw_border_a == 0.0 && overlay == [0.0; 4]
                     && !n.vis.tracks_hover_paint() && !n.vis.tracks_press()
-                    && self.instances.len() == primitive_start && n.text.is_none() && n.input.is_none()
+                    && self.instances.len() == primitive_start && n.text.is_none() && n.vis.icon.is_none()
+                    && n.vis.grid.is_none() && n.vis.outline.is_none() && n.input.is_none()
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
+                    && n.vis.backdrop_blur == 0.0 && n.material.is_none()
+                    && n.vis.cold.get().is_none_or(|c| c.shader.is_none()) && !n.vis_flags.cache()
                     && n.vis.shadows.is_empty() && n.handlers.get().is_none() && n.focus.get().is_none()
                     && !n.vis_flags.hit() && !turned && cover.is_none() && n.help.is_none()
-                    && curve.stops.iter().all(|&(_, a)| a.is_finite() && a > 0.001 && a <= 1.0 && base[3] * a > 0.0005)
+                    && n.sticky.is_none() && n.scroll.is_none()
+                    && let Some((min_stop, _)) = paint_keep::cycle::valid_stops(curve)
+                    && base_opacity * min_stop > 0.001
+                    && base_own * pinh.paint_opacity * min_stop > 0.001
+                    && base[3] * (base_own * pinh.paint_opacity * hairline_alpha) * min_stop > 0.0005
                 {
-                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, o / loop_value.unwrap_or(1.0), base_opacity), ring.rect);
+                    let paint_scale = base_own * pinh.paint_opacity;
+                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect);
+                    recorded_plain_rect = true;
                 }
                 self.instances.push(Instance { fill, ..ring });
             }
@@ -688,6 +702,11 @@ impl RuntimeCore {
                 [x0, y0, x0 + (still_snapped[2] - still_snapped[0]), y0 + (still_snapped[3] - still_snapped[1])]
             }
         });
+        let content_start = self.instances.len();
+        let icon_start = self.paint.keep.cycles.icons.len();
+        let leaf_cycle_eligible = !recorded_plain_rect && !rot_has_children && !isolate && !in_cache
+            && !skip_paint && loop_vis && !turned && cover.is_none() && !layered && !apart
+            && focus_ring.is_none() && overlay == [0.0; 4];
         let text_start = self.paint_content(
             i,
             paint_content::LeafBox {
@@ -733,6 +752,24 @@ impl RuntimeCore {
             mark_ranges,
             glyph_count,
         );
+        if !recorded_plain_rect && matches!(self.tree.nodes[i].looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::OpacityCycle(_))) {
+            self.maybe_record_leaf_cycle(paint_keep::cycle::LeafCycleInfo {
+                node: i,
+                primitive_start,
+                content_start,
+                icon_start,
+                o,
+                base_own,
+                base_opacity,
+                pinh_paint_opacity: pinh.paint_opacity,
+                hairline_alpha,
+                loop_value,
+                has_area,
+                fill_base_a: base[3],
+                border_base_a: raw_border_a,
+                eligible: leaf_cycle_eligible,
+            });
+        }
         if has_web_image {
             self.record_web_image(i, r, radii, web_border_inset, effective_opacity, pinh.clip, content_clip, turn_index);
         }

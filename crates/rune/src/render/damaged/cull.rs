@@ -56,9 +56,47 @@ pub(super) fn unit_bounds(i: &Instance, w: i32, h: i32) -> [i32; 4] {
 /// comes within 8 px of, `MAX_RECTS` at most) and, for each, runs of what reaches it, a pixel
 /// wider still: an instance, or a layer's whole scope (its own bounds and all it holds), which
 /// `draw_layer_range` draws as one.
+/// Device-pixel bounds `[x0, y0, x1, y1)` for a patched instance at `at`. For `Kind::Layer`,
+/// unions the marker's bounds with every instance inside its balanced scope (clamped to the
+/// layer's clip) so overflowing children inside a fading layer are covered by damage rects.
+pub(super) fn patched_bounds(instances: &[Instance], at: usize, w: i32, h: i32) -> [i32; 4] {
+    let inst = &instances[at];
+    let mut b = inst.pixel_bounds(w, h);
+    if inst.kind() != Some(Kind::Layer) {
+        return b;
+    }
+    let mut depth = 1u32;
+    let mut n = at;
+    while depth > 0 {
+        n += 1;
+        let Some(i) = instances.get(n) else { break };
+        b = rect_union(b, unit_bounds(i, w, h));
+        match i.kind() {
+            Some(Kind::Layer) => depth += 1,
+            Some(Kind::LayerEnd) => depth -= 1,
+            _ => {}
+        }
+    }
+    if inst.clip != super::NO_CLIP && !rect_empty(&b) {
+        let c = inst.clip;
+        let cx0 = c[0].floor().max(0.0).min(w as f32) as i32;
+        let cy0 = c[1].floor().max(0.0).min(h as f32) as i32;
+        let cx1 = c[2].ceil().max(0.0).min(w as f32) as i32;
+        let cy1 = c[3].ceil().max(0.0).min(h as f32) as i32;
+        b = [b[0].max(cx0), b[1].max(cy0), b[2].min(cx1), b[3].min(cy1)];
+        if rect_empty(&b) {
+            return [0; 4];
+        }
+    }
+    b
+}
+
 pub(super) fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)) -> Result<Cull, &'static str> {
-    let quads = slots.iter().map(|&s| instances.get(s as usize).ok_or("slot")).collect::<Result<Vec<_>, _>>()?;
-    let rects = gather(quads.into_iter(), size);
+    if slots.iter().any(|&s| (s as usize) >= instances.len()) {
+        return Err("slot");
+    }
+    let (w, h) = (size.0 as i32, size.1 as i32);
+    let rects = gather_bounds(slots.iter().map(|&s| patched_bounds(instances, s as usize, w, h)), size);
     if rects.is_empty() {
         return Err("nothing drawn");
     }
@@ -66,14 +104,13 @@ pub(super) fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)
     Ok(cull_runs(instances, &units, &rects, &[]))
 }
 
-/// The pixels `quads` draw on, each 2 px wider, merged with those it comes within 8 px of,
+/// The pixels `bounds` draw on, each 2 px wider, merged with those it comes within 8 px of,
 /// `MAX_RECTS` at most (x0, y0, x1, y1).
-pub(super) fn gather<'a>(quads: impl Iterator<Item = &'a Instance>, size: (u32, u32)) -> Vec<[i32; 4]> {
+pub(super) fn gather_bounds(bounds: impl Iterator<Item = [i32; 4]>, size: (u32, u32)) -> Vec<[i32; 4]> {
     let (w, h) = (size.0 as i32, size.1 as i32);
     let near = |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[2] + 8 && b[0] <= a[2] + 8 && a[1] <= b[3] + 8 && b[1] <= a[3] + 8;
     let mut rects: Vec<[i32; 4]> = Vec::new();
-    for q in quads {
-        let b = q.pixel_bounds(w, h);
+    for b in bounds {
         if rect_empty(&b) {
             continue;
         }
@@ -221,3 +258,7 @@ impl PresentBaseline {
         *self = if drawn_ok || (hooked && clean_effect) { Self::Clean } else { Self::Stale };
     }
 }
+
+#[cfg(test)]
+#[path = "cull_tests.rs"]
+mod tests;
