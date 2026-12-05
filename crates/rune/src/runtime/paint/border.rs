@@ -22,14 +22,23 @@ pub(in crate::runtime) fn inset_box(rect: [f32; 4], radii: [f32; 4], by: [f32; 4
 pub(in crate::runtime) fn fill_under(boxed: Instance, shrink: bool) -> Instance {
     let [bw, kind, soft, o] = boxed.params;
     let opaque = |c: [f32; 4]| c[3] / o.clamp(1e-6, 1.0) > 0.999;
-    let uniform = kind == KIND_GRADIENT || boxed.uv == [0.0; 4];
+    let slanted = kind == KIND_RECT && boxed.uv[2] == 0.0 && boxed.uv[3] < 0.0;
+    let uniform = kind == KIND_GRADIENT || boxed.uv == [0.0; 4] || slanted;
     let hides = opaque(boxed.border) && (kind != KIND_GRADIENT || opaque(boxed.uv));
-    let (rect, radii) = if shrink && uniform && hides && boxed.radii != [0.0; 4] {
-        inset_box(boxed.rect, boxed.radii, [bw * 0.5; 4])
+    let (rect, radii) = if shrink && uniform && hides && (slanted || boxed.radii != [0.0; 4]) {
+        let half_bw = bw * 0.5;
+        let gx = if slanted && boxed.rect[3] > 0.0 {
+            let t = boxed.uv[0].abs().min(boxed.rect[2] / boxed.rect[3]);
+            half_bw * ((1.0 + t * t).sqrt() + t)
+        } else {
+            half_bw
+        };
+        inset_box(boxed.rect, boxed.radii, [half_bw, gx, half_bw, gx])
     } else {
         (boxed.rect, boxed.radii)
     };
-    Instance { rect, radii, border: [0.0; 4], params: [0.0, KIND_RECT, soft, o], uv: [0.0; 4], ..boxed }
+    let uv = if slanted { boxed.uv } else { [0.0; 4] };
+    Instance { rect, radii, border: [0.0; 4], params: [0.0, KIND_RECT, soft, o], uv, ..boxed }
 }
 
 /// The inset shadow `sh` in premultiplied `fill`, inside the box `inner` (the padding box, so

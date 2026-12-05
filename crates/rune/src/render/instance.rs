@@ -197,8 +197,10 @@ const KIND_SLOT_LUT: [Option<Kind>; 30] = {
 
 /// Rounded rect in `fill` with a `params.x`-wide `border` ring drawn over it, as CSS paints a
 /// border over its background. `params.w` is the opacity the colours already carry (1 when not
-/// faded), so the ring hides the fill by `border.a / params.w`. Non-zero `uv` (with `uv.z >= 0`)
-/// gives per-side widths `[top, right, bottom, left]`; `params.x` is then the widest.
+/// faded), so the ring hides the fill by `border.a / params.w`. `uv = [tan, 0.0, 0.0, -1.0]`
+/// marks a slanted box (`El::slant`, positive leaning the top edge right); otherwise non-zero `uv`
+/// with `uv.z >= 0` gives per-side widths `[top, right, bottom, left]` (with `params.x` the
+/// widest) and `uv.z < 0` gives a band window (`[x0, y0, -x1, y1]`).
 pub const KIND_RECT: f32 = Kind::Rect.as_f32();
 pub const KIND_SHADOW: f32 = Kind::Shadow.as_f32();
 pub const KIND_GLYPH: f32 = Kind::Glyph.as_f32();
@@ -226,7 +228,7 @@ pub const KIND_LAYER_END: f32 = Kind::LayerEnd.as_f32();
 pub const KIND_DASHED: f32 = Kind::Dashed.as_f32();
 /// A radial (`uv.z > 0`: `uv` = `[cx, cy, rx, ry]` in rect-local device pixels), conic
 /// (`uv.z < 0`: `uv` = `[cx, cy, -1.0, from_angle]` in rect-local device pixels and radians) or
-/// angled linear (`uv.z == 0`: `uv.xy` = gradient vector per device pixel) stop segment from
+/// angled linear (`uv.z == 0`: `uv.xy` = gradient vector per device pixel, `uv.w` = `El::slant` tangent) stop segment from
 /// `fill` at `t0` (`params.x`) to `border` at `t1` (`params.w`), with `+ 2.0` marking an open
 /// interior stop edge.
 pub const KIND_RADIAL: f32 = Kind::Radial.as_f32();
@@ -239,7 +241,8 @@ pub const KIND_RADIAL: f32 = Kind::Radial.as_f32();
 /// times any element or ancestor `scale` / `live_scale`). `fill[3]` is `1.0` by default (a faded
 /// slot is drawn in an isolated layer that applies its opacity), or the slot's own paint opacity
 /// (`EffectSite::opacity`) when `El::effect_applies_opacity(true)` is set. `border[0]` and `border[1]` hold the low
-/// and high 16 bits of its `El::effect` tag as exact floats (`EffectSite::mark`), and `uv` its
+/// and high 16 bits of its `El::effect` tag as exact floats (`EffectSite::mark`), `border[2]` holds
+/// the horizontal box slant tangent (`El::slant(radians).tan()`, `EffectSite::slant`), and `uv` its
 /// `El::effect_data` payload, bit for bit (`EffectSite::data`).
 pub const KIND_EFFECT: f32 = Kind::Effect.as_f32();
 /// A backdrop blur (`El::backdrop_blur`). Like an effect slot it rasterizes nothing itself in
@@ -467,6 +470,13 @@ impl Instance {
             return None;
         }
         Some(effect_mark(self))
+    }
+
+    /// The horizontal box slant tangent (`El::slant(radians).tan()`) carried by a `Kind::Effect`
+    /// record (`EffectSite::slant`), or `0.0` when upright or for any other primitive kind.
+    #[inline]
+    pub const fn effect_slant(&self) -> f32 {
+        if matches!(self.kind(), Some(Kind::Effect)) { self.border[2] } else { 0.0 }
     }
 
     /// Scales only the colour and opacity fields of this instance by `opacity`, leaving

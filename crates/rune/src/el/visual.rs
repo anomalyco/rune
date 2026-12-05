@@ -232,6 +232,9 @@ pub struct VisualCold {
     pub blur: f32,
     /// `El::rotate`, in radians clockwise.
     pub(crate) rotate: f32,
+    /// Tangent of `El::slant`'s horizontal box lean (`tan(radians)`), positive leaning the top
+    /// edge right; `0.0` is upright.
+    pub(crate) slant: f32,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
     /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
@@ -325,6 +328,7 @@ impl Empty for VisualCold {
         layer_opacity: 1.0,
         blur: 0.0,
         rotate: 0.0,
+        slant: 0.0,
         mark: 0,
         mirror_rtl: false,
         paint_order: 0,

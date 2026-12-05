@@ -628,3 +628,45 @@ fn nested_layer_holes_cut_every_circle_and_keep_outside_opaque() {
     assert_eq!(px(32, 16), &[255, 255, 255, 255], "midpoint between holes stays opaque");
     assert_eq!(px(4, 4), &[255, 255, 255, 255], "corner outside both holes stays opaque");
 }
+
+#[test]
+fn slanted_rect_border_and_linear_gradient_clip_opposite_corners() {
+    let mut scene = generate::scene(&[]);
+    scene.width = 100;
+    scene.height = 40;
+    scene.clear = [0.0; 4];
+
+    // Positive slant (tan = 0.5 => lean = 20 px): top-left & bottom-right clear, center/TR/BL filled.
+    let mut fill = plain_prim(0.0);
+    fill.rect = [0.0, 0.0, 100.0, 40.0];
+    fill.fill = [1.0, 0.0, 0.0, 1.0];
+    fill.border = [0.0, 1.0, 0.0, 1.0];
+    fill.params = [4.0, 0.0, 0.0, 1.0];
+    fill.uv = [0.5, 0.0, 0.0, -1.0];
+    scene.primitives = vec![fill];
+
+    let frame = render(&scene);
+    let px = |x: usize, y: usize| &frame.rgba[(y * 100 + x) * 4..(y * 100 + x) * 4 + 4];
+    assert_eq!(px(4, 2)[3], 0, "top-left corner clipped");
+    assert_eq!(px(95, 37)[3], 0, "bottom-right corner clipped");
+    assert_eq!(px(50, 20), &[255, 0, 0, 255], "center is red fill");
+    assert_eq!(px(12, 20), &[0, 255, 0, 255], "left slanted border is green");
+    assert_eq!(px(87, 20), &[0, 255, 0, 255], "right slanted border is green");
+
+    // Slanted angled linear gradient (kind 11, uv[2] == 0.0, uv[3] = tan).
+    let mut grad = plain_prim(11.0);
+    grad.rect = [0.0, 0.0, 100.0, 40.0];
+    grad.fill = [1.0, 0.0, 0.0, 1.0];
+    grad.border = [0.0, 0.0, 1.0, 1.0];
+    grad.params = [0.0, 11.0, 0.0, 1.0];
+    grad.uv = [0.01, 0.0, 0.0, -0.5];
+    scene.primitives = vec![grad];
+
+    let gframe = render(&scene);
+    let gpx = |x: usize, y: usize| &gframe.rgba[(y * 100 + x) * 4..(y * 100 + x) * 4 + 4];
+    assert_eq!(gpx(95, 2)[3], 0, "negative slant clips top-right corner");
+    assert_eq!(gpx(4, 37)[3], 0, "negative slant clips bottom-left corner");
+    assert_eq!(gpx(50, 20)[3], 255, "center opaque");
+    assert_eq!(gpx(4, 2)[3], 255, "top-left opaque");
+    assert_eq!(gpx(95, 37)[3], 255, "bottom-right opaque");
+}

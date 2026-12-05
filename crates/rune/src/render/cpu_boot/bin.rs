@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::Scene;
-use super::shade::{Clip, has_sides, sides_inner};
+use super::shade::{Clip, has_sides, is_slanted, sides_inner};
 use crate::render::instance::shader_consts;
 use crate::render::layers::is_scissor_clip;
 use crate::render::{Instance, Kind, NO_CLIP, corner_extent};
@@ -521,6 +521,7 @@ pub(super) fn opaque_box(i: &Instance) -> Option<Solid> {
 
 /// Where a `KIND_RECT` or `KIND_GRADIENT` paints its fill whole, over nothing of its border.
 pub(super) fn interior(i: &Instance) -> Option<Solid> {
+    if i.kind() == Some(Kind::Rect) && is_slanted(i) { return None; }
     let edges = [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]];
     let soft = i.params[2].max(shader_consts::SOFT_MIN);
     let bw = i.params[0];

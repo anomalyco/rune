@@ -35,6 +35,18 @@ pub(super) fn sd_rounded(p: [f32; 2], half: [f32; 2], radii: [f32; 4]) -> f32 {
     q[0].max(q[1]).min(0.0) + (a * a + b * b).sqrt() - r
 }
 
+/// `sd_slanted`: matches `clip.wgsl`'s `sd_slanted`.
+pub(super) fn sd_slanted(p: [f32; 2], half: [f32; 2], radii: [f32; 4], slant: f32) -> f32 {
+    if slant == 0.0 || !slant.is_finite() || half[1] <= 0.0 {
+        return sd_rounded(p, half, radii);
+    }
+    let max_t = half[0] / half[1];
+    let t = slant.clamp(-max_t, max_t);
+    let hx = (half[0] - t.abs() * half[1]).max(0.0);
+    let c = 1.0 / (1.0 + t * t).sqrt();
+    sd_rounded([(p[0] + t * p[1]) * c, p[1]], [hx * c, half[1]], radii)
+}
+
 /// `ramp`.
 fn ramp(d: f32, fade: f32) -> f32 {
     if fade == 0.0 { return clamp01(d + 0.5); }
@@ -445,9 +457,14 @@ pub(super) fn sides_inner(i: &Instance, center: [f32; 2], half: [f32; 2]) -> ([f
     (ic, ih, std::array::from_fn(|n| (r[n].abs() - cut[n]).max(0.0).copysign(r[n])))
 }
 
+/// Whether a `KIND_RECT` carries a horizontal box slant (`uv = [tan, 0, 0, -1]`).
+pub(super) fn is_slanted(i: &Instance) -> bool {
+    i.uv[2] == 0.0 && i.uv[3] < 0.0
+}
+
 /// Whether a `KIND_RECT` border has per-side widths.
 pub(super) fn has_sides(i: &Instance) -> bool {
-    i.uv[2] >= 0.0 && i.uv != [0.0; 4]
+    !is_slanted(i) && i.uv[2] >= 0.0 && i.uv != [0.0; 4]
 }
 
 /// The colour (premultiplied, before the clip) of one of the box kinds (`KIND_RECT`,
@@ -461,7 +478,8 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
     let t_y = || clamp01((p[1] - i.rect[1]) / i.rect[3].max(1.0));
     match kind {
         Kind::Rect => {
-            let d = sd_rounded(q, half, i.radii);
+            let slanted = is_slanted(i);
+            let d = if slanted { sd_slanted(q, half, i.radii, i.uv[0]) } else { sd_rounded(q, half, i.radii) };
             let bw = i.params[0];
             if bw <= 0.0 { return scale4(i.fill, clamp01(0.5 - d / (soft * 2.0))); }
             let sides = has_sides(i);
@@ -471,7 +489,7 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
             } else {
                 d + bw
             };
-            border_over(i.fill, i.border, d, inner_d, soft, bw, i.params[3], !sides && i.radii != [0.0; 4])
+            border_over(i.fill, i.border, d, inner_d, soft, bw, i.params[3], !sides && (slanted || i.radii != [0.0; 4]))
         }
         Kind::Shadow => {
             let sigma = i.params[2].max(shader_consts::SHADOW_MIN_SIGMA);
@@ -545,7 +563,16 @@ pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
     };
     // Outside its stops a segment draws nothing, whatever its coverage: decided first.
     if (lower_open && t < t0) || (upper_open && t >= t1) { return [0.0; 4]; }
-    let cov = if inside { 1.0 } else { clamp01(0.5 - sd_rounded(q, half, i.radii) / (soft * 2.0)) };
+    let cov = if inside {
+        1.0
+    } else {
+        let d = if i.uv[2] == 0.0 && i.uv[3] != 0.0 {
+            sd_slanted(q, half, i.radii, i.uv[3])
+        } else {
+            sd_rounded(q, half, i.radii)
+        };
+        clamp01(0.5 - d / (soft * 2.0))
+    };
     let u = if t1 <= t0 + shader_consts::RADIAL_STOP_EPSILON { if t >= t0 { 1.0 } else { 0.0 } } else { clamp01((t - t0) / (t1 - t0)) };
     scale4(mix4(i.fill, i.border, u), cov)
 }
