@@ -76,14 +76,17 @@ fn line_height_mode_avoids_cold_alloc_for_default_and_clears_shape_key() {
     assert_eq!(spec.cold.line_height_mode, LineHeightMode::FontMetrics);
     assert!(spec.shape.is_none());
 
-    // Concealing resets line_height_mode to Relative and drops span_styles.
+    // Concealing a secure text resets line_height_mode to Relative and drops span_styles.
     let mut concealed = text("secret")
         .line_height_mode(LineHeightMode::TopAligned)
         .span_line_height_mode(0..6, LineHeightMode::Absolute)
+        .secure()
         .text
         .as_deref()
         .unwrap()
         .clone();
+    assert_eq!(concealed.cold.line_height_mode, LineHeightMode::TopAligned);
+    assert!(!concealed.cold.span_styles.is_empty());
     concealed.conceal();
     assert_eq!(concealed.cold.line_height_mode, LineHeightMode::Relative);
     assert!(concealed.cold.span_styles.is_empty());
@@ -192,6 +195,9 @@ fn el_line_height_modes_measure_layout_invalidate_and_cut() {
     rt.invalidate();
     rt.frame(0.016);
     assert_ne!(node_by_key(&rt, "dyn").epoch, epoch_before);
+    assert!((elem_by_key(&rt, "dyn").target[3] - h_top).abs() < 0.25);
+    rt.settle_all();
+    rt.frame(0.0);
     assert!((h(&rt, "dyn") - h_top).abs() < 0.25);
 
     // `TextInput::cut` preserves paragraph `line_height_mode` across truncation.

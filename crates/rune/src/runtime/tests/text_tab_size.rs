@@ -145,6 +145,15 @@ fn el_mono_tab_columns_measures_highlights_copies_and_exposes_raw_tabs_in_a11y()
     rt.invalidate();
     rt.frame(0.016);
     assert_ne!(node_by_key(&rt, "dyn").epoch, epoch_before, "epoch must bump when mono_tab_columns changes");
+    let target_w = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("dyn"))
+        .expect("element by key")
+        .target[2];
+    assert!((target_w - w2).abs() < 0.25, "updated target width {target_w} != tab=2 width {w2}");
+    rt.settle_all();
+    rt.frame(0.0);
     assert!((w(&rt, "dyn") - w2).abs() < 0.25, "updated width {} != tab=2 width {w2}", w(&rt, "dyn"));
 
     // Verify `TextInput::cut` preserves `mono_tab_columns` on truncated text.

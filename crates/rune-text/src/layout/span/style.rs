@@ -375,6 +375,25 @@ pub(crate) fn merge_parley_features(
     out
 }
 
+impl SpanStyle {
+    fn same_attrs(&self, other: &Self) -> bool {
+        let Self {
+            start: _,
+            end: _,
+            family,
+            features,
+            baseline_offset,
+            expand_line_height,
+            line_height_mode,
+        } = other;
+        self.family == *family
+            && self.features == *features
+            && self.baseline_offset == *baseline_offset
+            && self.expand_line_height == *expand_line_height
+            && self.line_height_mode == *line_height_mode
+    }
+}
+
 /// Flattens overlapping [`SpanStyle`]s into sorted, non-overlapping elementary intervals so each
 /// subrange receives the combined font family and layered OpenType features of every style
 /// covering it (later styles winning on family or identical feature tags).
@@ -383,7 +402,9 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
         return Vec::new();
     }
     if styles.iter().all(SpanStyle::has_effect)
-        && styles.windows(2).all(|w| w[0].end <= w[1].start)
+        && styles
+            .windows(2)
+            .all(|w| w[0].end < w[1].start || (w[0].end == w[1].start && !w[0].same_attrs(&w[1])))
     {
         return styles.to_vec();
     }
@@ -438,11 +459,7 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
         }
         if let Some(last) = out.last_mut()
             && last.end == merged.start
-            && last.family == merged.family
-            && last.features == merged.features
-            && last.baseline_offset == merged.baseline_offset
-            && last.expand_line_height == merged.expand_line_height
-            && last.line_height_mode == merged.line_height_mode
+            && last.same_attrs(&merged)
         {
             last.end = merged.end;
         } else {

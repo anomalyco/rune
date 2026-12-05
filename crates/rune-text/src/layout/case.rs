@@ -416,6 +416,27 @@ impl Source {
         // and `end` before it; collapse to an empty authored range rather than inverting.
         if a > b { Some((b, b)) } else { Some((a, b)) }
     }
+
+    /// Map a shown byte range `start..end` to its authored byte range without expanding
+    /// `start == 0` across leading concealed bytes or `end >= shown_len()` across trailing
+    /// concealed bytes.
+    ///
+    /// Interior concealed spans crossed strictly inside `start..end` stay included, while
+    /// leading/trailing concealed bytes (such as a suppressed trailing `\n`) stay outside
+    /// inline annotation labels like links and highlights. Returns `None` when `start > end`.
+    #[inline]
+    pub fn inner_source_range(&self, start: u32, end: u32) -> Option<(u32, u32)> {
+        if start > end {
+            return None;
+        }
+        let end = end.min(self.shown_len());
+        let start = start.min(end);
+        let a_idx = self.bounds.partition_point(|&(_, s)| s <= start).saturating_sub(1);
+        let b_idx = self.bounds.partition_point(|&(_, s)| s < end);
+        let a = self.bounds.get(a_idx).map_or(self.text.len() as u32, |b| b.0);
+        let b = self.bounds.get(b_idx).map_or(self.text.len() as u32, |b| b.0);
+        if a > b { Some((b, b)) } else { Some((a, b)) }
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +507,7 @@ mod tests {
         assert_eq!(src.source_range(0, 5), Some((0, 6)));
         assert_eq!(src.source_range(0, 3), Some((0, 3)));
         assert_eq!(src.source_range(3, 5), Some((3, 6)));
+        assert_eq!(src.inner_source_range(3, 5), Some((3, 5)));
         assert_eq!(src.shown(5, false), 5);
         assert_eq!(src.shown(6, true), 5);
 
@@ -493,6 +515,7 @@ mod tests {
         let (shown, src) = Source::project("**hello".into(), None, &[], &[(0, 2)], &[]);
         assert_eq!(shown, "hello");
         assert_eq!(src.source_range(0, 5), Some((0, 7)));
+        assert_eq!(src.inner_source_range(0, 5), Some((2, 7)));
         assert_eq!(src.source_range(2, 5), Some((4, 7)));
 
         // Interior conceal: adjacent slices stay clean; crossing slice preserves hidden bytes;

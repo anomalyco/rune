@@ -13,8 +13,15 @@ pub fn text_width(px: f32) -> f32 {
     ((px - 1e-3) * 64.0).ceil().max(0.0) / 64.0
 }
 
+/// Whether `l` carries text bytes or inline boxes rather than Parley's synthetic empty-string
+/// line used solely to hold placeholder metrics.
+#[inline]
+pub(crate) fn layout_has_content(l: &Layout<Ink>) -> bool {
+    !l.is_empty() && (l.text_len() > 0 || l.inline_boxes().next().is_some())
+}
+
 fn raw_height(l: &Layout<Ink>, style: TextStyle, scale: f32, mode: LineHeightMode) -> f32 {
-    if mode.skips_height_floor() && !l.is_empty() && l.height() > 0.0 {
+    if mode.skips_height_floor() && layout_has_content(l) && l.height() > 0.0 {
         l.height()
     } else {
         l.height().max(style.line_px() * scale)
