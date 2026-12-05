@@ -518,8 +518,9 @@ pub(super) fn submit_and_present_window(
     if let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
         // SAFETY: only names the rectangles the next present changed.
         && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() } {
-        let rects: Vec<_> = rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect();
-        hal.set_present_rects(&rects);
+        let mut buf = [windows::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 }; crate::render::MAX_RECTS];
+        if rects.len() <= buf.len() { for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects) { *d = windows::Win32::Foundation::RECT { left, top, right, bottom }; } hal.set_present_rects(&buf[..rects.len()]); }
+        else { hal.set_present_rects(&rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect::<Vec<_>>()); }
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     if host.wayland

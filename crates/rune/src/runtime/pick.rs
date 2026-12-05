@@ -394,7 +394,8 @@ impl RuntimeCore {
         let basis = crate::runtime::input::capture::HoverBasis {
             commits: self.commit.commits,
             commit_gen: self.commit.commit_gen(),
-            build_gen: self.tree.build_gen,
+            nodes_gen: self.tree.nodes_gen(),
+            hit_geom_gen: self.tree.hit_geom_gen,
             built: self.tree.built,
             pos,
             pressing: self.pointer.pressing(),
@@ -419,6 +420,10 @@ impl RuntimeCore {
             self.compute_hover_snapshot(x, y)
         }.map(Rc::new);
         let mut cache = self.pointer.hover_cache.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recomputes += 1;
+        }
         if self.tree.built && !held {
             cache.last_built = snapshot.clone().map(|s| (pos, s));
         }
@@ -476,13 +481,21 @@ impl RuntimeCore {
             .collect();
         let order = self.paint.layer_paint_order();
         if found.len() > 1 && !order.is_empty() {
-            let mut rank = vec![0u32; self.tree.nodes.len()];
+            let n_nodes = self.tree.nodes.len();
+            let mut cache = self.pointer.hover_cache.borrow_mut();
+            let rank = &mut cache.rank_scratch;
+            rank.clear();
+            rank.resize(n_nodes, 0);
             for (pos, &node_i) in order.iter().enumerate() {
                 if let Some(slot) = rank.get_mut(node_i) {
                     *slot = pos as u32;
                 }
             }
             found.sort_unstable_by_key(|&j| std::cmp::Reverse(rank.get(j).copied().unwrap_or(0)));
+            rank.clear();
+            if rank.capacity() > 16_384 && rank.capacity() > n_nodes.saturating_mul(4) {
+                rank.shrink_to(n_nodes.saturating_mul(2).max(256));
+            }
         }
         let mut leaves = Vec::with_capacity(found.len());
         for j in found {
@@ -583,3 +596,7 @@ impl RuntimeCore {
         Some(crate::el::HoverSnapshot { key, paths, link })
     }
 }
+
+#[cfg(test)]
+#[path = "pick_tests.rs"]
+mod tests;
