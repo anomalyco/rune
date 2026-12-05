@@ -1,10 +1,9 @@
 //! Switch (`@opencode/ui` forms/switch): compact (default, drawn as an NSSwitch), the compact
 //! look as the web draws it ([`Switch::web`]), and the standard appearance.
 
-use rune::{El, TextStyle, Tx, el, row};
+use rune::{El, TextStyle, Tx, el, row, text};
 
-use super::{LabelSpec, label_texts};
-use crate::{Acts, ControlSize, Kit, State};
+use crate::{Acts, ControlSize, Kit, State, headless};
 
 pub struct Switch {
     label: Option<String>,
@@ -107,22 +106,32 @@ impl Switch {
         } else {
             (TextStyle { line_height: 16.0, ..k.ty.small }, c.text_faint)
         };
-        let (mut root, label_el, desc_el) = label_texts(
-            row().role("switch").checked(self.checked).gap(8.0).center_y(),
-            LabelSpec {
-                label: self.label.as_deref().map(|l| (l, lf, lc)),
-                hide_label: self.hide_label,
-                desc: self.description.as_deref().map(|d| (d, k.ty.text_xsmall.lh(15.6), c.std_text)),
-            },
-        );
-        if let Some(l) = label_el {
-            root = root.child(l.a11y_hidden());
+        let mut root = row().gap(8.0).center_y();
+        if let Some(l) = self.label.as_deref().filter(|_| !self.hide_label) {
+            root = root.child(text(l).key("label").font(lf).color(lc).a11y_hidden());
         }
-        if let Some(d) = desc_el {
-            root = root.child(d.shrink().a11y_hidden());
+        if let Some(d) = self.description.as_deref() {
+            root = root.child(
+                text(d)
+                    .key("description")
+                    .font(k.ty.text_xsmall.lh(15.6))
+                    .color(c.std_text)
+                    .wrap()
+                    .shrink()
+                    .a11y_hidden(),
+            );
         }
         root = root.child(control.key("control").a11y_hidden());
-        self.acts.apply(root.focusable(!disabled).disabled(disabled), !disabled)
+        let mut sw = headless::Switch::new(self.checked, root)
+            .disabled(disabled)
+            .with_acts(self.acts);
+        if let Some(l) = self.label {
+            sw = sw.label(l);
+        }
+        if let Some(d) = self.description {
+            sw = sw.description(d);
+        }
+        sw.build()
     }
 
     fn compact_control(&self, k: &Kit) -> El {
@@ -216,3 +225,7 @@ impl Switch {
         el().size(tw, th).radius(th * 0.5).fill(fill).border(1.0, border).motion(k.motion.control).child(thumb)
     }
 }
+
+#[cfg(test)]
+#[path = "switch_tests.rs"]
+mod tests;
