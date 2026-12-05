@@ -570,14 +570,14 @@ fn overlay_below_switches_between_inline_and_trailing_drawer_preserving_ratio_an
     assert_eq!(rt.state.dismisses, 0, "Escape in inline mode must not dismiss");
 
     // Exact breakpoint (1024 == 1024) stays inline.
-    rt.update(|st, _| st.width = 1024.0);
+    rt.update(|st, tx| { st.width = 1024.0; tx.instant(); });
     rt.frame(0.0);
     assert!(find(&rt, "ov-first").rect[2] < 1024.0, "exact breakpoint stays inline");
     assert!(rt.find("ov-split-scrim").is_none());
 
     // Below breakpoint (701 < 1024, where min_first 480 + min_second 320 = 800 > 700):
     // `first` occupies full 701 pt, `second` floats on trailing edge at min_second = 320 pt.
-    rt.update(|st, _| st.width = 701.0);
+    rt.update(|st, tx| { st.width = 701.0; tx.instant(); });
     rt.frame(0.0);
     let f = find(&rt, "ov-first").rect;
     let s = find(&rt, "ov-second").rect;
@@ -589,14 +589,14 @@ fn overlay_below_switches_between_inline_and_trailing_drawer_preserving_ratio_an
     assert!(find(&rt, "ov-first").focused, "focus survives inline -> overlay transition");
 
     // Narrower than min_second (241 < 320): drawer clamps cleanly to available (240 pt).
-    rt.update(|st, _| st.width = 241.0);
+    rt.update(|st, tx| { st.width = 241.0; tx.instant(); });
     rt.frame(0.0);
     let s = find(&rt, "ov-second").rect;
     assert!((s[0] - 1.0).abs() < 0.5, "clamped drawer starts right after 1pt divider: {}", s[0]);
     assert!((s[2] - 240.0).abs() < 0.5, "clamped drawer width={}", s[2]);
 
     // Widen back above breakpoint (1201): restores original stored ratio 0.70 inline and keeps focus.
-    rt.update(|st, _| st.width = 1201.0);
+    rt.update(|st, tx| { st.width = 1201.0; tx.instant(); });
     rt.frame(0.0);
     assert!((rt.state.ratio - 0.70).abs() < 1e-6, "stored ratio untouched across overlay");
     assert!((find(&rt, "ov-first").rect[2] - 840.0).abs() < 0.5);
