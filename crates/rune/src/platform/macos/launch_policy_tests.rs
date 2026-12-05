@@ -221,7 +221,8 @@ fn vendored_winit_macos_view_defers_input_context_and_patch_is_synced() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../vendor/winit/src/platform_impl/macos/view.rs"
     ))
-    .expect("read vendor/winit macOS view.rs");
+    .expect("read vendor/winit macOS view.rs")
+    .replace("\r\n", "\n");
 
     assert!(
         view.contains("#[method_id(inputContext)]"),
