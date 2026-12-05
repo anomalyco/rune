@@ -67,8 +67,11 @@ pub(crate) use rune_media::audio;
 pub(crate) use rune_media::recorder;
 pub(crate) use rune_media::video;
 pub(crate) use runtime::SceneSetup;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use runtime::downcast_scene_windows;
 pub(crate) use runtime::with_scene_clock;
 pub(crate) use runtime::with_scene_setup;
+pub(crate) use runtime::with_scene_setup_windows;
 pub(crate) use tooling::virtual_desktop as desktop;
 pub(crate) use window::titlebar;
 
@@ -593,6 +596,7 @@ pub use runtime::register_thread_rest_hook;
 pub use runtime::scene_clock;
 pub use runtime::scene_focus;
 pub use runtime::scene_hover;
+pub use runtime::scene_window;
 #[doc(hidden)]
 pub use runtime::scroll_watch_state;
 pub use session_lock::SessionLockEvent;
