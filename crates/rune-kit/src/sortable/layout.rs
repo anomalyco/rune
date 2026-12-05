@@ -1,6 +1,8 @@
 //! Plain-data layout snapshot, mixed-height pointer hit-testing, and keyboard slot stepping for
 //! [`SortableState`](super::SortableState).
 
+use std::collections::HashSet;
+
 use super::machine::{SortableReveal, SortableTarget};
 
 /// A keyboard reorder step direction.
@@ -345,6 +347,102 @@ pub(crate) fn find_item_rect(
         }
     }
     None
+}
+
+enum DragIdSet<'a> {
+    Slice(&'a [String]),
+    Set(HashSet<&'a str>),
+}
+
+impl<'a> DragIdSet<'a> {
+    fn new(ids: &'a [String]) -> Self {
+        if ids.len() > 16 {
+            Self::Set(ids.iter().map(String::as_str).collect())
+        } else {
+            Self::Slice(ids)
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::Slice(s) => s.iter().any(|d| d == id),
+            Self::Set(set) => set.contains(id),
+        }
+    }
+}
+
+/// Converts a pre-removal visual insertion `gap` in `to_group` into the post-group-removal
+/// destination index once every id in `dragged_ids` is removed from its source group.
+pub(crate) fn multi_gap_to_destination_index(
+    layout: &SortableLayout,
+    to_group: Option<&str>,
+    gap: usize,
+    dragged_ids: &[String],
+) -> usize {
+    let Some(g) = layout.group(to_group) else {
+        return gap;
+    };
+    let clamped = gap.min(g.items.len());
+    let set = DragIdSet::new(dragged_ids);
+    g.items[..clamped].iter().filter(|it| !set.contains(&it.id)).count()
+}
+
+/// Returns `true` when removing all `dragged_ids` and splicing them (in order) into `to_group`
+/// at post-group-removal `to_index` preserves the exact existing order across every group.
+pub(crate) fn is_multi_move_noop(
+    layout: &SortableLayout,
+    to_group: Option<&str>,
+    to_index: usize,
+    dragged_ids: &[String],
+) -> bool {
+    if dragged_ids.is_empty() {
+        return true;
+    }
+    let Some(g) = layout.group(to_group) else {
+        return false;
+    };
+    let Some(end) = to_index.checked_add(dragged_ids.len()) else {
+        return false;
+    };
+    let Some(slice) = g.items.get(to_index..end) else {
+        return false;
+    };
+    if !slice.iter().zip(dragged_ids.iter()).all(|(it, id)| it.id == *id) {
+        return false;
+    }
+    let set = DragIdSet::new(dragged_ids);
+    let total_matches: usize = layout
+        .groups
+        .iter()
+        .flat_map(|grp| grp.items.iter())
+        .filter(|it| set.contains(&it.id))
+        .count();
+    total_matches == dragged_ids.len()
+}
+
+/// Resolves the pointer target and whether dropping there is a no-op for single- or multi-item
+/// pointer drags.
+pub(crate) fn resolve_drag_target(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    dragged_ids: &[String],
+    pointer_y: f32,
+) -> (Option<SortableTarget>, bool) {
+    if dragged_ids.len() <= 1 {
+        let target = resolve_pointer_target(layout, from_group, from_index, pointer_y);
+        let noop = target
+            .as_ref()
+            .is_none_or(|t| t.group.as_deref() == from_group && t.index == from_index);
+        return (target, noop);
+    }
+    let Some(mut target) = resolve_pointer_target(layout, from_group, from_index, pointer_y) else {
+        return (None, true);
+    };
+    target.index =
+        multi_gap_to_destination_index(layout, target.group.as_deref(), target.gap, dragged_ids);
+    let noop = is_multi_move_noop(layout, target.group.as_deref(), target.index, dragged_ids);
+    (Some(target), noop)
 }
 
 /// Picks the element or group to reveal when stepping to `target` with the keyboard.

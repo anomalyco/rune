@@ -162,6 +162,10 @@ pub enum Label<'a> {
     ZoomToFit,
     /// A drawn pop-up or context menu's accessible name (English: `"Context menu"`).
     ContextMenu,
+    /// A sortable item's assistive action that moves it up one slot (English: `"Move up"`).
+    MoveUp,
+    /// A sortable item's assistive action that moves it down one slot (English: `"Move down"`).
+    MoveDown,
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -266,6 +270,8 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::ZoomOut => "Zoom out".into(),
         Label::ZoomToFit => "Zoom to fit".into(),
         Label::ContextMenu => "Context menu".into(),
+        Label::MoveUp => "Move up".into(),
+        Label::MoveDown => "Move down".into(),
     }
 }
 
