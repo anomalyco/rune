@@ -1,0 +1,260 @@
+use rune::{Color, Cx, Direction, El, Env, Runtime, col, el, text};
+use serde_json::Value;
+
+use super::*;
+use crate::PaletteSeed;
+
+const fn rgb(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+const WARN_BG: Color = rgb(0.32, 0.26, 0.10);
+const WARN_FG: Color = rgb(0.95, 0.78, 0.25);
+const WARN_BORDER: Color = rgb(0.68, 0.54, 0.18);
+
+const DANGER_BG: Color = rgb(0.38, 0.11, 0.13);
+const DANGER_FG: Color = rgb(0.96, 0.36, 0.38);
+const DANGER_BORDER: Color = rgb(0.72, 0.20, 0.22);
+
+const SUCCESS_BG: Color = rgb(0.10, 0.28, 0.16);
+const SUCCESS_FG: Color = rgb(0.36, 0.88, 0.52);
+const SUCCESS_BORDER: Color = rgb(0.18, 0.56, 0.30);
+
+fn distinct_kit() -> Kit {
+    let mut k = Kit::neutral(true);
+    k.c.warning.bg = WARN_BG;
+    k.c.warning.fg = WARN_FG;
+    k.c.warning.border = WARN_BORDER;
+    k.c.danger.bg = DANGER_BG;
+    k.c.danger.fg = DANGER_FG;
+    k.c.danger.border = DANGER_BORDER;
+    k.c.success.bg = SUCCESS_BG;
+    k.c.success.fg = SUCCESS_FG;
+    k.c.success.border = SUCCESS_BORDER;
+    k.ty.small_medium = k.ty.small_medium.tracking(0.25);
+    k.ty.mono = k.ty.mono.tracking(0.5);
+    k
+}
+
+fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+    if node.get("key").and_then(Value::as_str) == Some(key) {
+        return Some(node);
+    }
+    node.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn view(_: &(), _: &mut Cx<()>) -> El {
+    let k = distinct_kit();
+    let pal = Kit::from_palette(PaletteSeed {
+        bg: rgb(0.08, 0.09, 0.10),
+        fg: rgb(0.95, 0.95, 0.96),
+        accent: rgb(0.20, 0.50, 0.90),
+    });
+    col()
+        .gap(6.0)
+        .items_start()
+        .child(Badge::new("Neutral").build(&k).key("neutral"))
+        .child(Badge::new("Standard").standard().build(&k).key("neutral-std"))
+        .child(Badge::new("Contrast").high_contrast().build(&k).key("neutral-hc"))
+        .child(Badge::new("Accent").variant(BadgeVariant::Accent).build(&k).key("accent"))
+        .child(Badge::new("Subtle").variant(BadgeVariant::Subtle).build(&k).key("subtle"))
+        .child(Badge::new("Warning").variant(BadgeVariant::Warning).build(&k).key("warning"))
+        .child(Badge::new("Danger").variant(BadgeVariant::Danger).build(&k).key("danger"))
+        .child(Badge::new("Success").variant(BadgeVariant::Success).build(&k).key("success"))
+        .child(Badge::new("Warning std").variant(BadgeVariant::Warning).standard().build(&k).key("warning-std"))
+        .child(Badge::new("Palette ok").variant(BadgeVariant::Success).build(&pal).key("pal-success"))
+        .child(
+            Badge::new("Warn icon")
+                .variant(BadgeVariant::Warning)
+                .icon(k.glyph.lock)
+                .build(&k)
+                .key("with-icon"),
+        )
+        .child(
+            Badge::new("Std icon")
+                .variant(BadgeVariant::Danger)
+                .standard()
+                .icon(k.glyph.circle_x)
+                .build(&k)
+                .key("std-icon"),
+        )
+        .child(
+            Badge::new("Custom lead")
+                .variant(BadgeVariant::Success)
+                .icon(k.glyph.lock)
+                .leading(el().key("dot").size(6.0, 6.0).radius(3.0).fill(SUCCESS_FG))
+                .build(&k)
+                .key("with-leading"),
+        )
+        .child(
+            Badge::new("Icon wins")
+                .leading(el().key("dot").size(6.0, 6.0))
+                .icon(k.glyph.check)
+                .build(&k)
+                .key("icon-wins"),
+        )
+        .child(Badge::new("E404").variant(BadgeVariant::Danger).mono().build(&k).key("mono-compact"))
+        .child(Badge::new("v2.1").standard().mono().build(&k).key("mono-std"))
+        .child(Badge::new("").icon(k.glyph.check).build(&k).key("icon-only"))
+        .child(
+            col()
+                .dir(Direction::Rtl)
+                .child(Badge::new("RTL").variant(BadgeVariant::Success).icon(k.glyph.check).build(&k).key("rtl-icon")),
+        )
+        .child(text("ref").font(k.ty.mono).key("ref-mono"))
+}
+
+#[test]
+fn semantic_variants_paint_state_colors_and_defaults_hold() {
+    let k = distinct_kit();
+    let pal = Kit::from_palette(PaletteSeed {
+        bg: rgb(0.08, 0.09, 0.10),
+        fg: rgb(0.95, 0.95, 0.96),
+        accent: rgb(0.20, 0.50, 0.90),
+    });
+
+    let mut rt = Runtime::new((), view, (320.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let by_key = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+    let child_of = |key: &str, child: &str| {
+        let path = format!("{}/{child}", by_key(key).path);
+        els.iter().find(|e| e.path == path)
+    };
+
+    // Existing defaults stay untouched.
+    let neutral = by_key("neutral");
+    assert_eq!(neutral.fill, k.c.layer_02);
+    assert_eq!(neutral.border_color, Some(k.c.border_base));
+    assert_eq!(neutral.rect[3], 16.0);
+    assert_eq!(neutral.radius, 2.0);
+    assert_eq!(child_of("neutral", "label").unwrap().text_color, Some(k.c.text_muted));
+
+    let std = by_key("neutral-std");
+    assert_eq!(std.fill, k.c.surface_raised_base);
+    assert_eq!(std.border_color, Some(k.c.border_weak));
+    assert_eq!(std.rect[3], 18.0);
+    assert_eq!(std.radius, k.radius.xs);
+    assert_eq!(child_of("neutral-std", "label").unwrap().text_color, Some(k.c.std_text));
+
+    assert_eq!(by_key("neutral-hc").border_color, Some(k.c.border_strong));
+
+    let accent = by_key("accent");
+    assert_eq!(accent.fill, k.c.bg_accent);
+    assert_eq!(accent.border_color, None);
+    assert_eq!(child_of("accent", "label").unwrap().text_color, Some(k.c.text_contrast));
+
+    let subtle = by_key("subtle");
+    assert_eq!(subtle.fill, k.c.layer_03);
+    assert_eq!(subtle.border_color, None);
+    assert_eq!(child_of("subtle", "label").unwrap().text_color, Some(k.c.text_muted));
+
+    // Semantic variants map to StateColors { bg, fg, border }.
+    for (key, bg, fg, border) in [
+        ("warning", WARN_BG, WARN_FG, WARN_BORDER),
+        ("danger", DANGER_BG, DANGER_FG, DANGER_BORDER),
+        ("success", SUCCESS_BG, SUCCESS_FG, SUCCESS_BORDER),
+    ] {
+        let badge = by_key(key);
+        assert_eq!(badge.fill, bg, "{key}: fill");
+        assert_eq!(badge.border_color, Some(border), "{key}: border");
+        assert_eq!(badge.rect[3], 16.0, "{key}: compact height");
+        assert_eq!(child_of(key, "label").unwrap().text_color, Some(fg), "{key}: label ink");
+    }
+
+    // Standard appearance keeps semantic StateColors with standard height.
+    let warn_std = by_key("warning-std");
+    assert_eq!(warn_std.fill, WARN_BG);
+    assert_eq!(warn_std.border_color, Some(WARN_BORDER));
+    assert_eq!(warn_std.rect[3], 18.0);
+    assert_eq!(child_of("warning-std", "label").unwrap().text_color, Some(WARN_FG));
+
+    // Kit::from_palette semantic tokens flow through unchanged.
+    let pal_ok = by_key("pal-success");
+    assert_eq!(pal_ok.fill, pal.c.success.bg);
+    assert_eq!(pal_ok.border_color, Some(pal.c.success.border));
+    assert_eq!(child_of("pal-success", "label").unwrap().text_color, Some(pal.c.success.fg));
+}
+
+#[test]
+fn leading_icon_custom_slot_mono_and_a11y() {
+    let k = distinct_kit();
+    let mut rt = Runtime::new((), view, (320.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let by_key = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+    let child_of = |key: &str, child: &str| {
+        let path = format!("{}/{child}", by_key(key).path);
+        els.iter().find(|e| e.path == path)
+    };
+
+    // Compact icon: 12x12, tinted with variant fg, placed before the label with 4 pt gap.
+    let ic = child_of("with-icon", "icon").expect("compact icon");
+    let lab = child_of("with-icon", "label").expect("compact label");
+    assert_eq!(ic.rect[2], 12.0);
+    assert_eq!(ic.rect[3], 12.0);
+    assert_eq!(ic.text_color, Some(WARN_FG));
+    assert!(ic.rect[0] + ic.rect[2] < lab.rect[0], "icon precedes label in LTR");
+    assert!(((lab.rect[0] - (ic.rect[0] + ic.rect[2])) - 4.0).abs() < 0.5, "4 pt gap between icon and label");
+
+    // Standard icon: 14x14, tinted with variant fg.
+    let std_ic = child_of("std-icon", "icon").expect("standard icon");
+    assert_eq!(std_ic.rect[2], 14.0);
+    assert_eq!(std_ic.rect[3], 14.0);
+    assert_eq!(std_ic.text_color, Some(DANGER_FG));
+
+    // .leading(El) replaces .icon() and preserves the caller's element and key.
+    assert!(child_of("with-leading", "icon").is_none(), "leading replaces prior icon");
+    let dot = child_of("with-leading", "dot").expect("leading dot");
+    let lead_lab = child_of("with-leading", "label").expect("leading label");
+    assert_eq!(dot.rect[2], 6.0);
+    assert_eq!(dot.rect[3], 6.0);
+    assert!(dot.rect[0] + dot.rect[2] < lead_lab.rect[0], "leading element precedes label");
+
+    // .icon() replaces .leading(El).
+    assert!(child_of("icon-wins", "dot").is_none(), "icon replaces prior leading");
+    assert!(child_of("icon-wins", "icon").is_some(), "icon present after leading");
+
+    // Empty label with icon omits the empty text child so there is no trailing gap (4 + 12 + 4 = 20).
+    let icon_only = by_key("icon-only");
+    assert!(child_of("icon-only", "icon").is_some());
+    assert!(child_of("icon-only", "label").is_none());
+    assert!((icon_only.rect[2] - 20.0).abs() < 0.5, "width hugs icon + horizontal padding without trailing gap: {:?}", icon_only.rect);
+
+    // RTL places the leading icon to the right of the label.
+    let rtl_ic = child_of("rtl-icon", "icon").expect("rtl icon");
+    let rtl_lab = child_of("rtl-icon", "label").expect("rtl label");
+    assert!(rtl_ic.rect[0] > rtl_lab.rect[0] + rtl_lab.rect[2], "icon sits at inline-start (right) in RTL");
+
+    // .mono() uses k.ty.mono's family and tracking while preserving compact/standard size, weight and line height.
+    let ref_mono = by_key("ref-mono").text_style.as_ref().expect("ref mono style");
+    let neutral_style = child_of("neutral", "label").unwrap().text_style.as_ref().expect("neutral style");
+    let mono_compact = child_of("mono-compact", "label").unwrap().text_style.as_ref().expect("mono compact style");
+    assert_eq!(mono_compact.family, ref_mono.family);
+    assert_eq!(mono_compact.size, k.ty.small_medium.size);
+    assert_eq!(mono_compact.weight, k.ty.small_medium.weight);
+    assert_eq!(mono_compact.line_height, 11.0);
+    assert_eq!(mono_compact.tracking, k.ty.mono.tracking);
+    assert_eq!(neutral_style.tracking, k.ty.small_medium.tracking);
+
+    let mono_std = child_of("mono-std", "label").unwrap().text_style.as_ref().expect("mono std style");
+    assert_eq!(mono_std.family, ref_mono.family);
+    assert_eq!(mono_std.size, k.ty.text_small_medium.size);
+    assert_eq!(mono_std.weight, k.ty.text_small_medium.weight);
+    assert_eq!(mono_std.line_height, k.ty.text_small_medium.line_px());
+    assert_eq!(mono_std.tracking, k.ty.mono.tracking);
+
+    // Accessibility: status nodes with icon or leading keep their name and expose no decorative children.
+    let tree = rt.accessibility_json();
+    for (key, expected_name) in [
+        ("warning", "Warning"),
+        ("with-icon", "Warn icon"),
+        ("with-leading", "Custom lead"),
+        ("mono-compact", "E404"),
+    ] {
+        let node = find_a11y(&tree, key).unwrap_or_else(|| panic!("missing a11y node {key}"));
+        assert_eq!(node["role"], "status");
+        assert_eq!(node["name"], expected_name);
+        assert!(node["children"].is_null(), "{key} decorative children must stay hidden: {node}");
+    }
+}
