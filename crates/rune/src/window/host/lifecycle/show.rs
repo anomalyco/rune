@@ -68,6 +68,10 @@ impl Host {
     pub(in crate::window) fn reveal(&mut self, event_loop: &ActiveEventLoop, reveal: Reveal, mut token: Option<String>) {
         if self.life.finished() || self.poll_gpu_loss() { return; }
         let mut built = false;
+        #[cfg(target_os = "windows")]
+        let mut restore_maximized = false;
+        #[cfg(not(target_os = "windows"))]
+        let restore_maximized = false;
         for effect in reveal.effects(self.found()) {
             match effect {
                 RevealEffect::ReadSystem => {
@@ -93,6 +97,10 @@ impl Host {
                 }
                 RevealEffect::OrderIn { focus } => {
                     let focus = focus && !self.no_activate();
+                    #[cfg(target_os = "windows")]
+                    if reveal == Reveal::Open && let Some(w) = &self.win {
+                        restore_maximized = crate::platform::win32::is_minimized_from_maximized(&w.window);
+                    }
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(target_os = "windows")]
                     if let Some(w) = &self.win {
@@ -101,7 +109,9 @@ impl Host {
                     #[cfg(target_os = "windows")]
                     self.sync_window_backdrop(true);
                 }
-                RevealEffect::Unminimize => if let Some(w) = &self.win && !w.is_panel() { w.window.set_minimized(false) },
+                RevealEffect::Unminimize => if let Some(w) = &self.win {
+                    unminimize_window(w, true, restore_maximized);
+                },
                 RevealEffect::Settle => {
                     if !built { self.app.rt_mut().settle_reveal(); }
                     self.idle = true;
@@ -175,7 +185,7 @@ impl Host {
 
     pub(in crate::window) fn focus(&mut self, event_loop: &ActiveEventLoop) {
         let Some(w) = self.shown_win() else { return };
-        if w.is_minimized_native() { w.window.set_minimized(false); }
+        unminimize_window(w, w.is_minimized_native(), false);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if is_wayland(event_loop) {
             self.wayland_activate(None);
@@ -413,6 +423,55 @@ pub(in crate::window) const fn decide_url_callback_delivery(
         UrlCallbackDelivery::CoveredFrame
     } else {
         UrlCallbackDelivery::RedrawWithStallFallback
+    }
+}
+
+/// How `Host::focus` and `Host::reveal` (`RevealEffect::Unminimize`) restore a minimized window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum UnminimizeMethod {
+    /// Window is not minimized (or is an adopted macOS panel) and needs no restore command.
+    None,
+    /// Non-Windows platforms: delegate to `winit::window::Window::set_minimized(false)`.
+    WinitSetMinimizedFalse,
+    /// Windows: issue a single Win32 `ShowWindow(hwnd, SW_RESTORE)` (or `SW_MAXIMIZE` when a
+    /// hidden `OrderIn` already unminimized a `WPF_RESTORETOMAXIMIZED` window) instead of
+    /// `winit`'s multi-`ShowWindow` `set_minimized(false)` sequence.
+    Win32ShowWindow {
+        #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+        restore_maximized: bool,
+    },
+}
+
+pub(in crate::window) const fn decide_unminimize(
+    is_windows: bool,
+    is_panel: bool,
+    minimized: bool,
+    was_minimized_from_maximized: bool,
+) -> UnminimizeMethod {
+    if is_panel || !(minimized || (is_windows && was_minimized_from_maximized)) {
+        UnminimizeMethod::None
+    } else if is_windows {
+        UnminimizeMethod::Win32ShowWindow { restore_maximized: was_minimized_from_maximized }
+    } else {
+        UnminimizeMethod::WinitSetMinimizedFalse
+    }
+}
+
+fn unminimize_window(w: &Win, minimized: bool, was_minimized_from_maximized: bool) {
+    match decide_unminimize(
+        cfg!(target_os = "windows"),
+        w.is_panel(),
+        minimized,
+        was_minimized_from_maximized,
+    ) {
+        UnminimizeMethod::None => {}
+        UnminimizeMethod::WinitSetMinimizedFalse => w.window.set_minimized(false),
+        #[cfg(target_os = "windows")]
+        UnminimizeMethod::Win32ShowWindow { restore_maximized } => {
+            crate::platform::win32::restore_minimized(&w.window, restore_maximized);
+        }
+        #[cfg(not(target_os = "windows"))]
+        UnminimizeMethod::Win32ShowWindow { .. } => unreachable!(),
     }
 }
 

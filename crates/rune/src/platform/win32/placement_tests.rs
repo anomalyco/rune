@@ -138,3 +138,31 @@ fn plan_outer_frame_converts_logical_points_and_sets_swp_flags_atomically() {
     let tiny = plan_outer_frame([0, 0, 500, 400], (10.0, 20.0), (0.1, 0.2), 0.0);
     assert_eq!((tiny.x, tiny.y, tiny.cx, tiny.cy), (10, 20, 1, 1));
 }
+
+#[test]
+fn plan_win32_restore_preserves_maximized_and_normal_placements() {
+    use super::{Win32RestoreAction, placement_restores_to_maximized, plan_win32_restore};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WPF_RESTORETOMAXIMIZED, WPF_SETMINPOSITION};
+
+    // Placement flag check requires both iconic state and WPF_RESTORETOMAXIMIZED.
+    assert!(placement_restores_to_maximized(true, WPF_RESTORETOMAXIMIZED));
+    assert!(placement_restores_to_maximized(true, WPF_RESTORETOMAXIMIZED | WPF_SETMINPOSITION));
+    assert!(!placement_restores_to_maximized(true, 0));
+    assert!(!placement_restores_to_maximized(true, WPF_SETMINPOSITION));
+    assert!(!placement_restores_to_maximized(false, WPF_RESTORETOMAXIMIZED));
+
+    // Minimized from maximized or normal while still iconic -> single SW_RESTORE.
+    assert_eq!(plan_win32_restore(true, false, true), Win32RestoreAction::Restore);
+    assert_eq!(plan_win32_restore(true, false, false), Win32RestoreAction::Restore);
+    assert_eq!(plan_win32_restore(true, true, true), Win32RestoreAction::Restore);
+
+    // Non-minimized normal or maximized windows never receive SW_RESTORE.
+    assert_eq!(plan_win32_restore(false, false, false), Win32RestoreAction::None);
+    assert_eq!(plan_win32_restore(false, true, false), Win32RestoreAction::None);
+
+    // Hidden+minimized-from-maximized tray reopen: if OrderIn's SW_SHOWNOACTIVATE already
+    // unminimized the cloaked HWND to normal bounds, restore maximized placement once.
+    assert_eq!(plan_win32_restore(false, false, true), Win32RestoreAction::Maximize);
+    // Already zoomed after OrderIn -> no redundant ShowWindow.
+    assert_eq!(plan_win32_restore(false, true, true), Win32RestoreAction::None);
+}

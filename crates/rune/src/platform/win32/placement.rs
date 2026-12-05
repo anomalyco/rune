@@ -10,9 +10,10 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsZoomed, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed,
+    SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    WS_EX_TOOLWINDOW,
 };
 
 /// What one atomic Win32 `SetWindowPos` call will do for a window frame request.
@@ -226,6 +227,95 @@ pub(crate) fn set_outer_frame(
         }
         plan.resized |= was_zoomed;
         Some(plan)
+    }
+}
+
+/// Single `ShowWindow` command for restoring a minimized Win32 window without losing
+/// `WPF_RESTORETOMAXIMIZED` placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Win32RestoreAction {
+    /// Window is not iconic and already in its expected normal or maximized state.
+    None,
+    /// Window is iconic (`IsIconic != 0`): issue one `ShowWindow(hwnd, SW_RESTORE)` so Windows
+    /// honours `WPF_RESTORETOMAXIMIZED` for maximized windows and restores normal windows to
+    /// `rcNormalPosition`.
+    Restore,
+    /// Window was minimized from maximized before a hidden `OrderIn` (`set_visible(true)` ->
+    /// `SW_SHOWNOACTIVATE`) unminimized it to normal bounds; issue `ShowWindow(hwnd, SW_MAXIMIZE)`
+    /// while the window is still DWM-cloaked so maximized placement is preserved.
+    Maximize,
+}
+
+/// Whether Win32 `WINDOWPLACEMENT.flags` on an iconic window records `WPF_RESTORETOMAXIMIZED`.
+pub(crate) const fn placement_restores_to_maximized(is_iconic: bool, placement_flags: u32) -> bool {
+    is_iconic && (placement_flags & WPF_RESTORETOMAXIMIZED) != 0
+}
+
+/// Decides which single `ShowWindow` command restores a Win32 window without `winit`'s
+/// multi-`ShowWindow` `set_minimized(false)` sequence stripping maximized placement.
+pub(crate) const fn plan_win32_restore(
+    is_iconic: bool,
+    is_zoomed: bool,
+    was_minimized_from_maximized: bool,
+) -> Win32RestoreAction {
+    if is_iconic {
+        Win32RestoreAction::Restore
+    } else if was_minimized_from_maximized && !is_zoomed {
+        Win32RestoreAction::Maximize
+    } else {
+        Win32RestoreAction::None
+    }
+}
+
+/// Whether `window` is currently minimized (`IsIconic`) with `WPF_RESTORETOMAXIMIZED` set in its
+/// Win32 `WINDOWPLACEMENT`, meaning restoring it should return it maximized.
+pub(crate) fn is_minimized_from_maximized(window: &winit::window::Window) -> bool {
+    let Some(hwnd) = super::hwnd(window) else { return false };
+    // SAFETY: Read-only Win32 queries on a live top-level window owned by this thread;
+    // `WINDOWPLACEMENT::length` is initialized before calling `GetWindowPlacement`.
+    unsafe {
+        if IsIconic(hwnd) == 0 {
+            return false;
+        }
+        let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+        p.length = size_of::<WINDOWPLACEMENT>() as u32;
+        GetWindowPlacement(hwnd, &mut p) != 0 && placement_restores_to_maximized(true, p.flags)
+    }
+}
+
+/// Unminimizes `window` on Windows via a single `ShowWindow(hwnd, SW_RESTORE)` so Windows
+/// respects `WPF_RESTORETOMAXIMIZED` (returning a window minimized from maximized back to
+/// maximized) and restores normal windows to `rcNormalPosition`.
+///
+/// Avoids calling `winit::window::Window::set_minimized(false)` while iconic because Rune creates
+/// Windows windows with `active(false)` and `winit`'s `WindowFlags::apply_diff` mutates
+/// `MARKER_ACTIVATE` only on a by-value copy, causing `ShowWindow(SW_SHOWNOACTIVATE)` (or
+/// `ShowWindow(SW_MAXIMIZE)`) to run before `ShowWindow(SW_RESTORE)` and strip maximized state.
+/// Windows updates `winit`'s `WindowFlags::MAXIMIZED` synchronously via `WM_SIZE`; once
+/// `IsIconic(hwnd) == 0`, calling `set_minimized(false)` clears `winit`'s cached
+/// `WindowFlags::MINIMIZED` in place with an empty diff (zero extra `ShowWindow` calls).
+pub(crate) fn restore_minimized(window: &winit::window::Window, was_minimized_from_maximized: bool) {
+    let Some(hwnd) = super::hwnd(window) else { return };
+    // SAFETY: `IsIconic`, `IsZoomed`, and `ShowWindow` target a live top-level window owned by
+    // the event-loop thread.
+    let still_iconic = unsafe {
+        match plan_win32_restore(
+            IsIconic(hwnd) != 0,
+            IsZoomed(hwnd) != 0,
+            was_minimized_from_maximized,
+        ) {
+            Win32RestoreAction::None => {}
+            Win32RestoreAction::Restore => {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            Win32RestoreAction::Maximize => {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+        IsIconic(hwnd) != 0
+    };
+    if !still_iconic {
+        window.set_minimized(false);
     }
 }
 
