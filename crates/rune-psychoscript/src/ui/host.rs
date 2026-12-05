@@ -1,14 +1,17 @@
 //! Host-defined `ui.<name>` nodes built directly from JS props and children via [`NodeArgs`].
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
+use crate::handle::PinGuard;
 use rune::{Color, El};
+use rustc_hash::FxHashMap;
 
 use super::nodes::{is_props_obj, take_children};
 use super::props::{self, Atom, Props, Value};
-use super::{Callback, Env, Frame, top, unwrap_handle, wrap_handle};
+use super::{Callback, Env, Frame, TEMPLATES_CAP, top, unwrap_handle, wrap_handle};
 use crate::Data;
 
 type BuildNode = dyn Fn(&mut NodeArgs) -> Result<El, String>;
@@ -41,16 +44,161 @@ impl HostNode {
     }
 }
 
+/// Maximum entries in one frozen host props object eligible for [`HostTemplates`].
+const MAX_CACHED_ENTRIES: usize = 256;
+
+/// Maximum nested [`Data`] values in one frozen host props object eligible for [`HostTemplates`].
+const MAX_CACHED_DATA_VALUES: usize = 256;
+
+/// Mirrors `crate::data::MAX_DEPTH` so checked conversion matches [`Data::from_val_budget`].
+const DATA_MAX_DEPTH: usize = 64;
+
 struct HostEntry {
     name: String,
     prop: Option<Prop>,
     raw: Val,
 }
 
+struct CachedEntry {
+    name: Box<str>,
+    atom: Option<Atom>,
+    prop: Option<Prop>,
+}
+
+struct HostTemplate {
+    entries: Rc<[CachedEntry]>,
+    budget_used: usize,
+    _pinned: Rc<PinGuard>,
+}
+
+/// Per-VM cache of decoded `Object.freeze(...)` props objects for custom [`HostNode`]s.
+///
+/// Keyed by monotonic `obj_id` while the object stays GC-rooted through [`PinGuard`], bounded by
+/// `TEMPLATES_CAP`, and flushed when `env.salt` changes (palette/shadow/reduced-motion updates,
+/// render errors) or when [`super::Templates::clear`] runs. Only purely static, deeply frozen
+/// data entries without JS functions, byte buffers, exotic values, or object-valued complex atoms
+/// enter this cache; palette tokens remain unresolved strings and resolve per render against `env`.
+#[derive(Default)]
+pub(crate) struct HostTemplates {
+    entries: FxHashMap<u64, HostTemplate>,
+    salt: u64,
+    #[cfg(test)]
+    stats: (u64, u64), // (hits, misses)
+}
+
+impl HostTemplates {
+    pub(crate) fn sync_salt(&mut self, salt: u64) {
+        if self.salt != salt {
+            self.clear();
+            self.salt = salt;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&mut self, id: u64, salt: u64, budget: usize) -> Option<(Rc<[CachedEntry]>, usize)> {
+        self.sync_salt(salt);
+        if let Some(t) = self.entries.get(&id)
+            && t.budget_used <= budget
+        {
+            #[cfg(test)]
+            {
+                self.stats.0 += 1;
+            }
+            return Some((Rc::clone(&t.entries), t.budget_used));
+        }
+        #[cfg(test)]
+        {
+            self.stats.1 += 1;
+        }
+        None
+    }
+
+    fn put(
+        &mut self,
+        id: u64,
+        salt: u64,
+        entries: Rc<[CachedEntry]>,
+        budget_used: usize,
+        pinned: Rc<PinGuard>,
+    ) {
+        self.sync_salt(salt);
+        if self.entries.len() >= TEMPLATES_CAP && !self.entries.contains_key(&id) {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            id,
+            HostTemplate { entries, budget_used, _pinned: pinned },
+        );
+    }
+}
+
+enum HostEntries {
+    Empty,
+    Cached(Rc<[CachedEntry]>),
+    Owned(Vec<HostEntry>),
+}
+
+impl HostEntries {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            HostEntries::Empty => 0,
+            HostEntries::Cached(s) => s.len(),
+            HostEntries::Owned(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> (&str, Option<&Prop>) {
+        match self {
+            HostEntries::Cached(s) => (s[idx].name.as_ref(), s[idx].prop.as_ref()),
+            HostEntries::Owned(v) => (v[idx].name.as_str(), v[idx].prop.as_ref()),
+            HostEntries::Empty => ("", None),
+        }
+    }
+
+    #[inline]
+    fn rposition_some(&self, name: &str) -> Option<(usize, &Prop)> {
+        (0..self.len()).rev().find_map(|i| {
+            let (k, p) = self.get(i);
+            (k == name).then_some(p).flatten().map(|p| (i, p))
+        })
+    }
+
+    #[inline]
+    fn find_key(&self) -> Option<Rc<str>> {
+        (0..self.len()).rev().find_map(|i| match self.get(i) {
+            ("key", Some(Prop::String(s))) => Some(s.as_str().into()),
+            _ => None,
+        })
+    }
+
+    #[inline]
+    fn any_used(&self, offset: usize, name: &str, used: u64) -> bool {
+        (0..self.len()).any(|i| {
+            let (k, p) = self.get(i);
+            let idx = offset + i;
+            k == name && ((idx >= 64 && p.is_some()) || (idx < 64 && (used & (1 << idx)) != 0))
+        })
+    }
+
+    #[cfg(test)]
+    fn cached_rc(&self) -> Option<Rc<[CachedEntry]>> {
+        match self {
+            HostEntries::Cached(rc) => Some(Rc::clone(rc)),
+            HostEntries::Empty | HostEntries::Owned(_) => None,
+        }
+    }
+}
+
 /// Arguments received by a [`HostNode`]'s builder callback.
 pub struct NodeArgs {
     content: Option<String>,
-    entries: Vec<HostEntry>,
+    base: HostEntries,
+    over: HostEntries,
     pub children: Vec<El>,
     attach: &'static super::Attach,
     env: Rc<Env>,
@@ -93,10 +241,7 @@ impl Press {
 
 impl NodeArgs {
     fn key(&self) -> Option<Rc<str>> {
-        self.entries.iter().rev().find_map(|e| match &e.prop {
-            Some(Prop::String(s)) if e.name == "key" => Some(s.as_str().into()),
-            _ => None,
-        })
+        self.over.find_key().or_else(|| self.base.find_key())
     }
 
     pub fn content(&self) -> Option<&str> {
@@ -104,14 +249,15 @@ impl NodeArgs {
     }
 
     pub fn get(&self, name: &str) -> Option<&Prop> {
-        let i = self
-            .entries
-            .iter()
-            .rposition(|e| e.name == name && e.prop.is_some())?;
+        let (i, prop) = if let Some((oi, prop)) = self.over.rposition_some(name) {
+            (self.base.len() + oi, prop)
+        } else {
+            self.base.rposition_some(name)?
+        };
         if i < 64 {
             self.used.set(self.used.get() | (1 << i));
         }
-        self.entries[i].prop.as_ref()
+        Some(prop)
     }
 
     #[inline]
@@ -120,12 +266,11 @@ impl NodeArgs {
         if idx < 64 && (used & (1 << idx)) != 0 {
             return true;
         }
-        if !has_override && self.entries.len() <= 64 {
+        let base_len = self.base.len();
+        if !has_override && base_len + self.over.len() <= 64 {
             return false;
         }
-        self.entries.iter().enumerate().any(|(i, e)| {
-            e.name == name && ((i >= 64 && e.prop.is_some()) || (i < 64 && (used & (1 << i)) != 0))
-        })
+        self.base.any_used(0, name, used) || self.over.any_used(base_len, name, used)
     }
 
     pub fn number(&self, name: &str) -> Option<f64> {
@@ -314,13 +459,14 @@ fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<
         let node = node.ok_or("unknown host node")?;
 
         let mut budget = crate::data::MAX_VALUES;
-        let mut entries = Vec::new();
-        if let Some(p) = props_val {
-            collect_host_props(ctx, p, &env, &mut budget, &mut entries);
-        }
-        if let Some(p) = over_val {
-            collect_host_props(ctx, p, &env, &mut budget, &mut entries);
-        }
+        let base = match props_val {
+            Some(p) => resolve_host_props(ctx, p, &env, &mut budget),
+            None => HostEntries::Empty,
+        };
+        let over = match over_val {
+            Some(p) => resolve_host_props(ctx, p, &env, &mut budget),
+            None => HostEntries::Empty,
+        };
 
         let children = match children_arg {
             None => Vec::new(),
@@ -333,7 +479,8 @@ fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<
 
         let mut node_args = NodeArgs {
             content,
-            entries,
+            base,
+            over,
             children,
             attach,
             env,
@@ -347,15 +494,79 @@ fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<
     Ok(wrap_handle(ctx, handle))
 }
 
+#[inline]
+fn is_complex_atom(atom: Atom) -> bool {
+    matches!(
+        atom,
+        Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset | Atom::PressOffset | Atom::Gradient
+    )
+}
+
+fn resolve_host_props(
+    ctx: &mut HostCtx<'_>,
+    obj: Val,
+    env: &Env,
+    budget: &mut usize,
+) -> HostEntries {
+    let cache_id = if ctx.obj_is_frozen(obj) {
+        ctx.obj_id(obj)
+    } else {
+        None
+    };
+
+    if let Some(id) = cache_id
+        && let Some((entries, budget_used)) =
+            env.templates.borrow_mut().host.get(id, env.salt, *budget)
+    {
+        *budget -= budget_used;
+        return HostEntries::Cached(entries);
+    }
+
+    let mut owned = Vec::new();
+    let start_budget = *budget;
+    let cacheable = collect_host_props(ctx, obj, env, budget, cache_id.is_some(), &mut owned);
+    let budget_used = start_budget - *budget;
+
+    if cacheable
+        && let Some(id) = cache_id
+        && owned.len() <= MAX_CACHED_ENTRIES
+        && budget_used <= MAX_CACHED_DATA_VALUES
+        && let Some(root) = ctx.pin_val(obj).root()
+    {
+        let entries: Rc<[CachedEntry]> = owned
+            .into_iter()
+            .map(|e| CachedEntry {
+                atom: props::atom(&e.name),
+                name: e.name.into_boxed_str(),
+                prop: e.prop,
+            })
+            .collect();
+        let pinned = PinGuard::new(Some(root), env.vm, ctx.garbage());
+        env.templates
+            .borrow_mut()
+            .host
+            .put(id, env.salt, Rc::clone(&entries), budget_used, pinned);
+        return HostEntries::Cached(entries);
+    }
+
+    HostEntries::Owned(owned)
+}
+
 fn collect_host_props(
     ctx: &mut HostCtx<'_>,
     obj: Val,
     env: &Env,
     budget: &mut usize,
+    want_cache: bool,
     out: &mut Vec<HostEntry>,
-) {
+) -> bool {
     let mut fn_entries: Vec<(usize, Val)> = Vec::new();
+    let mut cacheable = want_cache;
+    let cache_floor = (*budget).saturating_sub(MAX_CACHED_DATA_VALUES);
     ctx.obj_for_each(obj, |k, v| {
+        if cacheable && out.len() >= MAX_CACHED_ENTRIES {
+            cacheable = false;
+        }
         let prop = if v.is_nullish() {
             None
         } else if let Some(b) = v.as_bool() {
@@ -365,10 +576,19 @@ fn collect_host_props(
         } else if let Some(s) = ctx.as_str(v) {
             Some(Prop::String(s))
         } else if ctx.is_fn(v) {
+            cacheable = false;
             fn_entries.push((out.len(), v));
             None // populated below once ctx borrow ends
         } else {
-            Some(Prop::Data(Data::from_val_budget(ctx, v, budget)))
+            if cacheable && props::atom(k).is_some_and(is_complex_atom) {
+                cacheable = false;
+            }
+            let data = if cacheable {
+                data_from_val_checked(ctx, v, 0, budget, cache_floor, &mut cacheable)
+            } else {
+                Data::from_val_budget(ctx, v, budget)
+            };
+            Some(Prop::Data(data))
         };
         out.push(HostEntry {
             name: k.to_owned(),
@@ -379,6 +599,166 @@ fn collect_host_props(
     for (idx, fv) in fn_entries {
         if let Some(cb) = env.reference(ctx, fv) {
             out[idx].prop = Some(Prop::Function(Handler(cb)));
+        }
+    }
+    cacheable && !ctx.is_fatal()
+}
+
+/// Converts a live JS value to [`Data`] matching [`Data::from_val_budget`], while setting
+/// `cacheable = false` if any reachable value is non-frozen, a function, raw bytes, exotic
+/// (`SlotKind::Other`), truncated by depth/budget, or larger than `MAX_CACHED_DATA_VALUES`.
+fn data_from_val_checked(
+    ctx: &HostCtx<'_>,
+    v: Val,
+    depth: usize,
+    budget: &mut usize,
+    cache_floor: usize,
+    cacheable: &mut bool,
+) -> Data {
+    if *budget == 0 {
+        *cacheable = false;
+        return Data::Nil;
+    }
+    *budget -= 1;
+    if *budget < cache_floor {
+        *cacheable = false;
+    }
+    match v {
+        Val::Undefined | Val::Null => return Data::Nil,
+        Val::Bool(b) => return Data::Bool(b),
+        Val::Num(n) => return v.as_i64().map_or(Data::Number(n), Data::Integer),
+        _ => {}
+    }
+    if let Some(s) = ctx.as_str(v) {
+        return Data::String(s);
+    }
+    if let Some(bytes) = ctx.as_bytes(v) {
+        *cacheable = false;
+        return Data::Bytes(bytes);
+    }
+    if depth >= DATA_MAX_DEPTH {
+        *cacheable = false;
+        return Data::Nil;
+    }
+    if let Some(len) = ctx.array_len(v) {
+        *cacheable = *cacheable && ctx.obj_is_frozen(v);
+        let mut items = Vec::with_capacity(len.min(*budget).min(1024));
+        for i in 0..len {
+            if *budget == 0 {
+                *cacheable = false;
+                break;
+            }
+            let elem = ctx.array_get(v, i).unwrap_or(Val::UNDEFINED);
+            items.push(data_from_val_checked(ctx, elem, depth + 1, budget, cache_floor, cacheable));
+        }
+        return Data::List(items);
+    }
+    if ctx.is_object(v) {
+        *cacheable = *cacheable && ctx.is_plain_object(v) && ctx.obj_is_frozen(v);
+        let mut fields = BTreeMap::new();
+        ctx.obj_for_each(v, |k, val| {
+            if *budget == 0 || ctx.is_fn(val) {
+                *cacheable = false;
+                return;
+            }
+            if val.is_undefined() {
+                return;
+            }
+            let item = data_from_val_checked(ctx, val, depth + 1, budget, cache_floor, cacheable);
+            fields.insert(k.to_owned(), item);
+        });
+        return Data::Map(fields);
+    }
+    // Functions inside arrays and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
+    *cacheable = false;
+    Data::Nil
+}
+
+struct Apply<'a> {
+    el: &'a mut El,
+    props: &'a mut Props,
+    args: &'a NodeArgs,
+    node: &'a HostNode,
+    env: &'a Env,
+    has_override: bool,
+}
+
+impl Apply<'_> {
+    #[inline]
+    fn check_unknown(&self, name: &str, own: bool) -> Result<(), String> {
+        if !own && self.node.known.as_ref().is_some_and(|known| !known(name)) {
+            super::unknown_prop(self.env, Some(&self.node.name), name)?;
+        }
+        Ok(())
+    }
+
+    fn apply_one(
+        &mut self,
+        ctx: &HostCtx<'_>,
+        idx: usize,
+        name: &str,
+        atom: Option<Atom>,
+        prop: Option<&Prop>,
+        raw: Option<Val>,
+    ) -> Result<(), String> {
+        let own = self.args.is_used(idx, name, self.has_override);
+        match atom {
+            Some(
+                Atom::OnPress
+                | Atom::OnHover
+                | Atom::OnMiddlePress
+                | Atom::OnDrag
+                | Atom::OnLink
+                | Atom::OnScroll,
+            ) => self.check_unknown(name, own),
+            Some(atom) if !own => {
+                if let Some(r) = raw
+                    && is_complex_atom(atom)
+                {
+                    return self.props.decode_val(self.el, ctx, atom, r, self.env, false);
+                }
+                let val = match (prop, raw) {
+                    (None, Some(r)) if !r.is_nullish() => {
+                        return self.props.decode_val(self.el, ctx, atom, r, self.env, false);
+                    }
+                    (None, _) => return Ok(()),
+                    (Some(Prop::Bool(b)), _) => Value::Bool(*b),
+                    (Some(Prop::Number(n)), _) => Value::Num(*n),
+                    (Some(Prop::String(s)), _) => Value::Str(s.as_str()),
+                    (Some(Prop::Data(_) | Prop::Function(_)), Some(r)) => {
+                        return self.props.decode_val(self.el, ctx, atom, r, self.env, false);
+                    }
+                    // Complex atoms with object/array values and `SlotKind::Other` are excluded
+                    // from caching, so every cached `Prop::Data` is a plain object or array.
+                    (Some(Prop::Data(_)), None) => Value::Other("object"),
+                    (Some(Prop::Function(_)), None) => {
+                        debug_assert!(false, "cached host entry cannot hold Prop::Function");
+                        Value::Func
+                    }
+                };
+                self.props.decode(self.el, atom, val, self.env, false)
+            }
+            None => self.check_unknown(name, own),
+            _ => Ok(()),
+        }
+    }
+
+    fn run(&mut self, ctx: &HostCtx<'_>, entries: &HostEntries, offset: usize) -> Result<(), String> {
+        match entries {
+            HostEntries::Empty => Ok(()),
+            HostEntries::Cached(slice) => {
+                for (i, e) in slice.iter().enumerate() {
+                    self.apply_one(ctx, offset + i, e.name.as_ref(), e.atom, e.prop.as_ref(), None)?;
+                }
+                Ok(())
+            }
+            HostEntries::Owned(vec) => {
+                for (i, e) in vec.iter().enumerate() {
+                    let name = e.name.as_str();
+                    self.apply_one(ctx, offset + i, name, props::atom(name), e.prop.as_ref(), Some(e.raw))?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -394,57 +774,18 @@ fn build_from(
         let Frame { arena, attach, env } = frame;
         let slot = arena.alloc(el)?;
         let mut p = Props::new(env);
-        let el = arena.get_mut(slot);
-        for (idx, entry) in args.entries.iter().enumerate() {
-            let name = entry.name.as_str();
-            let own = args.is_used(idx, name, has_override);
-            let is_unknown = |n: &str| !own && node.known.as_ref().is_some_and(|known| !known(n));
-            match props::atom(name) {
-                Some(
-                    Atom::OnPress
-                    | Atom::OnHover
-                    | Atom::OnMiddlePress
-                    | Atom::OnDrag
-                    | Atom::OnLink
-                    | Atom::OnScroll,
-                ) => {
-                    if is_unknown(name) {
-                        super::unknown_prop(env, Some(&node.name), name)?;
-                    }
-                }
-                Some(atom) if !own => match atom {
-                    Atom::Corners
-                    | Atom::Pin
-                    | Atom::Origin
-                    | Atom::Offset
-                    | Atom::PressOffset
-                    | Atom::Gradient => {
-                        p.decode_val(el, ctx, atom, entry.raw, env, false)?;
-                    }
-                    _ => match &entry.prop {
-                        None if entry.raw.is_nullish() => {}
-                        None => {
-                            p.decode_val(el, ctx, atom, entry.raw, env, false)?;
-                        }
-                        Some(Prop::Bool(b)) => {
-                            p.decode(el, atom, Value::Bool(*b), env, false)?;
-                        }
-                        Some(Prop::Number(n)) => {
-                            p.decode(el, atom, Value::Num(*n), env, false)?;
-                        }
-                        Some(Prop::String(s)) => {
-                            p.decode(el, atom, Value::Str(s.as_str()), env, false)?;
-                        }
-                        Some(Prop::Data(_) | Prop::Function(_)) => {
-                            p.decode_val(el, ctx, atom, entry.raw, env, false)?;
-                        }
-                    },
-                },
-                None if is_unknown(name) => {
-                    super::unknown_prop(env, Some(&node.name), name)?;
-                }
-                _ => {}
-            }
+        {
+            let el = arena.get_mut(slot);
+            let mut apply = Apply {
+                el,
+                props: &mut p,
+                args,
+                node,
+                env,
+                has_override,
+            };
+            apply.run(ctx, &args.base, 0)?;
+            apply.run(ctx, &args.over, args.base.len())?;
         }
         p.finish(arena.get_mut(slot), env, false, None, attach);
         Ok(arena.handle(slot))
