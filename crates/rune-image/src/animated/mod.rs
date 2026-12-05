@@ -405,6 +405,26 @@ pub(super) fn decode_with_limits(
         icc::RgbaColorAction::Keep(gamut) => (gamut, None),
         icc::RgbaColorAction::Convert(t) => (crate::ColorGamut::Srgb, Some(t)),
     };
+    if limits.first_frame_only() {
+        if !alive() { return AnimatedDecode::Cancelled; }
+        let first = match frames.next() {
+            Some(Ok(frame)) => {
+                if !alive() { return AnimatedDecode::Cancelled; }
+                match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px, limits) {
+                    Ok(mips) => mips,
+                    Err(e) => return AnimatedDecode::Done(Err(e)),
+                }
+            }
+            Some(Err(e)) => return AnimatedDecode::Done(Err(error(e))),
+            None => return AnimatedDecode::NotAnimated,
+        };
+        return AnimatedDecode::Done(Ok(Decoded {
+            mips: first,
+            motion: None,
+            intrinsic: None,
+            gamut,
+        }));
+    }
     let per_frame = eager_frame_bytes(out_w, out_h);
     let cap = BUDGET.min(limits.max_alloc());
     let stream_threshold = limits.stream_animations_over().map(|t| t.min(cap));

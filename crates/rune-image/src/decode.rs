@@ -247,6 +247,7 @@ pub(crate) fn hash_limits(hash: &mut blake3::Hasher, limits: ImageLimits) {
             hash.update(&bytes.to_le_bytes());
         }
     }
+    hash.update(&[u8::from(limits.first_frame_only())]);
 }
 
 #[cfg(test)]
@@ -339,7 +340,7 @@ fn decode_alive(
         } else {
             bytes
         };
-        if max_px.is_none() || limits.stream_animations_over().is_some() {
+        if limits.first_frame_only() || max_px.is_none() || limits.stream_animations_over().is_some() {
             match animated::decode_with_limits(&bytes, max_px, limits, alive) {
                 animated::AnimatedDecode::Done(res) => return Some(res),
                 animated::AnimatedDecode::Cancelled => return None,

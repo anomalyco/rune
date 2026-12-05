@@ -7,6 +7,21 @@
 use super::{Motion, eager_animation_budget, eager_frame_bytes, fits_eager_budget, scan};
 use crate::{Decoded, ImageError, ImageLimits, Mip, scaled_dimensions};
 
+/// Whether a browser-decoded load should attempt multi-frame animation decoding.
+///
+/// [`ImageLimits::first_frame_only`] disables animation on both unscaled and scaled loads and
+/// takes precedence over [`ImageLimits::stream_animations_over`].
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+pub(crate) const fn allow_browser_animation(max_raster_px: Option<u32>, limits: ImageLimits) -> bool {
+    if limits.first_frame_only() {
+        false
+    } else if max_raster_px.is_some() {
+        limits.stream_animations_over().is_some()
+    } else {
+        true
+    }
+}
+
 /// Returns the canonical MIME type for a browser-decoded format that can animate (GIF, animated
 /// WebP, or APNG), or `None` for still formats so they go straight to `createImageBitmap`.
 #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
@@ -190,7 +205,9 @@ impl BrowserAnimationBuilder {
         self.ends.push(self.elapsed);
         if self.first_mips.is_none() {
             self.first_mips = Some(mips);
-            if !fits_eager_budget(self.frame_count, self.per_frame, self.eager_budget) {
+            if self.limits.first_frame_only()
+                || !fits_eager_budget(self.frame_count, self.per_frame, self.eager_budget)
+            {
                 self.fell_back_to_still = true;
                 return BrowserFrameStep::FallBackToStill;
             }

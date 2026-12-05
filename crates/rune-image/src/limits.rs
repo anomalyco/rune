@@ -35,6 +35,7 @@ pub struct ImageLimits {
     max_source_pixels: Option<u64>,
     max_source_alloc: Option<u64>,
     stream_animations_over: Option<u64>,
+    first_frame_only: bool,
 }
 
 impl ImageLimits {
@@ -48,6 +49,7 @@ impl ImageLimits {
             max_source_pixels: None,
             max_source_alloc: None,
             stream_animations_over: None,
+            first_frame_only: false,
         }
     }
 
@@ -127,9 +129,11 @@ impl ImageLimits {
     /// [`crate::ImageCache::load_scaled_with_limits`] decode frame 0 only.
     ///
     /// When set (`Some(bytes)`), both `load_with_limits` (at source resolution) and
-    /// `load_scaled_with_limits` (fitted to the display box) animate: animations whose decoded
-    /// frames fit within `bytes` stay eager in memory, while larger ones retain frame 0, the
-    /// encoded bytes, and at most two decoded frames driven by a shared background decoder thread.
+    /// `load_scaled_with_limits` (fitted to the display box) animate unless
+    /// [`Self::with_first_frame_only(true)`](Self::with_first_frame_only) is also set: animations
+    /// whose decoded frames fit within `bytes` stay eager in memory, while larger ones retain
+    /// frame 0, the encoded bytes, and at most two decoded frames driven by a shared background
+    /// decoder thread.
     ///
     /// # Example
     /// ```
@@ -141,6 +145,30 @@ impl ImageLimits {
     /// ```
     pub const fn with_stream_animations_over(mut self, bytes: u64) -> Self {
         self.stream_animations_over = Some(if bytes < MAX_ALLOC { bytes } else { MAX_ALLOC });
+        self
+    }
+
+    /// Decodes only composited frame 0 of animated GIF, WebP, and APNG images as a static
+    /// [`Image`](crate::Image) (`is_animated() == false`) without decoding later frames or
+    /// starting animation playback or streaming.
+    ///
+    /// Defaults to `false`. When `true`, takes precedence over
+    /// [`Self::with_stream_animations_over`] on both native and web, and composes with
+    /// [`crate::ImageCache::load_with_limits`] / [`crate::ImageCache::load_keyed_with_limits`]
+    /// (keeping full source resolution within the configured limits) as well as
+    /// [`crate::ImageCache::load_scaled_with_limits`] /
+    /// [`crate::ImageCache::file_scaled_with_limits`].
+    ///
+    /// # Example
+    /// ```
+    /// use rune_image::ImageLimits;
+    ///
+    /// let limits = ImageLimits::new().with_first_frame_only(true);
+    /// assert!(limits.first_frame_only());
+    /// assert_eq!(limits.with_first_frame_only(false), ImageLimits::new());
+    /// ```
+    pub const fn with_first_frame_only(mut self, first_frame_only: bool) -> Self {
+        self.first_frame_only = first_frame_only;
         self
     }
 
@@ -184,6 +212,9 @@ impl ImageLimits {
     /// memory, or `None` for the default eager / still-scaled policy.
     pub const fn stream_animations_over(self) -> Option<u64> { self.stream_animations_over }
 
+    /// Whether animated images decode only their composited first frame as a static image.
+    pub const fn first_frame_only(self) -> bool { self.first_frame_only }
+
     /// Whether this matches Rune's global default limits.
     pub(crate) const fn is_default(self) -> bool {
         self.max_side == MAX_SIDE
@@ -193,6 +224,7 @@ impl ImageLimits {
             && self.max_source_pixels() == MAX_PIXELS
             && self.max_source_alloc() == MAX_ALLOC
             && self.stream_animations_over.is_none()
+            && !self.first_frame_only
     }
 
     /// Tightest total pixel budget implied by `max_side`, `max_pixels`, and `max_alloc / 4`.
@@ -269,6 +301,7 @@ impl ImageLimits {
             max_source_pixels: self.max_source_pixels,
             max_source_alloc: self.max_source_alloc,
             stream_animations_over: self.stream_animations_over,
+            first_frame_only: self.first_frame_only,
         }
     }
 
@@ -285,6 +318,7 @@ impl ImageLimits {
             max_source_pixels: self.max_source_pixels,
             max_source_alloc: self.max_source_alloc,
             stream_animations_over: self.stream_animations_over,
+            first_frame_only: self.first_frame_only,
         }
     }
 }
