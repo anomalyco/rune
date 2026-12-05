@@ -192,10 +192,11 @@ fn zero_timeout_with_pending_token_times_out_immediately() {
             now: t0,
         },
     );
+    let attempt = seq.current();
     let done_fx = effects(step(
         &mut state,
         &mut seq,
-        CleanupEvent::HooksDispatched { attempt: seq.current(), remaining: 1, now: t0 },
+        CleanupEvent::HooksDispatched { attempt, remaining: 1, now: t0 },
     ));
     assert_eq!(
         done_fx,
@@ -226,10 +227,11 @@ fn waiting_exits_when_last_token_completes_before_deadline() {
             now: t0,
         },
     );
+    let attempt = seq.current();
     let arm_fx = effects(step(
         &mut state,
         &mut seq,
-        CleanupEvent::HooksDispatched { attempt: seq.current(), remaining: 2, now: t0 },
+        CleanupEvent::HooksDispatched { attempt, remaining: 2, now: t0 },
     ));
     assert_eq!(arm_fx, vec![CleanupEffect::ArmDeadline { deadline: t0 + timeout }]);
     assert_eq!(state.deadline(), Some(t0 + timeout));
@@ -295,10 +297,11 @@ fn deadline_expiry_exits_and_repeated_quits_do_not_extend_deadline_or_rerun_hook
         },
     )).is_empty());
 
+    let attempt = seq.current();
     let _ = step(
         &mut state,
         &mut seq,
-        CleanupEvent::HooksDispatched { attempt: seq.current(), remaining: 1, now: t0 },
+        CleanupEvent::HooksDispatched { attempt, remaining: 1, now: t0 },
     );
     assert_eq!(state.deadline(), Some(expected_deadline));
 
@@ -349,10 +352,11 @@ fn session_end_cuts_active_cleanup_short_immediately() {
             now: t0,
         },
     );
+    let attempt = seq.current();
     let _ = step(
         &mut state,
         &mut seq,
-        CleanupEvent::HooksDispatched { attempt: seq.current(), remaining: 2, now: t0 },
+        CleanupEvent::HooksDispatched { attempt, remaining: 2, now: t0 },
     );
     assert!(state.is_active());
 
@@ -381,10 +385,11 @@ fn session_end_cuts_active_cleanup_short_immediately() {
             now: t0,
         },
     );
+    let attempt2 = seq.current();
     let _ = step(
         &mut state2,
         &mut seq,
-        CleanupEvent::HooksDispatched { attempt: seq.current(), remaining: 1, now: t0 },
+        CleanupEvent::HooksDispatched { attempt: attempt2, remaining: 1, now: t0 },
     );
     assert_eq!(
         effects(step(

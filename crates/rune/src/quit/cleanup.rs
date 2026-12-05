@@ -253,7 +253,6 @@ mod desktop {
     ) -> Effects<CleanupEffect> {
         use CleanupEffect::*;
         use CleanupEvent::*;
-        use CleanupOutcome::*;
         use CleanupState::*;
 
         match (*state, event) {
@@ -301,7 +300,7 @@ mod desktop {
                 let merged_after = prev_after.max(after);
                 if reason.is_session_end() {
                     *state = Done {
-                        outcome: SessionEnd,
+                        outcome: CleanupOutcome::SessionEnd,
                         after: merged_after,
                     };
                     Effects::two(
@@ -338,7 +337,7 @@ mod desktop {
                 let merged_after = prev_after.max(after);
                 if reason.is_session_end() {
                     *state = Done {
-                        outcome: SessionEnd,
+                        outcome: CleanupOutcome::SessionEnd,
                         after: merged_after,
                     };
                     Effects::two(
@@ -386,7 +385,7 @@ mod desktop {
             ) if got == attempt => {
                 if remaining == 0 {
                     *state = Done {
-                        outcome: Completed,
+                        outcome: CleanupOutcome::Completed,
                         after,
                     };
                     Effects::two(
@@ -398,7 +397,7 @@ mod desktop {
                     )
                 } else if now >= deadline {
                     *state = Done {
-                        outcome: TimedOut,
+                        outcome: CleanupOutcome::TimedOut,
                         after,
                     };
                     Effects::two(
@@ -428,7 +427,7 @@ mod desktop {
                 CheckTokens { remaining: 0 },
             ) => {
                 *state = Done {
-                    outcome: Completed,
+                    outcome: CleanupOutcome::Completed,
                     after,
                 };
                 Effects::two(
@@ -450,7 +449,7 @@ mod desktop {
                 Tick { now },
             ) if now >= deadline => {
                 *state = Done {
-                    outcome: TimedOut,
+                    outcome: CleanupOutcome::TimedOut,
                     after,
                 };
                 Effects::two(
@@ -464,7 +463,7 @@ mod desktop {
             (_, Tick { .. }) => Effects::none(),
             (Starting { after, .. } | Waiting { after, .. }, SessionEnd) => {
                 *state = Done {
-                    outcome: SessionEnd,
+                    outcome: CleanupOutcome::SessionEnd,
                     after,
                 };
                 Effects::two(
@@ -478,7 +477,7 @@ mod desktop {
             (Idle | Done { .. }, SessionEnd) => Effects::none(),
             (Starting { after, .. } | Waiting { after, .. }, Exiting) => {
                 *state = Done {
-                    outcome: SessionEnd,
+                    outcome: CleanupOutcome::SessionEnd,
                     after,
                 };
                 Effects::one(CloseBarrier)
@@ -598,9 +597,18 @@ mod desktop {
     /// Decrements the cached live main-host count immediately when a `keeps_loop` host finishes
     /// mid-turn so a second close in the same turn sees whether it is now the last main window.
     pub(crate) fn on_main_host_finished() {
-        LIVE_MAIN_HOSTS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)))
-            .ok();
+        let mut cur = LIVE_MAIN_HOSTS.load(Ordering::Acquire);
+        while cur > 0 {
+            match LIVE_MAIN_HOSTS.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     /// `true` when at least one live non-finished host has `App::on_quit_cleanup` registered.

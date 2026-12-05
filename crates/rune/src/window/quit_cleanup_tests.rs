@@ -24,6 +24,7 @@ use crate::window::host::lifecycle::{quit_cleanup_hook_core, should_defer_close_
 use crate::window::{AnyHost, Life, WakeEvent};
 use crate::{App, AppSpec, QuitCleanup, Tx, WindowSpec, el};
 
+#[derive(Default)]
 struct CleanupStateLog {
     name: &'static str,
     events: Rc<RefCell<Vec<String>>>,
@@ -180,19 +181,15 @@ fn make_app(
 ) -> App<CleanupStateLog> {
     let events = events.clone();
     let tokens = tokens.clone();
-    App::new(AppSpec::new(
-        name,
-        (320.0, 200.0),
-        move || CleanupStateLog {
+    App::new(AppSpec::new(name, (320.0, 200.0), CleanupStateLog::default, |_, _| el()))
+        .init(move || CleanupStateLog {
             name,
             events: events.clone(),
             tokens: tokens.clone(),
             finish_immediately: false,
             request_relaunch: false,
             copy_text: None,
-        },
-        |_, _| el(),
-    ))
+        })
     .on_close(on_close)
     .on_quit(on_quit)
 }
@@ -364,24 +361,16 @@ fn multiple_windows_across_app_and_window_spec_share_one_barrier_and_max_deadlin
         .keep_visible_during_quit_cleanup(true);
     let spec_b = WindowSpec::new(
         "win-b",
-        AppSpec::new(
-            "win-b",
-            (320.0, 200.0),
-            {
-                let events = events.clone();
-                let tokens = tokens.clone();
-                move || CleanupStateLog {
-                    name: "win-b",
-                    events: events.clone(),
-                    tokens: tokens.clone(),
-                    finish_immediately: false,
-                    request_relaunch: false,
-                    copy_text: None,
-                }
-            },
-            |_, _| el(),
-        ),
+        AppSpec::new("win-b", (320.0, 200.0), CleanupStateLog::default, |_, _| el()),
     )
+    .state(CleanupStateLog {
+        name: "win-b",
+        events: events.clone(),
+        tokens: tokens.clone(),
+        finish_immediately: false,
+        request_relaunch: false,
+        copy_text: None,
+    })
     .on_close(on_close)
     .on_quit(on_quit)
     .on_quit_cleanup(Duration::from_secs(8), on_quit_cleanup);
@@ -559,10 +548,8 @@ fn quit_cleanup_hook_core_runs_typed_hook_flushes_clipboard_and_reports_redraw_a
     let tokens = Rc::new(RefCell::new(Vec::new()));
     let mem = crate::clipboard::memory();
 
-    let app = App::new(AppSpec::new(
-        "typed",
-        (320.0, 200.0),
-        {
+    let app = App::new(AppSpec::new("typed", (320.0, 200.0), CleanupStateLog::default, |_, _| el()))
+        .init({
             let events = events.clone();
             let tokens = tokens.clone();
             move || CleanupStateLog {
@@ -573,9 +560,7 @@ fn quit_cleanup_hook_core_runs_typed_hook_flushes_clipboard_and_reports_redraw_a
                 request_relaunch: true,
                 copy_text: Some("saved-id"),
             }
-        },
-        |_, _| el(),
-    ))
+        })
     .on_quit_cleanup(Duration::from_secs(4), on_quit_cleanup);
     let mut host = CleanupHost::from_app("typed", true, app, events.clone(), &mem);
     let barrier = crate::quit::cleanup::CleanupBarrier::new(1, None);
