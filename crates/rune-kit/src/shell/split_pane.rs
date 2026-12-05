@@ -569,18 +569,28 @@ impl SplitPane {
                 el().key("split-first").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .min_w(0.0).min_h(0.0).child(self.first.w_full().h_full().min_w(0.0).min_h(0.0)),
             );
+            // `.hit()` alone does not claim `primary_target`; absorb primary presses with a
+            // non-focusable `role("none")` no-op handler so clicks never leak to `first` or the
+            // dismiss scrim while children remain in the accessibility tree.
             let mut second_slot = k.elevate(
-                slot("split-second", 1.0 - clamped, self.second).fill(k.c.bg_base).hit(),
+                slot("split-second", 1.0 - clamped, self.second)
+                    .role("none")
+                    .fill(k.c.bg_base)
+                    .hit()
+                    .on_press_tx_any(|tx| tx.live_only())
+                    .focusable(false),
                 &k.elevation.floating,
             );
             let scrim = if self.overlay_scrim.is_some() || self.bind_dismiss.is_some() {
                 let color = self.overlay_scrim.unwrap_or(Color::TRANSPARENT);
                 let mut backdrop = with_shield(
                     el().key(scrim_key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .role("none").a11y_hidden().hit().fill(color),
+                        .role("none").a11y_hidden().hit().fill(color).focusable(false),
                 );
                 if let Some(bind_dismiss) = self.bind_dismiss {
                     (backdrop, second_slot) = bind_dismiss(backdrop, second_slot);
+                } else {
+                    backdrop = backdrop.on_press_tx_any(|tx| tx.live_only());
                 }
                 Some(backdrop)
             } else {
