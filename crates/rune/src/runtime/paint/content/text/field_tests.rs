@@ -243,3 +243,301 @@ fn paint_text_field_empty_inverted_and_off_viewport_shown_bands_skip_marks_and_p
         );
     }
 }
+
+fn glyph_x_bounds<S: 'static>(rt: &Runtime<S>, key: &str, scale: f32) -> (f32, f32) {
+    let [_, y, _, h] = rt.presented(key).expect("presented rect").0;
+    let (y0, y1) = (y * scale, (y + h) * scale);
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    let mut count = 0usize;
+    for inst in &rt.instances {
+        if inst.params[1] != crate::render::KIND_GLYPH || inst.fill[3] <= 0.0 {
+            continue;
+        }
+        let cy = inst.rect[1] + inst.rect[3] * 0.5;
+        if !(y0..y1).contains(&cy) {
+            continue;
+        }
+        let gx0 = inst.rect[0].max(inst.clip[0]);
+        let gx1 = (inst.rect[0] + inst.rect[2]).min(inst.clip[2]);
+        if gx1 <= gx0 {
+            continue;
+        }
+        lo = lo.min(gx0);
+        hi = hi.max(gx1);
+        count += 1;
+    }
+    assert!(count > 0, "expected visible glyph quads for `{key}` at scale={scale}");
+    (lo, hi)
+}
+
+#[derive(Clone, Copy)]
+struct AlignPairCase {
+    align: crate::Align,
+    dir: crate::Direction,
+    single_line: bool,
+    nowrap: bool,
+    focused: bool,
+    pad: [f32; 2],
+    width: f32,
+    height: f32,
+    text: &'static str,
+    use_body_tok: bool,
+}
+
+fn render_align_pair(case: AlignPairCase, scale: f32) -> ((f32, f32), (f32, f32), [f32; 4], [f32; 4], crate::el::Flow) {
+    struct State {
+        empty: TextEdit,
+        filled: TextEdit,
+        case: AlignPairCase,
+    }
+    fn build(edit: &TextEdit, key: &'static str, c: AlignPairCase) -> El {
+        let st = if c.use_body_tok { crate::tok::type_::BODY } else { style() };
+        let mut e = text_input(edit, st)
+            .key(key)
+            .size(c.width, c.height)
+            .pl(c.pad[0])
+            .pr(c.pad[1])
+            .dir(c.dir)
+            .align(c.align)
+            .color(Color::BLACK)
+            .placeholder(c.text, Color::BLACK);
+        if c.single_line {
+            e = e.single_line();
+        } else if c.nowrap {
+            e = e.nowrap();
+        }
+        if key == "empty" {
+            e.on_edit(|s: &mut State| &mut s.empty)
+        } else {
+            e.on_edit(|s: &mut State| &mut s.filled)
+        }
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .padding(16.0)
+            .gap(12.0)
+            .child(build(&s.empty, "empty", s.case))
+            .child(build(&s.filled, "filled", s.case))
+    }
+
+    let mut empty = TextEdit::default();
+    let mut filled = TextEdit::new(case.text);
+    empty.focused = case.focused;
+    filled.focused = case.focused;
+    let mut rt = Runtime::new(
+        State { empty, filled, case },
+        view,
+        (case.width + 64.0, case.height * 2.0 + 64.0),
+        Env::new(false, scale),
+    );
+    rt.frame(0.0);
+    let empty_bounds = glyph_x_bounds(&rt, "empty", scale);
+    let filled_bounds = glyph_x_bounds(&rt, "filled", scale);
+    let rect = rt.presented("empty").expect("empty rect").0;
+    let empty_idx = find_field_node(&rt, "empty");
+    let inset = rt.tree.nodes[empty_idx].inset;
+    let filled_idx = find_field_node(&rt, "filled");
+    let flow = rt.tree.nodes[filled_idx]
+        .text_layout
+        .as_ref()
+        .expect("filled layout")
+        .view()
+        .flow();
+    (empty_bounds, filled_bounds, rect, inset, flow)
+}
+
+#[test]
+fn placeholder_align_matches_entered_text_multiline_ltr() {
+    for scale in [1.0, 2.0] {
+        let mut results = Vec::new();
+        for align in [crate::Align::Start, crate::Align::Center, crate::Align::End] {
+            let (ph, txt, rect, _, flow) = render_align_pair(
+                AlignPairCase {
+                    align,
+                    dir: crate::Direction::Ltr,
+                    single_line: false,
+                    nowrap: false,
+                    focused: false,
+                    pad: [0.0, 0.0],
+                    width: 240.0,
+                    height: 40.0,
+                    text: "Sample",
+                    use_body_tok: true,
+                },
+                scale,
+            );
+            assert_eq!(flow, crate::el::Flow::Ltr);
+            assert!(
+                (ph.0 - txt.0).abs() <= 1e-3 && (ph.1 - txt.1).abs() <= 1e-3,
+                "scale={scale} align={align:?}: placeholder {ph:?} != entered {txt:?}"
+            );
+            let box_mid = (rect[0] + rect[2] * 0.5) * scale;
+            if align == crate::Align::Center {
+                let ph_mid = (ph.0 + ph.1) * 0.5;
+                assert!(
+                    (ph_mid - box_mid).abs() <= 2.0 * scale,
+                    "scale={scale}: centered placeholder midpoint {ph_mid} not near box center {box_mid}"
+                );
+            }
+            results.push(ph);
+        }
+        assert!(
+            results[0].0 + 20.0 * scale < results[1].0 && results[1].0 + 20.0 * scale < results[2].0,
+            "scale={scale}: expected LTR Start < Center < End, got {results:?}"
+        );
+    }
+}
+
+#[test]
+fn placeholder_align_matches_entered_text_multiline_rtl() {
+    for scale in [1.0, 2.0] {
+        let mut results = Vec::new();
+        for align in [crate::Align::Start, crate::Align::Center, crate::Align::End] {
+            let (ph, txt, rect, inset, flow) = render_align_pair(
+                AlignPairCase {
+                    align,
+                    dir: crate::Direction::Rtl,
+                    single_line: false,
+                    nowrap: false,
+                    focused: false,
+                    pad: [20.0, 8.0],
+                    width: 240.0,
+                    height: 40.0,
+                    text: "Sample",
+                    use_body_tok: false,
+                },
+                scale,
+            );
+            assert_eq!(flow, crate::el::Flow::Rtl);
+            assert!(
+                (ph.0 - txt.0).abs() <= 1e-3 && (ph.1 - txt.1).abs() <= 1e-3,
+                "RTL scale={scale} align={align:?}: placeholder {ph:?} != entered {txt:?}"
+            );
+            let content_x0 = (rect[0] + inset[0]) * scale;
+            let content_x1 = (rect[0] + rect[2] - inset[2]) * scale;
+            if align == crate::Align::Center {
+                let ph_mid = (ph.0 + ph.1) * 0.5;
+                let box_mid = (content_x0 + content_x1) * 0.5;
+                assert!(
+                    (ph_mid - box_mid).abs() <= 2.0 * scale,
+                    "RTL scale={scale}: centered placeholder midpoint {ph_mid} not near {box_mid}"
+                );
+            }
+            results.push(ph);
+        }
+        assert!(
+            results[2].0 + 20.0 * scale < results[1].0 && results[1].0 + 20.0 * scale < results[0].0,
+            "RTL scale={scale}: expected End < Center < Start, got {results:?}"
+        );
+    }
+}
+
+#[test]
+fn placeholder_align_matches_entered_text_single_line_ltr_and_rtl() {
+    for scale in [1.0, 2.0] {
+        for dir in [crate::Direction::Ltr, crate::Direction::Rtl] {
+            for focused in [false, true] {
+                let mut results = Vec::new();
+                for align in [crate::Align::Start, crate::Align::Center, crate::Align::End] {
+                    let (ph, txt, _, _, flow) = render_align_pair(
+                        AlignPairCase {
+                            align,
+                            dir,
+                            single_line: true,
+                            nowrap: false,
+                            focused,
+                            pad: [12.0, 12.0],
+                            width: 240.0,
+                            height: 40.0,
+                            text: "Sample",
+                            use_body_tok: false,
+                        },
+                        scale,
+                    );
+                    let expected_flow = match dir {
+                        crate::Direction::Rtl => crate::el::Flow::Rtl,
+                        _ => crate::el::Flow::Ltr,
+                    };
+                    assert_eq!(flow, expected_flow);
+                    assert!(
+                        (ph.0 - txt.0).abs() <= 1e-3 && (ph.1 - txt.1).abs() <= 1e-3,
+                        "single_line dir={dir:?} focused={focused} scale={scale} align={align:?}: placeholder {ph:?} != entered {txt:?}"
+                    );
+                    results.push(ph);
+                }
+                if dir == crate::Direction::Ltr {
+                    assert!(
+                        results[0].0 + 20.0 * scale < results[1].0 && results[1].0 + 20.0 * scale < results[2].0,
+                        "single_line LTR focused={focused} scale={scale}: expected Start < Center < End, got {results:?}"
+                    );
+                } else {
+                    assert!(
+                        results[2].0 + 20.0 * scale < results[1].0 && results[1].0 + 20.0 * scale < results[0].0,
+                        "single_line RTL focused={focused} scale={scale}: expected End < Center < Start, got {results:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn placeholder_align_matches_entered_text_nowrap_multiline_and_single_line_clip() {
+    // Unwrapped multi-line (.nowrap()) matches entered text across alignments and directions.
+    for dir in [crate::Direction::Ltr, crate::Direction::Rtl] {
+        for align in [crate::Align::Start, crate::Align::Center, crate::Align::End] {
+            let (ph, txt, _, _, _) = render_align_pair(
+                AlignPairCase {
+                    align,
+                    dir,
+                    single_line: false,
+                    nowrap: true,
+                    focused: false,
+                    pad: [8.0, 8.0],
+                    width: 240.0,
+                    height: 40.0,
+                    text: "Sample",
+                    use_body_tok: false,
+                },
+                1.0,
+            );
+            assert!(
+                (ph.0 - txt.0).abs() <= 1e-3 && (ph.1 - txt.1).abs() <= 1e-3,
+                "nowrap dir={dir:?} align={align:?}: placeholder {ph:?} != entered {txt:?}"
+            );
+        }
+    }
+
+    // Overflowing aligned single-line placeholder clips to the content box just like entered text.
+    const LONG: &str = "A very long placeholder string that overflows the single-line input box";
+    for dir in [crate::Direction::Ltr, crate::Direction::Rtl] {
+        for align in [crate::Align::Start, crate::Align::Center, crate::Align::End] {
+            let (ph, txt, rect, _, _) = render_align_pair(
+                AlignPairCase {
+                    align,
+                    dir,
+                    single_line: true,
+                    nowrap: false,
+                    focused: false,
+                    pad: [8.0, 8.0],
+                    width: 120.0,
+                    height: 36.0,
+                    text: LONG,
+                    use_body_tok: false,
+                },
+                1.0,
+            );
+            let x0 = rect[0] + 8.0;
+            let x1 = rect[0] + rect[2] - 8.0;
+            assert!(
+                ph.0 >= x0 - 0.5 && ph.1 <= x1 + 0.5,
+                "overflow dir={dir:?} align={align:?}: placeholder {ph:?} escaped [{x0}, {x1}]"
+            );
+            assert!(
+                (ph.0 - txt.0).abs() <= 1e-3 && (ph.1 - txt.1).abs() <= 1e-3,
+                "overflow dir={dir:?} align={align:?}: placeholder {ph:?} != entered {txt:?}"
+            );
+        }
+    }
+}
