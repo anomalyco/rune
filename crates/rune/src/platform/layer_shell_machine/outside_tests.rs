@@ -736,3 +736,135 @@ fn gesture_filters_and_invalidates_against_bands_and_resize() {
         vec![GestureEffect::Press(PointerButton::Primary)]
     );
 }
+
+#[test]
+fn catcher_layer_override_pins_layer_and_ignores_live_updates() {
+    use crate::WaylandLayer;
+    let all = [
+        WaylandLayer::Background,
+        WaylandLayer::Bottom,
+        WaylandLayer::Top,
+        WaylandLayer::Overlay,
+    ];
+    assert!(catcher_follows_overlay_layer(None));
+    for overlay in all {
+        assert_eq!(catcher_layer(overlay, None), overlay);
+        for pinned in all {
+            assert!(!catcher_follows_overlay_layer(Some(pinned)));
+            assert_eq!(catcher_layer(overlay, Some(pinned)), pinned);
+        }
+    }
+}
+
+#[test]
+fn target_outputs_resolves_single_and_all_connected_outputs_sorted_unique() {
+    assert_eq!(target_outputs(false, None, &[3, 4]), Vec::<u32>::new());
+    assert_eq!(target_outputs(false, Some(3), &[3, 4, 5]), vec![3]);
+    assert_eq!(target_outputs(false, Some(7), &[]), vec![7]);
+
+    assert_eq!(target_outputs(true, Some(3), &[]), Vec::<u32>::new());
+    assert_eq!(target_outputs(true, Some(3), &[9, 3, 5, 3, 9]), vec![3, 5, 9]);
+    // Unknown overlay output still covers every connected output in all-outputs mode.
+    assert_eq!(target_outputs(true, None, &[4, 2]), vec![2, 4]);
+    // Hot-plug adds the new global; removal drops only the unplugged global.
+    assert_eq!(target_outputs(true, Some(2), &[2, 4, 8]), vec![2, 4, 8]);
+    assert_eq!(target_outputs(true, Some(2), &[2, 8]), vec![2, 8]);
+}
+
+#[test]
+fn area_for_output_applies_holes_only_on_overlay_output_and_bands_everywhere() {
+    let holes = [[400.0, 200.0, 300.0, 200.0]];
+    let bands = [0.0, 0.0, 10.0, 0.0];
+    let full = AreaRef { holes: &holes, bands };
+
+    assert_eq!(area_for_output(full, 3, Some(3)), full);
+    assert_eq!(area_for_output(full, 4, Some(3)), AreaRef { holes: &[], bands });
+    assert_eq!(area_for_output(full, 3, None), AreaRef { holes: &[], bands });
+
+    // On a secondary output (4), coordinates inside the overlay's hole still trigger OutsidePress
+    // while coordinates inside the bottom edge band stay click-through.
+    let other_bounds = (2560, 1440);
+    let other_area = area_for_output(full, 4, Some(3));
+    assert_eq!(subtract_area(other_bounds, other_area), vec![[0, 0, 2560, 1430]]);
+    let other_grown = normalize_area(other_bounds, other_area);
+    assert!(point_outside_holes(other_bounds, &other_grown, 450.0, 250.0));
+    assert!(!point_outside_holes(other_bounds, &other_grown, 450.0, 1435.0));
+
+    // Moving the overlay from output 3 to output 4 updates both mapped catchers in place via
+    // UpdateRegion (output 3 drops holes while keeping bands; output 4 adds holes + bands).
+    let mut s3 = LifecycleState::Inactive;
+    let mut s4 = LifecycleState::Inactive;
+    assert_eq!(
+        step_lifecycle(&mut s3, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(3),
+            area: Some(area_for_output(full, 3, Some(3))),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Create { output: 3 }],
+    );
+    assert_eq!(
+        step_lifecycle(&mut s4, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(4),
+            area: Some(area_for_output(full, 4, Some(3))),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Create { output: 4 }],
+    );
+    assert_eq!(
+        step_lifecycle(&mut s3, LifecycleEvent::Configure {
+            width: 1000,
+            height: 600,
+            area: area_for_output(full, 3, Some(3)),
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Map {
+            width: 1000,
+            height: 600,
+            input_rects: subtract_area((1000, 600), full),
+        }],
+    );
+    assert_eq!(
+        step_lifecycle(&mut s4, LifecycleEvent::Configure {
+            width: 1000,
+            height: 600,
+            area: area_for_output(full, 4, Some(3)),
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Map {
+            width: 1000,
+            height: 600,
+            input_rects: vec![[0, 0, 1000, 590]],
+        }],
+    );
+    // Hole-only edit leaves secondary output 4 untouched (no commit / region update).
+    let moved_holes = [[100.0, 100.0, 200.0, 100.0]];
+    let hole_edit = AreaRef { holes: &moved_holes, bands };
+    assert!(step_lifecycle(&mut s4, LifecycleEvent::Sync {
+        overlay_ready: true,
+        output: Some(4),
+        area: Some(area_for_output(hole_edit, 4, Some(3))),
+        protocols_available: true,
+    }).is_empty());
+
+    // Overlay moves to output 4: output 3 strips holes (keeps bottom band), output 4 gains holes.
+    assert_eq!(
+        step_lifecycle(&mut s3, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(3),
+            area: Some(area_for_output(hole_edit, 3, Some(4))),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::UpdateRegion { input_rects: vec![[0, 0, 1000, 590]] }],
+    );
+    assert_eq!(
+        step_lifecycle(&mut s4, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(4),
+            area: Some(area_for_output(hole_edit, 4, Some(4))),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::UpdateRegion {
+            input_rects: subtract_area((1000, 600), hole_edit),
+        }],
+    );
+}

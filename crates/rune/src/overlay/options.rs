@@ -265,6 +265,8 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) min_size: Option<(f32, f32)>,
     pub(crate) max_size: Option<(f32, f32)>,
     pub(crate) outside_namespace: Option<String>,
+    pub(crate) outside_all_outputs: bool,
+    pub(crate) outside_layer: Option<crate::WaylandLayer>,
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
     pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
     pub(crate) wayland_surface: WaylandSurface,
@@ -295,15 +297,19 @@ pub struct ConfiguredOverlay<T: 'static> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OutsideArea {
     /// Rectangles (`[x, y, width, height]` in catcher-local logical output/window points) left
-    /// click-through on the catcher surface (for example the overlay card). Each positive-area
-    /// rectangle is grown outward to whole points; non-finite or non-positive ones are ignored.
+    /// click-through on the overlay's own output catcher (for example the overlay card). When
+    /// [`ConfiguredOverlay::outside_all_outputs`] is `true`, holes apply only to the overlay's own
+    /// output. Each positive-area rectangle is grown outward to whole points; non-finite or
+    /// non-positive ones are ignored.
     pub holes: Vec<[f32; 4]>,
     /// Edge strips in CSS `[top, right, bottom, left]` order (matching
     /// [`Cx::safe_area`](crate::Cx::safe_area) and [`El::border_sides`](crate::El::border_sides)),
     /// measured inward from each edge of the catcher's configured size in logical output/window
     /// points (for example an auto-hiding bar's reveal strip along the bottom or right edge of the
-    /// clear area). Each positive finite band is grown inward to whole points via `ceil` and
-    /// clamped to the catcher's configured size; non-finite or non-positive values are ignored.
+    /// clear area). When [`ConfiguredOverlay::outside_all_outputs`] is `true`, bands apply to
+    /// every output's catcher. Each positive finite band is grown inward to whole points via
+    /// `ceil` and clamped to the catcher's configured size; non-finite or non-positive values are
+    /// ignored.
     pub bands: [f32; 4],
 }
 

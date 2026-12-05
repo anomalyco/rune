@@ -78,12 +78,17 @@ enum Over {
     #[default]
     Outside,
     Overlay { serial: u32, cursor: Option<crate::el::Cursor> },
-    Catcher,
+    Catcher(u32),
 }
 
 impl Over {
     fn inside_overlay(self) -> bool { matches!(self, Over::Overlay { .. }) }
-    fn inside_catcher(self) -> bool { matches!(self, Over::Catcher) }
+    fn catcher_output(self) -> Option<u32> {
+        match self {
+            Over::Catcher(output) => Some(output),
+            _ => None,
+        }
+    }
 }
 
 /// User data tag for the `wl_display.sync` callback sent after `zwlr_layer_surface_v1.closed`
@@ -180,8 +185,6 @@ pub(in crate::platform) struct State {
     surface_origin: Option<(f32, f32)>,
     /// Last pointer/touch logical position while over the overlay surface, for `wl_surface.enter`.
     last_pointer_local: Option<(f32, f32)>,
-    /// Last pointer/touch logical position while over the full-output outside catcher surface.
-    last_catcher_local: Option<(f32, f32)>,
     /// Shared session-lock liveness flag for `ext_session_lock_surface_v1` surfaces.
     lock_alive: Option<Arc<AtomicBool>>,
     /// Shared session-lock coordinator for `ext_session_lock_surface_v1` surfaces.
@@ -304,19 +307,15 @@ impl State {
 
     fn record_overlay_pointer(&mut self, sx: f32, sy: f32) {
         self.last_pointer_local = Some((sx, sy));
-        self.last_catcher_local = None;
         if let Some(output_id) = self.output.current() {
             let pos = self.surface_origin.map_or((sx, sy), |(ox, oy)| (ox + sx, oy + sy));
             crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, pos);
         }
     }
 
-    fn record_catcher_pointer(&mut self, sx: f32, sy: f32) {
-        self.last_catcher_local = Some((sx, sy));
+    fn record_catcher_pointer(&mut self, output_id: u32, sx: f32, sy: f32) {
         self.last_pointer_local = None;
-        if let Some(output_id) = self.output.current() {
-            crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, (sx, sy));
-        }
+        crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, (sx, sy));
     }
 
     fn flush_pointer_frame(&mut self, framed: bool) {
@@ -408,12 +407,12 @@ impl State {
             self.over = Over::Outside;
             self.step_pointer(pointer::Event::Reset);
             self.step_pinch(pinch::Event::Reset);
-            self.step_catcher_gesture(outside_machine::GestureEvent::PointerLeave);
+            self.step_all_catcher_gestures(outside_machine::GestureEvent::PointerLeave);
         }
         if !touch && let Some(t) = self.touch.take() {
             if t.version() >= 3 { t.release(); } else { destroy_proxy(&t); }
             touch::step(&mut self.finger, touch::Event::Gone);
-            self.step_catcher_gesture(outside_machine::GestureEvent::TouchCancel);
+            self.step_all_catcher_gestures(outside_machine::GestureEvent::TouchCancel);
         }
         if self.pointer.is_none() && self.touch.is_none() {
             self.dnd.reset_serial();
@@ -521,8 +520,6 @@ impl Dispatch<WlSurface, ()> for State {
                     if let Some((sx, sy)) = state.last_pointer_local {
                         let pos = state.surface_origin.map_or((sx, sy), |(ox, oy)| (ox + sx, oy + sy));
                         crate::platform::wayland::pointer::record_pointer_motion(state.display_key, name, pos);
-                    } else if let Some((sx, sy)) = state.last_catcher_local {
-                        crate::platform::wayland::pointer::record_pointer_motion(state.display_key, name, (sx, sy));
                     }
                 }
             }

@@ -288,7 +288,7 @@ impl LayerSurface {
         {
             let wl_layer = wayland_layer(config.layer);
             layer.set_layer(wl_layer);
-            catcher_dirty |= self.stage_catcher_layer(wl_layer);
+            catcher_dirty |= self.stage_catcher_layer(config.layer);
         }
         self.layer_config = config;
         catcher_dirty |= self.stage_catcher_exclusive_zone();
@@ -826,7 +826,7 @@ impl Drop for LayerSurface {
         self.state.want_catcher_pointer = false;
         self.state.want_keys = false;
         self.state.surface = None;
-        self.state.catcher.surface = None;
+        self.state.catcher.clear_surfaces();
         // Mark ended before draining so a queued `closed` does not send a new sync during teardown.
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
