@@ -23,6 +23,16 @@ fn surface<S>(rt: &Runtime<S>, key: &str) -> Option<rune::runtime::ElementInfo> 
 fn contents_are_present<S>(rt: &Runtime<S>, menu: &rune::runtime::ElementInfo) {
     let prefix = format!("{}/", menu.path);
     for e in rt.elements().into_iter().filter(|e| e.path.starts_with(&prefix)) {
+        if matches!(e.key.as_deref(), Some("press-strip" | "press-hover"))
+            && e.path.contains("/scroll-bar/")
+        {
+            // Overlay scroll-bar hit gates are unpainted elements whose live_opacity toggles
+            // pointer hit-testing (0.0 when gated off, HIT_ON when armed) without fading in.
+            assert_eq!(e.fill, rune::Color::TRANSPARENT, "{} paints unexpectedly", e.path);
+            assert!(e.border_color.is_none() && e.text.is_none(), "{} has visible content", e.path);
+            assert!(!e.moving, "{} animates inside an instant menu", e.path);
+            continue;
+        }
         assert_eq!(e.opacity, 1.0, "{} fades in inside an instant menu", e.path);
     }
 }

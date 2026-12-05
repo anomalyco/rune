@@ -19,9 +19,11 @@ fn click_rect<S: 'static>(rt: &mut Runtime<S>, rect: [f32; 4]) {
 
 fn hover_at<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
-    rt.settle_all();
-    rt.frame(1.0 / 60.0);
+    for _ in 0..20 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
 }
 
 fn send_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
@@ -639,7 +641,7 @@ fn trailing_accessory_and_chevron_hover_and_press_full_row() {
 
     fn view(_: &App, _: &mut Cx<App>) -> El {
         let k = Kit::neutral(true);
-        col()
+        let list = col()
             .role("list")
             .w(420.0)
             .child(
@@ -654,7 +656,8 @@ fn trailing_accessory_and_chevron_hover_and_press_full_row() {
             )
             .child(ListRow::new("Hovered Nav").key("forced-hover").chevron().state(State::Hover).on_press(|_: &mut App| {}).build(&k))
             .child(ListRow::new("Selected Nav").key("forced-sel-hover").selected(true).chevron().state(State::Hover).on_press(|_: &mut App| {}).build(&k))
-            .child(ListRow::new("Status").key("static-acc").trailing_accessory(Badge::new("OK").build(&k).key("ok")).chevron().build(&k))
+            .child(ListRow::new("Status").key("static-acc").trailing_accessory(Badge::new("OK").build(&k).key("ok")).chevron().build(&k));
+        col().w_full().h_full().items_start().child(list)
     }
 
     let k = Kit::neutral(true);
