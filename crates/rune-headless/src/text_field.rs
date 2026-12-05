@@ -79,6 +79,14 @@ impl EditActs {
         self.handlers.push(Box::new(move |e: El| e.on_input_copy(f)));
     }
 
+    /// Queues [`El::on_input_press`].
+    pub fn input_press<S: 'static>(
+        &mut self,
+        f: impl Fn(&mut S, &rune::InputPress, &mut Tx) -> bool + 'static,
+    ) {
+        self.handlers.push(Box::new(move |e: El| e.on_input_press(f)));
+    }
+
     /// Queues [`El::on_pill_press`].
     pub fn pill_press<S: 'static>(
         &mut self,

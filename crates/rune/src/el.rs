@@ -91,6 +91,7 @@ pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
+pub use text::InputPress;
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 pub use layout::GridTrack;
@@ -342,6 +343,7 @@ impl PillStyle {
         self
     }
 }
+pub(crate) type InputPressFn = Rc<dyn Fn(crate::states::States<'_>, &InputPress, &mut Tx) -> bool>;
 pub(crate) type InputPasteFn = Rc<dyn Fn(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx) -> bool>;
 pub(crate) type InputCopyFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx) -> Option<crate::ClipboardContent>>;
 pub(crate) type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu>;

@@ -11,7 +11,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    Down { clicks: u8, shift: bool, check_pill: bool, touch: bool },
+    Down { clicks: u8, mods: crate::Mods, direct: bool, touch: bool },
     Drag,
     Cancelled,
 }
@@ -373,7 +373,8 @@ impl RuntimeCore {
 
     fn queue_input_focus_step(&mut self, ji: usize, (x, y): (f32, f32), direct: bool, touch: bool) -> u8 {
         let now = self.now_clock();
-        let shift = self.kbd.held_mods.shift;
+        let mods = self.kbd.held_mods;
+        let shift = mods.shift;
         let path = self.tree.nodes[ji].path.clone();
         let clicks = if shift {
             self.edit.input_click.presses.clear();
@@ -381,10 +382,9 @@ impl RuntimeCore {
         } else {
             self.edit.input_click.presses.press(&path, now, (x, y), self.double_click_interval).min(3) as u8
         };
-        let check_pill = direct && !shift;
         self.edit.input_click.capture = Capture::Held { dragging: Some(path.clone()) };
         self.edit.caret_blink.activity();
-        self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks, shift, check_pill, touch }));
+        self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks, mods, direct, touch }));
         self.frame.queue.push(Action::Focus(path, x, y));
         clicks
     }
@@ -407,7 +407,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn place_caret(&mut self, ji: usize, x: f32, y: f32) {
         let path = self.tree.nodes[ji].path.clone();
         self.edit.input_click.presses.clear();
-        self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks: 1, shift: false, check_pill: false, touch: false }));
+        self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks: 1, mods: crate::Mods::default(), direct: false, touch: false }));
         self.frame.queue.push(Action::Focus(path, x, y));
     }
 
@@ -427,11 +427,35 @@ impl RuntimeCore {
         self.frame.queue.push(Action::Focus(path, x, y));
     }
 
+    fn build_input_press(&self, i: usize, x: f32, y: f32, mods: crate::Mods, clicks: u32, touch: bool) -> crate::InputPress {
+        let pointer = self.pointer_event(i, x, y).with_touch(touch);
+        let n = &self.tree.nodes[i];
+        let (offset, glyph_offset) = if n.is_secure() || !x.is_finite() || !y.is_finite() {
+            (None, None)
+        } else if let (Some(inp), Some(laid), Some([tx, ty])) = (
+            n.input.as_deref(),
+            n.text_layout.as_ref(),
+            self.input_text_point(i, x, y),
+        ) {
+            let flow = laid.view();
+            let s = self.env.scale;
+            let h = hit(&inp.edit, flow, tx, ty, s, inp.single_line);
+            let glyph = n
+                .text
+                .as_deref()
+                .and_then(|spec| input_glyph_offset(&inp.edit, &spec.content, flow, h, tx, ty, s));
+            (Some(h.caret), glyph)
+        } else {
+            (None, None)
+        };
+        crate::InputPress::new(crate::PointerPress { x, y }, pointer, offset, glyph_offset, mods, clicks)
+    }
+
     pub(in crate::runtime) fn focus_input(&mut self, app: &mut dyn AppDriver, path: String, x: f32, y: f32, one: &mut Tx) -> bool {
         let step = if self.edit.input_click.steps.front().is_some_and(|(p, _)| *p == path) {
             self.edit.input_click.steps.pop_front().unwrap().1
         } else {
-            Step::Down { clicks: 1, shift: false, check_pill: false, touch: false }
+            Step::Down { clicks: 1, mods: crate::Mods::default(), direct: false, touch: false }
         };
         if matches!(step, Step::Cancelled) {
             return false;
@@ -450,16 +474,40 @@ impl RuntimeCore {
             }
             return false;
         }
-        if let Step::Down { shift: false, check_pill: true, .. } = step
+        if let Step::Down { mods, direct: true, .. } = step
+            && !mods.shift
             && self.allowed(i)
             && let Some(f) = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.on_pill_press.clone())
             && let Some(pill_id) = self.input_pill_at(i, x, y)
-            && f(app.states(), &pill_id, crate::PointerPress { x, y }, one)
+            && Tx::took(f(app.states(), &pill_id, crate::PointerPress { x, y }, one), one)
         {
             log_event!(self, "pill press {path}");
             self.edit.input_click.presses.clear();
             self.edit.drop_input_drag();
+            self.pointer.clear_press_link();
             return true;
+        }
+        if let Step::Down { clicks, mods, direct: true, touch } = step
+            && self.allowed(i)
+            && let Some(f) = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.on_input_press.clone())
+        {
+            let composing = self.tree.nodes[i].input.as_deref().is_some_and(|inp| {
+                inp.edit.preedit().is_some()
+                    || inp.access.as_ref().is_some_and(|access| access(app.states()).preedit().is_some())
+            });
+            if !composing {
+                let press = self.build_input_press(i, x, y, mods, u32::from(clicks), touch);
+                let prev_mods = std::mem::replace(&mut one.mods, mods);
+                let claimed = Tx::took(f(app.states(), &press, one), one);
+                one.mods = prev_mods;
+                if claimed {
+                    log_event!(self, "input press {path}");
+                    self.edit.input_click.presses.clear();
+                    self.edit.drop_input_drag();
+                    self.pointer.clear_press_link();
+                    return true;
+                }
+            }
         }
         let selection_change = self.tree.nodes[i].input.as_ref().and_then(|inp| inp.selection_change.clone());
         let Some(access) = self.tree.nodes[i].input.as_ref().and_then(|inp| inp.access.clone()) else {
@@ -472,7 +520,8 @@ impl RuntimeCore {
         let point = self.input_text_point(i, x, y);
         let s = self.env.scale;
         match step {
-            Step::Down { clicks, shift, touch, .. } => {
+            Step::Down { clicks, mods, touch, .. } => {
+                let shift = mods.shift;
                 self.set_focus(app, Some(path), false);
                 if touch
                     && !self.is_node_read_only(i)
@@ -573,6 +622,43 @@ impl RuntimeCore {
     }
 }
 
+fn input_glyph_offset(
+    edit: &crate::edit::TextEdit,
+    display: &str,
+    flow: TextFlow<'_>,
+    h: Hit,
+    tx: f32,
+    ty: f32,
+    s: f32,
+) -> Option<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    if edit.is_secure() || edit.text.is_empty() || display.is_empty() {
+        return None;
+    }
+    let da = h.display_cluster;
+    if da >= display.len() || !display.is_char_boundary(da) {
+        return None;
+    }
+    let rest = &display[da..];
+    if rest.starts_with(['\n', '\r']) {
+        return None;
+    }
+    let db = da + rest.graphemes(true).next()?.len();
+    let (px, py) = (tx * s, ty * s);
+    let inside = flow
+        .range_boxes(da, db, true)
+        .into_iter()
+        .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32);
+    if !inside {
+        return None;
+    }
+    Some(edit.replacement_at_display(da).map_or_else(|| edit.model_index(da), |r| r.start))
+}
+
 #[cfg(test)]
 #[path = "../input_click_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "input_press_tests.rs"]
+mod input_press_tests;

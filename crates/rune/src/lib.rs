@@ -196,6 +196,7 @@ pub use el::ImePurpose;
 pub use el::InlineIcon;
 pub use el::InlineImage;
 pub use el::InputMode;
+pub use el::InputPress;
 pub use el::KeyHandler;
 pub use el::LayoutHandler;
 pub use el::LineFill;
