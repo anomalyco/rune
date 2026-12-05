@@ -3,6 +3,7 @@ mod choreo;
 mod enter_delay;
 mod phase_walk;
 mod presence_draw;
+mod proportional;
 mod quality;
 mod scene;
 mod siblings;
