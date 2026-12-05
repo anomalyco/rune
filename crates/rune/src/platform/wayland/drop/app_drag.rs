@@ -1,0 +1,657 @@
+//! Cross-platform state machine bridging `rune::app_drag` across Wayland toplevel windows via a
+//! private, process-scoped `wl_data_device` / `wl_data_source` MIME offer.
+//!
+//! Wayland withholds global window screen positions (`screen_at` returns `None`), so coordinate-
+//! based cross-window hit-testing cannot route an active `app_drag` between two Wayland surfaces.
+//! Starting a `wl_data_source` carrying an unguessable per-process/per-drag MIME token lets the
+//! compositor route `enter`/`motion`/`leave`/`drop` with surface-local coordinates to whichever
+//! registered Rune window lies under the pointer, with zero pipe I/O and zero extra threads:
+//! the typed [`crate::DragPayload`] remains solely in the UI-thread `APP_DRAG` slot.
+
+#![cfg_attr(
+    not(any(
+        test,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::machine::{
+    DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, OfferId, SelectedAction, SurfaceId,
+    WindowToken,
+};
+use crate::app_drag::AppDragId;
+use crate::machine::Effects;
+
+/// Prefix for Rune's private in-process Wayland `app_drag` MIME types (RFC 2045 token chars only).
+pub(crate) const APP_DRAG_MIME_PREFIX: &str = "application/x-rune-app-drag-";
+
+/// Wayland DnD actions offered and accepted on the private `app_drag` channel (`copy | move`).
+pub(crate) const APP_DRAG_ACTIONS: u32 = DND_ACTION_COPY | DND_ACTION_MOVE;
+
+/// Preferred Wayland DnD action for private `app_drag` offers (`move`).
+pub(crate) const APP_DRAG_PREFERRED_ACTION: u32 = DND_ACTION_MOVE;
+
+static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Formats a deterministic private MIME type scoped to `(pid, nonce, drag_id)`.
+pub(crate) fn private_mime(pid: u32, nonce: u64, drag_id: AppDragId) -> String {
+    format!("{APP_DRAG_MIME_PREFIX}{pid:x}-{nonce:x}-{:x}", drag_id.raw())
+}
+
+/// Allocates a fresh process- and session-scoped private MIME type for `drag_id`.
+pub(crate) fn next_private_mime(drag_id: AppDragId) -> String {
+    let seq = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nonce = RandomState::new().hash_one((&NEXT_NONCE as *const AtomicU64 as usize, pid, seq));
+    private_mime(pid, nonce, drag_id)
+}
+
+/// One Wayland-delivered step of an active in-process `app_drag`, drained per window surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AppDragStep {
+    /// Active drag entered or moved over this window at surface-local logical coordinates.
+    Hover { drag_id: AppDragId, at: (f32, f32) },
+    /// Active drag left this window's surface.
+    Leave { drag_id: AppDragId },
+    /// Active drag was released over this window at surface-local logical coordinates.
+    Drop { drag_id: AppDragId, at: (f32, f32) },
+    /// Wayland source ended without a drop on any registered Rune window.
+    /// `outside == true` reports `ReleasedOutside { screen: None }`; `false` reports `Cancelled`.
+    End { drag_id: AppDragId, outside: bool },
+}
+
+/// Live incoming `wl_data_offer` matched to our active private `app_drag` MIME.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveOffer {
+    pub(crate) seat: u32,
+    pub(crate) offer: OfferId,
+    pub(crate) version: u32,
+    pub(crate) serial: u32,
+    pub(crate) selected_action: SelectedAction,
+    /// `Some((surface, token, pos))` while hovering a registered Rune content surface; `None`
+    /// while rejected (unregistered surface such as a CSD subsurface, or after mid-drag window
+    /// unregister so we avoid destroying the offer mid-drag on wlroots compositors).
+    pub(crate) target: Option<(SurfaceId, WindowToken, (f32, f32))>,
+}
+
+/// Active outgoing private `wl_data_source` bridging one `AppDragId`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveSession {
+    pub(crate) drag_id: AppDragId,
+    pub(crate) mime: String,
+    pub(crate) seat: u32,
+    pub(crate) origin_surface: SurfaceId,
+    pub(crate) origin_token: WindowToken,
+    pub(crate) manager_version: u32,
+    pub(crate) offer: Option<ActiveOffer>,
+}
+
+/// Post-drop v3+ session waiting for `wl_data_source.dnd_finished` (or `cancelled`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DroppedSession {
+    pub(crate) drag_id: AppDragId,
+    pub(crate) origin_surface: SurfaceId,
+    pub(crate) origin_token: WindowToken,
+}
+
+/// Explicit lifecycle state of one display's Wayland `app_drag` bridge.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum State {
+    #[default]
+    Idle,
+    Active(ActiveSession),
+    Dropped(DroppedSession),
+}
+
+impl State {
+    /// True while a private `app_drag` `wl_data_source` is actively dragging (not yet dropped).
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    /// True if `mimes` advertises the exact private MIME of this controller's active `app_drag`.
+    #[inline]
+    pub(crate) fn matches_offer(&self, mimes: &[String]) -> bool {
+        match self {
+            Self::Active(s) => mimes.iter().any(|m| m == &s.mime),
+            Self::Idle | Self::Dropped(_) => false,
+        }
+    }
+
+    /// True if the bridge currently owns the active incoming `wl_data_offer` on `seat`.
+    #[inline]
+    pub(crate) fn owns_seat_offer(&self, seat: u32) -> bool {
+        matches!(self, Self::Active(s) if s.offer.as_ref().is_some_and(|o| o.seat == seat))
+    }
+
+    /// True if the bridge currently owns incoming `offer`.
+    #[inline]
+    pub(crate) fn owns_offer(&self, offer: OfferId) -> bool {
+        matches!(self, Self::Active(s) if s.offer.as_ref().is_some_and(|o| o.offer == offer))
+    }
+
+    /// Returns `(origin_surface, origin_token)` if `drag_id` matches the live or dropped session.
+    #[inline]
+    pub(crate) fn origin_for(&self, drag_id: AppDragId) -> Option<(SurfaceId, WindowToken)> {
+        match self {
+            Self::Active(s) if s.drag_id == drag_id => Some((s.origin_surface, s.origin_token)),
+            Self::Dropped(d) if d.drag_id == drag_id => Some((d.origin_surface, d.origin_token)),
+            _ => None,
+        }
+    }
+
+    /// Active private MIME type (used by tests to inspect the negotiated wire token).
+    #[cfg(test)]
+    pub(crate) fn active_mime(&self) -> Option<&str> {
+        match self {
+            Self::Active(s) => Some(&s.mime),
+            Self::Idle | Self::Dropped(_) => None,
+        }
+    }
+}
+
+/// Inputs stepping [`State`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Event {
+    /// Start a private `wl_data_source` drag for `drag_id`.
+    Start {
+        drag_id: AppDragId,
+        mime: String,
+        seat: u32,
+        origin_surface: SurfaceId,
+        origin_token: WindowToken,
+        serial: u32,
+        manager_version: u32,
+    },
+    /// Incoming `wl_data_device.enter` carrying our active private MIME.
+    OfferEnter {
+        seat: u32,
+        offer: OfferId,
+        version: u32,
+        serial: u32,
+        surface: SurfaceId,
+        target: Option<WindowToken>,
+        x: f32,
+        y: f32,
+        selected_action: SelectedAction,
+    },
+    /// Incoming `wl_data_device.motion` on `seat` while owning its offer.
+    OfferMotion { seat: u32, x: f32, y: f32 },
+    /// Incoming `wl_data_offer.action` update (protocol v3+).
+    OfferAction { offer: OfferId, action: SelectedAction },
+    /// Incoming `wl_data_device.leave` on `seat` while owning its offer.
+    OfferLeave { seat: u32 },
+    /// A non-`app_drag` offer entered `seat`, replacing any prior `app_drag` offer on it.
+    OfferReplaced { seat: u32 },
+    /// Incoming `wl_data_device.drop` on `seat` while owning its offer.
+    OfferDrop { seat: u32 },
+    /// Incoming `wl_data_source.cancelled` for `drag_id`.
+    SourceCancelled { drag_id: AppDragId },
+    /// Incoming `wl_data_source.dnd_finished` for `drag_id` (v3+).
+    SourceFinished { drag_id: AppDragId },
+    /// Runtime reported its current global `AppDragId` (`None` or a newer ID cancels an older
+    /// active Wayland source without emitting a duplicate `End` step).
+    CancelLocal { active_id: Option<AppDragId> },
+    /// A registered window's `DropTarget` dropped.
+    UnregisterWindow { surface: SurfaceId, token: WindowToken },
+    /// A `wl_seat` global was removed.
+    SeatRemoved { seat: u32 },
+    /// Fatal display error / disconnect.
+    DisplayLost,
+    /// Controller shutting down on a live display.
+    Shutdown,
+}
+
+/// Ordered wire requests and queued window steps emitted by [`step`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Effect {
+    StartDrag {
+        drag_id: AppDragId,
+        seat: u32,
+        origin_surface: SurfaceId,
+        serial: u32,
+        mime: String,
+        actions_mask: Option<u32>,
+    },
+    AcceptOffer { offer: OfferId, serial: u32, mime: Option<String> },
+    SetActions { offer: OfferId, actions: u32, preferred: u32 },
+    FinishOffer(OfferId),
+    DestroyOffer(OfferId),
+    DestroySource(AppDragId),
+    EnqueueStep { surface: SurfaceId, token: WindowToken, step: AppDragStep },
+    Flush,
+}
+
+fn push_reject_offer(effects: &mut Effects<Effect>, offer: OfferId, serial: u32, version: u32) {
+    effects.push(Effect::AcceptOffer { offer, serial, mime: None });
+    if version >= 3 {
+        effects.push(Effect::SetActions {
+            offer,
+            actions: DND_ACTION_NONE,
+            preferred: DND_ACTION_NONE,
+        });
+    }
+}
+
+fn tear_down_offer(effects: &mut Effects<Effect>, drag_id: AppDragId, offer: ActiveOffer, emit_leave: bool) {
+    if emit_leave && let Some((surface, token, _)) = offer.target {
+        effects.push(Effect::EnqueueStep {
+            surface,
+            token,
+            step: AppDragStep::Leave { drag_id },
+        });
+    }
+    effects.push(Effect::DestroyOffer(offer.offer));
+}
+
+/// Pure transition function for one display's Wayland `app_drag` bridge.
+pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
+    match event {
+        Event::Start {
+            drag_id,
+            mime,
+            seat,
+            origin_surface,
+            origin_token,
+            serial,
+            manager_version,
+        } => {
+            if matches!(state, State::Active(s) if s.drag_id == drag_id) {
+                return Effects::none();
+            }
+            let mut effects = Effects::none();
+            match std::mem::take(state) {
+                State::Idle => {}
+                State::Active(prev) => {
+                    if let Some(offer) = prev.offer {
+                        tear_down_offer(&mut effects, prev.drag_id, offer, true);
+                    }
+                    effects.push(Effect::DestroySource(prev.drag_id));
+                }
+                State::Dropped(prev) => {
+                    effects.push(Effect::DestroySource(prev.drag_id));
+                }
+            }
+            let actions_mask = (manager_version >= 3).then_some(APP_DRAG_ACTIONS);
+            *state = State::Active(ActiveSession {
+                drag_id,
+                mime: mime.clone(),
+                seat,
+                origin_surface,
+                origin_token,
+                manager_version,
+                offer: None,
+            });
+            effects.push(Effect::StartDrag {
+                drag_id,
+                seat,
+                origin_surface,
+                serial,
+                mime,
+                actions_mask,
+            });
+            effects.push(Effect::Flush);
+            effects
+        }
+        Event::OfferEnter {
+            seat,
+            offer,
+            version,
+            serial,
+            surface,
+            target,
+            x,
+            y,
+            selected_action,
+        } => {
+            let State::Active(session) = state else {
+                let mut effects = Effects::none();
+                push_reject_offer(&mut effects, offer, serial, version);
+                effects.push(Effect::DestroyOffer(offer));
+                effects.push(Effect::Flush);
+                return effects;
+            };
+            let mut effects = Effects::none();
+            if let Some(prev) = session.offer.take() {
+                tear_down_offer(&mut effects, session.drag_id, prev, true);
+            }
+            let resolved_target = if let Some(token) = target {
+                effects.push(Effect::AcceptOffer {
+                    offer,
+                    serial,
+                    mime: Some(session.mime.clone()),
+                });
+                if version >= 3 {
+                    effects.push(Effect::SetActions {
+                        offer,
+                        actions: APP_DRAG_ACTIONS,
+                        preferred: APP_DRAG_PREFERRED_ACTION,
+                    });
+                }
+                effects.push(Effect::EnqueueStep {
+                    surface,
+                    token,
+                    step: AppDragStep::Hover { drag_id: session.drag_id, at: (x, y) },
+                });
+                Some((surface, token, (x, y)))
+            } else {
+                push_reject_offer(&mut effects, offer, serial, version);
+                None
+            };
+            session.offer = Some(ActiveOffer {
+                seat,
+                offer,
+                version,
+                serial,
+                selected_action,
+                target: resolved_target,
+            });
+            effects.push(Effect::Flush);
+            effects
+        }
+        Event::OfferMotion { seat, x, y } => {
+            let State::Active(session) = state else { return Effects::none() };
+            let Some(offer) = session.offer.as_mut().filter(|o| o.seat == seat) else {
+                return Effects::none();
+            };
+            let Some((surface, token, pos)) = offer.target.as_mut() else {
+                return Effects::none();
+            };
+            *pos = (x, y);
+            Effects::one(Effect::EnqueueStep {
+                surface: *surface,
+                token: *token,
+                step: AppDragStep::Hover { drag_id: session.drag_id, at: (x, y) },
+            })
+        }
+        Event::OfferAction { offer, action } => {
+            if let State::Active(session) = state
+                && let Some(active) = session.offer.as_mut().filter(|o| o.offer == offer)
+            {
+                active.selected_action = action;
+            }
+            Effects::none()
+        }
+        Event::OfferLeave { seat } | Event::OfferReplaced { seat } => {
+            let State::Active(session) = state else { return Effects::none() };
+            if !session.offer.as_ref().is_some_and(|o| o.seat == seat) {
+                return Effects::none();
+            }
+            let mut effects = Effects::none();
+            if let Some(offer) = session.offer.take() {
+                tear_down_offer(&mut effects, session.drag_id, offer, true);
+                effects.push(Effect::Flush);
+            }
+            effects
+        }
+        Event::OfferDrop { seat } => match std::mem::take(state) {
+            State::Active(mut session) => {
+                if !session.offer.as_ref().is_some_and(|o| o.seat == seat) {
+                    *state = State::Active(session);
+                    return Effects::none();
+                }
+                let Some(offer) = session.offer.take() else {
+                    *state = State::Active(session);
+                    return Effects::none();
+                };
+                let mut effects = Effects::none();
+                if let Some((surface, token, pos)) = offer.target {
+                    effects.push(Effect::EnqueueStep {
+                        surface,
+                        token,
+                        step: AppDragStep::Drop { drag_id: session.drag_id, at: pos },
+                    });
+                    if offer.version >= 3 && offer.selected_action.is_final_action() {
+                        effects.push(Effect::FinishOffer(offer.offer));
+                    }
+                    effects.push(Effect::DestroyOffer(offer.offer));
+                    if session.manager_version >= 3 {
+                        *state = State::Dropped(DroppedSession {
+                            drag_id: session.drag_id,
+                            origin_surface: session.origin_surface,
+                            origin_token: session.origin_token,
+                        });
+                    } else {
+                        effects.push(Effect::DestroySource(session.drag_id));
+                    }
+                } else {
+                    effects.push(Effect::DestroyOffer(offer.offer));
+                    *state = State::Active(session);
+                }
+                effects.push(Effect::Flush);
+                effects
+            }
+            other => {
+                *state = other;
+                Effects::none()
+            }
+        },
+        Event::SourceCancelled { drag_id } => match std::mem::take(state) {
+            State::Active(session) if session.drag_id == drag_id => {
+                let mut effects = Effects::none();
+                let hovering_rune = session.offer.as_ref().is_some_and(|o| o.target.is_some());
+                if let Some(offer) = session.offer {
+                    tear_down_offer(&mut effects, drag_id, offer, true);
+                }
+                effects.push(Effect::DestroySource(drag_id));
+                effects.push(Effect::EnqueueStep {
+                    surface: session.origin_surface,
+                    token: session.origin_token,
+                    step: AppDragStep::End { drag_id, outside: !hovering_rune },
+                });
+                effects.push(Effect::Flush);
+                effects
+            }
+            State::Dropped(dropped) if dropped.drag_id == drag_id => {
+                Effects::two(Effect::DestroySource(drag_id), Effect::Flush)
+            }
+            other => {
+                *state = other;
+                Effects::none()
+            }
+        },
+        Event::SourceFinished { drag_id } => match std::mem::take(state) {
+            State::Dropped(dropped) if dropped.drag_id == drag_id => {
+                Effects::two(Effect::DestroySource(drag_id), Effect::Flush)
+            }
+            State::Active(session) if session.drag_id == drag_id => {
+                // Only reachable if an external wildcard client accepted and finished our private
+                // MIME; conclude the in-app drag as ReleasedOutside so it can never hang.
+                let mut effects = Effects::none();
+                if let Some(offer) = session.offer {
+                    tear_down_offer(&mut effects, drag_id, offer, true);
+                }
+                effects.push(Effect::DestroySource(drag_id));
+                effects.push(Effect::EnqueueStep {
+                    surface: session.origin_surface,
+                    token: session.origin_token,
+                    step: AppDragStep::End { drag_id, outside: true },
+                });
+                effects.push(Effect::Flush);
+                effects
+            }
+            other => {
+                *state = other;
+                Effects::none()
+            }
+        },
+        Event::CancelLocal { active_id } => match std::mem::take(state) {
+            State::Active(session) if active_id != Some(session.drag_id) => {
+                let mut effects = Effects::none();
+                if let Some(offer) = session.offer {
+                    tear_down_offer(&mut effects, session.drag_id, offer, true);
+                }
+                effects.push(Effect::DestroySource(session.drag_id));
+                effects.push(Effect::Flush);
+                effects
+            }
+            other => {
+                *state = other;
+                Effects::none()
+            }
+        },
+        Event::UnregisterWindow { surface, token } => match std::mem::take(state) {
+            State::Active(mut session) => {
+                if session.origin_surface == surface && session.origin_token == token {
+                    let mut effects = Effects::none();
+                    if let Some(offer) = session.offer {
+                        let emit_leave = offer
+                            .target
+                            .is_some_and(|(s, t, _)| s != surface || t != token);
+                        tear_down_offer(&mut effects, session.drag_id, offer, emit_leave);
+                    }
+                    effects.push(Effect::DestroySource(session.drag_id));
+                    effects.push(Effect::Flush);
+                    effects
+                } else {
+                    let mut effects = Effects::none();
+                    if let Some(offer) = session.offer.as_mut()
+                        && offer.target.is_some_and(|(s, t, _)| s == surface && t == token)
+                    {
+                        // Reject rather than destroying mid-drag (wlroots cancels the source on
+                        // mid-drag offer destruction).
+                        offer.target = None;
+                        push_reject_offer(&mut effects, offer.offer, offer.serial, offer.version);
+                        effects.push(Effect::Flush);
+                    }
+                    *state = State::Active(session);
+                    effects
+                }
+            }
+            State::Dropped(dropped)
+                if dropped.origin_surface == surface && dropped.origin_token == token =>
+            {
+                Effects::two(Effect::DestroySource(dropped.drag_id), Effect::Flush)
+            }
+            other => {
+                *state = other;
+                Effects::none()
+            }
+        },
+        Event::SeatRemoved { seat } => match std::mem::take(state) {
+            State::Active(mut session) => {
+                if session.seat == seat {
+                    let mut effects = Effects::none();
+                    if let Some(offer) = session.offer {
+                        tear_down_offer(&mut effects, session.drag_id, offer, true);
+                    }
+                    effects.push(Effect::DestroySource(session.drag_id));
+                    effects.push(Effect::EnqueueStep {
+                        surface: session.origin_surface,
+                        token: session.origin_token,
+                        step: AppDragStep::End { drag_id: session.drag_id, outside: false },
+                    });
+                    effects.push(Effect::Flush);
+                    effects
+                } else {
+                    let mut effects = Effects::none();
+                    if session.offer.as_ref().is_some_and(|o| o.seat == seat)
+                        && let Some(offer) = session.offer.take()
+                    {
+                        tear_down_offer(&mut effects, session.drag_id, offer, true);
+                        effects.push(Effect::Flush);
+                    }
+                    *state = State::Active(session);
+                    effects
+                }
+            }
+            other => {
+                *state = other;
+                Effects::none()
+            }
+        },
+        Event::DisplayLost => match std::mem::take(state) {
+            State::Active(session) => Effects::one(Effect::EnqueueStep {
+                surface: session.origin_surface,
+                token: session.origin_token,
+                step: AppDragStep::End { drag_id: session.drag_id, outside: false },
+            }),
+            State::Idle | State::Dropped(_) => Effects::none(),
+        },
+        Event::Shutdown => match std::mem::take(state) {
+            State::Idle => Effects::none(),
+            State::Active(session) => {
+                let mut effects = Effects::none();
+                if let Some(offer) = session.offer {
+                    tear_down_offer(&mut effects, session.drag_id, offer, false);
+                }
+                effects.push(Effect::DestroySource(session.drag_id));
+                effects.push(Effect::Flush);
+                effects
+            }
+            State::Dropped(dropped) => {
+                Effects::two(Effect::DestroySource(dropped.drag_id), Effect::Flush)
+            }
+        },
+    }
+}
+
+/// Per-surface pending [`AppDragStep`] queues, guarded by the same monotonic [`WindowToken`]
+/// issued by `WindowMap` so a late guard drop cannot remove a recycled surface ID.
+#[derive(Default)]
+pub(crate) struct AppDragStepMap {
+    entries: HashMap<SurfaceId, (WindowToken, Vec<AppDragStep>)>,
+}
+
+impl AppDragStepMap {
+    /// Registers `surface` with `token`, discarding any stale queue for that ID.
+    pub(crate) fn register(&mut self, surface: SurfaceId, token: WindowToken) {
+        self.entries.insert(surface, (token, Vec::new()));
+    }
+
+    /// Removes `surface` if its token still matches, returning any unconsumed `Drop` drag IDs so
+    /// the caller can fail-safe finish the originating window's drag if a target closed mid-drop.
+    pub(crate) fn unregister(&mut self, surface: SurfaceId, token: WindowToken) -> Vec<AppDragId> {
+        if !self.entries.get(&surface).is_some_and(|(t, _)| *t == token) {
+            return Vec::new();
+        }
+        let Some((_, steps)) = self.entries.remove(&surface) else {
+            return Vec::new();
+        };
+        steps
+            .into_iter()
+            .filter_map(|s| match s {
+                AppDragStep::Drop { drag_id, .. } => Some(drag_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Appends `step` for `(surface, token)`, coalescing consecutive `Hover` steps for the same
+    /// `drag_id` to keep only the latest point.
+    pub(crate) fn push(&mut self, surface: SurfaceId, token: WindowToken, step: AppDragStep) -> bool {
+        let Some((_, steps)) = self.entries.get_mut(&surface).filter(|(t, _)| *t == token) else {
+            return false;
+        };
+        if let (
+            AppDragStep::Hover { drag_id, at },
+            Some(AppDragStep::Hover { drag_id: prev_id, at: prev_at }),
+        ) = (step, steps.last_mut())
+            && *prev_id == drag_id
+        {
+            *prev_at = at;
+            return true;
+        }
+        steps.push(step);
+        true
+    }
+
+    /// Drains all pending [`AppDragStep`]s queued for `surface`.
+    pub(crate) fn take(&mut self, surface: SurfaceId) -> Vec<AppDragStep> {
+        self.entries
+            .get_mut(&surface)
+            .map(|(_, steps)| std::mem::take(steps))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+#[path = "app_drag_tests.rs"]
+mod tests;

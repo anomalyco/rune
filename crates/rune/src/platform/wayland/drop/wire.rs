@@ -45,7 +45,10 @@ use crate::platform::wayland::drag_source::wire::{Done, DragSourceWire};
 use crate::runtime::Waker;
 use crate::window::FileStep;
 
+mod app_drag;
 mod clipboard;
+use app_drag::AppDragWire;
+pub(crate) use app_drag::{begin_app_drag, sync_app_drag, take_app_drag};
 use clipboard::{ClipboardWorker, OwnedClipboard};
 pub(crate) use clipboard::{
     ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_event_loop,
@@ -150,7 +153,7 @@ pub(crate) fn has_active_drag(window: &winit::window::Window) -> bool {
         return false;
     };
     CONTROLLERS.try_with(|map| {
-        map.borrow().get(&display_ptr).is_some_and(|c| c.state.drag_source.is_active())
+        map.borrow().get(&display_ptr).is_some_and(|c| c.state.drag_source.is_active() || c.state.app_drag.is_active())
     }).unwrap_or(false)
 }
 
@@ -229,7 +232,8 @@ struct QueueState {
     reply_tx: mpsc::Sender<WorkerReply>,
     wakers: WakePool,
     drag_source: DragSourceWire,
-    /// Every live offer's MIME types, for the clipboard's reads.
+    app_drag: AppDragWire,
+    /// Every live offer's MIME types, for clipboard reads and private app_drag matching.
     mimes: HashMap<OfferId, Vec<String>>,
     /// Each seat's current selection offer.
     selection: HashMap<u32, OfferId>,
@@ -252,6 +256,7 @@ impl QueueState {
             reply_tx,
             wakers,
             drag_source: DragSourceWire::new(),
+            app_drag: AppDragWire::default(),
             mimes: HashMap::new(),
             selection: HashMap::new(),
             clipboard: None,
@@ -283,6 +288,7 @@ impl QueueState {
         let Some(mut seat_dev) = self.seats.remove(&name) else {
             return;
         };
+        self.on_app_drag_seat_removed(name);
         let effects = machine::step(&mut self.seq, &mut seat_dev.state, Event::Gone);
         self.apply_effects(name, effects);
         for offer_id in seat_dev.pending.drain_ids() {
@@ -439,33 +445,13 @@ impl Dispatch<WlRegistry, GlobalListContents> for QueueState {
     }
 }
 
-impl Dispatch<WlDataDeviceManager, ()> for QueueState {
-    fn event(_: &mut Self, _: &WlDataDeviceManager, _: <WlDataDeviceManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WlSeat, u32> for QueueState {
-    fn event(_: &mut Self, _: &WlSeat, _: wl_seat::Event, _: &u32, _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WlCompositor, ()> for QueueState {
-    fn event(_: &mut Self, _: &WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WlShm, ()> for QueueState {
-    fn event(_: &mut Self, _: &WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WlShmPool, ()> for QueueState {
-    fn event(_: &mut Self, _: &WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WlBuffer, ()> for QueueState {
-    fn event(_: &mut Self, _: &WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WlSurface, ()> for QueueState {
-    fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
+impl Dispatch<WlDataDeviceManager, ()> for QueueState { fn event(_: &mut Self, _: &WlDataDeviceManager, _: <WlDataDeviceManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WlSeat, u32> for QueueState { fn event(_: &mut Self, _: &WlSeat, _: wl_seat::Event, _: &u32, _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WlCompositor, ()> for QueueState { fn event(_: &mut Self, _: &WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WlShm, ()> for QueueState { fn event(_: &mut Self, _: &WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WlShmPool, ()> for QueueState { fn event(_: &mut Self, _: &WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WlBuffer, ()> for QueueState { fn event(_: &mut Self, _: &WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WlSurface, ()> for QueueState { fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 
 impl Dispatch<WlDataSource, DragId> for QueueState {
     fn event(
@@ -520,23 +506,21 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
                     let offer_id = o.id().protocol_id();
                     state.seats.get_mut(&seat_name).and_then(|s| s.pending.take(offer_id))
                 });
-                state.step_seat(seat_name, Event::Enter {
-                    serial,
-                    surface: surface_id,
-                    target,
-                    x: x as f32,
-                    y: y as f32,
-                    offer,
-                });
+                if state.try_app_drag_enter(seat_name, serial, surface_id, x as f32, y as f32, &offer) {
+                    return;
+                }
+                state.step_seat(seat_name, Event::Enter { serial, surface: surface_id, target, x: x as f32, y: y as f32, offer });
             }
             wl_data_device::Event::Motion { x, y, .. } => {
-                state.step_seat(seat_name, Event::Motion { x: x as f32, y: y as f32 });
+                if !state.try_app_drag_motion(seat_name, x as f32, y as f32) {
+                    state.step_seat(seat_name, Event::Motion { x: x as f32, y: y as f32 });
+                }
             }
             wl_data_device::Event::Leave => {
-                state.step_seat(seat_name, Event::Leave);
+                if !state.try_app_drag_leave(seat_name) { state.step_seat(seat_name, Event::Leave); }
             }
             wl_data_device::Event::Drop => {
-                state.step_seat(seat_name, Event::Drop);
+                if !state.try_app_drag_drop(seat_name) { state.step_seat(seat_name, Event::Drop); }
             }
             wl_data_device::Event::Selection { id } => state.on_selection(seat_name, id),
             _ => {}
@@ -579,6 +563,7 @@ impl Dispatch<WlDataOffer, ()> for QueueState {
                 if let Some(seat_dev) = state.seats.get_mut(&seat_name) {
                     seat_dev.pending.set_action(offer_id, action);
                 }
+                state.on_app_drag_offer_action(offer_id, action);
                 state.step_seat(seat_name, Event::OfferAction { offer: offer_id, action });
             }
             wl_data_offer::Event::SourceActions { source_actions } => {
@@ -659,6 +644,7 @@ impl Controller {
 
     fn register(&mut self, surface: SurfaceId, wake: Waker) -> WindowToken {
         let token = self.state.windows.register(surface);
+        self.state.app_drag.register(surface, token);
         self.state.wakers.add(token, wake);
         if self.watch.is_none() && !self.is_dead() {
             self.watch = WaylandWatch::spawn(self.conn.clone(), self.state.wakers.clone());
@@ -670,10 +656,11 @@ impl Controller {
         self.state.wakers.remove(token);
         if !self.state.windows.unregister(surface, token) { return; }
         self.state.drag_source.on_window_closed(surface, &self.state.wakers, &mut self.state.needs_flush);
+        self.state.on_app_drag_unregister(surface, token);
         for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
             self.state.step_seat(seat_name, Event::UnregisterWindow { surface, token });
         }
-        if self.state.windows.is_empty() && !self.state.drag_source.is_active() { self.watch = None; }
+        if self.state.windows.is_empty() && !self.state.drag_source.is_active() && !self.state.app_drag.is_active() { self.watch = None; }
         if !self.is_dead() && self.state.needs_flush { self.state.needs_flush = false; self.queue.flush().ok(); }
     }
 
@@ -699,6 +686,11 @@ impl Controller {
             done(DragOutcome::Cancelled);
             return;
         };
+        if self.state.manager.is_none() || !self.state.seats.contains_key(&seat) {
+            done(DragOutcome::Cancelled);
+            return;
+        }
+        self.state.cancel_app_drag_for_drag_out();
         let (Some(manager), Some(seat_dev)) = (&self.state.manager, self.state.seats.get(&seat)) else {
             done(DragOutcome::Cancelled);
             return;
@@ -731,6 +723,7 @@ impl Controller {
     fn pump(&mut self) -> bool {
         if self.is_dead() {
             self.mark_dead_and_abandon_clipboard(true);
+            self.state.on_app_drag_display_lost();
             return true;
         }
         let dispatch_err = self.queue.dispatch_pending(&mut self.state).is_err();
@@ -747,6 +740,7 @@ impl Controller {
         if lost {
             self.mark_dead_and_abandon_clipboard(true);
             self.state.drag_source.on_display_lost(&self.state.wakers, &mut self.state.needs_flush);
+            self.state.on_app_drag_display_lost();
         } else if let Some(watch) = &self.watch {
             watch.turned();
         }
@@ -773,8 +767,10 @@ impl Drop for Controller {
         workers.into_iter().for_each(ClipboardWorker::cancel_and_join);
         if dead {
             self.state.drag_source.abandon_dead_display();
+            self.state.app_drag.abandon_dead_display();
         } else {
             self.state.drag_source.on_shutdown(&self.conn, &self.state.wakers, &mut self.state.needs_flush);
+            self.state.on_app_drag_shutdown();
         }
         ActiveReader::cancel_and_join_all(self.state.readers.drain().map(|(_, r)| r));
         if dead { self.abandon_dead_proxies(); return; }

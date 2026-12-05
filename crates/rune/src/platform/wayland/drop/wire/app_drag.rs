@@ -1,0 +1,480 @@
+//! Wayland wire driver bridging `rune::app_drag` across windows over the display's shared
+//! `wl_data_device` using a private, process-scoped `wl_data_source` MIME offer.
+//!
+//! Zero pipe I/O and zero background worker threads are used: incoming offers matching this
+//! controller's active private MIME are accepted directly without `wl_data_offer.receive`, and
+//! any unexpected external `wl_data_source.send` immediately closes the pipe descriptor with EOF.
+
+use std::collections::HashMap;
+
+use wayland_backend::client::ObjectId;
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+
+use super::super::app_drag::{
+    self, AppDragStep, AppDragStepMap, Effect as AdEffect, Event as AdEvent, State as AdState,
+    next_private_mime,
+};
+use super::super::machine::{Event, OfferId, OfferInfo, SelectedAction, SurfaceId, WindowToken};
+use super::super::watch::{wayland_ids, wayland_surface_id};
+use super::{CONTROLLERS, Controller, QueueState};
+use crate::app_drag::AppDragId;
+use crate::platform::wayland::serial;
+
+/// User-data tag distinguishing a private `app_drag` `wl_data_source` from `drag_out` and
+/// clipboard data sources on the same `QueueState`.
+pub(super) struct AppDragSource(AppDragId);
+
+/// Per-display Wayland `app_drag` bridge state embedded inside `QueueState`.
+#[derive(Default)]
+pub(super) struct AppDragWire {
+    state: AdState,
+    sources: HashMap<AppDragId, WlDataSource>,
+    steps: AppDragStepMap,
+    /// Most recent `AppDragId` for which `start_drag` was attempted on this display so a cancelled
+    /// or serial-less drag never retries on subsequent turns.
+    last_attempted: Option<AppDragId>,
+}
+
+impl AppDragWire {
+    #[inline]
+    pub(super) fn is_active(&self) -> bool {
+        self.state.is_active()
+    }
+
+    #[inline]
+    pub(super) fn register(&mut self, surface: SurfaceId, token: WindowToken) {
+        self.steps.register(surface, token);
+    }
+
+    /// Forgets every live `WlDataSource` proxy without calling `libwayland-client` teardown
+    /// after the foreign `wl_display` connection has failed or closed (#3776).
+    pub(super) fn abandon_dead_display(&mut self) {
+        self.state = AdState::Idle;
+        for (_, source) in self.sources.drain() {
+            std::mem::forget(source);
+        }
+    }
+}
+
+/// Starts a private in-process Wayland `wl_data_source` drag for `drag_id` from `window` if not
+/// already attempted for this `drag_id`. Silently falls back to same-window winit pointer events
+/// when off Wayland, no controller/seat is bound, an OS `drag_out` is active, or no press/touch
+/// serial was captured for `window`'s surface.
+pub(crate) fn begin_app_drag(window: &winit::window::Window, drag_id: AppDragId) {
+    let Some((display_ptr, surface_id, surface_obj_id)) = wayland_surface_id(window) else {
+        return;
+    };
+    let _started = begin_app_drag_inner(display_ptr, surface_id, surface_obj_id, drag_id);
+}
+
+fn begin_app_drag_inner(
+    display_ptr: usize,
+    surface_id: SurfaceId,
+    surface_obj_id: ObjectId,
+    drag_id: AppDragId,
+) -> bool {
+    CONTROLLERS.with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(controller) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else {
+            return false;
+        };
+        controller.begin_app_drag(display_ptr, surface_id, surface_obj_id, drag_id)
+    })
+}
+
+/// Cancels any active private Wayland `app_drag` `wl_data_source` whose `AppDragId` no longer
+/// matches the runtime's global `active_id` (e.g. cancelled locally via Escape or a modal).
+pub(crate) fn sync_app_drag(window: &winit::window::Window, active_id: Option<AppDragId>) {
+    let Some((display_ptr, _)) = wayland_ids(window) else {
+        return;
+    };
+    sync_app_drag_inner(display_ptr, active_id);
+}
+
+fn sync_app_drag_inner(display_ptr: usize, active_id: Option<AppDragId>) {
+    CONTROLLERS.with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(controller) = map.get_mut(&display_ptr) else {
+            return;
+        };
+        if controller.is_dead() {
+            controller.state.on_app_drag_display_lost();
+            return;
+        }
+        if active_id.is_none() {
+            controller.state.app_drag.last_attempted = None;
+        }
+        controller.state.step_app_drag(AdEvent::CancelLocal { active_id });
+        if !controller.flush_queue() {
+            controller.mark_dead_and_abandon_clipboard(true);
+            controller.state.on_app_drag_display_lost();
+        }
+    });
+}
+
+/// Drains pending Wayland-delivered [`AppDragStep`]s queued for `window` during `drop::take`.
+pub(crate) fn take_app_drag(window: &winit::window::Window) -> Vec<AppDragStep> {
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else {
+        return Vec::new();
+    };
+    CONTROLLERS.with(|map| {
+        map.borrow_mut()
+            .get_mut(&display_ptr)
+            .map(|c| c.state.app_drag.steps.take(surface_id))
+            .unwrap_or_default()
+    })
+}
+
+impl Controller {
+    fn begin_app_drag(
+        &mut self,
+        display_ptr: usize,
+        surface_id: SurfaceId,
+        surface_obj_id: ObjectId,
+        drag_id: AppDragId,
+    ) -> bool {
+        if self.state.app_drag.last_attempted == Some(drag_id) {
+            return false;
+        }
+        let Some(origin_token) = self.state.windows.token(surface_id) else {
+            return false;
+        };
+        self.state.app_drag.last_attempted = Some(drag_id);
+        if self.state.drag_source.is_active() {
+            return false;
+        }
+        let Some(captured) = serial::wire::latest_press(display_ptr, surface_id) else {
+            return false;
+        };
+        let Ok(origin_wl_surface) = WlSurface::from_id(&self.conn, surface_obj_id) else {
+            return false;
+        };
+        let Some(manager_version) = self.state.manager.as_ref().map(Proxy::version) else {
+            return false;
+        };
+        if !self.state.seats.contains_key(&captured.seat) {
+            return false;
+        }
+        let qh = self.queue.handle();
+        let mime = next_private_mime(drag_id);
+        let effects = app_drag::step(
+            &mut self.state.app_drag.state,
+            AdEvent::Start {
+                drag_id,
+                mime,
+                seat: captured.seat,
+                origin_surface: surface_id,
+                origin_token,
+                serial: captured.serial,
+                manager_version,
+            },
+        );
+        for effect in effects {
+            match effect {
+                AdEffect::StartDrag { drag_id, seat, serial, mime, actions_mask, .. } => {
+                    let (Some(manager), Some(seat_dev)) =
+                        (&self.state.manager, self.state.seats.get(&seat))
+                    else {
+                        continue;
+                    };
+                    let source = manager.create_data_source(&qh, AppDragSource(drag_id));
+                    source.offer(mime);
+                    if let Some(mask) = actions_mask {
+                        source.set_actions(DndAction::from_bits_truncate(mask));
+                    }
+                    seat_dev.device.start_drag(Some(&source), &origin_wl_surface, None, serial);
+                    self.state.app_drag.sources.insert(drag_id, source);
+                }
+                other => self.state.apply_app_drag_effect(other),
+            }
+        }
+        if !self.flush_queue() {
+            self.mark_dead_and_abandon_clipboard(true);
+            self.state.on_app_drag_display_lost();
+            return false;
+        }
+        true
+    }
+}
+
+impl QueueState {
+    pub(super) fn try_app_drag_enter(
+        &mut self,
+        seat_name: u32,
+        serial: u32,
+        surface_id: SurfaceId,
+        x: f32,
+        y: f32,
+        offer: &Option<OfferInfo>,
+    ) -> bool {
+        let matched = offer.as_ref().is_some_and(|info| {
+            self.mimes
+                .get(&info.id)
+                .is_some_and(|mimes| self.app_drag.state.matches_offer(mimes))
+        });
+        if !matched {
+            if self.app_drag.state.owns_seat_offer(seat_name) {
+                self.step_app_drag(AdEvent::OfferReplaced { seat: seat_name });
+            }
+            return false;
+        }
+        // Clear any prior file/text drop offer on this seat before claiming the private offer.
+        self.step_seat(
+            seat_name,
+            Event::Enter { serial, surface: surface_id, target: None, x, y, offer: None },
+        );
+        let Some(info) = offer.as_ref() else { return false };
+        let target = self.windows.token(surface_id);
+        self.step_app_drag(AdEvent::OfferEnter {
+            seat: seat_name,
+            offer: info.id,
+            version: info.version,
+            serial,
+            surface: surface_id,
+            target,
+            x,
+            y,
+            selected_action: info.selected_action,
+        });
+        true
+    }
+
+    pub(super) fn try_app_drag_motion(&mut self, seat_name: u32, x: f32, y: f32) -> bool {
+        if !self.app_drag.state.owns_seat_offer(seat_name) {
+            return false;
+        }
+        self.step_app_drag(AdEvent::OfferMotion { seat: seat_name, x, y });
+        true
+    }
+
+    pub(super) fn try_app_drag_leave(&mut self, seat_name: u32) -> bool {
+        if !self.app_drag.state.owns_seat_offer(seat_name) {
+            return false;
+        }
+        self.step_app_drag(AdEvent::OfferLeave { seat: seat_name });
+        true
+    }
+
+    pub(super) fn try_app_drag_drop(&mut self, seat_name: u32) -> bool {
+        if !self.app_drag.state.owns_seat_offer(seat_name) {
+            return false;
+        }
+        self.step_app_drag(AdEvent::OfferDrop { seat: seat_name });
+        true
+    }
+
+    pub(super) fn on_app_drag_offer_action(&mut self, offer_id: OfferId, action: SelectedAction) {
+        if self.app_drag.state.owns_offer(offer_id) {
+            self.step_app_drag(AdEvent::OfferAction { offer: offer_id, action });
+        }
+    }
+
+    pub(super) fn on_app_drag_unregister(&mut self, surface: SurfaceId, token: WindowToken) {
+        let dropped_ids = self.app_drag.steps.unregister(surface, token);
+        for drag_id in dropped_ids {
+            if let Some((orig_s, orig_t)) = self.app_drag.state.origin_for(drag_id)
+                && (orig_s, orig_t) != (surface, token)
+            {
+                let _pushed = self.app_drag.steps.push(
+                    orig_s,
+                    orig_t,
+                    AppDragStep::End { drag_id, outside: false },
+                );
+            }
+        }
+        self.step_app_drag(AdEvent::UnregisterWindow { surface, token });
+    }
+
+    pub(super) fn on_app_drag_seat_removed(&mut self, seat: u32) {
+        self.step_app_drag(AdEvent::SeatRemoved { seat });
+    }
+
+    pub(super) fn cancel_app_drag_for_drag_out(&mut self) {
+        self.step_app_drag(AdEvent::CancelLocal { active_id: None });
+    }
+
+    pub(super) fn on_app_drag_display_lost(&mut self) {
+        self.step_app_drag(AdEvent::DisplayLost);
+        self.app_drag.abandon_dead_display();
+    }
+
+    pub(super) fn on_app_drag_shutdown(&mut self) {
+        self.step_app_drag(AdEvent::Shutdown);
+        for (_, source) in self.app_drag.sources.drain() {
+            source.destroy();
+            self.needs_flush = true;
+        }
+    }
+
+    fn step_app_drag(&mut self, event: AdEvent) {
+        let effects = app_drag::step(&mut self.app_drag.state, event);
+        for effect in effects {
+            self.apply_app_drag_effect(effect);
+        }
+    }
+
+    fn apply_app_drag_effect(&mut self, effect: AdEffect) {
+        match effect {
+            AdEffect::StartDrag { .. } => {}
+            AdEffect::AcceptOffer { offer, serial, mime } => {
+                if let Some(wl_offer) = self.offers.get(&offer) {
+                    wl_offer.accept(serial, mime);
+                }
+            }
+            AdEffect::SetActions { offer, actions, preferred } => {
+                if let Some(wl_offer) = self.offers.get(&offer)
+                    && wl_offer.version() >= 3
+                {
+                    wl_offer.set_actions(
+                        DndAction::from_bits_truncate(actions),
+                        DndAction::from_bits_truncate(preferred),
+                    );
+                }
+            }
+            AdEffect::FinishOffer(offer) => {
+                if let Some(wl_offer) = self.offers.get(&offer)
+                    && wl_offer.version() >= 3
+                {
+                    wl_offer.finish();
+                }
+            }
+            AdEffect::DestroyOffer(offer) => {
+                self.destroy_offer(offer);
+            }
+            AdEffect::DestroySource(drag_id) => {
+                if let Some(source) = self.app_drag.sources.remove(&drag_id) {
+                    source.destroy();
+                    self.needs_flush = true;
+                }
+            }
+            AdEffect::EnqueueStep { surface, token, step } => {
+                if !self.tearing_down {
+                    let _pushed = self.app_drag.steps.push(surface, token, step);
+                }
+            }
+            AdEffect::Flush => {
+                self.needs_flush = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<WlDataSource, AppDragSource> for QueueState {
+    fn event(
+        state: &mut Self,
+        _: &WlDataSource,
+        event: wl_data_source::Event,
+        tag: &AppDragSource,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if state.tearing_down {
+            return;
+        }
+        match event {
+            // Private MIME payload stays in-process; close any external pipe with 0-byte EOF.
+            wl_data_source::Event::Send { fd, .. } => drop(fd),
+            wl_data_source::Event::DndFinished => {
+                state.step_app_drag(AdEvent::SourceFinished { drag_id: tag.0 });
+            }
+            wl_data_source::Event::Cancelled => {
+                state.step_app_drag(AdEvent::SourceCancelled { drag_id: tag.0 });
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_for_display_surface(
+    display_ptr: usize,
+    surface_id: SurfaceId,
+    wake: crate::runtime::Waker,
+) -> Option<super::DropTarget> {
+    CONTROLLERS.with(|map| {
+        use std::collections::hash_map::Entry;
+        let mut map = map.borrow_mut();
+        let controller = match map.entry(display_ptr) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(Controller::new(display_ptr as *mut std::ffi::c_void)?)
+            }
+        };
+        let token = controller.register(surface_id, wake);
+        Some(super::DropTarget { display: display_ptr, surface: surface_id, token })
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn begin_app_drag_for_display(
+    display_ptr: usize,
+    surface_id: SurfaceId,
+    surface_obj_id: ObjectId,
+    drag_id: AppDragId,
+) -> bool {
+    begin_app_drag_inner(display_ptr, surface_id, surface_obj_id, drag_id)
+}
+
+#[cfg(test)]
+pub(crate) fn sync_app_drag_for_display(display_ptr: usize, active_id: Option<AppDragId>) {
+    sync_app_drag_inner(display_ptr, active_id);
+}
+
+#[cfg(test)]
+pub(crate) fn pump_display(display_ptr: usize) -> bool {
+    CONTROLLERS.with(|map| {
+        let mut map = map.borrow_mut();
+        map.get_mut(&display_ptr).is_some_and(Controller::pump)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn take_file_steps_for_display(
+    display_ptr: usize,
+    surface_id: SurfaceId,
+) -> Vec<crate::window::FileStep> {
+    CONTROLLERS.with(|map| {
+        map.borrow_mut()
+            .get_mut(&display_ptr)
+            .map(|c| c.take(surface_id))
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn take_app_drag_for_display(
+    display_ptr: usize,
+    surface_id: SurfaceId,
+) -> Vec<AppDragStep> {
+    CONTROLLERS.with(|map| {
+        map.borrow_mut()
+            .get_mut(&display_ptr)
+            .map(|c| c.state.app_drag.steps.take(surface_id))
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn has_active_app_drag_for_display(display_ptr: usize) -> bool {
+    CONTROLLERS.with(|map| {
+        map.borrow()
+            .get(&display_ptr)
+            .is_some_and(|c| c.state.app_drag.is_active())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn active_app_drag_mime_for_display(display_ptr: usize) -> Option<String> {
+    CONTROLLERS.with(|map| {
+        map.borrow()
+            .get(&display_ptr)
+            .and_then(|c| c.state.app_drag.state.active_mime().map(str::to_owned))
+    })
+}
+
+#[cfg(test)]
+#[path = "app_drag_tests.rs"]
+mod tests;
