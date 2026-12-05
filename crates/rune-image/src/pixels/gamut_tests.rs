@@ -56,6 +56,7 @@ fn set_gamut_and_set_shared_gamut_tag_pixels_and_atlas_placement() {
     px.set_gamut(2, 1, vec![255, 0, 0, 255, 200, 120, 60, 255], ColorGamut::DisplayP3);
     assert_eq!(px.gamut(), ColorGamut::DisplayP3);
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(wake.take_visible());
 
     let cpu_placed = cpu_atlas.place(&px, [2.0, 1.0]).unwrap();
     let gpu_placed = gpu_atlas.place(&px, [2.0, 1.0]).unwrap();
@@ -69,6 +70,7 @@ fn set_gamut_and_set_shared_gamut_tag_pixels_and_atlas_placement() {
     px.set_gamut(2, 1, vec![0; 4], ColorGamut::Srgb);
     assert_eq!(px.gamut(), ColorGamut::DisplayP3);
     assert_eq!(px.signature(), sig_before);
+    assert!(!wake.visible_pending());
 
     // set_shared_gamut borrows caller Arc<[u8]> zero-copy and propagates DisplayP3.
     let shared: Arc<[u8]> = Arc::from([255u8, 0, 0, 255, 0, 255, 0, 255]);
