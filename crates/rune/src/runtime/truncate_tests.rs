@@ -601,9 +601,9 @@ fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
         Env::new(true, 2.0),
     );
     rt.frame(0.0);
-    let find = |rt: &Runtime<MiddleTruncate>| {
+    fn find(rt: &Runtime<MiddleTruncate>) -> &Node {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
-    };
+    }
 
     let n = find(&rt);
     let e = n.elided.expect("file overflows mid_w");
@@ -838,9 +838,9 @@ fn truncate_middle_with_cold_alloc_cache_isolation_links_and_max_lines() {
         Env::new(true, 2.0),
     );
     rt.frame(0.0);
-    let node_by = |rt: &Runtime<MiddleTruncate>, k: &str| {
+    fn node_by<'a>(rt: &'a Runtime<MiddleTruncate>, k: &str) -> &'a Node {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
-    };
+    }
     let ea0 = node_by(&rt, "a").elided.expect("a elides");
     let eb = node_by(&rt, "b").elided.expect("b elides");
     assert_eq!(&FILE[ea0.tail..], ".pdf");
