@@ -1,6 +1,7 @@
-use super::super::NumberFieldState;
-use super::super::spec::Spec;
-use super::{DraftEvent, DraftState, step};
+use super::NumberFieldState;
+use crate::headless::number_field::{
+    DraftEvent, DraftState, NumberFieldSpec as Spec, step_draft as step,
+};
 
 /// What a user or an app does to a number field, each through the field's own code.
 #[derive(Clone, Copy, Debug)]

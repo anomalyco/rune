@@ -2,112 +2,25 @@
 //! bounds, step and page-step increments, empty optional values distinct from zero, editable
 //! intermediate text (such as `-` or `1.`), optional prefix/suffix labels, and optional
 //! increment/decrement buttons.
-
-mod bind;
-mod draft;
-mod scrub;
-mod spec;
-mod wiring;
+//!
+//! Parsing, formatting, clamping, draft/scrub state machines, and WAI-ARIA/handler wiring are
+//! delegated to [`crate::headless::NumberField`] as the single source of truth.
 
 use std::ops::RangeInclusive;
-use std::rc::Rc;
 
-use rune::{Color, Cursor, El, Icon, KeyEvent, SelectionStyle, TextEdit, TextStyle, Tx, el, icon, row, text, text_input};
+use rune::{
+    BoolHandler, Color, El, Icon, KeyEvent, KeyHandler, SelectionStyle, TextStyle, Tx, el, icon,
+    row, text, text_input,
+};
 
-use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ScrubFn, ValueFn, erase_lens, state, typed};
-use self::draft::{DraftEvent, DraftState};
-use self::scrub::{DEFAULT_SCRUB_RATE, ScrubState, normalize_scrub_rate};
-pub use self::scrub::ScrubPhase;
-use self::spec::{Spec, format_number, normalize_zero};
-use self::wiring::Wiring;
 use crate::controls::text_input::{field_shell, kit_rich_style, name_field};
 use crate::controls::time_field::field_look_setters;
-use crate::{Kit, State, glyphs};
-
-/// State for an editable [`NumberField`]: owns the [`TextEdit`] buffer alongside the last
-/// accepted typed numeric value (`Option<f64>`, where `None` is an empty optional field,
-/// distinct from `Some(0.0)`).
-#[derive(Clone, Debug, Default)]
-pub struct NumberFieldState {
-    edit: TextEdit,
-    value: Option<f64>,
-    draft: DraftState,
-    scrub: ScrubState,
-}
-
-impl NumberFieldState {
-    /// Creates state initialized to `value`. Non-finite values are treated as empty (`None`),
-    /// and `-0.0` is normalized to `0.0`.
-    pub fn new(value: Option<f64>) -> NumberFieldState {
-        let value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = value.map(|v| format_number(v, None, false)).unwrap_or_default();
-        NumberFieldState { edit: TextEdit::new(&text), value, draft: DraftState::Synced, scrub: ScrubState::Idle }
-    }
-
-    /// Creates an empty state (`value() == None`, distinct from `Some(0.0)`).
-    pub fn empty() -> NumberFieldState {
-        NumberFieldState::default()
-    }
-
-    /// The last accepted typed numeric value (`None` when empty, distinct from `Some(0.0)`).
-    pub fn value(&self) -> Option<f64> {
-        self.value
-    }
-
-    /// Convenience accessor for integer fields: rounds [`Self::value`] to `i64`.
-    pub fn as_i64(&self) -> Option<i64> {
-        self.value.map(|v| v.round() as i64)
-    }
-
-    /// The live text inside the editor, including editable intermediate text such as `-` or `1.`.
-    pub fn text(&self) -> &str {
-        &self.edit.text
-    }
-
-    /// The underlying [`TextEdit`] buffer.
-    pub fn edit(&self) -> &TextEdit {
-        &self.edit
-    }
-
-    /// Mutable access to the underlying [`TextEdit`] buffer (for focus, selection, or caret control).
-    pub fn edit_mut(&mut self) -> &mut TextEdit {
-        &mut self.edit
-    }
-
-    /// Whether the accepted value is empty (`None`), distinct from `Some(0.0)`.
-    pub fn is_empty(&self) -> bool {
-        self.value.is_none()
-    }
-
-    /// Whether the inner editor currently has keyboard focus.
-    pub fn is_focused(&self) -> bool {
-        self.edit.focused
-    }
-
-    /// Whether the current draft text is unparseable, exceeds configured decimal places, or lies
-    /// outside configured bounds before commit.
-    pub fn is_invalid(&self) -> bool {
-        self.draft.is_invalid()
-    }
-
-    /// Programmatically sets the value and updates the editor text to match, clearing any draft
-    /// validation error.
-    pub fn set_value(&mut self, value: Option<f64>) {
-        let value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = value.map(|v| format_number(v, None, false)).unwrap_or_default();
-        self.set_value_formatted(value, text);
-    }
-
-    /// Programmatically sets the value alongside explicit formatted display text.
-    pub fn set_value_formatted(&mut self, value: Option<f64>, text: impl Into<String>) {
-        self.value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = text.into();
-        if self.edit.text != text {
-            self.edit.replace_text(text);
-        }
-        draft::step(&mut self.draft, DraftEvent::Settled);
-    }
-}
+use crate::headless::number_field::{
+    DEFAULT_SCRUB_RATE, NumberFieldLens, NumberFieldScrubHandler, NumberFieldValueHandler,
+    NumberFieldWiring,
+};
+pub use crate::headless::{NumberFieldState, ScrubPhase};
+use crate::{Kit, State, glyphs, headless};
 
 /// An editable numeric input (`role="spinbutton"`) styled with `Kit::field_metrics`.
 ///
@@ -168,13 +81,12 @@ pub struct NumberField {
     selection_color: Option<Color>,
     selection_style: Option<SelectionStyle>,
     visual_state: State,
-    lens: Option<LensFn>,
-    on_change: Option<ValueFn>,
-    on_commit: Option<ValueFn>,
-    on_scrub: Option<ScrubFn>,
-    on_focus_change: Option<FocusFn>,
-    on_key: Option<KeyFn>,
-    bind: Option<Rc<dyn Bind>>,
+    lens: Option<NumberFieldLens>,
+    on_change: Option<NumberFieldValueHandler>,
+    on_commit: Option<NumberFieldValueHandler>,
+    on_scrub: Option<NumberFieldScrubHandler>,
+    on_focus_change: Option<BoolHandler>,
+    on_key: Option<KeyHandler>,
 }
 
 impl NumberField {
@@ -218,7 +130,6 @@ impl NumberField {
             on_scrub: None,
             on_focus_change: None,
             on_key: None,
-            bind: None,
         }
     }
 
@@ -387,8 +298,7 @@ impl NumberField {
         mut self,
         f: impl for<'a> Fn(&'a mut S) -> &'a mut NumberFieldState + 'static,
     ) -> Self {
-        self.lens = Some(erase_lens::<S>(f));
-        self.bind = Some(typed::<S>());
+        self.lens = Some(NumberFieldLens::new(f));
         self
     }
 
@@ -399,9 +309,11 @@ impl NumberField {
     }
 
     /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(mut self, f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static) -> Self {
-        self.on_change = Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_change_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_change = Some(NumberFieldValueHandler::new(f));
         self
     }
 
@@ -412,9 +324,11 @@ impl NumberField {
     }
 
     /// [`Self::on_commit`] with access to [`Tx`].
-    pub fn on_commit_tx<S: 'static>(mut self, f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static) -> Self {
-        self.on_commit = Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_commit_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_commit = Some(NumberFieldValueHandler::new(f));
         self
     }
 
@@ -425,23 +339,29 @@ impl NumberField {
     ///
     /// When unset, scrubbing calls [`Self::on_change`] during the drag and [`Self::on_commit`]
     /// once on release.
-    pub fn on_scrub<S: 'static>(mut self, f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
-        self.on_scrub = Some(Rc::new(move |s: &mut Erased, v, phase, tx: &mut Tx| f(state::<S>(s), v, phase, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_scrub<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_scrub = Some(NumberFieldScrubHandler::new(f));
         self
     }
 
     /// Called with `true` when the editor gains in-window focus and `false` when it loses it.
-    pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.on_focus_change = Some(Rc::new(move |s: &mut Erased, focused, tx: &mut Tx| f(state::<S>(s), focused, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_focus_change<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_focus_change = Some(BoolHandler::new(f));
         self
     }
 
     /// Intercepts keys on the focused inner editor (`El::on_input_key`).
-    pub fn on_key<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.on_key = Some(Rc::new(move |s: &mut Erased, ev, tx: &mut Tx| f(state::<S>(s), ev, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_key<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_key = Some(KeyHandler::new(f));
         self
     }
 
@@ -449,28 +369,61 @@ impl NumberField {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let disabled = self.visual_state == State::Disabled;
-        let spec = Spec::normalized(
-            self.min,
-            self.max,
-            self.step,
-            self.page_step,
-            self.decimals,
-            self.fixed_decimals,
-            self.allow_empty,
-        );
-        let show_invalid = (self.invalid || self.state.is_invalid()) && !disabled;
+        let mut h = headless::NumberField::new(&self.state)
+            .step(self.step)
+            .fixed_decimals(self.fixed_decimals)
+            .allow_empty(self.allow_empty)
+            .invalid(self.invalid)
+            .read_only(self.read_only)
+            .disabled(disabled)
+            .scrub(self.scrub)
+            .scrub_rate(self.scrub_rate);
+        if let Some(min) = self.min {
+            h = h.min(min);
+        }
+        if let Some(max) = self.max {
+            h = h.max(max);
+        }
+        if let Some(ps) = self.page_step {
+            h = h.page_step(ps);
+        }
+        if let Some(d) = self.decimals {
+            h = h.decimals(d);
+        }
+        if let Some(lens) = self.lens {
+            h = h.on_edit_lens(lens);
+        }
+        if let Some(cb) = self.on_change {
+            h = h.on_change_handler(cb);
+        }
+        if let Some(cb) = self.on_commit {
+            h = h.on_commit_handler(cb);
+        }
+        if let Some(cb) = self.on_scrub {
+            h = h.on_scrub_handler(cb);
+        }
+        if let Some(cb) = self.on_focus_change {
+            h = h.on_focus_change_handler(cb);
+        }
+        if let Some(cb) = self.on_key {
+            h = h.on_key_handler(cb);
+        }
+        let wire = h.wiring();
+
+        let show_invalid = wire.is_invalid();
         let red = show_invalid && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { c.text_faint };
         let style = self.style.unwrap_or(k.ty.ui_compact);
         let m = k.field_metrics();
         let base = if self.large { m.large_height } else { m.height };
-        let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
+        let height = self
+            .height
+            .map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
 
-        let mut field = text_input(&self.state.edit, style)
+        let mut field = text_input(self.state.edit(), style)
             .single_line()
             .key("input")
-            .role("spinbutton")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -493,49 +446,28 @@ impl NumberField {
         if self.autofocus {
             field = field.autofocus();
         }
-        field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
-            .invalid(show_invalid)
-            .read_only(self.read_only);
-
-        if let (Some(v), Some((min, max))) = (self.state.value, spec.finite_bounds()) {
-            field = field.range_value(v, min, max).range_step(spec.step);
-        }
-
-        let wire = (!disabled)
-            .then(|| {
-                let bind = self.bind.as_ref()?;
-                let lens = self.lens.as_ref()?;
-                Some(Wiring {
-                    bind: Rc::clone(bind),
-                    lens: Rc::clone(lens),
-                    on_change: self.on_change.clone(),
-                    on_commit: self.on_commit.clone(),
-                    on_scrub: self.on_scrub.clone(),
-                    spec,
-                })
-            })
-            .flatten();
-
-        if let Some(w) = &wire {
-            field = w.bind.edit(field, Rc::clone(&w.lens));
-            if let Some(f) = self.on_focus_change {
-                field = w.bind.focus_change(field, f);
-            }
-            if let Some(f) = self.on_key {
-                field = w.bind.input_key(field, f);
-            }
-            if !self.read_only {
-                field = w.bind_interactive(field);
-            }
-        }
+        field = name_field(
+            field,
+            self.label.as_deref(),
+            &self.placeholder,
+            self.description.as_deref(),
+            disabled,
+        );
+        field = wire.bind_input(field);
 
         let has_prefix = self.prefix.as_deref().is_some_and(|p| !p.is_empty());
-        let scrub_active = self.scrub && !disabled && !self.read_only && wire.is_some();
+        let scrub_active = wire.scrub_active();
         let whole_field_scrub = scrub_active && (self.scrub_whole_field || !has_prefix);
         let prefix_scrub = scrub_active && has_prefix;
-        let scrub_rate = normalize_scrub_rate(self.scrub_rate);
 
-        let mut value_row = row().key("value").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().clip_rounded(0.0);
+        let mut value_row = row()
+            .key("value")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .clip_rounded(0.0);
         if let Some(prefix) = self.prefix.filter(|p| !p.is_empty()) {
             let mut prefix_el = el()
                 .key("prefix")
@@ -543,37 +475,19 @@ impl NumberField {
                 .center()
                 .child(text(prefix).font(style).color(c.text_muted))
                 .a11y_hidden();
-            if prefix_scrub
-                && let Some(w) = &wire
-            {
-                prefix_el = w.bind_scrub(
-                    prefix_el
-                        .h_full()
-                        .focusable(false)
-                        .preserve_focus_on_press(true)
-                        .cursor(Cursor::ResizeEw)
-                        .touch_drag_axis(true),
-                    scrub_rate,
-                );
+            if prefix_scrub {
+                prefix_el = wire.bind_scrub(prefix_el.h_full());
             }
             value_row = value_row.child(prefix_el);
         } else {
             value_row = value_row.child(el().w((m.padding_x - 6.0).max(0.0)));
         }
         value_row = value_row.child(field);
-        if whole_field_scrub
-            && !self.state.edit.focused
-            && let Some(w) = &wire
-        {
-            let cover = w.bind_scrub(
+        if whole_field_scrub && !self.state.is_focused() {
+            let cover = wire.bind_scrub(
                 el().key("scrub")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .focusable(false)
-                    .preserve_focus_on_press(true)
-                    .cursor(Cursor::ResizeEw)
-                    .touch_drag_axis(true)
                     .a11y_hidden(),
-                scrub_rate,
             );
             value_row = value_row.child(cover);
         }
@@ -586,21 +500,13 @@ impl NumberField {
         };
 
         if let Some(suffix) = self.suffix.filter(|s| !s.is_empty()) {
-            if whole_field_scrub
-                && !self.state.edit.focused
-                && let Some(w) = &wire
-            {
-                let suffix_el = w.bind_scrub(
+            if whole_field_scrub && !self.state.is_focused() {
+                let suffix_el = wire.bind_scrub(
                     el().key("suffix")
                         .h_full()
                         .center()
-                        .focusable(false)
-                        .preserve_focus_on_press(true)
-                        .cursor(Cursor::ResizeEw)
-                        .touch_drag_axis(true)
                         .child(text(suffix).font(style).color(c.text_muted))
                         .a11y_hidden(),
-                    scrub_rate,
                 );
                 box_el = box_el.child(suffix_el);
             } else {
@@ -618,8 +524,6 @@ impl NumberField {
         if self.stepper {
             let btn_side = (height - 8.0).clamp(18.0, 24.0);
             let icon_side = (btn_side - 6.0).clamp(12.0, 16.0);
-            let dec_disabled = disabled || self.read_only || spec.at_min(&self.state);
-            let inc_disabled = disabled || self.read_only || spec.at_max(&self.state);
             let dec = step_button(
                 k,
                 "decrement",
@@ -627,8 +531,8 @@ impl NumberField {
                 &glyphs::MINUS,
                 btn_side,
                 icon_side,
-                dec_disabled,
-                wire.as_ref(),
+                wire.decrement_disabled(),
+                &wire,
                 -1,
             );
             let inc = step_button(
@@ -638,20 +542,18 @@ impl NumberField {
                 &glyphs::PLUS,
                 btn_side,
                 icon_side,
-                inc_disabled,
-                wire.as_ref(),
+                wire.increment_disabled(),
+                &wire,
                 1,
             );
-            box_el = box_el.child(row().key("stepper").gap(2.0).self_center().center_y().child(dec).child(inc));
+            box_el = box_el.child(
+                row().key("stepper").gap(2.0).self_center().center_y().child(dec).child(inc),
+            );
         }
 
-        if scrub_active
-            && let Some(w) = &wire
-        {
-            box_el = w.bind_scrub_pointer_move(box_el, scrub_rate);
-        }
+        box_el = wire.bind_scrub_observer(box_el);
 
-        field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.edit.focused)
+        field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.is_focused())
     }
 }
 
@@ -664,31 +566,31 @@ fn step_button(
     side: f32,
     icon_side: f32,
     disabled: bool,
-    wire: Option<&Wiring>,
+    wire: &NumberFieldWiring,
     delta: i32,
 ) -> El {
     let c = &k.c;
     let color = if disabled { c.icon_faint } else { c.icon_muted };
     let mut b = row()
         .key(key)
-        .role("button")
-        .label(label)
         .size(side, side)
         .center()
         .radius(k.radius.sm)
-        .focusable(false)
-        .preserve_focus_on_press(true)
-        .child(icon(glyph, icon_side).color(color))
-        .disabled(disabled);
+        .child(icon(glyph, icon_side).color(color));
     if !disabled {
         b = k.interactive(b.hit());
-        if let Some(w) = wire {
-            b = w.bind_step_press(b, delta);
-        }
     }
-    b
+    wire.bind_stepper(b, label, delta, disabled)
 }
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "draft_tests.rs"]
+mod draft_tests;
+
+#[cfg(test)]
+#[path = "scrub_tests.rs"]
+mod scrub_tests;
