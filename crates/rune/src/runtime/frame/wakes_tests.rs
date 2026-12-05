@@ -418,13 +418,15 @@ fn resting_wake_and_hidden_poll_handle_keyed_wakes_and_cancellations() {
     install_manual_clock(&mut rt);
     rt.frame(0.0);
     rt.frame(crate::frame::clock::RESUME_STEP);
-    assert!(!rt.animating);
+    assert!(!rt.animating && rt.rests());
 
-    // Arm K1 at 2.0 and K2 at 10.0; resting wake at 2.0 cancels K2 without asking for a frame.
-    rt.update(|_, tx| {
+    // Arm K1 at 2.0 and K2 at 10.0 without marking the view dirty; resting wake at 2.0 cancels K2
+    // without asking for a frame.
+    assert!(!rt.update_if(|_, tx| {
         tx.wake_at_key(K1, 2.0);
         tx.wake_at_key(K2, 10.0);
-    });
+        false
+    }));
     rt.schedule_pending_wakes();
     rt.state = Mode::CancelK2;
     advance_manual_clock(&mut rt, 2.1);
@@ -433,7 +435,10 @@ fn resting_wake_and_hidden_poll_handle_keyed_wakes_and_cancellations() {
     assert_eq!(rt.wake_deadline(), None, "K1 spent and K2 cancelled");
 
     // StepThenCancel in resting_wake must not claim a frame is needed.
-    rt.update(|_, tx| tx.wake_at_key(K1, 4.0));
+    assert!(!rt.update_if(|_, tx| {
+        tx.wake_at_key(K1, 4.0);
+        false
+    }));
     rt.schedule_pending_wakes();
     rt.state = Mode::StepThenCancel;
     advance_manual_clock(&mut rt, 2.0);
@@ -442,7 +447,10 @@ fn resting_wake_and_hidden_poll_handle_keyed_wakes_and_cancellations() {
     assert_eq!(rt.wake_deadline(), None);
 
     // StepKeyed (`wake_after_key(K1, ZERO)`) asks for a frame just like `wake_after(ZERO)`.
-    rt.update(|_, tx| tx.wake_at_key(K1, 6.0));
+    assert!(!rt.update_if(|_, tx| {
+        tx.wake_at_key(K1, 6.0);
+        false
+    }));
     rt.schedule_pending_wakes();
     rt.state = Mode::StepKeyed;
     advance_manual_clock(&mut rt, 2.0);
