@@ -75,6 +75,7 @@ impl El {
     /// `data-directional` icons do. Icons that don't point keep their drawing. A turned element
     /// or icon (`El::rotate`, `El::icon_rotation`) turns the other way, as a CSS `scaleX(-1)`
     /// outside its rotation: a collapsed disclosure's chevron turned to point right points left.
+    /// Diagonal resize cursors (`Cursor::ResizeNwse` and `Cursor::ResizeNesw`) swap in kind.
     pub fn mirror_in_rtl(mut self) -> Self {
         self.vis.cold_mut().mirror_rtl = true;
         self

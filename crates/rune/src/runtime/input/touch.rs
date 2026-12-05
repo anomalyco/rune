@@ -225,6 +225,8 @@ pub(in crate::runtime) struct Touch {
     pub(in crate::runtime) edge_data: f32,
     /// [`Drag::data_xy`] kept across an `El::on_edge_drag` gesture's phases.
     pub(in crate::runtime) edge_data_xy: [f32; 2],
+    /// [`Drag::data_rect`] kept across an `El::on_edge_drag` gesture's phases.
+    pub(in crate::runtime) edge_data_rect: [f32; 4],
     /// Keyboard modifiers held when the current single-finger touch started (`Drag::press_mods`
     /// for `El::on_edge_drag` swipes activated after crossing `TOUCH_SLOP`).
     pub(in crate::runtime) down_mods: crate::Mods,

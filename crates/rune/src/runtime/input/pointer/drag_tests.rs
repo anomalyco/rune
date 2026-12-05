@@ -676,3 +676,103 @@ fn edge_drag_press_mods_captured_at_touch_start() {
 
     assert_eq!(rt.state.seen.last(), Some(&(Phase::Up, true, alt)));
 }
+
+#[test]
+fn drag_data_rect_carries_across_phases_and_resets_on_new_drag() {
+    #[derive(Default)]
+    struct S {
+        start: [f32; 4],
+        seen: Vec<(Phase, [f32; 4], bool)>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let start = s.start;
+        el().key("box").size(200.0, 200.0).on_drag(move |s: &mut S, d: &mut Drag, _| {
+            if d.phase == Phase::Down {
+                s.seen.push((d.phase, d.data_rect(), d.cancelled()));
+                d.set_data_rect(start);
+            } else {
+                s.seen.push((d.phase, d.data_rect(), d.cancelled()));
+                if d.phase == Phase::Move {
+                    s.start = [999.0; 4];
+                }
+            }
+        })
+    }
+
+    let mut rt = Runtime::new(
+        S { start: [400.0, 300.0, 12.0, -7.0], seen: Vec::new() },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.016);
+    rt.pointer_move(70.0, 55.0);
+    rt.frame(0.032);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.048);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, [0.0; 4], false),
+            (Phase::Move, [400.0, 300.0, 12.0, -7.0], false),
+            (Phase::Up, [400.0, 300.0, 12.0, -7.0], true),
+        ]
+    );
+
+    rt.update(|s, _| {
+        s.seen.clear();
+        s.start = [280.0, 220.0, -3.0, 25.0];
+    });
+    rt.frame(0.064);
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_move(50.0, 60.0);
+    rt.pointer_up(50.0, 60.0);
+    rt.frame(0.080);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, [0.0; 4], false),
+            (Phase::Move, [280.0, 220.0, -3.0, 25.0], false),
+            (Phase::Up, [280.0, 220.0, -3.0, 25.0], false),
+        ]
+    );
+}
+
+#[test]
+fn mirror_in_rtl_swaps_diagonal_resize_cursors_only_in_rtl() {
+    use crate::{Cursor, Direction};
+
+    fn view(rtl: &bool, _: &mut Cx<bool>) -> El {
+        let root = col()
+            .size(200.0, 120.0)
+            .child(el().size(200.0, 30.0).hit().cursor(Cursor::ResizeNwse).mirror_in_rtl())
+            .child(el().size(200.0, 30.0).hit().cursor(Cursor::ResizeNesw).mirror_in_rtl())
+            .child(el().size(200.0, 30.0).hit().cursor(Cursor::ResizeNwse))
+            .child(el().size(200.0, 30.0).hit().cursor(Cursor::Grab).mirror_in_rtl());
+        if *rtl { root.dir(Direction::Rtl) } else { root }
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 15.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.pointer_move(50.0, 45.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNesw);
+    rt.pointer_move(50.0, 75.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.pointer_move(50.0, 105.0);
+    assert_eq!(rt.cursor(), Cursor::Grab);
+
+    rt.update(|rtl, _| *rtl = true);
+    rt.frame(0.016);
+    rt.pointer_move(50.0, 15.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNesw);
+    rt.pointer_move(50.0, 45.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.pointer_move(50.0, 75.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse, "unmirrored cursor stays physical");
+    rt.pointer_move(50.0, 105.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "non-diagonal cursor stays unchanged");
+}
