@@ -525,3 +525,154 @@ fn split_context_menu_leaves_trigger_unannotated_and_anchors_to_point() {
         "context menu trigger must not report expanded/collapsed"
     );
 }
+
+#[test]
+fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
+    use rune::{HasPopup, Key, KeyEvent, Mods};
+    use serde_json::Value;
+
+    #[derive(Default)]
+    struct Local {
+        open: bool,
+        wrap: bool,
+        picked: Vec<String>,
+    }
+
+    fn find_a11y<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        if v["key"] == key {
+            return Some(v);
+        }
+        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+    }
+
+    fn has_state(n: &Value, state: &str) -> bool {
+        n["states"].as_array().is_some_and(|a| a.iter().any(|s| s == state))
+    }
+
+    fn styled_view(s: &Local, _: &mut Cx<Local>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Menu::new("edit")
+            .label("Edit actions")
+            .trigger(el().key("edit-btn").role("button").label("Edit").size(64.0, 24.0))
+            .open(s.open)
+            .build_trigger(&k);
+        Menu::new("edit")
+            .label("Edit actions")
+            .open(s.open)
+            .item(
+                MenuItem::new("Undo")
+                    .shortcut("Ctrl+Z")
+                    .on_select(|s: &mut Local| s.picked.push("undo".into())),
+            )
+            .item(MenuItem::new("Redo").disabled(true))
+            .item(
+                MenuItem::new("Word wrap")
+                    .checked(s.wrap)
+                    .on_select(|s: &mut Local| s.wrap = !s.wrap),
+            )
+            .item(
+                MenuItem::new("Export")
+                    .key("custom-export")
+                    .badge("Beta")
+                    .submenu(vec![MenuEntry::item(MenuItem::new("PDF"))], false),
+            )
+            .on_close(|s: &mut Local| s.open = false)
+            .build_overlay(&k, &mut layer);
+        root(col().size(360.0, 260.0).child(trigger), layer)
+    }
+
+    fn headless_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .child(
+                crate::headless::Menu::new("h")
+                    .label("Edit actions")
+                    .item(crate::headless::MenuItem::new("undo", "Undo").shortcut("Ctrl+Z").help("Undo last edit"))
+                    .item(crate::headless::MenuItem::new("redo", "Redo").disabled(true))
+                    .item(crate::headless::MenuItem::new("wrap", "Word wrap").checked(true))
+                    .item(crate::headless::MenuItem::new("sort", "By name").radio(true))
+                    .item(
+                        crate::headless::MenuItem::new("export", "Export")
+                            .description("Beta")
+                            .expanded(false)
+                            .has_popup(HasPopup::Menu)
+                            .controls("export-sub"),
+                    )
+                    .render_item(|st| rune::row().size(120.0, 24.0).child(text(st.label)))
+                    .build(),
+            )
+            .child(el().key("export-sub").role("menu").label("Export submenu").size(10.0, 10.0))
+    }
+
+    // Verify new additive headless::MenuItem setters produce standard WAI-ARIA metadata.
+    let h_rt = settled((), headless_view, (360.0, 260.0));
+    let h_tree = h_rt.accessibility_json();
+    let h_menu = find_a11y(&h_tree, "h-menu").expect("headless menu");
+    assert_eq!((&h_menu["role"], &h_menu["name"]), (&Value::from("menu"), &Value::from("Edit actions")));
+    let h_undo = find_a11y(&h_tree, "h-menu-item-undo").expect("headless undo");
+    assert_eq!(h_undo["role"], "menu-item");
+    assert_eq!(h_undo["shortcut"], "Ctrl+Z");
+    assert_eq!(h_undo["description"], "Undo last edit");
+    assert!(has_state(find_a11y(&h_tree, "h-menu-item-redo").unwrap(), "disabled"));
+    let h_wrap = find_a11y(&h_tree, "h-menu-item-wrap").expect("headless checkbox");
+    assert_eq!(h_wrap["role"], "menu-item-check-box");
+    assert!(has_state(h_wrap, "checked"));
+    let h_sort = find_a11y(&h_tree, "h-menu-item-sort").expect("headless radio");
+    assert_eq!(h_sort["role"], "menu-item-radio");
+    assert!(has_state(h_sort, "checked"));
+    let h_export = find_a11y(&h_tree, "h-menu-item-export").expect("headless submenu item");
+    assert_eq!(h_export["description"], "Beta");
+    assert_eq!(h_export["hasPopup"], "menu");
+    assert_eq!(h_export["controls"], serde_json::json!(["export-sub"]));
+    assert!(has_state(h_export, "collapsed"));
+    assert_eq!(h_menu["activeDescendant"], "h-menu-item-wrap", "checked item wins default active focus");
+
+    // Verify styled Menu matches headless roles, keeps golden a11y shape and key paths,
+    // and skips disabled items during keyboard navigation.
+    let mut rt = settled(Local::default(), styled_view, (360.0, 260.0));
+    assert!(has_state(find_a11y(&rt.accessibility_json(), "edit-btn").unwrap(), "collapsed"));
+    rt.update(|s, _| s.open = true);
+    rt.frame(1.0 / 60.0);
+    let tree = rt.accessibility_json();
+    let btn = find_a11y(&tree, "edit-btn").expect("trigger visible");
+    assert_eq!(btn["hasPopup"], "menu");
+    assert_eq!(btn["controls"], serde_json::json!(["edit-menu"]));
+    assert!(has_state(btn, "expanded"));
+
+    let s_menu = find_a11y(&tree, "edit-menu").expect("styled menu");
+    assert_eq!((&s_menu["role"], &s_menu["name"]), (&h_menu["role"], &h_menu["name"]));
+    assert!(s_menu.get("orientation").is_none(), "preserve menu.json golden shape");
+    assert!(s_menu.get("activeDescendant").is_none(), "preserve menu.json golden shape");
+
+    let s_undo = find_a11y(&tree, "edit-item0").expect("positional key edit-item0");
+    assert_eq!(s_undo["role"], h_undo["role"]);
+    assert_eq!(s_undo["shortcut"], "Ctrl+Z");
+    assert!(s_undo.get("position").is_none(), "preserve menu.json golden shape");
+    assert!(has_state(find_a11y(&tree, "edit-item1").unwrap(), "disabled"));
+    let s_wrap = find_a11y(&tree, "edit-item2").expect("checkable item");
+    assert_eq!(s_wrap["role"], h_wrap["role"]);
+    assert!(has_state(s_wrap, "unchecked"));
+    let s_export = find_a11y(&tree, "custom-export").expect("custom item key preserved");
+    assert_eq!(s_export["description"], "Beta");
+    assert!(has_state(s_export, "collapsed"));
+
+    // Keyboard Down from edit-item0 skips disabled edit-item1 -> edit-item2; Enter toggles wrap.
+    assert!(find_key(&rt, "edit-item0").focused);
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(find_key(&rt, "edit-item2").focused, "Down must skip disabled edit-item1");
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.wrap, "Enter activates checkable menuitemcheckbox");
+
+    // Up skips back over disabled edit-item1 -> edit-item0; Enter invokes Undo; Escape closes.
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(find_key(&rt, "edit-item0").focused, "Up must skip disabled edit-item1");
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.picked, ["undo"]);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open, "Escape dismisses open menu");
+}

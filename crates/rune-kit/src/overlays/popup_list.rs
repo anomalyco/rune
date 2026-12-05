@@ -9,7 +9,7 @@ use rune::{Align, Color, El, GrowthSpec, PointerButton, PointerEvent, Side, Tran
 
 use super::overlay::{Placement, anchor_origin, content_key, scrim, scrim_key};
 use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
-use crate::{ComboboxOption, Kit};
+use crate::{ComboboxOption, Kit, headless};
 
 /// One row in a [`PopupList`]: `PopupItem::new("review", "/review").description("Review changes")`.
 #[derive(Clone)]
@@ -292,7 +292,7 @@ impl PopupListCore {
             None => Rc::new(std::mem::take(&mut self.items)),
         };
         let count = items.len();
-        let active = self.active.filter(|&i| i < count && !items.disabled(i));
+        let active = headless::Listbox::clamp_active(self.active, count, |i| items.disabled(i));
         let prefix: Rc<str> = format!("{}-option-", self.key).into();
         let key: RowKey = {
             let (items, prefix) = (items.clone(), prefix.clone());
@@ -313,18 +313,20 @@ impl PopupListCore {
         // The viewport and the empty state both stay mounted, so the popover's height springs
         // between them as the search edits it instead of swapping one box for the other.
         let empty = count == 0;
-        let mut viewport = bind.bind_viewport(
-            fit_scroll(rows)
-                .key("viewport")
-                .role("listbox")
-                .h((count as f32 * row_h).min(self.max_height))
-                // A window too short for the list still shows one row to scroll.
-                .min_h(if empty { 0.0 } else { row_h })
-                .clip_soft(0.0),
-        );
+        let mut listbox = headless::Listbox::new("viewport")
+            .container(
+                fit_scroll(rows)
+                    .h((count as f32 * row_h).min(self.max_height))
+                    // A window too short for the list still shows one row to scroll.
+                    .min_h(if empty { 0.0 } else { row_h })
+                    .clip_soft(0.0),
+            )
+            .focus_group(false)
+            .emit_orientation(false);
         if let Some(label) = self.label.as_deref() {
-            viewport = viewport.label(label);
+            listbox = listbox.label(label);
         }
+        let viewport = bind.bind_viewport(listbox.build());
         col()
             .key("list")
             .preserve_focus_on_press(true)
@@ -398,11 +400,6 @@ impl PopupListCore {
 #[allow(clippy::too_many_arguments)]
 fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, row_h: f32, row_r: f32, bind: &dyn PopupBind) -> El {
     let mut item = row()
-        .role("option")
-        .label(&option.label)
-        .description(option.description.clone().unwrap_or_default())
-        .position_in_set(i + 1, count)
-        .focus_selected(active)
         .w_full()
         .h(row_h)
         .px(8.0)
@@ -432,8 +429,15 @@ fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, 
     if let Some(trailing) = &option.trailing {
         item = item.child(trailing.clone());
     }
+    let mut h_item = headless::ListboxItem::new(&option.id, &option.label)
+        .disabled(option.disabled)
+        .visual(item);
+    if let Some(desc) = option.description.as_deref() {
+        h_item = h_item.description(desc);
+    }
+    let item = h_item.build_virtual_option(i, count, active);
     if option.disabled {
-        bind.bind_disabled_item(k.disabled_dim(item, true).disabled(true))
+        bind.bind_disabled_item(k.disabled_dim(item, true))
     } else {
         bind.bind_item(item, i, option.id.clone())
     }
