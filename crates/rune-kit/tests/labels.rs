@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use rune::{Cx, El, Env, Label, Runtime, TextEdit, col, el};
 use rune_kit::shell::{RowStatus, TabItem, TabItemStatus, TabOrientation, TabWords};
 use rune_kit::{
-    Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, ImageZoom, Kit, Loader,
+    Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, FindBar, ImageZoom, Kit, Loader,
     Popover, Preview, SidebarRow, Spinner, Stage, StageZoom, TabStrip, TextField, TextInput,
     Toast, root,
 };
@@ -43,6 +43,10 @@ fn install_german_labels() {
         Label::ZoomOut => Some("Verkleinern".into()),
         Label::ZoomToFit => Some("Anpassen".into()),
         Label::ContextMenu => Some("Kontextmenü".into()),
+        Label::PreviousMatch => Some("Vorheriger Treffer".into()),
+        Label::NextMatch => Some("Nächster Treffer".into()),
+        Label::NoMatches => Some("Keine Treffer".into()),
+        Label::MatchCount(cur, total) => Some(format!("{cur} von {total}")),
         _ => None,
     });
 }
@@ -332,4 +336,55 @@ fn sortable_list_actions_follow_global_move_labels_and_respect_per_list_override
     assert_eq!(actions("DefSecond"), vec!["Nach oben"]);
     assert_eq!(actions("CusFirst"), vec!["Nach unten"]);
     assert_eq!(actions("CusSecond"), vec!["Hoch"]);
+}
+
+#[test]
+fn find_bar_labels_follow_set_labels_and_respect_overrides() {
+    let _lock = lock_labels();
+    install_german_labels();
+
+    struct S {
+        q: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .gap(8.0)
+            .child(FindBar::new(&s.q).matches(Some(1), 5).build(&k).key("fb-def"))
+            .child(FindBar::new(&s.q).matches(None, 0).build(&k).key("fb-none"))
+            .child(
+                FindBar::new(&s.q)
+                    .label("Im Chat suchen")
+                    .status_text("Eigener Status")
+                    .previous_label("Zurück")
+                    .next_label("Weiter")
+                    .close_label("Zu")
+                    .build(&k)
+                    .key("fb-cus"),
+            )
+    }
+
+    let mut rt = Runtime::new(S { q: TextEdit::new("abc") }, view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let in_bar = |bar: &str, key: &str| {
+        els.iter()
+            .find(|e| e.path.contains(bar) && e.key.as_deref() == Some(key))
+            .unwrap()
+            .label
+            .clone()
+    };
+
+    assert_eq!(els.iter().find(|e| e.key.as_deref() == Some("fb-def")).unwrap().label.as_deref(), Some("Suchen"));
+    assert_eq!(in_bar("fb-def", "status").as_deref(), Some("2 von 5"));
+    assert_eq!(in_bar("fb-def", "prev").as_deref(), Some("Vorheriger Treffer"));
+    assert_eq!(in_bar("fb-def", "next").as_deref(), Some("Nächster Treffer"));
+    assert_eq!(in_bar("fb-def", "close").as_deref(), Some("Schließen"));
+    assert_eq!(in_bar("fb-none", "status").as_deref(), Some("Keine Treffer"));
+
+    assert_eq!(els.iter().find(|e| e.key.as_deref() == Some("fb-cus")).unwrap().label.as_deref(), Some("Im Chat suchen"));
+    assert_eq!(in_bar("fb-cus", "status").as_deref(), Some("Eigener Status"));
+    assert_eq!(in_bar("fb-cus", "prev").as_deref(), Some("Zurück"));
+    assert_eq!(in_bar("fb-cus", "next").as_deref(), Some("Weiter"));
+    assert_eq!(in_bar("fb-cus", "close").as_deref(), Some("Zu"));
 }
