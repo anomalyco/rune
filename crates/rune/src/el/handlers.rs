@@ -19,6 +19,31 @@ impl El {
         }
         self
     }
+    /// Like [`El::on_press_tx`], but preserves any previously installed press handler on this
+    /// element instead of overwriting it.
+    ///
+    /// When no press handler is installed yet, behaves identically to [`El::on_press_tx`] with
+    /// zero extra `Rc` indirection and promotes a default `"group"` role to `"button"`. When a
+    /// handler is already installed, runs the previously installed handler first and `f` second
+    /// (reborrowing state across both layers and leaving the element's current role intact).
+    pub fn chain_on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        let prev = h.on_press.take();
+        let promote = prev.is_none();
+        h.on_press = Some(match prev {
+            Some(prev) => Rc::new(move |mut s, tx| {
+                prev(s.reborrow(), tx);
+                let flags = take_chain_flags(tx);
+                f(downcast::<S>(s), tx);
+                merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
+        });
+        if promote && self.role == RoleTag::GROUP {
+            self.role = RoleTag::BUTTON;
+        }
+        self
+    }
     /// [`El::on_press_tx`] for a component that doesn't read the app's state, so it works in any
     /// app.
     ///
@@ -474,6 +499,24 @@ pub(crate) enum WindowDrag {
 }
 
 const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
+
+/// Save and reset `live_only` / `local_only` between two chained void handlers so each runs
+/// with clean flags; finish with [`merge_chain_flags`].
+#[inline]
+pub(crate) fn take_chain_flags(tx: &mut Tx) -> (bool, bool) {
+    let prev_live = std::mem::take(&mut tx.live_only);
+    let prev_local = prev_live || std::mem::take(&mut tx.local_only);
+    (prev_live, prev_local)
+}
+
+/// Meet the previous handler's saved flags with the second handler's flags: `live_only` holds
+/// only when both stayed live-only, and `local_only` holds only when both stayed local.
+#[inline]
+pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, bool)) {
+    let next_local = tx.stays_local();
+    tx.live_only &= prev_live;
+    tx.local_only = !tx.live_only && prev_local && next_local;
+}
 
 pub(crate) type A11yActionFn = Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
 pub(crate) type PressFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx)>;
