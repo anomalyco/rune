@@ -233,7 +233,7 @@ pub(super) async fn fetch_and_land_scaled_in_slices(
     limits: ImageLimits,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    let allow_anim = limits.stream_animations_over().is_some();
+    let allow_anim = animated::web::allow_browser_animation(Some(max_px), limits);
     fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, keep_going).await
 }
 
@@ -298,7 +298,7 @@ pub(super) async fn decode_and_land_in_browser(
     } else {
         None
     };
-    if allow_animation && let Some(anim_mime) = animated::web::animated_mime(bytes) {
+    if allow_animation && !limits.first_frame_only() && let Some(anim_mime) = animated::web::animated_mime(bytes) {
         match decode_animated_in_browser(label, bytes, anim_mime, limits, max_raster_px, keep_going).await {
             AnimatedBrowserOutcome::Decoded(res) => return Some(res),
             AnimatedBrowserOutcome::Cancelled => return None,

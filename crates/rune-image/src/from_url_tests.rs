@@ -319,4 +319,30 @@ fn browser_animation_builder_enforces_limits_budget_fallback_and_dimension_consi
     assert_eq!(scaled.check_frame(64, 32).unwrap(), BrowserFrameStep::Continue);
     assert_eq!(scaled.push_frame(100_000.0, solid([0, 255, 0, 255])), BrowserFrameStep::Continue);
     assert!(scaled.finish().unwrap().motion.is_some());
+
+    // first_frame_only disables browser animation on both unscaled and scaled loads, taking
+    // precedence over stream_animations_over, and stops BrowserAnimationBuilder after frame 0.
+    use crate::animated::web::allow_browser_animation;
+    let def = ImageLimits::new();
+    let stream = ImageLimits::new().with_stream_animations_over(0);
+    let first = ImageLimits::new().with_first_frame_only(true);
+    let both = stream.with_first_frame_only(true);
+    assert!(allow_browser_animation(None, def));
+    assert!(allow_browser_animation(None, stream));
+    assert!(!allow_browser_animation(None, first));
+    assert!(!allow_browser_animation(None, both));
+    assert!(!allow_browser_animation(Some(64), def));
+    assert!(allow_browser_animation(Some(64), stream));
+    assert!(!allow_browser_animation(Some(64), first));
+    assert!(!allow_browser_animation(Some(64), both));
+
+    let mut first_builder = BrowserAnimationBuilder::new(3, f64::INFINITY, first, None);
+    assert_eq!(first_builder.check_frame(16, 8).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(
+        first_builder.push_frame(100_000.0, solid([255, 0, 0, 255])),
+        BrowserFrameStep::FallBackToStill,
+    );
+    let first_only = first_builder.finish().unwrap();
+    assert!(first_only.motion.is_none());
+    assert_eq!(first_only.decoded_bytes(), frame0_bytes);
 }

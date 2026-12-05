@@ -30,6 +30,23 @@ pub(super) fn mip_chain_with_intrinsic(
     Ok(decoded)
 }
 
+/// Chooses the smallest prefiltered mip level in `mips` whose dimensions still cover both axes of
+/// `drawn` (in target device pixels, clamped to `[1, base_side]`; `NaN` behaves as `1.0`).
+/// Returns `None` when `mips` is empty.
+pub(crate) fn select_mip_level(mips: &[Mip], drawn: [f32; 2]) -> Option<usize> {
+    let base = mips.first()?;
+    let target_w = if drawn[0].is_nan() { 1.0 } else { drawn[0].clamp(1.0, base.width as f32) };
+    let target_h = if drawn[1].is_nan() { 1.0 } else { drawn[1].clamp(1.0, base.height as f32) };
+    let mut level = 0;
+    while let Some(next) = mips.get(level + 1) {
+        if (next.width as f32) < target_w || (next.height as f32) < target_h {
+            break;
+        }
+        level += 1;
+    }
+    Some(level)
+}
+
 /// Target dimensions fitting `(w, h)` inside `max_px` square while preserving aspect ratio.
 /// Never upscales and never rounds either side below 1.
 pub fn scaled_dimensions(w: u32, h: u32, max_px: u32) -> (u32, u32) {
@@ -500,9 +517,9 @@ fn downsample_rows_odd(
         out.extend_from_slice(&[srgb.encode(r, a), srgb.encode(g, a), srgb.encode(b, a), a]);
     }}
 }
-/// Mip 0's linear-premultiplied bytes back to straight-alpha sRGB RGBA8, undoing
-/// [`MipSteps::new`]: opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear
-/// light, and [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.
+/// Linear-premultiplied mip bytes back to straight-alpha sRGB RGBA8, undoing [`MipSteps::new`]:
+/// opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear light, and
+/// [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.
 pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u8> {
     let srgb = &*SRGB;
     let mut out = pixels.to_vec();

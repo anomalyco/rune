@@ -628,7 +628,8 @@ impl ImageCache {
                         }
                     }
                     Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
-                        match decode_encoded_in_browser(&bytes, limits, None, true, &alive).await {
+                        let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
+                        match decode_encoded_in_browser(&bytes, limits, None, allow_anim, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),
                             None => return,
                         }
@@ -640,7 +641,7 @@ impl ImageCache {
                         }
                     }
                     Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
-                        let allow_anim = limits.stream_animations_over().is_some();
+                        let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
                         match decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),
                             None => return,

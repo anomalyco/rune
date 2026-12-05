@@ -232,11 +232,7 @@ impl ImageAtlas {
                 // when linearly filtered. Nearest-neighbour requests mip 0 so downsampled linear
                 // mips never blur hard pixel edges. No mip construction happens on the render thread.
                 if filter == ImageFilter::Linear {
-                    while let Some(next) = mips.get(level + 1) {
-                        if (next.width as f32) < drawn[0].clamp(1.0, frame_w as f32)
-                            || (next.height as f32) < drawn[1].clamp(1.0, frame_h as f32) { break; }
-                        level += 1;
-                    }
+                    level = crate::mips::select_mip_level(mips, drawn).unwrap_or(0);
                 }
                 // A level past the GPU's largest texture can't go up: draw from the largest that fits.
                 while mips[level].width.max(mips[level].height) > limit && level + 1 < mips.len() { level += 1; }

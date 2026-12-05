@@ -99,8 +99,9 @@ impl Image {
     /// frame.
     ///
     /// Returns `false` while pending, on error, for still images, for single-frame
-    /// GIF/WebP/APNG files, for [`crate::ImageCache::load_scaled`] thumbnails, and for animations
-    /// that fell back to their first frame still.
+    /// GIF/WebP/APNG files, for [`crate::ImageCache::load_scaled`] thumbnails, for loads with
+    /// [`crate::ImageLimits::with_first_frame_only`] enabled, and for animations that fell back to
+    /// their first frame still.
     pub fn is_animated(&self) -> bool {
         self.decoded().and_then(Result::ok).is_some_and(|d| d.motion.is_some())
     }

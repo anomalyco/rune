@@ -1,7 +1,7 @@
 //! A decoded image's pixels read back as straight RGBA, for a copy to the clipboard or a save.
 use std::borrow::Cow;
 use super::{ColorGamut, Decoded, Image};
-use super::mips::{downsample_rgba_to, straight_rgba_for_gamut};
+use super::mips::{downsample_rgba_to, select_mip_level, straight_rgba_for_gamut};
 
 /// Borrowed or owned pixel data ready for off-thread PNG encoding without running
 /// linear-premultiplied un-premultiplication on the UI thread.
@@ -79,6 +79,106 @@ impl Image {
     pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         let decoded = self.decoded()?.ok()?;
         decoded_to_rgba(decoded)
+    }
+
+    /// Number of retained linear-light 2×2 mip levels in this decoded image (`0` while pending or
+    /// when decoding failed).
+    ///
+    /// Level `0` has dimensions [`Image::size`] and each subsequent level halves both axes via
+    /// `(side / 2).max(1)` down to `1×1`. For animated images, this is the level count of frame
+    /// 0's mip chain.
+    pub fn mip_count(&self) -> usize {
+        self.decoded().and_then(Result::ok).map_or(0, |d| d.mips.len())
+    }
+
+    /// Picks the smallest mip level whose dimensions still cover both axes of `drawn` (in target
+    /// device pixels `[width, height]`), using the same linear-filtering rule as `ImageAtlas`.
+    ///
+    /// Returns `None` while decoding or when decoding failed. Axes are clamped to
+    /// `[1.0, decoded_side]` (`NaN` behaves as `1.0`), so sizes larger than [`Image::size`] select
+    /// level `0` and sizes at or below `1×1` select the final `1×1` level. Unlike `ImageAtlas`,
+    /// this does not clamp to any GPU maximum texture side.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let image = cache.rgba(16, 8, vec![255u8; 16 * 8 * 4]);
+    /// assert_eq!(image.wait(), Ok([16, 8]));
+    /// assert_eq!(image.mip_count(), 5);
+    /// assert_eq!(image.mip_level_for([16.0, 8.0]), Some(0));
+    /// assert_eq!(image.mip_level_for([8.0, 4.0]), Some(1));
+    /// assert_eq!(image.mip_level_for([9.0, 4.0]), Some(0));
+    /// assert_eq!(image.mip_level_for([1.0, 1.0]), Some(4));
+    /// ```
+    pub fn mip_level_for(&self, drawn: [f32; 2]) -> Option<usize> {
+        let decoded = self.decoded()?.ok()?;
+        select_mip_level(&decoded.mips, drawn)
+    }
+
+    /// Borrows retained mip `level` zero-copy as `(width, height, bytes)` (`width * height * 4`
+    /// bytes, rows top first).
+    ///
+    /// Returns `None` while decoding, when decoding failed, or when `level >= self.mip_count()`.
+    /// Level `0` matches [`Image::size`] (for a 2×-supersampled SVG, level `0` is the decoded
+    /// raster, not resampled to [`Image::intrinsic_size`]). For animated images, borrows frame 0's
+    /// mip chain.
+    ///
+    /// **Pixel encoding:** bytes use GPU `Rgba8UnormSrgb` layout — **sRGB-encoded
+    /// linear-premultiplied RGB plus linear 8-bit alpha**:
+    /// `rgb = srgb_encode(srgb_decode(rgb_straight) * a)`. Translucent pixels can therefore have
+    /// encoded `r`, `g`, or `b` greater than `a` (for example straight white
+    /// `[255, 255, 255, 128]` is stored as `[188, 188, 188, 128]`), and fully transparent pixels
+    /// (`a == 0`) are `[0, 0, 0, 0]`.
+    ///
+    /// **Colour gamut:** primaries stay in [`Image::gamut`] (`ColorGamut::Srgb` or
+    /// `ColorGamut::DisplayP3`, both sharing the sRGB transfer curve). Call [`Image::mip_to_rgba`]
+    /// if you need straight-alpha clamped sRGB RGBA8 instead.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// // Black/white 2×2 checkerboard averages to 0.5 linear light (~188 sRGB, not 128).
+    /// let checker = vec![
+    ///     0, 0, 0, 255, 255, 255, 255, 255,
+    ///     255, 255, 255, 255, 0, 0, 0, 255,
+    /// ];
+    /// let image = cache.rgba(2, 2, checker);
+    /// image.wait().unwrap();
+    /// assert_eq!(image.with_mip(1, |w, h, bytes| (w, h, bytes.to_vec())), Some((1, 1, vec![188, 188, 188, 255])));
+    /// assert_eq!(image.with_mip(2, |_, _, _| ()), None);
+    /// ```
+    pub fn with_mip<R>(&self, level: usize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
+        let mip = self.decoded()?.ok()?.mips.get(level)?;
+        Some(f(mip.width, mip.height, &mip.pixels))
+    }
+
+    /// Reads back mip `level` as straight-alpha sRGB RGBA8 (`width * height * 4` bytes, rows top
+    /// first), undoing linear-light premultiplication and converting [`ColorGamut::DisplayP3`]
+    /// pixels to clamped sRGB.
+    ///
+    /// Returns `None` while decoding, when decoding failed, or when `level >= self.mip_count()`.
+    /// Dimensions always match [`Image::with_mip`] for the same `level` (including 2×-supersampled
+    /// SVGs, which are not resampled to [`Image::intrinsic_size`] here). For animated images,
+    /// reads from frame 0's mip chain.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let image = cache.rgba(2, 2, [255u8, 255, 255, 128].repeat(4));
+    /// image.wait().unwrap();
+    /// assert_eq!(image.with_mip(0, |_, _, b| [b[0], b[1], b[2], b[3]]), Some([188, 188, 188, 128]));
+    /// assert_eq!(image.mip_to_rgba(1), Some((1, 1, vec![255, 255, 255, 128])));
+    /// ```
+    pub fn mip_to_rgba(&self, level: usize) -> Option<(u32, u32, Vec<u8>)> {
+        let decoded = self.decoded()?.ok()?;
+        let mip = decoded.mips.get(level)?;
+        Some((mip.width, mip.height, straight_rgba_for_gamut(&mip.pixels, decoded.gamut)))
     }
 
     /// Borrows mip-0 bytes (or straight RGBA for 2x SVGs downsampled to intrinsic size) for

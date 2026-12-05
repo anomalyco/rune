@@ -404,3 +404,183 @@ fn u16_2x2_premultiplied_and_straight_alpha_edge_cases() {
         assert!(worst <= 1, "4x4 quad mip {level}: off by {worst}");
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
+    use std::sync::mpsc;
+    use crate::pixels::ImageAtlas;
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Pending image reports 0 mips and None for all mip accessors.
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let pending = cache.request(
+        [0x61; 32],
+        Input::Gated(Box::new(Input::Rgba(4, 4, Arc::from(vec![255u8; 4 * 4 * 4]))), gate_rx),
+    );
+    assert_eq!(pending.mip_count(), 0);
+    assert_eq!(pending.mip_level_for([4.0, 4.0]), None);
+    assert_eq!(pending.with_mip(0, |w, h, _| (w, h)), None);
+    assert_eq!(pending.mip_to_rgba(0), None);
+    gate_tx.send(()).unwrap();
+    assert_eq!(pending.wait(), Ok([4, 4]));
+    assert_eq!(pending.mip_count(), 3);
+
+    // Failed image also reports 0 mips and None.
+    let broken = cache.load(b"not an image".as_slice());
+    assert!(broken.wait().is_err());
+    assert_eq!(broken.mip_count(), 0);
+    assert_eq!(broken.mip_level_for([1.0, 1.0]), None);
+    assert_eq!(broken.with_mip(0, |w, h, _| (w, h)), None);
+    assert_eq!(broken.mip_to_rgba(0), None);
+
+    // Rectangular 16x8 image: levels 16x8, 8x4, 4x2, 2x1, 1x1; zero-copy pointer stability;
+    // exact byte sum matches decoded_bytes(); selection matches ImageAtlas::place.
+    let rect = cache.rgba(16, 8, [120u8, 180, 240, 255].repeat(16 * 8));
+    assert_eq!(rect.wait(), Ok([16, 8]));
+    assert_eq!(rect.mip_count(), 5);
+    let expected_dims = [(16, 8), (8, 4), (4, 2), (2, 1), (1, 1)];
+    let mut byte_sum = 0usize;
+    let raw_decoded = rect.decoded().unwrap().unwrap();
+    for (level, &(ew, eh)) in expected_dims.iter().enumerate() {
+        let (w, h, len, ptr) = rect.with_mip(level, |w, h, b| (w, h, b.len(), b.as_ptr())).unwrap();
+        assert_eq!((w, h), (ew, eh));
+        assert_eq!(len, (ew * eh * 4) as usize);
+        assert_eq!(ptr, raw_decoded.mips[level].pixels.as_ptr(), "with_mip must borrow zero-copy");
+        byte_sum += len;
+    }
+    assert_eq!(byte_sum, rect.decoded_bytes());
+    assert_eq!(rect.with_mip(5, |w, h, _| (w, h)), None);
+    assert_eq!(rect.mip_to_rgba(5), None);
+
+    let mut atlas = ImageAtlas::default();
+    let probes = [
+        [32.0, 16.0],
+        [16.0, 8.0],
+        [9.0, 4.0],
+        [8.0, 4.1],
+        [8.0, 4.0],
+        [4.0, 2.0],
+        [4.0, 1.0],
+        [2.0, 1.0],
+        [1.0, 1.0],
+        [0.0, 0.0],
+        [-5.0, 0.25],
+        [f32::INFINITY, f32::INFINITY],
+        [f32::NEG_INFINITY, 0.0],
+        [f32::NAN, f32::NAN],
+        [f32::NAN, 4.0],
+    ];
+    for drawn in probes {
+        let level = rect.mip_level_for(drawn).unwrap();
+        let mip_dims = rect.with_mip(level, |w, h, _| [w, h]).unwrap();
+        let placed = atlas.place(rect.pixels(), drawn).unwrap();
+        assert_eq!([placed.rect[2], placed.rect[3]], mip_dims, "drawn = {drawn:?}");
+    }
+    assert_eq!(rect.mip_level_for([32.0, 16.0]), Some(0));
+    assert_eq!(rect.mip_level_for([9.0, 4.0]), Some(0));
+    assert_eq!(rect.mip_level_for([8.0, 4.0]), Some(1));
+    assert_eq!(rect.mip_level_for([4.0, 1.0]), Some(2));
+    assert_eq!(rect.mip_level_for([2.0, 1.0]), Some(3));
+    assert_eq!(rect.mip_level_for([1.0, 1.0]), Some(4));
+    assert_eq!(rect.mip_level_for([0.0, 0.0]), Some(4));
+    assert_eq!(rect.mip_level_for([f32::NAN, f32::NAN]), Some(4));
+    assert_eq!(rect.mip_level_for([f32::NAN, 4.0]), Some(1));
+
+    // Odd 7x5 and 1x1 dimensions.
+    let odd = cache.rgba(7, 5, [200u8, 100, 50, 255].repeat(7 * 5));
+    assert_eq!(odd.wait(), Ok([7, 5]));
+    assert_eq!(odd.mip_count(), 3);
+    assert_eq!(odd.with_mip(1, |w, h, _| (w, h)), Some((3, 2)));
+    assert_eq!(odd.mip_level_for([4.0, 2.0]), Some(0));
+    assert_eq!(odd.mip_level_for([3.0, 2.0]), Some(1));
+    assert_eq!(odd.mip_level_for([1.0, 1.0]), Some(2));
+    let one = cache.rgba(1, 1, vec![10, 20, 30, 255]);
+    assert_eq!(one.wait(), Ok([1, 1]));
+    assert_eq!(one.mip_count(), 1);
+    assert_eq!(one.mip_level_for([100.0, 100.0]), Some(0));
+
+    // Linear-premultiplied encoding in with_mip vs straight-alpha sRGB in mip_to_rgba.
+    let translucent = cache.rgba(2, 2, [255u8, 255, 255, 128].repeat(4));
+    assert_eq!(translucent.wait(), Ok([2, 2]));
+    assert_eq!(translucent.with_mip(0, |_, _, b| [b[0], b[1], b[2], b[3]]), Some([188, 188, 188, 128]));
+    assert_eq!(translucent.with_mip(1, |w, h, b| (w, h, b.to_vec())), Some((1, 1, vec![188, 188, 188, 128])));
+    assert_eq!(translucent.mip_to_rgba(0), translucent.to_rgba());
+    assert_eq!(translucent.mip_to_rgba(1), Some((1, 1, vec![255, 255, 255, 128])));
+
+    let transparent = cache.rgba(2, 2, [255u8, 128, 64, 0].repeat(4));
+    assert_eq!(transparent.wait(), Ok([2, 2]));
+    assert_eq!(transparent.with_mip(1, |_, _, b| b.to_vec()), Some(vec![0, 0, 0, 0]));
+    assert_eq!(transparent.mip_to_rgba(1), Some((1, 1, vec![0, 0, 0, 0])));
+
+    // Display P3 cICP PNG: with_mip preserves raw P3 primaries, mip_to_rgba converts to clamped sRGB.
+    let p3_pixel = [200u8, 120, 60, 255];
+    let mut png = Vec::new();
+    ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba(p3_pixel))
+        .write_to(&mut std::io::Cursor::new(&mut png), ::image::ImageFormat::Png)
+        .unwrap();
+    let ihdr_len = u32::from_be_bytes(png[8..12].try_into().unwrap()) as usize;
+    let split = 8 + 12 + ihdr_len;
+    let cicp = [12u8, 13, 0, 1];
+    let mut crc = !0u32;
+    for &b in b"cICP".iter().chain(cicp.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    let mut p3_png = Vec::with_capacity(png.len() + 16);
+    p3_png.extend_from_slice(&png[..split]);
+    p3_png.extend_from_slice(&4u32.to_be_bytes());
+    p3_png.extend_from_slice(b"cICP");
+    p3_png.extend_from_slice(&cicp);
+    p3_png.extend_from_slice(&(!crc).to_be_bytes());
+    p3_png.extend_from_slice(&png[split..]);
+
+    let p3_img = cache.load(p3_png);
+    assert_eq!(p3_img.wait(), Ok([4, 4]));
+    assert_eq!(p3_img.gamut(), ColorGamut::DisplayP3);
+    assert_eq!(p3_img.with_mip(0, |_, _, b| [b[0], b[1], b[2], b[3]]), Some(p3_pixel));
+    assert_eq!(p3_img.with_mip(2, |w, h, b| (w, h, b.to_vec())), Some((1, 1, p3_pixel.to_vec())));
+    assert_eq!(p3_img.mip_to_rgba(0), p3_img.to_rgba());
+    let expected_srgb = mips::straight_rgba_for_gamut(&p3_pixel, ColorGamut::DisplayP3);
+    assert_ne!(expected_srgb, p3_pixel, "fixture color should shift under P3 -> sRGB");
+    assert_eq!(p3_img.mip_to_rgba(2), Some((1, 1, expected_srgb)));
+
+    // 2x-supersampled SVG: mip 0 is the decoded raster (32x16), unlike to_rgba() (16x8).
+    #[cfg(feature = "svg")]
+    {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#000"/></svg>"##;
+        let svg_img = cache.load(&svg[..]);
+        assert_eq!(svg_img.wait(), Ok([32, 16]));
+        assert_eq!(svg_img.to_rgba().map(|(w, h, _)| (w, h)), Some((16, 8)));
+        assert_eq!(svg_img.with_mip(0, |w, h, _| (w, h)), Some((32, 16)));
+        assert_eq!(svg_img.mip_to_rgba(0).map(|(w, h, _)| (w, h)), Some((32, 16)));
+        assert_eq!(svg_img.mip_to_rgba(1).map(|(w, h, _)| (w, h)), Some((16, 8)));
+    }
+
+    // Animated GIF: mip accessors inspect frame 0's mip chain.
+    let mut gif = Vec::new();
+    {
+        let mut enc = ::image::codecs::gif::GifEncoder::new(&mut gif);
+        let delay = ::image::Delay::from_numer_denom_ms(100, 1);
+        enc.encode_frame(::image::Frame::from_parts(
+            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([255, 0, 0, 255])),
+            0, 0, delay,
+        )).unwrap();
+        enc.encode_frame(::image::Frame::from_parts(
+            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([0, 0, 255, 255])),
+            0, 0, delay,
+        )).unwrap();
+    }
+    let anim = cache.load(gif);
+    assert_eq!(anim.wait(), Ok([4, 4]));
+    assert!(anim.is_animated());
+    assert_eq!(anim.mip_count(), 3);
+    assert_eq!(anim.with_mip(2, |w, h, b| (w, h, b.to_vec())), Some((1, 1, vec![255, 0, 0, 255])));
+    assert_eq!(anim.mip_to_rgba(2), Some((1, 1, vec![255, 0, 0, 255])));
+    let f0_bytes: usize = (0..anim.mip_count()).map(|l| anim.with_mip(l, |_, _, b| b.len()).unwrap()).sum();
+    assert_eq!(anim.decoded_bytes(), f0_bytes * 2);
+}
+
