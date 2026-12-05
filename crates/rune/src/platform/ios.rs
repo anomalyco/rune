@@ -80,6 +80,11 @@ pub(crate) mod touch;
 mod touch_tests;
 #[cfg(target_os = "ios")]
 mod view;
+#[cfg(all(test, not(target_os = "ios")))]
+mod view {
+    mod scale;
+    mod scale_tests;
+}
 
 #[cfg(target_os = "ios")]
 pub(crate) use host::run;
