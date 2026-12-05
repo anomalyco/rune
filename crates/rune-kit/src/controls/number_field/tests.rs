@@ -1,7 +1,10 @@
 use rune::render::{KIND_LAYER, KIND_LAYER_END};
 use rune::{Color, Cx, El, Env, Runtime, col};
 
-use super::spec::{Draft, Spec, format_number, parse_commit_number, parse_draft, round_to_decimals};
+use crate::headless::number_field::{
+    Draft, NumberFieldSpec as Spec, format_number, parse_commit_number, parse_draft,
+    round_to_decimals,
+};
 use super::{NumberField, NumberFieldState};
 use crate::{Kit, State};
 
