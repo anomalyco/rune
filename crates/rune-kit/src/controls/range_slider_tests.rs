@@ -815,3 +815,163 @@ fn edge_ranges_non_finite_values_reduced_motion_and_static_states_stay_safe() {
     let mut st = Runtime::new((), states_view, (300.0, 260.0), Env::new(true, 1.0));
     assert!(!st.frame(0.0), "static range sliders schedule no idle animation");
 }
+
+#[test]
+fn on_cancel_replaces_cancel_on_change_across_handles_orders_touch_rtl_and_disabled() {
+    #[derive(Clone, Copy)]
+    enum Wire { AfterChange, BeforeChange, CancelOnly }
+    struct CancelHarness {
+        committed: (f32, f32),
+        preview: Option<(f32, f32)>,
+        rtl: bool,
+        disabled: bool,
+        wire: Wire,
+        events: Vec<(RangeHandle, f32, bool)>,
+        cancels: u32,
+        cancel_tx_calls: u32,
+    }
+    impl CancelHarness {
+        fn new(wire: Wire) -> Self {
+            Self {
+                committed: (20.0, 80.0), preview: None, rtl: false, disabled: false,
+                wire, events: Vec::new(), cancels: 0, cancel_tx_calls: 0,
+            }
+        }
+        fn shown(&self) -> (f32, f32) { self.preview.unwrap_or(self.committed) }
+    }
+    fn cancel_view(s: &CancelHarness, _: &mut Cx<CancelHarness>) -> El {
+        let k = Kit::neutral(true);
+        let (low, high) = s.shown();
+        let slider = RangeSlider::new("clip", low, high)
+            .range(0.0..=100.0)
+            .min_gap(5.0)
+            .hide_label()
+            .disabled(s.disabled);
+        let change = |s: &mut CancelHarness, h: RangeHandle, v: f32, done: bool| {
+            s.events.push((h, v, done));
+            let mut next = s.shown();
+            match h { RangeHandle::Low => next.0 = v, RangeHandle::High => next.1 = v }
+            if done { s.committed = next; s.preview = None; } else { s.preview = Some(next); }
+        };
+        let cancel_tx = |s: &mut CancelHarness, tx: &mut Tx| {
+            s.preview = None;
+            s.cancels += 1;
+            s.cancel_tx_calls += 1;
+            let _ = tx;
+        };
+        let slider = match s.wire {
+            Wire::AfterChange => slider.on_change(change).on_cancel_tx(cancel_tx),
+            Wire::BeforeChange => slider.on_cancel_tx(cancel_tx).on_change(change),
+            Wire::CancelOnly => slider.on_cancel(|s: &mut CancelHarness| {
+                s.preview = None;
+                s.cancels += 1;
+            }),
+        };
+        let mut root = col().w(360.0).padding(20.0).child(slider.build(&k));
+        if s.rtl { root = root.dir(Direction::Rtl); }
+        root
+    }
+    let mount_cancel = |s: CancelHarness| {
+        let mut rt = Runtime::new(s, cancel_view, (400.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt
+    };
+
+    // Both builder orders: Escape on Low, cancel_pointer on High, touch cancel on Low, and normal release.
+    for wire in [Wire::AfterChange, Wire::BeforeChange] {
+        let mut rt = mount_cancel(CancelHarness::new(wire));
+        let r = rect_in(&rt, "clip");
+        let y = r[1] + r[3] * 0.5;
+
+        // Drag Low then Escape -> on_cancel_tx runs, no done=true on_change, committed stays (20, 80).
+        let lk = rect_in(&rt, "low-knob");
+        rt.pointer_down(lk[0] + lk[2] * 0.5, y);
+        rt.pointer_move(r[0] + r[2] * 0.6, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.preview.is_some());
+        let before = rt.state.events.len();
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.cancels, rt.state.cancel_tx_calls, rt.state.preview, rt.state.committed), (1, 1, None, (20.0, 80.0)));
+        assert_eq!(rt.state.events.len(), before, "on_cancel suppresses fallback on_change(Low, pre, true)");
+        rt.pointer_up(r[0] + r[2] * 0.6, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.committed, (20.0, 80.0), "release after Escape stays cancelled");
+
+        // Drag High then cancel_pointer -> on_cancel_tx runs, suppresses on_change(High, pre, true).
+        let hk = rect_in(&rt, "high-knob");
+        rt.pointer_down(hk[0] + hk[2] * 0.5, y);
+        rt.pointer_move(r[0] + r[2] * 0.4, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.preview.is_some());
+        let before = rt.state.events.len();
+        rt.cancel_pointer();
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.cancels, rt.state.preview, rt.state.committed), (2, None, (20.0, 80.0)));
+        assert_eq!(rt.state.events.len(), before, "cancel_pointer suppresses fallback on_change");
+
+        // Touch drag on Low then TouchPhase::Cancelled -> invokes on_cancel instead of on_change.
+        let lk2 = rect_in(&rt, "low-knob");
+        rt.touch(1, TouchPhase::Started, lk2[0] + lk2[2] * 0.5, y, 0.0);
+        rt.touch(1, TouchPhase::Moved, r[0], y, 0.02);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.preview.is_some());
+        let before = rt.state.events.len();
+        rt.touch(1, TouchPhase::Cancelled, r[0], y, 0.04);
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.cancels, rt.state.preview), (3, None));
+        assert_eq!(rt.state.events.len(), before, "touch cancel suppresses fallback on_change");
+
+        // Normal drag release still commits via on_change(..., true) and does not call on_cancel.
+        let hk2 = rect_in(&rt, "high-knob");
+        rt.pointer_down(hk2[0] + hk2[2] * 0.5, y);
+        rt.pointer_move(r[0] + r[2], y);
+        rt.pointer_up(r[0] + r[2], y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.cancels, rt.state.committed.1), (3, 100.0));
+        assert_eq!(rt.state.events.last(), Some(&(RangeHandle::High, 100.0, true)));
+    }
+
+    // RTL drag + Escape invokes on_cancel without emitting done=true on_change.
+    let mut rtl = mount_cancel(CancelHarness { rtl: true, ..CancelHarness::new(Wire::AfterChange) });
+    let (r, hk) = (rect_in(&rtl, "clip"), rect_in(&rtl, "high-knob"));
+    let y = r[1] + r[3] * 0.5;
+    rtl.pointer_down(hk[0] + hk[2] * 0.5, y);
+    rtl.pointer_move(r[0] + r[2] * 0.5, y);
+    rtl.frame(1.0 / 60.0);
+    let before = rtl.state.events.len();
+    rtl.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rtl.frame(1.0 / 60.0);
+    assert_eq!((rtl.state.cancels, rtl.state.preview, rtl.state.events.len()), (1, None, before));
+
+    // Standalone on_cancel (without on_change) fires on Escape (Low) and cancel_pointer (High).
+    let mut only = mount_cancel(CancelHarness::new(Wire::CancelOnly));
+    let (r, lk, hk) = (rect_in(&only, "clip"), rect_in(&only, "low-knob"), rect_in(&only, "high-knob"));
+    let y = r[1] + r[3] * 0.5;
+    only.pointer_down(lk[0] + lk[2] * 0.5, y);
+    only.frame(1.0 / 60.0);
+    only.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    only.frame(1.0 / 60.0);
+    only.pointer_up(lk[0] + lk[2] * 0.5, y);
+    only.frame(1.0 / 60.0);
+    only.pointer_down(hk[0] + hk[2] * 0.5, y);
+    only.frame(1.0 / 60.0);
+    only.cancel_pointer();
+    only.frame(1.0 / 60.0);
+    assert_eq!(only.state.cancels, 2);
+    assert!(only.state.events.is_empty());
+
+    // Disabled range slider never invokes on_cancel.
+    let mut dis = mount_cancel(CancelHarness { disabled: true, ..CancelHarness::new(Wire::AfterChange) });
+    let r = rect_in(&dis, "clip");
+    let y = r[1] + r[3] * 0.5;
+    dis.pointer_down(r[0] + 10.0, y);
+    dis.pointer_move(r[0] + 80.0, y);
+    dis.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    dis.cancel_pointer();
+    dis.frame(1.0 / 60.0);
+    assert_eq!(dis.state.cancels, 0);
+    assert!(dis.state.events.is_empty());
+}

@@ -3,8 +3,9 @@
 //! Draws a shared track, an accent fill spanning between the low and high knob centres, and two
 //! focusable `role("slider")` handles (`"{key}-low"` and `"{key}-high"`) inside a `role("group")`
 //! container. Supports midpoint-split pointer targeting, grab-offset knob drags, track-click jump,
-//! minimum handle gap enforcement, Escape/cancel restore, keyboard stepping (mirrored in RTL),
-//! AccessKit `Increment`/`Decrement`/`SetValue`, responsive `.fill()` layout, and disabled state.
+//! minimum handle gap enforcement, Escape/cancel restore (or [`RangeSlider::on_cancel`]),
+//! keyboard stepping (mirrored in RTL), AccessKit `Increment`/`Decrement`/`SetValue`,
+//! responsive `.fill()` layout, and disabled state.
 
 use std::cell::Cell;
 use std::ops::RangeInclusive;
@@ -12,8 +13,10 @@ use std::rc::Rc;
 
 use rune::{Direction, Drag, El, GridTrack, Live, Phase, Tx, col, el, row};
 
+use super::erased::{Erased, TxFn, Typed, downcast_state};
 use super::slider::{
-    DEFAULT_WIDTH, KNOB_GRAB_SLOP, knob_visual, normalize_range, slider_label, slider_metrics,
+    DEFAULT_WIDTH, KNOB_GRAB_SLOP, SliderBind, knob_visual, normalize_range, slider_label,
+    slider_metrics,
 };
 use crate::{ControlSize, Kit, State};
 
@@ -170,6 +173,10 @@ impl RangeBinding {
     }
 }
 
+type ChangeFn = Rc<dyn Fn(&mut Erased, RangeHandle, f32, bool, &mut Tx)>;
+
+const MIXED_STATE: &str = "RangeSlider: on_change and on_cancel must take the same state type";
+
 #[allow(clippy::too_many_arguments)]
 fn handle_drag(
     b: RangeBinding,
@@ -177,9 +184,11 @@ fn handle_drag(
     rail_rect: &Live<[f32; 4]>,
     live_low: &Cell<f32>,
     live_high: &Cell<f32>,
+    s: &mut Erased,
     d: &mut Drag,
     tx: &mut Tx,
-    mut emit: impl FnMut(f32, bool, &mut Tx),
+    on_change: Option<&ChangeFn>,
+    on_cancel: Option<&TxFn>,
 ) {
     let rtl = d.direction() == Direction::Rtl;
     let [rx, _, rw, rh] = rail_rect.get();
@@ -231,7 +240,9 @@ fn handle_drag(
             if (start_lx - knob_center).abs() > b.knob * 0.5 + KNOB_GRAB_SLOP {
                 let next = to_value(cur_lx);
                 live.set(next);
-                emit(next, false, tx);
+                if let Some(f) = on_change {
+                    f(s, handle, next, false, tx);
+                }
             }
         }
         Phase::Move => {
@@ -239,23 +250,29 @@ fn handle_drag(
             let next = to_value(cur_lx - grab);
             live.set(next);
             tx.instant();
-            emit(next, false, tx);
+            if let Some(f) = on_change {
+                f(s, handle, next, false, tx);
+            }
         }
         Phase::Up => {
             if d.cancelled() {
                 live.set(d.data);
-                emit(d.data, true, tx);
+                if let Some(cancel) = on_cancel {
+                    cancel(s, tx);
+                } else if let Some(f) = on_change {
+                    f(s, handle, d.data, true, tx);
+                }
             } else {
                 let grab = grab_offset(d.data);
                 let next = to_value(cur_lx - grab);
                 live.set(next);
-                emit(next, true, tx);
+                if let Some(f) = on_change {
+                    f(s, handle, next, true, tx);
+                }
             }
         }
     }
 }
-
-type BindFn = Box<dyn FnOnce(El, El, RangeBinding, Live<[f32; 4]>) -> (El, El)>;
 
 /// An accessible two-handle range slider control following the WAI-ARIA multi-thumb slider pattern.
 ///
@@ -308,7 +325,9 @@ pub struct RangeSlider {
     width: f32,
     fill: bool,
     state: State,
-    bind: Option<BindFn>,
+    on_change: Option<ChangeFn>,
+    on_cancel: Option<TxFn>,
+    bind: Option<Rc<dyn SliderBind>>,
 }
 
 impl RangeSlider {
@@ -334,6 +353,8 @@ impl RangeSlider {
             width: DEFAULT_WIDTH,
             fill: false,
             state: State::Rest,
+            on_change: None,
+            on_cancel: None,
             bind: None,
         }
     }
@@ -426,8 +447,8 @@ impl RangeSlider {
     );
 
     /// Called when either handle's value changes: `done` is `false` during live pointer drags
-    /// and `true` on pointer release, cancelled-drag restore, keyboard steps, and assistive
-    /// `SetValue`/`Increment`/`Decrement` actions.
+    /// and `true` on pointer release, cancelled-drag restore (when [`Self::on_cancel`] is unset),
+    /// keyboard steps, and assistive `SetValue`/`Increment`/`Decrement` actions.
     pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, RangeHandle, f32, bool) + 'static) -> Self {
         self.on_change_tx(move |s: &mut S, handle, value, done, _| f(s, handle, value, done))
     }
@@ -437,48 +458,28 @@ impl RangeSlider {
         mut self,
         f: impl Fn(&mut S, RangeHandle, f32, bool, &mut Tx) + 'static,
     ) -> Self {
-        let f = Rc::new(f);
-        self.bind = Some(Box::new(move |low_el: El, high_el: El, b: RangeBinding, rail_rect: Live<[f32; 4]>| {
-            let live_low = Rc::new(Cell::new(b.low));
-            let live_high = Rc::new(Cell::new(b.high));
-            let attach = |el: El, handle: RangeHandle| -> El {
-                let (f_drag, rect_drag, lo_drag, hi_drag) =
-                    (Rc::clone(&f), rail_rect.clone(), Rc::clone(&live_low), Rc::clone(&live_high));
-                let el = el.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                    handle_drag(b, handle, &rect_drag, &lo_drag, &hi_drag, d, tx, |v, done, tx| {
-                        f_drag(s, handle, v, done, tx);
-                    });
-                });
-                let (f_step, lo_step, hi_step) = (Rc::clone(&f), Rc::clone(&live_low), Rc::clone(&live_high));
-                let el = el.on_step(move |s: &mut S, delta: i32, tx: &mut Tx| {
-                    let next = b.step_by(handle, lo_step.get(), hi_step.get(), delta);
-                    match handle {
-                        RangeHandle::Low => lo_step.set(next),
-                        RangeHandle::High => hi_step.set(next),
-                    }
-                    f_step(s, handle, next, true, tx);
-                });
-                let (f_limit, lo_limit, hi_limit) = (Rc::clone(&f), Rc::clone(&live_low), Rc::clone(&live_high));
-                let el = el.on_step_limit(move |s: &mut S, to_max: bool, tx: &mut Tx| {
-                    let next = b.limit_for(handle, lo_limit.get(), hi_limit.get(), to_max);
-                    match handle {
-                        RangeHandle::Low => lo_limit.set(next),
-                        RangeHandle::High => hi_limit.set(next),
-                    }
-                    f_limit(s, handle, next, true, tx);
-                });
-                let (f_set, lo_set, hi_set) = (Rc::clone(&f), Rc::clone(&live_low), Rc::clone(&live_high));
-                el.on_set_value(move |s: &mut S, target: f64, tx: &mut Tx| {
-                    let next = b.value_from_a11y(handle, lo_set.get(), hi_set.get(), target);
-                    match handle {
-                        RangeHandle::Low => lo_set.set(next),
-                        RangeHandle::High => hi_set.set(next),
-                    }
-                    f_set(s, handle, next, true, tx);
-                })
-            };
-            (attach(low_el, RangeHandle::Low), attach(high_el, RangeHandle::High))
+        self.on_change = Some(Rc::new(move |s: &mut Erased, handle, v, done, tx: &mut Tx| {
+            f(downcast_state::<S>(s, MIXED_STATE), handle, v, done, tx);
         }));
+        self.bind = Some(Rc::new(Typed::<S>::new()));
+        self
+    }
+
+    /// Called when an active pointer drag on either handle is cancelled (Escape or lost pointer),
+    /// replacing the cancelled-drag `on_change(handle, pre, true)` call.
+    ///
+    /// When unset, cancelled drags keep calling `on_change(handle, pre, true)` to restore the
+    /// pre-drag value.
+    pub fn on_cancel<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_cancel_tx(move |s: &mut S, _| f(s))
+    }
+
+    /// [`Self::on_cancel`] with access to the commit transaction [`Tx`].
+    pub fn on_cancel_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_cancel = Some(Rc::new(move |s: &mut Erased, tx: &mut Tx| {
+            f(downcast_state::<S>(s, MIXED_STATE), tx);
+        }));
+        self.bind = Some(Rc::new(Typed::<S>::new()));
         self
     }
 
@@ -603,7 +604,81 @@ impl RangeSlider {
             low_el = low_el.focusable(true).disabled(false);
             high_el = high_el.focusable(true).disabled(false);
             if let (Some(bind), Some(rect)) = (self.bind, rail_rect.as_ref()) {
-                (low_el, high_el) = bind(low_el, high_el, b, rect.clone());
+                let live_low = Rc::new(Cell::new(b.low));
+                let live_high = Rc::new(Cell::new(b.high));
+                let (change, cancel) = (self.on_change, self.on_cancel);
+                let attach = |mut el: El, handle: RangeHandle| -> El {
+                    if change.is_some() || cancel.is_some() {
+                        let (change_drag, cancel_drag, rect_drag, lo_drag, hi_drag) = (
+                            change.clone(),
+                            cancel.clone(),
+                            rect.clone(),
+                            Rc::clone(&live_low),
+                            Rc::clone(&live_high),
+                        );
+                        el = bind.drag(
+                            el,
+                            Rc::new(move |s: &mut Erased, d: &mut Drag, tx: &mut Tx| {
+                                handle_drag(
+                                    b,
+                                    handle,
+                                    &rect_drag,
+                                    &lo_drag,
+                                    &hi_drag,
+                                    s,
+                                    d,
+                                    tx,
+                                    change_drag.as_ref(),
+                                    cancel_drag.as_ref(),
+                                );
+                            }),
+                        );
+                    }
+                    if let Some(change) = change.as_ref() {
+                        let (f_step, lo_step, hi_step) =
+                            (Rc::clone(change), Rc::clone(&live_low), Rc::clone(&live_high));
+                        el = bind.step(
+                            el,
+                            Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
+                                let next = b.step_by(handle, lo_step.get(), hi_step.get(), delta);
+                                match handle {
+                                    RangeHandle::Low => lo_step.set(next),
+                                    RangeHandle::High => hi_step.set(next),
+                                }
+                                f_step(s, handle, next, true, tx);
+                            }),
+                        );
+                        let (f_limit, lo_limit, hi_limit) =
+                            (Rc::clone(change), Rc::clone(&live_low), Rc::clone(&live_high));
+                        el = bind.step_limit(
+                            el,
+                            Rc::new(move |s: &mut Erased, to_max: bool, tx: &mut Tx| {
+                                let next = b.limit_for(handle, lo_limit.get(), hi_limit.get(), to_max);
+                                match handle {
+                                    RangeHandle::Low => lo_limit.set(next),
+                                    RangeHandle::High => hi_limit.set(next),
+                                }
+                                f_limit(s, handle, next, true, tx);
+                            }),
+                        );
+                        let (f_set, lo_set, hi_set) =
+                            (Rc::clone(change), Rc::clone(&live_low), Rc::clone(&live_high));
+                        el = bind.set_value(
+                            el,
+                            Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
+                                let next = b.value_from_a11y(handle, lo_set.get(), hi_set.get(), target);
+                                match handle {
+                                    RangeHandle::Low => lo_set.set(next),
+                                    RangeHandle::High => hi_set.set(next),
+                                }
+                                f_set(s, handle, next, true, tx);
+                            }),
+                        );
+                    }
+                    el
+                };
+                low_el = attach(low_el, RangeHandle::Low);
+                high_el = attach(high_el, RangeHandle::High);
             }
         }
 
