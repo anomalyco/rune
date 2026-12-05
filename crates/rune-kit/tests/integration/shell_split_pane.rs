@@ -801,3 +801,59 @@ fn overlay_drawer_supports_rtl_vertical_keyless_and_nested_drag_cursor() {
     rt.frame(0.0);
     assert_eq!(rt.state, 1);
 }
+
+#[test]
+fn nested_same_axis_split_drag_runs_single_view_pass_and_idle_pointer_moves_stay_quiet() {
+    struct Nested {
+        outer: f32,
+        inner: f32,
+        views: std::cell::Cell<usize>,
+    }
+    fn nested_view(s: &Nested, _: &mut Cx<Nested>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let inner = SplitPane::horizontal(s.inner, el().key("p2"), el().key("p3"))
+            .key("inner-h")
+            .min_sizes(40.0, 40.0)
+            .on_change(|s: &mut Nested, r| s.inner = r)
+            .build(&k);
+        SplitPane::horizontal(s.outer, el().key("p1"), inner)
+            .key("outer-h")
+            .min_sizes(80.0, 160.0)
+            .on_change(|s: &mut Nested, r| s.outer = r)
+            .build(&k)
+    }
+    let mut rt = Runtime::new(
+        Nested { outer: 0.4, inner: 0.5, views: std::cell::Cell::new(0) },
+        nested_view,
+        (601.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(0.0); // Drain initial Action::Layout.
+
+    // Idle pointer move over pane space must not wake a PointerMove observer when no drag is active.
+    rt.pointer_move(20.0, 20.0);
+    assert!(!rt.has_pending_input(), "idle SplitPane must not attach on_pointer_move_any");
+
+    // Dragging the outer horizontal divider resizes the nested horizontal split with one view() per step.
+    let (ox, oy) = rt.find("outer-h-handle").expect("outer handle");
+    rt.pointer_down(ox, oy);
+    rt.frame(0.0);
+    let before = rt.state.views.get();
+    rt.pointer_move(ox + 60.0, oy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get() - before, 1, "first nested drag step runs one view() pass");
+    assert!((rt.state.outer - 0.5).abs() < 1e-3, "outer={}", rt.state.outer);
+    rt.pointer_move(ox + 120.0, oy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get() - before, 2, "second nested drag step runs one view() pass");
+    assert!((rt.state.outer - 0.6).abs() < 1e-3, "outer={}", rt.state.outer);
+
+    // Releasing detaches the window pointer-move observer again.
+    rt.pointer_up(ox + 120.0, oy);
+    rt.frame(0.0);
+    rt.frame(0.0); // Drain trailing Action::Layout.
+    rt.pointer_move(25.0, 25.0);
+    assert!(!rt.has_pending_input(), "released SplitPane must detach on_pointer_move_any");
+}

@@ -93,6 +93,11 @@ pub(in crate::runtime) struct PaintKeep {
     moved_at: Vec<bool>,
     /// The window's shared paint state at the last paint, when it could be kept from.
     key: Option<u64>,
+    /// Focus state at the last recorded paint, used to dirty only affected nodes instead of
+    /// invalidating `key` across the whole window.
+    prev_focus: Option<String>,
+    prev_focus_flags: (bool, bool, bool),
+    prev_default_ring: Option<NodeId>,
     /// This paint copies what it can, and records what it paints (in tree order only).
     on: bool,
     recording: bool,
@@ -310,13 +315,18 @@ impl RuntimeCore {
         let lifted = !self.motion.flying.is_empty() || self.tree.has_raise || self.paint.has_lifted_anchors();
         let shareable = !lifted && self.motion.flights().is_empty() && self.paint.paint_rank.is_none()
             && !self.commit.defaults.force_focus_rings && !disabled();
+        let cur_focus = self.kbd.focus.path();
+        let cur_focus_flags = (
+            self.kbd.focus.keyboard(),
+            self.kbd.focus.shown(),
+            self.kbd.focus.entered_by_keys(),
+        );
+        let cur_default_ring = default_ring.map(|i| self.tree.nodes[i].id);
         let key = shareable.then(|| {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[self.env.scale]);
             bits(&mut h, &vp);
             (self.paint.srgb_blend, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.env.system_dark, self.text.emit_key(), self.tree.has_sticky, tree_order).hash(&mut h);
-            (self.kbd.focus.path(), self.kbd.focus.keyboard(), self.kbd.focus.shown(), self.kbd.focus.entered_by_keys()).hash(&mut h);
-            default_ring.map(|i| self.tree.nodes[i].id).hash(&mut h);
             let ring = self.default_focus_ring();
             bits(&mut h, &[ring.width, ring.offset, ring.color.r, ring.color.g, ring.color.b, ring.color.a]);
             h.finish()
@@ -336,6 +346,7 @@ impl RuntimeCore {
         k.verify_shift.resize(n, None);
         k.verify_span = (0, 0);
         if !k.recording {
+            scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
             return;
         }
         k.ranged.clear();
@@ -365,6 +376,7 @@ impl RuntimeCore {
         scan::fill_fits(self);
         let k = &mut self.paint.keep;
         if !k.on {
+            scan::sync_focus_stamp(k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
             return;
         }
         k.moved_at.clear();
@@ -374,6 +386,13 @@ impl RuntimeCore {
                 k.moved_at[i] = true;
             }
         }
+        scan::mark_focus_dirty(
+            &self.tree,
+            k,
+            self.kbd.focus.path(),
+            cur_focus_flags,
+            cur_default_ring,
+        );
         // One past each subtree, and whether each node is as it was.
         k.end.clear();
         k.end.resize(n, n as u32);

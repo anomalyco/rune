@@ -918,3 +918,37 @@ fn dropping_hover_group_and_press_capabilities_resets_tracks_and_unpins_active_t
     }
     assert!(rt.pointer.active_tracks_empty(), "active_tracks clears once exiting node prunes");
 }
+
+#[test]
+fn apply_hovered_skips_action_hover_without_handler_and_queues_when_present() {
+    #[derive(Default)]
+    struct S { hovers: usize, changes: Vec<bool> }
+    fn v(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 120.0)
+            .child(el().key("plain").size(80.0, 30.0).hover(Color::WHITE).on_press(|_: &mut S| {}))
+            .child(el().key("with-hover").size(80.0, 30.0).on_hover(|s: &mut S| s.hovers += 1))
+            .child(el().key("with-change").size(80.0, 30.0).on_hover_change(|s: &mut S, on, _| s.changes.push(on)))
+    }
+    let mut rt = Runtime::new(S::default(), v, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let (px, py) = rt.find("plain").unwrap();
+    rt.pointer_move(px, py);
+    assert!(rt.frame.queue.is_empty(), "plain target without on_hover must not queue Action::Hover");
+    assert!(rt.pointer.hovered.as_deref().is_some_and(|p| p.ends_with("plain")));
+    rt.frame(1.0 / 60.0);
+    let plain_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().id;
+    assert_eq!(rt.scene.store().target(plain_id, P_HOVER), Some(1.0), "P_HOVER still updates without Action::Hover");
+
+    let (hx, hy) = rt.find("with-hover").unwrap();
+    rt.pointer_move(hx, hy);
+    assert!(!rt.frame.queue.is_empty(), "target with on_hover must queue Action::Hover");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovers, 1);
+
+    let (cx, cy) = rt.find("with-change").unwrap();
+    rt.pointer_move(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.changes, vec![true]);
+    assert_eq!(rt.state.hovers, 1);
+}

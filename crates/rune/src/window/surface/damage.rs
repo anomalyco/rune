@@ -556,13 +556,11 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
     {
         return Area::All;
     }
-    // A scrolled list changes thousands of instances over most of the window: their union says
-    // so (the plan draws whole above `MOST`) without gathering them into rectangles.
-    if s.each.len() > 256
-        && let Some(all) = s.each.iter().copied().reduce(join)
-        && area_u64(all) as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32
-    {
-        return Area::Rects(vec![all]);
+    // Past 256 changed rects, bin linearly into a coarse spatial grid and merge nearest clusters
+    // into at most `RECTS` rectangles instead of sorting every rect or folding distant panes into
+    // one window-spanning box that falsely trips `MOST`.
+    if s.each.len() > 256 {
+        return Area::Rects(cluster_many(&s.each, size));
     }
     s.each.sort_unstable_by_key(|r| (r[1], r[0]));
     let mut rects = Vec::new();
@@ -754,6 +752,61 @@ fn intersect_rect(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
     let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
     (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
+fn push_near(rects: &mut Vec<[u32; 4]>, mut r: [u32; 4]) {
+    while let Some(i) = rects.iter().position(|q| near(*q, r)) {
+        r = join(rects.swap_remove(i), r);
+    }
+    rects.push(r);
+}
+
+/// Clusters more than 256 dirty rectangles into at most `RECTS` non-overlapping, non-`near` bounds
+/// using an 8x8 spatial grid and minimum-waste greedy merging, returning a single union early when
+/// the disjoint cluster area already exceeds `MOST` of `size`.
+fn cluster_many(each: &[[u32; 4]], size: (u32, u32)) -> Vec<[u32; 4]> {
+    const GRID: usize = 8;
+    if size.0 == 0 || size.1 == 0 {
+        return Vec::new();
+    }
+    let mut buckets: [Option<[u32; 4]>; GRID * GRID] = [None; GRID * GRID];
+    let (w2, h2) = (u64::from(size.0) * 2, u64::from(size.1) * 2);
+    for &r in each {
+        let bx = (((u64::from(r[0]) + u64::from(r[2])) * GRID as u64) / w2).min((GRID - 1) as u64) as usize;
+        let by = (((u64::from(r[1]) + u64::from(r[3])) * GRID as u64) / h2).min((GRID - 1) as u64) as usize;
+        let slot = &mut buckets[by * GRID + bx];
+        *slot = Some(slot.map_or(r, |b| join(b, r)));
+    }
+    let mut rects = Vec::with_capacity(RECTS.max(8));
+    for b in buckets.into_iter().flatten() {
+        push_near(&mut rects, b);
+    }
+    let max_area = MOST * (u64::from(size.0) * u64::from(size.1)) as f32;
+    while rects.len() > RECTS {
+        let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+        if total as f32 > max_area {
+            return rects.into_iter().reduce(join).into_iter().collect();
+        }
+        let mut best = (u64::MAX, 0usize, 1usize);
+        for a in 0..rects.len() {
+            let area_a = area_u64(rects[a]);
+            for b in a + 1..rects.len() {
+                let waste = area_u64(join(rects[a], rects[b]))
+                    .saturating_sub(area_a)
+                    .saturating_sub(area_u64(rects[b]));
+                if waste < best.0 {
+                    best = (waste, a, b);
+                    if waste == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        let rb = rects.swap_remove(best.2);
+        let ra = rects.swap_remove(best.1);
+        push_near(&mut rects, join(ra, rb));
+    }
+    rects
+}
+
 /// Adds `r` to `rects`: into one it touches, or as its own until there are `RECTS`, then into
 /// the one it grows least.
 fn add(rects: &mut Vec<[u32; 4]>, r: [u32; 4]) {

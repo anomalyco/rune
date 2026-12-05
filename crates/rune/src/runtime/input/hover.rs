@@ -220,7 +220,9 @@ impl RuntimeCore {
         if hovered.map(|i| self.tree.nodes[i].path.as_str()) == self.pointer.hovered.as_deref() { return; }
         self.pointer.hovered = hovered.map(|i| self.tree.nodes[i].path.clone());
         self.pointer.hover_dirty = true;
-        if let Some(path) = &self.pointer.hovered { self.frame.queue.push(Action::Hover(path.clone())); }
+        if let Some(i) = hovered && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover.is_some()) {
+            self.frame.queue.push(Action::Hover(self.tree.nodes[i].path.clone()));
+        }
         // A row never takes focus from a text field (a search field above its results).
         let row = hovered.and_then(|i| self.highlight_row(i)).filter(|_| self.focused_input().is_none());
         match row {

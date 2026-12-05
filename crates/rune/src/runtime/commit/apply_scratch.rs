@@ -30,6 +30,9 @@ pub(crate) struct ApplyScratch {
     /// `TextSystem::layout_id` of each old single-layout text released by `release_kept_layouts`,
     /// indexed by old node index, so `apply` can check whether a rebuilt text kept the same layout.
     pub(in crate::runtime) released_layouts: Vec<Option<(NodeId, crate::text::LayoutId)>>,
+    /// Whether the currently committed `tree.nodes` contains any revealed secure field or
+    /// redacted text, gating `apply`'s conceal-detection scan. Retained across `rest()`.
+    pub(in crate::runtime) has_revealed: bool,
     /// What `unseen_before_and_after` works in.
     pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
 }

@@ -88,6 +88,7 @@ impl RuntimeCore {
         let mut pinned_id = None;
         scratch.rows.clear();
         for (j, node) in nodes.iter().enumerate().skip(c + 1) {
+            if node.parent.is_none_or(|p| p < c) { break; }
             if node.parent != Some(c) { continue; }
             if is_virtual && !node.in_flow {
                 pinned_id = Some(node.id);

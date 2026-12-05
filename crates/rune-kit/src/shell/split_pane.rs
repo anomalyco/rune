@@ -104,11 +104,18 @@ pub(crate) struct SplitDrag {
     span: Cell<f32>,
     axis: Cell<SplitAxis>,
     last_emitted: Cell<f32>,
+    key: OnceCell<String>,
 }
 
 impl SplitDrag {
     fn new(axis: SplitAxis) -> SplitDrag {
-        SplitDrag { grip: Cell::new(Grip::Idle), span: Cell::new(0.0), axis: Cell::new(axis), last_emitted: Cell::new(0.5) }
+        SplitDrag {
+            grip: Cell::new(Grip::Idle),
+            span: Cell::new(0.0),
+            axis: Cell::new(axis),
+            last_emitted: Cell::new(0.5),
+            key: OnceCell::new(),
+        }
     }
     pub(crate) fn is_dragging(&self) -> bool { self.grip.get().is_held() }
     fn step<R>(&self, f: impl FnOnce(&mut Grip<DragStart>) -> R) -> R {
@@ -136,10 +143,39 @@ fn kept(rt_id: u64, path: &str, axis: SplitAxis) -> Rc<SplitDrag> {
             if map.len() >= KEPT_SPLITS { map.retain(|_, v| v.is_dragging()); }
         }
         let entry = map.entry(key).or_insert_with(|| Rc::new(SplitDrag::new(axis)));
-        entry.axis.set(axis);
+        if entry.axis.get() != axis {
+            entry.axis.set(axis);
+            entry.span.set(0.0);
+        }
         Rc::clone(entry)
     })
 }
+
+fn has_active_drag(rt_id: u64) -> bool {
+    SPLITS.with(|map| map.borrow().iter().any(|((id, _), drag)| *id == rt_id && drag.is_dragging()))
+}
+
+fn cached_span(rt_id: u64, key: &str, axis: SplitAxis) -> Option<f32> {
+    if rt_id == 0 {
+        return None;
+    }
+    SPLITS.with(|map| {
+        map.borrow().iter().find_map(|((id, _), drag)| {
+            if *id == rt_id
+                && drag.axis.get() == axis
+                && drag.key.get().is_some_and(|k| k == key)
+            {
+                let sp = drag.span.get();
+                (sp > 0.0 && sp.is_finite()).then_some(sp)
+            } else {
+                None
+            }
+        })
+    })
+}
+
+fn rect_width(r: [f32; 4]) -> f32 { r[2] }
+fn rect_height(r: [f32; 4]) -> f32 { r[3] }
 
 fn active_drag(rt_id: u64) -> Option<(String, SplitAxis)> {
     SPLITS.with(|map| {
@@ -503,13 +539,25 @@ impl SplitPane {
     pub fn build(self, k: &Kit) -> El {
         let axis = self.axis;
         let has_explicit_key = self.key.is_some();
-        let track_layout = has_explicit_key || self.overlay_below.is_some();
+        let track_layout = self.overlay_below.is_some();
+        let has_mins = self.min_first > 0.0 || self.min_second > 0.0;
         let container_key = self.key.unwrap_or_else(|| "split-pane".to_owned());
         let handle_key = self.handle_key.unwrap_or_else(|| {
             if has_explicit_key { format!("{container_key}-handle") } else { "split-handle".to_owned() }
         });
         let scrim_key = if has_explicit_key { format!("{container_key}-scrim") } else { "split-scrim".to_owned() };
-        let measured = track_layout.then(|| memo::layout_size(&container_key).map(|sz| axis.span(sz))).flatten();
+        let read_span = |key: &str| match axis {
+            SplitAxis::Horizontal => memo::layout_with(key, rect_width),
+            SplitAxis::Vertical => memo::layout_with(key, rect_height),
+        };
+        let measured = if track_layout {
+            read_span(&container_key)
+        } else if has_explicit_key && has_mins {
+            cached_span(rune::current_runtime_id(), &container_key, axis)
+                .or_else(|| read_span(&container_key))
+        } else {
+            None
+        };
         let overlay = measured.is_some_and(|sp| is_overlay_span(sp, self.overlay_below));
         let available = measured.map(|sp| (sp - self.divider_width).max(0.0)).unwrap_or(0.0);
         let eff_min_first = if overlay { 0.0 } else { self.min_first };
@@ -644,25 +692,35 @@ impl SplitPane {
         let (cell_bind, cell_layout) = (Rc::clone(&drag_cell), drag_cell);
         let (raw_ratio, min_first, min_second, divider_width) =
             (self.ratio, self.min_first, self.min_second, self.divider_width);
+        let key_for_bind = has_explicit_key.then(|| container_key.clone());
         el().key(container_key).w_full().h_full().min_w(0.0).min_h(0.0)
             .bind_path(move |path, patch| {
                 let rt_id = rune::current_runtime_id();
                 let drag = kept(rt_id, path, axis);
-                if let Some(sp) = measured { drag.span.set(sp); }
+                if let Some(k) = &key_for_bind {
+                    drag.key.get_or_init(|| k.clone());
+                }
+                if let Some(sp) = measured && (track_layout || drag.span.get() <= 0.0) {
+                    drag.span.set(sp);
+                }
                 cell_bind.get_or_init(|| drag);
-                patch.on_pointer_move_any(move |p, tx| {
-                    if !pointer_all(rt_id, [p.window_x, p.window_y]) { tx.live_only(); }
-                });
+                if has_active_drag(rt_id) {
+                    patch.on_pointer_move_any(move |p, tx| {
+                        if !pointer_all(rt_id, [p.window_x, p.window_y]) { tx.live_only(); }
+                    });
+                }
             })
             .on_layout_any(move |rect, tx| {
                 let Some(drag) = cell_layout.get() else { tx.live_only(); return; };
+                let prev_span = drag.span.get();
                 let new_span = axis.span([rect[2], rect[3]]);
-                if (drag.span.get() - new_span).abs() > 0.5 {
+                let moved = (prev_span - new_span).abs();
+                if moved > f32::EPSILON {
                     drag.span.set(new_span);
-                    if !track_layout {
-                        let next = clamp_ratio(raw_ratio, (new_span - divider_width).max(0.0), min_first, min_second);
-                        if (next - clamped).abs() > 1e-4 { return; }
-                    }
+                }
+                if moved > 0.5 && !track_layout {
+                    let next = clamp_ratio(raw_ratio, (new_span - divider_width).max(0.0), min_first, min_second);
+                    if (next - clamped).abs() > 1e-4 { return; }
                 }
                 tx.live_only();
             })
