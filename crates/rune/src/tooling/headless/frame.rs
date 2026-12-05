@@ -379,6 +379,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             false
         };
         if let Some((ov, ui)) = s.overlay.as_mut() {
+            let _mask = crate::frame::stage::mask_outer_scope();
             let rt = self.app.rt();
             let ort = ov.frame(self.real_t, info.dt, rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), s.dark));
             if !ort.instances.is_empty() {
@@ -452,7 +453,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
     fn settle(&mut self, _submitted: Instant, info: &StepInfo) {
         let s = &mut *self.state;
         self.frame_scope.end();
-        s.reports.set_cache_counts(self.app.rt().stats.cache_counts());
+        s.reports.set_cache_counts(self.app.rt().cache_counts());
         s.reports.drawn(self.encoded_stamp, None, self.frame_start, info.update_ms);
         let ms = self.frame_start.elapsed().as_secs_f64() * 1000.0;
         #[cfg(feature = "frame-profile")]

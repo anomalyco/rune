@@ -206,6 +206,9 @@ impl RuntimeCore {
         // Another window may have switched the font families since this one's last frame.
         self.follow_font_families();
         for v in self.commit.virtuals.values_mut() { v.frame_begins(); }
+        self.frame.cache_counts = crate::FrameCacheCounts::default();
+        let (memo_hits0, memo_misses0) = self.commit.memo_counts();
+        self.paint.reset_keep_frame_counts();
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
             if app.has_hot_setup() {
@@ -227,8 +230,6 @@ impl RuntimeCore {
         let mut ran_shared = false;
         let mut why = if tx.polled_change && self.commit.dirty { CommitWhy::POLL } else { 0 };
         let commits0 = self.commit.commits;
-        let (memo_hits0, memo_misses0) = self.commit.memo_counts();
-        self.paint.reset_keep_frame_counts();
         #[cfg(debug_assertions)]
         let view_commits0 = self.commit.view_commits();
         let shaped0 = self.text.shaped;
@@ -557,11 +558,13 @@ impl RuntimeCore {
         }
         self.stats.shaped = self.text.shaped - shaped0;
         let (memo_hits1, memo_misses1) = self.commit.memo_counts();
-        self.stats.memo_hits = memo_hits1.wrapping_sub(memo_hits0).min(u64::from(u32::MAX)) as u32;
-        self.stats.memo_misses = memo_misses1.wrapping_sub(memo_misses0).min(u64::from(u32::MAX)) as u32;
         let (paint_hits, paint_misses) = self.paint.keep_frame_counts();
-        self.stats.paint_hits = paint_hits;
-        self.stats.paint_misses = paint_misses;
+        self.frame.cache_counts = crate::FrameCacheCounts {
+            memo_hits: memo_hits1.saturating_sub(memo_hits0).min(u64::from(u32::MAX)) as u32,
+            memo_misses: memo_misses1.saturating_sub(memo_misses0).min(u64::from(u32::MAX)) as u32,
+            paint_hits,
+            paint_misses,
+        };
         let filling = self.virtual_filling();
         if live_animating { self.motion.add_anim_sources(AnimSource::LIVE); }
         if self.time_scale <= 0.0 { self.motion.set_anim_sources(0); }
@@ -583,6 +586,12 @@ impl RuntimeCore {
             self.host.haptics.push_at(end_of_frame.haptics, now);
         }
         self.animating
+    }
+
+    /// Per-frame memo and paint-keep cache hit/miss counts from the latest frame step.
+    #[inline]
+    pub(crate) fn cache_counts(&self) -> crate::FrameCacheCounts {
+        self.frame.cache_counts
     }
 
     /// Carries out a deferred `Tx::cancel_pointer` once its calling handler or poll has

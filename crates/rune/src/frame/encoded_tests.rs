@@ -247,7 +247,7 @@ fn unchanged_and_skipped_frames_retire_stale_input_and_drawn_carries_cache_count
     // Web unchanged (no report) also retires latched input.
     reports.note_input_dispatch(t0 + Duration::from_secs(40));
     reports.latch_input();
-    reports.record_unchanged_no_report();
+    reports.record_unchanged_no_report(Default::default());
     reports.latch_input();
     reports.drawn(Some(t0 + Duration::from_secs(60)), None, t0 + Duration::from_secs(60), 0.5);
 
@@ -268,4 +268,62 @@ fn unchanged_and_skipped_frames_retire_stale_input_and_drawn_carries_cache_count
     assert_eq!(log[3].cache_counts(), Some(counts));
     assert_eq!(log[4].outcome(), FrameOutcome::Drawn);
     assert_eq!(log[4].input_to_frame(), None);
+}
+#[test]
+fn memo_and_cached_produce_real_miss_and_hit_counts_on_runtime() {
+    let mut rt = crate::Runtime::new(
+        0u32,
+        |&ver, _| {
+            let m = crate::memo("card", ver, || crate::el().size(20.0, 20.0));
+            let c = crate::memo::cached((0x1234, u64::from(ver)), || crate::el().size(10.0, 10.0));
+            crate::el().child(m).child(c)
+        },
+        (100.0, 100.0),
+        crate::Env::new(true, 1.0),
+    );
+
+    // Cold first build: 1 memo miss + 1 cached miss = 2 misses, 0 hits.
+    rt.frame(0.0);
+    let cold = rt.core().cache_counts();
+    assert_eq!(cold.memo_hits, 0);
+    assert_eq!(cold.memo_misses, 2);
+    assert!(cold.paint_hits + cold.paint_misses > 0);
+
+    // Warm rebuild with same version (trigger commit via state mutation without changing `ver`?
+    // Set state to 0 via update which marks dirty -> re-runs view with same `ver == 0` -> 2 hits!).
+    rt.update(|_, _| {});
+    rt.frame(0.016);
+    let warm = rt.core().cache_counts();
+    assert_eq!(warm.memo_hits, 2);
+    assert_eq!(warm.memo_misses, 0);
+    assert!(warm.paint_hits > 0, "warm frame should reuse painted nodes: {warm:?}");
+
+    // Version change invalidates both: 2 misses, 0 hits.
+    rt.update(|v, _| *v = 1);
+    rt.frame(0.032);
+    let bumped = rt.core().cache_counts();
+    assert_eq!(bumped.memo_hits, 0);
+    assert_eq!(bumped.memo_misses, 2);
+}
+
+#[test]
+fn post_latch_input_after_idle_latch_is_not_attributed_to_already_stepped_frame() {
+    let (log, hook) = logging();
+    let mut reports = FrameReports::new(Some(hook), Some("main"));
+    let t0 = crate::time::now();
+
+    // Runtime steps with NO pending input (`Idle` -> `LatchedNone`).
+    reports.latch_input();
+    // An input arrives while GPU encode is still running (after latch!).
+    reports.note_input_dispatch(t0 + Duration::from_millis(2));
+    // Frame 0 finishes encoding: MUST NOT consume the post-latch input!
+    reports.drawn(Some(t0 + Duration::from_millis(5)), None, t0, 1.0);
+
+    // Frame 1 steps and encodes: MUST consume that post-latch input!
+    reports.latch_input();
+    reports.drawn(Some(t0 + Duration::from_millis(14)), None, t0 + Duration::from_millis(10), 1.0);
+
+    let log = log.borrow();
+    assert_eq!(log[0].input_to_frame(), None);
+    assert_eq!(log[1].input_to_frame(), Some(Duration::from_millis(12)));
 }

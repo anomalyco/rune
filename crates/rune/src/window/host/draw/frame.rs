@@ -246,6 +246,7 @@ impl FrameHost for WindowFrame<'_> {
         let step = if self.state.only_loops { loop_step(&mut self.host.clock, self.host.app.rt_mut(), at) } else { Err("") };
         let (animating, dt) = match step {
             Ok((patched, dt)) => {
+                self.state.ran_loop_step = true;
                 if !patched.is_empty() {
                     self.state.looped = Some(patched);
                 }
@@ -398,6 +399,7 @@ impl FrameHost for WindowFrame<'_> {
             self.host.clock.hold(frame_time);
             (self.host.app.frame(0.0), 0.0)
         } else if let Ok((patched, dt)) = stepped {
+            self.state.ran_loop_step = true;
             if !patched.is_empty() {
                 self.state.looped = Some(patched);
             }
@@ -472,6 +474,7 @@ impl FrameHost for WindowFrame<'_> {
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.host.prepare_wayland_material_blur() {
+            self.state.ran_loop_step = false;
             self.state.looped = None;
             let more = self.host.app.frame(0.0);
             info.runtime_animating |= more;
@@ -500,6 +503,7 @@ impl FrameHost for WindowFrame<'_> {
                 }
                 #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
                 self.host.app.rt_mut().paint.set_native_materials(true);
+                self.state.ran_loop_step = false;
                 self.state.looped = None;
                 let more = self.host.app.frame(0.0);
                 info.runtime_animating |= more;
@@ -628,6 +632,8 @@ impl FrameHost for WindowFrame<'_> {
             }
         }
         self.state.frame_scope.end();
+        let cache = if self.state.ran_loop_step { crate::FrameCacheCounts::default() } else { self.host.app.rt().cache_counts() };
+        self.host.frame_reports.set_cache_counts(cache);
         let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, now, info.update_ms, self.state.urgent_admitted);
         self.host.app.inspect_frame();
         let drawable = self.state.drawable;

@@ -253,6 +253,7 @@ impl Host {
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
         self.reset_frame_hold();
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+        let saved_attempt = frame_scope.saved_attempt();
         let mut frame = CpuWindowFrame {
             host: self,
             resizing,
@@ -263,7 +264,7 @@ impl Host {
             frame_scope,
         };
         host_step::run(&mut frame);
-        self.frame_reports.end_attempt();
+        self.frame_reports.end_attempt(saved_attempt);
     }
 }
 
@@ -492,7 +493,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         self.host.meter.presented();
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.frame_scope.end();
-        self.host.frame_reports.set_cache_counts(self.host.app.rt().stats.cache_counts());
+        self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());
         self.host.frame_reports.drawn_with_present(self.encoded, self.encoded, None, now, info.update_ms, false);
         self.host.app.inspect_frame();
         let Some(l) = self.host.win.as_mut() else { return };

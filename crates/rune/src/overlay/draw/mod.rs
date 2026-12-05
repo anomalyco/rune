@@ -286,6 +286,7 @@ impl OverlayCore {
 
 
     pub(in crate::overlay) fn draw_frame(&mut self, app: &mut dyn OverlayApp, event_loop: Option<&ActiveEventLoop>, prewarm: bool) -> bool {
+        let _mask = crate::frame::stage::mask_outer_scope();
         let mut frame = OverlayFrame {
             core: self,
             app,

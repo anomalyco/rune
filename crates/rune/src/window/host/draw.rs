@@ -203,13 +203,14 @@ impl Host {
         #[cfg(target_os = "macos")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+        let saved_attempt = frame_scope.saved_attempt();
         let mut frame = WindowFrame {
             host: self,
             resizing,
             state: FrameState { frame_scope, ..FrameState::default() },
         };
         host_step::run(&mut frame);
-        self.frame_reports.end_attempt();
+        self.frame_reports.end_attempt(saved_attempt);
     }
 }
 
@@ -231,6 +232,7 @@ struct FrameState {
     #[cfg(target_os = "macos")]
     frame_time: Option<Instant>,
     only_loops: bool,
+    ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
     post_acquire_done: bool,

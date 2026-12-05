@@ -49,17 +49,54 @@ pub struct RestReclaim {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-mod native {
+pub(crate) mod native {
     use std::sync::{Arc, Condvar, Mutex};
 
     use super::MemorySample;
 
+    /// Explicit worker lifecycle state machine (no boolean flag clusters).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum WorkerState {
+        #[default]
+        Stopped,
+        Idle,
+        Requested,
+        Reading { queued: bool },
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RequestEffect {
+        NoOp,
+        Wake,
+        Spawn,
+    }
+
+    fn step_request(worker: &mut WorkerState, subscribers: usize) -> RequestEffect {
+        if subscribers == 0 {
+            return RequestEffect::NoOp;
+        }
+        match worker {
+            WorkerState::Stopped => {
+                *worker = WorkerState::Requested;
+                RequestEffect::Spawn
+            }
+            WorkerState::Idle => {
+                *worker = WorkerState::Requested;
+                RequestEffect::Wake
+            }
+            WorkerState::Requested => RequestEffect::NoOp,
+            WorkerState::Reading { queued } => {
+                *queued = true;
+                RequestEffect::NoOp
+            }
+        }
+    }
+
     #[derive(Default)]
     struct State {
         subscribers: usize,
-        worker_running: bool,
-        requested: bool,
-        in_flight: bool,
+        generation: u64,
+        worker: WorkerState,
         latest: Option<MemorySample>,
     }
 
@@ -84,36 +121,34 @@ mod native {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.subscribers = st.subscribers.saturating_sub(1);
             if st.subscribers == 0 {
-                st.requested = false;
+                st.generation = st.generation.wrapping_add(1);
                 st.latest = None;
+                if st.worker == WorkerState::Requested {
+                    st.worker = WorkerState::Idle;
+                }
                 self.wake.notify_all();
             }
         }
 
         pub(super) fn request(self: &Arc<Self>) {
-            let spawn_needed = {
+            let effect = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.subscribers == 0 || st.in_flight || st.requested {
-                    return;
+                let subscribers = st.subscribers;
+                let effect = step_request(&mut st.worker, subscribers);
+                if effect == RequestEffect::Wake {
+                    self.wake.notify_one();
                 }
-                st.requested = true;
-                let need_spawn = !st.worker_running;
-                if need_spawn {
-                    st.worker_running = true;
-                }
-                self.wake.notify_one();
-                need_spawn
+                effect
             };
 
-            if spawn_needed {
+            if effect == RequestEffect::Spawn {
                 let inner = Arc::clone(self);
                 let spawned = std::thread::Builder::new()
                     .name("rune-perf-memory".into())
                     .spawn(move || worker_loop(inner));
                 if spawned.is_err() {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.worker_running = false;
-                    st.requested = false;
+                    st.worker = WorkerState::Stopped;
                 }
             }
         }
@@ -121,35 +156,62 @@ mod native {
         pub(super) fn latest(&self) -> Option<MemorySample> {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).latest
         }
+
+        #[cfg(test)]
+        pub(crate) fn generation(&self) -> u64 {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).generation
+        }
+
+        /// Commits a completed read only if `read_gen` still matches the active subscriber
+        /// generation, and transitions `worker` to `Requested` (if queued), `Idle`, or `Stopped`.
+        pub(crate) fn complete_read(&self, read_gen: u64, sample: MemorySample) -> bool {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.subscribers > 0 && st.generation == read_gen {
+                st.latest = Some(sample);
+            }
+            if st.subscribers == 0 {
+                st.worker = WorkerState::Stopped;
+                return false;
+            }
+            st.worker = match st.worker {
+                WorkerState::Reading { queued: true } => WorkerState::Requested,
+                _ => WorkerState::Idle,
+            };
+            true
+        }
+    }
+
+    /// Ensures a panic inside `MemorySample::read()` always marks the worker `Stopped` so
+    /// subsequent requests can spawn a fresh worker instead of wedging forever.
+    struct WorkerExitGuard<'a>(&'a Inner);
+
+    impl Drop for WorkerExitGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.worker = WorkerState::Stopped;
+        }
     }
 
     fn worker_loop(inner: Arc<Inner>) {
+        let _exit_guard = WorkerExitGuard(&inner);
         loop {
-            {
+            let read_gen = {
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                while st.subscribers > 0 && !st.requested {
+                while st.subscribers > 0 && st.worker != WorkerState::Requested {
                     st = inner.wake.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
                 if st.subscribers == 0 {
-                    st.worker_running = false;
+                    st.worker = WorkerState::Stopped;
                     return;
                 }
-                st.requested = false;
-                st.in_flight = true;
-            }
+                st.worker = WorkerState::Reading { queued: false };
+                st.generation
+            };
 
             let sample = MemorySample::read();
 
-            {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.in_flight = false;
-                if st.subscribers > 0 {
-                    st.latest = Some(sample);
-                }
-                if st.subscribers == 0 {
-                    st.worker_running = false;
-                    return;
-                }
+            if !inner.complete_read(read_gen, sample) {
+                return;
             }
         }
     }
@@ -192,13 +254,27 @@ impl std::fmt::Debug for ProcessSampler {
 }
 
 impl ProcessSampler {
+    /// Subscribes a visible window/view to process sampling. Dropping the returned
+    /// [`SamplingLease`] cancels this subscription; when the last lease drops, cached data is
+    /// cleared and the native worker exits without timers.
     pub fn subscribe(&self) -> SamplingLease {
         self.inner.subscribe();
         SamplingLease { inner: Arc::clone(&self.inner) }
     }
 
+    /// Returns the most recently acquired [`MemorySample`] (cheap copy, never blocks on OS I/O).
     pub fn latest(&self) -> Option<MemorySample> {
         self.inner.latest()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn complete_read_for_test(&self, read_gen: u64, sample: MemorySample) {
+        let _ = self.inner.complete_read(read_gen, sample);
     }
 }
 
@@ -215,6 +291,8 @@ impl std::fmt::Debug for SamplingLease {
 }
 
 impl SamplingLease {
+    /// Requests one off-thread memory sample. Coalesces while a sample is already in flight and
+    /// queues at most one follow-up read; never triggers a redraw on completion. No-op on `wasm32`.
     pub fn request(&self) {
         self.inner.request();
     }

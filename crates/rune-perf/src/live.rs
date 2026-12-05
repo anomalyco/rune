@@ -423,7 +423,7 @@ impl CacheCounts {
     /// Hit fraction in `0.0..=1.0`, or `None` when `hits + misses == 0`.
     #[inline]
     pub fn hit_rate(self) -> Option<f64> {
-        let total = self.total();
+        let total = u128::from(self.hits) + u128::from(self.misses);
         (total > 0).then(|| self.hits as f64 / total as f64)
     }
 

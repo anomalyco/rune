@@ -491,7 +491,7 @@ impl Running {
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,
                 VisibilityAction::Redraw => return true,
-                VisibilityAction::Hide => { self.last_presented = None; self.commit_hidden(window); return false; }
+                VisibilityAction::Hide => { self.frame_reports.clear_input(); self.last_presented = None; self.commit_hidden(window); return false; }
                 VisibilityAction::Show => { self.last_presented = None; return true; }
             },
             Some("leave") => {

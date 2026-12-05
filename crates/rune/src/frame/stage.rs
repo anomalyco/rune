@@ -11,12 +11,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::frame::encoded::FrameEncoded;
+use crate::frame::encoded::{FrameEncoded, SavedAttempt};
 use crate::time::Instant;
 
+/// `App::on_frame_stage` / `App::on_frame_stage_when`'s hook.
 pub(crate) type OnFrameStage = Box<dyn FnMut(&FrameStageEvent)>;
+
+/// `App::on_frame_observation_when`'s combined stage + encoded hook.
 pub(crate) type OnFrameObservation = Box<dyn FnMut(FrameObservation<'_>)>;
+
+/// `App::on_window_key`'s hook.
 pub(crate) type OnWindowKey = Box<dyn FnMut(&WindowKeyEvent)>;
+
+/// `App::on_window_focus`'s hook.
 pub(crate) type OnWindowFocus = Box<dyn FnMut(&WindowFocusEvent)>;
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -32,10 +39,12 @@ pub struct FrameGate {
 }
 
 impl FrameGate {
+    /// Creates a new gate with initial state `enabled`.
     pub fn new(enabled: bool) -> Self {
         Self { state: Arc::new(AtomicU64::new(u64::from(enabled))) }
     }
 
+    /// Sets whether gated callbacks should collect events starting at the next scope/frame entry.
     pub fn set_enabled(&self, enabled: bool) {
         let mut cur = self.state.load(Ordering::Relaxed);
         loop {
@@ -50,6 +59,7 @@ impl FrameGate {
         }
     }
 
+    /// Returns whether this gate is currently enabled.
     #[inline]
     pub fn enabled(&self) -> bool {
         (self.state.load(Ordering::Relaxed) & 1) != 0
@@ -79,40 +89,46 @@ pub enum FrameObservation<'a> {
 /// Whether a [`FrameStageEvent`] marks entering or leaving its stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StageBoundary {
+    /// Entering the stage.
     Begin,
+    /// Leaving the stage.
     End,
 }
 
-/// One CPU wall-time stage of a window frame, nested runtime pass, or text subsystem boundary.
+/// One CPU wall-time stage of a window frame, nested runtime pass, or text subsystem boundary,
+/// as [`App::on_frame_stage`](crate::App::on_frame_stage) reports it.
 ///
-/// Stages nest naturally in real time (e.g. `Text` inside `Layout` inside `Commit` inside
-/// `Runtime`, `SystemFontFallback` inside `Text`, `GlyphAtlas` inside `Paint` or `Encode`).
+/// Stages nest naturally in real time (for example `Text` inside `Layout` inside `Commit`
+/// inside `Runtime`, `SystemFontFallback` inside `Text`, and `GlyphAtlas` inside `Paint` or
+/// `Encode`), so callers building flat totals must not double-count nested stages.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameStage {
-    /// One redraw attempt on the UI thread; always closes before `on_frame_encoded`.
+    /// One redraw attempt on the UI thread, from entry until the frame finishes (drawn,
+    /// unchanged, missed, or skipped). Always closes before
+    /// [`App::on_frame_encoded`](crate::App::on_frame_encoded) runs for the same frame.
     Redraw,
     /// Display-link pacing query (`DisplayLink::next_frame` on macOS).
     DisplayLink,
     /// Swap-chain or drawable acquisition.
     Acquire,
-    /// Stepping the runtime (queued input, `poll`, commits, layout, and paint).
+    /// Stepping the runtime (queued input, `poll`, commits, layout, and paint) for the frame.
     Runtime,
-    /// Running the app's `view` function.
+    /// Nested runtime phase: running the app's `view` function.
     View,
-    /// Committing a rebuilt tree (inclusive of nested `View`/`Layout`/`Text`).
+    /// Nested runtime phase: committing a rebuilt tree (inclusive of nested `View`/`Layout`/`Text`).
     Commit,
-    /// Layout computation (inclusive of nested `Text` measurement).
+    /// Nested runtime phase: layout computation (inclusive of nested `Text` measurement).
     Layout,
-    /// Text shaping and line breaking.
+    /// Nested runtime phase: text shaping and line breaking.
     Text,
     /// Glyph rasterization on atlas cache misses, dirty atlas row uploads, and atlas mask fills.
     GlyphAtlas,
-    /// Painting the committed tree into draw instances.
+    /// Nested runtime phase: painting the committed tree into draw instances.
     Paint,
-    /// Applying committed layout, scroll, focus, and motion state.
+    /// Nested runtime phase: applying committed layout, scroll, focus, and motion state.
     Apply,
-    /// Uploading GPU frame resources before encoding.
+    /// Uploading GPU frame resources (images, native surfaces, instances) before encoding.
     Upload,
     /// Encoding GPU draw commands (or painting on CPU-first windows).
     Encode,
@@ -120,13 +136,16 @@ pub enum FrameStage {
     Submit,
     /// Presenting the rendered frame (`queue.present`, CPU blit, or resize-sync commit).
     Present,
-    /// Text setup and warming (`TextSystem` init, family switches, idle `Tx::prepare_text`).
+    /// Text setup and warming: `TextSystem` initialization, family switches, and idle
+    /// `Tx::prepare_text`.
     TextWarm,
-    /// On-demand system font fallback lookup.
+    /// On-demand system font fallback lookup (`load_fallbacks`, missing-slot fallback, or
+    /// `system_mono`).
     SystemFontFallback,
 }
 
-/// One stage boundary event delivered to `on_frame_stage` / `on_frame_stage_when`.
+/// One stage boundary event delivered to [`App::on_frame_stage`](crate::App::on_frame_stage)
+/// and [`WindowSpec::on_frame_stage`](crate::WindowSpec::on_frame_stage).
 #[derive(Clone, Debug)]
 pub struct FrameStageEvent {
     at: Instant,
@@ -137,14 +156,31 @@ pub struct FrameStageEvent {
 }
 
 impl FrameStageEvent {
+    /// CPU wall-clock timestamp when this boundary was reached.
     pub fn at(&self) -> Instant { self.at }
+
+    /// Which stage entered or exited.
     pub fn stage(&self) -> FrameStage { self.stage }
+
+    /// Whether this event marks entering ([`StageBoundary::Begin`]) or leaving
+    /// ([`StageBoundary::End`]) the stage.
     pub fn boundary(&self) -> StageBoundary { self.boundary }
+
+    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> { self.window.as_deref() }
+
+    /// Per-window frame sequence number matching [`FrameEncoded::seq`](crate::FrameEncoded::seq)
+    /// and [`FramePresented::seq`](crate::FramePresented::seq) for work inside a frame, or
+    /// `None` for out-of-frame work (startup text setup, idle `Tx::prepare_text` warming, or
+    /// event-turn fallback outside a redraw).
     pub fn seq(&self) -> Option<u64> { self.seq }
 }
 
-/// Metadata for a native key event received by a window before Rune routes it.
+/// Metadata for a native key event received by a window before Rune routes it, as
+/// [`App::on_window_key`](crate::App::on_window_key) reports it.
+///
+/// Intentionally omits key codes, characters, and typed text so latency telemetry never
+/// captures user input content.
 #[derive(Clone, Debug)]
 pub struct WindowKeyEvent {
     at: Instant,
@@ -156,15 +192,29 @@ pub struct WindowKeyEvent {
 }
 
 impl WindowKeyEvent {
+    /// CPU wall-clock timestamp when the window host received the native key event on the UI thread.
     pub fn at(&self) -> Instant { self.at }
+
+    /// Platform event timestamp when available (on macOS, the `NSEvent` timestamp; otherwise
+    /// the host receipt time), matching `Tx::input_time`. Subtracting `input_time` from
+    /// [`at`](Self::at) isolates OS/winit delivery delay before Rune received the key.
     pub fn input_time(&self) -> Option<Instant> { self.input_time }
+
+    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> { self.window.as_deref() }
+
+    /// `true` for a key press, `false` for a key release.
     pub fn pressed(&self) -> bool { self.pressed }
+
+    /// `true` when the platform marked this key event as an auto-repeat.
     pub fn repeat(&self) -> bool { self.repeat }
+
+    /// `true` when a focusable control in this window had keyboard focus before routing.
     pub fn has_focus(&self) -> bool { self.has_focus }
 }
 
-/// A native window focus change, as `App::on_window_focus` reports it.
+/// A native window focus change, as [`App::on_window_focus`](crate::App::on_window_focus)
+/// reports it.
 #[derive(Clone, Debug)]
 pub struct WindowFocusEvent {
     at: Instant,
@@ -173,8 +223,13 @@ pub struct WindowFocusEvent {
 }
 
 impl WindowFocusEvent {
+    /// CPU wall-clock timestamp when the window host received the native focus change.
     pub fn at(&self) -> Instant { self.at }
+
+    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> { self.window.as_deref() }
+
+    /// `true` when the window gained focus, `false` when it lost focus.
     pub fn focused(&self) -> bool { self.focused }
 }
 
@@ -228,6 +283,7 @@ pub(crate) struct ObservationSlot {
 }
 
 impl ObservationSlot {
+    #[cfg_attr(not(any(test, feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn new(reg: ObservationRegistration) -> Self {
         Self::with_instance(NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed), reg)
     }
@@ -242,7 +298,7 @@ impl ObservationSlot {
     }
 
     /// Delivers `FrameObservation::Encoded(frame)` outside any `RefCell` borrow, restoring the
-    /// callback even on panic. Also handles synchronous redraws nested inside a same-window
+    /// callback even on panic. Handles synchronous redraws nested inside a same-window
     /// `seq == None` scope where the closure is temporarily held in TLS `SINK`.
     pub(crate) fn deliver_encoded(&self, frame: &FrameEncoded) {
         let hook = self.hook.borrow_mut().take();
@@ -261,8 +317,6 @@ impl ObservationSlot {
             }
             return;
         }
-        // Fallback for synchronous redraws nested inside this window's own `seq == None` turn:
-        // the outer `ActiveSink` in TLS `SINK` currently holds our `obs_hook`.
         let outer = SINK.with_borrow_mut(|cur| {
             let matches = cur.as_ref().is_some_and(|s| {
                 s.instance_id == self.instance_id && s.seq.is_none() && s.obs_hook.is_some()
@@ -361,10 +415,10 @@ impl HostObservability {
         let want_stage = self.stages.as_ref().is_some_and(StageSlot::is_enabled);
         let obs_state = self.obs.as_ref().map(|slot| slot.gate.state());
         let want_obs = obs_state.is_some_and(|(enabled, _)| enabled);
-        reports.begin_attempt(obs_state);
+        let saved_attempt = reports.begin_attempt(obs_state);
         let scope = self.scope_stages_with(reports.next_seq(), want_stage, want_obs);
         let redraw = StageGuard::enter(FrameStage::Redraw);
-        FrameStageScope { redraw, scope: Some(scope) }
+        FrameStageScope { redraw, scope: Some(scope), saved_attempt }
     }
 
     /// Activates enabled stage/observation hooks on the current thread for `seq`.
@@ -389,7 +443,6 @@ impl HostObservability {
     fn scope_stages_slow(&self, seq: Option<u64>, want_stage: bool, want_obs: bool) -> StageScopeGuard {
         let prev = SINK.with_borrow_mut(Option::take);
         ACTIVE.set(false);
-
         match prev {
             Some(mut outer) if outer.instance_id == self.instance_id => {
                 if outer.seq.is_none() && seq.is_some() {
@@ -399,11 +452,7 @@ impl HostObservability {
                         borrow_or_lend(want_obs, &mut outer.obs_hook, self.obs.as_ref().map(|s| &s.hook));
                     self.install_if_any(stage_hook, obs_hook, seq);
                     return StageScopeGuard(Some(StageScopeInner {
-                        stage_slot,
-                        obs_slot,
-                        return_stage_to_prev,
-                        return_obs_to_prev,
-                        prev: Some(outer),
+                        stage_slot, obs_slot, return_stage_to_prev, return_obs_to_prev, prev: Some(outer),
                     }));
                 }
                 if outer.seq.is_some() && !outer.interrupted {
@@ -419,11 +468,7 @@ impl HostObservability {
                 let (obs_hook, obs_slot) = take_slot(want_obs, self.obs.as_ref().map(|s| &s.hook));
                 self.install_if_any(stage_hook, obs_hook, seq);
                 StageScopeGuard(Some(StageScopeInner {
-                    stage_slot,
-                    obs_slot,
-                    return_stage_to_prev: false,
-                    return_obs_to_prev: false,
-                    prev: Some(outer),
+                    stage_slot, obs_slot, return_stage_to_prev: false, return_obs_to_prev: false, prev: Some(outer),
                 }))
             }
             None => {
@@ -433,11 +478,7 @@ impl HostObservability {
                     return StageScopeGuard(None);
                 }
                 StageScopeGuard(Some(StageScopeInner {
-                    stage_slot,
-                    obs_slot,
-                    return_stage_to_prev: false,
-                    return_obs_to_prev: false,
-                    prev: None,
+                    stage_slot, obs_slot, return_stage_to_prev: false, return_obs_to_prev: false, prev: None,
                 }))
             }
         }
@@ -467,22 +508,9 @@ impl HostObservability {
     }
 
     #[inline]
-    pub(crate) fn report_key(
-        &mut self,
-        pressed: bool,
-        repeat: bool,
-        has_focus: bool,
-        input_time: Option<Instant>,
-    ) {
+    pub(crate) fn report_key(&mut self, pressed: bool, repeat: bool, has_focus: bool, input_time: Option<Instant>) {
         let Some((hook, window)) = &mut self.on_key else { return };
-        let event = WindowKeyEvent {
-            at: crate::time::now(),
-            input_time,
-            window: window.clone(),
-            pressed,
-            repeat,
-            has_focus,
-        };
+        let event = WindowKeyEvent { at: crate::time::now(), input_time, window: window.clone(), pressed, repeat, has_focus };
         hook(&event);
     }
 
@@ -494,10 +522,33 @@ impl HostObservability {
     }
 }
 
-fn take_slot<T>(want: bool, slot: Option<&Rc<RefCell<Option<T>>>>) -> (Option<T>, Option<Rc<RefCell<Option<T>>>>) {
-    if !want {
-        return (None, None);
+/// Temporarily masks any active outer thread-local stage sink (notifying `Interrupted` once if
+/// an outer redraw was open) so secondary runtimes such as overlays, keycaps, or embedded layers
+/// never leak stages into an outer window. Costs one TLS `bool` load when inactive.
+#[inline]
+pub(crate) fn mask_outer_scope() -> StageScopeGuard {
+    if !ACTIVE.get() {
+        return StageScopeGuard(None);
     }
+    mask_outer_scope_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn mask_outer_scope_slow() -> StageScopeGuard {
+    let Some(mut outer) = SINK.with_borrow_mut(Option::take) else {
+        ACTIVE.set(false);
+        return StageScopeGuard(None);
+    };
+    ACTIVE.set(false);
+    if outer.seq.is_some() && !outer.interrupted {
+        outer = notify_interrupted(outer);
+    }
+    StageScopeGuard(Some(StageScopeInner::suspend(outer)))
+}
+
+fn take_slot<T>(want: bool, slot: Option<&Rc<RefCell<Option<T>>>>) -> (Option<T>, Option<Rc<RefCell<Option<T>>>>) {
+    if !want { return (None, None); }
     let Some(slot) = slot else { return (None, None) };
     let hook = slot.borrow_mut().take();
     let ret = hook.is_some().then(|| slot.clone());
@@ -509,25 +560,17 @@ fn borrow_or_lend<T>(
     outer: &mut Option<T>,
     slot: Option<&Rc<RefCell<Option<T>>>>,
 ) -> (Option<T>, Option<Rc<RefCell<Option<T>>>>, bool) {
-    if !want {
-        return (None, None, false);
-    }
-    if let Some(h) = outer.take() {
-        return (Some(h), None, true);
-    }
+    if !want { return (None, None, false); }
+    if let Some(h) = outer.take() { return (Some(h), None, true); }
     let (h, ret) = take_slot(true, slot);
     (h, ret, false)
 }
 
 fn notify_interrupted(mut outer: ActiveSink) -> ActiveSink {
     outer.interrupted = true;
-    if outer.obs_hook.is_none() {
-        return outer;
-    }
+    if outer.obs_hook.is_none() { return outer; }
     let mut guard = RestoreSink(Some(outer));
-    if let Some(sink) = guard.0.as_mut()
-        && let Some(obs) = sink.obs_hook.as_mut()
-    {
+    if let Some(sink) = guard.0.as_mut() && let Some(obs) = sink.obs_hook.as_mut() {
         obs(FrameObservation::Interrupted);
     }
     guard.0.take().unwrap_or_else(|| unreachable!("RestoreSink always holds outer"))
@@ -543,13 +586,7 @@ struct StageScopeInner {
 
 impl StageScopeInner {
     fn suspend(outer: ActiveSink) -> Self {
-        Self {
-            stage_slot: None,
-            obs_slot: None,
-            return_stage_to_prev: false,
-            return_obs_to_prev: false,
-            prev: Some(outer),
-        }
+        Self { stage_slot: None, obs_slot: None, return_stage_to_prev: false, return_obs_to_prev: false, prev: Some(outer) }
     }
 }
 
@@ -580,12 +617,12 @@ impl Drop for StageScopeGuard {
 }
 
 /// Combined per-frame RAII guard owning `FrameStage::Redraw` and the host's [`StageScopeGuard`].
-///
 /// Field declaration order ensures `redraw` closes (`Redraw::End`) before `scope` drops.
 #[derive(Default)]
 pub(crate) struct FrameStageScope {
     redraw: StageGuard,
     scope: Option<StageScopeGuard>,
+    saved_attempt: SavedAttempt,
 }
 
 impl FrameStageScope {
@@ -594,6 +631,11 @@ impl FrameStageScope {
         self.redraw.end();
         self.scope.take();
     }
+
+    #[inline]
+    pub(crate) fn saved_attempt(&self) -> SavedAttempt {
+        self.saved_attempt
+    }
 }
 
 #[inline(always)]
@@ -601,17 +643,13 @@ pub(crate) fn active() -> bool { ACTIVE.get() }
 
 #[inline(always)]
 pub(crate) fn emit(stage: FrameStage, boundary: StageBoundary) {
-    if !ACTIVE.get() {
-        return;
-    }
+    if !ACTIVE.get() { return; }
     emit_slow(stage, boundary);
 }
 
 #[inline(always)]
 pub(crate) fn emit_phase(phase: crate::frame::profile::Phase, boundary: StageBoundary) {
-    if !ACTIVE.get() {
-        return;
-    }
+    if !ACTIVE.get() { return; }
     let stage = match phase {
         crate::frame::profile::Phase::View => FrameStage::View,
         crate::frame::profile::Phase::Commit => FrameStage::Commit,
@@ -626,25 +664,13 @@ pub(crate) fn emit_phase(phase: crate::frame::profile::Phase, boundary: StageBou
 #[cold]
 #[inline(never)]
 fn emit_slow(stage: FrameStage, boundary: StageBoundary) {
-    let Some(sink) = SINK.with_borrow_mut(Option::take) else {
-        return;
-    };
+    let Some(sink) = SINK.with_borrow_mut(Option::take) else { return };
     ACTIVE.set(false);
-    let event = FrameStageEvent {
-        at: crate::time::now(),
-        stage,
-        boundary,
-        window: sink.window.clone(),
-        seq: sink.seq,
-    };
+    let event = FrameStageEvent { at: crate::time::now(), stage, boundary, window: sink.window.clone(), seq: sink.seq };
     let mut restore = RestoreSink(Some(sink));
     if let Some(sink) = restore.0.as_mut() {
-        if let Some(hook) = sink.stage_hook.as_mut() {
-            hook(&event);
-        }
-        if let Some(obs) = sink.obs_hook.as_mut() {
-            obs(FrameObservation::Stage(&event));
-        }
+        if let Some(hook) = sink.stage_hook.as_mut() { hook(&event); }
+        if let Some(obs) = sink.obs_hook.as_mut() { obs(FrameObservation::Stage(&event)); }
     }
 }
 
@@ -655,27 +681,21 @@ pub(crate) struct StageGuard(Option<FrameStage>);
 impl StageGuard {
     #[inline(always)]
     pub(crate) fn enter(stage: FrameStage) -> Self {
-        if !ACTIVE.get() {
-            return Self(None);
-        }
+        if !ACTIVE.get() { return Self(None); }
         emit_slow(stage, StageBoundary::Begin);
         Self(Some(stage))
     }
 
     #[inline(always)]
     pub(crate) fn end(&mut self) {
-        if let Some(stage) = self.0.take() {
-            emit_slow(stage, StageBoundary::End);
-        }
+        if let Some(stage) = self.0.take() { emit_slow(stage, StageBoundary::End); }
     }
 }
 
 impl Drop for StageGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if let Some(stage) = self.0.take() {
-            emit_slow(stage, StageBoundary::End);
-        }
+        if let Some(stage) = self.0.take() { emit_slow(stage, StageBoundary::End); }
     }
 }
 

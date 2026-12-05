@@ -560,6 +560,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         reads.states.extend(states);
         dedup_states(&mut reads.states);
         note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred);
+        s.cache.misses = s.cache.misses.wrapping_add(1);
         #[cfg(test)]
         {
             s.cache.builds += 1;
@@ -733,6 +734,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         let mut reads = s.reads.pop().unwrap_or_default();
         dedup_states(&mut reads.states);
         note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred);
+        s.cache.misses = s.cache.misses.wrapping_add(1);
         #[cfg(test)]
         {
             s.cache.builds += 1;

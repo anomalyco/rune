@@ -392,6 +392,7 @@ fn steady_state_observations_allocate_zero_bytes_and_preserve_recorder_watermark
     assert_eq!(rune_perf::take_allocated_bytes(), Some(512));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn process_history_and_demand_driven_sampler_clears_latest_on_last_lease_drop() {
     let sampler = ProcessSampler::default();
@@ -435,4 +436,40 @@ fn process_history_and_demand_driven_sampler_clears_latest_on_last_lease_drop() 
     hist.record_rest_reclaim(r2_at, 100 << 20, 110 << 20);
     assert_eq!(hist.last_rest_reclaim(), Some(RestReclaim { at: r2_at, delta_bytes: -(10i128 << 20) }));
     assert_eq!(hist.last_rest_rss_drop_bytes(), Some(-(10i128 << 20)));
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn process_sampler_generation_rejects_stale_inflight_completion() {
+    let sampler = ProcessSampler::default();
+    let lease1 = sampler.subscribe();
+    let stale_gen = sampler.generation();
+    drop(lease1);
+
+    let _lease2 = sampler.subscribe();
+    let fresh_gen = sampler.generation();
+    assert_ne!(stale_gen, fresh_gen);
+
+    let mut usage = Usage::default();
+    usage.resident = Some(123_456);
+    let stale_sample = MemorySample { at: rune::time::now(), usage, heap_live_bytes: Some(1) };
+    // Stale read from before unsubscribe must be ignored.
+    sampler.complete_read_for_test(stale_gen, stale_sample);
+    assert_eq!(sampler.latest(), None);
+
+    // Matching generation is accepted.
+    sampler.complete_read_for_test(fresh_gen, stale_sample);
+    assert_eq!(sampler.latest(), Some(stale_sample));
+}
+
+#[test]
+fn record_cache_is_noop_while_hidden() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let now = rune::time::now();
+    // Hidden by default: record_cache must be ignored.
+    mon.record_cache(0, CacheCounts::new(50, 5));
+    assert_eq!(mon.snapshot(now).app_cache(0), CacheCounts::default());
+
+    mon.set_visible(true);
+    mon.record_cache(0, CacheCounts::new(50, 5));
+    assert_eq!(mon.snapshot(now).app_cache(0), CacheCounts::new(50, 5));
 }

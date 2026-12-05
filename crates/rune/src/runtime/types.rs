@@ -588,22 +588,6 @@ pub struct FrameStats {
     pub layout_nodes: usize,
     pub glyphs: usize,
     pub shaped: u32,
-    pub memo_hits: u32,
-    pub memo_misses: u32,
-    pub paint_hits: u32,
-    pub paint_misses: u32,
-}
-
-impl FrameStats {
-    /// Per-frame memo and paint-keep cache hit/miss counts.
-    pub fn cache_counts(&self) -> crate::FrameCacheCounts {
-        crate::FrameCacheCounts {
-            memo_hits: self.memo_hits,
-            memo_misses: self.memo_misses,
-            paint_hits: self.paint_hits,
-            paint_misses: self.paint_misses,
-        }
-    }
 }
 #[cfg(test)]
 #[path = "width_hold_tests.rs"]

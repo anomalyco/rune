@@ -268,6 +268,8 @@ fn cache_counts_computes_exact_hit_rates_and_returns_none_when_empty() {
     assert_eq!(sum, CacheCounts::new(100, 1));
     assert_eq!(sum.saturating_sub(c), CacheCounts::new(1, 0));
     assert_eq!(CacheCounts::new(u64::MAX, 1).total(), u64::MAX);
+    let half = CacheCounts::new(u64::MAX, u64::MAX).hit_rate().unwrap();
+    assert!((half - 0.5).abs() < 1e-12, "half={half}");
 }
 
 #[test]

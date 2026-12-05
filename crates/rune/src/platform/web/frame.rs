@@ -283,8 +283,9 @@ impl FrameHost for WebFrameHost<'_> {
     fn on_unchanged(&mut self, info: &StepInfo) {
         let mut info = *info;
         self.sync_after_step(&mut info);
+        let saved = self.frame_scope.saved_attempt();
         self.frame_scope.end();
-        self.r.frame_reports.end_attempt();
+        self.r.frame_reports.record_unchanged_no_report(saved);
         self.r.sync_band(self.window);
         self.r.sync_web_images();
         if self.r.app.rt_mut().shell_request.take().is_some() {
@@ -355,6 +356,7 @@ impl FrameHost for WebFrameHost<'_> {
     }
 
     fn on_missed(&mut self, missed: Missed, stepped: bool) {
+        self.r.frame_reports.clear_input();
         self.r.last_presented = None;
         match web_math::web_miss_action(missed) {
             web_math::WebMissAction::Fatal => {
@@ -636,12 +638,16 @@ impl FrameHost for WebFrameHost<'_> {
         let now = self.now.unwrap_or(submitted);
         // Close `Redraw` and the thread-local stage scope before encoded delivery and before
         // post-report work (`sync_band`, `sync_web_images`, `inspect_frame`, `on_ready`).
+        let saved = self.frame_scope.saved_attempt();
         self.frame_scope.end();
         if self.drawn {
             let at = self.r.frame_reports.stamp().map(|_| submitted);
+            let cache = if self.tick { crate::FrameCacheCounts::default() } else { self.r.app.rt().cache_counts() };
+            self.r.frame_reports.set_cache_counts(cache);
             self.r.frame_reports.drawn(at, None, now, info.update_ms);
         } else {
-            self.r.frame_reports.end_attempt();
+            self.r.frame_reports.clear_input();
+            self.r.frame_reports.end_attempt(saved);
         }
         // In the same commit as the frame: the canvas moves to where this frame drew it.
         self.r.sync_band(self.window);
@@ -726,9 +732,10 @@ pub(super) fn redraw_island(
         r.last_presented = None;
     }
     let mut host = WebFrameHost::new(r, window, proxy);
+    let saved = host.frame_scope.saved_attempt();
     let _ = host_step::run(&mut host);
     host.frame_scope.end();
-    host.r.frame_reports.end_attempt();
+    host.r.frame_reports.end_attempt(saved);
     (host.fatal_error, host.should_end)
 }
 
@@ -748,20 +755,11 @@ impl Browser {
                 r.last_presented = None;
             }
             let mut host = WebFrameHost::new(r, window, &self.proxy);
+            let saved = host.frame_scope.saved_attempt();
             let _ = host_step::run(&mut host);
             host.frame_scope.end();
-            host.r.frame_reports.end_attempt();
-            (
-                host.fatal_error,
-                host.should_end,
-                host.try_gpu_came,
-                host.handover_completed,
-                host.first_presented_at,
-                host.non_ambient_drawn_at,
-                host.cpu_needs_gpu_at,
-                host.r.embedded,
-                host.r.document,
-            )
+            host.r.frame_reports.end_attempt(saved);
+            (host.fatal_error, host.should_end, host.try_gpu_came, host.handover_completed, host.first_presented_at, host.non_ambient_drawn_at, host.cpu_needs_gpu_at, host.r.embedded, host.r.document)
         };
         if let Some(msg) = fatal_error {
             if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {

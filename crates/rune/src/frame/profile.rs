@@ -352,7 +352,8 @@ fn enter_text_phase() -> crate::text::profile::Token {
             return TEXT_TOKEN_STAGE_ONLY;
         }
     }
-    TEXT_SCOPES.with_borrow_mut(|scopes| scopes.push(Scope::new(Phase::Text)));
+    let scope = Scope::new(Phase::Text);
+    TEXT_SCOPES.with_borrow_mut(|scopes| scopes.push(scope));
     TEXT_TOKEN_PROFILE
 }
 
@@ -364,9 +365,8 @@ fn exit_text_phase(token: crate::text::profile::Token) {
         );
         return;
     }
-    TEXT_SCOPES.with_borrow_mut(|scopes| {
-        scopes.pop();
-    });
+    let scope = TEXT_SCOPES.with_borrow_mut(|scopes| scopes.pop());
+    drop(scope);
 }
 
 fn enter_text_stage(stage: crate::text::profile::TextStage) -> crate::text::profile::Token {

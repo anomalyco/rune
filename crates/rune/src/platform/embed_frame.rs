@@ -223,6 +223,7 @@ pub(crate) fn run_embed_frame_at<E: EmbedSurface>(
     surface: &mut E,
     target: Option<Instant>,
 ) -> FrameSummary {
+    let _mask = crate::frame::stage::mask_outer_scope();
     let mut host = EmbedFrameHost {
         surface,
         target,

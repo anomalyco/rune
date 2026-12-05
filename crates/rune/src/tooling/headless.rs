@@ -343,7 +343,7 @@ fn run_headless_pool(
         let gate = gate_out.as_ref().map(|_| w.app.new_gate(fps));
         (reports, trace, gate, w.limits, w.app.has_compositor())
     } else {
-        let mut reports = crate::frame::encoded::FrameReports::with_presented_seq(None, false, None);
+        let mut reports = crate::frame::encoded::FrameReports::default();
         reports.set_refresh(Some(fps));
         (reports, None, None, ((0.0, 0.0), None), false)
     };
@@ -577,6 +577,7 @@ fn run_headless_pool(
                 (procwatch::alloc::thread_allocations(), win.app.rt().stats.commits, crate::frame::profile::thread_cpu_mark())
             };
             let frame_scope = win.observability.enter_frame(&mut state.reports);
+            let saved_attempt = frame_scope.saved_attempt();
             let first_frame = k == 0 || win.opened_on_frame == Some(k);
             let mut deliver = |shot, px| sink.deliver(shot, px);
             let mut host = HeadlessFrame {
@@ -606,7 +607,7 @@ fn run_headless_pool(
                 fp_events: next_ev - events0,
             };
             crate::frame::host_step::run(&mut host);
-            state.reports.end_attempt();
+            state.reports.end_attempt(saved_attempt);
             win.limits = state.limits;
             win.frame_anim = state.frame_anim;
             win.idle = state.idle;

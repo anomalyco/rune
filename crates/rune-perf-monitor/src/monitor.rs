@@ -76,7 +76,7 @@ enum Visibility {
 enum CaptureState {
     Live,
     ArmedTrigger,
-    Frozen { frozen_at: Option<Instant> },
+    Frozen { frozen_at: Instant },
 }
 
 impl CaptureState {
@@ -385,7 +385,7 @@ impl WindowMonitor {
             }
             Control::Freeze => {
                 if !matches!(self.capture, CaptureState::Frozen { .. }) {
-                    self.capture = CaptureState::Frozen { frozen_at: Some(at) };
+                    self.capture = CaptureState::Frozen { frozen_at: at };
                 }
             }
             Control::Resume => {
@@ -405,7 +405,7 @@ impl WindowMonitor {
                 self.app_caches = [CacheCounts::default(); APP_CACHE_SLOTS];
                 self.activity.reset();
                 if let CaptureState::Frozen { frozen_at } = &mut self.capture {
-                    *frozen_at = Some(at);
+                    *frozen_at = at;
                 }
             }
         }
@@ -431,7 +431,9 @@ impl WindowMonitor {
     /// Accumulates app-defined cache hit/miss counts into fixed slot `0..APP_CACHE_SLOTS`
     /// (ignored when frozen or out of range). Never allocates.
     pub fn record_cache(&mut self, slot: usize, counts: CacheCounts) {
-        if matches!(self.capture, CaptureState::Frozen { .. }) {
+        if self.visibility == Visibility::Hidden
+            || matches!(self.capture, CaptureState::Frozen { .. })
+        {
             return;
         }
         if let Some(dest) = self.app_caches.get_mut(slot) {
@@ -442,7 +444,7 @@ impl WindowMonitor {
     /// Produces a borrowed, allocation-free snapshot evaluated at `at`.
     pub fn snapshot(&self, at: Instant) -> WindowSnapshot<'_> {
         let eval_at = match self.capture {
-            CaptureState::Frozen { frozen_at: Some(t) } => t,
+            CaptureState::Frozen { frozen_at } => frozen_at,
             _ => at,
         };
         WindowSnapshot { monitor: self, eval_at }
@@ -543,7 +545,7 @@ impl WindowMonitor {
         }
 
         if self.capture == CaptureState::ArmedTrigger && breached {
-            self.capture = CaptureState::Frozen { frozen_at: Some(at) };
+            self.capture = CaptureState::Frozen { frozen_at: at };
             self.sync_gate();
         }
     }

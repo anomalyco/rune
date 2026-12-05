@@ -21,9 +21,9 @@ pub(crate) type OnFrameDrawn<S> = Box<dyn FnMut(&crate::Runtime<S>)>;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameCacheCounts {
-    /// `memo(...)` / `region(...)` subtree cache hits during this frame's commits.
+    /// `memo(...)`, `region(...)`, and `cached(...)` subtree cache hits during this frame's commits.
     pub memo_hits: u32,
-    /// `memo(...)` / `region(...)` subtree cache misses (rebuilds) during this frame's commits.
+    /// `memo(...)`, `region(...)`, and `cached(...)` subtree cache misses (rebuilds) during this frame's commits.
     pub memo_misses: u32,
     /// Retained tree nodes reused via paint-keep during this frame's paint.
     pub paint_hits: u32,
@@ -53,35 +53,78 @@ pub struct FrameEncoded {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameOutcome {
-    /// Encoded and submitted to the GPU, then presented.
+    /// Encoded and submitted to the GPU, then presented: a visible window's frame, its first
+    /// frame during creation included, or a hidden launcher's.
     Drawn,
-    /// A timer frame whose build drew what is already on screen: took no drawable and encoded nothing.
+    /// A frame only a timer asked for, whose build draws what is already on screen: it took
+    /// no drawable and encoded nothing.
     Unchanged,
-    /// Due but not drawn: covered, minimised, occluded, or no drawable came in time.
+    /// Due but not drawn: the window is covered, minimised or occluded, or no drawable came in
+    /// time. The runtime may still have stepped.
     Skipped,
 }
 
 impl FrameEncoded {
+    /// For `Drawn`, when encoding finished: right after the frame's commands were submitted,
+    /// before it was presented. Otherwise, when the window decided to draw nothing.
     pub fn at(&self) -> Instant { self.at }
+
     pub fn outcome(&self) -> FrameOutcome { self.outcome }
+
+    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> { self.window.as_deref() }
+
+    /// This window's reports so far, from 0: one per call, whatever the outcome.
     pub fn seq(&self) -> u64 { self.seq }
+
+    /// The display refresh the window's display link aimed this frame at, when one paced it:
+    /// macOS windows that are visible and not being resized. `None` elsewhere, for `Skipped`
+    /// frames, and for a frame drawn at once after the window rested (the first after a key
+    /// press, say), which aims at the next refresh without waiting for a tick.
     pub fn presents_at(&self) -> Option<Instant> { self.presents_at }
+
+    /// For `Drawn`, when the frame started, after its drawable came: `at` minus the update and
+    /// the encode. A display-paced window starts each frame on a refresh, so the gaps between
+    /// starts are the gaps between frames on screen. `None` otherwise.
     pub fn started(&self) -> Option<Instant> { self.started }
+
+    /// The refresh rate of the display the window was on, in Hz: the display link's on macOS
+    /// (120 on a ProMotion panel), else what the monitor reports. `None` when neither knows.
     pub fn refresh_hz(&self) -> Option<f64> { self.refresh_hz }
+
+    /// For `Drawn`, the milliseconds from the frame's start (after its drawable came) until the
+    /// runtime had built it: events, `poll`, the view, layout and paint. The same value a
+    /// compositor gets as `Frame::update_ms`. `None` otherwise.
     pub fn update_ms(&self) -> Option<f64> { self.update_ms }
+
+    /// For `Drawn`, the milliseconds from the end of the update until the frame's commands were
+    /// submitted (`at`): uploads, the renderer's prepare and draw, or a compositor's `render`.
+    /// CPU wall time; not GPU time, and not the wait to present. `None` otherwise.
     pub fn encode_ms(&self) -> Option<f64> { self.encode_ms }
 
-    /// Elapsed time from the latest eligible input dispatched to this window before the frame's
-    /// runtime step until encoding finished (`at()`). Each input pairs once; `None` when no input
-    /// preceded this frame or the host does not track input latency.
+    /// For `Drawn` on hosts that track per-window input dispatch, elapsed time from the latest
+    /// eligible input dispatched to this window before the frame's runtime step until encoding
+    /// finished (`at()`). Measures dispatch-to-encoding, not scanout or causality. Each input
+    /// pairs once; `None` when no input preceded this frame or the host does not track it.
     pub fn input_to_frame(&self) -> Option<Duration> { self.input_to_frame }
 
     /// Per-frame memo and paint-keep cache hit/miss counts for `Drawn` frames when supplied by
     /// the host; `None` for `Unchanged`, `Skipped`, or synthetic reports without runtime stats.
     pub fn cache_counts(&self) -> Option<FrameCacheCounts> { self.cache_counts }
 
+    /// For `Drawn` on a live window, when the CPU present call returned (right after
+    /// `wgpu::Queue::present` or CPU surface present completed, before post-present bookkeeping).
+    /// `>= at()`, and distinct from actual display scanout time (see
+    /// [`FramePresented::presented_at`](crate::FramePresented::presented_at)). `None` for
+    /// `Unchanged`, `Skipped`, and offscreen/headless frames without a window present.
     pub fn present_returned(&self) -> Option<Instant> { self.present_returned }
+
+    /// Whether this `Drawn` frame passed macOS display-link pacing via a one-shot urgent
+    /// admission ([`AppHandle::wake_urgent`](crate::AppHandle::wake_urgent),
+    /// [`AppHandle::update_urgent`](crate::AppHandle::update_urgent), or
+    /// [`Tx::request_urgent_frame`](crate::Tx::request_urgent_frame)), bypassing `Wait` once
+    /// by advancing the link's target to now. `false` for normal paced or rested frames,
+    /// `Unchanged`/`Skipped` frames, and platforms without display-link pacing.
     pub fn urgent_admitted(&self) -> bool { self.urgent_admitted }
 }
 
@@ -93,10 +136,12 @@ enum AttemptDemand {
     Latched(bool),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InputMark {
-    serial: u64,
-    at: Instant,
+/// Saved outer attempt state returned by [`FrameReports::begin_attempt`] and restored by
+/// [`FrameReports::end_attempt`] so nested same-window redraws never clobber an outer frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SavedAttempt {
+    obs_attempt: AttemptDemand,
+    pending_cache: Option<FrameCacheCounts>,
 }
 
 /// Explicit per-window dispatch-to-encode input latency state machine.
@@ -105,31 +150,36 @@ enum InputState {
     #[default]
     Idle,
     /// Eligible input arrived for this host and has not yet been latched by a runtime step.
-    Pending(InputMark),
+    Pending(Instant),
+    /// The runtime step latched with no pending input; `next` preserves any post-latch arrival
+    /// for a subsequent frame instead of attributing it to the already-stepped frame.
+    LatchedNone { next: Option<Instant> },
     /// The runtime step latched `latched`; `next` preserves any later arrival for a future frame.
-    Latched { latched: InputMark, next: Option<InputMark> },
+    Latched { latched: Instant, next: Option<Instant> },
 }
 
 #[derive(Default)]
 struct InputLatency {
     state: InputState,
-    next_serial: u64,
 }
 
 impl InputLatency {
     fn on_input(&mut self, at: Instant) {
-        self.next_serial = self.next_serial.wrapping_add(1);
-        let mark = InputMark { serial: self.next_serial, at };
         self.state = match self.state {
-            InputState::Idle | InputState::Pending(_) => InputState::Pending(mark),
-            InputState::Latched { latched, .. } => InputState::Latched { latched, next: Some(mark) },
+            InputState::Idle | InputState::Pending(_) => InputState::Pending(at),
+            InputState::LatchedNone { .. } => InputState::LatchedNone { next: Some(at) },
+            InputState::Latched { latched, .. } => InputState::Latched { latched, next: Some(at) },
         };
     }
 
     fn on_runtime_latch(&mut self) {
         self.state = match self.state {
-            InputState::Idle => InputState::Idle,
-            InputState::Pending(mark) => InputState::Latched { latched: mark, next: None },
+            InputState::Idle => InputState::LatchedNone { next: None },
+            InputState::Pending(at) => InputState::Latched { latched: at, next: None },
+            InputState::LatchedNone { next: Some(later) } => {
+                InputState::Latched { latched: later, next: None }
+            }
+            InputState::LatchedNone { next: None } => InputState::LatchedNone { next: None },
             InputState::Latched { latched, next } => {
                 InputState::Latched { latched: next.unwrap_or(latched), next: None }
             }
@@ -137,34 +187,31 @@ impl InputLatency {
     }
 
     fn on_drawn(&mut self, encode_at: Instant) -> Option<Duration> {
-        let (mark, next_state) = match self.state {
+        let (latched, next_state) = match self.state {
             InputState::Idle => return None,
-            InputState::Pending(mark) => (mark, InputState::Idle),
+            InputState::Pending(at) => (Some(at), InputState::Idle),
+            InputState::LatchedNone { next } => (None, next.map_or(InputState::Idle, InputState::Pending)),
             InputState::Latched { latched, next } => (
-                latched,
-                match next {
-                    Some(later) => InputState::Pending(later),
-                    None => InputState::Idle,
-                },
+                Some(latched),
+                next.map_or(InputState::Idle, InputState::Pending),
             ),
         };
         self.state = next_state;
-        Some(encode_at.saturating_duration_since(mark.at))
+        latched.map(|at| encode_at.saturating_duration_since(at))
     }
 
     /// Retires the input already stepped by an `Unchanged` frame while keeping any post-latch arrival.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn on_unchanged(&mut self) {
         self.state = match self.state {
             InputState::Idle | InputState::Pending(_) => InputState::Idle,
-            InputState::Latched { next: Some(later), .. } => InputState::Pending(later),
-            InputState::Latched { next: None, .. } => InputState::Idle,
+            InputState::LatchedNone { next } | InputState::Latched { next, .. } => {
+                next.map_or(InputState::Idle, InputState::Pending)
+            }
         };
     }
 
-    /// Drops stale pending/latched input when a frame is skipped so old input never leaks into
-    /// a much later frame.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// Drops stale pending/latched input when a frame is skipped.
+    #[cfg(not(target_arch = "wasm32"))]
     fn on_skipped(&mut self) {
         self.state = InputState::Idle;
     }
@@ -206,12 +253,12 @@ impl Reporter {
 }
 
 impl FrameReports {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new(hook: Option<OnFrameEncoded>, window: Option<&str>) -> Self {
         Self::with_observability(hook, false, None, window)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn with_presented_seq(hook: Option<OnFrameEncoded>, track_seq: bool, window: Option<&str>) -> Self {
         Self::with_observability(hook, track_seq, None, window)
     }
@@ -237,11 +284,14 @@ impl FrameReports {
         }))
     }
 
-    pub(crate) fn begin_attempt(&mut self, obs_state: Option<(bool, u64)>) {
-        let Some(r) = self.0.as_mut() else { return };
+    pub(crate) fn begin_attempt(&mut self, obs_state: Option<(bool, u64)>) -> SavedAttempt {
+        let Some(r) = self.0.as_mut() else { return SavedAttempt::default() };
+        let saved = SavedAttempt {
+            obs_attempt: r.obs_attempt,
+            pending_cache: r.pending_cache.take(),
+        };
         let enabled = obs_state.is_some_and(|(on, _)| on);
         r.obs_attempt = AttemptDemand::Latched(enabled);
-        r.pending_cache = None;
         if let Some((on, epoch)) = obs_state {
             let epoch_changed = r.last_obs_epoch != Some(epoch);
             r.last_obs_epoch = Some(epoch);
@@ -249,23 +299,23 @@ impl FrameReports {
                 r.input.clear();
             }
         }
+        saved
     }
 
-    pub(crate) fn end_attempt(&mut self) {
+    pub(crate) fn end_attempt(&mut self, saved: SavedAttempt) {
         if let Some(r) = self.0.as_mut() {
-            r.obs_attempt = AttemptDemand::Unlatched;
-            r.pending_cache = None;
+            r.obs_attempt = saved.obs_attempt;
+            r.pending_cache = saved.pending_cache;
         }
     }
 
     /// Retires latched input on web `Unchanged` frames without emitting a legacy `Unchanged` report.
     #[cfg(any(target_arch = "wasm32", test))]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn record_unchanged_no_report(&mut self) {
+    pub(crate) fn record_unchanged_no_report(&mut self, saved: SavedAttempt) {
         if let Some(r) = self.0.as_mut() {
             r.input.on_unchanged();
-            r.obs_attempt = AttemptDemand::Unlatched;
-            r.pending_cache = None;
+            r.obs_attempt = saved.obs_attempt;
+            r.pending_cache = saved.pending_cache;
         }
     }
 
@@ -306,7 +356,7 @@ impl FrameReports {
         r.input.on_input(at);
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg(target_arch = "wasm32")]
     #[inline]
     pub(crate) fn note_input_now(&mut self) {
         if !self.wants_input_clock() {

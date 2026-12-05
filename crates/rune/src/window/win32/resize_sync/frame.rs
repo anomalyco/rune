@@ -99,8 +99,16 @@ pub(super) fn run_drag_frame<S: DragSeam>(
     phase: DragFramePhase,
     pre_present: impl FnOnce(),
 ) -> Result<DragFrameOutcome, String> {
-    let result = run_drag_frame_inner(sync, gpu, renderer, consumers, seam, size, phase, pre_present);
-    consumers.frame_reports.end_attempt();
+    if gpu.is_lost() {
+        return Err("GPU device lost during drag".into());
+    }
+    let frame_scope = consumers
+        .observability
+        .map(|o| o.enter_frame(consumers.frame_reports))
+        .unwrap_or_default();
+    let saved_attempt = frame_scope.saved_attempt();
+    let result = run_drag_frame_inner(sync, gpu, renderer, consumers, seam, size, phase, pre_present, frame_scope);
+    consumers.frame_reports.end_attempt(saved_attempt);
     result
 }
 
@@ -114,14 +122,8 @@ fn run_drag_frame_inner<S: DragSeam>(
     size: (u32, u32),
     phase: DragFramePhase,
     pre_present: impl FnOnce(),
+    mut frame_scope: crate::frame::stage::FrameStageScope,
 ) -> Result<DragFrameOutcome, String> {
-    if gpu.is_lost() {
-        return Err("GPU device lost during drag".into());
-    }
-    let mut frame_scope = consumers
-        .observability
-        .map(|o| o.enter_frame(consumers.frame_reports))
-        .unwrap_or_default();
     let mut profile = FrameProfile::default();
     profile.mark_entry();
     profile.set_loop_why("drag resize sync");
@@ -262,6 +264,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     crate::haptics::flush_live(consumers.app.rt_mut(), true);
     consumers.meter.presented();
     frame_scope.end();
+    consumers.frame_reports.set_cache_counts(consumers.app.rt().cache_counts());
     let _ = consumers.frame_reports.drawn_with_present(encoded, present_returned, None, now, update_ms, false);
     consumers.app.inspect_frame();
 

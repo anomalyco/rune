@@ -32,7 +32,6 @@ pub enum Activity {
 struct RateBucket {
     drawn: u32,
     unchanged: u32,
-    skipped: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +70,9 @@ impl ActivityTracker {
         self.buckets = [RateBucket::default(); BUCKETS];
         self.head_bucket_start = Some(at);
         self.started_at.get_or_insert(at);
+        if let Some(surf) = &mut self.surface {
+            surf.drawn_delta = 0;
+        }
     }
 
     pub(crate) fn on_outcome(&mut self, at: Instant, outcome: FrameOutcome) {
@@ -83,7 +85,6 @@ impl ActivityTracker {
         match outcome {
             FrameOutcome::Drawn => bucket.drawn = bucket.drawn.saturating_add(1),
             FrameOutcome::Unchanged => bucket.unchanged = bucket.unchanged.saturating_add(1),
-            FrameOutcome::Skipped => bucket.skipped = bucket.skipped.saturating_add(1),
             _ => {}
         }
     }

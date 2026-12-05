@@ -311,6 +311,7 @@ mod live {
         pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
             self.reset_frame_hold();
             let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+            let saved_attempt = frame_scope.saved_attempt();
             let mut frame = MacCpuWindowFrame {
                 host: self,
                 resizing,
@@ -321,7 +322,7 @@ mod live {
                 frame_scope,
             };
             host_step::run(&mut frame);
-            self.frame_reports.end_attempt();
+            self.frame_reports.end_attempt(saved_attempt);
         }
     }
 
@@ -604,7 +605,7 @@ mod live {
             }
             crate::haptics::flush_live(self.host.app.rt_mut(), false);
             self.frame_scope.end();
-            self.host.frame_reports.set_cache_counts(self.host.app.rt().stats.cache_counts());
+            self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());
             self.host.frame_reports.drawn_with_present(
                 self.encoded,
                 self.encoded,

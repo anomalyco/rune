@@ -431,7 +431,7 @@ fn frame_gate_samples_once_per_attempt_and_never_splits_begin_end_pairs() {
         let stamp = reports.stamp();
         scope.end();
         reports.drawn(stamp, None, started, 0.5);
-        reports.end_attempt();
+        reports.end_attempt(scope.saved_attempt());
     }
     assert!(!gate.enabled());
 
@@ -446,7 +446,7 @@ fn frame_gate_samples_once_per_attempt_and_never_splits_begin_end_pairs() {
         }
         scope.end();
         reports.drawn(None, None, crate::time::now(), 0.5);
-        reports.end_attempt();
+        reports.end_attempt(scope.saved_attempt());
     }
     assert_eq!(reports.next_seq(), Some(2), "seq must advance continuously across disabled frames");
 
@@ -457,7 +457,7 @@ fn frame_gate_samples_once_per_attempt_and_never_splits_begin_end_pairs() {
         let stamp = reports.stamp();
         scope.end();
         reports.drawn(stamp, None, started, 0.2);
-        reports.end_attempt();
+        reports.end_attempt(scope.saved_attempt());
     }
 
     assert_eq!(
@@ -670,7 +670,7 @@ fn synchronous_redraw_nested_inside_none_scope_delivers_both_stages_and_encoded(
             let stamp = reports.stamp();
             scope.end();
             reports.drawn(stamp, None, started, 0.4);
-            reports.end_attempt();
+            reports.end_attempt(scope.saved_attempt());
         }
         // Outer `seq == None` scope must remain intact after the synchronous redraw finishes.
         {

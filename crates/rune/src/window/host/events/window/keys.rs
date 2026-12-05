@@ -171,7 +171,7 @@ impl Host {
             changes
         };
         if !changes.is_empty() {
-            self.note_input(crate::time::now());
+            self.note_input_now();
         }
         let mut redraw = false;
         for pressed in changes {
