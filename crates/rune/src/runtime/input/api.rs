@@ -485,6 +485,12 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().drag_file_handles_with(at, mods, allowed);
     }
     #[inline(always)]
+    pub fn drag_text(&mut self, at: Option<(f32, f32)>) { self.core_mut().drag_text(at); }
+    #[inline(always)]
+    pub fn drag_text_with(&mut self, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations) {
+        self.core_mut().drag_text_with(at, mods, allowed);
+    }
+    #[inline(always)]
     pub fn drop_files(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>) { self.core_mut().drop_files(paths, at); }
     #[inline(always)]
     pub fn drop_files_with(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
@@ -497,6 +503,14 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn drop_file_handles_with(&mut self, handles: Vec<crate::FileHandle>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
         self.core_mut().drop_file_handles_with(handles, at, mods, allowed, operation);
+    }
+    #[inline(always)]
+    pub fn drop_text(&mut self, text: impl Into<String>, at: Option<(f32, f32)>) {
+        self.core_mut().drop_text(text, at);
+    }
+    #[inline(always)]
+    pub fn drop_text_with(&mut self, text: impl Into<String>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
+        self.core_mut().drop_text_with(text, at, mods, allowed, operation);
     }
     #[inline(always)]
     pub fn dragging_files(&self) -> bool { self.core().dragging_files() }

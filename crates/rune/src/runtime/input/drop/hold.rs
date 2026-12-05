@@ -35,7 +35,12 @@ pub(super) fn step_hold(hold: &mut FileHold, event: HoldEvent) -> Effects<HoldEf
     match event {
         HoldEvent::Frame { queue, stale } => {
             let aims = |a: &Action| matches!(a, Action::Files(
-                FileEvent::Hover(..) | FileEvent::Move | FileEvent::Drop { .. } | FileEvent::DropHandles { .. }
+                FileEvent::Hover(..)
+                | FileEvent::Move
+                | FileEvent::Drop { .. }
+                | FileEvent::DropHandles { .. }
+                | FileEvent::DropText { .. }
+                | FileEvent::DropFilesAndText { .. }
             ));
             // Intermediate timer sub-steps in `frame_split` stash queued input; stay `Released`
             // until the held file steps return to the queue.

@@ -58,6 +58,8 @@ mod web;
 pub(crate) mod web_file;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::tiff_to_png;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::decode_utf16_nul;
 pub use content::{ClipboardContent, ClipboardImage, CopyError, CopyImageError, MAX_IMAGE_BYTES};
 #[cfg_attr(any(target_arch = "wasm32", target_os = "windows"), allow(unused_imports))]
 pub(crate) use content::{ReadForms, valid_image_size};
