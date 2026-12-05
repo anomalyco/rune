@@ -193,11 +193,29 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
 /// `starts`) that `sel` touches; when `sel` stays inside a single list block and covers one or
 /// more whole list items (top-level or nested), slices those items verbatim from `src`; returns
 /// `None` for partial intra-item selections so copying falls back to drawn text.
-pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[String], sel: &rune::TextSelection) -> Option<String> {
+fn strip_chunk_prefix(path: &str) -> &str {
+    let Some((g, rest)) = path.split_once('/') else { return path };
+    if parse_prefixed_index(g, 'g').is_none() {
+        return path;
+    }
+    let Some((c, tail)) = rest.split_once('/') else { return path };
+    if parse_prefixed_index(c, 'c').is_none() {
+        return path;
+    }
+    tail
+}
+
+pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[String], chunked: bool, sel: &rune::TextSelection) -> Option<String> {
     // The longest key that is the path or its first segments: an app's key may hold a `/`.
-    let block_of = |path: &str| names.iter().enumerate()
-        .filter(|(_, k)| path == k.as_str() || path.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('/')))
-        .max_by_key(|(_, k)| k.len()).map(|(b, _)| b);
+    let block_of = |path: &str| {
+        if chunked {
+            let rel = strip_chunk_prefix(path);
+            return parse_prefixed_index(first_segment(rel), 'b').filter(|&b| b < starts.len());
+        }
+        names.iter().enumerate()
+            .filter(|(_, k)| path == k.as_str() || path.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('/')))
+            .max_by_key(|(_, k)| k.len()).map(|(b, _)| b)
+    };
     let mut touched: Option<(usize, usize)> = None;
     for t in sel.texts().iter().filter(|t| t.is_selected()) {
         let Some(b) = block_of(t.path()) else { continue };
@@ -205,7 +223,17 @@ pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[Str
     }
     let (first, last) = touched?;
     if first == last && !sel.texts().iter().filter(|t| block_of(t.path()) == Some(first)).all(|t| t.is_whole() || t.is_empty()) {
-        let prefix = names.get(first)?;
+        let owned_prefix;
+        let prefix = if chunked {
+            owned_prefix = format!(
+                "g{}/c{}/b{first}",
+                first / super::GROUP_BLOCKS,
+                (first % super::GROUP_BLOCKS) / super::LEAF_SIZE,
+            );
+            owned_prefix.as_str()
+        } else {
+            names.get(first)?.as_str()
+        };
         // Fast path: only parse block source when selected texts sit under a list item (`i<n>`).
         let in_list = sel.texts().iter().filter(|t| t.is_selected()).any(|t| {
             under_prefix(t.path(), prefix)

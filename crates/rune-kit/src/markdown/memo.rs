@@ -51,8 +51,10 @@ pub(super) struct PreTable {
 pub(super) struct PreItem {
     pub(super) digest: (u64, u64),
     pub(super) flags: u8,
+    pub(super) dir: Option<rune::Direction>,
     pub(super) links: Box<[Rc<str>]>,
     pub(super) src_n: u32,
+    pub(super) diff_n: u32,
     pub(super) task_n: u32,
     pub(super) inner: Box<[Rc<PreBlock>]>,
 }
@@ -60,8 +62,10 @@ pub(super) struct PreItem {
 pub(super) struct PreBlock {
     pub(super) digest: (u64, u64),
     pub(super) flags: u8,
+    pub(super) dir: Option<rune::Direction>,
     pub(super) links: Box<[Rc<str>]>,
     pub(super) src_n: u32,
+    pub(super) diff_n: u32,
     pub(super) task_n: u32,
     pub(super) items: Box<[PreItem]>,
     pub(super) inner: Box<[Rc<PreBlock>]>,
@@ -82,6 +86,10 @@ impl PreBlock {
     pub(super) fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         const RC_HEADER: usize = 2 * size_of::<usize>();
+        if self.items.is_empty() && self.inner.is_empty() && self.table.is_none() {
+            return self.links.len() * size_of::<Rc<str>>()
+                + self.links.iter().map(|u| RC_HEADER + u.len()).sum::<usize>();
+        }
         let mut total = 0usize;
         let mut stack: Vec<(&Self, bool)> = vec![(self, false)];
         while let Some((pb, count_rc)) = stack.pop() {
@@ -108,6 +116,19 @@ pub(super) fn source_count(root: &Block) -> usize {
     while let Some(b) = stack.pop() {
         match b {
             Block::Code(_) | Block::Mermaid(_) => n += 1,
+            Block::List { items, .. } => stack.extend(items.iter().flatten()),
+            Block::Quote(inner) => stack.extend(inner.iter()),
+            _ => {}
+        }
+    }
+    n
+}
+
+pub(super) fn diff_count(root: &Block) -> usize {
+    let (mut n, mut stack) = (0usize, vec![root]);
+    while let Some(b) = stack.pop() {
+        match b {
+            Block::Diff(_) => n += 1,
             Block::List { items, .. } => stack.extend(items.iter().flatten()),
             Block::Quote(inner) => stack.extend(inner.iter()),
             _ => {}
@@ -164,8 +185,10 @@ pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Box<[PreRow]>) -
     Rc::new(PreBlock {
         digest: h.finish128(),
         flags,
+        dir: bidi::table_dir(t),
         links: links.into_boxed_slice(),
         src_n: 0,
+        diff_n: 0,
         task_n: 0,
         items: Box::default(),
         inner: Box::default(),
@@ -176,43 +199,49 @@ pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Box<[PreRow]>) -
 pub(super) fn rebuild_quote_meta(inner: Box<[Rc<PreBlock>]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (8u8, inner.len()).hash(&mut h);
-    let (mut flags, mut links, mut src_n, mut task_n) = (HAS_QUOTE, Vec::new(), 0u32, 0u32);
+    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (HAS_QUOTE, None, Vec::new(), 0u32, 0u32, 0u32);
     for cp in &inner {
         cp.digest.hash(&mut h);
         flags |= cp.flags;
+        dir = dir.or(cp.dir);
         links.extend_from_slice(&cp.links);
         src_n += cp.src_n;
+        diff_n += cp.diff_n;
         task_n += cp.task_n;
     }
-    Rc::new(PreBlock { digest: h.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n, items: Box::default(), inner, table: None })
+    Rc::new(PreBlock { digest: h.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n, items: Box::default(), inner, table: None })
 }
 
 pub(super) fn rebuild_item_meta(children: Box<[Rc<PreBlock>]>) -> PreItem {
     let mut ih = PairHasher::new();
     children.len().hash(&mut ih);
-    let (mut flags, mut links, mut src_n, mut task_n) = (0u8, Vec::new(), 0u32, 0u32);
+    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (0u8, None, Vec::new(), 0u32, 0u32, 0u32);
     for cp in &children {
         cp.digest.hash(&mut ih);
         flags |= cp.flags;
+        dir = dir.or(cp.dir);
         links.extend_from_slice(&cp.links);
         src_n += cp.src_n;
+        diff_n += cp.diff_n;
         task_n += cp.task_n;
     }
-    PreItem { digest: ih.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n, inner: children }
+    PreItem { digest: ih.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n, inner: children }
 }
 
 pub(super) fn rebuild_list_meta(start: Option<u64>, items: Box<[PreItem]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (9u8, start, items.len()).hash(&mut h);
-    let (mut flags, mut links, mut src_n, mut task_n) = (0u8, Vec::new(), 0u32, items.len() as u32);
+    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (0u8, None, Vec::new(), 0u32, 0u32, items.len() as u32);
     for it in &items {
         it.digest.hash(&mut h);
         flags |= it.flags;
+        dir = dir.or(it.dir);
         links.extend_from_slice(&it.links);
         src_n += it.src_n;
+        diff_n += it.diff_n;
         task_n += it.task_n;
     }
-    Rc::new(PreBlock { digest: h.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n, items, inner: Box::default(), table: None })
+    Rc::new(PreBlock { digest: h.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n, items, inner: Box::default(), table: None })
 }
 
 /// Precomputes `root_b`'s 128-bit digest tree iteratively (`O(1)` call stack at up to `511` nested
@@ -258,27 +287,29 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
                         vals.push(rebuild_table_meta(t, head, rows));
                         continue;
                     }
-                    let (mut h, mut flags, mut links, mut src_n) = (PairHasher::new(), 0u8, Vec::new(), 0u32);
+                    let (mut h, mut flags, mut dir, mut links, mut src_n, mut diff_n) = (PairHasher::new(), 0u8, None, Vec::new(), 0u32, 0u32);
                     match (b, map) {
-                        (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines, &inl.text).hash(&mut h),
+                        (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => { dir = bidi::inline_dir(inl); (11u8, *lines, &inl.text).hash(&mut h); }
                         (Block::Para(inl), map_opt) => {
                             let images = match map_opt { Some(BlockMap::Inline(m)) => &*m.1, _ => &[][..] };
+                            dir = bidi::inline_dir(inl);
                             1u8.hash(&mut h);
                             scan_inline(inl, images, &mut h, &mut flags, &mut links);
                         }
                         (Block::Heading(level, inl), map_opt) => {
                             let images = match map_opt { Some(BlockMap::Inline(m)) => &*m.1, _ => &[][..] };
+                            dir = bidi::inline_dir(inl);
                             (2u8, *level).hash(&mut h);
                             scan_inline(inl, images, &mut h, &mut flags, &mut links);
                         }
                         (Block::Code(code), _) => { flags |= HAS_CODE; src_n = 1; (3u8, code).hash(&mut h); }
-                        (Block::Diff(src), map_opt) => { flags |= HAS_DIFF; let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(&mut h); }
+                        (Block::Diff(src), map_opt) => { flags |= HAS_DIFF; diff_n = 1; let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(&mut h); }
                         (Block::Mermaid(src), _) => { flags |= HAS_MERMAID; src_n = 1; (5u8, src).hash(&mut h); }
                         (Block::Rule, _) => 6u8.hash(&mut h),
                         (Block::Image { src, alt, title }, _) => { flags |= HAS_IMAGE; (7u8, src, alt, title).hash(&mut h); }
                         (Block::Table(_) | Block::Quote(_) | Block::List { .. }, _) => unreachable!(),
                     }
-                    vals.push(Rc::new(PreBlock { digest: h.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n: 0, items: Box::default(), inner: Box::default(), table: None }));
+                    vals.push(Rc::new(PreBlock { digest: h.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n: 0, items: Box::default(), inner: Box::default(), table: None }));
                 }
             },
             Step::FinishQuote(n) => { let inner = vals.split_off(vals.len() - n).into_boxed_slice(); vals.push(rebuild_quote_meta(inner)); }
@@ -299,6 +330,7 @@ pub(super) fn reset_block_builds() { BLOCK_BUILDS.set(0); }
 #[cfg(test)]
 pub(super) fn block_builds() -> usize { BLOCK_BUILDS.get() }
 pub(super) fn note_block_build() { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1); }
+pub(super) fn note_block_builds(n: usize) { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + n); }
 
 pub(super) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<(usize, (u64, u64))>);
@@ -334,7 +366,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
 }
 
 impl Renderer<'_> {
-    fn base_hash(&self) -> (u64, u64) {
+    pub(super) fn base_hash(&self) -> (u64, u64) {
         let addr = std::ptr::from_ref(self).addr();
         match BASE.get() {
             Some((a, d)) if a == addr => d,
@@ -409,14 +441,14 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
 }
 
 impl Renderer<'_> {
-    fn can_memo_links(&self, has_links: bool) -> bool {
+    pub(super) fn can_memo_links(&self, has_links: bool) -> bool {
         !has_links
             || (!self.on_link.as_ref().is_some_and(|w| w.1.is_none())
                 && !self.on_link_secondary.as_ref().is_some_and(|w| w.1.is_none())
                 && !self.on_link_hover.as_ref().is_some_and(|w| w.1.is_none()))
     }
 
-    fn can_memo_flags(&self, flags: u8) -> bool {
+    pub(super) fn can_memo_flags(&self, flags: u8) -> bool {
         if flags & HAS_MATH != 0 { return false; }
         if flags & HAS_CODE != 0
             && (!self.highlighter.is_builtin()

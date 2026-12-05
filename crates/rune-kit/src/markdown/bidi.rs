@@ -38,6 +38,7 @@ impl Hasher for PtrHasher {
 #[derive(Default)]
 pub(super) struct Dirs(HashMap<usize, Option<Direction>, BuildHasherDefault<PtrHasher>>);
 
+#[cfg(test)]
 enum DirWork<'a> {
     Enter(&'a [Block]),
     Visit(&'a Block),
@@ -46,6 +47,7 @@ enum DirWork<'a> {
 }
 
 impl Dirs {
+    #[cfg(test)]
     pub(super) fn new(blocks: &[Block]) -> Self {
         let mut map: HashMap<usize, Option<Direction>, BuildHasherDefault<PtrHasher>> =
             HashMap::with_capacity_and_hasher(blocks.len() * 2, BuildHasherDefault::default());
@@ -98,6 +100,7 @@ impl Dirs {
         self.0.get(&(std::ptr::from_ref(b) as usize)).copied().flatten()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn of_slice(&self, blocks: &[Block]) -> Option<Direction> {
         blocks.iter().find_map(|b| self.of(b))

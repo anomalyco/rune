@@ -2,6 +2,7 @@
 //! leaf block dispatch.
 
 use super::super::*;
+use super::chunks::{BlockCursor, ChunkIndex, note_memo_lookup};
 use super::{Flow, Lead, Renderer, collapsed, collapsed_bottom, collapsed_top, rendered_keys};
 
 type PendingItem = (usize, f32, Option<(TaskState, usize)>, bool);
@@ -12,7 +13,10 @@ enum RenderFrame<'a> {
         pre: Option<&'a [Rc<memo::PreBlock>]>,
         maps: &'a [BlockMap],
         names: Vec<String>,
+        base_idx: usize,
         top_level: bool,
+        trailing_end: bool,
+        trailing_row: bool,
         in_item: bool,
         open_tail: bool,
         allow_memo: bool,
@@ -25,13 +29,14 @@ enum RenderFrame<'a> {
     },
     Quote {
         quote_block: &'a Block,
+        quote_dir: Option<rune::Direction>,
         inner: &'a [Block],
         inner_maps: &'a [BlockMap],
         saved_flow: Flow,
         first_task: usize,
     },
     List {
-        list_block: &'a Block,
+        list_dir: Option<rune::Direction>,
         start: Option<u64>,
         items: &'a [Vec<Block>],
         pre_items: Option<&'a [memo::PreItem]>,
@@ -63,8 +68,11 @@ impl<'a> RenderFrame<'a> {
             blocks,
             pre,
             maps,
-            names: rendered_keys(blocks.len(), &[]),
+            names: Vec::new(),
+            base_idx: 0,
             top_level,
+            trailing_end: top_level,
+            trailing_row: top_level,
             in_item,
             open_tail,
             allow_memo,
@@ -79,16 +87,17 @@ impl<'a> RenderFrame<'a> {
 
     fn quote(
         quote_block: &'a Block,
+        quote_dir: Option<rune::Direction>,
         inner: &'a [Block],
         inner_maps: &'a [BlockMap],
         saved_flow: Flow,
         first_task: usize,
     ) -> Self {
-        RenderFrame::Quote { quote_block, inner, inner_maps, saved_flow, first_task }
+        RenderFrame::Quote { quote_block, quote_dir, inner, inner_maps, saved_flow, first_task }
     }
 
     fn list(
-        list_block: &'a Block,
+        list_dir: Option<rune::Direction>,
         start: Option<u64>,
         items: &'a [Vec<Block>],
         pre_items: Option<&'a [memo::PreItem]>,
@@ -99,7 +108,7 @@ impl<'a> RenderFrame<'a> {
         allow_memo: bool,
     ) -> Self {
         RenderFrame::List {
-            list_block,
+            list_dir,
             start,
             items,
             pre_items,
@@ -121,6 +130,7 @@ impl Renderer<'_> {
     /// sets the gap under it (CSS's `h2 + p { margin-top: 0 }`). In a list item (`in_item`) the
     /// first paragraph has no margins, a later one 8 above, and a nested list 4 above and below,
     /// as a web page spaces an `li`'s children.
+    #[cfg(test)]
     pub(in crate::markdown) fn blocks_with_dirs(
         &self,
         blocks: &[Block],
@@ -130,14 +140,41 @@ impl Renderer<'_> {
         top_level: bool,
         dirs: &bidi::Dirs,
     ) -> El {
+        self.blocks_with_chunks(blocks, pre, None, maps, keys, top_level, dirs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::markdown) fn blocks_with_chunks(
+        &self,
+        blocks: &[Block],
+        pre: Option<&[Rc<memo::PreBlock>]>,
+        chunks: Option<&ChunkIndex>,
+        maps: &[BlockMap],
+        keys: &[String],
+        top_level: bool,
+        dirs: &bidi::Dirs,
+    ) -> El {
+        if top_level
+            && self.streaming
+            && keys.is_empty()
+            && blocks.len() > super::LEAF_SIZE
+            && let (Some(pre), Some(chunks)) = (pre, chunks)
+            && pre.len() == blocks.len()
+        {
+            return self.chunked_top_level_blocks(blocks, pre, maps, dirs, chunks);
+        }
         let mut quote_plain_cache = plain::QuotePlainCache::default();
+        let names = if keys.is_empty() { Vec::new() } else { rendered_keys(blocks.len(), keys) };
         self.run_frames(
             vec![RenderFrame::Blocks {
                 blocks,
                 pre,
                 maps,
-                names: rendered_keys(blocks.len(), keys),
+                names,
+                base_idx: 0,
                 top_level,
+                trailing_end: top_level,
+                trailing_row: top_level,
                 in_item: false,
                 open_tail: self.streaming || self.reveal_lines.is_some(),
                 allow_memo: true,
@@ -150,7 +187,28 @@ impl Renderer<'_> {
             }],
             dirs,
             &mut quote_plain_cache,
+            None,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_top_range(&self, blocks: &[Block], pre: &[Rc<memo::PreBlock>], maps: &[BlockMap], dirs: &bidi::Dirs, qpc: &mut plain::QuotePlainCache, range: Range<usize>, allow_memo: bool, is_final: bool, cursor: &mut BlockCursor) -> El {
+        let map_slice = maps.get(range.start..range.end.min(maps.len())).unwrap_or(&[]);
+        let frame = RenderFrame::Blocks {
+            blocks: &blocks[range.clone()], pre: Some(&pre[range.clone()]), maps: map_slice,
+            names: Vec::new(), base_idx: range.start, top_level: true, trailing_end: is_final,
+            trailing_row: false, in_item: false, open_tail: is_final && (self.streaming || self.reveal_lines.is_some()),
+            allow_memo, idx: 0, prev_mb: cursor.prev_mb, after_heading: cursor.after_heading,
+            last_dir: cursor.last_dir, col: col().w_full(), pending: None,
+        };
+        self.run_frames(vec![frame], dirs, qpc, Some(cursor))
+    }
+
+    pub(super) fn append_unattached_trailing(&self, done: El, done_blocks: &[Block]) -> El {
+        let Some((_, trailing_child)) = self.trailing_last_line.borrow_mut().take() else { return done };
+        let mt = if done_blocks.is_empty() { 0.0 } else { 4.0 };
+        let cap = done_blocks.last().is_some_and(|b| is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
+        done.child(cap_prose_width(row().w_full().justify_end().child(trailing_child), self.s.prose_width.filter(|_| cap), self.s.prose_center).mt(mt))
     }
 
     fn unmemoised_block(
@@ -168,14 +226,16 @@ impl Renderer<'_> {
                 let q = self.s.quote;
                 let saved = self.flow.get();
                 let first_task = self.next_task.get();
+                let quote_dir = pb.map_or_else(|| dirs.of(b), |p| p.dir);
                 self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
                 self.run_frames(
                     vec![
-                        RenderFrame::quote(b, inner, inner_maps, saved, first_task),
+                        RenderFrame::quote(b, quote_dir, inner, inner_maps, saved, first_task),
                         RenderFrame::blocks(inner, pb.map(|p| &*p.inner), inner_maps, false, false, false, false, col().w_full()),
                     ],
                     dirs,
                     quote_plain_cache,
+                    None,
                 )
             }
             Block::List { start, items } => {
@@ -185,10 +245,12 @@ impl Renderer<'_> {
                     Some([bullets, numbers]) if saved.lists > 0 => if start.is_some() { numbers } else { bullets },
                     _ => self.s.list_indent,
                 };
+                let list_dir = pb.map_or_else(|| dirs.of(b), |p| p.dir);
                 self.run_frames(
-                    vec![RenderFrame::list(b, *start, items, pb.map(|p| &*p.items), item_maps, saved, indent, false, false)],
+                    vec![RenderFrame::list(list_dir, *start, items, pb.map(|p| &*p.items), item_maps, saved, indent, false, false)],
                     dirs,
                     quote_plain_cache,
+                    None,
                 )
             }
             _ => self.leaf_block(b, pb, map, top_level),
@@ -200,13 +262,14 @@ impl Renderer<'_> {
         mut stack: Vec<RenderFrame<'a>>,
         dirs: &bidi::Dirs,
         quote_plain_cache: &mut plain::QuotePlainCache,
+        mut out_cursor: Option<&mut BlockCursor>,
     ) -> El {
         const EMPTY: &BlockMap = &BlockMap::None;
         let mut ret: Option<El> = None;
 
         while let Some(top_frame) = stack.last_mut() {
             match top_frame {
-                RenderFrame::Blocks { blocks, pre, maps, names, top_level, in_item, open_tail, allow_memo, idx, prev_mb, after_heading, last_dir, col: cur_col, pending } => {
+                RenderFrame::Blocks { blocks, pre, maps, names, base_idx, top_level, trailing_end, trailing_row: _, in_item, open_tail, allow_memo, idx, prev_mb, after_heading, last_dir, col: cur_col, pending } => {
                     if let Some(child_el) = ret.take() {
                         let (key, top, prose, cap_prose, own) = pending.take().unwrap();
                         let drawn = if prose { bidi::directed(child_el, own.or(*last_dir)) } else { child_el };
@@ -230,30 +293,33 @@ impl Renderer<'_> {
                                 continue;
                             }
                         }
-                        let (mt, mb) = collapsed(b, &self.s, i, *in_item);
+                        let abs_i = *base_idx + i;
+                        let (mt, mb) = collapsed(b, &self.s, abs_i, *in_item);
                         let top = match b {
-                            _ if i == 0 => 0.0,
+                            _ if abs_i == 0 => 0.0,
                             Block::Heading(..) | Block::Rule | Block::Image { .. } => mt.max(*prev_mb),
                             _ if *after_heading => *prev_mb,
                             _ => mt.max(*prev_mb),
                         };
                         *prev_mb = mb;
                         *after_heading = matches!(b, Block::Heading(..));
-                        let key = std::mem::take(&mut names[i]);
-                        if *top_level { self.current_block_key.replace(key.clone().into()); }
-                        if i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
-                        let own = dirs.of(b);
+                        let key = if names.is_empty() { format!("b{abs_i}") } else { std::mem::take(&mut names[i]) };
+                        if *top_level && self.on_task.is_some() && !self.tasks_read_only {
+                            self.current_block_key.replace(key.clone().into());
+                        }
+                        if abs_i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
+                        let map = maps_slice.get(i).unwrap_or(EMPTY);
+                        let pb = pre_slice.and_then(|ps| ps.get(i)).map(Rc::as_ref);
+                        let own = pb.map_or_else(|| dirs.of(b), |p| p.dir);
                         let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
                         // With centred prose, every top-level block but a table is capped and
                         // centred; a table sizes and centres itself (see `style::prose_center`).
                         let cap_prose = *top_level
                             && (is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
-                        let map = maps_slice.get(i).unwrap_or(EMPTY);
-                        let pb = pre_slice.and_then(|ps| ps.get(i)).map(Rc::as_ref);
                         let child_open_tail = *open_tail && i + 1 == blocks_slice.len();
                         let is_deep_tail = matches!((b, map), (Block::Para(_), BlockMap::DeepTail { .. }));
-                        let attach_trailing = *top_level
+                        let attach_trailing = *trailing_end
                             && i + 1 == blocks_slice.len()
                             && matches!(b, Block::Para(_))
                             && !is_deep_tail
@@ -264,21 +330,25 @@ impl Renderer<'_> {
                             && !attach_trailing;
                         if can_memo_here {
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n as usize));
+                            let (diff_at, diff_n) = (self.next_diff.get(), pb.map_or_else(|| memo::diff_count(b), |p| p.diff_n as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n as usize));
                             if let Some(digest) = self.settled_block_digest(b, pb, map, &key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
-                                let key_c = key.clone();
+                                note_memo_lookup();
                                 let cached_el = rune::memo::cached(digest, || {
                                     memo::note_block_build();
                                     self.next_source.set(src_at);
+                                    self.next_diff.set(diff_at);
                                     self.next_task.set(task_at);
                                     let mut sub_qpc = plain::QuotePlainCache::default();
                                     let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, *top_level);
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
+                                    debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                                     debug_assert_eq!(self.next_task.get(), task_at + task_n);
                                     let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center).key(key_c).mt(top)
+                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center).key(key).mt(top)
                                 });
                                 self.next_source.set(src_at + src_n);
+                                self.next_diff.set(diff_at + diff_n);
                                 self.next_task.set(task_at + task_n);
                                 if own.is_some() { *last_dir = own; }
                                 *cur_col = std::mem::replace(cur_col, el()).child(cached_el);
@@ -294,7 +364,7 @@ impl Renderer<'_> {
                                 let saved = self.flow.get();
                                 let first_task = self.next_task.get();
                                 self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
-                                stack.push(RenderFrame::quote(b, inner, inner_maps, saved, first_task));
+                                stack.push(RenderFrame::quote(b, own, inner, inner_maps, saved, first_task));
                                 stack.push(RenderFrame::blocks(inner, pb.map(|p| &*p.inner), inner_maps, false, false, child_open_tail, am, col().w_full()));
                                 descended = true;
                                 break;
@@ -307,7 +377,7 @@ impl Renderer<'_> {
                                     Some([bullets, numbers]) if saved.lists > 0 => if start.is_some() { numbers } else { bullets },
                                     _ => self.s.list_indent,
                                 };
-                                stack.push(RenderFrame::list(b, *start, items, pb.map(|p| &*p.items), item_maps, saved, indent, child_open_tail, am));
+                                stack.push(RenderFrame::list(own, *start, items, pb.map(|p| &*p.items), item_maps, saved, indent, child_open_tail, am));
                                 descended = true;
                                 break;
                             }
@@ -329,27 +399,20 @@ impl Renderer<'_> {
                         }
                     }
                     if !descended {
-                        let Some(RenderFrame::Blocks { col: mut done, blocks: done_blocks, top_level: is_top, .. }) = stack.pop() else { unreachable!() };
-                        if is_top
-                            && let Some((_, trailing_child)) = self.trailing_last_line.borrow_mut().take()
+                        let Some(RenderFrame::Blocks { col: mut done, blocks: done_blocks, trailing_row, prev_mb, after_heading, last_dir, .. }) = stack.pop() else { unreachable!() };
+                        if stack.is_empty()
+                            && let Some(c) = out_cursor.as_deref_mut()
                         {
-                            let mt = if done_blocks.is_empty() { 0.0 } else { 4.0 };
-                            let cap = done_blocks.last().is_some_and(|b| {
-                                is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_)))
-                            });
-                            let trailing_row = cap_prose_width(
-                                row().w_full().justify_end().child(trailing_child),
-                                self.s.prose_width.filter(|_| cap),
-                                self.s.prose_center,
-                            )
-                            .mt(mt);
-                            done = done.child(trailing_row);
+                            *c = BlockCursor { prev_mb, after_heading, last_dir };
+                        }
+                        if trailing_row {
+                            done = self.append_unattached_trailing(done, done_blocks);
                         }
                         ret = Some(done);
                     }
                 }
                 RenderFrame::Quote { .. } => {
-                    let Some(RenderFrame::Quote { quote_block, inner, inner_maps, saved_flow, first_task }) = stack.pop() else { unreachable!() };
+                    let Some(RenderFrame::Quote { quote_block, quote_dir, inner, inner_maps, saved_flow, first_task }) = stack.pop() else { unreachable!() };
                     let drawn = ret.take().unwrap();
                     self.flow.set(saved_flow);
                     let q = self.s.quote;
@@ -357,7 +420,7 @@ impl Renderer<'_> {
                         row().role("blockquote").w_full()
                             .child(el().w(q.width).h_full().radius((q.width / 2.0).min(1.0)).fill(self.s.quote_rule))
                             .child(drawn.shrink().pl(q.pad)),
-                        dirs.of(quote_block),
+                        quote_dir,
                     );
                     ret = Some(match &self.quote_frame {
                         Some(f) => {
@@ -426,23 +489,28 @@ impl Renderer<'_> {
                             self.flow.set(Flow { lists: sf.lists + 1, inset: sf.inset + item_inset, cols: sf.cols + lead.width(), lead: Some((sf.cols, lead, if k == 0 && sf.lists == 0 { 2 } else { 1 })), ..sf });
                             if task.is_none() && am && !item_open_tail {
                                 let (src_at, src_n) = (self.next_source.get(), ipre.map_or_else(|| item.iter().map(memo::source_count).sum::<usize>(), |p| p.src_n as usize));
+                                let (diff_at, diff_n) = (self.next_diff.get(), ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n as usize));
                                 let (task_at, task_n) = (self.next_task.get(), ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n as usize));
                                 if let Some(digest) = self.settled_item_digest(item, ipre, imap, (src_at, src_n), (task_at, task_n)) {
                                     let body = rune::memo::cached(digest, || {
                                         memo::note_block_build();
                                         self.next_source.set(src_at);
+                                        self.next_diff.set(diff_at);
                                         self.next_task.set(task_at);
                                         let mut sub_qpc = plain::QuotePlainCache::default();
                                         let b = self.run_frames(
                                             vec![RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, false, false, col().w_full())],
                                             dirs,
                                             &mut sub_qpc,
+                                            None,
                                         ).shrink();
                                         debug_assert_eq!(self.next_source.get(), src_at + src_n);
+                                        debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                                         debug_assert_eq!(self.next_task.get(), task_at + task_n);
                                         b
                                     });
                                     self.next_source.set(src_at + src_n);
+                                    self.next_diff.set(diff_at + diff_n);
                                     self.next_task.set(task_at + task_n);
                                     let marker = self.with_reveal(self.list_marker(st, k, ind, space));
                                     let marker = if st.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
@@ -458,9 +526,9 @@ impl Renderer<'_> {
                             stack.push(RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, item_open_tail, am, col().w_full()));
                         }
                     } else {
-                        let Some(RenderFrame::List { list_block, saved_flow, col: done, .. }) = stack.pop() else { unreachable!() };
+                        let Some(RenderFrame::List { list_dir, saved_flow, col: done, .. }) = stack.pop() else { unreachable!() };
                         self.flow.set(saved_flow);
-                        ret = Some(bidi::directed(done, dirs.of(list_block)));
+                        ret = Some(bidi::directed(done, list_dir));
                     }
                 }
             }

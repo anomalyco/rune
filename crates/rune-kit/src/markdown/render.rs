@@ -4,10 +4,14 @@
 use super::*;
 
 mod blocks;
+mod chunks;
 mod code;
 mod inline;
 mod source_copy;
 
+pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
+#[cfg(test)]
+pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
 #[cfg(test)]
 pub(super) use inline::atoms as atoms_of;
@@ -18,12 +22,12 @@ pub(super) struct Renderer<'a> {
     pub(super) cfg: &'a Markdown,
     /// The resolved style, borrowed for this draw instead of cloned into every renderer.
     pub(super) s: &'a MarkdownStyle,
-    pub(super) sources: Rc<[Source]>,
+    pub(super) sources: Rc<Vec<Source>>,
     /// The next of `sources`, advanced at each [`Block::Code`] in document order.
     pub(super) next_source: Cell<usize>,
     /// The next diff fence index, advanced at each [`Block::Diff`] in document order.
     pub(super) next_diff: Cell<usize>,
-    pub(super) tasks: Rc<[Option<(TaskState, usize)>]>,
+    pub(super) tasks: Rc<Vec<Option<(TaskState, usize)>>>,
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
     pub(super) current_block_key: RefCell<Rc<str>>,
@@ -211,8 +215,8 @@ pub(super) use crate::syntax::hash_of;
 pub(super) fn test_renderer<'a>(
     cfg: &'a Markdown,
     style: &'a MarkdownStyle,
-    sources: Rc<[Source]>,
-    tasks: Rc<[Option<(TaskState, usize)>]>,
+    sources: Rc<Vec<Source>>,
+    tasks: Rc<Vec<Option<(TaskState, usize)>>>,
 ) -> Renderer<'a> {
     Renderer {
         cfg,
