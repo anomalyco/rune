@@ -316,6 +316,8 @@ pub struct Drag {
     pub(crate) escaped: bool,
     /// Resolved layout flow of the dragged element (`Flow::Rtl`).
     pub(crate) rtl: bool,
+    /// Whether this gesture originated from touch input.
+    pub(crate) touch: bool,
     /// The pointer in window points.
     pub(crate) window: [f32; 2],
     /// The pointer in desktop pixels, when a native window hosts the view.
@@ -340,6 +342,12 @@ impl Drag {
     /// that closes on Escape can tell them apart: the Escape itself never reaches a key handler.
     pub fn escaped(&self) -> bool {
         self.escaped
+    }
+
+    /// Whether this gesture originated from touch input (including [`El::on_edge_drag`] swipes
+    /// and touch presses claimed by [`El::claims_drag_axis`]). Returns `false` for mouse drags.
+    pub fn touch(&self) -> bool {
+        self.touch
     }
 
     /// Which window edge started this gesture inside [`El::on_edge_drag`], or `None` inside
@@ -489,6 +497,8 @@ pub struct PointerEvent {
     /// release and [`crate::Runtime::cancel_pointer`], including when the element under
     /// button-down was removed before release).
     pub pressing: bool,
+    /// Whether this event originated from touch input.
+    pub(crate) touch: bool,
 }
 
 impl PointerEvent {
@@ -496,6 +506,19 @@ impl PointerEvent {
     /// popup or context menu's anchor.
     pub fn window(&self) -> PointerPress {
         PointerPress { x: self.window_x, y: self.window_y }
+    }
+
+    /// Whether this event originated from touch input (a finger tap, drag, or long press).
+    /// Returns `false` for mouse moves and clicks, keyboard or accessibility context menus,
+    /// and OS file drags.
+    pub fn touch(&self) -> bool {
+        self.touch
+    }
+
+    #[inline]
+    pub(crate) fn with_touch(mut self, touch: bool) -> Self {
+        self.touch = touch;
+        self
     }
 }
 

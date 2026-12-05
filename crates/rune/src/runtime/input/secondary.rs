@@ -197,7 +197,7 @@ impl RuntimeCore {
         self.pointer.pos = Some((x, y));
         if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
-        if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, activation); }
+        if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }
         self.release_hover_hold();
         self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
         self.dismiss_help();
@@ -224,7 +224,7 @@ impl RuntimeCore {
             return;
         }
         self.tint_down(x, y, crate::PointerButton::Secondary);
-        let secondary_drag = self.secondary_drag_down(x, y, activation);
+        let secondary_drag = self.secondary_drag_down(x, y, touch, activation);
         let path = self.secondary_target(x, y).map(str::to_owned);
         let i = path.as_ref().and_then(|p| self.tree.find_path(p, |_| true));
         self.pointer.set_secondary(match path {
@@ -240,7 +240,7 @@ impl RuntimeCore {
     /// Starts a secondary-button drag when no press is already held and an allowed, non-exiting
     /// ancestor under (x, y) opted into `PointerButton::Secondary` via [`El::pointer_buttons`]
     /// and has `on_drag`.
-    fn secondary_drag_down(&mut self, x: f32, y: f32, activation: Option<crate::PressActivation>) -> bool {
+    fn secondary_drag_down(&mut self, x: f32, y: f32, touch: bool, activation: Option<crate::PressActivation>) -> bool {
         if self.pointer.press.is_held() { return false; }
         let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y))
             .and_then(|id| self.tree.node_index.get(&id).copied());
@@ -251,7 +251,7 @@ impl RuntimeCore {
             return false;
         };
         let n = &self.tree.nodes[di];
-        let d = self.down_drag(di, x, y, 1);
+        let d = self.down_drag(di, x, y, 1, touch);
         let path = n.path.clone();
         let drag_handler = n.handlers.on_drag.clone();
         if drag_handler.is_some() {
@@ -259,11 +259,11 @@ impl RuntimeCore {
         }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.hold_press(
-            capture::Held::new(path, d, crate::PointerButton::Secondary, (x, y), now, false, None)
-                .drag_handler(drag_handler)
-                .activation(activation),
-        );
+        let mut held = capture::Held::new(path, d, crate::PointerButton::Secondary, (x, y), now, false, None)
+            .drag_handler(drag_handler)
+            .activation(activation);
+        held.touch = touch;
+        self.pointer.hold_press(held);
         true
     }
 
@@ -367,7 +367,7 @@ impl RuntimeCore {
         {
             let i = self.tree.find_path(&path, |_| true);
             let point = i.map_or(
-                PointerEvent { x, y, w: 0.0, h: 0.0, window_x: x, window_y: y, pressing: self.pointer.any_button_down() },
+                PointerEvent { x, y, w: 0.0, h: 0.0, window_x: x, window_y: y, pressing: self.pointer.any_button_down(), touch: self.pointer.is_touch_input() },
                 |i| self.pointer_event(i, x, y),
             );
             let link = i.and_then(|i| self.secondary_link_kind_at(i, x, y));
@@ -507,7 +507,7 @@ impl RuntimeCore {
                 }
                 if let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
                     let path = self.tree.nodes[active].path.clone();
-                    let point = self.pointer_event(active, x, y);
+                    let point = self.pointer_event(active, x, y).with_touch(false);
                     log_event!(self, "secondary press {path}");
                     f(app.states(), point, tx);
                     return true;
@@ -530,7 +530,7 @@ impl RuntimeCore {
             let disabled_input = n.input.is_some() && self.node_disabled(index);
             if !disabled_input && let Some(f) = n.handlers.on_secondary_press.clone() {
                 let path = n.path.clone();
-                let point = self.pointer_event(index, x, y);
+                let point = self.pointer_event(index, x, y).with_touch(false);
                 log_event!(self, "secondary press {path}");
                 f(app.states(), point, tx);
                 return true;

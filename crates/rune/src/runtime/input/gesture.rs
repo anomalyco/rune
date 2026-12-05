@@ -615,6 +615,7 @@ impl RuntimeCore {
         button: PointerButton,
         x: f32,
         y: f32,
+        touch: bool,
         activation: Option<crate::PressActivation>,
     ) {
         if !self.tree.has_any_press { return; }
@@ -624,7 +625,7 @@ impl RuntimeCore {
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
             {
-                let point = self.pointer_event(i, x, y);
+                let point = self.pointer_event(i, x, y).with_touch(touch);
                 let path = self.tree.nodes[i].path.clone();
                 self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
             }
@@ -651,7 +652,7 @@ impl RuntimeCore {
         if self.pointer.press.is_held() { return; }
         let activation = Some(self.classify_mouse_press());
         self.pointer.pos = Some((x, y));
-        if starts_gesture { self.queue_any_press(button, x, y, activation); }
+        if starts_gesture { self.queue_any_press(button, x, y, false, activation); }
         if button == PointerButton::Middle { self.tint_down(x, y, button); }
         // On Linux a middle click in a text field pastes the primary selection there.
         #[cfg(any(target_os = "linux", test))]
@@ -681,7 +682,7 @@ impl RuntimeCore {
             return;
         };
         let n = &self.tree.nodes[i];
-        let d = self.down_drag(i, x, y, 1);
+        let d = self.down_drag(i, x, y, 1, false);
         let path = n.path.clone();
         let drag_handler = self.drags_with(i, button).then(|| n.handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.clone(), d, button), activation); }

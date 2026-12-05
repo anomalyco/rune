@@ -26,23 +26,25 @@ const CONTROL_ROLES: [&str; 17] = [
 ];
 
 impl RuntimeCore {
-    pub(crate) fn pointer_move(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.move_pointer(app, x, y, true); }
+    pub(crate) fn pointer_move(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.move_pointer(app, x, y, true, true); }
 
     /// `drag_move` false keeps a held drag from getting a `Phase::Move`: a release at the
     /// point the drag last saw has nothing new to report, and its instant transaction would
-    /// cut short whatever the press started (a tapped slider's knob mid-spring).
-    pub(in crate::runtime) fn move_pointer(&mut self, app: &dyn ViewDriver, x: f32, y: f32, drag_move: bool) {
+    /// cut short whatever the press started (a tapped slider's knob mid-spring). `emit_move`
+    /// false suppresses `Action::PointerMove` so synthetic position syncs on touch-tap commit
+    /// and touch release do not trigger hover/move handlers.
+    pub(in crate::runtime) fn move_pointer(&mut self, app: &dyn ViewDriver, x: f32, y: f32, drag_move: bool, emit_move: bool) {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if self.pointer_position_locked() { return; }
         let was_left = self.pointer.left();
         let moved = self.pointer.pos != Some((x, y));
-        if moved || was_left { self.pointer.hover_paused = false; self.release_hover_hold(); }
+        if moved || was_left || self.pointer.is_touch_input() { self.pointer.hover_paused = false; self.release_hover_hold(); }
         self.pointer.pos = Some((x, y));
         self.autoscroll_moved(x, y);
         if self.in_viewport(x, y) { self.pointer.set_left(false); }
-        if let Some(top) = self.top_hit(x, y) {
+        if emit_move && let Some(top) = self.top_hit(x, y) {
             for &(id, rect) in self.hit.hits() {
                 if self.hit_contains(id, rect, x, y)
                     && let Some(&i) = self.tree.node_index.get(&id)

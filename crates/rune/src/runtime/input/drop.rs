@@ -527,7 +527,7 @@ impl RuntimeCore {
     fn drop_point(&self, path: &str, at: Option<(f32, f32)>) -> Option<PointerEvent> {
         let (x, y) = at?;
         let i = self.live_index(path)?;
-        Some(self.pointer_event(i, x, y))
+        Some(self.pointer_event(i, x, y).with_touch(false))
     }
 
     fn evaluate_target_feedback(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
