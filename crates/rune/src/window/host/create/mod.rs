@@ -144,6 +144,8 @@ impl Host {
             chrome::open_as(&window, open_as);
             if open_as != crate::windows::OpenAs::Normal {
                 crate::platform::win32::apply_window_styles(&window, &self.windows_window);
+            } else {
+                crate::platform::win32::apply_window_skip_taskbar(&window, &self.windows_window);
             }
         }
         crate::marks::mark("window.framed");

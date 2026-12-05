@@ -366,26 +366,35 @@ fn windows_window_options_defaults_and_builders() {
     assert_eq!(defaults.exclude_from_capture, None);
     assert!(!defaults.no_activate);
     assert!(!defaults.tool_window);
+    assert!(!defaults.skip_taskbar);
     assert_eq!(defaults.undecorated_shadow, None);
+
+    let skip_only = WindowsWindowOptions::default().skip_taskbar(true);
+    assert!(skip_only.skip_taskbar);
+    assert!(!skip_only.tool_window, "skip_taskbar must not implicitly enable tool_window");
 
     let configured = WindowsWindowOptions::default()
         .exclude_from_capture(true)
         .no_activate(true)
         .tool_window(true)
+        .skip_taskbar(true)
         .undecorated_shadow(true);
     assert_eq!(configured.exclude_from_capture, Some(true));
     assert!(configured.no_activate);
     assert!(configured.tool_window);
+    assert!(configured.skip_taskbar);
     assert_eq!(configured.undecorated_shadow, Some(true));
 
     let cleared = configured
         .exclude_from_capture(false)
         .no_activate(false)
         .tool_window(false)
+        .skip_taskbar(false)
         .undecorated_shadow(false);
     assert_eq!(cleared.exclude_from_capture, Some(false));
     assert!(!cleared.no_activate);
     assert!(!cleared.tool_window);
+    assert!(!cleared.skip_taskbar);
     assert_eq!(cleared.undecorated_shadow, Some(false));
 }
 
@@ -401,9 +410,10 @@ fn configured_options_chains_windows_and_macos_without_clobbering() {
     assert_eq!(from_windows.native.exclude_from_capture, Some(true));
 
     let from_launcher = WindowOptions::launcher_panel()
-        .windows(|win| win.no_activate(true).exclude_from_capture(true));
+        .windows(|win| win.no_activate(true).skip_taskbar(true).exclude_from_capture(true));
     assert!(from_launcher.native.launcher && from_launcher.native.nonactivating_panel);
     assert!(from_launcher.windows.no_activate);
+    assert!(from_launcher.windows.skip_taskbar && !from_launcher.windows.tool_window);
     assert_eq!(from_launcher.windows.exclude_from_capture, Some(true));
 
     let plain: ConfiguredWindowOptions = WindowOptions::default().into();
@@ -416,6 +426,7 @@ fn app_and_window_spec_forward_windows_window_and_exclude_from_capture() {
     let win_opts = WindowsWindowOptions::default()
         .no_activate(true)
         .tool_window(true)
+        .skip_taskbar(true)
         .undecorated_shadow(true);
 
     let app = App::new(spec())
