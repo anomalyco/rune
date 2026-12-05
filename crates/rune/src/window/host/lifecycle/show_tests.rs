@@ -1,6 +1,6 @@
 use super::{
-    UrlCallbackDelivery, decide_url_callback_delivery, resolve_open_token,
-    take_startup_activation_token_from,
+    UnminimizeMethod, UrlCallbackDelivery, decide_unminimize, decide_url_callback_delivery,
+    resolve_open_token, take_startup_activation_token_from,
 };
 use crate::app::{SharedCore, WindowRequest};
 use crate::window::WindowHandle;
@@ -115,4 +115,49 @@ fn url_callback_delivery_handles_covered_minimized_hidden_drawable_and_terminal_
         decide_url_callback_delivery(false, false, true, false, false, false),
         UrlCallbackDelivery::RedrawWithStallFallback,
     );
+}
+
+#[test]
+fn decide_unminimize_uses_single_win32_restore_on_windows_and_skips_non_minimized() {
+    // Windows: minimized from maximized or normal routes through Win32 ShowWindow(SW_RESTORE)
+    // instead of winit's set_minimized(false) so WPF_RESTORETOMAXIMIZED is preserved.
+    assert_eq!(
+        decide_unminimize(true, false, true, true),
+        UnminimizeMethod::Win32ShowWindow { restore_maximized: true },
+    );
+    assert_eq!(
+        decide_unminimize(true, false, true, false),
+        UnminimizeMethod::Win32ShowWindow { restore_maximized: false },
+    );
+    // Hidden+minimized-from-maximized reopen where OrderIn already cleared IsIconic.
+    assert_eq!(
+        decide_unminimize(true, false, false, true),
+        UnminimizeMethod::Win32ShowWindow { restore_maximized: true },
+    );
+    // Non-minimized (normal or maximized) windows do not trigger any restore command.
+    assert_eq!(decide_unminimize(true, false, false, false), UnminimizeMethod::None);
+
+    // Non-Windows platforms continue delegating to winit::Window::set_minimized(false).
+    assert_eq!(decide_unminimize(false, false, true, false), UnminimizeMethod::WinitSetMinimizedFalse);
+    assert_eq!(decide_unminimize(false, false, true, true), UnminimizeMethod::WinitSetMinimizedFalse);
+    assert_eq!(decide_unminimize(false, false, false, false), UnminimizeMethod::None);
+    assert_eq!(decide_unminimize(false, false, false, true), UnminimizeMethod::None);
+
+    // Adopted macOS panels never unminimize on any platform.
+    assert_eq!(decide_unminimize(true, true, true, true), UnminimizeMethod::None);
+    assert_eq!(decide_unminimize(false, true, true, false), UnminimizeMethod::None);
+}
+
+#[test]
+fn show_and_focus_route_all_unminimize_paths_through_unminimize_window() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let show = std::fs::read_to_string(manifest.join("src/window/host/lifecycle/show.rs")).unwrap();
+    // Only the non-Windows branch inside unminimize_window may call set_minimized(false).
+    let call_sites = show
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//") && line.contains("set_minimized(false)"))
+        .count();
+    assert_eq!(call_sites, 1);
+    assert!(show.contains("unminimize_window(w, true, restore_maximized);"));
+    assert!(show.contains("unminimize_window(w, w.is_minimized_native(), false);"));
 }
