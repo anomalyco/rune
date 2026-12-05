@@ -172,6 +172,9 @@ mod tests {
         assert_eq!(open_many.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
         assert!(!open_many.contains_key("current_name"));
         assert!(!open_many.contains_key("directory"));
+        let allow_dirs = options.clone().allow_directories(true);
+        let open_allow_dirs = request_options(FileDialogKind::Open, true, &allow_dirs, "t6");
+        assert!(!open_allow_dirs.contains_key("directory"));
         let folder = request_options(FileDialogKind::Folder, true, &options, "t4");
         assert_eq!(folder.get("directory"), Some(&Value::from(true)));
         assert!(!folder.contains_key("filters"));

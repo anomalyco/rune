@@ -62,6 +62,14 @@ fn dialog_options_sets_multiselect_and_pickfolders_only_when_applicable() {
     assert_eq!(save & FOS_OVERWRITEPROMPT, FOS_OVERWRITEPROMPT);
     assert_eq!(save & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
     assert_eq!(save & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
+
+    // allow_directories is a no-op on Windows (FOS_PICKFOLDERS is folder-only).
+    let allow_dirs = FileDialogOptions::default().allow_directories(true);
+    let open_single = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Open, false, &allow_dirs);
+    assert_eq!(open_single & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
+    let open_multi = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Open, true, &allow_dirs);
+    assert_eq!(open_multi & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
+    assert_eq!(open_multi & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
 }
 
 #[test]
