@@ -1,0 +1,1 @@
+- **`rune::set_app_id` accepts owned IDs (`rune`):** changed `rune::set_app_id` to take `impl Into<String>` backed by `OnceLock<String>` (while keeping the internal `app_id()` accessor returning `Option<&'static str>` and first-call-wins semantics) so runtime-built application IDs no longer require `Box::leak` and existing `&'static str` calls keep compiling unchanged.

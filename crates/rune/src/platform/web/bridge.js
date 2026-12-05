@@ -875,17 +875,17 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // Rune `El::on_drop_file_handles` targets (with hover/move/feedback), falling back to
     // focused text-field paste (#2157) only when no Rune drop target claims the drop.
     // Elsewhere preventDefault keeps the browser from navigating away to open the file.
-    const hasDraggedFiles = event => {
-        const dt = event.dataTransfer;
-        if (!dt) return false;
-        const types = dt.types;
-        if (types) {
-            if (typeof types.includes === 'function' && types.includes('Files')) return true;
-            if (typeof types.contains === 'function' && types.contains('Files')) return true;
-            if (typeof types[Symbol.iterator] === 'function' && Array.from(types).includes('Files')) return true;
-        }
-        return (dt.files?.length ?? 0) > 0;
+    const hasDragType = (dt, kind) => {
+        const types = dt?.types;
+        if (!types) return false;
+        if (typeof types.includes === 'function' && types.includes(kind)) return true;
+        if (typeof types.contains === 'function' && types.contains(kind)) return true;
+        if (typeof types[Symbol.iterator] === 'function' && Array.from(types).includes(kind)) return true;
+        return false;
     };
+    const hasDraggedFiles = event =>
+        hasDragType(event.dataTransfer, 'Files') || (event.dataTransfer?.files?.length ?? 0) > 0;
+    const hasDraggedText = event => hasDragType(event.dataTransfer, 'text/plain');
     const dragPoint = event => {
         if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null;
         if (page) return { x: event.clientX, y: event.clientY };
@@ -902,20 +902,35 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const isDropSurface = target =>
         target === canvas || target === a11y || (typeof Node !== 'undefined' && target instanceof Node && a11y.contains(target));
     const onFileDragOver = event => {
-        if (!hasDraggedFiles(event)) return;
-        event.preventDefault();
+        if (hasDraggedFiles(event)) {
+            event.preventDefault();
+            h.fileDragActive = true;
+            h.dropEffect = '';
+            const pt = dragPoint(event);
+            const payload = { kind: 'file_drag_over', ...dragMeta(event) };
+            if (pt) { payload.x = pt.x; payload.y = pt.y; }
+            send(payload);
+            const effect = h.dropEffect;
+            h.dropEffect = '';
+            if (effect && effect !== 'none') {
+                event.dataTransfer.dropEffect = effect;
+            } else {
+                event.dataTransfer.dropEffect = h.key ? 'copy' : 'none';
+            }
+            return;
+        }
+        if (!hasDraggedText(event)) return;
         h.fileDragActive = true;
         h.dropEffect = '';
         const pt = dragPoint(event);
-        const payload = { kind: 'file_drag_over', ...dragMeta(event) };
+        const payload = { kind: 'text_drag_over', ...dragMeta(event) };
         if (pt) { payload.x = pt.x; payload.y = pt.y; }
         send(payload);
         const effect = h.dropEffect;
         h.dropEffect = '';
         if (effect && effect !== 'none') {
+            event.preventDefault();
             event.dataTransfer.dropEffect = effect;
-        } else {
-            event.dataTransfer.dropEffect = h.key ? 'copy' : 'none';
         }
     };
     const onFileDragLeave = event => {
@@ -927,6 +942,23 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const fileList = event.dataTransfer?.files;
         const file = fileList?.[0];
         if (!file) {
+            if (hasDraggedText(event)) {
+                const droppedText = event.dataTransfer?.getData?.('text/plain') ?? '';
+                h.fileDragActive = false;
+                if (!droppedText) {
+                    send({ kind: 'file_drag_leave' });
+                    return;
+                }
+                h.dropClaimed = false;
+                const pt = dragPoint(event);
+                const payload = { kind: 'text_drop', text: droppedText, ...dragMeta(event) };
+                if (pt) { payload.x = pt.x; payload.y = pt.y; }
+                send(payload);
+                const claimed = h.dropClaimed;
+                h.dropClaimed = false;
+                if (claimed) event.preventDefault();
+                return;
+            }
             if (h.fileDragActive) {
                 h.fileDragActive = false;
                 send({ kind: 'file_drag_leave' });

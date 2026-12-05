@@ -412,3 +412,29 @@ fn kvo_observed_drop_subclass_in_both_orders() {
         let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
     }
 }
+
+#[test]
+fn plain_text_pasteboard_extracts_utf8_and_plain_text_and_tracks_over_text() {
+    let Some(pb) = board(&[&[(UTF8_TEXT, b"hello mac")], &[(PLAIN_TEXT, b"second line")]]) else { return };
+    assert!(has_text_item(&pb));
+    assert_eq!(text_from_pasteboard(&pb).as_deref(), Some("hello mac\nsecond line"));
+
+    let key = 0xfeed_cafeusize;
+    let guard = register(key);
+    push(key, FileStep::EnterTextWith {
+        at: (10.0, 20.0),
+        mods: crate::Mods::default(),
+        allowed: crate::DragOperations::COPY,
+        operation: None,
+    });
+    assert_eq!(drag_state(key), (true, true, None));
+    push(key, FileStep::DropTextWith {
+        text: "hello mac".into(),
+        at: (10.0, 20.0),
+        mods: crate::Mods::default(),
+        allowed: crate::DragOperations::COPY,
+        operation: Some(crate::DragOperation::Copy),
+    });
+    assert_eq!(drag_state(key), (false, false, None));
+    drop(guard);
+}

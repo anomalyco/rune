@@ -183,7 +183,7 @@ fn trimming_spaces_keeps_graphemes_whole() {
 #[test]
 fn elision_maps_ranges_across_the_cut() {
     // "abcdefgh" drawn "ab…gh".
-    let e = Elision { head: 2, tail: 6 };
+    let e = Elision::new(2, 6, Elision::ELLIPSIS.len());
     assert_eq!(e.content(0), 0);
     assert_eq!(e.content(2), 2, "before the ellipsis");
     assert_eq!(e.content(5), 6, "after it: where the hidden middle ends");
@@ -580,4 +580,290 @@ fn shrink_by_preserves_min_w_leaves_min_h_and_composes_with_truncate_in_either_o
         w("narrow_a"),
         w("narrow_b"),
     );
+}
+#[test]
+fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
+    use crate::MiddleTruncate;
+    use crate::render::KIND_GLYPH;
+
+    const FILE: &str = "quarterly_financial_report_v3.pdf";
+    let opts = MiddleTruncate::tail(7).ellipsis("...");
+    let full_w = crate::text::advance(FILE, style());
+    let tail_w = crate::text::advance("..._v3.pdf", style());
+    let mid_w = (tail_w + full_w) * 0.5;
+
+    let mut rt = Runtime::new(
+        opts.clone(),
+        |o: &MiddleTruncate, _: &mut Cx<MiddleTruncate>| {
+            col().w_full().child(crate::text(FILE).key("t").font(style()).truncate_middle_with(o.clone()))
+        },
+        (mid_w, 40.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    fn find(rt: &Runtime<MiddleTruncate>) -> &Node {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
+    }
+
+    let n = find(&rt);
+    let e = n.elided.expect("file overflows mid_w");
+    assert_eq!(e.ellipsis_len, 3);
+    assert_eq!(&FILE[e.tail..], "_v3.pdf");
+    assert!(e.head > 0 && e.head < e.tail, "expected non-empty prefix: {e:?}");
+    let lw = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().full_width();
+    assert!(lw <= (n.target[2] - n.target[0]) * 2.0 + 0.5, "drawn width {lw} overflows box");
+    let a11y_el = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("t")).unwrap();
+    assert_eq!(a11y_el.text.as_deref(), Some(FILE), "accessibility keeps full original string");
+
+    // Wide enough for the full string -> no elision.
+    rt.set_viewport((full_w + 60.0, 40.0), 2.0);
+    rt.frame(0.1);
+    assert!(find(&rt).elided.is_none());
+
+    // Narrower than `ellipsis + tail` -> falls back cleanly to standard end truncation.
+    let ell_w = crate::text::advance("...", style());
+    let fallback_w = ell_w + (tail_w - ell_w) * 0.55;
+    rt.set_viewport((fallback_w, 40.0), 2.0);
+    rt.frame(0.2);
+    let fe = find(&rt).elided.expect("narrow box elides via end fallback");
+    assert_eq!(fe.tail, FILE.len(), "fallback must drop suffix (end truncation)");
+    assert_eq!(fe.ellipsis_len, 3);
+    assert!(fe.head > 0 && fe.head < FILE.len());
+
+    // Very narrow box (< ellipsis width) keeps first grapheme clipped, matching El::truncate.
+    rt.set_viewport((5.0, 40.0), 2.0);
+    rt.frame(0.3);
+    let te = find(&rt).elided.expect("5 pt box elides");
+    assert_eq!(te.head, 1);
+    assert_eq!(te.tail, FILE.len());
+
+    // Zero-width box paints no glyphs and keeps full accessibility text.
+    rt.set_viewport((0.0, 40.0), 2.0);
+    rt.frame(0.4);
+    let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    assert_eq!(glyphs, 0);
+    let a11y_zero = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("t")).unwrap();
+    assert_eq!(a11y_zero.text.as_deref(), Some(FILE));
+}
+
+#[test]
+fn truncate_middle_with_tail_longer_than_string_and_zero_tail() {
+    use crate::MiddleTruncate;
+
+    const SHORT: &str = "report.pdf";
+    let full_w = crate::text::advance(SHORT, style());
+
+    for tail_g in [0usize, SHORT.len(), SHORT.len() + 40, usize::MAX] {
+        let mut rt = Runtime::new(
+            tail_g,
+            |&tg, _| {
+                col().w_full().child(
+                    crate::text(SHORT)
+                        .key("t")
+                        .font(style())
+                        .truncate_middle_with(MiddleTruncate::tail(tg).ellipsis("...")),
+                )
+            },
+            (full_w + 40.0, 40.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        assert!(n.elided.is_none(), "tail_g={tail_g}: should fit uncut");
+
+        rt.set_viewport((full_w * 0.65, 40.0), 2.0);
+        rt.frame(0.1);
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let e = n.elided.expect("overflowing text must truncate");
+        assert_eq!(e.tail, SHORT.len(), "tail_g={tail_g}: expected end-truncation fallback");
+        assert_eq!(e.ellipsis_len, 3);
+        assert!(e.head > 0 && e.head < SHORT.len(), "tail_g={tail_g}: {e:?}");
+    }
+
+    // Single grapheme with zero tail stays clipped rather than replaced by an ellipsis.
+    let mut single = Runtime::new(
+        (),
+        |_, _| {
+            col().w_full().child(
+                crate::text("W")
+                    .key("w")
+                    .w(4.0)
+                    .font(style())
+                    .truncate_middle_with(MiddleTruncate::tail(0).ellipsis("...")),
+            )
+        },
+        (100.0, 40.0),
+        Env::new(true, 2.0),
+    );
+    single.frame(0.0);
+    let wn = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("w")).unwrap();
+    assert!(wn.elided.is_none());
+    assert!(wn.text_cut(2.0));
+}
+
+#[test]
+fn truncate_middle_with_utf8_cjk_emoji_and_copy_across_custom_ellipsis() {
+    use crate::MiddleTruncate;
+
+    const MIXED: &str = "👩‍👩‍👧‍👦 cafe\u{301} 東京大阪 שלום 🇯🇵 नमस्ते_第3版.pdf";
+    const ELL: &str = " ⋯ ";
+    assert_eq!(ELL.len(), 5);
+    let bounds: Vec<usize> = MIXED.grapheme_indices(true).map(|(i, _)| i).chain([MIXED.len()]).collect();
+    let full_w = crate::text::advance(MIXED, style());
+    let tail_w = crate::text::advance(&format!("{ELL}_第3版.pdf"), style());
+    let mid_w = (tail_w + full_w) * 0.55;
+
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            col().w_full().child(
+                crate::text(MIXED)
+                    .key("t")
+                    .font(style())
+                    .selectable(true)
+                    .truncate_middle_with(MiddleTruncate::tail(8).ellipsis(ELL)),
+            )
+        },
+        (mid_w, 40.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let e = n.elided.expect("mixed string elides");
+    assert_eq!(e.ellipsis_len, ELL.len());
+    assert_eq!(&MIXED[e.tail..], "_第3版.pdf");
+    assert!(bounds.contains(&e.head) && bounds.contains(&e.tail), "split grapheme: {e:?}");
+
+    // Drag across the 5-byte custom ellipsis copies the full original string.
+    let r = n.target;
+    let (y, left, right) = ((r[1] + r[3]) / 2.0, r[0] + 0.5, r[2] - 0.5);
+    rt.pointer_move(left, y);
+    rt.pointer_down(left, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(right, y);
+    rt.frame(2.0 / 60.0);
+    rt.pointer_up(right, y);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.selected_text().as_deref(), Some(MIXED));
+
+    // Empty custom ellipsis (0 bytes) also respects grapheme boundaries across widths.
+    let mut empty_rt = Runtime::new(
+        (),
+        |_, _| {
+            col().w_full().child(
+                crate::text(MIXED)
+                    .key("t")
+                    .font(style())
+                    .truncate_middle_with(MiddleTruncate::tail(8).ellipsis("")),
+            )
+        },
+        (mid_w, 40.0),
+        Env::new(true, 2.0),
+    );
+    for w in (30..=(full_w as usize)).step_by(23) {
+        empty_rt.set_viewport((w as f32, 40.0), 2.0);
+        empty_rt.frame(1.0);
+        let en = empty_rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        if let Some(ee) = en.elided {
+            assert_eq!(ee.ellipsis_len, 0);
+            assert!(bounds.contains(&ee.head) && bounds.contains(&ee.tail), "w={w}: {ee:?}");
+        }
+    }
+}
+
+#[test]
+fn truncate_middle_with_cold_alloc_cache_isolation_links_and_max_lines() {
+    use crate::{MiddleTruncate, TextEdit, text_input};
+
+    // Default MiddleTruncate matches truncate_middle without allocating TextCold.
+    let default_el = crate::text(PATH).truncate_middle_with(MiddleTruncate::default());
+    assert!(default_el.text.as_ref().unwrap().cold.get().is_none());
+
+    // Calling truncate_middle / truncate clears any prior custom middle_truncate options.
+    let cleared = crate::text(PATH)
+        .truncate_middle_with(MiddleTruncate::tail(5).ellipsis("..."))
+        .truncate_middle();
+    assert!(cleared.text.as_ref().unwrap().cold.middle_truncate.is_none());
+
+    // Preserves explicit min_w and sub-unit flex_shrink; text_input ignores it.
+    let constrained = crate::text(PATH)
+        .min_w(80.0)
+        .shrink_by(0.1)
+        .truncate_middle_with(MiddleTruncate::tail(6).ellipsis("..."));
+    assert_eq!(constrained.style.flex_shrink(), 0.1);
+    assert!(!constrained.style.min_size().width.is_auto());
+
+    let edit = TextEdit::new(PATH.to_owned());
+    let inp = text_input(&edit, style()).truncate_middle_with(MiddleTruncate::tail(6).ellipsis("..."));
+    let inp_t = inp.text.as_ref().unwrap();
+    assert!(!inp_t.truncate && inp_t.elide == Elide::End && inp_t.cold.middle_truncate.is_none());
+
+    // Identical content + width with distinct options get distinct elision cache entries, and
+    // mutating options invalidates keep_epoch and updates the cut.
+    const FILE: &str = "quarterly_financial_report_revised_final_v3.pdf";
+    let mut rt = Runtime::new(
+        MiddleTruncate::tail(4).ellipsis("…"),
+        |opt: &MiddleTruncate, _| {
+            let link_start = FILE.len() - 4;
+            let spans = vec![Span { mono: true, bg: Some(pill()), ..Span::new(link_start, FILE.len()) }];
+            col()
+                .w(180.0)
+                .child(crate::text(FILE).key("a").font(style()).truncate_middle_with(opt.clone()))
+                .child(
+                    rich(FILE, spans)
+                        .key("b")
+                        .font(style())
+                        .link(Link::new(link_start..FILE.len(), "ext"))
+                        .on_link(|_: &mut MiddleTruncate, _, _| {})
+                        .truncate_middle_with(MiddleTruncate::tail(10).ellipsis(" ⋯ ")),
+                )
+                .child(
+                    crate::text(FILE)
+                        .key("clamp_after")
+                        .w(120.0)
+                        .font(style())
+                        .max_lines(2)
+                        .elide_middle_with(MiddleTruncate::tail(7).ellipsis("...")),
+                )
+                .child(
+                    crate::text(FILE)
+                        .key("clamp_before")
+                        .w(120.0)
+                        .font(style())
+                        .elide_middle_with(MiddleTruncate::tail(7).ellipsis("..."))
+                        .max_lines(2),
+                )
+        },
+        (240.0, 160.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    fn node_by<'a>(rt: &'a Runtime<MiddleTruncate>, k: &str) -> &'a Node {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+    }
+    let ea0 = node_by(&rt, "a").elided.expect("a elides");
+    let eb = node_by(&rt, "b").elided.expect("b elides");
+    assert_eq!(&FILE[ea0.tail..], ".pdf");
+    assert_eq!(ea0.ellipsis_len, "…".len());
+    assert_eq!(&FILE[eb.tail..], "nal_v3.pdf");
+    assert_eq!(eb.ellipsis_len, " ⋯ ".len());
+    assert!(rt.elements().iter().any(|el| el.path.ends_with("#link-0")), "tail link after 5-byte ellipsis stays active");
+
+    // Multi-line elide_middle_with is order-independent and preserves tail with custom ellipsis.
+    let ca = node_by(&rt, "clamp_after").elided.expect("clamp_after elides");
+    let cb = node_by(&rt, "clamp_before").elided.expect("clamp_before elides");
+    assert_eq!(ca, cb);
+    assert_eq!(&FILE[ca.tail..], "_v3.pdf");
+    assert_eq!(ca.ellipsis_len, 3);
+    let ca_lines = node_by(&rt, "clamp_after").text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().len();
+    assert!(ca_lines <= 2);
+
+    // Changing MiddleTruncate options on node "a" updates its elided cut and epoch.
+    let epoch_before = node_by(&rt, "a").epoch;
+    rt.update(|opt, _| *opt = MiddleTruncate::tail(7).ellipsis("..."));
+    rt.frame(0.1);
+    let ea1 = node_by(&rt, "a").elided.expect("a still elides");
+    assert_eq!(&FILE[ea1.tail..], "_v3.pdf");
+    assert_eq!(ea1.ellipsis_len, 3);
+    assert_ne!(node_by(&rt, "a").epoch, epoch_before);
 }

@@ -111,7 +111,7 @@ impl Placement {
     }
 }
 
-fn anchor_origin(side: Side, align: Align) -> Vec2 {
+pub(crate) fn anchor_origin(side: Side, align: Align) -> Vec2 {
     let along = match align {
         Align::Start => 0.0,
         Align::Center => 0.5,

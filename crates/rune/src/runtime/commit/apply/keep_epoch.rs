@@ -89,7 +89,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
     let crate::el::TextCold {
         live, positioned, links, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
         caret, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
-        text_indent, hanging_indent, align_y, fade_em, strikes, overlines, span_boxes, no_wrap_ranges,
+        text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, overlines, span_boxes, no_wrap_ranges,
         span_styles, font_features, mono_tab_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
@@ -121,6 +121,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.hanging_indent == *hanging_indent
         && a.align_y == *align_y
         && a.fade_em.to_bits() == fade_em.to_bits()
+        && a.middle_truncate == *middle_truncate
         && a.strikes == *strikes
         && a.overlines == *overlines
         && a.span_boxes == *span_boxes
@@ -273,11 +274,12 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
         (None, None) => true,
         (Some(x), Some(y)) => {
             let crate::el::DropSpec {
-                on_drop, on_drop_handles, accepts, accepts_drag, feedback, on_hover,
+                on_drop, on_drop_handles, on_drop_text, accepts, accepts_drag, feedback, on_hover,
                 on_reject, on_reject_handles, on_reject_hover, on_move, on_hover_within, on_move_within,
             } = &**y;
             x.on_drop.is_some() == on_drop.is_some()
                 && x.on_drop_handles.is_some() == on_drop_handles.is_some()
+                && x.on_drop_text.is_some() == on_drop_text.is_some()
                 && x.accepts.is_some() == accepts.is_some()
                 && x.accepts_drag.is_some() == accepts_drag.is_some()
                 && x.feedback.is_some() == feedback.is_some()
@@ -435,7 +437,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         transition, transition_motion, enter_in_instant, matched, matched_motion, above,
         above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, sticky,
         growth, glide, a11y, pixel_aspect, aspect_fit, material, help, help_icons, help_cut,
-        help_side, help_delay, help_anchor, help_open, data,
+        help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -485,6 +487,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && a.help_open == *help_open
         && a.data.len() == data.len()
         && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+        && a.trailing_space_on_double_click == *trailing_space_on_double_click
 }
 
 fn same_node(

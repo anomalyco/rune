@@ -48,8 +48,8 @@ impl Tx {
     /// ```
     pub fn pressing(&self) -> bool { self.pressing }
 
-    /// Whether this `on_press` came from a touch tap. A mouse click, keyboard
-    /// activation or accessibility action returns false, including on touch-capable hosts.
+    /// Whether this `on_press` or `on_double_press` came from a touch tap. A mouse click,
+    /// keyboard activation or accessibility action returns false, including on touch-capable hosts.
     pub fn touch_tap(&self) -> bool { self.touch_tap }
 
     /// In [`El::on_press_tx`](crate::El::on_press_tx),

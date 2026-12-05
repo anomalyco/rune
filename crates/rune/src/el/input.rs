@@ -201,8 +201,8 @@ pub struct InputSpec {
     pub selection: Color,
     /// One unwrapped line that scrolls sideways to keep the caret visible, like `<input>`.
     pub single_line: bool,
-    /// [`El::max_len`]: the most characters the field takes.
-    pub(crate) max_len: Option<usize>,
+    /// [`El::max_len`] / [`El::input_budget`]: optional length budget override for the field.
+    pub(crate) input_budget: Option<crate::edit::InputBudget>,
     /// `placeholder_color`, `caret` and `selection` came from [`El::placeholder`], [`El::caret`]
     /// and [`El::selection_color`]; otherwise they follow the field's text colour ([`El::color`],
     /// else [`Cx::foreground`](crate::Cx::foreground), else white).
@@ -321,7 +321,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         caret: Color::WHITE,
         selection: DEFAULT_SELECTION,
         single_line: false,
-        max_len: None,
+        input_budget: None,
         placeholder_inked: false,
         caret_inked: false,
         caret_blink: true,
@@ -394,9 +394,20 @@ impl El {
     /// composition shows in full while it's composed; only what's committed is cut. Rich paste
     /// takes the plain text. Text the app sets longer stays, only kept from growing.
     pub fn max_len(mut self, n: usize) -> Self {
+        self.input_budget(crate::edit::InputBudget::chars(n))
+    }
+
+    /// Configure a length budget on this text field (counting unit and enforcement scope).
+    ///
+    /// Use [`InputBudget::utf16_user`](crate::InputBudget::utf16_user) for browser HTML
+    /// `maxlength` / JS `String.length` parity: UTF-16 code units (surrogate pairs such as emoji
+    /// count as 2) enforced on user typing, paste, and IME commits with a shared budget across
+    /// multi-caret insertions, while programmatic [`TextEdit::insert`](crate::TextEdit::insert)
+    /// and active [`Ime::Preedit`](crate::Ime::Preedit) stay unrestricted.
+    pub fn input_budget(mut self, budget: crate::edit::InputBudget) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            i.max_len = Some(n);
-            i.edit.set_max_len(Some(n));
+            i.input_budget = Some(budget);
+            i.edit.set_input_budget(Some(budget));
         }
         self
     }

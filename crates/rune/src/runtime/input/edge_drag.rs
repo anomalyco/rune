@@ -121,6 +121,7 @@ impl RuntimeCore {
             cancelled,
             escaped,
             rtl: n.flow == crate::el::Flow::Rtl,
+            touch: true,
             window: [x, y],
             screen: self.screen_at(x, y),
             edge: Some(edge),

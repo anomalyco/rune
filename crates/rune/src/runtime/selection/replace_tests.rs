@@ -362,6 +362,7 @@ fn edit_override_guard_and_panicking_paste_hook_restore_all_overrides() {
                 concealed: Some(vec![2..4]),
                 replacements: Some(vec![(4..6, "YY".into())]),
                 byte_order: Some(true),
+                input_budget: None,
             },
         );
         assert_eq!(g.concealed(), &[2..4]);

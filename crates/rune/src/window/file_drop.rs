@@ -38,9 +38,41 @@ pub(crate) enum FileStep {
         operation: Option<crate::DragOperation>,
     },
     Drop(Vec<PathBuf>, Option<(f32, f32)>),
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    EnterTextWith {
+        at: (f32, f32),
+        mods: crate::Mods,
+        allowed: crate::DragOperations,
+        operation: Option<crate::DragOperation>,
+    },
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    EnterFilesAndTextWith {
+        paths: Vec<PathBuf>,
+        at: (f32, f32),
+        mods: crate::Mods,
+        allowed: crate::DragOperations,
+        operation: Option<crate::DragOperation>,
+    },
     #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     DropWith {
         paths: Vec<PathBuf>,
+        at: (f32, f32),
+        mods: crate::Mods,
+        allowed: crate::DragOperations,
+        operation: Option<crate::DragOperation>,
+    },
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    DropTextWith {
+        text: String,
+        at: (f32, f32),
+        mods: crate::Mods,
+        allowed: crate::DragOperations,
+        operation: Option<crate::DragOperation>,
+    },
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    DropFilesAndTextWith {
+        paths: Vec<PathBuf>,
+        text: String,
         at: (f32, f32),
         mods: crate::Mods,
         allowed: crate::DragOperations,
@@ -98,8 +130,24 @@ impl FileDrop {
                     rt.drop_files(paths, at);
                     true
                 }
+                FileStep::EnterTextWith { at, mods, allowed, operation } => {
+                    rt.drag_text_with_selected(Some(view_at(at)), mods, allowed, operation);
+                    true
+                }
+                FileStep::EnterFilesAndTextWith { paths, at, mods, allowed, operation } => {
+                    rt.drag_files_and_text_with_selected(paths, Some(view_at(at)), mods, allowed, operation);
+                    true
+                }
                 FileStep::DropWith { paths, at, mods, allowed, operation } => {
                     rt.drop_files_with(paths, Some(view_at(at)), mods, allowed, operation);
+                    true
+                }
+                FileStep::DropTextWith { text, at, mods, allowed, operation } => {
+                    rt.drop_text_with(text, Some(view_at(at)), mods, allowed, operation);
+                    true
+                }
+                FileStep::DropFilesAndTextWith { paths, text, at, mods, allowed, operation } => {
+                    rt.drop_files_and_text_with(paths, text, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
                 FileStep::Leave => {

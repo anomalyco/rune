@@ -264,6 +264,7 @@ pub(crate) fn hash_anim<H: std::hash::Hasher>(anim: &Anim, state: &mut H) {
         rune_motion::Blend::Auto => 0u8,
         rune_motion::Blend::Merge => 1u8,
         rune_motion::Blend::Additive => 2u8,
+        rune_motion::Blend::Proportional => 3u8,
     };
     f32_hash_bits(anim.delay).hash(state);
     blend.hash(state);

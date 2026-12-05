@@ -112,15 +112,21 @@ fn word_ends(text: &str) -> impl Iterator<Item = usize> {
     rune_text::segmenter::word_ends(text).into_iter()
 }
 
+/// Widens a double-click's word `(a, b)` over immediately following spaces and tabs when
+/// `enabled` is true; line breaks and whitespace-only words stay untouched.
+pub(crate) fn with_trailing_space_if(text: &str, (a, b): (usize, usize), enabled: bool) -> (usize, usize) {
+    if !enabled || b > text.len() || text[a..b].trim().is_empty() {
+        return (a, b);
+    }
+    (a, text.len() - text[b..].trim_start_matches([' ', '\t']).len())
+}
+
 /// A double-click's word on Windows takes the spaces after it along, as Chromium's does there
 /// (`select_trailing_whitespace_enabled`, measured on official OpenCode Desktop 2.4.0: `aaa bbb`
 /// selects `aaa `, `trail  ` selects `trail  `); a line break stays out, and a drag from it
 /// extends by plain words. Elsewhere the word as it is.
-pub(crate) fn with_trailing_space(text: &str, (a, b): (usize, usize)) -> (usize, usize) {
-    if !cfg!(target_os = "windows") || b > text.len() || text[a..b].trim().is_empty() {
-        return (a, b);
-    }
-    (a, text.len() - text[b..].trim_start_matches([' ', '\t']).len())
+pub(crate) fn with_trailing_space(text: &str, range: (usize, usize)) -> (usize, usize) {
+    with_trailing_space_if(text, range, cfg!(target_os = "windows"))
 }
 /// The selection a drag from unit range `origin` to unit range `at` makes: (anchor, focus).
 pub(crate) fn extend(origin: (usize, usize), at: (usize, usize)) -> (usize, usize) {
@@ -827,6 +833,17 @@ mod tests {
         assert_eq!(super::with_trailing_space("trail  ", (0, 5)), if win { (0, 7) } else { (0, 5) });
         assert_eq!(super::with_trailing_space("end\nnext", (0, 3)), (0, 3), "a line break stays out");
         assert_eq!(super::with_trailing_space("a  b", (1, 3)), (1, 3), "a run of spaces takes nothing more");
+        let line = "var config = ParseConfig(path) ?? Default;";
+        assert_eq!(super::with_trailing_space_if(line, (0, 3), true), (0, 4));
+        assert_eq!(super::with_trailing_space_if(line, (0, 3), false), (0, 3));
+        assert_eq!(super::with_trailing_space_if(line, (4, 10), true), (4, 11));
+        assert_eq!(super::with_trailing_space_if(line, (4, 10), false), (4, 10));
+        assert_eq!(super::with_trailing_space_if(line, (13, 24), true), (13, 24));
+        assert_eq!(super::with_trailing_space_if("key\t\tval", (0, 3), true), (0, 5));
+        assert_eq!(super::with_trailing_space_if("key\t\tval", (0, 3), false), (0, 3));
+        assert_eq!(super::with_trailing_space_if("trail  ", (0, 5), false), (0, 5));
+        assert_eq!(super::with_trailing_space_if("end\r\nnext", (0, 3), true), (0, 3));
+        assert_eq!(super::with_trailing_space_if("a  b", (1, 3), true), (1, 3));
     }
 
     #[test]

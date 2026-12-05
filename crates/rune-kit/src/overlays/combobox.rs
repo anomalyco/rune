@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use rune::machine::Effects;
 use rune::{Color, El, Icon, TextEdit, Tx, col, el, icon, row};
+use super::overlay::{anchor_trigger, trigger_key};
 use super::popup_list::{PopupHandlers, PopupListCore, PopupRows};
 use super::popover::PopupSurface;
 use crate::list_nav::{NavAction, NavPolicy, page_size};
@@ -20,6 +21,16 @@ pub struct ComboboxOption {
 impl ComboboxOption {
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
         Self { id: id.into(), label: label.into(), detail: String::new(), disabled: false }
+    }
+    /// Secondary muted text shown after [`Self::label`] (and searched by the built-in filter).
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+    /// Marks this option as disabled (skipped by keyboard navigation and cannot be chosen).
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 }
 
@@ -108,6 +119,41 @@ impl ComboboxState {
     }
 }
 
+type FilterFn = Rc<dyn Fn(&[ComboboxOption], &str) -> Vec<usize>>;
+type RowContentFn = Rc<dyn Fn(&ComboboxOption, bool) -> El>;
+type RowLeadingFn = Rc<dyn Fn(&ComboboxOption) -> Option<El>>;
+type RowTrailingFn = Rc<dyn Fn(&ComboboxOption, bool) -> Option<El>>;
+
+#[derive(Clone, Default)]
+enum FilterMode {
+    #[default]
+    BuiltIn,
+    External,
+    Custom(FilterFn),
+}
+
+impl FilterMode {
+    fn apply(&self, options: &[ComboboxOption], query: &str) -> Vec<usize> {
+        match self {
+            Self::BuiltIn => filtered(options, query),
+            Self::External => (0..options.len()).collect(),
+            Self::Custom(f) => {
+                let mut seen = vec![false; options.len()];
+                f(options, query)
+                    .into_iter()
+                    .filter(|&i| match seen.get_mut(i) {
+                        Some(slot) if !*slot => {
+                            *slot = true;
+                            true
+                        }
+                        _ => false,
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
 // Case-insensitive subsequence matching; contiguous matches and word starts rank first.
 fn score(query: &str, value: &str) -> Option<i32> {
     let needle: Vec<_> = query.chars().collect();
@@ -141,20 +187,36 @@ enum SearchKeyOutcome {
     Choose(String),
 }
 
-fn toggle_combobox(state: &mut ComboboxState, current: Option<&str>, key: &str, tx: &mut Tx) {
+fn toggle_combobox(state: &mut ComboboxState, current: Option<&str>, key: &str, tx: &mut Tx) -> bool {
+    let cleared = !state.is_open() && !state.search.text.is_empty();
     for effect in state.step(ComboboxEvent::Toggle { current }) {
         match effect { ComboboxEffect::Reveal(id) => tx.scroll_into_view(format!("{key}-option-{id}")) }
     }
+    cleared && state.is_open()
 }
 
-fn on_search_change(state: &mut ComboboxState, options: &[ComboboxOption], key: &str, tx: &mut Tx) {
+fn on_search_change(state: &mut ComboboxState, options: &[ComboboxOption], filter: &FilterMode, key: &str, tx: &mut Tx) {
     state.step(ComboboxEvent::Edited);
-    if let Some(i) = filtered(options, &state.search.text).into_iter().find(|i| !options[*i].disabled) {
+    // External mode supplies a fresh pre-filtered slice on the next view commit, so the captured
+    // slice's first option can be absent or re-ranked; `reveal_selected` reveals the new first
+    // enabled row when that commit lands.
+    if matches!(filter, FilterMode::External) {
+        return;
+    }
+    if let Some(i) = filter.apply(options, &state.search.text).into_iter().find(|&i| !options[i].disabled) {
         tx.scroll_into_view(format!("{key}-option-{}", options[i].id));
     }
 }
 
-fn handle_search_key(state: &mut ComboboxState, options: &[ComboboxOption], key: &str, page: usize, ev: &rune::KeyEvent, tx: &mut Tx) -> SearchKeyOutcome {
+fn handle_search_key(
+    state: &mut ComboboxState,
+    options: &[ComboboxOption],
+    filter: &FilterMode,
+    key: &str,
+    page: usize,
+    ev: &rune::KeyEvent,
+    tx: &mut Tx,
+) -> SearchKeyOutcome {
     if state.search.preedit().is_some() { return SearchKeyOutcome::Ignored; }
     let Some(action) = NavPolicy::search_list(state.search.text.is_empty()).decode(ev, page) else {
         return SearchKeyOutcome::Ignored;
@@ -163,8 +225,8 @@ fn handle_search_key(state: &mut ComboboxState, options: &[ComboboxOption], key:
         if !tx.key_repeat() { state.close(); }
         return SearchKeyOutcome::Handled;
     }
-    let choices = filtered(options, &state.search.text);
-    let enabled: Vec<_> = choices.into_iter().filter(|i| !options[*i].disabled).collect();
+    let choices = filter.apply(options, &state.search.text);
+    let enabled: Vec<_> = choices.into_iter().filter(|&i| !options[i].disabled).collect();
     let active = state.active_index(options, &enabled);
     match action {
         NavAction::Activate => {
@@ -174,9 +236,8 @@ fn handle_search_key(state: &mut ComboboxState, options: &[ComboboxOption], key:
             selected.map_or(SearchKeyOutcome::Handled, SearchKeyOutcome::Choose)
         }
         NavAction::Move { step, .. } => {
-            if !enabled.is_empty() {
-                let index = active.and_then(|i| enabled.iter().position(|v| *v == i));
-                let next = step.target(index, enabled.len(), true).unwrap();
+            let index = active.and_then(|i| enabled.iter().position(|v| *v == i));
+            if !enabled.is_empty() && let Some(next) = step.target(index, enabled.len(), true) {
                 let id = options[enabled[next]].id.clone();
                 for effect in state.step(ComboboxEvent::Highlight { id, reveal: true }) {
                     match effect { ComboboxEffect::Reveal(id) => tx.scroll_into_view(format!("{key}-option-{id}")) }
@@ -196,11 +257,12 @@ fn on_option_hover(state: &mut ComboboxState, options: &[ComboboxOption], choice
 
 type Access<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ComboboxState>;
 type Choose<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
+type SearchChange<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 
 trait ComboboxBind {
     fn bind_trigger(&self, trigger: El, current: Option<String>, key: String) -> El;
     fn bind_popover(&self, popover: Popover) -> Popover;
-    fn bind_field(&self, field: TextInput, options: Rc<Vec<ComboboxOption>>, key: String, page: usize) -> TextInput;
+    fn bind_field(&self, field: TextInput, options: Rc<Vec<ComboboxOption>>, filter: FilterMode, key: String, page: usize) -> TextInput;
     fn build_list(&self, list: PopupListCore, options: Rc<Vec<ComboboxOption>>, choices: Rc<[usize]>, k: &Kit) -> El;
 }
 
@@ -211,30 +273,61 @@ struct ComboRows {
     current: Option<String>,
     check: &'static Icon,
     ink: Color,
+    show_check: bool,
+    leading: Option<RowLeadingFn>,
+    trailing: Option<RowTrailingFn>,
+    render_option: Option<RowContentFn>,
 }
 
 impl PopupRows for ComboRows {
     fn len(&self) -> usize { self.choices.len() }
-    fn id(&self, i: usize) -> &str { &self.options[self.choices[i]].id }
+    fn id(&self, i: usize) -> Cow<'_, str> { Cow::Borrowed(&self.options[self.choices[i]].id) }
     fn disabled(&self, i: usize) -> bool { self.options[self.choices[i]].disabled }
     fn item(&self, i: usize) -> Cow<'_, PopupItem> {
         let option = &self.options[self.choices[i]];
         let chosen = self.current.as_deref() == Some(option.id.as_str());
-        Cow::Owned(PopupItem::new(&option.id, &option.label).description(&option.detail).disabled(option.disabled).trailing(
-            icon(self.check, 14.0).color(self.ink).opacity(if chosen { 1.0 } else { 0.0 }),
-        ))
+        let mut item = PopupItem::new(&option.id, &option.label).disabled(option.disabled);
+        if let Some(leading) = self.leading.as_ref().and_then(|f| f(option)) {
+            item = item.leading(leading);
+        }
+        if let Some(render) = &self.render_option {
+            item = item.label_with(render(option, chosen));
+        } else {
+            item = item.description(&option.detail);
+        }
+        let check = self.show_check.then(|| {
+            icon(self.check, 14.0).color(self.ink).opacity(if chosen { 1.0 } else { 0.0 })
+        });
+        let extra_trailing = self.trailing.as_ref().and_then(|f| f(option, chosen));
+        let trailing = match (extra_trailing, check) {
+            (Some(extra), Some(check)) => Some(row().gap(6.0).center_y().child(extra).child(check)),
+            (Some(extra), None) => Some(extra),
+            (None, Some(check)) => Some(check),
+            (None, None) => None,
+        };
+        if let Some(trailing) = trailing {
+            item = item.trailing(trailing);
+        }
+        Cow::Owned(item)
     }
 }
 
 struct ComboboxHandlers<S> {
     access: Access<S>,
     choose: Option<Choose<S>>,
+    search_change: Option<SearchChange<S>>,
 }
 
 impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
     fn bind_trigger(&self, trigger: El, current: Option<String>, key: String) -> El {
         let access = self.access.clone();
-        trigger.on_press_tx(move |s: &mut S, tx| toggle_combobox(access(s), current.as_deref(), &key, tx))
+        let search_change = self.search_change.clone();
+        trigger.on_press_tx(move |s: &mut S, tx| {
+            let cleared = toggle_combobox(access(s), current.as_deref(), &key, tx);
+            if cleared && let Some(cb) = &search_change {
+                cb(s, "", tx);
+            }
+        })
     }
 
     fn bind_popover(&self, popover: Popover) -> Popover {
@@ -242,13 +335,23 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         popover.on_close(move |s: &mut S| access(s).close())
     }
 
-    fn bind_field(&self, field: TextInput, options: Rc<Vec<ComboboxOption>>, key: String, page: usize) -> TextInput {
+    fn bind_field(&self, field: TextInput, options: Rc<Vec<ComboboxOption>>, filter: FilterMode, key: String, page: usize) -> TextInput {
         let (edit_access, change_access, key_access) = (self.access.clone(), self.access.clone(), self.access.clone());
-        let (change_options, change_key, choose) = (options.clone(), key.clone(), self.choose.clone());
+        let (change_options, change_filter, change_key) = (options.clone(), filter.clone(), key.clone());
+        let (choose, search_change) = (self.choose.clone(), self.search_change.clone());
         field
             .on_edit(move |s: &mut S| &mut edit_access(s).search)
-            .on_change(move |s: &mut S, tx| on_search_change(change_access(s), &change_options, &change_key, tx))
-            .on_key(move |s: &mut S, ev, tx| match handle_search_key(key_access(s), &options, &key, page, ev, tx) {
+            .on_change(move |s: &mut S, tx| {
+                let query = {
+                    let state = change_access(s);
+                    on_search_change(state, &change_options, &change_filter, &change_key, tx);
+                    search_change.as_ref().map(|_| state.search.text.clone())
+                };
+                if let (Some(cb), Some(query)) = (&search_change, query) {
+                    cb(s, &query, tx);
+                }
+            })
+            .on_key(move |s: &mut S, ev, tx| match handle_search_key(key_access(s), &options, &filter, &key, page, ev, tx) {
                 SearchKeyOutcome::Ignored => false,
                 SearchKeyOutcome::Handled => true,
                 SearchKeyOutcome::Choose(selected) => {
@@ -262,6 +365,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         let (hover_access, choose_access, choose) = (self.access.clone(), self.access.clone(), self.choose.clone());
         let handlers: PopupHandlers<S> = PopupHandlers {
             on_active: Some(Rc::new(move |s: &mut S, i| on_option_hover(hover_access(s), &options, &choices, i))),
+            on_hover_change: None,
             on_choose: Some(Rc::new(move |s: &mut S, id: &str, tx: &mut Tx| {
                 choose_access(s).close();
                 if let Some(choose) = &choose { choose(s, id, tx); }
@@ -276,7 +380,9 @@ struct ComboboxCore {
     key: String,
     state: ComboboxState,
     options: Rc<Vec<ComboboxOption>>,
+    filter: FilterMode,
     current: Option<String>,
+    current_label: Option<String>,
     placeholder: String,
     search_placeholder: Option<String>,
     search_label: Option<String>,
@@ -285,6 +391,11 @@ struct ComboboxCore {
     max_height: f32,
     placement: Placement,
     trigger: Option<El>,
+    footer: Option<El>,
+    show_check: bool,
+    leading: Option<RowLeadingFn>,
+    trailing: Option<RowTrailingFn>,
+    render_option: Option<RowContentFn>,
     disabled: bool,
     animate_filtering: bool,
     label: Option<String>,
@@ -298,7 +409,9 @@ impl ComboboxCore {
             key,
             state: state.clone(),
             options: Rc::new(options.to_vec()),
+            filter: FilterMode::BuiltIn,
             current: None,
+            current_label: None,
             placeholder: String::new(),
             search_placeholder: None,
             search_label: None,
@@ -307,6 +420,11 @@ impl ComboboxCore {
             max_height: 192.0,
             placement: Placement::BottomStart,
             trigger: None,
+            footer: None,
+            show_check: true,
+            leading: None,
+            trailing: None,
+            render_option: None,
             disabled: false,
             animate_filtering: false,
             label: None,
@@ -315,28 +433,38 @@ impl ComboboxCore {
         }
     }
 
-    fn build(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn ComboboxBind) -> El {
+    fn name(&self) -> String {
+        self.label.clone().unwrap_or_else(|| self.placeholder.clone())
+    }
+
+    fn make_trigger(&mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
+        let name = self.name();
         let selected = self.options.iter().find(|o| Some(&o.id) == self.current.as_ref());
-        let name = self.label.clone().unwrap_or_else(|| self.placeholder.clone());
-        let mut trigger = match self.trigger {
+        let trigger_label = self.current_label.as_deref().or_else(|| selected.map(|o| o.label.as_str()));
+        let mut trigger = match self.trigger.take() {
             Some(trigger) => trigger,
             None => Select::new::<&str>(format!("{}-value", self.key), &[])
-                .current(selected.map(|o| o.label.as_str())).placeholder(self.placeholder).label(name.clone())
+                .current(trigger_label).placeholder(self.placeholder.clone()).label(name)
                 .appearance(SelectAppearance::Field).width(self.width).disabled(self.disabled)
                 .trigger(k),
         };
         if !self.disabled {
             trigger = bind.bind_trigger(trigger, self.current.clone(), self.key.clone());
         }
-        let mut popover = Popover::new(&self.key).trigger(trigger).label(name.clone()).placement(self.placement).padding(0.0)
+        trigger
+    }
+
+    fn build_open_popover(self, k: &Kit, trigger: Option<El>, bind: &dyn ComboboxBind) -> Popover {
+        let name = self.name();
+        let mut popover = Popover::new(&self.key).label(name.clone()).placement(self.placement).padding(0.0)
             .width(self.width)
-            .open(self.state.is_open() && !self.disabled);
+            .open(true);
+        if let Some(trigger) = trigger { popover = popover.trigger(trigger); }
         if let Some(sigma) = self.surface.backdrop_blur { popover = popover.backdrop_blur(sigma); }
         if let Some(fill) = self.surface.surface_fill { popover = popover.surface_fill(fill); }
         if self.modal_wheel_outside { popover = popover.modal_wheel_outside(true); }
         let popover = bind.bind_popover(popover);
-        if !self.state.is_open() || self.disabled { return popover.build(k, layer); }
-        let choices: Rc<[usize]> = filtered(&self.options, &self.state.search.text).into();
+        let choices: Rc<[usize]> = self.filter.apply(&self.options, &self.state.search.text).into();
         let active = self.state.active_index(&self.options, &choices);
         let page = page_size(self.max_height, k.popup_row_metrics().height);
         // The search field sits borderless over a divider: the open popover is its frame, and the
@@ -355,7 +483,7 @@ impl ComboboxCore {
             .active_descendant(active.map(|i| format!("{}-option-{}", self.key, self.options[i].id)));
         // Without it, an edit's commit is instant: the filtered rows and the height land with the text.
         if self.animate_filtering { field = field.animate_edit_layout(); }
-        let field = bind.bind_field(field, self.options.clone(), self.key.clone(), page).build(k).key("search");
+        let field = bind.bind_field(field, self.options.clone(), self.filter, self.key.clone(), page).build(k).key("search");
         let active_pos = active.and_then(|orig| choices.iter().position(|&c| c == orig));
         let rows = ComboRows {
             options: self.options.clone(),
@@ -363,6 +491,10 @@ impl ComboboxCore {
             current: self.current,
             check: k.glyph.check_small,
             ink: k.c.icon_base,
+            show_check: self.show_check,
+            leading: self.leading,
+            trailing: self.trailing,
+            render_option: self.render_option,
         };
         let mut list = PopupListCore::new(self.key, String::new());
         list.label = Some(name);
@@ -372,11 +504,37 @@ impl ComboboxCore {
         list.empty = self.empty;
         let list = bind.build_list(list, self.options, choices, k);
         let results = col().key("results").w_full().padding(4.0).shrink().min_h(0.0).child(list);
-        let body = col().w_full().shrink().min_h(0.0)
+        let mut body = col().w_full().shrink().min_h(0.0)
             .child(row().key("header").w_full().px(4.0).child(field))
             .child(el().key("divider").w_full().h(1.0).fill(k.c.border_weak).a11y_hidden())
             .child(results);
-        popover.child(body).build(k, layer)
+        if let Some(footer) = self.footer {
+            body = body
+                .child(el().key("footer-divider").w_full().h(1.0).fill(k.c.border_weak).a11y_hidden())
+                .child(col().key("footer").w_full().child(footer));
+        }
+        popover.child(body)
+    }
+
+    fn build_trigger(mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
+        let open = self.state.is_open() && !self.disabled;
+        let trigger = self.make_trigger(k, bind);
+        anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(open)))
+    }
+
+    fn build_overlay(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn ComboboxBind) {
+        if !self.state.is_open() || self.disabled {
+            return;
+        }
+        let _anchor = self.build_open_popover(k, None, bind).build(k, layer);
+    }
+
+    fn build(mut self, k: &Kit, layer: &mut Vec<El>, bind: &dyn ComboboxBind) -> El {
+        let trigger = self.make_trigger(k, bind);
+        if !self.state.is_open() || self.disabled {
+            return anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(false)));
+        }
+        self.build_open_popover(k, Some(trigger), bind).build(k, layer)
     }
 }
 
@@ -390,12 +548,22 @@ pub struct Combobox<S> {
 impl<S: 'static> Combobox<S> {
     pub fn new(key: impl Into<String>, state: &ComboboxState, options: &[ComboboxOption],
         access: impl for<'a> Fn(&'a mut S) -> &'a mut ComboboxState + 'static) -> Self {
-        Self { core: ComboboxCore::new(key.into(), state, options), handlers: ComboboxHandlers { access: Rc::new(access), choose: None } }
+        Self {
+            core: ComboboxCore::new(key.into(), state, options),
+            handlers: ComboboxHandlers { access: Rc::new(access), choose: None, search_change: None },
+        }
     }
     /// The accessible name: what the choice is for ("Model"). The chosen option is read as its
     /// value; without it the placeholder names the field.
     pub fn label(mut self, text: impl Into<String>) -> Self { self.core.label = Some(text.into()); self }
     pub fn current(mut self, id: Option<&str>) -> Self { self.core.current = id.map(str::to_owned); self }
+    /// Explicit label shown on the default field trigger instead of looking up [`Self::current`]
+    /// inside `options`. Useful with [`Self::external_filter`] (when a query hides the chosen
+    /// option) or [`Self::build_trigger`] inside a `rune::memo` subtree passed an empty slice.
+    pub fn current_label(mut self, label: Option<&str>) -> Self {
+        self.core.current_label = label.map(str::to_owned);
+        self
+    }
     pub fn placeholder(mut self, text: impl Into<String>) -> Self { self.core.placeholder = text.into(); self }
     pub fn search_placeholder(mut self, text: impl Into<String>) -> Self { self.core.search_placeholder = Some(text.into()); self }
     /// The accessible name for the popover's search input (the web's `aria-label`), for
@@ -417,6 +585,113 @@ impl<S: 'static> Combobox<S> {
     /// ```
     pub fn search_label(mut self, text: impl Into<String>) -> Self { self.core.search_label = Some(text.into()); self }
     pub fn empty_message(mut self, text: impl Into<String>) -> Self { self.core.empty = text.into(); self }
+    /// Skips the built-in subsequence filter when `true` and renders `options` in slice order as
+    /// supplied by the caller (for pre-filtered, locale-folded, domain-ranked, or pinned results).
+    /// Passing `false` restores the built-in filter; last call among `external_filter`,
+    /// [`Self::filter`], and [`Self::filter_with`] wins.
+    ///
+    /// ```
+    /// # use rune_kit::{Combobox, ComboboxOption, ComboboxState};
+    /// # struct App { combo: ComboboxState }
+    /// # let s = App { combo: ComboboxState::default() };
+    /// # let prefiltered = [ComboboxOption::new("epsg:4326", "WGS 84")];
+    /// let _combo = Combobox::new("crs", &s.combo, &prefiltered, |s: &mut App| &mut s.combo)
+    ///     .external_filter(true);
+    /// ```
+    pub fn external_filter(mut self, enabled: bool) -> Self {
+        self.core.filter = if enabled { FilterMode::External } else { FilterMode::BuiltIn };
+        self
+    }
+    /// Filters `options` with a caller predicate receiving each option and the raw (unfolded)
+    /// search query, preserving original slice order. Also invoked when the query is empty.
+    /// Last call among [`Self::external_filter`], `filter`, and [`Self::filter_with`] wins.
+    ///
+    /// ```
+    /// # use rune_kit::{Combobox, ComboboxOption, ComboboxState};
+    /// # struct App { combo: ComboboxState }
+    /// # let s = App { combo: ComboboxState::default() };
+    /// # let options = [ComboboxOption::new("ist", "İstanbul")];
+    /// let _combo = Combobox::new("city", &s.combo, &options, |s: &mut App| &mut s.combo)
+    ///     .filter(|opt, query| query.is_empty() || opt.label.contains(query));
+    /// ```
+    pub fn filter(mut self, predicate: impl Fn(&ComboboxOption, &str) -> bool + 'static) -> Self {
+        self.core.filter = FilterMode::Custom(Rc::new(move |options, query| {
+            options.iter().enumerate().filter_map(|(i, option)| predicate(option, query).then_some(i)).collect()
+        }));
+        self
+    }
+    /// Filters and ranks `options` with a caller function receiving the full option slice and the
+    /// raw search query, returning indices into `options` in display order (such as pinned rows
+    /// above domain-ranked matches). Out-of-bounds and duplicate indices are ignored.
+    /// Last call among [`Self::external_filter`], [`Self::filter`], and `filter_with` wins.
+    pub fn filter_with(mut self, rank: impl Fn(&[ComboboxOption], &str) -> Vec<usize> + 'static) -> Self {
+        self.core.filter = FilterMode::Custom(Rc::new(rank));
+        self
+    }
+    /// Notified with the updated search query whenever the user edits the search field, and with
+    /// `""` when toggling the combobox open clears a prior non-empty query.
+    pub fn on_search_change(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
+        self.handlers.search_change = Some(Rc::new(f));
+        self
+    }
+    /// Lazy per-row custom content replacing the default `label` and `detail` text inside each
+    /// mounted virtual row (`(&ComboboxOption, selected)`). `option.label` remains the option's
+    /// accessible name while the returned element fills the row width and is hidden from the
+    /// accessibility tree. Composes with [`Self::option_leading`], [`Self::option_trailing`], and
+    /// [`Self::show_check`].
+    ///
+    /// ```
+    /// # use rune::{row, text};
+    /// # use rune_kit::{Combobox, ComboboxOption, ComboboxState};
+    /// # struct App { combo: ComboboxState }
+    /// # let s = App { combo: ComboboxState::default() };
+    /// # let options = [ComboboxOption::new("EPSG:4326", "WGS 84")];
+    /// let _combo = Combobox::new("crs", &s.combo, &options, |s: &mut App| &mut s.combo)
+    ///     .render_option(|opt, _selected| {
+    ///         row().gap(8.0).center_y()
+    ///             .child(text(&opt.id).w(72.0))
+    ///             .child(text(&opt.label).grow(1.0).truncate())
+    ///     });
+    /// ```
+    pub fn render_option(mut self, render: impl Fn(&ComboboxOption, bool) -> El + 'static) -> Self {
+        self.core.render_option = Some(Rc::new(render));
+        self
+    }
+    /// Lazy leading element (icon, colour swatch, or visual preview such as a line-type dash
+    /// sample) placed before each mounted row's label.
+    pub fn option_leading(mut self, render: impl Fn(&ComboboxOption) -> Option<El> + 'static) -> Self {
+        self.core.leading = Some(Rc::new(render));
+        self
+    }
+    /// Lazy trailing element (badge, preview, or code hint) placed before each mounted row's
+    /// selection checkmark (`(&ComboboxOption, selected)`).
+    pub fn option_trailing(mut self, render: impl Fn(&ComboboxOption, bool) -> Option<El> + 'static) -> Self {
+        self.core.trailing = Some(Rc::new(render));
+        self
+    }
+    /// Whether each row shows the default trailing selection checkmark column (default `true`).
+    /// Set to `false` when [`Self::render_option`] draws its own selection indicator or needs the
+    /// full row width.
+    pub fn show_check(mut self, show: bool) -> Self {
+        self.core.show_check = show;
+        self
+    }
+    /// Optional status or warning footer pinned below a hairline divider beneath the scrolling
+    /// result list inside the open popover.
+    ///
+    /// ```
+    /// # use rune::{row, text};
+    /// # use rune_kit::{Combobox, ComboboxOption, ComboboxState};
+    /// # struct App { combo: ComboboxState }
+    /// # let s = App { combo: ComboboxState::default() };
+    /// # let options: [ComboboxOption; 0] = [];
+    /// let _combo = Combobox::new("crs", &s.combo, &options, |s: &mut App| &mut s.combo)
+    ///     .footer(row().px(10.0).py(6.0).child(text("Showing top 50 results")));
+    /// ```
+    pub fn footer(mut self, footer: El) -> Self {
+        self.core.footer = Some(footer);
+        self
+    }
     /// The popover's width, 280 by default; the trigger keeps its own.
     pub fn width(mut self, width: f32) -> Self { self.core.width = width; self }
     /// The tallest the result list grows, 192 by default. A window with less room below (or
@@ -453,6 +728,18 @@ impl<S: 'static> Combobox<S> {
     }
     pub fn on_choose(mut self, choose: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
         self.handlers.choose = Some(Rc::new(choose)); self
+    }
+    /// Builds only the keyed trigger anchor (`{key}-trigger`) without mounting any overlay, for
+    /// pairing with [`Self::build_overlay`] using the same `key` when the trigger sits inside a
+    /// `rune::memo` subtree and overlays mount at the window root.
+    pub fn build_trigger(self, k: &Kit) -> El {
+        self.core.build_trigger(k, &self.handlers)
+    }
+    /// Pushes only the open popover's dismiss scrim and anchored surface (`{key}-content`,
+    /// anchored to `{key}-trigger` with focus return) into `layer`. Does nothing while closed or
+    /// disabled. Pair with [`Self::build_trigger`] using the same `key`.
+    pub fn build_overlay(self, k: &Kit, layer: &mut Vec<El>) {
+        self.core.build_overlay(k, layer, &self.handlers);
     }
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
         self.core.build(k, layer, &self.handlers)

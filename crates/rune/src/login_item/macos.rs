@@ -1,5 +1,6 @@
-//! macOS login-item backend via `SMAppService.mainAppService` and
-//! `SMAppService.agentServiceWithPlistName:` (`ServiceManagement.framework`, macOS 13+).
+//! macOS login-item backend via `SMAppService.mainAppService`,
+//! `SMAppService.agentServiceWithPlistName:`, and `SMAppService.openSystemSettingsLoginItems`
+//! (`ServiceManagement.framework`, macOS 13+).
 
 use std::path::{Path, PathBuf};
 
@@ -117,6 +118,7 @@ pub(super) trait SmBackend {
     type Service;
 
     fn supports_target(&self, target: MacosServiceTarget<'_>) -> bool;
+    fn supports_open_settings(&self) -> bool;
     fn main_bundle_path(&self) -> Option<PathBuf>;
     fn plist_exists(&self, path: &Path) -> bool {
         path.is_file()
@@ -125,6 +127,7 @@ pub(super) trait SmBackend {
     fn service_status(&self, service: &Self::Service) -> LoginItemStatus;
     fn register(&self, service: &Self::Service) -> Result<(), SmError>;
     fn unregister(&self, service: &Self::Service) -> Result<(), SmError>;
+    fn open_settings(&self);
 }
 
 fn missing_plist_error(plist_name: &str) -> LoginItemError {
@@ -224,6 +227,16 @@ pub(super) fn dispatch_disable<B: SmBackend>(
     }
 }
 
+pub(super) fn dispatch_open_settings<B: SmBackend>(backend: &B) -> Result<(), LoginItemError> {
+    if !backend.supports_open_settings() {
+        return Err(LoginItemError::Unsupported(
+            "opening login item settings requires macOS 13 or later".into(),
+        ));
+    }
+    backend.open_settings();
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(super) mod live {
@@ -236,7 +249,7 @@ pub(super) mod live {
 
     use super::{
         MacosServiceTarget, SmBackend, SmError, app_bundle_path, dispatch_disable,
-        dispatch_enable, dispatch_status, map_sm_status,
+        dispatch_enable, dispatch_open_settings, dispatch_status, map_sm_status,
     };
     use crate::login_item::{LoginItemError, LoginItemOptions, LoginItemStatus};
 
@@ -256,6 +269,18 @@ pub(super) mod live {
                 MacosServiceTarget::MainApp => sel!(mainAppService),
                 MacosServiceTarget::AgentPlist(_) => sel!(agentServiceWithPlistName:),
             };
+            // SAFETY: `cls` is the `SMAppService` class object from `ServiceManagement.framework`;
+            // `respondsToSelector:` is a standard `NSObject` class method invoked inside the
+            // caller's `autoreleasepool`.
+            let responds: Bool = unsafe { msg_send![cls, respondsToSelector: selector] };
+            responds.as_bool()
+        }
+
+        fn supports_open_settings(&self) -> bool {
+            let Some(cls) = AnyClass::get(c"SMAppService") else {
+                return false;
+            };
+            let selector = sel!(openSystemSettingsLoginItems);
             // SAFETY: `cls` is the `SMAppService` class object from `ServiceManagement.framework`;
             // `respondsToSelector:` is a standard `NSObject` class method invoked inside the
             // caller's `autoreleasepool`.
@@ -329,6 +354,16 @@ pub(super) mod live {
                 description: err.localizedDescription().to_string(),
             })
         }
+
+        fn open_settings(&self) {
+            let Some(cls) = AnyClass::get(c"SMAppService") else {
+                return;
+            };
+            // SAFETY: `dispatch_open_settings` already checked
+            // `+[SMAppService openSystemSettingsLoginItems]`, a zero-argument void class method
+            // introduced in macOS 13; callers invoke this inside an `autoreleasepool`.
+            let _: () = unsafe { msg_send![cls, openSystemSettingsLoginItems] };
+        }
     }
 
     pub(in super::super) fn status(options: &LoginItemOptions) -> LoginItemStatus {
@@ -345,5 +380,9 @@ pub(super) mod live {
         options: &LoginItemOptions,
     ) -> Result<LoginItemStatus, LoginItemError> {
         autoreleasepool(|_| dispatch_disable(&LiveSmBackend, options))
+    }
+
+    pub(in super::super) fn open_settings() -> Result<(), LoginItemError> {
+        autoreleasepool(|_| dispatch_open_settings(&LiveSmBackend))
     }
 }

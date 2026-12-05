@@ -248,12 +248,15 @@ pub use layout::underline::underline_edges;
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
 pub use measure::FontsGuard;
+pub use measure::MiddleFit;
+pub use measure::MiddleTruncate;
 pub use measure::TextInk;
 pub use measure::advance;
 #[doc(hidden)]
 pub use measure::ascii_metrics;
 pub use measure::content_widths;
 pub use measure::content_widths_with;
+pub use measure::fit_middle;
 pub use measure::font_epoch;
 pub use measure::ink;
 #[doc(hidden)]
@@ -266,6 +269,8 @@ pub use measure::measure_inline;
 pub use measure::measure_inline_with;
 #[doc(hidden)]
 pub use measure::measure_lines;
+#[doc(hidden)]
+pub use measure::measure_lines_with;
 pub use measure::measure_styled;
 pub use measure::measure_with;
 #[doc(hidden)]

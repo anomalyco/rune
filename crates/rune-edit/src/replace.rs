@@ -266,57 +266,29 @@ impl TextEdit {
         }
     }
 
-    /// Mirrors the field's `El::max_len` (the runtime sets it as it does `single_line`):
-    /// the most characters, Unicode scalar values as PDF's `MaxLen` and most limits count, the
-    /// text may hold. `None` has no limit.
-    #[doc(hidden)]
-    pub fn set_max_len(&mut self, max: Option<usize>) {
-        self.max_len = max;
+    pub(crate) fn replace(&mut self, range: (usize, usize), s: &str, kind: EditKind) {
+        self.replace_with_origin(range, s, kind, EditOrigin::User);
     }
 
-    pub fn max_len(&self) -> Option<usize> {
-        self.max_len
-    }
-
-    /// `s` cut to what fits in place of `a..b` under `max_len`, at a grapheme's edge (a
-    /// character and its combining marks, an emoji sequence, go whole or not at all). Every edit
-    /// a person makes comes through `replace` (typing, a paste, an input method's commit, an
-    /// app's `insert`), so the field itself keeps the limit; a composition still shows in full
-    /// while it's composed, as a browser's `maxlength` field lets it, and only what's committed
-    /// is cut. Text already longer (set by the app) isn't cut, only kept from growing.
-    fn fit<'s>(&self, a: usize, b: usize, s: &'s str) -> std::borrow::Cow<'s, str> {
-        use unicode_segmentation::UnicodeSegmentation;
-        let Some(max) = self.max_len else { return s.into() };
-        if s.is_empty() || a.saturating_add(self.text.len() - b).saturating_add(s.len()) <= max {
-            return s.into();
-        }
-        let kept = self.text[..a].chars().count() + self.text[b..].chars().count();
-        let room = max.saturating_sub(kept);
-        if s.chars().count() <= room {
-            return s.into();
-        }
-        let mut used = 0;
-        let end = s
-            .grapheme_indices(true)
-            .take_while(|(_, g)| {
-                used += g.chars().count();
-                used <= room
-            })
-            .last()
-            .map_or(0, |(i, g)| i + g.len());
-        s[..end].to_string().into()
-    }
-
-    pub(crate) fn replace(&mut self, (mut a, mut b): (usize, usize), s: &str, kind: EditKind) {
+    pub(crate) fn replace_with_origin(
+        &mut self,
+        (mut a, mut b): (usize, usize),
+        s: &str,
+        kind: EditKind,
+        origin: EditOrigin,
+    ) {
         if self.is_hidden_multiline() && self.is_pristine() {
             (a, b) = (0, self.text.len());
         }
         let inserting = !s.is_empty();
-        let fitted = self.fit(a, b, s);
-        let s: &str = &fitted;
-        // Full: a key or paste cut to nothing changes nothing (a selection stays), and one that
-        // adds nothing over no selection is no edit.
-        if s.is_empty() && (inserting || a == b) && self.max_len.is_some() {
+        let budget = self.active_budget(origin);
+        let s = match budget {
+            Some(bgt) => self.fit_with(bgt, a, b, s),
+            None => s,
+        };
+        // Full: a key or paste cut to nothing changes nothing (a selection stays, no undo step),
+        // and one that adds nothing over no selection is no edit.
+        if s.is_empty() && (inserting || a == b) && budget.is_some() {
             return;
         }
         if self.secure {

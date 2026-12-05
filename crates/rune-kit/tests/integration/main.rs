@@ -2,6 +2,7 @@ mod button_label;
 mod closure_builders;
 mod collapsible;
 mod combobox;
+mod combobox_custom;
 mod context_menu;
 #[allow(deprecated)]
 mod control_size;
@@ -86,4 +87,5 @@ mod toast;
 mod tooltip;
 mod tree;
 mod tx_callbacks;
+mod word_select_trailing_space;
 mod zoom_pan;

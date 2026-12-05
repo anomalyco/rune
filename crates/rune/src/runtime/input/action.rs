@@ -36,7 +36,7 @@ pub(in crate::runtime) enum Action {
     /// `El::on_visible`: the element came on screen or left it.
     Visible(String, bool),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>), // true for a touch tap
-    DoublePress(String, Option<PointerEvent>),
+    DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
     /// `El::on_middle_press`.
     MiddlePress(String, Option<PointerEvent>),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
@@ -355,9 +355,10 @@ impl RuntimeCore {
                 f(app.states(), one);
                 true
             }
-            Action::DoublePress(path, point) => {
+            Action::DoublePress(path, touch, point) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_double_press.clone()) else { return false };
                 log_event!(self, "double press {path}");
+                one.touch_tap = touch;
                 one.press_point = point;
                 f(app.states(), one);
                 true

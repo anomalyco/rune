@@ -16,6 +16,8 @@
 
 #[cfg(target_os = "windows")]
 mod session;
+#[cfg(target_os = "windows")]
+mod text;
 #[cfg(all(test, not(target_os = "windows")))]
 use crate::platform::win32_drop_target_session as session;
 
@@ -600,10 +602,13 @@ impl IDropTarget_Impl for Target_Impl {
 
         let files = paths(data.as_ref());
         let has_files = !files.is_empty();
-        let chosen = resolve_effect(has_files, allowed, None);
+        let unmuted = data.as_ref().filter(|_| !MUTED.with(|m| m.get()));
+        let text_offered = unmuted.is_some_and(super::text::has_text);
+        let has_payload = has_files || text_offered;
+        let chosen = resolve_effect(has_payload, allowed, None);
         let point = POINT { x: pt.x, y: pt.y };
         let helper = ensure_helper(self.hwnd, self.token);
-        let at = has_files.then(|| self.at(pt));
+        let at = has_payload.then(|| self.at(pt));
 
         let committed = DESTS.with(|d| {
             let mut d = d.borrow_mut();
@@ -611,7 +616,7 @@ impl IDropTarget_Impl for Target_Impl {
             dest.session.commit_enter(EnterInput {
                 attempt,
                 data: data.as_ref().cloned(),
-                files: has_files,
+                files: has_payload,
                 pt: (point.x, point.y),
                 allowed: allowed.0,
                 chosen: chosen.0,
@@ -625,7 +630,13 @@ impl IDropTarget_Impl for Target_Impl {
         write_effect(out, chosen);
 
         if let Some(at) = at {
-            push(self.hwnd, self.token, FileStep::EnterWith { paths: files, at, mods, allowed: allowed_ops, operation: None });
+            let step = match (has_files, text_offered) {
+                (true, true) => FileStep::EnterFilesAndTextWith { paths: files, at, mods, allowed: allowed_ops, operation: None },
+                (true, false) => FileStep::EnterWith { paths: files, at, mods, allowed: allowed_ops, operation: None },
+                (false, true) => FileStep::EnterTextWith { at, mods, allowed: allowed_ops, operation: None },
+                (false, false) => unreachable!(),
+            };
+            push(self.hwnd, self.token, step);
         }
 
         if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
@@ -748,17 +759,21 @@ impl IDropTarget_Impl for Target_Impl {
         };
 
         let files = paths(data.as_ref());
-        let chosen = resolve_effect(!files.is_empty(), allowed, feedback.as_ref());
+        let text = data.as_ref().filter(|_| !MUTED.with(|m| m.get())).and_then(super::text::read_text);
+        let has_payload = !files.is_empty() || text.is_some();
+        let chosen = resolve_effect(has_payload, allowed, feedback.as_ref());
         write_effect(out, chosen);
 
-        if !files.is_empty() && chosen != DROPEFFECT_NONE {
-            push(self.hwnd, self.token, FileStep::DropWith {
-                paths: files,
-                at: self.at(pt),
-                mods,
-                allowed: allowed_ops,
-                operation: operation_from_effect(chosen),
-            });
+        if has_payload && chosen != DROPEFFECT_NONE {
+            let at = self.at(pt);
+            let operation = operation_from_effect(chosen);
+            let step = match (!files.is_empty(), text) {
+                (true, Some(text)) => FileStep::DropFilesAndTextWith { paths: files, text, at, mods, allowed: allowed_ops, operation },
+                (true, None) => FileStep::DropWith { paths: files, at, mods, allowed: allowed_ops, operation },
+                (false, Some(text)) => FileStep::DropTextWith { text, at, mods, allowed: allowed_ops, operation },
+                (false, None) => unreachable!(),
+            };
+            push(self.hwnd, self.token, step);
         } else if was_files {
             push(self.hwnd, self.token, FileStep::Leave);
         }

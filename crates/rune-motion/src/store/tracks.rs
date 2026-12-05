@@ -112,6 +112,7 @@ impl AnimationStore {
             }
             let l = l0 + i;
             self.l_target[l] += d;
+            self.l_origin[l] += d;
             self.l_value[l] += d;
             let mut p = self.l_pending[l];
             while p != super::NONE {

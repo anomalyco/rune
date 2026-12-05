@@ -317,9 +317,9 @@ fn cancel_to(state: &mut State, drag_id: DragId, outcome: DragOutcome, flush: bo
     }
 }
 
-/// Cancels whatever drag `state` holds, releasing the grab and saying goodbye to the hovered
-/// target first when the session was still live.
-fn cancel_active(state: &mut State, flush: bool, out: &mut Vec<Effect>) {
+/// Ends whatever drag `state` holds with `outcome`, releasing the grab and saying goodbye
+/// to the hovered target first when the session was still live.
+fn cancel_active(state: &mut State, outcome: DragOutcome, flush: bool, out: &mut Vec<Effect>) {
     let (drag_id, leave, ungrab) = match std::mem::take(state) {
         State::Idle => return,
         State::Dragging(s) => {
@@ -338,7 +338,7 @@ fn cancel_active(state: &mut State, flush: bool, out: &mut Vec<Effect>) {
             out.push(Effect::SendLeave { target, source_window });
         }
     }
-    cancel_to(state, drag_id, DragOutcome::Cancelled, flush, out);
+    cancel_to(state, drag_id, outcome, flush, out);
 }
 
 /// Sends `XdndPosition` for `hover`, or holds the move as its `pending_move` while a status is
@@ -410,7 +410,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
             max_direct_bytes,
         } => {
             if !state.is_idle() {
-                cancel_active(state, true, &mut out);
+                cancel_active(state, DragOutcome::Cancelled, true, &mut out);
             }
             if offers.is_empty() {
                 cancel_to(state, drag_id, DragOutcome::Cancelled, false, &mut out);
@@ -524,7 +524,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                             target: wd.target,
                             source_window: wd.data.source_window,
                         });
-                        cancel_to(state, wd.data.drag_id, DragOutcome::Cancelled, true, &mut out);
+                        cancel_to(state, wd.data.drag_id, DragOutcome::NotAccepted, true, &mut out);
                     }
                 }
                 State::Idle | State::Dropped(_) => {}
@@ -552,14 +552,14 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                         target: h.target,
                         source_window: s.data.source_window,
                     });
-                    cancel_to(state, s.data.drag_id, DragOutcome::Cancelled, true, &mut out);
+                    cancel_to(state, s.data.drag_id, DragOutcome::NotAccepted, true, &mut out);
                 }
-                None => cancel_to(state, s.data.drag_id, DragOutcome::Cancelled, true, &mut out),
+                None => cancel_to(state, s.data.drag_id, DragOutcome::NotAccepted, true, &mut out),
             }
         }
         Event::EscapePressed => {
             if matches!(state, State::Dragging(_)) {
-                cancel_active(state, true, &mut out);
+                cancel_active(state, DragOutcome::Escaped, true, &mut out);
             }
         }
         Event::SelectionRequest { requestor, selection, target_atom, property, time } => {
@@ -705,11 +705,11 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
             cancel_to(state, d.data.drag_id, outcome, true, &mut out);
         }
         Event::SelectionClear => {
-            cancel_active(state, true, &mut out);
+            cancel_active(state, DragOutcome::Cancelled, true, &mut out);
         }
         Event::Timeout => {
             if matches!(state, State::WaitingStatusOnDrop(_) | State::Dropped(_)) {
-                cancel_active(state, true, &mut out);
+                cancel_active(state, DragOutcome::Cancelled, true, &mut out);
             }
         }
         Event::OriginWindowClosed { window } => {
@@ -720,14 +720,14 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                 State::Dropped(s) => s.data.origin_window == window,
             };
             if matches_origin {
-                cancel_active(state, true, &mut out);
+                cancel_active(state, DragOutcome::Cancelled, true, &mut out);
             }
         }
         Event::DisplayLost => {
-            cancel_active(state, false, &mut out);
+            cancel_active(state, DragOutcome::Cancelled, false, &mut out);
         }
         Event::Shutdown => {
-            cancel_active(state, true, &mut out);
+            cancel_active(state, DragOutcome::Cancelled, true, &mut out);
         }
     }
     out
@@ -875,13 +875,13 @@ mod helper_tests {
             hover: Some(hover()),
         });
         let mut out = Vec::new();
-        cancel_active(&mut state, true, &mut out);
+        cancel_active(&mut state, DragOutcome::Escaped, true, &mut out);
         assert_eq!(
             out,
             vec![
                 Effect::UngrabAndHideIcon,
                 Effect::SendLeave { target: target(7), source_window: 2 },
-                Effect::Complete { drag_id: 11, outcome: DragOutcome::Cancelled },
+                Effect::Complete { drag_id: 11, outcome: DragOutcome::Escaped },
                 Effect::Flush,
             ]
         );

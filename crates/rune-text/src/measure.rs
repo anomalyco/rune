@@ -16,7 +16,9 @@ use super::fonts::script_fonts::ScriptFallbackMap;
 use super::{InlineBox, InlineBoxRun, RichLayoutOptions, Span, SpanStyle, TextSystem};
 
 mod ink;
+mod middle;
 pub use ink::{TextInk, ink};
+pub use middle::{MiddleFit, MiddleTruncate, fit_middle};
 use rune_core::tok::TextStyle;
 
 /// The primary font's `(ascent, descent)` per em for `style`, or `None` if unavailable.
@@ -467,11 +469,23 @@ pub fn measure_lines(
     style: TextStyle,
     max_width: Option<f32>,
 ) -> Vec<(std::ops::Range<usize>, f32)> {
+    measure_lines_with(text, style, max_width, RichLayoutOptions::default())
+}
+
+/// Like [`measure_lines`], laid out with [`RichLayoutOptions`] (such as
+/// [`RichLayoutOptions::wrap_anywhere`]).
+#[doc(hidden)]
+pub fn measure_lines_with(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> Vec<(std::ops::Range<usize>, f32)> {
     if text.is_empty() {
         return Vec::new();
     }
     with_text(|t| {
-        let l = t.layout_rich_with(text, &[], style, 1.0, max_width, RichLayoutOptions::default());
+        let l = t.layout_rich_with(text, &[], style, 1.0, max_width, options);
         l.lines()
             .map(|line| {
                 let mut r = line.text_range();

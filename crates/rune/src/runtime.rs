@@ -266,6 +266,8 @@ mod drop_handles_tests;
 #[cfg(test)]
 mod drop_tests;
 #[cfg(test)]
+mod drop_text_tests;
+#[cfg(test)]
 mod elements_tests;
 #[cfg(test)]
 mod data_tests;
@@ -287,6 +289,8 @@ mod select_all_tests;
 mod selection_api_tests;
 #[cfg(test)]
 mod selection_enabled_tests;
+#[cfg(test)]
+mod trailing_space_tests;
 #[cfg(test)]
 mod anchored_grow_tests;
 #[cfg(test)]

@@ -256,6 +256,10 @@ fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, ta
     if style.track_fill.is_some() || style.track_hover.is_some() {
         track = track.live_fill(bar.track_fill.smooth(style.track.tint));
     }
+    if let Some((width, color)) = style.track_border {
+        let sides = if style.track.x { [width, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0, width] };
+        track = track.border_sides(sides, color);
+    }
     if style.track.arrow > 0.0 {
         let (start_ic, end_ic) = if style.track.x { (&ARROW_LEFT, &ARROW_RIGHT) } else { (&ARROW_UP, &ARROW_DOWN) };
         let mut start = rune::icon(start_ic, style.track.arrow)
@@ -370,6 +374,8 @@ mod tests;
 mod motion_tests;
 #[cfg(test)]
 mod pitch_tests;
+#[cfg(test)]
+mod style_tests;
 #[cfg(test)]
 mod visibility_tests;
 #[cfg(test)]

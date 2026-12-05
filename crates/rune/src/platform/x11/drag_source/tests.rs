@@ -161,7 +161,7 @@ fn action_atoms_modifiers_action_list_and_finished_outcomes_map_cleanly() {
     );
     assert_eq!(
         XdndAction::finished_outcome(false, XdndAction::Move, XdndAction::Move, all, 5),
-        DragOutcome::Cancelled,
+        DragOutcome::NotAccepted,
     );
     assert_eq!(
         XdndAction::finished_outcome(true, XdndAction::None, XdndAction::Move, all, 4),
@@ -644,7 +644,7 @@ fn position_coalescing_target_switching_stale_status_and_waiting_drop_behave_per
 fn within_app_muting_escape_ask_timeout_and_incr_chunking_work_cleanly() {
     let atoms = test_atoms();
 
-    // 1. !within_app mutes own Rune windows (no XdndEnter sent, release cancels).
+    // 1. !within_app mutes own Rune windows (no XdndEnter sent, release reports NotAccepted).
     let mut state = State::Idle;
     let _ = step(
         &mut state,
@@ -674,7 +674,7 @@ fn within_app_muting_escape_ask_timeout_and_incr_chunking_work_cleanly() {
     );
     assert!(!muted.iter().any(|e| matches!(e, Effect::SendEnter { .. })));
     let rel = step(&mut state, &atoms, Event::ButtonReleased { timestamp: 3 });
-    assert!(rel.contains(&Effect::Complete { drag_id: 3, outcome: DragOutcome::Cancelled }));
+    assert!(rel.contains(&Effect::Complete { drag_id: 3, outcome: DragOutcome::NotAccepted }));
     assert!(state.is_idle());
 
     // 2. within_app allows own Rune window and resolves winit's XdndActionPrivate to Copied.
@@ -836,13 +836,13 @@ fn within_app_muting_escape_ask_timeout_and_incr_chunking_work_cleanly() {
     assert!(timed_out.contains(&Effect::Complete { drag_id: 5, outcome: DragOutcome::Cancelled }));
     assert!(state.is_idle());
 
-    // 4. Escape, SelectionClear, OriginWindowClosed, DisplayLost, and Shutdown all cancel cleanly.
-    for (id, ev, expect_flush) in [
-        (6, Event::EscapePressed, true),
-        (7, Event::SelectionClear, true),
-        (8, Event::OriginWindowClosed { window: 10 }, true),
-        (9, Event::DisplayLost, false),
-        (10, Event::Shutdown, true),
+    // 4. Escape reports Escaped; SelectionClear, OriginWindowClosed, DisplayLost, and Shutdown report Cancelled.
+    for (id, ev, expected_outcome, expect_flush) in [
+        (6, Event::EscapePressed, DragOutcome::Escaped, true),
+        (7, Event::SelectionClear, DragOutcome::Cancelled, true),
+        (8, Event::OriginWindowClosed { window: 10 }, DragOutcome::Cancelled, true),
+        (9, Event::DisplayLost, DragOutcome::Cancelled, false),
+        (10, Event::Shutdown, DragOutcome::Cancelled, true),
     ] {
         let _ = step(
             &mut state,
@@ -859,7 +859,7 @@ fn within_app_muting_escape_ask_timeout_and_incr_chunking_work_cleanly() {
             },
         );
         let fx = step(&mut state, &atoms, ev);
-        assert!(fx.contains(&Effect::Complete { drag_id: id, outcome: DragOutcome::Cancelled }));
+        assert!(fx.contains(&Effect::Complete { drag_id: id, outcome: expected_outcome }));
         assert_eq!(fx.contains(&Effect::Flush), expect_flush);
         assert!(state.is_idle());
     }
@@ -889,4 +889,83 @@ fn x11_icon_prep_scales_hotspot_premultiplies_bgra_and_selects_visual() {
     assert_eq!(choose_drag_visual(true, &visuals, 1), Some((2, 32)));
     assert_eq!(choose_drag_visual(true, &visuals[..1], 1), Some((1, 24)));
     assert_eq!(choose_drag_visual(false, &visuals, 1), None);
+}
+
+#[test]
+fn x11_distinguishes_escape_from_refused_and_unaccepted_drops() {
+    let atoms = test_atoms();
+    let start = |id: u64| Event::Start {
+        drag_id: id,
+        origin_window: 10,
+        source_window: 20,
+        timestamp: 1,
+        offered_ops: DragOperations::COPY,
+        within_app: false,
+        offers: vec![(ATOM_TEXT_UTF8, Arc::from(b"tab".as_slice()))],
+        max_direct_bytes: 1024,
+    };
+    let hover_target = |t: TargetInfo| Event::PointerMotion {
+        root_x: 40,
+        root_y: 40,
+        timestamp: 2,
+        mods: Mods::default(),
+        target: Some(t),
+        is_own_window: false,
+    };
+
+    // 1. Escape while hovering an accepting target sends Leave and reports Escaped.
+    let mut state = State::Idle;
+    let _ = step(&mut state, &atoms, start(101));
+    let _ = step(&mut state, &atoms, hover_target(target(500)));
+    let _ = step(&mut state, &atoms, Event::XdndStatus {
+        target: 500, accepted: true, want_position: false, suppress_rect: None, action: XdndAction::Copy,
+    });
+    let esc = step(&mut state, &atoms, Event::EscapePressed);
+    assert!(esc.contains(&Effect::UngrabAndHideIcon));
+    assert!(esc.contains(&Effect::SendLeave { target: target(500), source_window: 20 }));
+    assert!(esc.contains(&Effect::Complete { drag_id: 101, outcome: DragOutcome::Escaped }));
+    assert!(state.is_idle());
+
+    // 2. Release over a target whose XdndStatus refused before release -> NotAccepted.
+    let _ = step(&mut state, &atoms, start(102));
+    let _ = step(&mut state, &atoms, hover_target(target(501)));
+    let _ = step(&mut state, &atoms, Event::XdndStatus {
+        target: 501, accepted: false, want_position: false, suppress_rect: None, action: XdndAction::None,
+    });
+    let rel = step(&mut state, &atoms, Event::ButtonReleased { timestamp: 3 });
+    assert!(rel.contains(&Effect::SendLeave { target: target(501), source_window: 20 }));
+    assert!(rel.contains(&Effect::Complete { drag_id: 102, outcome: DragOutcome::NotAccepted }));
+    assert!(state.is_idle());
+
+    // 3. Release while awaiting first XdndStatus, then target refuses -> NotAccepted.
+    let _ = step(&mut state, &atoms, start(103));
+    let _ = step(&mut state, &atoms, hover_target(target(502)));
+    let _ = step(&mut state, &atoms, Event::ButtonReleased { timestamp: 3 });
+    let late_refuse = step(&mut state, &atoms, Event::XdndStatus {
+        target: 502, accepted: false, want_position: false, suppress_rect: None, action: XdndAction::None,
+    });
+    assert!(late_refuse.contains(&Effect::SendLeave { target: target(502), source_window: 20 }));
+    assert!(late_refuse.contains(&Effect::Complete { drag_id: 103, outcome: DragOutcome::NotAccepted }));
+    assert!(state.is_idle());
+
+    // 4. Release over accepting target, then v5 XdndFinished with accepted=false -> NotAccepted.
+    let _ = step(&mut state, &atoms, start(104));
+    let _ = step(&mut state, &atoms, hover_target(target(503)));
+    let _ = step(&mut state, &atoms, Event::XdndStatus {
+        target: 503, accepted: true, want_position: false, suppress_rect: None, action: XdndAction::Copy,
+    });
+    let _ = step(&mut state, &atoms, Event::ButtonReleased { timestamp: 3 });
+    let fin = step(&mut state, &atoms, Event::XdndFinished {
+        target: 503, accepted: false, action: XdndAction::None,
+    });
+    assert!(fin.contains(&Effect::Complete { drag_id: 104, outcome: DragOutcome::NotAccepted }));
+    assert!(state.is_idle());
+
+    // 5. Timeout while waiting for first XdndStatus still reports Cancelled (abort, not NotAccepted).
+    let _ = step(&mut state, &atoms, start(105));
+    let _ = step(&mut state, &atoms, hover_target(target(504)));
+    let _ = step(&mut state, &atoms, Event::ButtonReleased { timestamp: 3 });
+    let to = step(&mut state, &atoms, Event::Timeout);
+    assert!(to.contains(&Effect::Complete { drag_id: 105, outcome: DragOutcome::Cancelled }));
+    assert!(state.is_idle());
 }

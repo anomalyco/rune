@@ -130,8 +130,9 @@ impl XdndAction {
 
     /// Resolves the final [`DragOutcome`] when `XdndFinished` arrives.
     ///
-    /// - Under XDND v5, `accepted == false` always reports `DragOutcome::Cancelled` (including
-    ///   when the user dismisses a target's `XdndActionAsk` popup menu).
+    /// - Under XDND v5, `accepted == false` reports `DragOutcome::NotAccepted` (the user
+    ///   released the drag over the target and the target declined the drop, including when
+    ///   dismissing an `XdndActionAsk` popup menu).
     /// - Under XDND v3..=4, `XdndFinished` has no accepted bit or action field, so the action
     ///   from the last accepted `XdndStatus` is used.
     /// - When accepted with `Private` (winit's own X11 drop receiver sends `XdndActionPrivate`)
@@ -146,7 +147,7 @@ impl XdndAction {
         target_version: u32,
     ) -> DragOutcome {
         if target_version >= 5 && !accepted {
-            return DragOutcome::Cancelled;
+            return DragOutcome::NotAccepted;
         }
         let chosen = if target_version >= 5 && !matches!(finished_action, Self::None) {
             finished_action

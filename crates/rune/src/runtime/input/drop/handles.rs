@@ -17,7 +17,7 @@ pub(super) fn reported_hover_op(feedback: &DropFeedback, meta: DragMeta) -> Opti
         .or_else(|| feedback.resolved_operation(meta.mods))
 }
 
-/// Payload carried by an active file drag while hovering over a window.
+/// Payload carried by an active external drag while hovering over a window.
 #[derive(Clone)]
 pub(crate) enum DragPayload {
     /// Desktop / path-backed drag with known filesystem paths.
@@ -25,32 +25,47 @@ pub(crate) enum DragPayload {
     /// Web / handle drag whose filenames are hidden by the browser until `drop`.
     /// `El::on_drop_file_handles` targets optimistically accept during hover and filter on drop.
     OpaqueHandles,
+    /// Plain-text drag (`El::on_drop_text`); the text itself arrives on drop.
+    Text,
+    /// Desktop drag carrying both local filesystem paths and plain text. Files win whenever a
+    /// target accepts (or claims to reject) them; otherwise an `El::on_drop_text` target takes
+    /// the drag as text.
+    PathsAndText(Rc<[PathBuf]>),
 }
 
 impl DragPayload {
     pub(super) fn is_empty(&self) -> bool {
         match self {
             Self::Paths(paths) => paths.is_empty(),
-            Self::OpaqueHandles => false,
+            Self::OpaqueHandles | Self::Text | Self::PathsAndText(_) => false,
+        }
+    }
+
+    pub(super) fn is_file_drag(&self) -> bool {
+        match self {
+            Self::Paths(paths) | Self::PathsAndText(paths) => !paths.is_empty(),
+            Self::OpaqueHandles => true,
+            Self::Text => false,
         }
     }
 
     pub(super) fn paths_slice(&self) -> &[PathBuf] {
         match self {
-            Self::Paths(paths) => paths,
-            Self::OpaqueHandles => &[],
+            Self::Paths(paths) | Self::PathsAndText(paths) => paths,
+            Self::OpaqueHandles | Self::Text => &[],
         }
     }
 
     pub(super) fn tx_paths(&self) -> Option<Rc<[PathBuf]>> {
         match self {
             Self::Paths(paths) => Some(paths.clone()),
-            Self::OpaqueHandles => None,
+            Self::PathsAndText(paths) if !paths.is_empty() => Some(paths.clone()),
+            Self::OpaqueHandles | Self::Text | Self::PathsAndText(_) => None,
         }
     }
 
     pub(super) fn is_opaque(&self) -> bool {
-        matches!(self, Self::OpaqueHandles)
+        matches!(self, Self::OpaqueHandles | Self::Text)
     }
 }
 
@@ -127,6 +142,9 @@ impl RuntimeCore {
         meta: DragMeta,
         tx: &mut Tx,
     ) -> bool {
+        if !payload.is_file_drag() {
+            return self.notify_file_drag_leave(app, tx);
+        }
         if self.pointer.file_drag.notified_id == Some(id) { return false; }
         let mut ran = false;
         if self.pointer.file_drag.notified_id.replace(id).is_some() && app.has_on_file_drag() {

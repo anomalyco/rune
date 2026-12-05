@@ -172,6 +172,10 @@ pub(crate) struct ElCold {
     /// `El::selection_enabled`: `Some(false)` turns off the selectable texts in this subtree,
     /// `Some(true)` turns them back on under an ancestor's `false`; `None` inherits.
     pub(crate) selection_enabled: Option<bool>,
+    /// `El::trailing_space_on_double_click`: `Some(false)` keeps a double-click's word without
+    /// trailing spaces or tabs on Windows, `Some(true)` restores the platform rule under an
+    /// ancestor's `false`; `None` inherits.
+    pub(crate) trailing_space_on_double_click: Option<bool>,
     #[cfg(debug_assertions)]
     pub(crate) scroll_source: Option<&'static std::panic::Location<'static>>,
     #[cfg(debug_assertions)]
@@ -246,6 +250,7 @@ impl Empty for ElCold {
         a11y: A11y::EMPTY,
         data: Vec::new(),
         selection_enabled: None,
+        trailing_space_on_double_click: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
         #[cfg(debug_assertions)]
