@@ -734,7 +734,7 @@ fn run_match_select(spec: MatchSpec, window: (f32, f32)) -> Runtime<MatchSpec> {
             c
         };
         host = match spec.container_w {
-            Some(w) => host.w(w),
+            Some(w) => host.w(w).ml(20.0),
             None => host.w_full().px(60.0),
         };
         root(col().w_full().h_full().items_start().child(host), layer)
@@ -846,9 +846,16 @@ fn match_trigger_width_handles_zero_and_unmounted_trigger_without_collapsing() {
     zero_floor220.frame(0.0);
     assert_eq!(find_el(&zero_floor220, "pick-content").rect[2], 220.0);
 
-    // Split build_overlay with no trigger mounted falls back cleanly to default floor.
-    let unmounted = run_match_select(MatchSpec { split: true, mount_trigger: false, match_trigger: true, ..MatchSpec::default() }, (800.0, 400.0));
-    assert!(find_el(&unmounted, "pick-content").rect[2] >= 160.0);
+    // Split build_overlay with no trigger mounted returns no measured width (keeping the default
+    // floor), stays suppressed by Rune's unresolved-anchor guard, and matches once mounted.
+    assert_eq!(crate::overlays::popover::measured_trigger_width("pick-trigger", None), None);
+    let mut unmounted = run_match_select(MatchSpec { split: true, mount_trigger: false, match_trigger: true, ..MatchSpec::default() }, (800.0, 400.0));
+    let hidden = find_el(&unmounted, "pick-content");
+    assert_eq!(hidden.rect, [0.0; 4]);
+    assert_eq!(hidden.opacity, 0.0);
+    unmounted.update(|s, _| s.mount_trigger = true);
+    unmounted.frame(1.0 / 60.0);
+    assert_eq!(find_el(&unmounted, "pick-content").rect[2], 460.0);
 
     // Outside a Runtime view build, building with match_trigger_width still emits a valid overlay.
     let mut layer = Vec::new();

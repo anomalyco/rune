@@ -115,7 +115,7 @@ fn run_combo(spec: ComboSpec, window: (f32, f32)) -> Runtime<ComboSpec> {
             c
         };
         host = match spec.container_w {
-            Some(w) => host.w(w),
+            Some(w) => host.w(w).ml(20.0),
             None => host.w_full().px(60.0),
         };
         root(col().w_full().h_full().items_start().child(host), layer)
@@ -229,8 +229,21 @@ fn unmeasured_and_zero_width_trigger_fall_back_without_collapsing() {
     let zero_floor = run_combo(ComboSpec { custom_trigger_w: Some(0.0), match_trigger: true, min_width: Some(340.0), ..ComboSpec::default() }, (800.0, 400.0));
     assert_eq!(find_el(&zero_floor, "pick-content").target[2], 340.0);
 
-    let unmounted = run_combo(ComboSpec { split: true, mount_trigger: false, match_trigger: true, ..ComboSpec::default() }, (800.0, 400.0));
-    assert_eq!(find_el(&unmounted, "pick-content").target[2], 280.0);
+    // Unmounted trigger resolves the 280pt fallback width without collapsing; Rune suppresses
+    // the unresolved anchored overlay (never drawn at origin) until the trigger mounts.
+    assert_eq!(
+        super::MenuWidth::default()
+            .match_trigger()
+            .resolve_fixed(Some(("missing-value-trigger", "missing-trigger")), 0.0, 280.0),
+        280.0,
+    );
+    let mut unmounted = run_combo(ComboSpec { fill: true, split: true, mount_trigger: false, match_trigger: true, ..ComboSpec::default() }, (800.0, 400.0));
+    let hidden = find_el(&unmounted, "pick-content");
+    assert_eq!(hidden.rect, [0.0; 4]);
+    assert_eq!(hidden.opacity, 0.0);
+    unmounted.update(|s, _| s.mount_trigger = true);
+    unmounted.frame(1.0 / 60.0);
+    assert_eq!(target_w(&unmounted, "pick-content"), 460.0);
 }
 
 #[test]

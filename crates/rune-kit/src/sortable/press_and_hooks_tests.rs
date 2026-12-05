@@ -92,7 +92,7 @@ fn eager_child_press_view(s: &EagerPressApp, _: &mut Cx<EagerPressApp>) -> El {
             .child(slider);
         SortableItem::new(id, id, content)
     });
-    SortableList::new("elist")
+    let list = SortableList::new("elist")
         .gap(4.0)
         .drag_presentation(s.presentation)
         .items(items)
@@ -108,7 +108,8 @@ fn eager_child_press_view(s: &EagerPressApp, _: &mut Cx<EagerPressApp>) -> El {
             s.layout_rect = Some(r);
             tx.live_only();
         })
-        .build(&k)
+        .build(&k);
+    col().w_full().h_full().child(list)
 }
 
 #[test]
