@@ -6,6 +6,7 @@
 //! (`ui/src/context/dialog-machine.ts`): the top modal holds the trap, opens on its content and
 //! hands focus back to where it was before it opened.
 use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{Anim, Color, Cursor, Direction, Drag, El, Icon, Phase, TextStyle, Tx, col, el, icon, row, text};
@@ -14,12 +15,39 @@ use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 type ClosePolicy = Box<dyn FnOnce(El, bool, bool) -> El>;
 type MoveFn = Rc<dyn Fn(&mut dyn Any, [f32; 2])>;
+type MoveAttach = Box<dyn FnOnce(El, u64, String) -> El>;
 type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>) -> El>;
+
+const MAX_ACTIVE_DRAGS: usize = 64;
+
+thread_local! {
+    static ACTIVE_DRAGS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn is_dragging(rt_id: u64, key: &str) -> bool {
+    ACTIVE_DRAGS.with(|drags| drags.borrow().iter().any(|(id, k)| *id == rt_id && k == key))
+}
+
+fn set_dragging(rt_id: u64, key: &str, active: bool) {
+    ACTIVE_DRAGS.with(|drags| {
+        let mut drags = drags.borrow_mut();
+        if active {
+            if drags.len() >= MAX_ACTIVE_DRAGS {
+                drags.retain(|(id, _)| *id == rt_id);
+            }
+            if !drags.iter().any(|(id, k)| *id == rt_id && k == key) {
+                drags.push((rt_id, key.to_owned()));
+            }
+        } else {
+            drags.retain(|(id, k)| !(*id == rt_id && k == key));
+        }
+    });
+}
 
 struct Movable {
     offset: [f32; 2],
     on_move: MoveFn,
-    attach: Box<dyn FnOnce(El) -> El>,
+    attach: MoveAttach,
 }
 
 struct Resizable {
@@ -114,11 +142,13 @@ impl Dialog {
     /// Draws the panel `offset` points from its centred place and lets the user drag it by its
     /// header. Non-finite components of `offset` count as `0.0`.
     ///
-    /// The header shows [`Cursor::Grab`]; dragging it calls `on_move` with the offset at the press
-    /// plus pointer travel (`[start_x + dx, start_y + dy]`), and the panel moves there immediately
-    /// without a spring. A cancelled drag (Escape, window focus loss) calls `on_move` with the
-    /// offset the drag began at. The app owns the offset (and may clamp it to the viewport) and
-    /// passes it back on the next build. Works on both modal and non-modal dialogs.
+    /// The draggable header area shows [`Cursor::Grab`] when idle and switches to
+    /// [`Cursor::Grabbing`] while a drag is held (leaving the header's close button with the
+    /// normal button cursor when not dragging); dragging it calls `on_move` with the offset at
+    /// the press plus pointer travel (`[start_x + dx, start_y + dy]`), and the panel moves there
+    /// immediately without a spring. A cancelled drag (Escape, window focus loss) calls `on_move`
+    /// with the offset the drag began at. The app owns the offset (and may clamp it to the
+    /// viewport) and passes it back on the next build. Works on both modal and non-modal dialogs.
     ///
     /// ```
     /// # use rune_kit::{Dialog, Kit};
@@ -149,19 +179,26 @@ impl Dialog {
         self.movable = Some(Movable {
             offset: start,
             on_move: move_any,
-            attach: Box::new(move |header| {
-                header.cursor(Cursor::Grab).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
-                    Phase::Down => d.set_data_xy(start),
+            attach: Box::new(move |handle, rt_id, key| {
+                let cursor = if is_dragging(rt_id, &key) { Cursor::Grabbing } else { Cursor::Grab };
+                handle.cursor(cursor).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        set_dragging(rt_id, &key, true);
+                        d.set_data_xy(start);
+                    }
                     Phase::Move => {
                         let [ox, oy] = d.data_xy();
                         tx.instant();
                         move_header(s, sanitize_offset([ox + d.dx, oy + d.dy]));
                     }
                     Phase::Up if d.cancelled() => {
+                        set_dragging(rt_id, &key, false);
                         tx.instant();
                         move_header(s, d.data_xy());
                     }
-                    Phase::Up => {}
+                    Phase::Up => {
+                        set_dragging(rt_id, &key, false);
+                    }
                 })
             }),
         });
@@ -425,7 +462,11 @@ impl Dialog {
         self
     }
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
-        if !self.open { return; }
+        let rt_id = rune::current_runtime_id();
+        if !self.open {
+            set_dragging(rt_id, &self.key, false);
+            return;
+        }
         let dm = k.dialog_metrics();
         let fallback_w = sanitize_dim(self.width, DEFAULT_WIDTH);
         let fallback_h = match self.height {
@@ -461,6 +502,9 @@ impl Dialog {
         }
         let movable_state = self.movable.as_ref().map(|m| (m.offset, Rc::clone(&m.on_move)));
         let offset = movable_state.as_ref().map(|(o, _)| *o);
+        if !self.header || self.movable.is_none() {
+            set_dragging(rt_id, &self.key, false);
+        }
         if self.header {
             let title_font = dm.title.unwrap_or_else(|| {
                 if self.description.is_some() { TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0) }
@@ -474,7 +518,24 @@ impl Dialog {
                 title = title.child(text(description).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
             }
             let is_movable = self.movable.is_some();
-            let mut header = row().key("header").w_full().padding(dm.padding).items_start().child(title);
+            let mut header = row().key("header").w_full().padding(dm.padding).items_start();
+            if let Some(movable) = self.movable {
+                if self.preserve_focus_on_body_press {
+                    header = header.preserve_focus_on_press(true);
+                }
+                // Full-header sibling below title and close button: covers title, description, and
+                // header padding as the drag handle without making `close` inherit its `Grab`
+                // cursor, so `close` keeps normal button cursor rules (including `Cx::press_cursor`
+                // and `Cx::disabled_cursor`).
+                let handle = el()
+                    .key("header-drag")
+                    .role("none")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .a11y_hidden()
+                    .focusable(false);
+                header = header.child((movable.attach)(handle, rt_id, self.key.clone()));
+            }
+            header = header.child(title);
             if let Some(button) = self.button.filter(|_| self.close_button) {
                 let close_label = self.close_label
                     .filter(|l| !l.trim().is_empty())
@@ -489,12 +550,6 @@ impl Dialog {
                 }
                 .size(20.0, 20.0).mt(-2.0).mr(-2.0);
                 header = header.child(dismiss);
-            }
-            if let Some(movable) = self.movable {
-                if self.preserve_focus_on_body_press {
-                    header = header.preserve_focus_on_press(true);
-                }
-                header = (movable.attach)(header);
             }
             panel = panel.child(header);
         }
@@ -561,3 +616,7 @@ mod footer_resize_tests;
 #[cfg(test)]
 #[path = "dialog_focus_tests.rs"]
 mod focus_tests;
+
+#[cfg(test)]
+#[path = "dialog_cursor_tests.rs"]
+mod cursor_tests;
