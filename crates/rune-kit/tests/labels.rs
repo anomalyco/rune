@@ -276,3 +276,60 @@ fn drawn_popup_menu_uses_context_menu_and_key_labels() {
     let sc_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("shortcut")).unwrap();
     assert_eq!(sc_el.text.as_deref(), Some(if cfg!(target_os = "macos") { "⌃⇧S" } else { "Strg+Umschalt+S" }));
 }
+
+#[test]
+fn sortable_list_actions_follow_global_move_labels_and_respect_per_list_override() {
+    let _lock = lock_labels();
+    rune::set_labels(|l| match l {
+        Label::MoveUp => Some("Nach oben".into()),
+        Label::MoveDown => Some("Nach unten".into()),
+        _ => None,
+    });
+
+    use rune_kit::{SortableItem, SortableLabel, SortableList, SortableState};
+
+    #[derive(Default)]
+    struct S {
+        def_state: SortableState,
+        cus_state: SortableState,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let def_list = SortableList::new("s-def")
+            .items([
+                SortableItem::new("a", "DefFirst", el().h(24.0)),
+                SortableItem::new("b", "DefSecond", el().h(24.0)),
+            ])
+            .state(&s.def_state, |s: &mut S| &mut s.def_state)
+            .build(&k);
+        let cus_list = SortableList::new("s-cus")
+            .items([
+                SortableItem::new("a", "CusFirst", el().h(24.0)),
+                SortableItem::new("b", "CusSecond", el().h(24.0)),
+            ])
+            .state(&s.cus_state, |s: &mut S| &mut s.cus_state)
+            .labels(|label| match label {
+                SortableLabel::MoveUp => Some("Hoch".into()),
+                SortableLabel::MoveDown => Some("   ".into()), // blank falls back to rune::Label
+                _ => None,
+            })
+            .build(&k);
+        col().size(240.0, 240.0).child(def_list).child(cus_list)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (240.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let tree = rt.accessibility_tree();
+    let actions = |name: &str| -> Vec<String> {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .map(|(_, n)| n.custom_actions().iter().map(|a| a.description.clone()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(actions("DefFirst"), vec!["Nach unten"]);
+    assert_eq!(actions("DefSecond"), vec!["Nach oben"]);
+    assert_eq!(actions("CusFirst"), vec!["Nach unten"]);
+    assert_eq!(actions("CusSecond"), vec!["Hoch"]);
+}

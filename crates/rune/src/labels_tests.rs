@@ -20,6 +20,8 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::ZoomOut), "Zoom out");
     assert_eq!(label(Label::ZoomToFit), "Zoom to fit");
     assert_eq!(label(Label::ContextMenu), "Context menu");
+    assert_eq!(label(Label::MoveUp), "Move up");
+    assert_eq!(label(Label::MoveDown), "Move down");
     assert_eq!(label(Label::Key("Ctrl")), "Ctrl");
 
     set_labels(|l| match l {
@@ -36,6 +38,8 @@ fn kit_label_defaults_and_overrides() {
         Label::ZoomOut => Some("Verkleinern".into()),
         Label::ZoomToFit => Some("Anpassen".into()),
         Label::ContextMenu => Some("Kontextmenü".into()),
+        Label::MoveUp => Some("Nach oben".into()),
+        Label::MoveDown => Some("Nach unten".into()),
         _ => None,
     });
 
@@ -52,6 +56,8 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::ZoomOut), "Verkleinern");
     assert_eq!(label(Label::ZoomToFit), "Anpassen");
     assert_eq!(label(Label::ContextMenu), "Kontextmenü");
+    assert_eq!(label(Label::MoveUp), "Nach oben");
+    assert_eq!(label(Label::MoveDown), "Nach unten");
 }
 
 #[test]
