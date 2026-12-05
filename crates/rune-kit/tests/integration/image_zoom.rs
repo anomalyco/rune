@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use rune::{Cursor, Cx, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, Runtime, WheelEvent, el};
+use rune::{Cursor, Cx, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, Runtime, ScrollSpec, TouchPhase, WheelEvent, col, el};
 use rune_kit::{ImageZoom, Kit, Preview, Stage, StageZoom, image_zoom};
 
 struct App { zoom: ImageZoom, open: bool, hooked: bool, stepped: u32 }
@@ -461,4 +461,108 @@ fn preview_and_stage_accept_phased_pinch_magnify_on_every_platform() {
     assert!(rt.state.zoom.zoomed(), "Stage must zoom on phased MagnifyEvent");
     let zoomed = rect_of(&rt, "stage-picture");
     assert!(approx4(zoomed, [-136.0, -102.0, 672.0, 504.0]), "2x pinched stage rect: {zoomed:?}");
+}
+
+#[test]
+fn stage_touch_pan_survives_zero_delta_began_when_unzoomed_and_mouse_wheel_scrolls_outer() {
+    // 1. Unzoomed Stage: zero-delta touch Began stays unzoomed, skips view build, and keeps
+    //    ownership across a pinch zoom, pan delta, temporary zoom back to fit, and second zoom.
+    let mut rt = stage_rt([400.0, 300.0]);
+    rt.check_live_only(false);
+    let fitted = rect_of(&rt, "stage-picture");
+    let (builds, skips) = (rt.state.builds.get(), rt.live_only_events());
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Began).touch(true));
+    rt.frame(0.05);
+    assert!(!rt.state.zoom.zoomed());
+    assert_eq!(rt.state.builds.get(), builds, "no-op touch Began must not rebuild the view");
+    assert_eq!(rt.live_only_events(), skips + 1);
+
+    rt.magnify_event(MagnifyEvent::new(0.0).at(200.0, 150.0).phase(GesturePhase::Began));
+    rt.magnify_event(MagnifyEvent::new(1.0).at(200.0, 150.0).phase(GesturePhase::Moved));
+    rt.wheel_event(WheelEvent::new(40.0, -25.0).at(200.0, 150.0).phase(GesturePhase::Moved).touch(true));
+    rt.frame(0.1);
+    assert!(rt.state.zoom.zoomed());
+    let panned = rect_of(&rt, "stage-picture");
+    assert!(approx4(panned, [-96.0, -127.0, 672.0, 504.0]), "panned stage rect after zero-delta Began: {panned:?}");
+
+    // Temporarily pinch back to fit (zoom == 1.0), send a touch move, then pinch back to 2x.
+    rt.magnify_event(MagnifyEvent::new(-0.5).at(200.0, 150.0).phase(GesturePhase::Moved));
+    rt.wheel_event(WheelEvent::new(10.0, 10.0).at(200.0, 150.0).phase(GesturePhase::Moved).touch(true));
+    rt.frame(0.15);
+    assert!(!rt.state.zoom.zoomed());
+    assert!(approx4(rect_of(&rt, "stage-picture"), fitted));
+
+    rt.magnify_event(MagnifyEvent::new(1.0).at(200.0, 150.0).phase(GesturePhase::Moved));
+    rt.wheel_event(WheelEvent::new(-20.0, 15.0).at(200.0, 150.0).phase(GesturePhase::Moved).touch(true));
+    rt.frame(0.2);
+    let repanned = rect_of(&rt, "stage-picture");
+    assert!(approx4(repanned, [-156.0, -87.0, 672.0, 504.0]), "stage touch pan must survive dipping to fit: {repanned:?}");
+
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Ended).touch(true));
+    rt.magnify_event(MagnifyEvent::new(0.0).at(200.0, 150.0).phase(GesturePhase::Ended));
+    rt.frame(0.25);
+
+    // 2. End-to-end two-finger touch pinch from fit followed by midpoint drift (+30, +20).
+    let mut rt = stage_rt([400.0, 300.0]);
+    rt.touch(1, TouchPhase::Started, 160.0, 150.0, 0.0);
+    rt.touch(2, TouchPhase::Started, 240.0, 150.0, 0.01);
+    rt.touch(1, TouchPhase::Moved, 150.0, 150.0, 0.02);
+    rt.touch(2, TouchPhase::Moved, 250.0, 150.0, 0.03);
+    rt.frame(0.04);
+    rt.touch(1, TouchPhase::Moved, 120.0, 150.0, 0.05);
+    rt.touch(2, TouchPhase::Moved, 280.0, 150.0, 0.06);
+    rt.frame(0.07);
+    assert!(rt.state.zoom.zoomed());
+    let before = rect_of(&rt, "stage-picture");
+    rt.touch(1, TouchPhase::Moved, 150.0, 150.0, 0.08);
+    rt.touch(2, TouchPhase::Moved, 310.0, 150.0, 0.09);
+    rt.touch(1, TouchPhase::Moved, 150.0, 170.0, 0.10);
+    rt.touch(2, TouchPhase::Moved, 310.0, 170.0, 0.11);
+    rt.frame(0.4);
+    let after = rect_of(&rt, "stage-picture");
+    assert!(
+        (after[0] - (before[0] + 30.0)).abs() < 0.25 && (after[1] - (before[1] + 20.0)).abs() < 0.25,
+        "two-finger drift after pinch must pan Stage by (+30, +20): before={before:?}, after={after:?}",
+    );
+    rt.touch(2, TouchPhase::Ended, 310.0, 170.0, 0.12);
+    rt.touch(1, TouchPhase::Ended, 150.0, 170.0, 0.13);
+    rt.frame(0.4);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    // 3. Unzoomed Stage inside a scroll view: touch wheel does not scroll, mouse wheel does.
+    struct ScrollStageApp { zoom: StageZoom }
+    fn scroll_stage_view(s: &ScrollStageApp, _: &mut Cx<ScrollStageApp>) -> El {
+        let stage = Stage::new(
+            |s: &mut ScrollStageApp| &mut s.zoom,
+            [1600.0, 1200.0],
+            el().key("stage-picture").fill(rune::Color::WHITE),
+        )
+        .build(&s.zoom, &Kit::neutral(true), [400.0, 300.0]);
+        col()
+            .key("scroller")
+            .size(400.0, 300.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .key("tall")
+                    .size(400.0, 900.0)
+                    .child(col().size(400.0, 300.0).child(stage))
+                    .child(el().size(400.0, 600.0)),
+            )
+    }
+    let scroll_y = |rt: &Runtime<ScrollStageApp>| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tall")).map_or(-1.0, |e| e.scrolled[1])
+    };
+    let mut rt = Runtime::new(ScrollStageApp { zoom: StageZoom::default() }, scroll_stage_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Began).touch(true));
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(200.0, 150.0).phase(GesturePhase::Moved).touch(true));
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Ended).touch(true));
+    for _ in 0..5 { rt.frame(1.0 / 60.0); }
+    assert_eq!(scroll_y(&rt), 0.0, "touch wheel must not scroll outer scroll view");
+
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(200.0, 150.0).precise(true));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert!((scroll_y(&rt) - 60.0).abs() < 0.5, "mouse wheel on unzoomed Stage must scroll outer view: {}", scroll_y(&rt));
 }

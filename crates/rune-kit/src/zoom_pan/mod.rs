@@ -248,14 +248,23 @@ impl ZoomPan {
     }
 
     /// Ctrl or ⌘ + wheel zooms about the pointer; a plain wheel pans content that overflows.
-    /// False leaves the wheel to a scroll view around the pane.
+    /// False leaves the wheel to a scroll view around the pane; a two-finger touchscreen pan
+    /// (`WheelEvent::touch`) is always claimed so a zero-delta `Began` or clamped edge keeps the
+    /// gesture locked to this pane.
     fn wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
         if e.mods.ctrl || e.mods.cmd {
             // A browser's wheel runs the other way.
             self.zoom_at(self.scale() * crate::image_zoom::math::wheel_zoom_factor(-e.dy), [e.x, e.y], tx);
             return true;
         }
-        self.pan_live([e.dx, e.dy], tx)
+        if self.pan_live([e.dx, e.dy], tx) {
+            return true;
+        }
+        if e.touch {
+            tx.live_only();
+            return true;
+        }
+        false
     }
 
     fn magnify(&mut self, e: rune::MagnifyEvent, tx: &mut Tx) -> bool {
