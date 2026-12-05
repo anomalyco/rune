@@ -326,9 +326,10 @@ fn run_headless_pool(
     let gate_out = std::env::var_os("RUNE_MOTION_GATE").map(std::path::PathBuf::from);
     let (mut reports, trace, gate, limits, has_comp) = if let Some(cap) = pool.capture {
         let w = &mut pool.windows[cap];
-        let mut reports = crate::frame::encoded::FrameReports::with_presented_seq(
+        let mut reports = crate::frame::encoded::FrameReports::with_observability(
             w.on_frame_encoded.take(),
             w.observability.wants_stages(),
+            w.observability.observation_slot(),
             Some(&w.key),
         );
         reports.set_refresh(Some(fps));
@@ -575,8 +576,7 @@ fn run_headless_pool(
                 crate::frame::profile::take();
                 (procwatch::alloc::thread_allocations(), win.app.rt().stats.commits, crate::frame::profile::thread_cpu_mark())
             };
-            let seq = state.reports.next_seq();
-            let _stage_scope = win.observability.scope_stages(seq);
+            let frame_scope = win.observability.enter_frame(&mut state.reports);
             let first_frame = k == 0 || win.opened_on_frame == Some(k);
             let mut deliver = |shot, px| sink.deliver(shot, px);
             let mut host = HeadlessFrame {
@@ -595,7 +595,7 @@ fn run_headless_pool(
                 want_pixels: false,
                 first_pixels: false,
                 encoded_stamp: None,
-                redraw_stage: crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Redraw),
+                frame_scope,
                 #[cfg(feature = "frame-profile")]
                 fp_alloc0: alloc0,
                 #[cfg(feature = "frame-profile")]
@@ -606,6 +606,7 @@ fn run_headless_pool(
                 fp_events: next_ev - events0,
             };
             crate::frame::host_step::run(&mut host);
+            state.reports.end_attempt();
             win.limits = state.limits;
             win.frame_anim = state.frame_anim;
             win.idle = state.idle;

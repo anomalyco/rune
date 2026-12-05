@@ -383,6 +383,11 @@ impl CommitState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) {
+        (self.memo.hits, self.memo.misses)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn memo_has_pixels(&self) -> bool {
         self.memo.has_pixels()
     }

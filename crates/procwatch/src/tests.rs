@@ -69,10 +69,142 @@ fn usage_reads_memory_and_files_without_threads() {
     drop(opened);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 #[test]
-fn usage_is_unknown_off_macos() {
+fn usage_reads_windows_memory_counters() {
+    let u = usage();
+    let resident = u.resident.unwrap();
+    let peak = u.resident_peak.unwrap();
+    let private = u.private_commit.unwrap();
+    assert!(resident > 0, "{u:?}");
+    assert!(peak >= resident, "{u:?}");
+    assert!(private > 0, "{u:?}");
+    assert_eq!(u.footprint, None);
+    assert_eq!(u.footprint_peak, None);
+    assert_eq!(u.anonymous_resident, None);
+    assert_eq!(u.fds, None);
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(unsafe_code)]
+fn windows_failed_call_never_reads_output() {
+    let u = usage::windows::read_with(|ptr, cb| {
+        assert_eq!(cb as usize, std::mem::size_of::<usage::windows::ProcessMemoryCountersEx>());
+        // SAFETY: `read_with` allocates and zero-initializes the buffer for this callback.
+        unsafe {
+            assert_eq!((*ptr).cb, cb);
+            (*ptr).working_set_size = 999;
+            (*ptr).peak_working_set_size = 999;
+            (*ptr).private_usage = 999;
+        }
+        0
+    });
+    assert_eq!(u, Usage::default());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn usage_reads_linux_proc_status_counters() {
+    let u = usage();
+    let resident = u.resident.unwrap();
+    let peak = u.resident_peak.unwrap();
+    assert!(resident > 0, "{u:?}");
+    assert!(peak >= resident, "{u:?}");
+    assert!(u.anonymous_resident.is_some(), "{u:?}");
+    assert_eq!(u.footprint, None);
+    assert_eq!(u.footprint_peak, None);
+    assert_eq!(u.private_commit, None);
+    assert_eq!(u.fds, None);
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+#[test]
+fn usage_is_unknown_on_unsupported_platforms() {
     assert_eq!(usage(), Usage::default());
+}
+
+#[test]
+fn linux_proc_status_parser_handles_edge_cases() {
+    use std::io::Cursor;
+
+    // Normal, reordered, non-UTF-8 Name, Threads/FDSize ignored, oversized unrelated line skipped.
+    let mut input = Vec::new();
+    input.extend_from_slice(b"Name:\tbad\xff\xfeutf8\n");
+    input.extend_from_slice(b"FDSize:\t256\n");
+    input.extend_from_slice(b"Threads:\t12\n");
+    input.extend_from_slice(b"RssAnon:\t   0 kB\n");
+    input.extend_from_slice(b"Oversized:");
+    input.resize(input.len() + 600, b'x');
+    input.push(b'\n');
+    input.extend_from_slice(b"VmHWM:\t 2048 kB\n");
+    input.extend_from_slice(b"VmRSS:\t 1024 kB\r\n");
+
+    let u = usage::linux::parse_proc_status_reader(Cursor::new(input));
+    assert_eq!(u.resident, Some(1024 * 1024));
+    assert_eq!(u.resident_peak, Some(2048 * 1024));
+    assert_eq!(u.anonymous_resident, Some(0));
+    assert_eq!(u.footprint, None);
+    assert_eq!(u.footprint_peak, None);
+    assert_eq!(u.private_commit, None);
+    assert_eq!(u.fds, None);
+
+    // Wrong units, overflow, and independent failures leave other fields intact.
+    let mixed = b"VmRSS:\t100 MB\nVmHWM:\t18014398509481984 kB\nRssAnon:\t64 kB\n";
+    let u = usage::linux::parse_proc_status_reader(Cursor::new(mixed));
+    assert_eq!(u.resident, None);
+    assert_eq!(u.resident_peak, None);
+    assert_eq!(u.anonymous_resident, Some(64 * 1024));
+
+    // Missing whitespace before unit or trailing tokens are rejected.
+    let bad_units = b"VmRSS:\t100kB\nVmHWM:\t100 kB extra\nRssAnon:\t\n";
+    let u = usage::linux::parse_proc_status_reader(Cursor::new(bad_units));
+    assert_eq!(u, Usage::default());
+
+    // Unterminated final line is rejected while earlier complete lines succeed.
+    let truncated = b"VmHWM:\t512 kB\nVmRSS:\t128 kB";
+    let u = usage::linux::parse_proc_status_reader(Cursor::new(truncated));
+    assert_eq!(u.resident_peak, Some(512 * 1024));
+    assert_eq!(u.resident, None);
+
+    // I/O read failure returns all-None.
+    struct FailingReader;
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read failed"))
+        }
+    }
+    assert_eq!(usage::linux::parse_proc_status_reader(FailingReader), Usage::default());
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn thread_traffic_and_live_bytes_do_not_allocate_or_reset() {
+    use std::alloc::{GlobalAlloc, Layout};
+    let allocator = alloc::Counting::system();
+    // Ensure Counting has served at least one request.
+    drop(std::hint::black_box(vec![1u8; 32]));
+
+    let a = alloc::thread_traffic().unwrap();
+    let b = alloc::thread_traffic().unwrap();
+    let live = alloc::live_bytes().unwrap();
+    let c = alloc::thread_traffic().unwrap();
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+    assert!(live >= 0);
+
+    // SAFETY: valid layouts, checked allocations, each freed once with its layout.
+    unsafe {
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let p = allocator.alloc(layout);
+        assert!(!p.is_null());
+        let p = allocator.realloc(p, layout, 192);
+        assert!(!p.is_null());
+        allocator.dealloc(p, Layout::from_size_align(192, 8).unwrap());
+    }
+    let d = alloc::thread_traffic().unwrap();
+    assert_eq!(d.requests.wrapping_sub(c.requests), 2);
+    assert_eq!(d.bytes.wrapping_sub(c.bytes), 256);
 }
 
 fn at(footprint: u64, cpu_s: f64) -> Snapshot {

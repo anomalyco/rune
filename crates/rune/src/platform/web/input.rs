@@ -433,6 +433,7 @@ impl Running {
                     let _input = crate::input::time::scope(Some(now));
                     if !self.app.host_touch_hold(id) { return false; }
                     crate::input::time::record_last(now);
+                    self.frame_reports.note_input_dispatch(now);
                 }
                 self.full_redraw = true;
                 self.commit_dom_frame(window, false);
@@ -447,6 +448,7 @@ impl Running {
         // elements is live input too: stamp its arrival time (`Tx::input_time`) and `last_input`.
         let _input = event["kind"].as_str().is_some_and(crate::input::time::is_web_dom_input)
             .then(crate::input::time::arrived_now);
+        if _input.is_some() { self.frame_reports.note_input_now(); }
         match event["kind"].as_str() {
             // Startup snapshot combining viewport, motion, primary pointer, contrast, focus and
             // visibility so cold boot runs at most one synchronous `app.frame(0.0)` pass.

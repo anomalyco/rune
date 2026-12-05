@@ -77,7 +77,7 @@ impl Host {
         if !queued { return; }
         let covered = self.life.covered() || l.minimized();
         let _ = l;
-        self.note_input(crate::time::now());
+        self.note_input_now();
         if !covered {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }

@@ -1,0 +1,108 @@
+//! Linux `/proc/self/status` memory counter parser.
+
+use std::io::Read;
+
+use super::Usage;
+
+const LINE_CAP: usize = 256;
+const READ_BUF: usize = 4096;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn usage() -> Usage {
+    match std::fs::File::open("/proc/self/status") {
+        Ok(file) => parse_proc_status_reader(file),
+        Err(_) => Usage::default(),
+    }
+}
+
+/// Parses `VmRSS`, `VmHWM`, and `RssAnon` from a `/proc/self/status` byte stream.
+///
+/// Uses fixed stack buffers only: lines longer than `LINE_CAP` bytes are skipped cleanly,
+/// non-UTF-8 bytes in unrelated lines (such as `Name:`) are ignored, and an unterminated
+/// trailing line or I/O failure is rejected.
+pub(crate) fn parse_proc_status_reader(mut reader: impl Read) -> Usage {
+    let mut out = Usage::default();
+    let mut read_buf = [0u8; READ_BUF];
+    let mut line = [0u8; LINE_CAP];
+    let mut line_len = 0usize;
+    let mut oversized = false;
+
+    loop {
+        let n = match reader.read(&mut read_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Usage::default(),
+        };
+        for &b in &read_buf[..n] {
+            if b == b'\n' {
+                if !oversized {
+                    parse_status_line(&line[..line_len], &mut out);
+                }
+                line_len = 0;
+                oversized = false;
+            } else if !oversized {
+                if line_len < LINE_CAP {
+                    line[line_len] = b;
+                    line_len += 1;
+                } else {
+                    oversized = true;
+                }
+            }
+        }
+    }
+    // Any remaining bytes without a trailing '\n' are an incomplete/truncated line and ignored.
+    out
+}
+
+fn parse_status_line(mut line: &[u8], out: &mut Usage) {
+    if let Some(stripped) = line.strip_suffix(b"\r") {
+        line = stripped;
+    }
+    if let Some(rest) = line.strip_prefix(b"VmRSS:") {
+        out.resident = parse_kb_bytes(rest);
+    } else if let Some(rest) = line.strip_prefix(b"VmHWM:") {
+        out.resident_peak = parse_kb_bytes(rest);
+    } else if let Some(rest) = line.strip_prefix(b"RssAnon:") {
+        out.anonymous_resident = parse_kb_bytes(rest);
+    }
+}
+
+fn parse_kb_bytes(rest: &[u8]) -> Option<u64> {
+    let trimmed = trim_ascii_whitespace(rest);
+    let digit_end = trimmed.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 {
+        return None;
+    }
+    let digits = &trimmed[..digit_end];
+    let rest_after_digits = &trimmed[digit_end..];
+    if !rest_after_digits.first().is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    if trim_ascii_whitespace(rest_after_digits) != b"kB" {
+        return None;
+    }
+    let mut kib = 0u64;
+    for &d in digits {
+        kib = kib.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
+    }
+    kib.checked_mul(1024)
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}

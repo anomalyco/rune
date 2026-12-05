@@ -42,10 +42,18 @@ impl HostedWindow {
         shared.core.connect(wake.waker());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-        let on_frame_stage = spec
-            .on_frame_stage
-            .take()
-            .map(|mut f| Box::new(move |e: &crate::FrameStageEvent| f(e)) as crate::frame::stage::OnFrameStage);
+        let on_frame_stage = spec.on_frame_stage.take().map(|(gate, mut f)| {
+            crate::frame::stage::StageRegistration {
+                gate,
+                hook: Box::new(move |e: &crate::FrameStageEvent| f(e)),
+            }
+        });
+        let on_frame_observation = spec.on_frame_observation.take().map(|(gate, mut f)| {
+            crate::frame::stage::ObservationRegistration {
+                gate,
+                hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
+            }
+        });
         let on_frame_encoded = spec
             .on_frame_encoded
             .take()
@@ -53,6 +61,7 @@ impl HostedWindow {
         let observability = crate::frame::stage::HostObservability::new(
             crate::frame::stage::WindowObservability {
                 on_frame_stage,
+                on_frame_observation,
                 ..Default::default()
             },
             Some(&spec.key),

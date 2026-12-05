@@ -250,6 +250,7 @@ pub(super) struct WindowInit {
     pub(super) initial_gpu: Option<Arc<Gpu>>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
     pub(super) on_frame_encoded: Option<OnFrameEncoded>,
+    pub(super) on_frame_observation: Option<crate::frame::stage::ObservationSlot>,
     pub(super) fps: f64,
     pub(super) scroll_bars: Option<crate::platform::scroll_bars::ScrollBars>,
     pub(super) key_warnings: bool,
@@ -305,6 +306,7 @@ impl Window {
         let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
+        let on_frame_observation = app.observability.on_frame_observation.take().map(crate::frame::stage::ObservationSlot::new);
         let keep_awake = app.keep_awake;
         let color_scheme = app.color_scheme;
         let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
@@ -355,6 +357,7 @@ impl Window {
             min_size,
             initial_gpu, on_ready,
             on_frame_encoded,
+            on_frame_observation,
             fps: args.fps.max(1.0),
             scroll_bars: own.scroll_bars.or(args.scroll_bars),
             key_warnings: selected && args.tree.is_some(),
@@ -368,7 +371,7 @@ impl Window {
     pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
-            chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, on_ready, on_frame_encoded, fps, scroll_bars,
+            chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, on_ready, on_frame_encoded, on_frame_observation, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
         let has_comp = app.has_compositor();
@@ -385,7 +388,7 @@ impl Window {
             rt.track_marks = has_comp;
             if key_warnings { rt.commit.enable_key_warnings(); }
         }
-        let mut reports = FrameReports::new(on_frame_encoded, Some(&key));
+        let mut reports = FrameReports::with_observability(on_frame_encoded, false, on_frame_observation, Some(&key));
         reports.set_refresh(Some(fps));
         let limits = (options.min_size.or(min_size).unwrap_or((0.0, 0.0)), options.max_size);
         let visible = options.visible && open;

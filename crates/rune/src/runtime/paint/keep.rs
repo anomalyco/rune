@@ -138,6 +138,9 @@ pub(in crate::runtime) struct PaintKeep {
     unmarked: usize,
     /// Nodes copied this paint, and why the others weren't as they were (`RUNE_PAINT_KEEP_LOG`).
     kept: usize,
+    /// Per-frame paint-keep reuse counts (reset each frame step, populated on `keep_end`).
+    pub(in crate::runtime) frame_hits: u32,
+    pub(in crate::runtime) frame_misses: u32,
     why: [usize; 6],
     /// The next paint paints everything (the raster check's fresh paint).
     pub(in crate::runtime) off_once: bool,
@@ -719,6 +722,8 @@ impl RuntimeCore {
             open.push(i);
         }
         for r in open.drain(..) { k.recs[r].end = n as u32; }
+        k.frame_hits = k.kept.min(u32::MAX as usize) as u32;
+        k.frame_misses = n.saturating_sub(k.kept).min(u32::MAX as usize) as u32;
         #[cfg(test)]
         {
             k.last_kept = k.kept;

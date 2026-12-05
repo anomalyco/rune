@@ -138,7 +138,7 @@ pub(super) struct HeadlessFrame<'a, 'b, F> {
     pub(super) want_pixels: bool,
     pub(super) first_pixels: bool,
     pub(super) encoded_stamp: Option<Instant>,
-    pub(super) redraw_stage: crate::frame::stage::StageGuard,
+    pub(super) frame_scope: crate::frame::stage::FrameStageScope,
     #[cfg(feature = "frame-profile")]
     pub(super) fp_alloc0: u64,
     #[cfg(feature = "frame-profile")]
@@ -451,7 +451,8 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
     #[inline]
     fn settle(&mut self, _submitted: Instant, info: &StepInfo) {
         let s = &mut *self.state;
-        self.redraw_stage.end();
+        self.frame_scope.end();
+        s.reports.set_cache_counts(self.app.rt().stats.cache_counts());
         s.reports.drawn(self.encoded_stamp, None, self.frame_start, info.update_ms);
         let ms = self.frame_start.elapsed().as_secs_f64() * 1000.0;
         #[cfg(feature = "frame-profile")]

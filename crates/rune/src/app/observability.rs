@@ -105,7 +105,45 @@ impl<S: 'static> App<S> {
     ///     .run();
     /// ```
     pub fn on_frame_stage(mut self, f: impl FnMut(&crate::FrameStageEvent) + 'static) -> Self {
-        self.observability.on_frame_stage = Some(Box::new(f));
+        self.observability.on_frame_stage = Some(crate::frame::stage::StageRegistration {
+            gate: None,
+            hook: Box::new(f),
+        });
+        self
+    }
+
+    /// Like [`App::on_frame_stage`], but only activates when `gate` is enabled at scope entry.
+    ///
+    /// Sampled once before `FrameStage::Redraw` begins (and separately at out-of-frame scopes),
+    /// so toggling `gate` mid-frame never splits a `Begin`/`End` pair. Replaces any prior stage
+    /// callback registered on this window without affecting `on_frame_observation_when`.
+    pub fn on_frame_stage_when(
+        mut self,
+        gate: crate::FrameGate,
+        f: impl FnMut(&crate::FrameStageEvent) + 'static,
+    ) -> Self {
+        self.observability.on_frame_stage = Some(crate::frame::stage::StageRegistration {
+            gate: Some(gate),
+            hook: Box::new(f),
+        });
+        self
+    }
+
+    /// Runs on the UI thread for both stage boundaries and finished frame reports
+    /// ([`FrameObservation`](crate::FrameObservation)) whenever `gate` is enabled at redraw entry.
+    ///
+    /// Keeps any independent `on_frame_encoded` / `on_frame_stage` consumers unaffected,
+    /// preserves frame sequence continuity across disabled gaps, and closes `Redraw::End` before
+    /// delivering `FrameObservation::Encoded`.
+    pub fn on_frame_observation_when(
+        mut self,
+        gate: crate::FrameGate,
+        f: impl FnMut(crate::FrameObservation<'_>) + 'static,
+    ) -> Self {
+        self.observability.on_frame_observation = Some(crate::frame::stage::ObservationRegistration {
+            gate,
+            hook: Box::new(f),
+        });
         self
     }
 

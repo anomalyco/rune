@@ -138,6 +138,8 @@ pub(crate) struct MemoCache {
     nested_scratch: Vec<(Rc<str>, u64)>,
     pub(crate) present_len: usize,
     pass: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
     #[cfg(test)]
     pub(crate) builds: usize,
 }
@@ -192,7 +194,7 @@ impl MemoCache {
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
     pub(crate) fn emptied(&self) -> MemoCache {
-        MemoCache { pass: self.pass, ..MemoCache::default() }
+        MemoCache { pass: self.pass, hits: self.hits, misses: self.misses, ..MemoCache::default() }
     }
 
     #[cfg(test)]
@@ -513,6 +515,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
             }
         }
         if let Some(built) = reused {
+            s.cache.hits = s.cache.hits.wrapping_add(1);
             if !s.cache.nested_scratch.is_empty() {
                 let mut scratch = std::mem::take(&mut s.cache.nested_scratch);
                 keep_nested_rows(&mut s.cache, &mut scratch, pass);
@@ -700,6 +703,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
             reused = Some((e.built.clone(), e.key.clone()));
         }
         if let Some((built, key)) = reused {
+            s.cache.hits = s.cache.hits.wrapping_add(1);
             if !s.cache.nested_scratch.is_empty() {
                 let mut scratch = std::mem::take(&mut s.cache.nested_scratch);
                 keep_nested_rows(&mut s.cache, &mut scratch, pass);

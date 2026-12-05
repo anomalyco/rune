@@ -142,3 +142,130 @@ fn drawn_with_present_reports_present_return_and_urgent_admission() {
         assert!(!f.urgent_admitted());
     }
 }
+
+#[test]
+fn per_window_input_to_frame_isolates_windows_coalesces_preserves_post_latch_and_clears_on_pause() {
+    let (log_a, hook_a) = logging();
+    let (log_b, hook_b) = logging();
+    let mut win_a = FrameReports::new(Some(hook_a), Some("A"));
+    let mut win_b = FrameReports::new(Some(hook_b), Some("B"));
+
+    let t0 = crate::time::now();
+    // 1. Click window A, draw B then A: B sees None, A sees dispatch-to-encode duration (even >500ms stall!).
+    win_a.note_input_dispatch(t0);
+    win_b.latch_input();
+    win_b.drawn(Some(t0 + Duration::from_millis(5)), None, t0 + Duration::from_millis(3), 1.0);
+    win_a.latch_input();
+    win_a.drawn(Some(t0 + Duration::from_millis(650)), None, t0 + Duration::from_millis(640), 5.0);
+
+    // 2. Multi-input coalescing before latch keeps latest; arrival AFTER latch carries to next frame!
+    let t1 = t0 + Duration::from_secs(1);
+    win_a.note_input_dispatch(t1);
+    win_a.note_input_dispatch(t1 + Duration::from_millis(4));
+    win_a.latch_input();
+    // Same-timestamp or later arrival after latch stays for next frame!
+    win_a.note_input_dispatch(t1 + Duration::from_millis(10));
+    win_a.drawn(Some(t1 + Duration::from_millis(12)), None, t1 + Duration::from_millis(5), 2.0);
+    // Next frame consumes the post-latch arrival, and the frame after has None.
+    win_a.latch_input();
+    win_a.drawn(Some(t1 + Duration::from_millis(25)), None, t1 + Duration::from_millis(20), 2.0);
+    win_a.latch_input();
+    win_a.drawn(Some(t1 + Duration::from_millis(40)), None, t1 + Duration::from_millis(35), 2.0);
+
+    // 3. Same-timestamp distinct inputs pair independently across frames.
+    let same = t0 + Duration::from_secs(2);
+    win_a.note_input_dispatch(same);
+    win_a.latch_input();
+    win_a.note_input_dispatch(same);
+    win_a.drawn(Some(same + Duration::from_millis(3)), None, same, 1.0);
+    win_a.latch_input();
+    win_a.drawn(Some(same + Duration::from_millis(9)), None, same + Duration::from_millis(5), 1.0);
+
+    // 4. Window destruction/reopen (`clear_input`) drops pending input.
+    win_a.note_input_dispatch(t0 + Duration::from_secs(3));
+    win_a.clear_input();
+    win_a.latch_input();
+    win_a.drawn(Some(t0 + Duration::from_secs(3) + Duration::from_millis(10)), None, t0 + Duration::from_secs(3), 1.0);
+
+    assert_eq!(log_b.borrow()[0].input_to_frame(), None);
+    let a = log_a.borrow();
+    assert_eq!(a[0].input_to_frame(), Some(Duration::from_millis(650)));
+    assert_eq!(a[1].input_to_frame(), Some(Duration::from_millis(8)));
+    assert_eq!(a[2].input_to_frame(), Some(Duration::from_millis(15)));
+    assert_eq!(a[3].input_to_frame(), None);
+    assert_eq!(a[4].input_to_frame(), Some(Duration::from_millis(3)));
+    assert_eq!(a[5].input_to_frame(), Some(Duration::from_millis(9)));
+    assert_eq!(a[6].input_to_frame(), None);
+
+    // 5. Gated observation pause/resume clears stale input even with zero frames while off.
+    let gate = crate::FrameGate::new(true);
+    let obs_seen = Rc::new(RefCell::new(Vec::<Option<Duration>>::new()));
+    let o_ref = obs_seen.clone();
+    let slot = crate::frame::stage::ObservationSlot::new(crate::frame::stage::ObservationRegistration {
+        gate: gate.clone(),
+        hook: Box::new(move |obs| {
+            if let crate::FrameObservation::Encoded(f) = obs {
+                o_ref.borrow_mut().push(f.input_to_frame());
+            }
+        }),
+    });
+    let mut gated = FrameReports::with_observability(None, true, Some(slot), Some("G"));
+    gated.note_input_dispatch(t0);
+    gate.set_enabled(false);
+    gate.set_enabled(true);
+    gated.begin_attempt(Some(gate.state()));
+    gated.latch_input();
+    gated.drawn(Some(t0 + Duration::from_secs(5)), None, t0 + Duration::from_secs(5), 1.0);
+    assert_eq!(*obs_seen.borrow(), vec![None]);
+}
+#[test]
+fn unchanged_and_skipped_frames_retire_stale_input_and_drawn_carries_cache_counts() {
+    let (log, hook) = logging();
+    let mut reports = FrameReports::new(Some(hook), Some("main"));
+    let t0 = crate::time::now();
+
+    // Unchanged retires latched input while preserving post-latch arrival for the next Drawn frame.
+    reports.note_input_dispatch(t0);
+    reports.latch_input();
+    reports.note_input_dispatch(t0 + Duration::from_millis(20));
+    reports.unchanged(None);
+    reports.latch_input();
+    reports.drawn(Some(t0 + Duration::from_millis(30)), None, t0 + Duration::from_millis(25), 1.0);
+
+    // Skipped drops stale input so a frame 30s later does not report a 30,000ms spike.
+    reports.note_input_dispatch(t0 + Duration::from_secs(1));
+    reports.skipped();
+    reports.latch_input();
+    let mut counts = FrameCacheCounts::default();
+    counts.memo_hits = 99;
+    counts.memo_misses = 1;
+    counts.paint_hits = 48;
+    counts.paint_misses = 2;
+    reports.set_cache_counts(counts);
+    reports.drawn(Some(t0 + Duration::from_secs(31)), None, t0 + Duration::from_secs(31), 0.5);
+
+    // Web unchanged (no report) also retires latched input.
+    reports.note_input_dispatch(t0 + Duration::from_secs(40));
+    reports.latch_input();
+    reports.record_unchanged_no_report();
+    reports.latch_input();
+    reports.drawn(Some(t0 + Duration::from_secs(60)), None, t0 + Duration::from_secs(60), 0.5);
+
+    // Missing `at` timestamp still advances seq continuously.
+    let seq_missing = reports.drawn(None, None, t0 + Duration::from_secs(61), 0.5);
+    assert_eq!(seq_missing, Some(5));
+    assert_eq!(reports.next_seq(), Some(6));
+
+    let log = log.borrow();
+    assert_eq!(log[0].outcome(), FrameOutcome::Unchanged);
+    assert_eq!(log[0].input_to_frame(), None);
+    assert_eq!(log[0].cache_counts(), None);
+    assert_eq!(log[1].outcome(), FrameOutcome::Drawn);
+    assert_eq!(log[1].input_to_frame(), Some(Duration::from_millis(10)));
+    assert_eq!(log[2].outcome(), FrameOutcome::Skipped);
+    assert_eq!(log[3].outcome(), FrameOutcome::Drawn);
+    assert_eq!(log[3].input_to_frame(), None);
+    assert_eq!(log[3].cache_counts(), Some(counts));
+    assert_eq!(log[4].outcome(), FrameOutcome::Drawn);
+    assert_eq!(log[4].input_to_frame(), None);
+}

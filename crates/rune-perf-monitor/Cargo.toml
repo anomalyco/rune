@@ -1,0 +1,15 @@
+[package]
+name = "rune-perf-monitor"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Opt-in live performance monitor adapter composing rune host signals, rune-perf::live reducers, and procwatch counters"
+
+[dependencies]
+procwatch = { workspace = true }
+rune = { workspace = true, default-features = false }
+rune-perf = { workspace = true }
+
+[lints]
+workspace = true

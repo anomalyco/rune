@@ -26,6 +26,7 @@ members = [
     "crates/rune-notify",
     "crates/rune-mermaid",
     "crates/rune-perf",
+    "crates/rune-perf-monitor",
     "crates/rune-psychoscript",
     "crates/rune-taffy",
     "themes/opencode",
@@ -97,6 +98,7 @@ default-members = [
     "crates/rune-knobs",
     "crates/rune-mermaid",
     "crates/rune-perf",
+    "crates/rune-perf-monitor",
     "crates/rune-taffy",
     "themes/opencode",
 ]
@@ -227,6 +229,8 @@ rune-mermaid = { path = "crates/rune-mermaid" }
 rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
 rune-notify = { path = "crates/rune-notify" }
+rune-perf = { path = "crates/rune-perf" }
+rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-ref = { path = "crates/rune-ref" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }

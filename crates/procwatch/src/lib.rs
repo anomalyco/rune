@@ -16,17 +16,20 @@
 //!   hands each warning to a callback.
 //! - [`serve`]: a fresh snapshot as JSON on a loopback port, for a dev panel or `curl`.
 //!
-//! macOS only for now; elsewhere [`snapshot`] returns `None`, [`usage`] has every field `None`,
-//! and [`watch`] does nothing.
+//! [`usage`] reads process memory on macOS, Windows, and Linux; [`snapshot`] and [`watch`]
+//! are macOS-only for now and return `None` / no-op elsewhere.
 
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 pub mod alloc;
 pub mod gauge;
+mod usage;
 
 pub use gauge::Gauge;
 pub use gauge::Lease;
 pub use gauge::gauges;
+pub use usage::Usage;
+pub use usage::usage;
 
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -189,21 +192,8 @@ pub fn snapshot_of(_pid: i32) -> Option<Snapshot> {
     None
 }
 
-/// This process's memory and open files, each `None` where it can't be read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Usage {
-    /// Physical footprint, as in [`Snapshot::footprint`].
-    pub footprint: Option<u64>,
-    pub footprint_peak: Option<u64>,
-    pub resident: Option<u64>,
-    pub fds: Option<u32>,
-}
-
-/// [`snapshot`]'s memory and file counts without its thread walk or heap counters: two
-/// libproc calls for memory and two for files. A failed read leaves its fields `None`.
 #[cfg(target_os = "macos")]
-pub fn usage() -> Usage {
+pub(crate) fn macos_usage() -> Usage {
     let pid = std::process::id() as i32;
     let mut out = Usage { fds: open_fds(pid), ..Usage::default() };
     if let Some(u) = rusage(pid) {
@@ -212,11 +202,6 @@ pub fn usage() -> Usage {
         out.resident = Some(u.ri_resident_size);
     }
     out
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn usage() -> Usage {
-    Usage::default()
 }
 
 #[cfg(target_os = "macos")]

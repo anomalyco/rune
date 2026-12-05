@@ -4700,6 +4700,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-perf-monitor"
+version = "0.1.0"
+dependencies = [
+ "procwatch",
+ "rune",
+ "rune-perf",
+]
+
+[[package]]
 name = "rune-psychoscript"
 version = "0.0.1"
 dependencies = [

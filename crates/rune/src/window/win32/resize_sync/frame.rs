@@ -99,11 +99,29 @@ pub(super) fn run_drag_frame<S: DragSeam>(
     phase: DragFramePhase,
     pre_present: impl FnOnce(),
 ) -> Result<DragFrameOutcome, String> {
+    let result = run_drag_frame_inner(sync, gpu, renderer, consumers, seam, size, phase, pre_present);
+    consumers.frame_reports.end_attempt();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_drag_frame_inner<S: DragSeam>(
+    sync: &mut DragResizeSync,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    consumers: &mut DragFrameConsumers<'_>,
+    seam: &mut S,
+    size: (u32, u32),
+    phase: DragFramePhase,
+    pre_present: impl FnOnce(),
+) -> Result<DragFrameOutcome, String> {
     if gpu.is_lost() {
         return Err("GPU device lost during drag".into());
     }
-    let _stage_scope = consumers.observability.map(|o| o.scope_stages(consumers.frame_reports.next_seq()));
-    let mut redraw_stage = StageGuard::enter(FrameStage::Redraw);
+    let mut frame_scope = consumers
+        .observability
+        .map(|o| o.enter_frame(consumers.frame_reports))
+        .unwrap_or_default();
     let mut profile = FrameProfile::default();
     profile.mark_entry();
     profile.set_loop_why("drag resize sync");
@@ -131,6 +149,7 @@ pub(super) fn run_drag_frame<S: DragSeam>(
 
     let (mut animating, dt) = {
         let _rt = StageGuard::enter(FrameStage::Runtime);
+        consumers.frame_reports.latch_input();
         let compositing = consumers.app.compositor_animating();
         consumers.app.rt_mut().host.window_resting = false;
         consumers.app.clock_advance(consumers.clock, now, compositing)
@@ -242,7 +261,7 @@ pub(super) fn run_drag_frame<S: DragSeam>(
     consumers.app.rt_mut().interaction_presented(submitted, None);
     crate::haptics::flush_live(consumers.app.rt_mut(), true);
     consumers.meter.presented();
-    redraw_stage.end();
+    frame_scope.end();
     let _ = consumers.frame_reports.drawn_with_present(encoded, present_returned, None, now, update_ms, false);
     consumers.app.inspect_frame();
 

@@ -333,19 +333,37 @@ thread_local! {
     static TEXT_SCOPES: std::cell::RefCell<Vec<Scope>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+const TEXT_TOKEN_PROFILE: crate::text::profile::Token = 1;
+const TEXT_TOKEN_STAGE_ONLY: crate::text::profile::Token = 2;
+
 fn enter_text_phase() -> crate::text::profile::Token {
     #[cfg(not(feature = "frame-profile"))]
-    if !crate::tooling::perf_warn::budget::on()
-        && !crate::tooling::interaction::active()
-        && !crate::frame::stage::active()
     {
-        return 0;
+        let need_profile =
+            crate::tooling::perf_warn::budget::on() || crate::tooling::interaction::active();
+        if !need_profile {
+            if !crate::frame::stage::active() {
+                return 0;
+            }
+            crate::frame::stage::emit(
+                crate::frame::stage::FrameStage::Text,
+                crate::frame::stage::StageBoundary::Begin,
+            );
+            return TEXT_TOKEN_STAGE_ONLY;
+        }
     }
     TEXT_SCOPES.with_borrow_mut(|scopes| scopes.push(Scope::new(Phase::Text)));
-    1
+    TEXT_TOKEN_PROFILE
 }
 
-fn exit_text_phase(_token: crate::text::profile::Token) {
+fn exit_text_phase(token: crate::text::profile::Token) {
+    if token == TEXT_TOKEN_STAGE_ONLY {
+        crate::frame::stage::emit(
+            crate::frame::stage::FrameStage::Text,
+            crate::frame::stage::StageBoundary::End,
+        );
+        return;
+    }
     TEXT_SCOPES.with_borrow_mut(|scopes| {
         scopes.pop();
     });

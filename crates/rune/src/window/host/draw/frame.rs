@@ -21,7 +21,7 @@ impl FrameHost for WindowFrame<'_> {
                 let native = &mut w.native;
                 native.video_layers.release(native.mode.handover());
             }
-            self.state.redraw_stage.end();
+            self.state.frame_scope.end();
             self.host.covered_frame();
             return Gate::Skip;
         }
@@ -71,7 +71,7 @@ impl FrameHost for WindowFrame<'_> {
                 l.native.prime.stop();
             } else if !l.native.prime.presumes() {
                 self.host.meter.skipped();
-                self.state.redraw_stage.end();
+                self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
                 return Gate::Skip;
             }
@@ -122,7 +122,7 @@ impl FrameHost for WindowFrame<'_> {
                 Some(shown)
             } else {
                 self.host.meter.skipped();
-                self.state.redraw_stage.end();
+                self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
                 return Gate::Skip;
             }
@@ -236,6 +236,7 @@ impl FrameHost for WindowFrame<'_> {
 
     fn step_quiet(&mut self) -> StepInfo {
         let _runtime = StageGuard::enter(FrameStage::Runtime);
+        self.host.frame_reports.latch_input();
         let now = crate::time::now();
         self.state.now = Some(now);
         self.host.app.rt_mut().host.window_resting = true;
@@ -291,7 +292,7 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(not(target_os = "macos"))]
         l.stop_pacing();
         self.host.meter.set_pacing(l.pacing_state(false));
-        self.state.redraw_stage.end();
+        self.state.frame_scope.end();
         self.host.frame_reports.unchanged(self.state.target);
     }
 
@@ -381,6 +382,7 @@ impl FrameHost for WindowFrame<'_> {
 
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = StageGuard::enter(FrameStage::Runtime);
+        self.host.frame_reports.latch_input();
         let now = *self.state.now.get_or_insert_with(crate::time::now);
         let frame_time = self.state.target.unwrap_or(now);
         #[cfg(target_os = "macos")]
@@ -518,7 +520,7 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn on_missed(&mut self, missed: Missed, stepped: bool) {
-        self.state.redraw_stage.end();
+        self.state.frame_scope.end();
         if missed == Missed::Unconfigured {
             self.host.missed_frame(Missed::Unconfigured, stepped);
             return;
@@ -581,7 +583,7 @@ impl FrameHost for WindowFrame<'_> {
         if self.host.poll_gpu_loss() { return; }
         let now = self.state.now.unwrap_or(submitted);
         if self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
-            self.state.redraw_stage.end();
+            self.state.frame_scope.end();
             #[cfg(target_os = "windows")]
             self.host.on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
             self.host.reset_frame_presented();
@@ -625,7 +627,7 @@ impl FrameHost for WindowFrame<'_> {
                     .map(|p| self.host.pacing_config.apply(p));
             }
         }
-        self.state.redraw_stage.end();
+        self.state.frame_scope.end();
         let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, now, info.update_ms, self.state.urgent_admitted);
         self.host.app.inspect_frame();
         let drawable = self.state.drawable;

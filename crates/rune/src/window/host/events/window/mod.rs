@@ -36,7 +36,7 @@ impl Host {
             return;
         }
         if crate::input::time::current().is_some() {
-            self.note_input(crate::time::now());
+            self.note_input_now();
         }
         self.a11y_window_event(&event);
         // What says whether other windows cover it (`look`): the pointer reaching it shows some
