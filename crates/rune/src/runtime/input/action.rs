@@ -99,6 +99,8 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
     /// and the dialog's answer.
     FileDialog(u64, crate::file_dialog::DialogOutcome),
+    /// A `Tx::share` callback and what the share sheet answered.
+    Shared(crate::share::DoneFn, crate::ShareResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
@@ -542,6 +544,10 @@ impl RuntimeCore {
                 } else {
                     false
                 }
+            }
+            Action::Shared(f, result) => {
+                f(app.states(), result, one);
+                true
             }
             Action::UrlOpened(f, result) => {
                 f(app.states(), result, one);

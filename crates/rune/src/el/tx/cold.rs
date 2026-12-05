@@ -175,6 +175,7 @@ tx_cold_fields! {
             evict_memos: Vec<String>,
             popups: Vec<crate::popup_menu::Call>,
             file_dialogs: Vec<crate::file_dialog::Call>,
+            shares: Vec<crate::share::Call>,
             superseded_copy_images: Vec<CopyImageCallback>,
             /// `Tx::send_key`, in order.
             keys: Vec<crate::KeyEvent>,

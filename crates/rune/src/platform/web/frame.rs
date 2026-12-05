@@ -124,6 +124,12 @@ impl Running {
     fn apply_frame_requests(&mut self, window: &Window) {
         let rt = self.app.rt_mut();
         super::file_dialog::flush(rt, &self.input.handle);
+        if rt.share_requested() {
+            let shared = self.shared.clone();
+            if let Some(shown) = rt.take_share(std::sync::Arc::new(move || shared.wake_app())) {
+                crate::share::web::show(shown);
+            }
+        }
         crate::haptics::flush_live(rt, false);
         let _ = rt.host.window_color_scheme.take();
         let _ = rt.host.window_backdrop_request.take();

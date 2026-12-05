@@ -274,6 +274,7 @@ impl HostedWindow {
         self.app.rt_mut().keys_lost();
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
+        self.app.cancel_shares();
         self.app.rt_mut().cancel_pointer();
         self.publish_visible();
     }
@@ -296,6 +297,7 @@ impl HostedWindow {
         if !self.keep_running {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
+            self.app.cancel_shares();
             self.life.finish();
         }
     }
@@ -408,6 +410,7 @@ impl HostedWindow {
                 } else {
                     self.app.cancel_popups();
                     self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
+                    self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
                 }
                 if self.app.rt().shell_request.is_none() && !self.app.rt().has_user_close_request() {
                     break;

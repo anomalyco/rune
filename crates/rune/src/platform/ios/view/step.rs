@@ -26,7 +26,13 @@ use crate::platform::ios::picker::IosPickRequest;
 use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
-use super::{ViewCell, ViewInner, cell_ptr, lifecycle, retain_live_view, selection, uiview};
+use super::{ViewCell, ViewInner, cell_ptr, lifecycle, retain_live_view, selection, share, uiview};
+
+#[derive(Default)]
+struct PendingModal {
+    pick: Option<(Arc<WakeSlot>, IosPickRequest)>,
+    share: Option<crate::share::Shown>,
+}
 
 fn schedule_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
     if !slot.is_alive() {
@@ -77,10 +83,10 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
     }
     // SAFETY: `cell` stays alive for at least as long as `view` is retained, and `view`
     // outlives this entire call so `dealloc_view` cannot free `cell` while borrowed.
-    let pending_pick = unsafe { step_view_inner(&**view, &*cell, event) };
-    // Present any pending document picker after releasing both `cell.pump` and `cell.inner`
-    // so UIKit re-entrancy during modal presentation can never double-borrow or block.
-    if let Some((slot, req)) = pending_pick {
+    let pending = unsafe { step_view_inner(&**view, &*cell, event) };
+    // Present any pending document picker or share sheet after releasing both `cell.pump` and
+    // `cell.inner` so UIKit re-entrancy during modal presentation can never double-borrow or block.
+    if let Some((slot, req)) = pending.pick {
         let id = req.id;
         // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
         match unsafe { files::present_picker(&**view, slot, req) } {
@@ -106,6 +112,10 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
                 unsafe { deliver_file_dialog_answer(view, id, outcome, Vec::new()) };
             }
         }
+    }
+    if let Some(shown) = pending.share {
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+        unsafe { share::present(&**view, shown) };
     }
 }
 
@@ -154,7 +164,7 @@ unsafe fn step_view_inner(
     view: &AnyObject,
     cell: &ViewCell,
     event: Event,
-) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
+) -> PendingModal {
     if matches!(event, Event::Destroy) {
         // Close the wake gate immediately (even when `Destroy` is deferred behind an active outer
         // event) so async wakes and notification observers stop firing into teardown.
@@ -164,7 +174,7 @@ unsafe fn step_view_inner(
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
     let mut pending_selection_ui = selection::PendingSelectionUi::default();
-    let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
+    let mut pending = PendingModal::default();
     cell.pump.dispatch(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
             return;
@@ -196,10 +206,15 @@ unsafe fn step_view_inner(
                 &mut pending_selection_ui,
             )
         };
-        if let Some(pick) = pick
-            && pending_pick.is_none()
+        if let Some(p) = pick.pick
+            && pending.pick.is_none()
         {
-            pending_pick = Some(pick);
+            pending.pick = Some(p);
+        }
+        if let Some(s) = pick.share
+            && pending.share.is_none()
+        {
+            pending.share = Some(s);
         }
     });
     if !pending_selection_ui.is_empty() {
@@ -234,9 +249,9 @@ unsafe fn step_view_inner(
         unsafe { accessibility::post_notifications(pending_notifications) };
     }
     if !cell.slot.is_alive() {
-        return None;
+        return PendingModal::default();
     }
-    pending_pick
+    pending
 }
 
 unsafe fn run_event(
@@ -247,8 +262,8 @@ unsafe fn run_event(
     text_effects: &mut Vec<SessionEffect>,
     selection_ui: &mut selection::PendingSelectionUi,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
-) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
-    let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
+) -> PendingModal {
+    let mut pending = PendingModal::default();
     let mut queue = VecDeque::from([initial]);
     while let Some(ev) = queue.pop_front() {
         if matches!(ev, Event::Backgrounded) {
@@ -417,10 +432,15 @@ unsafe fn run_event(
                         }
                         selection::sync_after_frame(inner, selection_ui);
                         if inner.active_picker.is_none()
-                            && pending_pick.is_none()
+                            && pending.pick.is_none()
                             && let Some(req) = inner.app.take_file_dialog()
                         {
-                            pending_pick = Some((Arc::clone(slot), req));
+                            pending.pick = Some((Arc::clone(slot), req));
+                        }
+                        if pending.share.is_none()
+                            && let Some(shown) = inner.app.take_share(inner.waker.clone())
+                        {
+                            pending.share = Some(shown);
                         }
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
@@ -447,7 +467,8 @@ unsafe fn run_event(
                     inner.haptics.clear();
                     #[cfg(feature = "accessibility")]
                     inner.a11y.deactivate();
-                    pending_pick = None;
+                    pending.pick = None;
+                    pending.share = None;
                     if let Some(active) = inner.active_picker.take() {
                         active.dismiss_and_cleanup();
                     }
@@ -463,5 +484,5 @@ unsafe fn run_event(
             }
         }
     }
-    pending_pick
+    pending
 }

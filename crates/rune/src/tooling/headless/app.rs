@@ -71,6 +71,9 @@ impl dyn HeadlessApp + '_ {
     pub(super) fn cancel_file_dialogs(&mut self) {
         self.driver(|rt, app| rt.cancel_file_dialogs(app));
     }
+    pub(super) fn cancel_shares(&mut self) {
+        self.driver(|rt, app| rt.cancel_shares(app));
+    }
 }
 
 pub(super) struct TypedHeadlessApp<S: 'static> {

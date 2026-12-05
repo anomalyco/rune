@@ -224,6 +224,9 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.file_dialogs).into_iter().filter_map(|call| call.take()) {
             self.request_file_dialog(request);
         }
+        for request in tx.take_cold(|cold| &mut cold.shares).into_iter().filter_map(|call| call.take()) {
+            self.request_share(request);
+        }
         for request in tx.take_cold(|cold| &mut cold.frame_captures) {
             self.host.frame_captures.enqueue(request);
         }
