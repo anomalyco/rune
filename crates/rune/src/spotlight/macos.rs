@@ -11,8 +11,8 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained, autoreleasepool};
@@ -21,7 +21,11 @@ use objc2::{MainThreadMarker, class, msg_send, sel};
 use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSArray, NSData, NSError, NSString, NSURL};
 
-use super::{SPOTLIGHT_ACTION_TYPE, SPOTLIGHT_ACTIVITY_ID_KEY, SpotlightError, SpotlightItem};
+use super::queue::{Completion, Op, SerialQueue, Step};
+use super::{
+    SPOTLIGHT_ACTION_TYPE, SPOTLIGHT_ACTIVITY_ID_KEY, SpotlightError, SpotlightItem,
+    effective_domain,
+};
 
 const CORESPOTLIGHT_PATH: &CStr =
     c"/System/Library/Frameworks/CoreSpotlight.framework/CoreSpotlight";
@@ -137,16 +141,119 @@ pub(super) fn is_available() -> bool {
     autoreleasepool(|_| default_index(cs).is_ok())
 }
 
-fn completion_block(op: &'static str) -> RcBlock<dyn Fn(*mut NSError)> {
-    RcBlock::new(move |error: *mut NSError| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: CoreSpotlight passes nil on success or a live `NSError` on failure.
-            if let Some(err) = unsafe { error.as_ref() } {
-                eprintln!("rune: spotlight {op} failed: {}", err.localizedDescription());
-            }
-        }))
-        .ok();
+struct SendNsArray(Retained<NSArray<AnyObject>>);
+
+// SAFETY: `NSArray::from_retained_slice` produces an immutable `NSArray` of immutable
+// `CSSearchableItem` objects; Objective-C reference counting is atomic and `CSSearchableIndex`
+// accepts the array from any queue.
+unsafe impl Send for SendNsArray {}
+
+static QUEUE: OnceLock<Arc<SerialQueue<SendNsArray>>> = OnceLock::new();
+
+fn queue() -> &'static Arc<SerialQueue<SendNsArray>> {
+    QUEUE.get_or_init(|| SerialQueue::new(dispatch_macos_step))
+}
+
+unsafe fn nserror_to_result(error: *mut NSError) -> Result<(), SpotlightError> {
+    // SAFETY: CoreSpotlight passes nil on success or a live `NSError *` on failure.
+    match unsafe { error.as_ref() } {
+        Some(err) => Err(SpotlightError::Failed(err.localizedDescription().to_string())),
+        None => Ok(()),
+    }
+}
+
+fn log_completion(op: &'static str) -> Completion {
+    Box::new(move |result| {
+        if let Err(err) = result {
+            eprintln!("rune: spotlight {op} failed: {err}");
+        }
     })
+}
+
+fn step_completion_block(
+    queue: Arc<SerialQueue<SendNsArray>>,
+    step_id: u64,
+) -> RcBlock<dyn Fn(*mut NSError)> {
+    let fired = AtomicBool::new(false);
+    RcBlock::new(move |error: *mut NSError| {
+        if fired.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            autoreleasepool(|_| {
+                // SAFETY: CoreSpotlight passes nil on success or a live `NSError *` on failure.
+                let outcome = unsafe { nserror_to_result(error) };
+                queue.complete(step_id, outcome);
+            });
+        }));
+        if result.is_err() {
+            eprintln!("rune: spotlight completion handler panicked");
+        }
+    })
+}
+
+fn dispatch_macos_step(
+    queue: &Arc<SerialQueue<SendNsArray>>,
+    step_id: u64,
+    step: Step<SendNsArray>,
+) {
+    let Some(cs) = load() else {
+        queue.complete(step_id, Err(SpotlightError::Unsupported));
+        return;
+    };
+    let dispatch_res: Result<(), SpotlightError> = autoreleasepool(|_| {
+        let index = default_index(cs)?;
+        let done = step_completion_block(Arc::clone(queue), step_id);
+        match step {
+            Step::Index(ns_items) => {
+                // SAFETY: `indexSearchableItems:completionHandler:` copies the completion block
+                // and runs asynchronously on CoreSpotlight's queue.
+                unsafe {
+                    let _: () = msg_send![
+                        &*index,
+                        indexSearchableItems: &*ns_items.0,
+                        completionHandler: &*done
+                    ];
+                }
+            }
+            Step::DeleteIds(ids) => {
+                let ns_ids: Vec<Retained<NSString>> =
+                    ids.iter().map(|id| NSString::from_str(id)).collect();
+                let array = NSArray::from_retained_slice(&ns_ids);
+                // SAFETY: `deleteSearchableItemsWithIdentifiers:completionHandler:` copies the block.
+                unsafe {
+                    let _: () = msg_send![
+                        &*index,
+                        deleteSearchableItemsWithIdentifiers: &*array,
+                        completionHandler: &*done
+                    ];
+                }
+            }
+            Step::DeleteDomain(domain) => {
+                let ns_domains = [NSString::from_str(&domain)];
+                let array = NSArray::from_retained_slice(&ns_domains);
+                // SAFETY: `deleteSearchableItemsWithDomainIdentifiers:completionHandler:` copies the block.
+                unsafe {
+                    let _: () = msg_send![
+                        &*index,
+                        deleteSearchableItemsWithDomainIdentifiers: &*array,
+                        completionHandler: &*done
+                    ];
+                }
+            }
+            Step::DeleteAll => {
+                // SAFETY: `deleteAllSearchableItemsWithCompletionHandler:` copies the completion block.
+                unsafe {
+                    let _: () =
+                        msg_send![&*index, deleteAllSearchableItemsWithCompletionHandler: &*done];
+                }
+            }
+        }
+        Ok(())
+    });
+    if let Err(err) = dispatch_res {
+        queue.complete(step_id, Err(err));
+    }
 }
 
 fn file_nsurl(url_or_path: &str) -> Option<Retained<NSURL>> {
@@ -205,15 +312,16 @@ pub(super) unsafe fn build_attribute_set(
     }
 }
 
-pub(super) unsafe fn build_searchable_item(
+pub(super) unsafe fn build_searchable_item_with_default_domain(
     cs: &CoreSpotlight,
     item: &SpotlightItem,
+    default_domain: Option<&str>,
 ) -> Option<Retained<AnyObject>> {
     // SAFETY: caller holds an autoreleasepool and valid CoreSpotlight class pointers.
     unsafe {
         let attrs = build_attribute_set(cs, item)?;
         let id = NSString::from_str(&item.id);
-        let domain = item.domain.as_deref().map(NSString::from_str);
+        let domain = effective_domain(item, default_domain).map(NSString::from_str);
         let alloc: Allocated<AnyObject> = msg_send![cs.item_cls, alloc];
         let cs_item: Option<Retained<AnyObject>> = msg_send![
             alloc,
@@ -233,84 +341,91 @@ pub(super) unsafe fn build_searchable_item(
     }
 }
 
-pub(super) fn index(items: &[SpotlightItem]) -> Result<(), SpotlightError> {
-    let cs = load().ok_or(SpotlightError::Unsupported)?;
-    autoreleasepool(|_| {
-        let index = default_index(cs)?;
-        if items.is_empty() {
-            return Ok(());
-        }
-        let mut built = Vec::with_capacity(items.len());
-        for item in items {
-            // SAFETY: inside an autoreleasepool with loaded CoreSpotlight classes.
-            let cs_item = unsafe { build_searchable_item(cs, item) }.ok_or_else(|| {
+#[cfg(test)]
+pub(super) unsafe fn build_searchable_item(
+    cs: &CoreSpotlight,
+    item: &SpotlightItem,
+) -> Option<Retained<AnyObject>> {
+    // SAFETY: forwards to `build_searchable_item_with_default_domain` with identical invariants.
+    unsafe { build_searchable_item_with_default_domain(cs, item, None) }
+}
+
+fn build_items_array(
+    cs: &CoreSpotlight,
+    items: &[SpotlightItem],
+    default_domain: Option<&str>,
+) -> Result<SendNsArray, SpotlightError> {
+    let mut built = Vec::with_capacity(items.len());
+    for item in items {
+        // SAFETY: caller holds an autoreleasepool with loaded CoreSpotlight classes.
+        let cs_item = unsafe { build_searchable_item_with_default_domain(cs, item, default_domain) }
+            .ok_or_else(|| {
                 SpotlightError::Failed(format!("could not build CSSearchableItem for {:?}", item.id))
             })?;
-            built.push(cs_item);
+        built.push(cs_item);
+    }
+    Ok(SendNsArray(NSArray::from_retained_slice(&built)))
+}
+
+pub(super) fn index(items: &[SpotlightItem]) -> Result<(), SpotlightError> {
+    let cs = load().ok_or(SpotlightError::Unsupported)?;
+    let prepared = autoreleasepool(|_| -> Result<Option<SendNsArray>, SpotlightError> {
+        default_index(cs)?;
+        if items.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(build_items_array(cs, items, None)?))
         }
-        let ns_items = NSArray::from_retained_slice(&built);
-        let done = completion_block("index");
-        // SAFETY: `indexSearchableItems:completionHandler:` copies the completion block and runs
-        // asynchronously on CoreSpotlight's queue.
-        unsafe {
-            let _: () = msg_send![&*index, indexSearchableItems: &*ns_items, completionHandler: &*done];
-        }
-        Ok(())
-    })
+    })?;
+    if let Some(ns_items) = prepared {
+        queue().enqueue(Op::Index { items: ns_items, on_done: log_completion("index") });
+    }
+    Ok(())
 }
 
 pub(super) fn delete(ids: &[String]) -> Result<(), SpotlightError> {
     let cs = load().ok_or(SpotlightError::Unsupported)?;
-    autoreleasepool(|_| {
-        let index = default_index(cs)?;
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let ns_ids: Vec<Retained<NSString>> = ids.iter().map(|id| NSString::from_str(id)).collect();
-        let array = NSArray::from_retained_slice(&ns_ids);
-        let done = completion_block("delete");
-        // SAFETY: `deleteSearchableItemsWithIdentifiers:completionHandler:` copies the block.
-        unsafe {
-            let _: () = msg_send![
-                &*index,
-                deleteSearchableItemsWithIdentifiers: &*array,
-                completionHandler: &*done
-            ];
-        }
-        Ok(())
-    })
+    autoreleasepool(|_| default_index(cs).map(|_| ()))?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    queue().enqueue(Op::DeleteIds { ids: ids.to_vec(), on_done: log_completion("delete") });
+    Ok(())
 }
 
 pub(super) fn delete_domain(domain: &str) -> Result<(), SpotlightError> {
     let cs = load().ok_or(SpotlightError::Unsupported)?;
-    autoreleasepool(|_| {
-        let index = default_index(cs)?;
-        let ns_domains = [NSString::from_str(domain)];
-        let array = NSArray::from_retained_slice(&ns_domains);
-        let done = completion_block("delete_domain");
-        // SAFETY: `deleteSearchableItemsWithDomainIdentifiers:completionHandler:` copies the block.
-        unsafe {
-            let _: () = msg_send![
-                &*index,
-                deleteSearchableItemsWithDomainIdentifiers: &*array,
-                completionHandler: &*done
-            ];
-        }
-        Ok(())
-    })
+    autoreleasepool(|_| default_index(cs).map(|_| ()))?;
+    queue().enqueue(Op::DeleteDomain {
+        domain: domain.to_owned(),
+        on_done: log_completion("delete_domain"),
+    });
+    Ok(())
 }
 
 pub(super) fn delete_all() -> Result<(), SpotlightError> {
     let cs = load().ok_or(SpotlightError::Unsupported)?;
-    autoreleasepool(|_| {
-        let index = default_index(cs)?;
-        let done = completion_block("delete_all");
-        // SAFETY: `deleteAllSearchableItemsWithCompletionHandler:` copies the completion block.
-        unsafe {
-            let _: () = msg_send![&*index, deleteAllSearchableItemsWithCompletionHandler: &*done];
+    autoreleasepool(|_| default_index(cs).map(|_| ()))?;
+    queue().enqueue(Op::DeleteAll { on_done: log_completion("delete_all") });
+    Ok(())
+}
+
+pub(super) fn replace_domain(
+    domain: String,
+    items: &[SpotlightItem],
+    on_done: Completion,
+) -> Result<(), SpotlightError> {
+    let cs = load().ok_or(SpotlightError::Unsupported)?;
+    let prepared = autoreleasepool(|_| -> Result<Option<SendNsArray>, SpotlightError> {
+        default_index(cs)?;
+        if items.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(build_items_array(cs, items, Some(domain.as_str()))?))
         }
-        Ok(())
-    })
+    })?;
+    queue().enqueue(Op::ReplaceDomain { domain, items: prepared, on_done });
+    Ok(())
 }
 
 pub(super) fn is_spotlight_activity_type(activity_type: &str) -> bool {
