@@ -608,11 +608,7 @@ impl Running {
                 let dx_pages = event["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy_pages = event["dy"].as_f64().unwrap_or(0.0) as f32;
                 let shift = !self.input.is_mac && mods.shift && !mods.ctrl;
-                let (dx, dy) = crate::input::host_events::wheel_page_delta(self.app.rt(), dx_pages, dy_pages, shift);
-                let notch = dx_pages.fract() == 0.0 && dy_pages.fract() == 0.0;
-                let input = crate::input::host_events::WheelInput {
-                    dx, dy, ticks: None, mods, phase: crate::GesturePhase::Moved, precise: false, notch, pinch: false,
-                };
+                let input = crate::input::host_events::wheel_page_input(self.app.rt(), dx_pages, dy_pages, mods, shift);
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 return redraw;
@@ -716,20 +712,17 @@ impl Running {
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                // On macOS, AppKit swaps Shift+mouse-wheel before the browser sees it while
-                // leaving Shift+trackpad vertical. Elsewhere, browsers that keep deltaX == 0
-                // rely on wheel_delta to swap vertical into horizontal (it never double-swaps
-                // when dx != 0).
-                let shift = !self.input.is_mac && self.input.mods.shift_key() && !self.input.mods.control_key();
-                let (dx, dy) = crate::runtime::wheel_delta(*delta, scale, shift, self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS));
-                let precise = matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_));
-                let notch = crate::input::host_events::line_delta_is_notch(*delta, self.input.is_mac, !self.input.is_mac);
                 // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
                 // desktop mouse wheels so WheelLock uses its idle timeout.
-                let phase = crate::input::host_events::gesture_phase(*phase);
-                let input = crate::input::host_events::WheelInput {
-                    dx, dy, ticks: None, mods: crate::window::map_mods(self.input.mods), phase, precise, notch, pinch: false,
-                };
+                let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
+                let input = crate::input::host_events::web_mouse_wheel_input(
+                    *delta,
+                    crate::input::host_events::gesture_phase(*phase),
+                    scale,
+                    crate::window::map_mods(self.input.mods),
+                    self.input.is_mac,
+                    points,
+                );
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if !redraw { return false; }

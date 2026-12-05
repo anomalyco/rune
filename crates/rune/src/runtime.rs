@@ -189,7 +189,9 @@ pub use scroll::watch::scroll_watch_state;
 pub(crate) use scroll::x::LINE_POINTS;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
-pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta};
+#[cfg(test)]
+pub(crate) use scroll::x::wheel_delta;
+pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta_routed};
 use scroll::{
     bottom as scroll_bottom, edge as scroll_edge, mode as scroll_mode, nudge as scroll_nudge,
     offset as scroll_offset, requests, sticky, touch as scroll_touch,

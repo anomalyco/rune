@@ -125,6 +125,7 @@ pub(crate) fn script_input(
             let mut ev = ev.at(x, y);
             ev.dx /= z;
             ev.dy /= z;
+            ev.unrouted_dy = ev.unrouted_dy.map(|dy| dy / z);
             core.wheel_event(ev);
         }
         Kind::Magnify(ev) => core.magnify_event(ev.at(x, y)),

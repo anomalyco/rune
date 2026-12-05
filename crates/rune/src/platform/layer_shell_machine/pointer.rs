@@ -24,6 +24,10 @@ pub(crate) fn apply_wheel_line(mut wheel: WheelInput, wheel_line: Option<f32>) -
         if wheel.dy != 0.0 {
             wheel.dy = (wheel.dy / WHEEL_LINE_POINTS) * line;
         }
+        if let Some(dy) = wheel.unrouted_dy {
+            let scaled = (dy / WHEEL_LINE_POINTS) * line;
+            wheel.unrouted_dy = (scaled != 0.0).then_some(scaled);
+        }
     }
     wheel
 }
@@ -220,17 +224,20 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     // Shift turns unphased mouse-wheel frames horizontal; phased finger and continuous scrolls
     // keep their axes in `on_wheel` (unhandled deltas still go through `shift_scroll_delta`).
     let shift_turn = mods.shift && !mods.ctrl && raw_dx == 0.0 && !phased;
-    let (dx, dy) = if shift_turn {
-        (clean(raw_dy), 0.0)
+    let (dx, dy, unrouted_dy) = if shift_turn {
+        let d = clean(raw_dy);
+        (d, 0.0, (d != 0.0).then_some(d))
     } else {
-        (clean(raw_dx), clean(raw_dy))
+        (clean(raw_dx), clean(raw_dy), None)
     };
-    let ticks = if shift_turn { None } else { raw_ticks.map(clean) };
+    let ticks = raw_ticks.map(clean);
 
     Effects::one(Effect::Wheel(WheelInput {
         dx,
         dy,
         ticks,
+        unrouted_dy,
+        page: false,
         mods,
         phase,
         precise,

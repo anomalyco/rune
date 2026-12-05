@@ -370,4 +370,9 @@ fn shift_turns_only_a_purely_vertical_wheel() {
     let trackpad = PixelDelta(PhysicalPosition::new(-8.0, 20.0));
     assert_eq!(wheel_delta(trackpad, 2.0, true), (-4.0, 10.0), "a delta with a horizontal part stays as it is");
     assert!(SHIFT_TURNS_WHEEL != cfg!(target_os = "macos"));
+    assert_eq!(wheel_delta_routed(LineDelta(0.0, -1.0), 2.0, false, LINE_POINTS), (0.0, -LINE_POINTS, None));
+    assert_eq!(wheel_delta_routed(LineDelta(0.0, -1.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, Some(-LINE_POINTS)));
+    assert_eq!(wheel_delta_routed(LineDelta(-1.0, 0.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, None));
+    assert_eq!(wheel_delta_routed(LineDelta(0.0, 0.0), 2.0, true, LINE_POINTS), (0.0, 0.0, None));
+    assert_eq!(wheel_delta_routed(trackpad, 2.0, true, LINE_POINTS), (-4.0, 10.0, None));
 }

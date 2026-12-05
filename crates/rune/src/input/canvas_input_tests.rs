@@ -7,6 +7,9 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
     assert!(!base.precise);
     assert!(!base.notch);
     assert!(!base.touch);
+    assert_eq!(base.ticks, None);
+    assert_eq!(base.unrouted_dy, None);
+    assert!(!base.page);
 
     let mods = Mods { shift: true, cmd: true, ..Mods::default() };
     let built = WheelEvent::new(3.0, -4.0)
@@ -16,7 +19,10 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
         .momentum(true)
         .precise(true)
         .notch(true)
-        .touch(true);
+        .touch(true)
+        .ticks(Some(-1.5))
+        .unrouted_dy(Some(-150.0))
+        .page(true);
 
     assert_eq!((built.dx, built.dy), (3.0, -4.0));
     assert_eq!((built.x, built.y), (12.0, 34.0));
@@ -26,8 +32,14 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
     assert!(built.precise);
     assert!(built.notch);
     assert!(built.touch);
+    assert_eq!(built.ticks, Some(-1.5));
+    assert_eq!(built.unrouted_dy, Some(-150.0));
+    assert!(built.page);
 
     assert!(!built.momentum(false).momentum);
+    assert_eq!(built.ticks(None).ticks, None);
+    assert_eq!(built.unrouted_dy(None).unrouted_dy, None);
+    assert!(!built.page(false).page);
 }
 
 #[test]
@@ -130,4 +142,72 @@ fn magnify_event_wheel_builder_sets_flag_and_hit_tests_fresh_per_event() {
 
     assert_eq!(rt.state.left, vec![true]);
     assert_eq!(rt.state.right, vec![true]);
+}
+
+#[test]
+fn wheel_event_metadata_reaches_on_wheel_and_on_wheel_any_unchanged() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct S {
+        seen: Vec<(f32, f32, Option<f32>, Option<f32>, bool)>,
+        any_seen: Rc<RefCell<Vec<(Option<f32>, Option<f32>, bool)>>>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let any_seen = s.any_seen.clone();
+        el().size(200.0, 200.0)
+            .on_wheel(|st: &mut S, ev: WheelEvent, _| {
+                st.seen.push((ev.dx, ev.dy, ev.ticks, ev.unrouted_dy, ev.page));
+                true
+            })
+            .child(el().size(100.0, 100.0).on_wheel_any(move |ev: WheelEvent, _| {
+                any_seen.borrow_mut().push((ev.ticks, ev.unrouted_dy, ev.page));
+                false
+            }))
+    }
+    let any_seen = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        S { seen: Vec::new(), any_seen: any_seen.clone() },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    rt.wheel_event(
+        WheelEvent::new(-100.0, 0.0)
+            .at(50.0, 50.0)
+            .mods(shift)
+            .ticks(Some(-1.0))
+            .unrouted_dy(Some(-100.0))
+            .page(false),
+    );
+    rt.wheel_event(
+        WheelEvent::new(-350.0, 0.0)
+            .at(50.0, 50.0)
+            .mods(shift)
+            .ticks(Some(-1.0))
+            .unrouted_dy(Some(-175.0))
+            .page(true),
+    );
+    rt.wheel_event(WheelEvent::new(0.0, -12.0).at(50.0, 50.0).precise(true));
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        rt.state.seen,
+        vec![
+            (-100.0, 0.0, Some(-1.0), Some(-100.0), false),
+            (-350.0, 0.0, Some(-1.0), Some(-175.0), true),
+            (0.0, -12.0, None, None, false),
+        ],
+    );
+    assert_eq!(
+        *any_seen.borrow(),
+        vec![
+            (Some(-1.0), Some(-100.0), false),
+            (Some(-1.0), Some(-175.0), true),
+            (None, None, false),
+        ],
+    );
 }
