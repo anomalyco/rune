@@ -1,8 +1,8 @@
 use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row};
 
-use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics};
+use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics, headless};
 
-use super::{EditActs, editor_input, field_shell, name_field};
+use super::{EditActs, editor_input, field_shell};
 
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
 #[allow(clippy::large_enum_variant)]
@@ -273,7 +273,7 @@ impl TextArea {
         self
     }
     pub fn animate_edit_layout(mut self) -> Self {
-        self.edits.handlers.push(Box::new(El::animate_edit_layout));
+        self.edits.animate_edit_layout();
         self
     }
     /// See [`El::wrap_anywhere`](rune::El::wrap_anywhere).
@@ -362,11 +362,16 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { c.text_faint };
-        let field = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).w_full();
-        let field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
+        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).w_full();
+        let field = headless::TextField::wrap(raw)
+            .label_opt(self.label)
+            .placeholder_text(self.placeholder)
+            .description_opt(self.description)
+            .disabled(disabled)
             .invalid(self.invalid)
-            .read_only(self.read_only);
-        let field = self.edits.apply(field, disabled);
+            .read_only(self.read_only)
+            .with_edits(self.edits)
+            .build();
         let line = style.line_px();
         let bar_style = match self.scroll_bar {
             AreaScrollBar::None => None,
@@ -404,14 +409,13 @@ impl TextArea {
             (field, Some((self.rows as f32 * line + 2.0 * padding).max(min_height)))
         };
         let mut e = if let Some(t) = self.trailing {
-            row()
-                .role("textbox")
+            headless::TextField::textbox_container(row())
                 .padding(padding)
                 .gap(8.0)
                 .child(content.grow(1.0).shrink().min_w(0.0))
                 .child(row().key("trailing").self_end().child(t))
         } else {
-            col().role("textbox").padding(padding).child(content)
+            headless::TextField::textbox_container(col()).padding(padding).child(content)
         };
         if let Some(h) = min_h {
             e = e.min_h(h);

@@ -1,7 +1,7 @@
 //! TextInput and Textarea (`@opencode/ui` forms/text-input, forms/textarea), and the older
 //! TextField (`components/text-field`).
 
-use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, Tx, icon, row, text_input};
+use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, icon, row, text_input};
 
 use crate::{Acts, Kit, State};
 
@@ -453,85 +453,8 @@ pub use area::TextArea;
 pub use field::TextField;
 pub use input::TextInput;
 
-/// Edit bindings collected for the inner text field.
-#[derive(Default)]
-struct EditActs {
-    pub(super) handlers: Vec<Box<dyn FnOnce(El) -> El>>,
-    visual: Vec<Box<dyn FnOnce(El) -> El>>,
-}
-
-impl EditActs {
-    fn edit<S: 'static>(&mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_edit(f)));
-    }
-    fn submit<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_submit(f)));
-    }
-    fn key<S: 'static>(&mut self, f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_key(f)));
-    }
-    fn change<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_change(f)));
-    }
-    fn selection<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_selection(f)));
-    }
-    fn paste<S: 'static>(&mut self, f: impl Fn(&mut S, &rune::ClipboardContent, &mut Tx) -> bool + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_paste(f)));
-    }
-    fn copy<S: 'static>(&mut self, f: impl Fn(&mut S, bool, &mut Tx) -> Option<rune::ClipboardContent> + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_copy(f)));
-    }
-    fn pill_press<S: 'static>(&mut self, f: impl Fn(&mut S, &str, rune::PointerPress, &mut Tx) -> bool + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_pill_press(f)));
-    }
-    fn pill_secondary<S: 'static>(&mut self, f: impl Fn(&mut S, &str, rune::PointerPress, &mut Tx) -> bool + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_pill_secondary(f)));
-    }
-    fn field_menu<S: 'static>(
-        &mut self,
-        build: impl Fn(&mut S, &rune::FieldMenuContext, rune::PopupMenu) -> rune::PopupMenu + 'static,
-        on_pick: impl Fn(&mut S, &str, &rune::FieldMenuContext, &mut Tx) + 'static,
-    ) {
-        self.handlers.push(Box::new(move |e: El| e.field_menu(build, on_pick)));
-    }
-    fn without_field_menu(&mut self) {
-        self.handlers.push(Box::new(|e: El| e.without_field_menu()));
-    }
-    fn blur<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_focus_lost(f)));
-    }
-    fn focus_change<S: 'static>(&mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_focus_change(f)));
-    }
-    fn secondary_press<S: 'static>(&mut self, f: impl Fn(&mut S, rune::PointerPress, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_secondary_press(f)));
-    }
-    fn visual(&mut self, f: impl FnOnce(El) -> El + 'static) {
-        self.visual.push(Box::new(f));
-    }
-    fn apply(self, mut e: El, disabled: bool) -> El {
-        for f in self.visual {
-            e = f(e);
-        }
-        if !disabled {
-            for f in self.handlers {
-                e = f(e);
-            }
-        }
-        e
-    }
-}
-
-/// What assistive technology reads for a field's editor: its name (the label, else the
-/// placeholder), a description, and whether it can be used.
-pub(crate) fn name_field(e: El, label: Option<&str>, placeholder: &str, description: Option<&str>, disabled: bool) -> El {
-    let e = match label.filter(|l| !l.is_empty()).or(Some(placeholder).filter(|p| !p.is_empty())) {
-        Some(name) => e.label(name),
-        None => e,
-    };
-    e.description(description.unwrap_or_default()).disabled(disabled)
-}
+pub(crate) use rune_headless::name_field;
+use rune_headless::EditActs;
 
 #[cfg(test)]
 mod builder_tests;
