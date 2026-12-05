@@ -72,6 +72,7 @@ fn plan_hold_layout_collapses(
     nodes: &[Node],
     old_nodes: &[Node],
     old_ids: &[NodeId],
+    old_present_len: usize,
     present_len: usize,
     tx: &Tx,
     instant: bool,
@@ -124,17 +125,31 @@ fn plan_hold_layout_collapses(
 
         let siblings = siblings_by_parent.entry(old_parent_idx).or_insert_with(|| {
             let mut out = Vec::new();
-            for (k, s) in old_nodes.iter().enumerate() {
+            let mut push_sib = |k: usize, s: &Node| {
                 if s.parent != Some(old_parent_idx) || !s.in_flow {
-                    continue;
+                    return;
                 }
-                let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) else { continue };
+                let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) else { return };
                 if !nodes[new_idx].in_flow || nodes[new_idx].parent != Some(parent_idx) {
-                    continue;
+                    return;
                 }
                 let (old_start, old_end) = axis_edges(s.local, flex.horizontal);
                 let (new_start, new_end) = axis_edges(nodes[new_idx].local, flex.horizontal);
                 out.push(SurvivingSibling { old_idx: k, new_idx, old_start, old_end, new_start, new_end });
+            };
+            let live_end = old_present_len.min(old_nodes.len());
+            if old_parent_idx < live_end {
+                for (offset, s) in old_nodes[old_parent_idx + 1..live_end].iter().enumerate() {
+                    if s.parent.is_none_or(|p| p < old_parent_idx) {
+                        break;
+                    }
+                    push_sib(old_parent_idx + 1 + offset, s);
+                }
+            }
+            // Retained exiting nodes are appended past `old_present_len` and are not contiguous
+            // under their parent; inspect that tail in case an exiting sibling re-entered.
+            for (offset, s) in old_nodes[live_end..].iter().enumerate() {
+                push_sib(live_end + offset, s);
             }
             out
         });
@@ -285,6 +300,7 @@ pub(super) fn retire_removed_nodes(
     reduced_motion: bool,
     nodes: &mut Vec<Node>,
     old_nodes: &mut Vec<Node>,
+    old_present_len: usize,
     present_len: usize,
     tx: &Tx,
     instant: bool,
@@ -298,7 +314,7 @@ pub(super) fn retire_removed_nodes(
     let old_ids = &scratch.old_ids;
     let collapses = plan_hold_layout_collapses(
         node_index, scene, taffy, virtuals, flying, reduced_motion,
-        nodes, old_nodes, old_ids, present_len, tx, instant, drew_nothing, exit_parents,
+        nodes, old_nodes, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
     );
     // Only the nodes that left are moved out; the rest drop where they are.
     for (oi, mut old) in old_nodes.drain(..).enumerate() {

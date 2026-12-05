@@ -576,7 +576,7 @@ impl Measurement<'_> {
             // quietly, as `populate_virtual_children` marks a list's rows.
             for (path, quiet) in self.kept_lists.drain(..) {
                 let Some(list) = nodes.iter().position(|n| n.path == path) else { continue };
-                for (n, quiet) in nodes[list + 1..].iter_mut().filter(|n| n.parent == Some(list)).zip(quiet) {
+                for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent >= Some(list)).filter(|n| n.parent == Some(list)).zip(quiet) {
                     n.virtual_mount = quiet;
                 }
             }

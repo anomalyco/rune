@@ -12,6 +12,132 @@ pub(in crate::runtime::paint) enum NodeImage {
     Unkeepable,
 }
 
+/// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
+pub(super) fn sync_focus_stamp(
+    k: &mut PaintKeep,
+    cur_focus: Option<&str>,
+    cur_flags: (bool, bool, bool),
+    cur_default_ring: Option<NodeId>,
+) {
+    match (&mut k.prev_focus, cur_focus) {
+        (Some(prev), Some(cur)) => {
+            if prev.as_str() != cur {
+                prev.clear();
+                prev.push_str(cur);
+            }
+        }
+        (slot, Some(cur)) => *slot = Some(cur.to_owned()),
+        (slot, None) => *slot = None,
+    }
+    k.prev_focus_flags = cur_flags;
+    k.prev_default_ring = cur_default_ring;
+}
+
+/// Marks only nodes whose painted output can change when focus moves or its visibility flags flip,
+/// avoiding a window-wide `PaintKeep::key` invalidation.
+pub(super) fn mark_focus_dirty(
+    tree: &crate::runtime::types::TreeState,
+    k: &mut PaintKeep,
+    cur_focus: Option<&str>,
+    cur_flags: (bool, bool, bool),
+    cur_default_ring: Option<NodeId>,
+) {
+    let path_changed = k.prev_focus.as_deref() != cur_focus;
+    let flags_changed = k.prev_focus_flags != cur_flags;
+    let ring_changed = k.prev_default_ring != cur_default_ring;
+    if !path_changed && !flags_changed && !ring_changed {
+        return;
+    }
+    let n = tree.nodes.len();
+    let mark_path = |path: &str, moved_at: &mut [bool]| {
+        if let Some(f) = tree.index_of_path(path) {
+            let mut cur = Some(f);
+            while let Some(a) = cur {
+                moved_at[a] = true;
+                cur = tree.nodes[a].parent;
+            }
+            // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
+            // descendants with `focus_fill`, `focus_border`, or `focus_ring` also depend on `f`.
+            for j in f + 1..n {
+                if tree.nodes[j].parent.is_none_or(|p| p < f) {
+                    break;
+                }
+                if tree.nodes[j].focus.get().is_some_and(|fc| {
+                    fc.fill.is_some() || fc.border.is_some() || fc.ring.is_some()
+                }) {
+                    moved_at[j] = true;
+                }
+            }
+            return;
+        }
+        // `path` is no longer live (unmounted or scrolled out): mark the deepest surviving prefix
+        // ancestor and its chain so `focus_within` and `group_focused` repaint.
+        let mut prefix = path;
+        while let Some(slash) = prefix.rfind('/') {
+            prefix = &prefix[..slash];
+            if let Some(a) = tree.index_of_path(prefix) {
+                let mut cur = Some(a);
+                while let Some(p) = cur {
+                    moved_at[p] = true;
+                    cur = tree.nodes[p].parent;
+                }
+                break;
+            }
+        }
+    };
+    if path_changed || flags_changed {
+        if let Some(prev) = k.prev_focus.as_deref() {
+            mark_path(prev, &mut k.moved_at);
+        }
+        if let Some(cur) = cur_focus
+            && k.prev_focus.as_deref() != Some(cur)
+        {
+            mark_path(cur, &mut k.moved_at);
+        }
+    }
+    if ring_changed {
+        for id in [k.prev_default_ring, cur_default_ring].into_iter().flatten() {
+            if let Some(&i) = tree.node_index.get(&id)
+                && i < n
+            {
+                k.moved_at[i] = true;
+            }
+        }
+    }
+    let (old_kb, new_kb) = (k.prev_focus_flags.0, cur_flags.0);
+    if (old_kb || new_kb) && (path_changed || old_kb != new_kb) {
+        let old_focus = k.prev_focus.as_deref();
+        let old_seg = old_focus.and_then(|p| p.rsplit('/').next());
+        let new_seg = cur_focus.and_then(|p| p.rsplit('/').next());
+        for (i, node) in tree.nodes.iter().enumerate() {
+            if k.moved_at[i] {
+                continue;
+            }
+            if let Some(fc) = node.focus.get()
+                && fc.ring.is_some()
+                && let Some(key) = fc.ring_for.as_deref()
+            {
+                let was = old_kb && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
+                let now = new_kb && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
+                if was != now {
+                    k.moved_at[i] = true;
+                    continue;
+                }
+            }
+            if let Some(vc) = node.vis.cold.get()
+                && vc.group_focus.is_some()
+                && vc.group_motion.is_none()
+                && (node.group_fade || vc.group_opacity.is_some())
+                && crate::runtime::motion::props::group_focused(old_kb, old_focus, node)
+                    != crate::runtime::motion::props::group_focused(new_kb, cur_focus, node)
+            {
+                k.moved_at[i] = true;
+            }
+        }
+    }
+    sync_focus_stamp(k, cur_focus, cur_flags, cur_default_ring);
+}
+
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct InhBaseKey {

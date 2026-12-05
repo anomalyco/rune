@@ -109,3 +109,27 @@ fn overlay_below_builder_ignores_non_positive_and_non_finite_values() {
     assert_eq!(make().overlay_below(1024.0).overlay_below, Some(1024.0));
     let _built = make().overlay_below(1024.0).overlay_scrim(k.c.scrim).build(&k);
 }
+
+#[test]
+fn cached_span_requires_unique_live_entry_with_matching_axis() {
+    let rt_id = 99_999_002;
+    let first = kept(rt_id, "/a/shared", SplitAxis::Horizontal);
+    first.key.get_or_init(|| "shared".to_owned());
+    first.span.set(480.0);
+    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), Some(480.0));
+    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Vertical), None);
+
+    // A second live mounted split with the same short key forces fallback to layout read.
+    let second = kept(rt_id, "/b/shared", SplitAxis::Horizontal);
+    second.key.get_or_init(|| "shared".to_owned());
+    second.span.set(320.0);
+    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), None);
+
+    // Dropping the first entry leaves a single live entry (strong_count > 1); stale unmounted
+    // entries (strong_count == 1) are ignored.
+    drop(first);
+    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), Some(320.0));
+    drop(second);
+    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), None);
+}
+

@@ -21,6 +21,18 @@ pub(in crate::runtime) struct HitState {
     /// This frame's drop targets: (node, visible rect in points, `hits.len()` before it). Kept
     /// apart from `hits`, so a drop zone doesn't cover the context menus and help under it.
     pub(in crate::runtime) drop_hits: Vec<(NodeId, [f32; 4], usize)>,
+    /// Lazily populated list of disabled controls that may claim a cursor, stored as
+    /// `(paint_rank, node_index)` in ascending paint order so `cursor_target` never scans the
+    /// whole tree on every `CursorMoved`.
+    disabled_cursor_cache: std::cell::RefCell<DisabledCursorCache>,
+}
+
+#[derive(Default)]
+struct DisabledCursorCache {
+    stamp: Option<(u64, u64, bool, usize)>,
+    entries: Vec<(u32, u32)>,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 impl HitState {
@@ -35,6 +47,7 @@ impl HitState {
             help_held: None,
             drop_hits: Vec::new(),
             overlay_hits: Vec::new(),
+            disabled_cursor_cache: std::cell::RefCell::new(DisabledCursorCache::default()),
         }
     }
 
@@ -572,19 +585,56 @@ impl RuntimeCore {
             return hit_target;
         }
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
-        for k in (0..count).rev() {
-            let i = if order.is_empty() { k } else { order[k] };
+        let has_default = self.commit.defaults.disabled_cursor.is_some();
+        let stamp = (self.tree.nodes_gen(), self.commit.commit_gen(), has_default, order.len());
+        let needs_rebuild = {
+            let cache = self.hit.disabled_cursor_cache.borrow();
+            cache.stamp != Some(stamp)
+                || (!order.is_empty()
+                    && !cache.entries.iter().all(|&(k, i)| order.get(k as usize).copied() == Some(i as usize)))
+        };
+        if needs_rebuild {
+            let mut cache = self.hit.disabled_cursor_cache.borrow_mut();
+            cache.entries.clear();
+            let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+            for k in 0..count {
+                let i = if order.is_empty() { k } else { order[k] };
+                if !self.is_disabled_control(i) {
+                    continue;
+                }
+                let wants_default = has_default && !self.disabled_cursor_suppressed(i);
+                let has_cursor = !wants_default
+                    && std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+                        .filter(|&p| p == i || self.is_disabled_control(p))
+                        .any(|p| self.tree.nodes[p].handlers.cursor.is_some());
+                if wants_default || has_cursor {
+                    cache.entries.push((k as u32, i as u32));
+                }
+            }
+            cache.stamp = Some(stamp);
+            #[cfg(test)]
+            { cache.rebuilds += 1; }
+        }
+        let cache = self.hit.disabled_cursor_cache.borrow();
+        let mut ht_rank: Option<Option<usize>> = None;
+        for &(k, i) in cache.entries.iter().rev() {
+            let (k, i) = (k as usize, i as usize);
             if Some(i) == hit_target { break; }
-            if self.subtree_exiting(i) || !self.allowed(i) || !self.is_disabled_control(i) {
+            if order.is_empty() && hit_target.is_some_and(|ht| i <= ht) { break; }
+            if self.subtree_exiting(i) || !self.allowed(i) {
                 continue;
             }
-            let wants_default = self.commit.defaults.disabled_cursor.is_some()
-                && !self.disabled_cursor_suppressed(i);
+            let wants_default = has_default && !self.disabled_cursor_suppressed(i);
             if !wants_default && self.disabled_control_explicit_cursor(i).is_none() {
                 continue;
             }
             if self.disabled_node_visible_at(i, x, y) {
+                if let Some(ht) = hit_target && !order.is_empty() {
+                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == ht));
+                    if rank.is_some_and(|r| k <= r) {
+                        break;
+                    }
+                }
                 return Some(i);
             }
         }

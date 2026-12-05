@@ -355,3 +355,53 @@ fn hover_group_overhanging_entering_child_and_group_opacity_entering_child() {
     rt.frame(0.0);
     assert_eq!(rt.state.reveal_presses, 1, "group_opacity entering child is clickable inside its hover_group on frame 0");
 }
+
+#[test]
+fn cursor_target_reuses_disabled_cursor_cache_across_moves_and_invalidates_on_change() {
+    #[derive(Default)]
+    struct S {
+        default_disabled: bool,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.press_cursor(crate::Cursor::Pointer);
+        if s.default_disabled {
+            cx.disabled_cursor(crate::Cursor::NotAllowed);
+        }
+        el().size(240.0, 80.0)
+            .child(el().key("dis").role("button").absolute(10.0, 10.0).size(80.0, 30.0).disabled(true))
+            .child(
+                el().key("top")
+                    .role("button")
+                    .absolute(60.0, 10.0)
+                    .size(60.0, 30.0)
+                    .on_press(|_: &mut S| {}),
+            )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (240.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().tree.has_disabled);
+
+    // Without Cx::disabled_cursor or explicit disabled cursor, the cache builds once with zero entries.
+    for x in [20.0, 30.0, 40.0, 150.0] {
+        rt.pointer_move(x, 20.0);
+        assert_eq!(rt.cursor(), crate::Cursor::Default);
+    }
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(25.0, 25.0);
+    assert_eq!(rt.cursor(), crate::Cursor::Default);
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 1);
+    assert!(rt.core().hit.disabled_cursor_cache.borrow().entries.is_empty());
+
+    // Enabling Cx::disabled_cursor invalidates and rebuilds once, preserving paint-order overlap.
+    rt.update(|s, _| s.default_disabled = true);
+    rt.frame(0.0);
+    rt.pointer_move(25.0, 25.0);
+    assert_eq!(rt.cursor(), crate::Cursor::NotAllowed);
+    rt.pointer_move(75.0, 25.0);
+    assert_eq!(rt.cursor(), crate::Cursor::Pointer);
+    rt.pointer_move(35.0, 25.0);
+    assert_eq!(rt.cursor(), crate::Cursor::NotAllowed);
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 2);
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().entries.len(), 1);
+}

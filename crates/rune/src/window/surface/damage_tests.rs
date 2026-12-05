@@ -968,3 +968,33 @@ fn middle_union_falls_back_to_all_on_unsafe_layers_effects_and_nans() {
         Area::Rects(vec![[9, 9, 77, 77]]),
     );
 }
+
+#[test]
+fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
+    let size = (1200u32, 800u32);
+    let mk = |x: f32, y: f32, c: f32| Instance {
+        rect: [x, y, 8.0, 8.0], fill: [c, 1.0, 1.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed()
+    };
+    let build = |c: f32| -> Vec<Instance> {
+        let mut v = Vec::with_capacity(180);
+        for i in 0..60u32 {
+            let (col, row) = ((i % 6) as f32 * 10.0, (i / 6) as f32 * 10.0);
+            v.push(mk(10.0 + col, 10.0 + row, c));
+            v.push(mk(1120.0 + col, 10.0 + row, c));
+            v.push(mk(300.0 + (i % 30) as f32 * 10.0, 760.0 + (i / 30) as f32 * 10.0, c));
+        }
+        v
+    };
+    let (old, new) = (build(0.2), build(0.8)); // 180 removed + 180 added = 360 > 256 rects.
+    let mut s = Scratch::default();
+    let Area::Rects(rects) = changed(&old, &new, size, &mut s) else { panic!("expected Area::Rects") };
+    assert_eq!(rects.len(), 3, "three distant panes must cluster into 3 tight rects: {rects:?}");
+    let sum: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+    assert!((sum as f32) < 0.1 * (1200.0 * 800.0), "clustered area must stay well below MOST: {sum}");
+    let (out, _, _) = classify_changed(&old, &new, size, GlyphAtlas::default(), 0, &mut s);
+    assert!(matches!(out, Area::Rects(r) if r.len() == 3), "must not collapse to Area::All");
+    let full = |c: f32| (0..180u32).map(|i| mk((i % 15) as f32 * 80.0, (i / 15) as f32 * 66.0, c)).collect::<Vec<_>>();
+    let (all, why, _) = classify_changed(&full(0.2), &full(0.8), size, GlyphAtlas::default(), 0, &mut s);
+    assert_eq!((all, why), (Area::All, "most of it changed"));
+}
