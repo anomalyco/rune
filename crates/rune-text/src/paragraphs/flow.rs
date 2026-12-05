@@ -177,6 +177,68 @@ impl<'a> TextFlow<'a> {
         (p.content(byte), aff)
     }
 
+    /// Returns `(line, total)` — the 0-based visual line index (`0..total`) holding content byte
+    /// `at` with `side` affinity, and the total visual line count (`total >= 1`).
+    ///
+    /// At a soft-wrap boundary byte, [`Affinity::Upstream`](parley::layout::Affinity::Upstream)
+    /// resolves to the end of the preceding visual line and
+    /// [`Affinity::Downstream`](parley::layout::Affinity::Downstream) to the start of the next.
+    /// After an explicit line break (`\n`), both affinities resolve to the new line. An empty flow
+    /// reports `(0, 1)`.
+    pub fn visual_line(self, at: usize, side: parley::layout::Affinity) -> (usize, usize) {
+        match self {
+            TextFlow::Single(l) => single_visual_line(l, at, side),
+            TextFlow::Paragraphs(pl) => {
+                if pl.paragraphs.is_empty() {
+                    return (0, 1);
+                }
+                let p = self.piece_at(at);
+                let mut before = 0usize;
+                let mut total = 0usize;
+                for (k, q) in pl.paragraphs.iter().enumerate() {
+                    let count = para_visual_lines(q);
+                    if k < p.index {
+                        before += count;
+                    }
+                    total += count;
+                }
+                let local = para_local_line(pl, &p, at, side);
+                let total = total.max(1);
+                ((before + local).min(total - 1), total)
+            }
+        }
+    }
+
+    /// Whether content byte `at` (with `side` affinity) lies on the first (`top`) or last
+    /// (`!top`) visual line of this flow.
+    ///
+    /// Equivalent to checking `line == 0` / `line + 1 >= total` on [`Self::visual_line`], without
+    /// scanning every paragraph of a multi-paragraph layout.
+    pub fn at_visual_edge(self, at: usize, side: parley::layout::Affinity, top: bool) -> bool {
+        match self {
+            TextFlow::Single(l) => {
+                let (line, total) = single_visual_line(l, at, side);
+                if top { line == 0 } else { line + 1 >= total }
+            }
+            TextFlow::Paragraphs(pl) => {
+                if pl.paragraphs.is_empty() {
+                    return true;
+                }
+                let p = self.piece_at(at);
+                if top {
+                    p.index == 0 && para_local_line(pl, &p, at, side) == 0
+                } else {
+                    let last_p = pl.paragraphs.len() - 1;
+                    if p.index != last_p {
+                        return false;
+                    }
+                    let count = para_visual_lines(&pl.paragraphs[last_p]);
+                    para_local_line(pl, &p, at, side) + 1 >= count
+                }
+            }
+        }
+    }
+
     fn move_line_impl(self, pl: &ParagraphLayout, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>, strict: bool) -> Option<(usize, parley::layout::Affinity, f32)> {
         let p = self.piece_at(at);
         let (x, line) = if p.is_blank() || p.layout.is_empty() {
@@ -450,4 +512,64 @@ impl<'a> TextFlow<'a> {
         }
         out
     }
+}
+
+fn single_visual_line(
+    layout: &Layout<Ink>,
+    at: usize,
+    side: parley::layout::Affinity,
+) -> (usize, usize) {
+    let n = layout.len();
+    if n == 0 {
+        return (0, 1);
+    }
+    let trailing_explicit = layout
+        .get(n - 1)
+        .filter(|line| {
+            line.break_reason() == parley::BreakReason::Explicit
+                && !line.text_range().is_empty()
+        })
+        .map(|line| line.text_range().end);
+    let total = n + usize::from(trailing_explicit.is_some());
+    if let Some(end) = trailing_explicit
+        && at >= end
+    {
+        return (n, total);
+    }
+    let line = cursor::line_for_cursor(layout, at, side).map_or(0, |(li, _)| li);
+    (line.min(total - 1), total)
+}
+
+fn para_visual_lines(q: &Paragraph) -> usize {
+    if q.shaped {
+        if q.start == q.end { 1 } else { q.layout.len().max(1) }
+    } else {
+        (q.lines as usize).max(1)
+    }
+}
+
+fn para_local_line(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    at: usize,
+    side: parley::layout::Affinity,
+) -> usize {
+    if p.is_blank() {
+        return 0;
+    }
+    let q = &pl.paragraphs[p.index];
+    if !q.shaped {
+        if q.lines <= 1 {
+            return 0;
+        }
+        let Some(lazy) = pl.lazy.as_deref() else { return 0 };
+        let end = at.clamp(q.start, q.end).min(lazy.content.len());
+        let start = q.start.min(end);
+        return count_newlines(&lazy.content.as_bytes()[start..end])
+            .min((q.lines as usize).saturating_sub(1));
+    }
+    if p.layout.is_empty() {
+        return 0;
+    }
+    cursor::line_for_cursor(p.layout, p.shaped(at), side).map_or(0, |(li, _)| li)
 }

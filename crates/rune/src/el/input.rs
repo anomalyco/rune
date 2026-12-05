@@ -185,6 +185,50 @@ impl TextGeometryLine {
         let x = *l.carets.get(k).or(l.carets.last())?;
         Some([x, l.rect[1], l.rect[3]])
     }
+
+    /// 0-based visual line `(line, total)` holding display byte `at` with `side` affinity.
+    /// At a soft-wrap boundary (preceding line does not end with `\n`), `Affinity::Upstream`
+    /// resolves to the preceding line and `Affinity::Downstream` to the following line.
+    pub(crate) fn visual_line(
+        lines: &[TextGeometryLine],
+        content: &str,
+        at: usize,
+        side: crate::text::parley::Affinity,
+    ) -> Option<(usize, usize)> {
+        use crate::text::parley::Affinity;
+        let n = lines.len();
+        if n == 0 {
+            return None;
+        }
+        let ends_explicit = |l: &TextGeometryLine| {
+            content.get(l.range.clone()).is_some_and(|s| s.ends_with('\n'))
+        };
+        for (li, l) in lines.iter().enumerate() {
+            if l.range.start > l.range.end {
+                continue;
+            }
+            if at < l.range.end {
+                if at == l.range.start
+                    && li > 0
+                    && side == Affinity::Upstream
+                    && !ends_explicit(&lines[li - 1])
+                {
+                    return Some((li - 1, n));
+                }
+                return Some((li, n));
+            }
+            if at == l.range.end {
+                if li + 1 < n {
+                    if !ends_explicit(l) && side == Affinity::Upstream {
+                        return Some((li, n));
+                    }
+                    continue;
+                }
+                return Some((li, n));
+            }
+        }
+        Some((n - 1, n))
+    }
 }
 
 /// A text field bound to a [`TextEdit`] in app state.

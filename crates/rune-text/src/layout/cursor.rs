@@ -21,7 +21,7 @@ pub(crate) fn line_has_mixed_dir(line: &parley::Line<'_, Ink>, base_rtl: bool) -
 /// Visual line holding byte `at` with `affinity`, resolving line breaks by byte range rather than
 /// Parley's `visual_clusters` / `is_end_of_line` (which misplaces RTL line-0 byte 0 before an
 /// explicit break and wrapped pills).
-fn line_for_cursor(
+pub(crate) fn line_for_cursor(
     layout: &Layout<Ink>,
     at: usize,
     affinity: parley::layout::Affinity,

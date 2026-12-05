@@ -114,7 +114,7 @@ pub use text_spec::LineFill;
 pub use text_spec::TextShadow;
 pub use text_spec::TextSpec;
 pub use text_spec::TextStroke;
-pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key};
+pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key};
 pub use tx::{PressActivation, Shell, Tx};
 pub(crate) use visual::{PaintContain, VisualFlags};
 pub use visual::{Visual, VisualCold};

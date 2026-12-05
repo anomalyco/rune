@@ -117,6 +117,21 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn text_line(&self, key: &str, byte: usize) -> Option<crate::TextLine> { self.core().text_line(key, byte) }
 
+    /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
+    /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
+    /// [`Affinity`](crate::text::parley::Affinity). Returns `None` when `key` is empty, missing,
+    /// exiting, unmounted, not a text field, secure, or not yet laid out. Inside key handlers,
+    /// call [`Tx::input_visual_line`](crate::Tx::input_visual_line) synchronously.
+    #[inline(always)]
+    pub fn input_visual_line(&self, key: &str) -> Option<(usize, usize)> { self.core().input_visual_line(key) }
+
+    /// Whether the caret of the text field named `key` (focused or not) sits on its first (`top`)
+    /// or last (`!top`) visual line. Returns `None` whenever [`Self::input_visual_line`] returns
+    /// `None`. Inside key handlers, call
+    /// [`Tx::input_at_visual_edge`](crate::Tx::input_at_visual_edge) synchronously.
+    #[inline(always)]
+    pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> { self.core().input_at_visual_edge(key, top) }
+
     #[inline(always)]
     pub fn contains(&self, key: &str, x: f32, y: f32) -> bool { self.core().contains(key, x, y) }
 
