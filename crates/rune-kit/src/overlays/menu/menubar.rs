@@ -379,13 +379,11 @@ impl Menubar {
             .filter(|slot| !slot.disabled)
             .map(|slot| EnabledSlot::from_menu(&slot.menu))
             .collect();
-        let active_closers: Closers = active_idx
-            .map(|idx| {
-                let mut open_subs = Vec::new();
-                open_submenus(&self.slots[idx].menu.entries, &mut open_subs);
-                open_subs.into()
-            })
-            .unwrap_or_else(|| Rc::new([]));
+        let mut open_subs = Vec::new();
+        if let Some(idx) = active_idx {
+            open_submenus(&self.slots[idx].menu.entries, &mut open_subs);
+        }
+        let active_closers: Closers = open_subs.into();
 
         let mut bar = row()
             .key(self.key.clone())
