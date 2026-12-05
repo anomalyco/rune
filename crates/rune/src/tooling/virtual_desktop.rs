@@ -511,9 +511,9 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
 
     // Events at t = 0 find keys and hit elements in a laid-out first frame (see `headless_configured`).
     if script.iter().find(|e| !matches!(e.kind, Kind::Mark(_) | Kind::SelectWindow(_))).is_some_and(|e| e.t <= 1e-9) {
-        desk.drain(&args, &desktop, 0.0, None, &mut selected);
+        desk.drain(&args, &desktop, 0.0, None, &mut selected)?;
         for m in &mut desk.members { m.advance(0.0); }
-        desk.drain(&args, &desktop, 0.0, None, &mut selected);
+        desk.drain(&args, &desktop, 0.0, None, &mut selected)?;
     }
 
     let wall = crate::time::now();

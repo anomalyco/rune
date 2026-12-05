@@ -113,9 +113,9 @@ mod tests {
         let e = json!({ "dur": dur, "dx": 40.0, "dy": 120.0, "dw": 40.0, "dh": 120.0 });
         let mut out = Vec::new();
         if gesture == "scroll" {
-            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0));
+            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0)).unwrap_or_else(|why| super::super::args::die(&why));
         } else if gesture == "resize" {
-            resize(&mut out, &e, 0.0);
+            resize(&mut out, &e, 0.0).unwrap_or_else(|why| super::super::args::die(&why));
         } else {
             out = super::super::script::parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]));
         }
