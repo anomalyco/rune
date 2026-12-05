@@ -207,6 +207,8 @@ pub use selection::selectable::{
     SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
 };
 pub use selection::field_lines::TextLine;
+pub(crate) use selection::highlight_reads::HighlightReadRequest;
+pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
 pub use selection::image_menu::ImageMenu;
 pub use selection::text_marks::TextMark;
 use selection::{caret, click as input_click, links, select_all, text_marks};

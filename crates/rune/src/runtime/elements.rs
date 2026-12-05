@@ -558,6 +558,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+        self.capture_highlight_read_anchors(tx);
         let mut elements: Option<Vec<ElementInfo>> = None;
         let mut ran_shared = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
@@ -607,6 +608,7 @@ impl RuntimeCore {
             app.notify_state_changed();
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
+        self.capture_highlight_read_anchors(tx);
         let again = tx.take_cold(|cold| &mut cold.pick_reads);
         if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
     }

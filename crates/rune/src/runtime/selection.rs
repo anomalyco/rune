@@ -5,6 +5,7 @@ pub(super) mod blink;
 pub(super) mod caret;
 pub(super) mod click;
 pub(crate) mod field_lines;
+pub(crate) mod highlight_reads;
 pub(super) mod highlights;
 pub(crate) mod image_menu;
 mod link_decos;

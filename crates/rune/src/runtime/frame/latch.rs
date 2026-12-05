@@ -100,7 +100,7 @@ impl RuntimeCore {
     }
 
     /// [`Self::latch_requests`] once the pick callbacks have run.
-    fn latch_after_picks(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+    pub(in crate::runtime) fn latch_after_picks(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         if let Some(picked) = tx.take_cold(|cold| &mut cold.field_menu_resolution) {
             self.latch_field_menu_resolution(app, picked, tx);
         }

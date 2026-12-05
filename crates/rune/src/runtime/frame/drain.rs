@@ -175,6 +175,7 @@ impl RuntimeCore {
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
                     if *ran_other || self.commit.dirty || *ran_layout { self.frame.clear_live_check(); }
+                    self.capture_highlight_read_anchors(tx);
                     self.capture_keeps(tx);
                     tx.unprompted = self.motion.motion_needs_cause() && *why & CommitWhy::INPUT == 0 && !tx.asked_motion;
                     if split && tx.unprompted { tx.commit = tx.commit.without_input(); }

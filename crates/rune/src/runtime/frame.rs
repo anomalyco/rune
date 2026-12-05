@@ -444,6 +444,7 @@ impl RuntimeCore {
             if ran_other || besides || ran_layout || read_moved { self.frame.clear_live_check(); }
             let tracing = self.tracing();
             self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
+            self.capture_highlight_read_anchors(&mut tx);
             self.capture_keeps(&mut tx);
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
             // Motion has a cause: the user, in this window. A commit nothing in this frame's
@@ -552,6 +553,7 @@ impl RuntimeCore {
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }
+        self.run_post_layout_highlight_reads(app, &mut tx);
         let rechecks = tx.take_cold(|cold| &mut cold.recheck_held_drag);
         if !rechecks.is_empty() {
             self.arm_recheck_held_drags(rechecks);

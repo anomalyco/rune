@@ -474,7 +474,7 @@ pub(crate) struct AxisScroll {
 impl AxisScroll {
     /// How far left the content draws, in points: `offset`, or less it in a right-to-left
     /// viewport.
-    pub(super) fn shift(&self) -> f64 {
+    pub(in crate::runtime) fn shift(&self) -> f64 {
         match self.flow { crate::el::Flow::Ltr => self.offset, crate::el::Flow::Rtl => -self.offset }
     }
 
