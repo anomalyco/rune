@@ -23,6 +23,22 @@ impl Curve {
     pub const fn tween(duration: f32, easing: Easing) -> Curve {
         Curve::Tween { duration, easing }
     }
+    /// A CSS-style eased tween whose mid-flight reversals scale duration proportionally to the
+    /// remaining travel fraction (reversing shortening factor, capped at `duration`).
+    ///
+    /// Uses [`Blend::Proportional`] and [`Velocity::Zero`] so reversing while in flight replaces
+    /// the running segment and starts returning immediately with no backward dip. Chain
+    /// [`.velocity(Velocity::Inherit)`](AnimExt::velocity) to carry incoming velocity across the
+    /// turnaround.
+    pub const fn tween_proportional(duration: f32, easing: Easing) -> Anim {
+        Anim {
+            curve: Curve::Tween { duration, easing },
+            delay: 0.0,
+            blend: Blend::Proportional,
+            velocity: Velocity::Zero,
+            token: 0,
+        }
+    }
     pub const fn linear(duration: f32) -> Curve {
         Curve::Tween { duration, easing: Easing::Linear }
     }
@@ -104,6 +120,11 @@ pub enum Blend {
     /// Keep running segments and add a new one that animates the target delta to 0
     /// (Core Animation additive animations). Each curve keeps its own shape.
     Additive,
+    /// Replace running segments like [`Blend::Merge`], and when reversing a [`Curve::Tween`]
+    /// mid-flight, scale its duration proportionally to the remaining travel fraction (CSS
+    /// transition reversing shortening factor, capped at `duration`). Non-tween curves behave
+    /// like [`Blend::Merge`].
+    Proportional,
 }
 
 /// Starting velocity for a new segment.
@@ -179,6 +200,14 @@ pub trait AnimExt: Into<Anim> + Sized {
     }
     fn merge(self) -> Anim {
         self.blend(Blend::Merge)
+    }
+    /// Use [`Blend::Proportional`] so mid-flight [`Curve::Tween`] reversals replace running
+    /// segments and scale duration proportionally to the remaining travel fraction.
+    ///
+    /// Keeps the animation's existing [`Velocity`] policy; use [`Curve::tween_proportional`] for
+    /// CSS transition semantics (`Blend::Proportional` with [`Velocity::Zero`]).
+    fn proportional(self) -> Anim {
+        self.blend(Blend::Proportional)
     }
     fn velocity(self, velocity: Velocity) -> Anim {
         Anim { velocity, ..self.into() }
