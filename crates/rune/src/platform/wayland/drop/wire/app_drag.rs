@@ -49,6 +49,11 @@ impl AppDragWire {
         self.steps.register(surface, token);
     }
 
+    #[inline]
+    pub(super) fn unregister_steps(&mut self, surface: SurfaceId, token: WindowToken) {
+        let _ = self.steps.unregister(surface, token);
+    }
+
     /// Forgets every live `WlDataSource` proxy without calling `libwayland-client` teardown
     /// after the foreign `wl_display` connection has failed or closed (#3776).
     pub(super) fn abandon_dead_display(&mut self) {
