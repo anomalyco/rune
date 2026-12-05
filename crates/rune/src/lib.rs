@@ -690,6 +690,7 @@ pub use tooling::try_run_windows_with_args;
 pub use tooling::without_relaunch_drops;
 pub use tracked::Reads;
 pub use tracked::Tracked;
+pub use tracked::TrackedToken;
 pub use tracked::tracked_reads;
 pub use tray::Tray;
 pub use tray::TrayError;

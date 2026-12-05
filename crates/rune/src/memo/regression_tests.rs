@@ -114,3 +114,298 @@ fn region_verification_panic_restores_cache_and_tracked_recording() {
     assert!(reads.changed());
     assert!(guard.finish().0.entries.contains_key("after"));
 }
+
+fn count_real_region_build(counter: &std::cell::Cell<usize>) {
+    if !SCOPES.with_borrow(|s| s.last().is_some_and(|scope| scope.verifying)) {
+        counter.set(counter.get() + 1);
+    }
+}
+
+fn commit_frame<S>(rt: &mut crate::Runtime<S>) {
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+}
+
+fn element_text<S>(rt: &crate::Runtime<S>, key: &str) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text)
+}
+
+struct Palette {
+    name: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct Density {
+    gap: u32,
+}
+
+trait HasTheme {
+    fn palette(&self) -> &Palette;
+}
+
+trait HasDensity {
+    fn density(&self) -> Density;
+}
+
+struct ThemeRef<'a> {
+    palette: &'a Palette,
+    token: Option<crate::TrackedToken>,
+}
+
+impl HasTheme for ThemeRef<'_> {
+    fn palette(&self) -> &Palette {
+        if let Some(t) = self.token {
+            t.record();
+        }
+        self.palette
+    }
+}
+
+struct DensityRef<'a> {
+    density: &'a Density,
+    token: Option<crate::TrackedToken>,
+}
+
+impl HasDensity for DensityRef<'_> {
+    fn density(&self) -> Density {
+        if let Some(t) = self.token {
+            t.record();
+        }
+        *self.density
+    }
+}
+
+struct Composed<T, D> {
+    theme: T,
+    density: D,
+}
+
+impl<T: HasTheme, D> HasTheme for Composed<T, D> {
+    fn palette(&self) -> &Palette {
+        self.theme.palette()
+    }
+}
+
+impl<T, D: HasDensity> HasDensity for Composed<T, D> {
+    fn density(&self) -> Density {
+        self.density.density()
+    }
+}
+
+#[test]
+fn tracked_token_reuses_region_and_rebuilds_on_mutate_and_touch() {
+    use std::cell::Cell;
+    use crate::{Cx, Env, Runtime, text};
+
+    struct State {
+        theme: Tracked<Palette>,
+        unrelated: u32,
+        builds: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let theme_ref = ThemeRef {
+            palette: Tracked::untracked(&s.theme),
+            token: Some(Tracked::token(&s.theme)),
+        };
+        col().size(200.0, 200.0).children([
+            region("tt-single-theme", || {
+                count_real_region_build(&s.builds);
+                text(theme_ref.palette().name).key("theme-label")
+            }),
+            text(format!("tick {}", s.unrelated)).key("tick"),
+        ])
+    }
+
+    let state = State {
+        theme: Tracked::new(Palette { name: "light" }),
+        unrelated: 0,
+        builds: Cell::new(0),
+    };
+    let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 1);
+    assert_eq!(element_text(&rt, "theme-label").as_deref(), Some("light"));
+
+    for _ in 0..3 {
+        rt.state.unrelated += 1;
+        commit_frame(&mut rt);
+    }
+    assert_eq!(rt.state.builds.get(), 1, "unrelated commits must reuse region");
+
+    *rt.state.theme = Palette { name: "dark" };
+    commit_frame(&mut rt);
+    assert_eq!(rt.state.builds.get(), 2, "mutating Tracked must rebuild token region");
+    assert_eq!(element_text(&rt, "theme-label").as_deref(), Some("dark"));
+
+    Tracked::touch(&rt.state.theme);
+    commit_frame(&mut rt);
+    assert_eq!(rt.state.builds.get(), 3, "Tracked::touch must rebuild token region");
+
+    commit_frame(&mut rt);
+    assert_eq!(rt.state.builds.get(), 3, "subsequent steady commit reuses again");
+    assert!(
+        !region_warnings().iter().any(|w| w.contains("tt-single-theme")),
+        "unexpected region warning: {:?}",
+        region_warnings()
+    );
+}
+
+#[test]
+fn tracked_token_composed_context_invalidates_per_capability() {
+    use std::cell::Cell;
+    use crate::{Cx, Env, Runtime, text};
+
+    fn render_theme(ctx: &impl HasTheme, builds: &Cell<usize>) -> El {
+        count_real_region_build(builds);
+        text(ctx.palette().name).key("ctx-theme")
+    }
+
+    fn render_density(ctx: &impl HasDensity, builds: &Cell<usize>) -> El {
+        count_real_region_build(builds);
+        text(format!("gap {}", ctx.density().gap)).key("ctx-density")
+    }
+
+    // Pure unit usage without Tracked (`token: None`) works identically.
+    let plain = ThemeRef { palette: &Palette { name: "plain" }, token: None };
+    assert_eq!(plain.palette().name, "plain");
+
+    struct State {
+        theme: Tracked<Palette>,
+        density: Tracked<Density>,
+        unrelated: u32,
+        theme_builds: Cell<usize>,
+        density_builds: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let ctx = Composed {
+            theme: ThemeRef {
+                palette: Tracked::untracked(&s.theme),
+                token: Some(Tracked::token(&s.theme)),
+            },
+            density: DensityRef {
+                density: Tracked::untracked(&s.density),
+                token: Some(Tracked::token(&s.density)),
+            },
+        };
+        // Outside any region, record() is a safe no-op.
+        Tracked::token(&s.theme).record();
+        col().size(200.0, 200.0).children([
+            region("tt-ctx-theme", || render_theme(&ctx, &s.theme_builds)),
+            region("tt-ctx-density", || render_density(&ctx, &s.density_builds)),
+            text(format!("u {}", s.unrelated)).key("ctx-unrelated"),
+        ])
+    }
+
+    let state = State {
+        theme: Tracked::new(Palette { name: "sand" }),
+        density: Tracked::new(Density { gap: 8 }),
+        unrelated: 0,
+        theme_builds: Cell::new(0),
+        density_builds: Cell::new(0),
+    };
+    // Calling record() completely outside any Runtime / view build is a safe no-op.
+    Tracked::token(&state.density).record();
+
+    let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!((rt.state.theme_builds.get(), rt.state.density_builds.get()), (1, 1));
+
+    rt.state.unrelated += 1;
+    commit_frame(&mut rt);
+    assert_eq!((rt.state.theme_builds.get(), rt.state.density_builds.get()), (1, 1));
+
+    *rt.state.density = Density { gap: 12 };
+    commit_frame(&mut rt);
+    assert_eq!(
+        (rt.state.theme_builds.get(), rt.state.density_builds.get()),
+        (1, 2),
+        "mutating density must rebuild only the density region"
+    );
+    assert_eq!(element_text(&rt, "ctx-density").as_deref(), Some("gap 12"));
+
+    *rt.state.theme = Palette { name: "slate" };
+    commit_frame(&mut rt);
+    assert_eq!(
+        (rt.state.theme_builds.get(), rt.state.density_builds.get()),
+        (2, 2),
+        "mutating theme must rebuild only the theme region"
+    );
+    assert_eq!(element_text(&rt, "ctx-theme").as_deref(), Some("slate"));
+
+    commit_frame(&mut rt);
+    assert_eq!((rt.state.theme_builds.get(), rt.state.density_builds.get()), (2, 2));
+    assert!(
+        !region_warnings().iter().any(|w| w.contains("tt-ctx-theme") || w.contains("tt-ctx-density")),
+        "unexpected region warning: {:?}",
+        region_warnings()
+    );
+}
+
+#[test]
+fn tracked_token_drop_invalidates_region_and_post_drop_record_stays_dirty() {
+    use std::cell::Cell;
+    use crate::{Cx, Env, Runtime, TrackedToken, text};
+
+    struct State {
+        theme: Option<Tracked<Palette>>,
+        token: TrackedToken,
+        fallback: &'static str,
+        builds: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let label = s.theme.as_ref().map_or(s.fallback, |t| Tracked::untracked(t).name);
+        let token = s.token;
+        region("tt-drop-theme", move || {
+            count_real_region_build(&s.builds);
+            token.record();
+            text(label).key("drop-label")
+        })
+    }
+
+    let initial = Tracked::new(Palette { name: "alive" });
+    let token = Tracked::token(&initial);
+    let state = State {
+        theme: Some(initial),
+        token,
+        fallback: "fallback-1",
+        builds: Cell::new(0),
+    };
+    let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 1);
+    assert_eq!(element_text(&rt, "drop-label").as_deref(), Some("alive"));
+
+    commit_frame(&mut rt);
+    assert_eq!(rt.state.builds.get(), 1, "reused while owning Tracked is alive");
+
+    // Dropping the owning Tracked invalidates the region that recorded its token.
+    rt.state.theme = None;
+    commit_frame(&mut rt);
+    assert_eq!(rt.state.builds.get(), 2, "dropping Tracked must invalidate region");
+    assert_eq!(element_text(&rt, "drop-label").as_deref(), Some("fallback-1"));
+
+    // Calling token.record() after drop does not panic and refuses to cache a stale snapshot.
+    rt.state.fallback = "fallback-2";
+    commit_frame(&mut rt);
+    assert_eq!(rt.state.builds.get(), 3, "lingering dropped token must keep region rebuilding");
+    assert_eq!(element_text(&rt, "drop-label").as_deref(), Some("fallback-2"));
+
+    // Replacing with a fresh Tracked and token restores caching.
+    let replacement = Tracked::new(Palette { name: "reborn" });
+    rt.state.token = Tracked::token(&replacement);
+    rt.state.theme = Some(replacement);
+    commit_frame(&mut rt);
+    assert_eq!(rt.state.builds.get(), 4);
+    assert_eq!(element_text(&rt, "drop-label").as_deref(), Some("reborn"));
+
+    commit_frame(&mut rt);
+    assert_eq!(rt.state.builds.get(), 4, "fresh token restores region reuse");
+    assert!(
+        !region_warnings().iter().any(|w| w.contains("tt-drop-theme")),
+        "unexpected region warning: {:?}",
+        region_warnings()
+    );
+}
