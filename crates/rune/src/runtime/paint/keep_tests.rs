@@ -882,8 +882,8 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
 
     let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
     let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
-    let live_addr0 = strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address();
-    let stat_addr0 = strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address();
+    let live_layout0 = strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().clone();
+    let stat_layout0 = strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().clone();
 
     let (orig_sans, orig_mono) = {
         let (s, m) = strict.text.families();
@@ -907,8 +907,8 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
     assert_ne!(strict.core().tree.nodes[live_i].epoch, live_epoch0, "live CJK paint epoch must bump");
     assert_ne!(strict.core().tree.nodes[stat_i].epoch, stat_epoch0, "static CJK paint epoch must bump");
-    assert_ne!(strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address(), live_addr0);
-    assert_ne!(strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address(), stat_addr0);
+    assert_ne!(strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address(), live_layout0.address());
+    assert_ne!(strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address(), stat_layout0.address());
     #[cfg(debug_assertions)]
     assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
     assert_eq!(

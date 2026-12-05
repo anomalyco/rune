@@ -551,7 +551,7 @@ fn adversarial_fonts_with_hidden_pair_kern_triple_ligature_and_separator_ligatur
     // (a) Hidden pair kerning on ('1', '7') only: invisible to all 10 uniform fills 00..99,
     //     caught by the order-2 De Bruijn probe!
     let kern_font = patch_sfnt_table(IBM_PLEX_MONO, *b"kern", &build_single_pair_kern(g1, g7, -200));
-    let mut ts_kern = TextSystem::new(&[kern_font], ("IBM Plex Mono", "IBM Plex Mono"));
+    let mut ts_kern = TextSystem::new_local(&[kern_font], ("IBM Plex Mono", "IBM Plex Mono"));
     let style = TextStyle::new(14.0, 400.0);
     assert_bit_identical(&mut ts_kern, "00", style, 2.0, Some(false), "kern first");
     assert_bit_identical(&mut ts_kern, "22", style, 2.0, Some(false), "kern caught by De Bruijn");
@@ -561,7 +561,7 @@ fn adversarial_fonts_with_hidden_pair_kern_triple_ligature_and_separator_ligatur
     //     order-2 De Bruijn (which contains no "123"), caught by OpenType GSUB verifier!
     assert!(!DE_BRUIJN_DIGITS.contains("123"));
     let lig3_font = patch_sfnt_table(IBM_PLEX_MONO, *b"GSUB", &build_single_ligature_gsub(&[g1, g2, g3], gx));
-    let mut ts_lig3 = TextSystem::new(&[lig3_font], ("IBM Plex Mono", "IBM Plex Mono"));
+    let mut ts_lig3 = TextSystem::new_local(&[lig3_font], ("IBM Plex Mono", "IBM Plex Mono"));
     assert_bit_identical(&mut ts_lig3, "000", style, 2.0, Some(false), "lig3 first");
     assert_bit_identical(&mut ts_lig3, "444", style, 2.0, Some(false), "lig3 caught by GSUB check");
     assert_bit_identical(&mut ts_lig3, "123", style, 2.0, Some(false), "lig3 123 exact");
@@ -569,7 +569,7 @@ fn adversarial_fonts_with_hidden_pair_kern_triple_ligature_and_separator_ligatur
     // (c) Hidden mixed-digit separator ligature "1:2" -> 'X': invisible to ALL 10 uniform fills
     //     "0:0".."9:9" and has no adjacent digits at all, caught by OpenType GSUB verifier!
     let lig_sep_font = patch_sfnt_table(IBM_PLEX_MONO, *b"GSUB", &build_single_ligature_gsub(&[g1, gcolon, g2], gx));
-    let mut ts_sep = TextSystem::new(&[lig_sep_font], ("IBM Plex Mono", "IBM Plex Mono"));
+    let mut ts_sep = TextSystem::new_local(&[lig_sep_font], ("IBM Plex Mono", "IBM Plex Mono"));
     assert_bit_identical(&mut ts_sep, "0:0", style, 2.0, Some(false), "sep lig first");
     assert_bit_identical(&mut ts_sep, "3:3", style, 2.0, Some(false), "sep lig caught by GSUB check");
     assert_bit_identical(&mut ts_sep, "1:2", style, 2.0, Some(false), "sep lig 1:2 exact");

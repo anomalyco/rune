@@ -34,13 +34,15 @@ fn relayout_after_text_epoch_change_reshapes_cjk_text_and_bumps_paint_epoch() {
 
     let keys = ["live_authored", "live_latched", "live_wrapped", "live_trunc", "static_cjk", "para_cjk"];
     let epoch0 = rt.text.text_epoch();
-    let before: Vec<(usize, u32, u64)> = keys
+    // Keep the old TextLayout Rcs alive across relayout so the allocator cannot reuse a freed
+    // RcBox address for a newly shaped layout (macOS malloc LIFO ABA).
+    let before: Vec<(crate::text::TextLayout, u32)> = keys
         .iter()
         .map(|k| {
             let n = node(&rt, k);
-            let addr = n.text_layout.as_ref().expect("laid out").address();
+            let layout = n.text_layout.as_ref().expect("laid out").clone();
             assert_eq!(n.text_epoch, epoch0, "{k} must record initial text_epoch");
-            (addr, n.epoch, n.text_epoch)
+            (layout, n.epoch)
         })
         .collect();
 
@@ -64,15 +66,16 @@ fn relayout_after_text_epoch_change_reshapes_cjk_text_and_bumps_paint_epoch() {
     let after: Vec<(usize, u32)> = keys
         .iter()
         .zip(&before)
-        .map(|(k, &(old_addr, old_epoch, _))| {
+        .map(|(k, (old_layout, old_epoch))| {
             let n = node(&rt, k);
             let addr = n.text_layout.as_ref().expect("re-laid out").address();
             assert_eq!(n.text_epoch, epoch1, "{k} must record new text_epoch after relayout");
-            assert_ne!(addr, old_addr, "{k} must re-shape instead of reusing stale layout");
-            assert_ne!(n.epoch, old_epoch, "{k} must bump PaintKeep epoch so stale quads cannot copy");
+            assert_ne!(addr, old_layout.address(), "{k} must re-shape instead of reusing stale layout");
+            assert_ne!(n.epoch, *old_epoch, "{k} must bump PaintKeep epoch so stale quads cannot copy");
             (addr, n.epoch)
         })
         .collect();
+    drop(before);
 
     // A subsequent resize with the same text_epoch still keeps valid LiveText layouts and epochs.
     assert_eq!(resize(&mut rt, 380.0, 1.0), 0);
@@ -115,7 +118,7 @@ fn relayout_after_text_epoch_change_invalidates_tabular_and_placeholder_size() {
 
     let epoch0 = rt.text.text_epoch();
     let cell0 = node(&rt, "cell");
-    let addr0 = cell0.text_layout.as_ref().expect("laid out").address();
+    let layout0 = cell0.text_layout.as_ref().expect("laid out").clone();
     let paint_epoch0 = cell0.epoch;
     assert_eq!(cell0.text_epoch, epoch0);
     let ph_epoch0 = cell0
@@ -143,7 +146,7 @@ fn relayout_after_text_epoch_change_invalidates_tabular_and_placeholder_size() {
 
     let cell1 = node(&rt, "cell");
     assert_eq!(cell1.text_epoch, epoch1);
-    assert_ne!(cell1.text_layout.as_ref().unwrap().address(), addr0, "latched tabular LiveText must re-shape");
+    assert_ne!(cell1.text_layout.as_ref().unwrap().address(), layout0.address(), "latched tabular LiveText must re-shape");
     assert_ne!(cell1.epoch, paint_epoch0, "latched tabular LiveText must bump PaintKeep epoch");
     assert!(
         cell1.cold.get().is_none_or(|c| c.tabular_layout.is_none()),
@@ -172,8 +175,8 @@ fn relayout_marks_stale_text_epoch_leaves_dirty_after_language_drop_shaped() {
     rt.frame(1.0 / 60.0);
 
     let epoch0 = rt.text.text_epoch();
-    let live0 = (node(&rt, "live_han").text_layout.as_ref().unwrap().address(), node(&rt, "live_han").epoch);
-    let stat0 = (node(&rt, "static_han").text_layout.as_ref().unwrap().address(), node(&rt, "static_han").epoch);
+    let live0 = (node(&rt, "live_han").text_layout.as_ref().unwrap().clone(), node(&rt, "live_han").epoch);
+    let stat0 = (node(&rt, "static_han").text_layout.as_ref().unwrap().clone(), node(&rt, "static_han").epoch);
 
     // Trigger drop_shaped() via per-instance set_language without touching mark_all_dirty().
     let ja = parley::fontique::Language::parse("ja").ok();
@@ -191,10 +194,10 @@ fn relayout_marks_stale_text_epoch_leaves_dirty_after_language_drop_shaped() {
     let live1 = node(&rt, "live_han");
     let stat1 = node(&rt, "static_han");
     assert_eq!(live1.text_epoch, epoch_after);
-    assert_ne!(live1.text_layout.as_ref().unwrap().address(), live0.0);
+    assert_ne!(live1.text_layout.as_ref().unwrap().address(), live0.0.address());
     assert_ne!(live1.epoch, live0.1);
     assert_eq!(stat1.text_epoch, epoch_after);
-    assert_ne!(stat1.text_layout.as_ref().unwrap().address(), stat0.0);
+    assert_ne!(stat1.text_layout.as_ref().unwrap().address(), stat0.0.address());
     assert_ne!(stat1.epoch, stat0.1);
 }
 
@@ -239,8 +242,8 @@ fn runtime_automatically_relayouts_when_text_epoch_advances_without_explicit_rel
     rt.frame(1.0 / 60.0);
 
     let epoch0 = rt.text.text_epoch();
-    let live0 = (node(&rt, "live_han").text_layout.as_ref().unwrap().address(), node(&rt, "live_han").epoch);
-    let stat0 = (node(&rt, "static_han").text_layout.as_ref().unwrap().address(), node(&rt, "static_han").epoch);
+    let live0 = (node(&rt, "live_han").text_layout.as_ref().unwrap().clone(), node(&rt, "live_han").epoch);
+    let stat0 = (node(&rt, "static_han").text_layout.as_ref().unwrap().clone(), node(&rt, "static_han").epoch);
 
     // Advance text_epoch directly without setting commit.relayout or mark_all_dirty().
     let ja = parley::fontique::Language::parse("ja").ok();
@@ -257,10 +260,10 @@ fn runtime_automatically_relayouts_when_text_epoch_advances_without_explicit_rel
     let live1 = node(&rt, "live_han");
     let stat1 = node(&rt, "static_han");
     assert_eq!(live1.text_epoch, epoch_after);
-    assert_ne!(live1.text_layout.as_ref().unwrap().address(), live0.0);
+    assert_ne!(live1.text_layout.as_ref().unwrap().address(), live0.0.address());
     assert_ne!(live1.epoch, live0.1);
     assert_eq!(stat1.text_epoch, epoch_after);
-    assert_ne!(stat1.text_layout.as_ref().unwrap().address(), stat0.0);
+    assert_ne!(stat1.text_layout.as_ref().unwrap().address(), stat0.0.address());
     assert_ne!(stat1.epoch, stat0.1);
 }
 
