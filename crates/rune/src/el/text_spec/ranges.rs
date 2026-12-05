@@ -136,6 +136,18 @@ impl TextSpec {
         }
     }
 
+    /// Like [`Self::source_slice`], without expanding `start == 0` across leading concealed bytes
+    /// or `end >= content.len()` across trailing concealed bytes (for link and highlight labels).
+    pub(crate) fn inner_source_slice(&self, start: u32, end: u32) -> Option<&str> {
+        match &self.source {
+            None => self.content_str().get(start as usize..end as usize),
+            Some(s) => {
+                let (a, b) = s.inner_source_range(start, end)?;
+                s.text.get(a as usize..b as usize)
+            }
+        }
+    }
+
     /// The authored text of `content[start..end]` as copying takes it, without its
     /// [`El::uncopied`](crate::El::uncopied) bytes.
     pub(crate) fn copy_slice(&self, start: u32, end: u32) -> Option<String> {

@@ -723,7 +723,7 @@ impl RuntimeCore {
                 let v = text.visible;
                 let (x0, y0) = (r[0].max(v[0]), r[1].max(v[1]));
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
-                let words = (!spec.redacted).then(|| spec.source_slice(l.start, l.end).map(str::to_owned)).flatten();
+                let words = (!spec.redacted).then(|| spec.inner_source_slice(l.start, l.end).map(str::to_owned)).flatten();
                 elements.push(ElementInfo {
                     backdrop_blur: 0.0, stuck: 0.0,
                     material_fallback: false,
