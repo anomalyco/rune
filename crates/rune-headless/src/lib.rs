@@ -1,0 +1,142 @@
+//! Composable headless behavioural primitives and reusable interaction utilities for Rune.
+//!
+//! Everything in `rune-headless` depends only on [`rune`] and carries zero default visual chrome
+//! or design tokens: apps building custom design systems supply any [`rune::El`] appearance while
+//! reusing WAI-ARIA roles and attributes, disabled-safe handler wiring, roving keyboard
+//! navigation, floating placement math, disclosure state machines, and outside-press / Escape
+//! dismissal.
+//!
+//! `rune-kit` re-exports this crate at `rune_kit::headless` along with top-level helper paths
+//! (`Acts`, `Grip`, `grip`, `list_nav`, `Placement`, `root`, `scrim`, `scrim_tx`) for full
+//! backwards compatibility.
+
+#![forbid(unsafe_code)]
+
+mod controls;
+mod disclosure;
+mod dismiss;
+mod floating;
+pub mod grip;
+pub mod list_nav;
+mod listbox;
+mod overlay;
+mod popover;
+mod roving;
+mod tabs;
+
+pub use controls::Button;
+pub use controls::Checkbox;
+pub use controls::Switch;
+pub use controls::Toggle;
+pub use disclosure::Disclosure;
+pub use disclosure::DisclosureEffect;
+pub use disclosure::DisclosureEvent;
+pub use disclosure::DisclosurePhase;
+pub use disclosure::DisclosureState;
+pub use dismiss::Dismiss;
+pub use dismiss::escape_dismiss;
+pub use dismiss::escape_dismiss_tx;
+pub use dismiss::modal_dismiss;
+pub use dismiss::modal_dismiss_tx;
+pub use dismiss::outside_dismiss;
+pub use dismiss::outside_dismiss_tx;
+pub use floating::DEFAULT_MARGIN;
+pub use floating::FloatingPlacement;
+pub use floating::FloatingRect;
+pub use grip::Grip;
+pub use listbox::Listbox;
+pub use listbox::ListboxItem;
+pub use listbox::ListboxItemState;
+pub use listbox::Menu;
+pub use listbox::MenuItem;
+pub use overlay::Modal;
+pub use overlay::Placement;
+pub use overlay::anchor_trigger;
+pub use overlay::content_key;
+pub use overlay::dismissal;
+pub use overlay::dismissal_tx;
+pub use overlay::scrim;
+pub use overlay::scrim_key;
+pub use overlay::scrim_tx;
+pub use overlay::trigger_key;
+pub use popover::Popover;
+pub use roving::ListNav;
+pub use roving::RovingAxis;
+pub use roving::RovingFocus;
+pub use roving::RovingOutcome;
+pub use tabs::TabActivation;
+pub use tabs::TabItem;
+pub use tabs::TabState;
+pub use tabs::Tabs;
+
+use rune::{El, Tx};
+
+type Apply = Box<dyn FnOnce(El) -> El>;
+
+/// Handlers collected by a builder and attached to its root once built (unless disabled).
+#[derive(Default)]
+pub struct Acts(Vec<Apply>);
+
+impl Acts {
+    /// Creates an empty handler collection.
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+    /// Returns whether no handlers have been registered.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Queues a state-typed press handler.
+    pub fn press<S: 'static>(&mut self, f: impl Fn(&mut S) + 'static) {
+        self.0.push(Box::new(move |e: El| e.on_press(f)));
+    }
+    /// Queues a state-typed press handler receiving [`Tx`].
+    pub fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
+        self.0.push(Box::new(move |e: El| e.on_press_tx(f)));
+    }
+    /// Queues a state-independent press handler receiving [`Tx`].
+    pub fn press_tx_any(&mut self, f: impl Fn(&mut Tx) + 'static) {
+        self.0.push(Box::new(move |e: El| e.on_press_tx_any(f)));
+    }
+    /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
+    pub fn apply(self, mut e: El, enabled: bool) -> El {
+        if enabled {
+            for f in self.0 {
+                e = f(e);
+            }
+        }
+        e
+    }
+}
+
+/// `s` when it says something after trimming, else `None`: one rule for every accessible name a
+/// builder takes, where a blank title means "unnamed".
+pub fn nonblank(s: impl Into<String>) -> Option<String> {
+    let s = s.into();
+    (!s.trim().is_empty()).then_some(s)
+}
+
+/// An accelerator as a menu shows it, the same key on every layout; any other text as given.
+pub fn format_shortcut(s: &str) -> String {
+    let s = s.trim();
+    if let Ok(sc) = s.parse::<rune::Shortcut>() {
+        sc.menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" })
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Mounts overlays above `base`: `base` fills the window and each overlay follows it in paint
+/// and hit order. Place dialog/popover/menu/select/tooltip contents and toast regions here.
+pub fn root(base: El, overlays: impl IntoIterator<Item = El>) -> El {
+    let within = base.hover_within_curves();
+    let root = rune::el().key("kit-root").w_full().h_full().child(base.w_full().h_full()).children(overlays);
+    match within {
+        Some((enter, exit)) => root.hover_motion_within(enter, exit),
+        None => root,
+    }
+}
+
+#[cfg(test)]
+#[path = "headless_tests.rs"]
+mod tests;

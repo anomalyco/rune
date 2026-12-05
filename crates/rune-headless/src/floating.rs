@@ -11,7 +11,7 @@ pub const DEFAULT_MARGIN: f32 = 8.0;
 /// Configuration for positioning a floating surface relative to an anchor rectangle.
 ///
 /// With its default settings (`flip = true`, `flip_align = true`, `shift = true`,
-/// `margin = 8.0`), [`FloatingPlacement::compute`] matches [`crate::popover::anchor_rect`] and
+/// `margin = 8.0`), [`FloatingPlacement::compute`] matches `rune_kit::popover::anchor_rect` and
 /// [`El::anchored`] while also reporting which side and alignment resolved after collision
 /// handling (for custom arrows, transitions, or animations).
 #[derive(Clone, Debug, PartialEq)]

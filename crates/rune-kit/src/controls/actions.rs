@@ -164,15 +164,7 @@ enum Label {
     Custom(Box<dyn FnOnce(TextStyle, Color) -> El>),
 }
 
-/// An accelerator as a menu shows it, the same key on every layout; any other text as given.
-pub(crate) fn format_shortcut(s: &str) -> String {
-    let s = s.trim();
-    if let Ok(sc) = s.parse::<rune::Shortcut>() {
-        sc.menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" })
-    } else {
-        s.to_owned()
-    }
-}
+pub(crate) use rune_headless::format_shortcut;
 
 pub(crate) fn compose_help(help: Option<&str>, label: Option<&str>, shortcut: Option<&str>) -> Option<String> {
     let sc = shortcut.map(format_shortcut).filter(|s| !s.is_empty());

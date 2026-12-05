@@ -154,7 +154,7 @@ if [ "$run_features" -eq 1 ] || [ "$run_all" -eq 1 ]; then
   fi
   run_step "rune optional features" cargo check -p rune --features tooling,keys-overlay,frame-profile,native-file-dialog,baseline-taffy --tests
   run_step "rune-kit --all-features" cargo check -p rune-kit --all-features --tests
-  run_step "no-default-features tests" cargo check --no-default-features -p rune -p rune-gpu -p rune-image -p rune-media -p rune-text -p rune-spell -p rune-kit --tests
+  run_step "no-default-features tests" cargo check --no-default-features -p rune -p rune-gpu -p rune-image -p rune-media -p rune-text -p rune-spell -p rune-headless -p rune-kit --tests
 fi
 
 if [ "$run_tests" -eq 1 ]; then

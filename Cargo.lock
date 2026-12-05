@@ -4525,6 +4525,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "serde_json",
+]
+
+[[package]]
 name = "rune-highlights"
 version = "0.0.1"
 dependencies = [
@@ -4591,6 +4599,7 @@ dependencies = [
  "pulldown-cmark",
  "resvg",
  "rune",
+ "rune-headless",
  "rune-highlights",
  "rune-mermaid",
  "rune-motion",
