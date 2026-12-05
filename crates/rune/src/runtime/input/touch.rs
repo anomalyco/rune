@@ -225,6 +225,9 @@ pub(in crate::runtime) struct Touch {
     pub(in crate::runtime) edge_data: f32,
     /// [`Drag::data_xy`] kept across an `El::on_edge_drag` gesture's phases.
     pub(in crate::runtime) edge_data_xy: [f32; 2],
+    /// Keyboard modifiers held when the current single-finger touch started (`Drag::press_mods`
+    /// for `El::on_edge_drag` swipes activated after crossing `TOUCH_SLOP`).
+    pub(in crate::runtime) down_mods: crate::Mods,
     /// Active `El::on_edge_drag` target and fallback handler, kept in lockstep with `Mode::Edge`.
     pub(in crate::runtime) active_edge: Option<edge_drag::ActiveEdge>,
     /// Fallback handlers for cancelled `Action::EdgeDrag` `Phase::Up` events whose element left.
@@ -540,6 +543,7 @@ impl RuntimeCore {
         };
         let hold_effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, hold_event);
         let _ = self.apply_hold_effects(hold_effects);
+        self.pointer.touch.down_mods = self.kbd.held_mods;
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::StartSingle { id, pos: (x, y), time, mode });
         self.apply_touch_effects(app, effects);
     }

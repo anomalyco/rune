@@ -324,3 +324,25 @@ fn windows_preset_supports_symmetric_hover_widening_and_vertical_rtl() {
     assert_eq!(rect(&rtl, "arrow-end"), [0.0, 83.0, 17.0, 17.0]);
     assert_eq!((rect(&rtl, "thumb")[0], rect(&rtl, "thumb")[2]), (5.5, 6.0));
 }
+
+#[test]
+fn windows_track_shift_click_jumps_when_shift_released_in_same_batch() {
+    let mut rt = rune::Runtime::new(20usize, win_view, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt.check_live_only(false);
+    frames(&mut rt, 2);
+
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods { shift: true, ..Default::default() }));
+    rt.pointer_move(191.0, 74.0);
+    rt.pointer_down(191.0, 74.0);
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::default()));
+    frames(&mut rt, 1);
+    rt.pointer_up(191.0, 74.0);
+    frames(&mut rt, 10);
+
+    let expected = -(48.5 / 49.0 * 300.0);
+    assert!(
+        (top(&rt) - expected).abs() < 0.25,
+        "Shift+click with same-batch Shift release should jump to {expected}, got {}",
+        top(&rt),
+    );
+}
