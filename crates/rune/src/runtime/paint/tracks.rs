@@ -76,22 +76,26 @@ pub(in crate::runtime) fn press_tint(c: Color, to: Option<Color>, pressed: f32) 
     }
 }
 
-/// Resolves a rest fill or border colour through optional declarative hover and press
-/// replacements (hover first, then press so press wins). Returns `(color, replacement_weight)`
-/// where `replacement_weight` is in `0.0..=1.0` for suppressing active fill gradients.
+/// Resolves a rest fill or border colour through optional declarative group-hover, own hover,
+/// and press replacements (group first, then own hover, then press so more specific state wins).
+/// Returns `(color, replacement_weight)` where `replacement_weight` is in `0.0..=1.0` for
+/// suppressing active fill gradients and gradient borders.
 #[inline]
 pub(in crate::runtime) fn replace_color(
     rest: Color,
-    hover: Option<Color>,
-    hov_v: f32,
-    press: Option<Color>,
-    prs_v: f32,
+    (group, grp_v): (Option<Color>, f32),
+    (hover, hov_v): (Option<Color>, f32),
+    (press, prs_v): (Option<Color>, f32),
 ) -> (Color, f32) {
     let mut c = rest;
     let mut w = 0.0f32;
+    if let Some(g) = group && grp_v > 0.0 {
+        c = c.mix_premul(g, grp_v);
+        w = grp_v;
+    }
     if let Some(h) = hover && hov_v > 0.0 {
         c = c.mix_premul(h, hov_v);
-        w = hov_v;
+        w = w + (1.0 - w) * hov_v;
     }
     if let Some(p) = press && prs_v > 0.0 {
         c = c.mix_premul(p, prs_v);

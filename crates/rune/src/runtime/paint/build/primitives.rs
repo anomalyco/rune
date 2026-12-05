@@ -159,6 +159,11 @@ impl RuntimeCore {
         } else {
             0.0
         };
+        let (group_fill, group_border) = n.vis.cold.get().map_or((None, None), |c| (c.group_fill, c.group_border));
+        let grp_v = if group_fill.is_some() || group_border.is_some() {
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
+        } else { 0.0 };
+        let resolve_fill = |rest| paint_tracks::replace_color(rest, (group_fill, grp_v), (if focus_flat { None } else { n.vis.hover_fill }, hov_v), (n.vis.press_fill, prs_v));
         let mut wayland_blur_hole = None;
         let mut windows_blur_hole = None;
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
@@ -172,10 +177,7 @@ impl RuntimeCore {
         let (resolved_fill, fill_replace_w) = if native_material.is_some() {
             (Color::TRANSPARENT, 0.0)
         } else if let Some((radius, hole_r, material_opacity)) = wayland_candidate {
-            let rest_fill = self.color(n.id, P_FILL, n.vis.fill);
-            let (resolved, w_rep) = paint_tracks::replace_color(
-                rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
-            );
+            let (resolved, w_rep) = resolve_fill(self.color(n.id, P_FILL, n.vis.fill));
             if resolved.a * o < 1.0 {
                 // Translucent tint or missing fill: punch the outer-shadow interior hole and
                 // add to Wayland's blur region while opacity stays at or above the threshold.
@@ -192,10 +194,7 @@ impl RuntimeCore {
         } else if let Some((draw, hole_r)) = windows_candidate {
             #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
             let _ = draw;
-            let rest_fill = self.color(n.id, P_FILL, n.vis.fill);
-            let (resolved, w_rep) = paint_tracks::replace_color(
-                rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
-            );
+            let (resolved, w_rep) = resolve_fill(self.color(n.id, P_FILL, n.vis.fill));
             if resolved.a * o < 1.0 {
                 // Wayland-aligned fill rules for Windows 11 Acrylic: opaque fills stay opaque and
                 // unblurred; translucent fills tint above Acrylic; empty fills paint transparent so
@@ -211,11 +210,7 @@ impl RuntimeCore {
                 // Even before Windows Acrylic activates (Frame 1 or while effects are off), record
                 // non-opaque material elements so opaque-only windows stay Idle with zero DWM/WinRT
                 // calls while non-opaque materials can activate on Frame 1 or when effects return.
-                let authored = self.color(n.id, P_FILL, n.vis.fill);
-                let (authored_resolved, _) = paint_tracks::replace_color(
-                    authored, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
-                );
-                if authored_resolved.a * o < 1.0 {
+                if resolve_fill(self.color(n.id, P_FILL, n.vis.fill)).0.a * o < 1.0 {
                     self.paint.windows_material_draws.push(draw);
                 }
             }
@@ -223,7 +218,7 @@ impl RuntimeCore {
                 Some(_) => self.color(n.id, P_FILL, crate::system_material::fallback_fill(n.vis.fill, self.env.system_dark)),
                 None => self.color(n.id, P_FILL, n.vis.fill),
             };
-            paint_tracks::replace_color(rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v)
+            resolve_fill(rest_fill)
         };
         let casts = !n.vis.shadows.is_empty() && native_material.is_none() && wayland_blur_hole.is_none() && windows_blur_hole.is_none() && blur_hole.is_none() && n.material.is_none();
         let fill_a = if casts { resolved_fill.a } else { 0.0 };
@@ -274,12 +269,11 @@ impl RuntimeCore {
         let fill = if layered { base } else { over(overlay, base) }.map(|c| c * o);
         let bw = pixel_snap::line_width(n.vis.border_width() * s) * sc;
         let focus_border = n.focus.border.filter(|_| self.focus_ring_visible(i));
-        let hover_border = if focus_flat { None } else { n.vis.hover_border };
-        let press_border = n.vis.press_border;
+        let resolve_border = |rest| paint_tracks::replace_color(rest, (group_border, grp_v), (if focus_flat { None } else { n.vis.hover_border }, hov_v), (n.vis.press_border, prs_v));
         let (resolved_border, border_replace_w) = if let Some(fb) = focus_border {
             (fb, 1.0)
         } else if bw > 0.0 {
-            paint_tracks::replace_color(self.color(n.id, P_BORDER, n.vis.border()), hover_border, hov_v, press_border, prs_v)
+            resolve_border(self.color(n.id, P_BORDER, n.vis.border()))
         } else {
             (Color::TRANSPARENT, 0.0)
         };
@@ -292,8 +286,7 @@ impl RuntimeCore {
         let border_bottom = (bw > 0.0 && focus_border.is_none() && (n.vis.border_bottom.is_some() || springing))
             .then(|| {
                 let rest_bot = self.color(n.id, P_BORDER_BOTTOM, n.vis.border_bottom.unwrap_or(n.vis.border()));
-                let (resolved_bot, _) = paint_tracks::replace_color(rest_bot, hover_border, hov_v, press_border, prs_v);
-                premul(resolved_bot, o, srgb)
+                premul(resolve_border(rest_bot).0, o, srgb)
             })
             .filter(|b| (n.vis.border_bottom.is_some() && border_replace_w < 1.0) || *b != border);
         let (border_kind, border_uv) = border_bottom.map_or((KIND_RECT, [0.0; 4]), |b| (KIND_GRADIENT, b));
@@ -487,7 +480,7 @@ impl RuntimeCore {
                     && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
                     && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
                     && n.vis.paint_alpha == 1.0 && bw == 0.0 && raw_border_a == 0.0 && overlay == [0.0; 4]
-                    && !n.vis.tracks_hover_paint() && !n.vis.tracks_press()
+                    && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none()
                     && self.instances.len() == primitive_start && n.text.is_none() && n.vis.icon.is_none()
                     && n.vis.grid.is_none() && n.vis.outline.is_none() && n.input.is_none()
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
@@ -780,3 +773,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "primitives_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "group_paint_tests.rs"]
+mod group_paint_tests;

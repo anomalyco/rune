@@ -35,12 +35,15 @@ impl RuntimeCore {
                     over_c(self.color(n.id, P_PRESS_C, v.press()), prs_v);
                 }
             }
+            let inherited_group = n.parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(0.0, |h| h.group);
+            let group_v = if v.group_fill.is_some() || v.group_border.is_some() {
+                group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, inherited_group)
+            } else { 0.0 };
             let (base, fill_replace_w) = paint_tracks::replace_color(
                 self.color(n.id, P_FILL, v.fill),
-                if focus_flat { None } else { v.hover_fill },
-                hov_v,
-                v.press_fill,
-                prs_v,
+                (v.group_fill, group_v),
+                (if focus_flat { None } else { v.hover_fill }, hov_v),
+                (v.press_fill, prs_v),
             );
             let fill = unpremul(over(overlay.premul(1.0), base.premul(1.0)));
             // Static fades, as they show: its own `dim` and the layer opacity of it and every
@@ -52,10 +55,9 @@ impl RuntimeCore {
                 let bc = n.focus.border.filter(|_| self.focus_ring_visible(i)).unwrap_or_else(|| {
                     paint_tracks::replace_color(
                         self.color(n.id, P_BORDER, v.border()),
-                        if focus_flat { None } else { v.hover_border },
-                        hov_v,
-                        v.press_border,
-                        prs_v,
+                        (v.group_border, group_v),
+                        (if focus_flat { None } else { v.hover_border }, hov_v),
+                        (v.press_border, prs_v),
                     ).0
                 });
                 colors[C_BORDER] = bc.alpha_times(k);
@@ -65,6 +67,7 @@ impl RuntimeCore {
             if let Some(c) = paint_tracks::text_color(n) { colors[C_TEXT] = paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group).alpha_times(k); }
             // A group's hover lands its colour as the pointer moves, as a hover fill does.
             if v.group_color.is_some() { pointer[0] = pointer[0].max(group); }
+            if v.group_fill.is_some() || v.group_border.is_some() { pointer[0] = pointer[0].max(group_v); }
             // Corners as they show: scaled with the element and everything it sits in.
             let sc = self.paint.inh_scratch.get(i).map_or(p.transform.scale.x, |h| h.scale);
             let corners = p.radius.0.map(|r| r * sc);
