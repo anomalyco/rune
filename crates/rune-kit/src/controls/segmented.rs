@@ -1,11 +1,10 @@
 //! SegmentedControl (`@opencode/ui` navigation/segmented-control): equal segments over a layer
 //! with a sliding raised indicator.
 
-use rune::{El, Icon, Orientation, TextStyle, Tx, el, icon, row, text};
+use rune::{El, Icon, TextStyle, Tx, el, icon, row, text};
 
 use super::actions::{compose_help, format_shortcut};
-use crate::headless;
-use crate::{Kit, State};
+use crate::{Acts, Kit, State, headless};
 
 /// How wide the control is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,7 +54,7 @@ struct Segment {
     controls: Option<String>,
 }
 
-type Pick = Box<dyn Fn(usize) -> Box<dyn FnOnce(El) -> El>>;
+type Pick = Box<dyn Fn(usize, &mut Acts)>;
 
 /// The type segment labels are set in.
 fn label_font(k: &Kit) -> TextStyle {
@@ -64,8 +63,9 @@ fn label_font(k: &Kit) -> TextStyle {
 
 /// A horizontal row of mutually exclusive segments with a sliding raised indicator.
 ///
-/// Builds a WAI-ARIA `radiogroup` of `radio` segments by default, or a `tablist` of `tab`
-/// segments backed by [`crate::headless::Tabs`] with [`Self::as_tabs`].
+/// Backed by [`crate::headless::Segmented`]: builds a WAI-ARIA `radiogroup` of `radio` segments
+/// by default, or a `tablist` of `tab` segments delegating to [`crate::headless::Tabs`] with
+/// [`Self::as_tabs`].
 ///
 /// ```
 /// # use rune_kit::{Badge, Kit, SegmentedControl};
@@ -413,9 +413,9 @@ impl SegmentedControl {
         self
     }
     pub fn on_pick<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static) -> Self {
-        self.pick = Some(Box::new(move |i| {
+        self.pick = Some(Box::new(move |i, acts: &mut Acts| {
             let f = f.clone();
-            Box::new(move |e: El| e.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, i, tx)))
+            acts.press_tx(move |s: &mut S, tx: &mut Tx| f(s, i, tx));
         }));
         self
     }
@@ -547,15 +547,7 @@ impl SegmentedControl {
                 color: c.border_base,
                 ..Default::default()
             });
-        let tablist_label = if self.as_tabs {
-            self.label
-        } else {
-            root = root.role("radiogroup").focus_group();
-            if let Some(l) = self.label {
-                root = root.label(l);
-            }
-            None
-        };
+        let group_label = self.label;
         // Keep the existing flex-row + absolute-indicator path for non-icon-only fixed-point
         // controls so default `SegmentedControl::new` behaviour stays unchanged.
         let uses_grid = matches!(rw, ResolvedWidth::Fit | ResolvedWidth::Segment(_))
@@ -600,11 +592,12 @@ impl SegmentedControl {
             }
             _ => {}
         }
-        let mut tab_items = if self.as_tabs { Vec::with_capacity(count) } else { Vec::new() };
+        let mut seg_items = Vec::with_capacity(count);
         let mut extras = self.segments.into_iter();
         for (i, l) in self.labels.into_iter().enumerate() {
             let extra = extras.next().unwrap_or_default();
             let st = self.states.get(i).copied().unwrap_or_default();
+            let disabled = st == State::Disabled;
             let on = self.selected == Some(i);
             let ink = if on || st == State::Hover { c.text_base } else { c.text_muted };
             // An unselected segment lights under the pointer on the first frame and fades as it
@@ -624,8 +617,25 @@ impl SegmentedControl {
             };
             let shortcut_raw = extra.shortcut.as_deref().filter(|s| !s.trim().is_empty());
             let tip = compose_help(effective_help, has_label.then_some(l.as_str()), shortcut_raw);
-            let a11y_name = if has_label { Some(l.as_str()) } else { help_text };
-            let formatted_shortcut = shortcut_raw.map(format_shortcut).filter(|s| !s.is_empty());
+            let a11y_name = if has_label { l.clone() } else { help_text.unwrap_or("").to_owned() };
+            let has_shortcut = shortcut_raw.is_some_and(|s| !format_shortcut(s).is_empty());
+            let desc_value = if let Some(desc) = extra.description {
+                Some(desc)
+            } else if let Some(h) = effective_help {
+                if has_label && h.trim() != l.trim() {
+                    Some(h.to_owned())
+                } else {
+                    // Help either names an icon-only segment or repeats the visible label; keep it
+                    // from echoing as the description via El::help fallback.
+                    Some(String::new())
+                }
+            } else if has_shortcut {
+                // Tooltip only carries label + shortcut; keep it from leaking into description.
+                Some(String::new())
+            } else {
+                None
+            };
+            let shortcut_value = shortcut_raw.map(str::to_owned);
             let seg_pad_x = if hide_label {
                 match rw {
                     ResolvedWidth::Fit if extra.trailing.is_some() => {
@@ -638,7 +648,6 @@ impl SegmentedControl {
             };
 
             let seg_key = format!("segment{i}");
-            let tab_label = self.as_tabs.then(|| a11y_name.unwrap_or("").to_owned());
             let mut seg = row()
                 .key(seg_key.clone())
                 .shrink()
@@ -647,17 +656,6 @@ impl SegmentedControl {
                 .gap(6.0)
                 .center()
                 .radius(inner_r);
-            if !self.as_tabs {
-                seg = seg
-                    .role("radio")
-                    .focusable(st != State::Disabled)
-                    .focus_selected(on)
-                    .disabled(st == State::Disabled)
-                    .position_in_set(i + 1, n);
-                if let Some(name) = a11y_name {
-                    seg = seg.label(name);
-                }
-            }
             seg = match (&sized, rw) {
                 (Some(ws), _) => seg.w(ws[i]),
                 (None, ResolvedWidth::Segment(seg_w)) => seg.w(seg_w),
@@ -667,31 +665,6 @@ impl SegmentedControl {
             if let Some(t) = tip {
                 seg = seg.help(t);
             }
-            if let Some(desc) = extra.description {
-                seg = seg.description(desc);
-            } else if let Some(h) = effective_help {
-                if has_label && h.trim() != l.trim() {
-                    seg = seg.description(h);
-                } else {
-                    // Help either names an icon-only segment or repeats the visible label; keep it
-                    // from echoing as the description via El::help fallback.
-                    seg = seg.description("");
-                }
-            } else if formatted_shortcut.is_some() {
-                // Tooltip only carries label + shortcut; keep it from leaking into description.
-                seg = seg.description("");
-            }
-            if let Some(sc) = formatted_shortcut {
-                seg = seg.shortcut_hint(sc);
-            }
-            let tab_controls = if self.as_tabs {
-                extra.controls
-            } else {
-                if let Some(ctrl) = extra.controls {
-                    seg = seg.controls(ctrl);
-                }
-                None
-            };
             if let Some(ic) = extra.icon {
                 let mut glyph = icon(ic, r.icon_size).key("icon").color(ink).a11y_hidden();
                 if hovers {
@@ -720,42 +693,48 @@ impl SegmentedControl {
                     ..Default::default()
                 });
             }
-            seg = k.disabled_dim_alpha(seg, st == State::Disabled, 0.45);
+            seg = k.disabled_dim_alpha(seg, disabled, 0.45);
             if st == State::Hover && !on {
                 seg = seg.fill(c.hover);
             }
             if hovers {
                 seg = k.interactive(seg);
             }
-            if st != State::Disabled
-                && let Some(p) = &self.pick
-            {
-                seg = p(i)(seg);
+
+            let mut acts = Acts::new();
+            if let Some(p) = &self.pick {
+                p(i, &mut acts);
             }
-            if self.as_tabs {
-                let mut item = headless::TabItem::new(seg_key, tab_label.unwrap_or_default())
-                    .disabled(st == State::Disabled)
-                    .trigger(seg);
-                if let Some(ctrl) = tab_controls {
-                    item = item.controls(ctrl);
-                }
-                tab_items.push(item);
-            } else {
-                root = root.child(seg);
+            let mut item = headless::SegmentedItem::new(seg_key, a11y_name)
+                .disabled(disabled)
+                .visual(seg)
+                .with_acts(acts);
+            if let Some(desc) = desc_value {
+                item = item.description(desc);
             }
+            if let Some(sc) = shortcut_value {
+                item = item.shortcut(sc);
+            }
+            if let Some(ctrl) = extra.controls {
+                item = item.controls(ctrl);
+            }
+            seg_items.push(item);
         }
+
+        let mut segmented = headless::Segmented::new("")
+            .selected_opt(self.selected)
+            .container(root)
+            .items(seg_items);
         if self.as_tabs {
-            let mut tabs = headless::Tabs::new("")
-                .orientation(Orientation::Horizontal)
-                .selected_opt(self.selected)
-                .tablist(root)
-                .tabs(tab_items);
-            if let Some(l) = tablist_label {
-                tabs = tabs.label(l);
-            }
-            tabs.build_tablist()
-        } else {
-            root
+            segmented = segmented.as_tabs();
         }
+        if let Some(l) = group_label {
+            segmented = segmented.label(l);
+        }
+        segmented.build()
     }
 }
+
+#[cfg(test)]
+#[path = "segmented_tests.rs"]
+mod tests;
