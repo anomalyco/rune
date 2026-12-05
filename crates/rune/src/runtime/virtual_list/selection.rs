@@ -144,7 +144,7 @@ fn walk_row_el<'a>(
             order_in_row: *order_in_row,
             rel_path: rel_path.to_owned(),
             path: path.to_owned(),
-            key: el.key.clone(),
+            key: el.key.to_string_opt(),
             group_path: group.map(str::to_owned),
             spec,
             tab_before: false,
