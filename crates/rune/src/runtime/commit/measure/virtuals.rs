@@ -130,7 +130,7 @@ impl Measurement<'_> {
             };
             let source = el.cold.get_mut_if_some().and_then(|c| c.virtual_rows.take());
             for (i, key) in w.renamed {
-                el.children[i].key = Some(key);
+                el.children[i].key.set_text(key);
             }
             if let Some((cols, cell_w)) = w.grid_columns {
                 let tracks = vec![(cell_w, 0.0); cols];
@@ -349,8 +349,8 @@ impl Measurement<'_> {
             let mut had_unkeyed = false;
             let keys: Vec<_> = match source {
                 Some(rows) => (0..rows.count).map(|i| (rows.key)(state, i).into_owned()).collect(),
-                None => el.children.iter().enumerate().map(|(i, c)| match &c.key {
-                    Some(k) => k.clone(),
+                None => el.children.iter().enumerate().map(|(i, c)| match c.key.as_deref() {
+                    Some(k) => k.to_owned(),
                     None => {
                         had_unkeyed = true;
                         format!("__unkeyed_{i}")
@@ -636,7 +636,7 @@ impl Measurement<'_> {
             v.selection.pins.set_source(selectable::virtual_selection::Source::Rebuild(rows));
         } else {
             if self.pass.reveals() && el.cold.focus.reveal_selected {
-                let selected = el.children.iter().find(|c| c.cold.focus.selected).and_then(|c| c.key.clone());
+                let selected = el.children.iter().find(|c| c.cold.focus.selected).and_then(|c| c.key.to_string_opt());
                 if selected != v.selected_row {
                     v.reveal_selected = selected.clone();
                     v.selected_row = selected;

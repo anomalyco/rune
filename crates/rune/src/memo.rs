@@ -400,7 +400,7 @@ pub(crate) fn hash_of(v: &impl Hash) -> u64 {
 #[cfg_attr(debug_assertions, track_caller)]
 fn keyed(el: El, key: String) -> El {
     #[cfg(debug_assertions)]
-    if let Some(existing) = &el.key {
+    if let Some(existing) = el.key.as_deref() {
         crate::tooling::perf_warn::memo_key_replaced(&key, existing, std::panic::Location::caller());
     }
     el.key(key)

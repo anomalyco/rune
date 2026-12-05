@@ -273,13 +273,13 @@ impl El {
 
     #[doc(hidden)]
     pub fn wrap_scroll_area(mut self, fallback_site: (&'static str, u32, u32)) -> (String, String, Self, Self) {
-        let key = self.key.clone().unwrap_or_else(|| {
+        let key = self.key.to_string_opt().unwrap_or_else(|| {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             fallback_site.hash(&mut h);
             let v = h.finish();
             let k = format!("scroll-{:08x}", (v ^ (v >> 32)) as u32);
-            self.key = Some(k.clone());
+            self.key.set_text(k.clone());
             k
         });
         let area = format!("{key}-scroll-area");

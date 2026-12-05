@@ -262,6 +262,96 @@ impl Empty for ElCold {
     };
 }
 
+/// An element's optional sibling key (`El::key`), carrying its caller source location in debug
+/// builds within the same three-word inline footprint (`24` bytes on 64-bit, `12` bytes on 32-bit)
+/// so `size_of::<El>() == 192` in both debug and release without allocating `ElCold`.
+#[derive(Clone)]
+pub(crate) struct ElKey {
+    #[cfg(not(debug_assertions))]
+    text: Option<String>,
+    #[cfg(debug_assertions)]
+    text: Option<Box<str>>,
+    #[cfg(debug_assertions)]
+    source: Option<&'static std::panic::Location<'static>>,
+}
+
+const _: () = assert!(std::mem::size_of::<ElKey>() == std::mem::size_of::<Option<String>>());
+
+impl ElKey {
+    pub(crate) const NONE: Self = Self {
+        text: None,
+        #[cfg(debug_assertions)]
+        source: None,
+    };
+
+    #[inline(always)]
+    pub(crate) fn as_deref(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn to_string_opt(&self) -> Option<String> {
+        #[cfg(not(debug_assertions))]
+        { self.text.clone() }
+        #[cfg(debug_assertions)]
+        { self.text.as_deref().map(str::to_owned) }
+    }
+
+    #[inline]
+    pub(crate) fn into_string(self) -> Option<String> {
+        #[cfg(not(debug_assertions))]
+        { self.text }
+        #[cfg(debug_assertions)]
+        { self.text.map(String::from) }
+    }
+
+    /// Takes the key text while preserving any debug caller location on `self` (for `Built::new`).
+    #[inline]
+    pub(crate) fn take_string(&mut self) -> Option<String> {
+        #[cfg(not(debug_assertions))]
+        { self.text.take() }
+        #[cfg(debug_assertions)]
+        { self.text.take().map(String::from) }
+    }
+
+    /// Sets the key text and, in debug builds, records the caller location.
+    #[cfg_attr(debug_assertions, track_caller)]
+    #[inline]
+    pub(crate) fn set(&mut self, key: String) {
+        #[cfg(not(debug_assertions))]
+        { self.text = Some(key); }
+        #[cfg(debug_assertions)]
+        {
+            self.text = Some(key.into_boxed_str());
+            self.source = Some(std::panic::Location::caller());
+        }
+    }
+
+    /// Sets the key text without altering any recorded debug caller location.
+    #[inline]
+    pub(crate) fn set_text(&mut self, key: String) {
+        #[cfg(not(debug_assertions))]
+        { self.text = Some(key); }
+        #[cfg(debug_assertions)]
+        { self.text = Some(key.into_boxed_str()); }
+    }
+
+    /// Replaces the optional key text without altering any recorded debug caller location.
+    #[inline]
+    pub(crate) fn replace_text(&mut self, key: Option<String>) {
+        #[cfg(not(debug_assertions))]
+        { self.text = key; }
+        #[cfg(debug_assertions)]
+        { self.text = key.map(String::into_boxed_str); }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    pub(crate) fn source(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.source
+    }
+}
+
 /// Per-list flattened-slice reuse state for a `virtual_rows` list inside a kept `region`.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum VirtualFlat {
