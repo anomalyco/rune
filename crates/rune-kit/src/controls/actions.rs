@@ -192,6 +192,8 @@ pub struct Button {
     variant: ButtonVariant,
     size: Size,
     icon: Option<&'static Icon>,
+    leading: Option<El>,
+    trailing: Option<El>,
     state: State,
     expanded: Option<bool>,
     pressed: Option<bool>,
@@ -222,6 +224,8 @@ impl Button {
             variant: ButtonVariant::Neutral,
             size: Size::Control(ControlSize::Regular),
             icon: None,
+            leading: None,
+            trailing: None,
             state: State::Rest,
             expanded: None,
             pressed: None,
@@ -248,6 +252,20 @@ impl Button {
     }
     pub fn icon(mut self, i: &'static Icon) -> Self {
         self.icon = Some(i);
+        self
+    }
+    /// Custom leading element placed before the label (e.g. a rasterized icon, brand logo, or
+    /// colour swatch). Hidden from assistive technology because [`Button::new`] supplies the
+    /// accessible label.
+    pub fn leading(mut self, e: El) -> Self {
+        self.leading = Some(e);
+        self
+    }
+    /// Custom trailing element placed after the label (e.g. a disclosure chevron, badge, or
+    /// counter). Hidden from assistive technology because [`Button::new`] supplies the accessible
+    /// label.
+    pub fn trailing(mut self, e: El) -> Self {
+        self.trailing = Some(e);
         self
     }
     /// Draw the label as a [`RollingText`](crate::RollingText) keyed `key`: when the text
@@ -378,9 +396,15 @@ impl Button {
         }
         e = paint(k, e, s, self.state, interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
+        let rolling = matches!(self.look, Label::Rolling(_));
+        if let Some(mut lead) = self.leading {
+            lead = lead.a11y_hidden();
+            if rolling { lead = lead.width_leads(); }
+            e = e.child(lead);
+        }
         if let Some(i) = self.icon {
             let mut ic = icon(i, icon_size).key("icon").color(icon_c).a11y_hidden();
-            if matches!(self.look, Label::Rolling(_)) { ic = ic.width_leads(); }
+            if rolling { ic = ic.width_leads(); }
             e = e.child(ic);
         }
         e = match self.look {
@@ -399,6 +423,11 @@ impl Button {
                 .child(RollingText::new(key, self.label).font(font).color(ink).build(k).a11y_hidden()),
             Label::Custom(f) => e.child(f(font, ink).a11y_hidden()),
         };
+        if let Some(mut trail) = self.trailing {
+            trail = trail.a11y_hidden();
+            if rolling { trail = trail.width_leads(); }
+            e = e.child(trail);
+        }
         e = k.disabled_dim_alpha(e, self.state == State::Disabled, disabled_alpha);
         self.acts.apply(e.disabled(!enabled), enabled)
     }
@@ -411,19 +440,32 @@ pub enum IconButtonVariant {
     /// Danger-tinted surface (`c.danger.bg`) with a 1 point inset ring (`c.danger.border`) and
     /// `c.danger.fg` glyph; hover, press and disabled opacity match [`Self::Ghost`].
     Danger,
+    /// Ghost at rest (transparent surface, `c.icon_muted` glyph, no border), switching to
+    /// `c.danger.bg` fill and (for [`IconButton::new`] icon glyphs) `c.danger.fg` on hover and
+    /// press (`over(c.pressed, c.danger.bg)` while pressed). Custom [`IconButton::from_el`]
+    /// elements keep their own colours while getting the danger hover and press surface fills.
+    /// Active (`expanded(true)` / `pressed(true)`) and disabled states match [`Self::Ghost`].
+    GhostDanger,
     Contrast,
     Submit,
     Ghost,
     GhostMuted,
 }
 
-/// A square icon-only button: `IconButton::new(&icons::PLUS).build(&kit)`.
+/// What an [`IconButton`] draws at its centre: a static vector [`Icon`] or a caller-supplied [`El`].
+enum IconGlyph {
+    Icon(&'static Icon),
+    El(El),
+}
+
+/// A square icon-only button: `IconButton::new(&icons::PLUS).build(&kit)` or
+/// `IconButton::from_el(swatch).label("Pick colour").build(&kit)`.
 ///
 /// Per-[`ControlSize`] dimensions, corner radii and glyph sizes default to
 /// [`IconButtonMetrics::kit`](crate::IconButtonMetrics::kit) and can be themed via
 /// [`Kit::metrics`](crate::Kit::metrics).
 pub struct IconButton {
-    icon: &'static Icon,
+    glyph: IconGlyph,
     variant: IconButtonVariant,
     size: Size,
     state: State,
@@ -436,9 +478,9 @@ pub struct IconButton {
 }
 
 impl IconButton {
-    pub fn new(i: &'static Icon) -> IconButton {
+    fn with_glyph(glyph: IconGlyph) -> IconButton {
         IconButton {
-            icon: i,
+            glyph,
             variant: IconButtonVariant::Neutral,
             size: Size::Control(ControlSize::Regular),
             state: State::Rest,
@@ -449,6 +491,18 @@ impl IconButton {
             shortcut: None,
             acts: Acts::default(),
         }
+    }
+    pub fn new(i: &'static Icon) -> IconButton {
+        Self::with_glyph(IconGlyph::Icon(i))
+    }
+    /// Square button carrying a custom glyph element (e.g. a rasterized icon via
+    /// [`El::pixels`], a brand logo, or a colour swatch) with standard `IconButton` sizing,
+    /// elevation, hover/press surface washes, focus ring, and disabled opacity. The element keeps
+    /// its own colours (variant glyph tinting, including [`IconButtonVariant::GhostDanger`]'s
+    /// hover and press glyph tint, applies only to [`Self::new`] icon glyphs) and is hidden from
+    /// assistive technology; name the button with [`Self::label`] or [`Self::help`].
+    pub fn from_el(e: El) -> IconButton {
+        Self::with_glyph(IconGlyph::El(e))
     }
     pub fn variant(mut self, v: IconButtonVariant) -> Self {
         self.variant = v;
@@ -524,6 +578,12 @@ impl IconButton {
                 icon: k.c.danger.fg,
                 ..skin(k, ButtonVariant::Ghost)
             },
+            IconButtonVariant::GhostDanger => ButtonSkin {
+                hover: k.c.danger.bg,
+                pressed: crate::over(k.c.pressed, k.c.danger.bg),
+                icon: k.c.icon_muted,
+                ..skin(k, ButtonVariant::Ghost)
+            },
             IconButtonVariant::Contrast | IconButtonVariant::Submit => {
                 let mut s = skin(k, ButtonVariant::Submit);
                 s.icon = k.c.submit_icon;
@@ -539,9 +599,21 @@ impl IconButton {
         if self.state == State::Pressed && self.variant == IconButtonVariant::GhostMuted {
             s.icon = k.c.icon_base;
         }
-        if (self.expanded == Some(true) || self.pressed == Some(true)) && matches!(self.variant, IconButtonVariant::Ghost | IconButtonVariant::GhostMuted) {
+        if matches!(self.state, State::Hover | State::Pressed) && self.variant == IconButtonVariant::GhostDanger {
+            s.icon = k.c.danger.fg;
+        }
+        let active = self.expanded == Some(true) || self.pressed == Some(true);
+        if active && matches!(self.variant, IconButtonVariant::Ghost | IconButtonVariant::GhostMuted | IconButtonVariant::GhostDanger) {
             s.fill = s.pressed;
-            s.icon = if self.variant == IconButtonVariant::GhostMuted { k.c.icon_base } else { s.icon };
+            match self.variant {
+                IconButtonVariant::GhostMuted => s.icon = k.c.icon_base,
+                IconButtonVariant::GhostDanger => {
+                    s.hover = k.c.hover;
+                    s.pressed = k.c.pressed;
+                    s.icon = k.c.danger.fg;
+                }
+                _ => {}
+            }
         }
         let ink = s.icon;
         let disabled_alpha = s.disabled_opacity;
@@ -560,7 +632,24 @@ impl IconButton {
         if let Some(t) = tip {
             e = e.help(t);
         }
-        e = paint(k, e, s, self.state, true).child(icon(self.icon, glyph).key("icon").color(ink).a11y_hidden());
+        let danger_icon_live = self.variant == IconButtonVariant::GhostDanger
+            && self.state == State::Rest
+            && matches!(self.glyph, IconGlyph::Icon(_));
+        e = paint(k, e, s, self.state, true);
+        if danger_icon_live {
+            e = e.press_color(k.c.danger.fg);
+        }
+        let child = match self.glyph {
+            IconGlyph::Icon(i) => {
+                let mut ic = icon(i, glyph).key("icon").color(ink).a11y_hidden();
+                if danger_icon_live {
+                    ic = ic.group_color(k.c.danger.fg);
+                }
+                ic
+            }
+            IconGlyph::El(el) => el.a11y_hidden(),
+        };
+        e = e.child(child);
         e = k.disabled_dim_alpha(e, self.state == State::Disabled, disabled_alpha);
         self.acts.apply(e.disabled(!enabled), enabled)
     }
