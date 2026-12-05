@@ -166,6 +166,90 @@ impl From<char> for HelpKey {
     fn from(c: char) -> Self { Self::text(c.to_string()) }
 }
 
+/// A tooltip attached to a UTF-8 byte range of a [`text`](crate::text()), [`rich`](crate::rich),
+/// or [`positioned_text`](crate::positioned_text) element.
+///
+/// Attach with [`El::text_help`] or [`El::text_helps`]. Range tooltips hit-test through Rune's
+/// tooltip layer only, so they never intercept pointer presses, link clicks, drag-selection,
+/// keyboard focus, or accessibility tree text. Byte offsets refer to authored UTF-8 bytes and
+/// remap automatically across [`El::text_case`], [`El::isolate`], [`El::dir_by_paragraph`], and
+/// truncation/clamping elision, and are wiped and cleared when text is concealed or replaced.
+///
+/// ```
+/// use rune::{Side, TextHelp};
+///
+/// let tip = TextHelp::new(0..5, "Unused variable").side(Side::Top).delay(0.15);
+/// assert_eq!(tip.range(), 0..5);
+/// assert_eq!(tip.text(), "Unused variable");
+/// assert_eq!(tip.preferred_side(), Some(Side::Top));
+/// assert_eq!(tip.hover_delay(), Some(0.15));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextHelp {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) text: String,
+    pub(crate) side: Option<crate::Side>,
+    pub(crate) delay: Option<f64>,
+}
+
+impl TextHelp {
+    /// Creates a tooltip covering authored UTF-8 bytes `range` with `text`.
+    /// Empty ranges (`range.start >= range.end`) and empty `text` are ignored when attached.
+    pub fn new(range: std::ops::Range<usize>, text: impl Into<String>) -> Self {
+        Self {
+            start: range.start.min(u32::MAX as usize) as u32,
+            end: range.end.min(u32::MAX as usize) as u32,
+            text: text.into(),
+            side: None,
+            delay: None,
+        }
+    }
+
+    /// Shows this range's tooltip on `side` of its visual box, overriding
+    /// [`HelpLook::side`](crate::HelpLook::side).
+    pub fn side(mut self, side: crate::Side) -> Self {
+        self.side = Some(side);
+        self
+    }
+
+    /// Seconds the pointer rests on this range before its tooltip opens, overriding
+    /// [`HelpLook::delay`](crate::HelpLook::delay) and
+    /// [`Runtime::help_delay`](crate::Runtime::help_delay). Negative or non-finite values clamp
+    /// to `0.0`.
+    pub fn delay(mut self, secs: f64) -> Self {
+        self.delay = Some(if secs.is_finite() && secs > 0.0 { secs } else { 0.0 });
+        self
+    }
+
+    /// The UTF-8 byte range of this tooltip.
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    /// Returns this tooltip with its UTF-8 byte range replaced by `range`.
+    pub fn with_range(mut self, range: std::ops::Range<usize>) -> Self {
+        self.start = range.start.min(u32::MAX as usize) as u32;
+        self.end = range.end.min(u32::MAX as usize) as u32;
+        self
+    }
+
+    /// The tooltip text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The preferred tooltip placement side, if explicitly set via [`Self::side`].
+    pub fn preferred_side(&self) -> Option<crate::Side> {
+        self.side
+    }
+
+    /// The hover delay in seconds, if explicitly set via [`Self::delay`].
+    pub fn hover_delay(&self) -> Option<f64> {
+        self.delay
+    }
+}
+
 /// A help text as words: each row's keycaps after it, a space apart, and its rows a line apart.
 pub(crate) fn help_words(help: &str) -> Cow<'_, str> {
     if !help.contains([HELP_KEY, HELP_ROW]) {
@@ -315,6 +399,47 @@ impl El {
         let key = key.into();
         if !key.is_empty() || !self.cold.is_empty() {
             self.cold_mut().help_anchor = (!key.is_empty()).then_some(key);
+        }
+        self
+    }
+    /// Attaches a tooltip to authored UTF-8 byte `range` of a [`text`](crate::text()),
+    /// [`rich`](crate::rich), or [`positioned_text`](crate::positioned_text) element.
+    ///
+    /// When the pointer rests over `range`, its tooltip anchors to that range's visible visual
+    /// box rather than the whole element's box, without blocking clicks, link activation, or
+    /// drag-selection, and without altering accessibility text or keyboard focus. Overlapping a
+    /// [`Link`](crate::Link) supplies tooltip text while leaving the link clickable; hovering
+    /// outside any range falls back to [`El::help`]. Adding multiple overlapping ranges uses
+    /// painter's order (later ranges win).
+    ///
+    /// Empty ranges, empty strings, non-UTF-8 character boundaries, and calls on non-text or
+    /// [`text_input`](crate::text_input) elements are ignored without reshaping or allocating
+    /// cold text state. Use [`El::text_helps`] with [`TextHelp`] to attach a batch or set
+    /// per-range placement or delay.
+    #[inline]
+    pub fn text_help(self, range: std::ops::Range<usize>, text: impl Into<String>) -> Self {
+        self.text_helps([TextHelp::new(range, text)])
+    }
+    /// Attaches multiple range-scoped [`TextHelp`] tooltips to a [`text`](crate::text()),
+    /// [`rich`](crate::rich), or [`positioned_text`](crate::positioned_text) element (see
+    /// [`El::text_help`]).
+    pub fn text_helps(mut self, helps: impl IntoIterator<Item = TextHelp>) -> Self {
+        let Some(t) = self.static_text_mut() else { return self };
+        for h in helps {
+            let (start, end, ok) = {
+                let content = t.content_str();
+                let len = content.len();
+                let start = (h.start as usize).min(len);
+                let end = (h.end as usize).min(len);
+                let ok = !h.text.is_empty()
+                    && start < end
+                    && content.is_char_boundary(start)
+                    && content.is_char_boundary(end);
+                (start as u32, end as u32, ok)
+            };
+            if ok {
+                t.cold.helps.push(TextHelp { start, end, ..h });
+            }
         }
         self
     }
