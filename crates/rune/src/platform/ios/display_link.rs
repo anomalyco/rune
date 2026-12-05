@@ -94,7 +94,7 @@ impl WakeSlot {
     }
 }
 
-/// Advances the simulator fallback pacing machine under its mutex, drops the lock, and executes
+/// Advances the display-link fallback pacing machine under its mutex, drops the lock, and executes
 /// the resulting effects on UIKit's main thread.
 ///
 /// # Safety
@@ -179,9 +179,7 @@ define_class!(
     impl DisplayLinkTarget {
         #[unsafe(method(onDisplayLink:))]
         fn on_display_link(&self, link: *mut AnyObject) {
-            if cfg!(target_abi = "sim") {
-                record_pacing_event(&self.ivars().pacer, PacingEvent::NativeTick);
-            }
+            record_pacing_event(&self.ivars().pacer, PacingEvent::NativeTick);
             if let Some(view) = self.ivars().slot.upgrade() {
                 let target_timestamp = if link.is_null() {
                     None
@@ -213,10 +211,11 @@ impl DisplayLinkTarget {
 
 /// Owns a lazy `CADisplayLink` attached to `NSRunLoop.mainRunLoop` in common modes.
 ///
-/// On iOS Simulator builds (`target_abi = "sim"`), also runs a [`Pacer`] watchdog that falls back
-/// to 60 Hz main-queue ticks if `CADisplayLink` delivers no callbacks within 250 ms, yielding back
-/// to `CADisplayLink` immediately if a native tick ever arrives. Device builds stay on
-/// `CADisplayLink` only.
+/// On every iOS build (devices and simulators), runs a [`Pacer`] watchdog that falls back to
+/// 60 Hz main-queue ticks if `CADisplayLink` delivers no callbacks within 250 ms, yielding back to
+/// `CADisplayLink` immediately once a native tick arrives. When paused, backgrounded, or
+/// invalidated, pending watchdog and fallback timers become no-ops and schedule no further
+/// wakeups.
 #[derive(Default)]
 pub(super) struct DisplayLink {
     link: Option<Retained<AnyObject>>,
@@ -277,17 +276,15 @@ impl DisplayLink {
                 let _: () = msg_send![&**link, setPaused: paused];
             }
         }
-        if cfg!(target_abi = "sim") {
-            let event = if paused {
-                PacingEvent::Pause
-            } else {
-                PacingEvent::Resume {
-                    now: crate::time::now(),
-                }
-            };
-            // SAFETY: `set_paused` is called exclusively on UIKit's main thread.
-            unsafe { apply_pacing_event(&self.pacer, slot, event) };
-        }
+        let event = if paused {
+            PacingEvent::Pause
+        } else {
+            PacingEvent::Resume {
+                now: crate::time::now(),
+            }
+        };
+        // SAFETY: `set_paused` is called exclusively on UIKit's main thread.
+        unsafe { apply_pacing_event(&self.pacer, slot, event) };
     }
 
     pub(super) unsafe fn invalidate(&mut self) {
@@ -298,16 +295,12 @@ impl DisplayLink {
             }
         }
         self._target = None;
-        if cfg!(target_abi = "sim") {
-            record_pacing_event(&self.pacer, PacingEvent::Invalidate);
-        }
+        record_pacing_event(&self.pacer, PacingEvent::Invalidate);
     }
 }
 
 impl Drop for DisplayLink {
     fn drop(&mut self) {
-        if cfg!(target_abi = "sim") {
-            record_pacing_event(&self.pacer, PacingEvent::Invalidate);
-        }
+        record_pacing_event(&self.pacer, PacingEvent::Invalidate);
     }
 }
