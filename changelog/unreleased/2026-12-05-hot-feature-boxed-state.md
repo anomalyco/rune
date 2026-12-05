@@ -1,0 +1,1 @@
+- **Hot reload: fix `rune/hot` compile break after boxed-state launch (`hot::headless`).** Update `hot::headless` to accept `state: Box<S>`, matching `App::into_parts` and `tooling::runtime_for_configured` without moving app state onto the stack in debug builds, and add `cargo check -p rune --features hot --lib --tests` to the PR `check` workflow. (#3725)
