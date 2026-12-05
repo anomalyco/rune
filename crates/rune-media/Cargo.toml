@@ -6,7 +6,23 @@ license.workspace = true
 description = "Video and audio playback, zero-copy native surfaces (IOSurface, D3D shared textures, Linux dmabufs), and audio recording for Rune."
 
 [features]
-default = ["metal-backend", "ogg-audio", "web-video", "rune-gpu/default"]
+default = ["audio-decode", "metal-backend", "ogg-audio", "web-video", "rune-gpu/default"]
+# Pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
+# WebM/Matroska, FLAC, AIFF, and WAV). Uncompressed WAV and raw PCM stay available when off.
+audio-decode = [
+    "dep:symphonia",
+    "dep:opuscule",
+    "symphonia?/aac",
+    "symphonia?/aiff",
+    "symphonia?/flac",
+    "symphonia?/isomp4",
+    "symphonia?/mkv",
+    "symphonia?/mp3",
+    "symphonia?/ogg",
+    "symphonia?/pcm",
+    "symphonia?/vorbis",
+    "symphonia?/wav",
+]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
 # macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
@@ -27,6 +43,9 @@ rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-staging = { workspace = true }
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+# Pure-Rust audio demuxers and decoders (`audio-decode` / `ogg-audio`).
+symphonia = { version = "0.5.5", optional = true, default-features = false, features = ["ogg", "vorbis", "mkv"] }
+opuscule = { version = "0.2.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = { workspace = true }
@@ -56,10 +75,6 @@ objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "
 # Unused by name: `objc2-core-foundation` gives IOSurfaceRef the CF `Type` impl objc2-core-video needs.
 objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 objc2-metal = { workspace = true, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture"] }
-# Ogg and WebM audio (`ogg-audio`): pure-Rust demuxers and decoders.
-symphonia = { version = "0.5.5", optional = true, default-features = false, features = ["ogg", "vorbis", "mkv"] }
-opuscule = { version = "0.2.2", optional = true }
-
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { workspace = true, features = ["dx12"] }
 # The video pass's precompiled DX12 bytecode (`native_surface::dxbc`): the WGSL's hash, and the driver's answer.
