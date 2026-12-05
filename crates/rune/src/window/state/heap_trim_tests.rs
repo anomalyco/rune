@@ -3,8 +3,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::heap_trim::{
-    PROBE_SIZE, TRIM_MIN_GAP, TrimEffect, TrimEvent, TrimState, env_allows_trim,
-    maybe_trim_heap, probe_glibc_used, set_trim_c_heap, set_trim_enabled, step, test_support,
+    HeapSample, PROBE_SIZE, ProbeCache, ProbeOutcome, ProbeSizes, TRIM_MIN_GAP, TrimEffect,
+    TrimEvent, TrimState, env_allows_trim, maybe_trim_heap, probe_glibc_samples,
+    probe_glibc_tiers, probe_glibc_used, set_trim_c_heap, set_trim_enabled, step, test_support,
     trim_c_heap_enabled, trim_enabled, uses_glibc_allocator,
 };
 use super::rest::{self, REST_AFTER, Rest, RestEffect, RestEvent};
@@ -182,6 +183,283 @@ fn allocator_probe_detects_glibc_rejects_foreign_allocators_and_handles_concurre
             wrap_used.set(wrap_used.get().wrapping_sub(l.size() + 16) & (u32::MAX as usize));
         },
     ));
+}
+
+#[test]
+fn allocator_probe_handles_cross_channel_cancellation_partial_noise_and_foreign_spikes() {
+    const MMAP_TEST_SIZE: usize = 64 * 1024;
+    const LOW_MEM_TEST_SIZE: usize = 48 * 1024;
+    const BIG_DROP: usize = 8 * 1024 * 1024;
+
+    let mut backing = vec![0u8; MMAP_TEST_SIZE + 64];
+    let ptr = backing.as_mut_ptr();
+    let no_sleep = |_: usize, _: bool| {};
+
+    // 1. Cross-channel cancellation: another thread drops 8 MiB from `arena_used` (`uordblks`)
+    //    on every attempt while our probe enters `mmap_used` (`hblkhd`). Summing both counters
+    //    would hide the probe, but checking channels separately confirms glibc immediately.
+    let sample = Cell::new(HeapSample { arena_used: 256 * 1024 * 1024, mmap_used: 1024 * 1024 });
+    let outcome = probe_glibc_samples(
+        MMAP_TEST_SIZE,
+        MMAP_TEST_SIZE / 2,
+        usize::MAX,
+        &|| sample.get(),
+        &|l| {
+            let s = sample.get();
+            sample.set(HeapSample {
+                arena_used: s.arena_used - BIG_DROP,
+                mmap_used: s.mmap_used + l.size() + 4096,
+            });
+            ptr
+        },
+        &|_, l| {
+            let s = sample.get();
+            sample.set(HeapSample {
+                arena_used: s.arena_used + BIG_DROP,
+                mmap_used: s.mmap_used - (l.size() + 4096),
+            });
+        },
+        &no_sleep,
+    );
+    assert_eq!(outcome, ProbeOutcome::Confirmed);
+
+    // 2. Reverse cross-channel cancellation: concurrent `mmap_used` frees do not mask an
+    //    `arena_used` 32 KiB probe.
+    let rev = Cell::new(HeapSample { arena_used: 1024 * 1024, mmap_used: 256 * 1024 * 1024 });
+    let rev_outcome = probe_glibc_samples(
+        PROBE_SIZE,
+        PROBE_SIZE,
+        usize::MAX,
+        &|| rev.get(),
+        &|l| {
+            let s = rev.get();
+            rev.set(HeapSample {
+                arena_used: s.arena_used + l.size() + 16,
+                mmap_used: s.mmap_used - BIG_DROP,
+            });
+            ptr
+        },
+        &|_, l| {
+            let s = rev.get();
+            rev.set(HeapSample {
+                arena_used: s.arena_used - (l.size() + 16),
+                mmap_used: s.mmap_used + BIG_DROP,
+            });
+        },
+        &no_sleep,
+    );
+    assert_eq!(rev_outcome, ProbeOutcome::Confirmed);
+
+    // 3. Partial same-channel concurrent free (size / 4 freed during alloc, size / 4 allocated
+    //    during dealloc) on every attempt: exact `min_delta == size` is masked (Inconclusive),
+    //    while `min_delta == size / 2` still confirms glibc deterministically.
+    let run_partial = |min_delta| {
+        let state = Cell::new(HeapSample { arena_used: 0, mmap_used: 64 * 1024 * 1024 });
+        probe_glibc_samples(
+            MMAP_TEST_SIZE,
+            min_delta,
+            usize::MAX,
+            &|| state.get(),
+            &|l| {
+                let s = state.get();
+                state.set(HeapSample {
+                    arena_used: s.arena_used,
+                    mmap_used: s.mmap_used + l.size() - l.size() / 4,
+                });
+                ptr
+            },
+            &|_, l| {
+                let s = state.get();
+                state.set(HeapSample {
+                    arena_used: s.arena_used,
+                    mmap_used: s.mmap_used - (l.size() - l.size() / 4),
+                });
+            },
+            &no_sleep,
+        )
+    };
+    assert_eq!(run_partial(MMAP_TEST_SIZE), ProbeOutcome::Inconclusive);
+    assert_eq!(run_partial(MMAP_TEST_SIZE / 2), ProbeOutcome::Confirmed);
+
+    // 4. Foreign allocator with a single coincidental C-library spike must NOT confirm glibc.
+    let spike_attempt = Cell::new(0usize);
+    let spike_state = Cell::new(HeapSample { arena_used: 4096, mmap_used: 0 });
+    let spike_outcome = probe_glibc_samples(
+        PROBE_SIZE,
+        PROBE_SIZE,
+        usize::MAX,
+        &|| spike_state.get(),
+        &|l| {
+            let n = spike_attempt.get();
+            spike_attempt.set(n + 1);
+            if n == 0 {
+                spike_state.set(HeapSample { arena_used: 4096 + l.size() + 16, mmap_used: 0 });
+            }
+            ptr
+        },
+        &|_, _| {
+            spike_state.set(HeapSample { arena_used: 4096, mmap_used: 0 });
+        },
+        &no_sleep,
+    );
+    assert_eq!(spike_outcome, ProbeOutcome::Inconclusive);
+
+    // 5. Foreign allocator with continuous unmatched C-library noise reports Inconclusive
+    //    (never false-positive Confirmed, and does not permanently poison the cache).
+    let tick = Cell::new(0usize);
+    let noisy_foreign = probe_glibc_samples(
+        MMAP_TEST_SIZE,
+        MMAP_TEST_SIZE / 2,
+        usize::MAX,
+        &|| {
+            let t = tick.get();
+            tick.set(t + 1);
+            HeapSample { arena_used: 10_000 + t * 128, mmap_used: 0 }
+        },
+        &|_| ptr,
+        &|_, _| {},
+        &no_sleep,
+    );
+    assert_eq!(noisy_foreign, ProbeOutcome::Inconclusive);
+
+    // 6. Quiet foreign allocator exits early after two zero-movement attempts as NotGlibc.
+    let quiet_calls = Cell::new(0usize);
+    let quiet_foreign = probe_glibc_samples(
+        PROBE_SIZE,
+        PROBE_SIZE,
+        usize::MAX,
+        &|| HeapSample { arena_used: 4096, mmap_used: 8192 },
+        &|_| {
+            quiet_calls.set(quiet_calls.get() + 1);
+            ptr
+        },
+        &|_, _| {},
+        &no_sleep,
+    );
+    assert_eq!(quiet_foreign, ProbeOutcome::NotGlibc);
+    assert_eq!(quiet_calls.get(), 2);
+
+    // 7. Tier escalation: noisy primary falls through to large mmap tier (and to low-mem tier
+    //    only when the large mmap allocation returns null).
+    let sizes = ProbeSizes {
+        primary: PROBE_SIZE,
+        mmap: MMAP_TEST_SIZE,
+        low_mem: Some(LOW_MEM_TEST_SIZE),
+    };
+    let tier_state = Cell::new(HeapSample { arena_used: 64 * 1024 * 1024, mmap_used: 64 * 1024 * 1024 });
+    let escalated = probe_glibc_tiers(
+        sizes,
+        usize::MAX,
+        &|| tier_state.get(),
+        &|l| {
+            let s = tier_state.get();
+            if l.size() == PROBE_SIZE {
+                // Concurrent free hides the 32 KiB arena probe on every attempt.
+                tier_state.set(HeapSample { arena_used: s.arena_used - 4096, mmap_used: s.mmap_used });
+                ptr
+            } else if l.size() == MMAP_TEST_SIZE {
+                // Simulate tight RLIMIT_AS refusing the large mmap tier.
+                std::ptr::null_mut()
+            } else {
+                // Low-mem fallback lands in `mmap_used` with partial concurrent noise.
+                tier_state.set(HeapSample {
+                    arena_used: s.arena_used - BIG_DROP,
+                    mmap_used: s.mmap_used + l.size() - l.size() / 4,
+                });
+                ptr
+            }
+        },
+        &|_, l| {
+            let s = tier_state.get();
+            if l.size() == LOW_MEM_TEST_SIZE {
+                tier_state.set(HeapSample {
+                    arena_used: s.arena_used + BIG_DROP,
+                    mmap_used: s.mmap_used - (l.size() - l.size() / 4),
+                });
+            }
+        },
+        &no_sleep,
+    );
+    assert_eq!(escalated, ProbeOutcome::Confirmed);
+
+    // Quiet primary + quiet mmap returns NotGlibc; quiet primary + all fallbacks OOM also returns NotGlibc.
+    let quiet_tiers = probe_glibc_tiers(
+        sizes,
+        usize::MAX,
+        &|| HeapSample { arena_used: 128, mmap_used: 256 },
+        &|l| if l.size() == PROBE_SIZE { ptr } else { std::ptr::null_mut() },
+        &|_, _| {},
+        &no_sleep,
+    );
+    assert_eq!(quiet_tiers, ProbeOutcome::NotGlibc);
+}
+
+#[test]
+fn probe_cache_retries_after_inconclusive_noise_and_caches_definitive_outcomes() {
+    let mut cache: ProbeCache<u32> = ProbeCache::Unknown;
+    let calls = Cell::new(0usize);
+
+    // Noisy inconclusive and alloc-failed probes must not permanently poison the cache.
+    assert_eq!(
+        cache.resolve(|| {
+            calls.set(calls.get() + 1);
+            Some((ProbeOutcome::Inconclusive, 7))
+        }),
+        None
+    );
+    assert_eq!(cache, ProbeCache::Unknown);
+    assert_eq!(
+        cache.resolve(|| {
+            calls.set(calls.get() + 1);
+            Some((ProbeOutcome::AllocFailed, 7))
+        }),
+        None
+    );
+    assert_eq!(cache, ProbeCache::Unknown);
+
+    // A later quiet probe confirms glibc and caches permanently without re-probing.
+    assert_eq!(
+        cache.resolve(|| {
+            calls.set(calls.get() + 1);
+            Some((ProbeOutcome::Confirmed, 42))
+        }),
+        Some(42)
+    );
+    assert_eq!(cache, ProbeCache::Glibc(42));
+    assert_eq!(calls.get(), 3);
+    assert_eq!(
+        cache.resolve(|| {
+            calls.set(calls.get() + 1);
+            Some((ProbeOutcome::NotGlibc, 0))
+        }),
+        Some(42)
+    );
+    assert_eq!(calls.get(), 3);
+
+    // Definitive NotGlibc (quiet mismatch) caches permanently without re-probing.
+    let mut foreign: ProbeCache<u32> = ProbeCache::Unknown;
+    let foreign_calls = Cell::new(0usize);
+    assert_eq!(
+        foreign.resolve(|| {
+            foreign_calls.set(foreign_calls.get() + 1);
+            Some((ProbeOutcome::NotGlibc, 7))
+        }),
+        None
+    );
+    assert_eq!(foreign, ProbeCache::NotGlibc);
+    assert_eq!(
+        foreign.resolve(|| {
+            foreign_calls.set(foreign_calls.get() + 1);
+            Some((ProbeOutcome::Confirmed, 7))
+        }),
+        None
+    );
+    assert_eq!(foreign_calls.get(), 1);
+
+    // Missing glibc symbol (`None`) also caches NotGlibc permanently.
+    let mut missing: ProbeCache<u32> = ProbeCache::Unknown;
+    assert_eq!(missing.resolve(|| None), None);
+    assert_eq!(missing, ProbeCache::NotGlibc);
 }
 
 #[test]
