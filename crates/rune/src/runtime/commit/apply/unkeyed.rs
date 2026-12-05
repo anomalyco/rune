@@ -85,7 +85,10 @@ fn subtree_takes_input(nodes: &[Node], root: usize) -> bool {
 #[inline]
 fn old_is_unkeyed(old: &Node, nodes: &[Node], node_index: &NodeIndex) -> bool {
     if old.is_moved_stub() {
-        node_index.get(&old.id).is_some_and(|&ni| nodes[ni].key.is_none())
+        node_index
+            .get(&old.id)
+            .and_then(|&ni| nodes.get(ni))
+            .is_some_and(|n| n.key.is_none())
     } else {
         old.key.is_none()
     }
@@ -261,16 +264,21 @@ pub(super) fn check_unkeyed_shifts(
             return;
         }
         let Some(old_parent) = old_nodes.get(op) else { return };
-        if let Some(&new_p) = node_index.get(&old_parent.id) {
-            old_unkeyed[new_p] = old_unkeyed[new_p].saturating_add(1);
+        if let Some(count) = node_index
+            .get(&old_parent.id)
+            .and_then(|&new_p| old_unkeyed.get_mut(new_p))
+        {
+            *count = count.saturating_add(1);
         }
     });
 
     new_skip.for_each_index(nodes.len(), |i| {
         let n = &nodes[i];
         let Some(p) = n.parent else { return };
-        if n.key.is_none() {
-            new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
+        if n.key.is_none()
+            && let Some(count) = new_unkeyed.get_mut(p)
+        {
+            *count = count.saturating_add(1);
         }
     });
 
@@ -287,7 +295,7 @@ pub(super) fn check_unkeyed_shifts(
         let old = &old_nodes[o];
         let Some(op) = old.parent else { return };
         let Some(old_parent) = old_nodes.get(op) else { return };
-        let Some(&new_p) = node_index.get(&old_parent.id) else { return };
+        let Some(&new_p) = node_index.get(&old_parent.id).filter(|&&p| p < nodes.len()) else { return };
         let (oc, nc) = (old_unkeyed[new_p], new_unkeyed[new_p]);
         if oc == nc || oc == 0 || nc == 0 {
             return;
@@ -311,7 +319,8 @@ pub(super) fn check_unkeyed_shifts(
         if n.key.is_some() {
             return;
         }
-        let (oc, nc) = (old_unkeyed[p], new_unkeyed[p]);
+        let Some(&oc) = old_unkeyed.get(p) else { return };
+        let nc = new_unkeyed[p];
         if oc == nc || oc == 0 || nc == 0 {
             return;
         }
