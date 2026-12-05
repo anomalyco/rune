@@ -519,7 +519,8 @@ impl<T: 'static> ConfiguredOverlay<T> {
     /// and `on_press` callback, activated via [`OverlayHandle::set_outside`](crate::OverlayHandle::set_outside).
     ///
     /// `on_press` runs on the event thread when a press begins on the catcher outside its holes
-    /// and releases there cleanly (a single-finger tap reports `PointerButton::Primary`).
+    /// and edge bands and releases there cleanly (a single-finger tap reports
+    /// `PointerButton::Primary`).
     /// Compiles on every platform; where [`OverlayCapabilities::outside`] is not `Supported`,
     /// `set_outside` does nothing.
     pub fn outside(

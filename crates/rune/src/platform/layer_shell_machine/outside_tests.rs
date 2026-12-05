@@ -74,16 +74,21 @@ fn subtract_holes_matches_exact_complement_across_geometries() {
     );
 }
 
+fn holes_only(holes: &[[f32; 4]]) -> AreaRef<'_> {
+    AreaRef { holes, bands: [0.0; 4] }
+}
+
 #[test]
 fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_updates() {
     let mut s = LifecycleState::default();
     let holes = [[100.0, 50.0, 300.0, 200.0]];
+    let area = holes_only(&holes);
 
     // Overlay not ready yet -> nothing created.
     assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
         overlay_ready: false,
         output: Some(3),
-        holes: Some(&holes),
+        area: Some(area),
         protocols_available: true,
     }).is_empty());
     assert_eq!(s, LifecycleState::Inactive);
@@ -92,7 +97,7 @@ fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_upda
     assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
         overlay_ready: true,
         output: None,
-        holes: Some(&holes),
+        area: Some(area),
         protocols_available: true,
     }).is_empty());
 
@@ -100,7 +105,7 @@ fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_upda
     assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
         overlay_ready: true,
         output: Some(3),
-        holes: Some(&holes),
+        area: Some(area),
         protocols_available: false,
     }).is_empty());
 
@@ -109,7 +114,7 @@ fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_upda
         step_lifecycle(&mut s, LifecycleEvent::Sync {
             overlay_ready: true,
             output: Some(3),
-            holes: Some(&holes),
+            area: Some(area),
             protocols_available: true,
         }).into_iter().collect::<Vec<_>>(),
         vec![LifecycleEffect::Create { output: 3 }]
@@ -117,13 +122,13 @@ fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_upda
     assert_eq!(s, LifecycleState::Configuring { output: 3 });
 
     // Zero configure is ignored until compositor sends real dimensions.
-    assert!(step_lifecycle(&mut s, LifecycleEvent::Configure { width: 0, height: 0, holes: &holes }).is_empty());
+    assert!(step_lifecycle(&mut s, LifecycleEvent::Configure { width: 0, height: 0, area }).is_empty());
     assert_eq!(s, LifecycleState::Configuring { output: 3 });
 
     // First non-zero configure maps catcher with subtracted region.
     let expected_rects = subtract_holes((1920, 1080), &holes);
     assert_eq!(
-        step_lifecycle(&mut s, LifecycleEvent::Configure { width: 1920, height: 1080, holes: &holes })
+        step_lifecycle(&mut s, LifecycleEvent::Configure { width: 1920, height: 1080, area })
             .into_iter()
             .collect::<Vec<_>>(),
         vec![LifecycleEffect::Map { width: 1920, height: 1080, input_rects: expected_rects.clone() }]
@@ -134,18 +139,19 @@ fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_upda
     assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
         overlay_ready: true,
         output: Some(3),
-        holes: Some(&holes),
+        area: Some(area),
         protocols_available: true,
     }).is_empty());
 
     // Updated holes -> single UpdateRegion effect.
     let holes2 = [[200.0, 50.0, 300.0, 200.0]];
+    let area2 = holes_only(&holes2);
     let expected_rects2 = subtract_holes((1920, 1080), &holes2);
     assert_eq!(
         step_lifecycle(&mut s, LifecycleEvent::Sync {
             overlay_ready: true,
             output: Some(3),
-            holes: Some(&holes2),
+            area: Some(area2),
             protocols_available: true,
         }).into_iter().collect::<Vec<_>>(),
         vec![LifecycleEffect::UpdateRegion { input_rects: expected_rects2 }]
@@ -156,7 +162,7 @@ fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_upda
         step_lifecycle(&mut s, LifecycleEvent::Sync {
             overlay_ready: true,
             output: Some(7),
-            holes: Some(&holes2),
+            area: Some(area2),
             protocols_available: true,
         }).into_iter().collect::<Vec<_>>(),
         vec![LifecycleEffect::Destroy, LifecycleEffect::Create { output: 7 }]
@@ -168,7 +174,7 @@ fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_upda
         step_lifecycle(&mut s, LifecycleEvent::Sync {
             overlay_ready: true,
             output: Some(7),
-            holes: None,
+            area: None,
             protocols_available: true,
         }).into_iter().collect::<Vec<_>>(),
         vec![LifecycleEffect::Destroy]
@@ -179,11 +185,11 @@ fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_upda
 #[test]
 fn lifecycle_end_and_catcher_closed_destroy_once_and_block_after_end() {
     let mut s = LifecycleState::default();
-    let holes = [];
+    let area = AreaRef::default();
     let _ = step_lifecycle(&mut s, LifecycleEvent::Sync {
         overlay_ready: true,
         output: Some(1),
-        holes: Some(&holes),
+        area: Some(area),
         protocols_available: true,
     });
     // Compositor closes catcher itself -> destroys catcher, returns to Inactive.
@@ -198,7 +204,7 @@ fn lifecycle_end_and_catcher_closed_destroy_once_and_block_after_end() {
     let _ = step_lifecycle(&mut s, LifecycleEvent::Sync {
         overlay_ready: true,
         output: Some(1),
-        holes: Some(&holes),
+        area: Some(area),
         protocols_available: true,
     });
     assert_eq!(
@@ -210,20 +216,20 @@ fn lifecycle_end_and_catcher_closed_destroy_once_and_block_after_end() {
     assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
         overlay_ready: true,
         output: Some(1),
-        holes: Some(&holes),
+        area: Some(area),
         protocols_available: true,
     }).is_empty());
 }
 
 #[test]
 fn exhaustive_lifecycle_sequences_match_creates_and_destroys() {
-    let holes_a: &[[f32; 4]] = &[[10.0, 10.0, 50.0, 50.0]];
-    let holes_b: &[[f32; 4]] = &[[20.0, 20.0, 50.0, 50.0]];
+    let area_a = AreaRef { holes: &[[10.0, 10.0, 50.0, 50.0]], bands: [0.0; 4] };
+    let area_b = AreaRef { holes: &[[20.0, 20.0, 50.0, 50.0]], bands: [0.0, 0.0, 10.0, 0.0] };
     let events = [
-        LifecycleEvent::Sync { overlay_ready: true, output: Some(1), holes: Some(holes_a), protocols_available: true },
-        LifecycleEvent::Sync { overlay_ready: true, output: Some(2), holes: Some(holes_b), protocols_available: true },
-        LifecycleEvent::Sync { overlay_ready: true, output: Some(1), holes: None, protocols_available: true },
-        LifecycleEvent::Configure { width: 800, height: 600, holes: holes_a },
+        LifecycleEvent::Sync { overlay_ready: true, output: Some(1), area: Some(area_a), protocols_available: true },
+        LifecycleEvent::Sync { overlay_ready: true, output: Some(2), area: Some(area_b), protocols_available: true },
+        LifecycleEvent::Sync { overlay_ready: true, output: Some(1), area: None, protocols_available: true },
+        LifecycleEvent::Configure { width: 800, height: 600, area: area_a },
         LifecycleEvent::CatcherClosed,
         LifecycleEvent::End,
     ];
@@ -462,4 +468,271 @@ fn gesture_invalidate_preserves_or_cancels_touch_press_based_on_new_holes() {
     assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 3, x: 50.0, y: 50.0 }, bounds, &initial_holes).is_empty());
     assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 3 }, bounds, &covering_press).is_empty());
     assert!(!g.owns_touch(3));
+}
+
+#[test]
+fn catcher_exclusive_zone_follows_resolved_overlay_zone() {
+    use crate::el::Align;
+    use crate::{ExclusiveZone, OverlayPlacement, ScreenEdge};
+
+    let non_fullscreen = [
+        None,
+        Some(OverlayPlacement::Edge { edge: ScreenEdge::Top, margin: 0.0, align: Align::Start, inset: 0.0 }),
+        Some(OverlayPlacement::Rect { x: 10.0, y: 20.0, width: 320.0, height: 240.0 }),
+        Some(OverlayPlacement::AtPointer { offset: (4.0, 8.0) }),
+    ];
+    let fullscreen = Some(OverlayPlacement::FullScreen);
+
+    for p in non_fullscreen {
+        assert_eq!(catcher_exclusive_zone(ExclusiveZone::Auto.resolve(p)), 0);
+        assert_eq!(catcher_exclusive_zone(ExclusiveZone::None.resolve(p)), 0);
+        assert_eq!(catcher_exclusive_zone(ExclusiveZone::Reserve(0).resolve(p)), 0);
+        assert_eq!(catcher_exclusive_zone(ExclusiveZone::Reserve(36).resolve(p)), 0);
+        assert_eq!(catcher_exclusive_zone(ExclusiveZone::Reserve(u32::MAX).resolve(p)), 0);
+        assert_eq!(catcher_exclusive_zone(ExclusiveZone::Ignore.resolve(p)), -1);
+    }
+
+    assert_eq!(catcher_exclusive_zone(ExclusiveZone::Auto.resolve(fullscreen)), -1);
+    assert_eq!(catcher_exclusive_zone(ExclusiveZone::None.resolve(fullscreen)), 0);
+    assert_eq!(catcher_exclusive_zone(ExclusiveZone::Reserve(44).resolve(fullscreen)), 0);
+    assert_eq!(catcher_exclusive_zone(ExclusiveZone::Ignore.resolve(fullscreen)), -1);
+
+    assert_eq!(catcher_exclusive_zone(i32::MIN), -1);
+    assert_eq!(catcher_exclusive_zone(-1), -1);
+    assert_eq!(catcher_exclusive_zone(0), 0);
+    assert_eq!(catcher_exclusive_zone(1), 0);
+    assert_eq!(catcher_exclusive_zone(i32::MAX), 0);
+}
+
+#[test]
+fn grow_bands_uses_css_order_rounds_outward_and_clamps() {
+    // CSS [top, right, bottom, left] order on 1000x600.
+    assert_eq!(
+        grow_bands([12.0, 0.0, 0.0, 0.0], (1000, 600)),
+        [Some([0, 0, 1000, 12]), None, None, None]
+    );
+    assert_eq!(
+        grow_bands([0.0, 15.0, 0.0, 0.0], (1000, 600)),
+        [None, Some([985, 0, 15, 600]), None, None]
+    );
+    assert_eq!(
+        grow_bands([0.0, 0.0, 10.0, 0.0], (1000, 600)),
+        [None, None, Some([0, 590, 1000, 10]), None]
+    );
+    assert_eq!(
+        grow_bands([0.0, 0.0, 0.0, 8.0], (1000, 600)),
+        [None, None, None, Some([0, 0, 8, 600])]
+    );
+
+    // Fractional positive bands grow inward to whole points via ceil (including subnormals).
+    assert_eq!(
+        grow_bands([1.1, 2.3, 10.2, 0.01], (1000, 600)),
+        [
+            Some([0, 0, 1000, 2]),
+            Some([997, 0, 3, 600]),
+            Some([0, 589, 1000, 11]),
+            Some([0, 0, 1, 600]),
+        ]
+    );
+    assert_eq!(
+        grow_bands([f32::MIN_POSITIVE, 0.0, 0.0, 0.0], (1000, 600)),
+        [Some([0, 0, 1000, 1]), None, None, None]
+    );
+
+    // Zero, -0.0, negative, NaN, and infinities are ignored.
+    assert_eq!(grow_bands([0.0, -0.0, -12.0, f32::NAN], (1000, 600)), [None; 4]);
+    assert_eq!(grow_bands([f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.1], (1000, 600)), [None; 4]);
+
+    // Bands larger than configured dimensions clamp cleanly without underflow.
+    assert_eq!(
+        grow_bands([900.0, f32::MAX, 600.0, 1500.0], (1000, 600)),
+        [
+            Some([0, 0, 1000, 600]),
+            Some([0, 0, 1000, 600]),
+            Some([0, 0, 1000, 600]),
+            Some([0, 0, 1000, 600]),
+        ]
+    );
+
+    // Zero bounds yield no bands; u32::MAX bounds clamp to i32::MAX without overflow.
+    assert_eq!(grow_bands([10.0, 10.0, 10.0, 10.0], (0, 600)), [None; 4]);
+    assert_eq!(grow_bands([10.0, 10.0, 10.0, 10.0], (1000, 0)), [None; 4]);
+    assert_eq!(
+        grow_bands([0.0, 10.0, 20.0, 0.0], (u32::MAX, u32::MAX)),
+        [
+            None,
+            Some([i32::MAX - 10, 0, 10, i32::MAX]),
+            Some([0, i32::MAX - 20, i32::MAX, 20]),
+            None,
+        ]
+    );
+}
+
+fn assert_exact_area_complement(bounds: (u32, u32), area: AreaRef<'_>) {
+    let grown = normalize_area(bounds, area);
+    let rects = subtract_area(bounds, area);
+    for (i, &[x, y, w, h]) in rects.iter().enumerate() {
+        assert!(w > 0 && h > 0, "non-positive rect: [{x}, {y}, {w}, {h}]");
+        assert!(x >= 0 && y >= 0 && x + w <= bounds.0 as i32 && y + h <= bounds.1 as i32);
+        for &[ox, oy, ow, oh] in &rects[i + 1..] {
+            let disjoint = x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y;
+            assert!(disjoint, "rects overlap: [{x},{y},{w},{h}] vs [{ox},{oy},{ow},{oh}]");
+        }
+    }
+    for py in 0..bounds.1 as i32 {
+        for px in 0..bounds.0 as i32 {
+            let excluded = grown.iter().any(|&[hx, hy, hw, hh]| {
+                px >= hx && py >= hy && px < hx + hw && py < hy + hh
+            });
+            let covered_count = rects
+                .iter()
+                .filter(|&&[rx, ry, rw, rh]| px >= rx && py >= ry && px < rx + rw && py < ry + rh)
+                .count();
+            assert_eq!(
+                covered_count,
+                usize::from(!excluded),
+                "mismatch at ({px}, {py}): excluded={excluded}, rects={rects:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn subtract_area_combines_holes_and_bands_as_exact_complement() {
+    // Bottom band of 10 on 1000x600 leaves out y 590..600.
+    assert_eq!(
+        subtract_area((1000, 600), AreaRef { holes: &[], bands: [0.0, 0.0, 10.0, 0.0] }),
+        vec![[0, 0, 1000, 590]]
+    );
+    // All four CSS bands shrink the catcher to one compact interior rect.
+    assert_eq!(
+        subtract_area((1000, 600), AreaRef { holes: &[], bands: [10.0, 20.0, 30.0, 40.0] }),
+        vec![[40, 10, 940, 560]]
+    );
+    // Overlapping or oversized opposing bands leave an empty input region.
+    assert_eq!(
+        subtract_area((1000, 600), AreaRef { holes: &[], bands: [350.0, 0.0, 300.0, 0.0] }),
+        Vec::<[i32; 4]>::new()
+    );
+    assert_eq!(
+        subtract_area((1000, 600), AreaRef { holes: &[], bands: [0.0, 600.0, 0.0, 400.0] }),
+        Vec::<[i32; 4]>::new()
+    );
+    assert_eq!(
+        subtract_area((1000, 600), AreaRef { holes: &[], bands: [0.0, 0.0, 999.0, 0.0] }),
+        Vec::<[i32; 4]>::new()
+    );
+
+    // Combined fractional bands, interior card hole, overlapping edge hole, and invalid inputs.
+    assert_exact_area_complement(
+        (40, 30),
+        AreaRef {
+            holes: &[[10.2, 8.7, 12.1, 9.4], [15.0, 24.0, 10.0, 8.0], [f32::NAN, 0.0, 4.0, 4.0]],
+            bands: [1.2, 2.5, 3.1, 0.5],
+        },
+    );
+    assert_exact_area_complement(
+        (24, 18),
+        AreaRef {
+            holes: &[[2.0, 2.0, 8.0, 6.0]],
+            bands: [-2.0, f32::INFINITY, 4.0, f32::NAN],
+        },
+    );
+}
+
+#[test]
+fn lifecycle_recomputes_bands_on_update_and_resize() {
+    let mut s = LifecycleState::default();
+    let initial = AreaRef { holes: &[], bands: [0.0, 0.0, 10.0, 0.0] };
+
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(1),
+            area: Some(initial),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Create { output: 1 }]
+    );
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Configure { width: 1000, height: 600, area: initial })
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![LifecycleEffect::Map { width: 1000, height: 600, input_rects: vec![[0, 0, 1000, 590]] }]
+    );
+
+    // Non-positive / NaN additions produce the same region -> no redundant commit.
+    let same_effective = AreaRef { holes: &[], bands: [-1.0, f32::NAN, 10.0, 0.0] };
+    assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
+        overlay_ready: true,
+        output: Some(1),
+        area: Some(same_effective),
+        protocols_available: true,
+    }).is_empty());
+
+    // Changing only bands (no holes) emits UpdateRegion.
+    let updated = AreaRef { holes: &[], bands: [0.0, 4.2, 10.0, 0.0] };
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(1),
+            area: Some(updated),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::UpdateRegion { input_rects: vec![[0, 0, 995, 590]] }]
+    );
+
+    // Clear-area resize (another panel grew) shifts right and bottom bands automatically.
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Configure { width: 960, height: 550, area: updated })
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![LifecycleEffect::Resize { width: 960, height: 550, input_rects: vec![[0, 0, 955, 540]] }]
+    );
+}
+
+#[test]
+fn gesture_filters_and_invalidates_against_bands_and_resize() {
+    let bounds = (1000, 600);
+    let area = AreaRef { holes: &[], bands: [0.0, 20.0, 10.0, 15.0] };
+    let exclusions = normalize_area(bounds, area);
+    let mut g = GestureState::default();
+
+    // Press inside bottom band (y = 595 in 590..600) does not fire.
+    assert!(step_gesture(&mut g, GestureEvent::PointerEnter { x: 200.0, y: 595.0 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &exclusions).is_empty());
+
+    // Drag starting outside and ending inside bottom band (y = 590) does not fire.
+    assert!(step_gesture(&mut g, GestureEvent::PointerMotion { x: 200.0, y: 500.0 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerMotion { x: 200.0, y: 590.0 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &exclusions).is_empty());
+
+    // Touch tap inside right band (x = 980 in 980..1000) does not fire; drag into left band cancels.
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 1, x: 980.0, y: 300.0 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 1 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 2, x: 200.0, y: 300.0 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchMotion { id: 2, x: 10.0, y: 300.0 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 2 }, bounds, &exclusions).is_empty());
+
+    // Resize shifts bottom band over an in-flight press at y = 545 -> Invalidate cancels it.
+    let shrunk = (1000, 550);
+    let shrunk_exclusions = normalize_area(shrunk, area);
+    assert!(step_gesture(&mut g, GestureEvent::PointerMotion { x: 200.0, y: 545.0 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, shrunk, &shrunk_exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, shrunk, &shrunk_exclusions).is_empty());
+
+    // In-flight press far from updated band stays armed and fires on release.
+    let deeper_bottom = normalize_area(bounds, AreaRef { holes: &[], bands: [0.0, 20.0, 30.0, 15.0] });
+    assert!(step_gesture(&mut g, GestureEvent::PointerMotion { x: 200.0, y: 100.0 }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &exclusions).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, bounds, &deeper_bottom).is_empty());
+    assert_eq!(
+        step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &deeper_bottom)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![GestureEffect::Press(PointerButton::Primary)]
+    );
 }

@@ -1,9 +1,10 @@
 //! Wayland transparent outside-press catcher surface for a layer-shell overlay.
 //!
 //! Creates a second `wl_surface` / `zwlr_layer_surface_v1` on the overlay's own output and
-//! layer (all four edges anchored, size 0x0, exclusive zone -1, `KeyboardInteractivity::None`,
-//! stretched 1x1 transparent pixel via `wp_viewporter` + `wp_single_pixel_buffer_manager_v1` or
-//! `wl_shm`, zero GPU texture) whose input region is the output minus caller-supplied holes.
+//! layer (all four edges anchored, size 0x0, exclusive zone `0` when the overlay resolves to
+//! `>= 0` or `-1` when `< 0`, `KeyboardInteractivity::None`, stretched 1x1 transparent pixel via
+//! `wp_viewporter` + `wp_single_pixel_buffer_manager_v1` or `wl_shm`, zero GPU texture) whose
+//! input region is the catcher's configured size minus caller-supplied holes and edge bands.
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
@@ -40,6 +41,7 @@ pub(super) struct CatcherObjects {
     layer: ZwlrLayerSurfaceV1,
     viewport: WpViewport,
     buffer: Option<WlBuffer>,
+    exclusive_zone: i32,
 }
 
 impl CatcherObjects {
@@ -51,6 +53,13 @@ impl CatcherObjects {
         if let Some(buffer) = self.buffer.take() {
             buffer.destroy();
         }
+    }
+}
+
+fn area_ref(area: Option<&OutsideArea>) -> outside_machine::AreaRef<'_> {
+    match area {
+        Some(area) => outside_machine::AreaRef { holes: area.holes.as_slice(), bands: area.bands },
+        None => outside_machine::AreaRef::default(),
     }
 }
 
@@ -190,21 +199,59 @@ impl LayerSurface {
         self.globals.has_outside_catcher_protocols()
     }
 
-    /// Sets or clears the active outside-press catcher area. Updating holes on a mapped catcher
-    /// commits only the catcher surface and preserves an in-flight press outside the new holes;
-    /// `None` destroys the catcher.
+    /// Sets or clears the active outside-press catcher area. Updating holes or edge bands on a
+    /// mapped catcher commits only the catcher surface and preserves an in-flight press outside
+    /// the new exclusions; `None` destroys the catcher.
     pub fn set_outside(&mut self, area: Option<OutsideArea>) {
         self.state.catcher.desired = area;
         self.reconcile_catcher();
     }
 
-    /// Updates the catcher's layer in place when its `zwlr_layer_surface_v1` supports v2+ `set_layer`.
-    pub(super) fn set_catcher_layer(&mut self, layer: Layer) {
+    fn desired_catcher_exclusive_zone(&self) -> i32 {
+        outside_machine::catcher_exclusive_zone(
+            self.layer_config.exclusive_zone.resolve(self.options.placement),
+        )
+    }
+
+    /// Stages `set_layer` on the catcher when its `zwlr_layer_surface_v1` supports v2+.
+    /// Caller commits pending catcher state via [`Self::commit_catcher`].
+    pub(super) fn stage_catcher_layer(&mut self, layer: Layer) -> bool {
         if let Some(objects) = &self.state.catcher.objects
             && objects.layer.version() >= 2
         {
             objects.layer.set_layer(layer);
-            objects.surface.commit();
+            return true;
+        }
+        false
+    }
+
+    /// Stages `set_exclusive_zone` on the catcher when the resolved zone changed.
+    /// Caller commits pending catcher state via [`Self::commit_catcher`].
+    pub(super) fn stage_catcher_exclusive_zone(&mut self) -> bool {
+        let zone = self.desired_catcher_exclusive_zone();
+        if let Some(objects) = &mut self.state.catcher.objects
+            && objects.exclusive_zone != zone
+        {
+            objects.exclusive_zone = zone;
+            objects.layer.set_exclusive_zone(zone);
+            return true;
+        }
+        false
+    }
+
+    /// Commits pending catcher role state and flushes the Wayland connection.
+    pub(super) fn commit_catcher(&mut self) {
+        let Some(objects) = &self.state.catcher.objects else {
+            return;
+        };
+        objects.surface.commit();
+        self.flush_checked();
+    }
+
+    /// Updates the catcher's exclusive zone in place when the overlay's resolved zone changed.
+    pub(super) fn sync_catcher_exclusive_zone(&mut self) {
+        if self.stage_catcher_exclusive_zone() {
+            self.commit_catcher();
         }
     }
 
@@ -251,35 +298,33 @@ impl LayerSurface {
                     )
                 }
                 CatcherWireEvent::Configure { width, height } => {
-                    let holes = self
-                        .state
-                        .catcher
-                        .desired
-                        .as_ref()
-                        .map_or(&[][..], |area| area.holes.as_slice());
+                    let area = area_ref(self.state.catcher.desired.as_ref());
                     outside_machine::step_lifecycle(
                         &mut self.state.catcher.lifecycle,
-                        outside_machine::LifecycleEvent::Configure { width, height, holes },
+                        outside_machine::LifecycleEvent::Configure { width, height, area },
                     )
                 }
             };
             sent |= self.apply_catcher_effects(effects);
         }
 
-        let holes_owned = self
+        let area = self
             .state
             .catcher
             .namespace
             .as_ref()
             .and(self.state.catcher.desired.as_ref())
-            .map(|area| area.holes.clone());
+            .map(|area| outside_machine::AreaRef {
+                holes: area.holes.as_slice(),
+                bands: area.bands,
+            });
         let protocols_available = self.globals.has_outside_catcher_protocols();
         let sync_effects = outside_machine::step_lifecycle(
             &mut self.state.catcher.lifecycle,
             outside_machine::LifecycleEvent::Sync {
                 overlay_ready: self.state.readiness.is_ready(),
                 output: self.state.output.current(),
-                holes: holes_owned.as_deref(),
+                area,
                 protocols_available,
             },
         );
@@ -327,14 +372,9 @@ impl LayerSurface {
                         );
                         self.apply_catcher_region(&objects.surface, &input_rects);
                         objects.surface.commit();
-                        let holes = self
-                            .state
-                            .catcher
-                            .desired
-                            .as_ref()
-                            .map_or(&[][..], |area| area.holes.as_slice());
+                        let area = area_ref(self.state.catcher.desired.as_ref());
                         self.state.catcher.grown_holes =
-                            outside_machine::normalize_holes((width, height), holes);
+                            outside_machine::normalize_area((width, height), area);
                         self.state.step_catcher_gesture(outside_machine::GestureEvent::Invalidate);
                         sent = true;
                     }
@@ -344,14 +384,9 @@ impl LayerSurface {
                         self.apply_catcher_region(&objects.surface, &input_rects);
                         objects.surface.commit();
                         if let Some(size) = self.state.catcher.lifecycle.mapped_size() {
-                            let holes = self
-                                .state
-                                .catcher
-                                .desired
-                                .as_ref()
-                                .map_or(&[][..], |area| area.holes.as_slice());
+                            let area = area_ref(self.state.catcher.desired.as_ref());
                             self.state.catcher.grown_holes =
-                                outside_machine::normalize_holes(size, holes);
+                                outside_machine::normalize_area(size, area);
                         }
                         self.state.step_catcher_gesture(outside_machine::GestureEvent::Invalidate);
                         sent = true;
@@ -392,9 +427,10 @@ impl LayerSurface {
             &qh,
             CatcherLayer,
         );
+        let exclusive_zone = self.desired_catcher_exclusive_zone();
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         layer.set_size(0, 0);
-        layer.set_exclusive_zone(-1);
+        layer.set_exclusive_zone(exclusive_zone);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         let viewport = viewporter.get_viewport(&surface, &qh, ());
         // Initial bufferless commit; buffer attaches only after the catcher's first configure.
@@ -405,6 +441,7 @@ impl LayerSurface {
             layer,
             viewport,
             buffer: None,
+            exclusive_zone,
         });
         self.state.want_catcher_pointer = true;
         if self.seat.is_none() {
@@ -442,13 +479,8 @@ impl LayerSurface {
         region.destroy();
         objects.surface.commit();
         objects.buffer = Some(buffer);
-        let holes = self
-            .state
-            .catcher
-            .desired
-            .as_ref()
-            .map_or(&[][..], |area| area.holes.as_slice());
-        self.state.catcher.grown_holes = outside_machine::normalize_holes((width, height), holes);
+        let area = area_ref(self.state.catcher.desired.as_ref());
+        self.state.catcher.grown_holes = outside_machine::normalize_area((width, height), area);
         true
     }
 

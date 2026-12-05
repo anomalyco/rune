@@ -270,14 +270,41 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) wayland_surface: WaylandSurface,
 }
 
-/// Holes left out of a layer-shell overlay's outside-press catcher, in the display's logical
-/// points (`[x, y, width, height]`).
+/// Click-through areas left out of a Wayland layer-shell overlay's outside-press catcher.
+///
+/// Both [`Self::holes`] and [`Self::bands`] are expressed in the **catcher surface's own frame**
+/// in compositor logical (output/window) points — not view points scaled by
+/// [`Cx::zoom`](crate::Cx::zoom). If you derive a hole or band from layout inside a zoomed view,
+/// multiply by that view's zoom factor first.
+///
+/// The catcher's exclusive zone follows the owning overlay's resolved
+/// [`ExclusiveZone`](crate::ExclusiveZone):
+/// - **Clear area (`exclusive_zone = 0`):** when the overlay resolves to `>= 0`
+///   ([`ExclusiveZone::Auto`](crate::ExclusiveZone::Auto) on non-fullscreen placements,
+///   [`ExclusiveZone::None`](crate::ExclusiveZone::None), and
+///   [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve)). The catcher spans the area left
+///   once every positive exclusive zone (including the overlay itself when it reserves space) is
+///   taken, matching [`OverlayPlacement::Rect`] margin coordinates; zone-holding bars lie outside
+///   the catcher and need no holes.
+/// - **Whole output (`exclusive_zone = -1`):** when the overlay resolves to `< 0`
+///   ([`ExclusiveZone::Ignore`](crate::ExclusiveZone::Ignore), or
+///   [`ExclusiveZone::Auto`](crate::ExclusiveZone::Auto) on [`OverlayPlacement::FullScreen`]).
+///
+/// Changing the overlay's exclusive zone or placement live updates the catcher's exclusive zone in
+/// place without recreating the surface.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OutsideArea {
-    /// Rectangles (`[x, y, width, height]` in display-local logical points) left click-through on
-    /// the catcher surface (for example the overlay card and its trigger bar). Each positive-area
+    /// Rectangles (`[x, y, width, height]` in catcher-local logical output/window points) left
+    /// click-through on the catcher surface (for example the overlay card). Each positive-area
     /// rectangle is grown outward to whole points; non-finite or non-positive ones are ignored.
     pub holes: Vec<[f32; 4]>,
+    /// Edge strips in CSS `[top, right, bottom, left]` order (matching
+    /// [`Cx::safe_area`](crate::Cx::safe_area) and [`El::border_sides`](crate::El::border_sides)),
+    /// measured inward from each edge of the catcher's configured size in logical output/window
+    /// points (for example an auto-hiding bar's reveal strip along the bottom or right edge of the
+    /// clear area). Each positive finite band is grown inward to whole points via `ceil` and
+    /// clamped to the catcher's configured size; non-finite or non-positive values are ignored.
+    pub bands: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
