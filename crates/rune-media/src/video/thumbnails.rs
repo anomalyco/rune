@@ -9,7 +9,7 @@
 use super::{MediaSource, WakerSlot};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lock::lock;
-use rune_image::Pixels;
+use rune_image::{ColorGamut, Pixels};
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -400,6 +400,13 @@ impl Thumbnail {
         self.is_ready().then(|| self.pixels.size())
     }
 
+    /// Colour gamut of the decoded frame (`ColorGamut::DisplayP3` for wide-gamut frames preserved
+    /// on macOS; `ColorGamut::Srgb` before decoding finishes, on failure, or for sRGB/Rec.709
+    /// frames).
+    pub fn gamut(&self) -> ColorGamut {
+        self.pixels.gamut()
+    }
+
     /// Whether this frame has decoded into [`pixels`](Self::pixels).
     pub fn is_ready(&self) -> bool {
         matches!(self.outcome.get(), Some(Ok(_)))
@@ -429,6 +436,7 @@ pub(crate) struct DecodedFrame {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
+    pub(crate) gamut: ColorGamut,
     pub(crate) actual_time: f64,
 }
 
@@ -520,7 +528,7 @@ impl BatchState {
 
     #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
     fn settle_ok(&self, slots: &[usize], frame: DecodedFrame) {
-        let DecodedFrame { width, height, rgba, actual_time } = frame;
+        let DecodedFrame { width, height, rgba, gamut, actual_time } = frame;
         let last = slots.len().saturating_sub(1);
         let mut rgba = Some(rgba);
         let mut any = false;
@@ -535,8 +543,8 @@ impl BatchState {
                 rgba.as_ref().cloned().unwrap_or_default()
             };
             // Store pixels before publishing the outcome so any observer seeing `is_ready()`
-            // already observes the populated pixel buffer and dimensions.
-            slot.pixels.set(width, height, buf);
+            // already observes the populated pixel buffer, dimensions, and gamut.
+            slot.pixels.set_gamut(width, height, buf, gamut);
             if slot.outcome.set(Ok(actual_time)).is_ok() {
                 self.completed.fetch_add(1, Ordering::AcqRel);
                 any = true;
@@ -869,7 +877,7 @@ mod unwind_tests {
         struct OkDec;
         impl TestDecoder for OkDec {
             fn decode(&mut self, at: f64, _: u32, _: ThumbnailPrecision) -> Result<DecodedFrame, String> {
-                Ok(DecodedFrame { width: 1, height: 1, rgba: vec![1, 2, 3, 255], actual_time: at })
+                Ok(DecodedFrame { width: 1, height: 1, rgba: vec![1, 2, 3, 255], gamut: ColorGamut::Srgb, actual_time: at })
             }
         }
         let healthy = Thumbnails::request("healthy.mp4")
@@ -894,7 +902,7 @@ mod unwind_tests {
                 if at > 0.0 {
                     panic!("mid-batch decode panic");
                 }
-                Ok(DecodedFrame { width: 1, height: 1, rgba: vec![9, 8, 7, 255], actual_time: at })
+                Ok(DecodedFrame { width: 1, height: 1, rgba: vec![9, 8, 7, 255], gamut: ColorGamut::Srgb, actual_time: at })
             }
         }
         let mid = Thumbnails::request("mid-panic.mp4")

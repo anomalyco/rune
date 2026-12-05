@@ -69,6 +69,7 @@ fn bt709_surface() -> NativeSurface {
                 color: ColorInfo {
                     matrix: Matrix::Bt709,
                     transfer: Transfer::Bt709,
+                    ..ColorInfo::default()
                 },
                 planes: [vec![54u8; w * h], vec![128u8; w * h / 2]],
             },

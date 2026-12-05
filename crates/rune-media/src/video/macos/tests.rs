@@ -414,3 +414,79 @@ fn fail_poster_job_resets_busy_records_error_and_wakes_windows() {
     assert!(result.is_err());
     assert_eq!(woke.load(Ordering::SeqCst), 1, "window wake must fire after releasing locks");
 }
+
+#[allow(unsafe_code)]
+fn with_solid_cgimage<R>(
+    space_name: &objc2_core_foundation::CFString,
+    rgba: [u8; 4],
+    f: impl FnOnce(&objc2_core_graphics::CGImage) -> R,
+) -> R {
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
+    };
+    let (w, h) = (2usize, 2usize);
+    let mut buf = rgba.repeat(w * h);
+    let space = CGColorSpace::with_name(Some(space_name)).expect("valid CGColorSpace");
+    let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    // SAFETY: `buf` has length `w * h * 4` matching 8-bpc 32-bpp `info` with stride `w * 4`,
+    // and outlives both `ctx` and `img`.
+    let ctx = unsafe { CGBitmapContextCreate(buf.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), info) }
+        .expect("CGBitmapContextCreate");
+    let img = CGBitmapContextCreateImage(Some(&ctx)).expect("CGBitmapContextCreateImage");
+    let out = f(&img);
+    drop(img);
+    drop(ctx);
+    drop(buf);
+    out
+}
+
+#[allow(unsafe_code)]
+#[test]
+fn cgimage_wide_gamut_preserves_display_p3_in_rgba_and_bgra() {
+    use objc2_core_graphics::{
+        kCGColorSpaceDisplayP3, kCGColorSpaceITUR_709, kCGColorSpaceITUR_2020, kCGColorSpaceSRGB,
+    };
+    use rune_image::ColorGamut;
+
+    // Out-of-sRGB-gamut Display P3 red-orange: sRGB conversion would clip this to [255, 0, 0, 255].
+    let sample = [235u8, 30, 20, 255];
+
+    // SAFETY: `kCGColorSpace*` are immutable static CoreGraphics color space name constants.
+    let (p3_name, srgb_name, rec709_name, rec2020_name) = unsafe {
+        (kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, kCGColorSpaceITUR_709, kCGColorSpaceITUR_2020)
+    };
+
+    with_solid_cgimage(p3_name, sample, |img| {
+        let (w, h, rgba, gamut) = asset::rgba(img).unwrap();
+        assert_eq!((w, h, gamut), (2, 2, ColorGamut::DisplayP3));
+        for c in 0..4 {
+            assert!(rgba[c].abs_diff(sample[c]) <= 1, "P3 rgba ch {c}: got {:?}, want {sample:?}", &rgba[..4]);
+        }
+        let bf = asset::bgra(img).unwrap();
+        assert_eq!((bf.width, bf.height, bf.color.gamut), (2, 2, ColorGamut::DisplayP3));
+        assert_eq!(bf.color.transfer, crate::native_surface::Transfer::Srgb);
+        let want_bgra = [sample[2], sample[1], sample[0], 255];
+        for c in 0..4 {
+            assert!(bf.planes[0][c].abs_diff(want_bgra[c]) <= 1, "P3 bgra ch {c}: got {:?}", &bf.planes[0][..4]);
+        }
+    });
+
+    with_solid_cgimage(srgb_name, sample, |img| {
+        let (_, _, rgba, gamut) = asset::rgba(img).unwrap();
+        assert_eq!(gamut, ColorGamut::Srgb);
+        assert_eq!(&rgba[..4], &sample);
+        let bf = asset::bgra(img).unwrap();
+        assert_eq!(bf.color.gamut, ColorGamut::Srgb);
+        assert_eq!(&bf.planes[0][..4], &[sample[2], sample[1], sample[0], 255]);
+    });
+
+    with_solid_cgimage(rec709_name, sample, |img| {
+        assert_eq!(asset::rgba(img).unwrap().3, ColorGamut::Srgb);
+        assert_eq!(asset::bgra(img).unwrap().color.gamut, ColorGamut::Srgb);
+    });
+
+    with_solid_cgimage(rec2020_name, sample, |img| {
+        assert_eq!(asset::rgba(img).unwrap().3, ColorGamut::DisplayP3);
+        assert_eq!(asset::bgra(img).unwrap().color.gamut, ColorGamut::DisplayP3);
+    });
+}

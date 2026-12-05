@@ -13,6 +13,9 @@ struct Out { @builtin(position) pos: vec4<f32> };
     let local = p - u.viewport.zw;
     return Out(vec4<f32>(local.x / u.viewport.x * 2.0 - 1.0, 1.0 - local.y / u.viewport.y * 2.0, 0.0, 1.0));
 }
+fn srgb_decode(x: vec3<f32>) -> vec3<f32> {
+    return select(pow((x + 0.055) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));
+}
 fn bt709_decode(x: vec3<f32>) -> vec3<f32> {
     return select(pow((x + 0.099) / 1.099, vec3<f32>(1.0 / 0.45)), x / 4.5, x < vec3<f32>(0.081));
 }
@@ -20,24 +23,48 @@ fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
     let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
     return select(1.055 * pow(max(v, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
 }
-fn linear(v: vec3<f32>) -> vec3<f32> {
+// CSS Color 4 linear Display P3 -> extended linear sRGB (D65; shared blue primary).
+fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.2249402 * c.r - 0.22494018 * c.g,
+        -0.042056955 * c.r + 1.042057 * c.g,
+        -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b,
+    );
+}
+fn linear(v: vec3<f32>, display_p3: bool) -> vec3<f32> {
     let x = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
-    if u.color.z > 2.5 { return srgb_encode(bt709_decode(x)); }
-    if u.color.z > 1.5 { return x; }
-    if u.color.z < 0.5 { return select(pow((x + 0.055) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045)); }
-    return bt709_decode(x);
+    if u.color.z > 2.5 {
+        var lin = bt709_decode(x);
+        if display_p3 { lin = p3_to_srgb_linear(lin); }
+        return srgb_encode(lin);
+    }
+    if u.color.z > 1.5 {
+        if !display_p3 { return x; }
+        return srgb_encode(p3_to_srgb_linear(srgb_decode(x)));
+    }
+    var lin: vec3<f32>;
+    if u.color.z < 0.5 {
+        lin = srgb_decode(x);
+    } else {
+        lin = bt709_decode(x);
+    }
+    if display_p3 { lin = p3_to_srgb_linear(lin); }
+    return lin;
 }
 fn convert(a: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
-    if u.color.x < 0.5 { return vec4<f32>(linear(a.rgb) * a.a, a.a); }
+    let color_flags = u32(max(u.color.y, 0.0) + 0.5);
+    let bt709_matrix = (color_flags & 1u) != 0u;
+    let display_p3 = (color_flags & 2u) != 0u;
+    if u.color.x < 0.5 { return vec4<f32>(linear(a.rgb, display_p3) * a.a, a.a); }
     var y = a.r;
     var c = uv - vec2<f32>(128.0 / 255.0);
     if u.color.x < 1.5 { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }
     var kr = 0.299; var kb = 0.114;
-    if u.color.y > 0.5 { kr = 0.2126; kb = 0.0722; }
+    if bt709_matrix { kr = 0.2126; kb = 0.0722; }
     let r = y + 2.0 * (1.0 - kr) * c.y;
     let b = y + 2.0 * (1.0 - kb) * c.x;
     let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
-    return vec4<f32>(linear(vec3<f32>(r,g,b)), 1.0);
+    return vec4<f32>(linear(vec3<f32>(r,g,b), display_p3), 1.0);
 }
 fn sample_linear(uv: vec2<f32>) -> vec4<f32> {
     return convert(textureSampleLevel(plane0, filtering, uv, 0.0), textureSampleLevel(plane1, filtering, uv, 0.0).rg);

@@ -15,7 +15,7 @@ struct Uniforms {
     radii: [f32; 4],
     clip: [f32; 4],
     fade: [u32; 4],
-    // format (0 BGRA, 1 video NV12, 2 full NV12), matrix (0 601, 1 709), transfer (0 sRGB->lin, 1 BT.709->lin, 2 sRGB pass-through, 3 BT.709->sRGB), alpha
+    // format (0 BGRA, 1 video NV12, 2 full NV12), matrix+gamut (bit 0: 0 BT.601 / 1 BT.709; bit 1: 0 sRGB / 2 Display P3), transfer (0 sRGB->lin, 1 BT.709->lin, 2 sRGB blend + sRGB src, 3 sRGB blend + BT.709 src), alpha
     color: [f32; 4],
     // Exact mapping flag, source dimensions, horizontal mirror flag.
     sampling: [f32; 4],
@@ -162,7 +162,8 @@ impl SurfaceRenderer {
                         Format::Nv12Video => 1.0,
                         Format::Nv12Full => 2.0,
                     },
-                    if f.color.matrix == Matrix::Bt709 { 1.0 } else { 0.0 },
+                    (if f.color.matrix == Matrix::Bt709 { 1.0 } else { 0.0 })
+                        + (if f.color.gamut == ColorGamut::DisplayP3 { 2.0 } else { 0.0 }),
                     match (self.srgb_blend, f.color.transfer) {
                         (false, Transfer::Srgb) => 0.0,
                         (false, Transfer::Bt709) => 1.0,

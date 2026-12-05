@@ -585,7 +585,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
         for format in [Format::Nv12Video, Format::Nv12Full] {
             for matrix in [Matrix::Bt601, Matrix::Bt709] {
                 for transfer in [Transfer::Srgb, Transfer::Bt709] {
-                    let color = ColorInfo { matrix, transfer };
+                    let color = ColorInfo { matrix, transfer, gamut: ColorGamut::Srgb };
                     for codes in [
                         [16, 128, 128],
                         [235, 128, 128],
@@ -797,7 +797,7 @@ fn mirrored_video_is_exact_cropped_centred_and_toggles_without_a_new_frame_on(gp
         let (w, h) = (8u32, 4u32);
         let luma: Vec<u8> = (0..w * h).map(|i| (16 + i * 6) as u8).collect();
         let chroma: Vec<u8> = (0..w * h / 4).flat_map(|i| [(40 + i * 20) as u8, (200 - i * 18) as u8]).collect();
-        let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb };
+        let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
         publish_next(ByteFrame {
             width: w,
             height: h,
