@@ -2,14 +2,17 @@
 //! menus (dialogs, settings views, pickers, and management screens).
 //!
 //! Renders a primary title, optional muted multi-line [`ListRow::description`], optional
-//! [`ListRow::leading`] visuals (icons, swatches, thumbnails), and optional [`ListRow::trailing`]
-//! elements (chevrons, hints, badges, switches, or icon buttons) styled with standard [`Kit`]
-//! tokens. On interactive rows, [`ListRow::trailing`] content sits beside the press target as a
-//! sibling (matching [`Collapsible::trailing`](crate::Collapsible::trailing)) so trailing controls
-//! stay independently focusable and clickable without nesting interactive elements inside a
-//! button role.
+//! [`ListRow::leading`] visuals (icons, swatches, thumbnails), optional decorative
+//! [`ListRow::trailing_accessory`] / [`ListRow::chevron`] indicators (chevrons, value hints,
+//! badges, keybinds, or status pills), and optional independent [`ListRow::trailing`] controls
+//! (switches, buttons, or icon buttons) styled with standard [`Kit`] tokens. Decorative
+//! accessories stay inside the press target and are hidden from the accessibility tree so rows
+//! without interactive trailing controls hover and click edge-to-edge; [`ListRow::trailing`]
+//! controls sit beside the `"trigger"` press target as siblings (matching
+//! [`Collapsible::trailing`](crate::Collapsible::trailing)) so controls stay independently
+//! focusable and clickable without nesting interactive elements inside a button role.
 
-use rune::{Color, El, TextStyle, Tx, col, row, text};
+use rune::{Color, El, TextStyle, Tx, col, icon, row, text};
 
 use crate::{Acts, ControlSize, Kit, State, nonblank};
 
@@ -22,6 +25,7 @@ struct RowMetrics {
     gap: f32,
     text_gap: f32,
     trailing_gap: f32,
+    chevron: f32,
     radius: f32,
     title_font: TextStyle,
     description_font: TextStyle,
@@ -36,6 +40,7 @@ fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
             gap: 6.0,
             text_gap: 1.0,
             trailing_gap: 4.0,
+            chevron: 12.0,
             radius: k.radius_sm(),
             title_font: k.ty.small_medium,
             description_font: k.ty.small,
@@ -47,6 +52,7 @@ fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
             gap: 8.0,
             text_gap: 1.0,
             trailing_gap: 6.0,
+            chevron: 12.0,
             radius: k.radius_sm(),
             title_font: k.ty.small_medium.lh(16.0),
             description_font: k.ty.caption(),
@@ -58,6 +64,7 @@ fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
             gap: 10.0,
             text_gap: 2.0,
             trailing_gap: 8.0,
+            chevron: 14.0,
             radius: k.radius_md(),
             title_font: k.ty.ui_medium,
             description_font: k.ty.caption(),
@@ -69,6 +76,7 @@ fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
             gap: 12.0,
             text_gap: 2.0,
             trailing_gap: 8.0,
+            chevron: 16.0,
             radius: k.radius_md(),
             title_font: k.ty.body_medium,
             description_font: k.ty.text_xsmall,
@@ -80,6 +88,7 @@ fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
             gap: 12.0,
             text_gap: 3.0,
             trailing_gap: 10.0,
+            chevron: 16.0,
             radius: k.radius_md(),
             title_font: k.ty.body_medium,
             description_font: k.ty.ui,
@@ -91,9 +100,11 @@ fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
 ///
 /// Without [`Self::on_press`] or [`Self::on_press_tx`], the row renders as a non-interactive
 /// `listitem` (any interactive [`Self::trailing`] controls remain focusable and clickable). With
-/// a press handler and no trailing slot, the row itself is the focusable `listitem` target; with
-/// a trailing slot, the leading/text body becomes a `button` keyed `"trigger"` beside a sibling
-/// `"trailing"` container so assistive technology never nests controls inside a button role.
+/// a press handler and no [`Self::trailing`] slot, the row itself is the full-width focusable
+/// `listitem` target (including any decorative [`Self::trailing_accessory`] elements or
+/// [`Self::chevron`]); with a [`Self::trailing`] slot, the leading/text/accessory body becomes a
+/// `button` keyed `"trigger"` beside a sibling `"trailing"` container so assistive technology
+/// never nests controls inside a button role.
 ///
 /// ```
 /// # use rune_kit::{Kit, ListRow, Switch};
@@ -120,6 +131,8 @@ pub struct ListRow {
     title_el: Option<TitleRender>,
     description: Option<String>,
     leading: Vec<El>,
+    trailing_accessory: Vec<El>,
+    chevron: bool,
     trailing: Vec<El>,
     size: ControlSize,
     selected: bool,
@@ -136,6 +149,8 @@ impl ListRow {
             title_el: None,
             description: None,
             leading: Vec::new(),
+            trailing_accessory: Vec::new(),
+            chevron: false,
             trailing: Vec::new(),
             size: ControlSize::Regular,
             selected: false,
@@ -174,10 +189,37 @@ impl ListRow {
         self
     }
 
-    /// Appends a trailing element at the end of the row (chevron, hint, badge, [`Switch`](crate::Switch),
-    /// or [`IconButton`](crate::IconButton)). On interactive rows, sits beside the `"trigger"`
-    /// press target as a sibling in both hit-testing and the accessibility tree so interactive
-    /// controls stay independently focusable and clickable.
+    /// Appends a decorative trailing element inside the row's press target (chevron, value hint,
+    /// [`Badge`](crate::Badge), [`Keybind`](crate::Keybind), or status pill). Unlike
+    /// [`Self::trailing`], accessories stay inside the press target and are hidden from the
+    /// accessibility tree (matching [`Self::leading`]), so interactive rows without independent
+    /// [`Self::trailing`] controls hover, press, focus, dim, and click cleanly edge-to-edge. When
+    /// combined with [`Self::trailing`] controls, accessories sit at the trailing edge of
+    /// `"trigger"` beside the sibling `"trailing"` slot.
+    pub fn trailing_accessory(mut self, el: El) -> Self {
+        self.trailing_accessory.push(el);
+        self
+    }
+
+    /// Appends a standard muted disclosure chevron (`k.glyph.caret_right`, tinted `k.c.icon_muted`,
+    /// scaled to [`ControlSize`], and mirrored automatically under [`rune::Direction::Rtl`]) at
+    /// the trailing edge of the row's press target, after any [`Self::trailing_accessory`]
+    /// elements. Treated as a decorative accessory (hidden from the accessibility tree and sharing
+    /// the row's hover, press, click target, and disabled dimming).
+    pub fn chevron(mut self) -> Self {
+        self.chevron = true;
+        self
+    }
+
+    /// Appends an independent trailing control at the end of the row (such as a
+    /// [`Switch`](crate::Switch), [`Button`](crate::Button), or [`IconButton`](crate::IconButton)).
+    /// On interactive rows, sits beside the `"trigger"` press target as a sibling in both
+    /// hit-testing and the accessibility tree so interactive controls stay independently focusable
+    /// and clickable without nesting inside a button role.
+    ///
+    /// For decorative trailing visuals that should share the row's hover fill and press target
+    /// (chevrons, badges, keybind hints, or status pills), use [`Self::trailing_accessory`] or
+    /// [`Self::chevron`] instead.
     pub fn trailing(mut self, el: El) -> Self {
         self.trailing.push(el);
         self
@@ -230,6 +272,15 @@ impl ListRow {
         let leading_el = (!self.leading.is_empty())
             .then(|| row().key("leading").gap(m.gap).center_y().a11y_hidden().children(self.leading));
 
+        let mut accessories = self.trailing_accessory;
+        if self.chevron {
+            accessories.push(
+                icon(k.glyph.caret_right, m.chevron).key("chevron").color(k.c.icon_muted).mirror_in_rtl(),
+            );
+        }
+        let accessory_el = (!accessories.is_empty())
+            .then(|| row().key("trailing-accessory").gap(m.trailing_gap).center_y().a11y_hidden().children(accessories));
+
         let title_node = match self.title_el {
             Some(f) => f(m.title_font, k.c.text_base),
             None => text(self.title).key("title").font(m.title_font).color(k.c.text_base).truncate().w_full(),
@@ -264,6 +315,9 @@ impl ListRow {
                 trigger = trigger.child(lead);
             }
             trigger = trigger.child(content);
+            if let Some(acc) = accessory_el {
+                trigger = trigger.child(acc);
+            }
             let trigger = k.disabled_dim(trigger, !enabled);
             let trigger = self.acts.apply(trigger, enabled);
 
@@ -317,6 +371,9 @@ impl ListRow {
             root = root.child(lead);
         }
         root = root.child(content);
+        if let Some(acc) = accessory_el {
+            root = root.child(acc);
+        }
         if has_trailing {
             root = root.child(row().key("trailing").gap(m.trailing_gap).center_y().children(self.trailing));
         }

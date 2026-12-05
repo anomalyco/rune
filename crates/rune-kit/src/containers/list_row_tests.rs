@@ -2,7 +2,7 @@ use rune::accesskit::Action;
 use rune::{Color, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, el, icon, row, text};
 use serde_json::Value;
 
-use crate::{Badge, Button, ControlSize, IconButton, Kit, ListRow, State, Switch};
+use crate::{Badge, Button, ControlSize, IconButton, Keybind, Kit, ListRow, State, Switch};
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
@@ -15,6 +15,13 @@ fn click_rect<S: 'static>(rt: &mut Runtime<S>, rect: [f32; 4]) {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.0);
+}
+
+fn hover_at<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
 }
 
 fn send_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
@@ -617,4 +624,313 @@ fn control_size_forced_states_key_title_with_and_rtl_layout() {
     let rich = a11y_find(&tree, "rich").expect("rich a11y node");
     assert_eq!(rich["name"], "Sync — Beta");
     assert!(!rich.to_string().contains("\"Beta\""));
+}
+
+fn rect_mid(r: [f32; 4]) -> (f32, f32) {
+    (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+}
+
+#[test]
+fn trailing_accessory_and_chevron_hover_and_press_full_row() {
+    #[derive(Default)]
+    struct App {
+        nav_presses: u32,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .role("list")
+            .w(420.0)
+            .child(
+                ListRow::new("Account")
+                    .key("nav")
+                    .description("Manage profile and security.")
+                    .trailing_accessory(Badge::new("Pro").build(&k).key("pro"))
+                    .trailing_accessory(Keybind::new(&["⌘", ","]).build(&k).key("shortcut"))
+                    .chevron()
+                    .on_press(|s: &mut App| s.nav_presses += 1)
+                    .build(&k),
+            )
+            .child(ListRow::new("Hovered Nav").key("forced-hover").chevron().state(State::Hover).on_press(|_: &mut App| {}).build(&k))
+            .child(ListRow::new("Selected Nav").key("forced-sel-hover").selected(true).chevron().state(State::Hover).on_press(|_: &mut App| {}).build(&k))
+            .child(ListRow::new("Status").key("static-acc").trailing_accessory(Badge::new("OK").build(&k).key("ok")).chevron().build(&k))
+    }
+
+    let k = Kit::neutral(true);
+    let mut rt = Runtime::new(App::default(), view, (460.0, 300.0), Env::new(true, 1.0));
+    rt.set_tab_visits_controls(true);
+    settle(&mut rt);
+
+    // Tab lands directly on the full-width row (single stop) and Enter/Space activate it.
+    send_key(&mut rt, Key::Tab);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/nav")));
+    send_key(&mut rt, Key::Enter);
+    send_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.nav_presses, 2);
+
+    let els = rt.elements();
+    assert!(els.iter().all(|e| !e.path.ends_with("/nav/trigger")), "accessory-only row does not split");
+    let nav = by_path(&els, "/nav");
+    assert_eq!(nav.role, "listitem");
+    assert!((nav.rect[2] - 420.0).abs() < 0.5, "row target spans full width: {:?}", nav.rect);
+    let (nav_rect, content_rect) = (nav.rect, by_path(&els, "/nav/content").rect);
+    let pro_rect = by_path(&els, "/nav/trailing-accessory/pro").rect;
+    let shortcut_rect = by_path(&els, "/nav/trailing-accessory/shortcut").rect;
+    let chevron_rect = by_path(&els, "/nav/trailing-accessory/chevron").rect;
+    assert!(content_rect[0] + content_rect[2] <= pro_rect[0]);
+    assert!(pro_rect[0] + pro_rect[2] <= shortcut_rect[0]);
+    assert!(shortcut_rect[0] + shortcut_rect[2] <= chevron_rect[0]);
+    assert!((chevron_rect[2] - 14.0).abs() < 0.01 && (chevron_rect[3] - 14.0).abs() < 0.01);
+
+    let forced_hover = by_path(&els, "/forced-hover");
+    assert!((forced_hover.rect[2] - 420.0).abs() < 0.5);
+    assert_eq!(forced_hover.fill, k.c.hover);
+    assert_eq!(by_path(&els, "/forced-sel-hover").fill, crate::over(k.c.hover, k.c.pressed));
+
+    let static_acc = by_path(&els, "/static-acc");
+    assert!(!static_acc.focusable && static_acc.fill == Color::TRANSPARENT);
+    let static_chev = by_path(&els, "/static-acc/trailing-accessory/chevron").rect;
+    drop(els);
+
+    // Live hover over chevron, badge, and trailing edge padding all light the full row.
+    let pad_pt = (nav_rect[0] + nav_rect[2] - 2.0, nav_rect[1] + nav_rect[3] * 0.5);
+    for (label, (x, y)) in [("chevron", rect_mid(chevron_rect)), ("badge", rect_mid(pro_rect)), ("right-padding", pad_pt)] {
+        hover_at(&mut rt, x, y);
+        let h = by_path(&rt.elements(), "/nav").hover;
+        assert!((h - 1.0).abs() < 0.01, "hovering {label} lights full row (got {h})");
+    }
+    hover_at(&mut rt, 100.0, 260.0);
+    assert!(by_path(&rt.elements(), "/nav").hover < 0.01, "leaving clears row hover");
+
+    // Hovering display-only accessory row never activates hover fill.
+    let (scx, scy) = rect_mid(static_chev);
+    hover_at(&mut rt, scx, scy);
+    assert_eq!(by_path(&rt.elements(), "/static-acc").hover, 0.0);
+
+    // Pressing chevron engages row press track; clicking chevron, badge, right pad, and content fire on_press.
+    let (cx, cy) = rect_mid(chevron_rect);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(by_path(&rt.elements(), "/nav").press > 0.5, "pressing chevron engages row press track");
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.nav_presses, 3);
+    click_rect(&mut rt, pro_rect);
+    rt.pointer_down(pad_pt.0, pad_pt.1);
+    rt.pointer_up(pad_pt.0, pad_pt.1);
+    rt.frame(0.0);
+    click_rect(&mut rt, content_rect);
+    assert_eq!(rt.state.nav_presses, 6);
+
+    // Accessibility: accessories are hidden like leading (no status/button nesting or echo).
+    let tree = rt.accessibility_json();
+    assert_no_a11y_echo(&tree);
+    let nav_node = a11y_find(&tree, "nav").expect("nav a11y node");
+    assert_eq!(nav_node["role"], "list-item");
+    assert_eq!(nav_node["name"], "Account");
+    assert_eq!(nav_node["description"], "Manage profile and security.");
+    assert!(a11y_actions(nav_node).contains(&"click") && a11y_actions(nav_node).contains(&"focus"));
+    assert!(!a11y_has_descendant_role(nav_node, "button") && !a11y_has_descendant_role(nav_node, "status"));
+    assert!(!nav_node.to_string().contains("\"Pro\""));
+    assert!(!a11y_find(&tree, "static-acc").expect("static-acc").to_string().contains("\"OK\""));
+}
+
+#[test]
+fn mixed_trailing_accessory_and_interactive_trailing_keep_sibling_semantics() {
+    #[derive(Default)]
+    struct App {
+        row_presses: u32,
+        enabled: bool,
+        disconnect_presses: u32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .role("list")
+            .w(420.0)
+            .child(
+                ListRow::new("Sync")
+                    .key("mixed")
+                    .trailing_accessory(Badge::new("Beta").build(&k).key("beta"))
+                    .chevron()
+                    .trailing(Switch::new(s.enabled).label("Sync toggle").hide_label().on_toggle(|s: &mut App| s.enabled = !s.enabled).build(&k).key("sw"))
+                    .trailing(IconButton::new(k.glyph.close).label("Disconnect").control_size(ControlSize::Small).on_press(|s: &mut App| s.disconnect_presses += 1).build(&k).key("disconnect"))
+                    .on_press(|s: &mut App| s.row_presses += 1)
+                    .build(&k),
+            )
+            // Calling .chevron() twice before .trailing_accessory(...) still emits one chevron last.
+            .child(ListRow::new("Order Check").key("order").chevron().chevron().trailing_accessory(Badge::new("New").build(&k).key("new")).on_press(|_: &mut App| {}).build(&k))
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (460.0, 200.0), Env::new(true, 1.0));
+    rt.set_tab_visits_controls(true);
+    settle(&mut rt);
+
+    let els = rt.elements();
+    let trigger_rect = by_path(&els, "/mixed/trigger").rect;
+    let beta_rect = by_path(&els, "/mixed/trigger/trailing-accessory/beta").rect;
+    let chev_rect = by_path(&els, "/mixed/trigger/trailing-accessory/chevron").rect;
+    let sw_rect = by_path(&els, "/mixed/trailing/sw").rect;
+    let disc_rect = by_path(&els, "/mixed/trailing/disconnect").rect;
+    assert!(beta_rect[0] + beta_rect[2] <= chev_rect[0]);
+    assert!(trigger_rect[0] + trigger_rect[2] <= sw_rect[0] + 0.01);
+    let order_new = by_path(&els, "/order/trailing-accessory/new").rect;
+    let order_chev = by_path(&els, "/order/trailing-accessory/chevron").rect;
+    assert!(order_new[0] + order_new[2] <= order_chev[0], "chevron sits at trailing edge");
+    assert_eq!(els.iter().filter(|e| e.path.ends_with("/order/trailing-accessory/chevron")).count(), 1);
+    drop(els);
+
+    // Hovering and clicking decorative accessories light/fire ONLY trigger; trailing controls stay independent.
+    let (bx, by) = rect_mid(beta_rect);
+    hover_at(&mut rt, bx, by);
+    assert!((by_path(&rt.elements(), "/mixed/trigger").hover - 1.0).abs() < 0.01);
+    click_rect(&mut rt, beta_rect);
+    click_rect(&mut rt, chev_rect);
+    assert_eq!((rt.state.row_presses, rt.state.enabled, rt.state.disconnect_presses), (2, false, 0));
+    click_rect(&mut rt, sw_rect);
+    assert_eq!((rt.state.row_presses, rt.state.enabled, rt.state.disconnect_presses), (2, true, 0));
+    click_rect(&mut rt, disc_rect);
+    assert_eq!((rt.state.row_presses, rt.state.enabled, rt.state.disconnect_presses), (2, true, 1));
+
+    // A11y: trailing controls remain siblings outside Role::Button; accessory badge stays hidden.
+    let tree = rt.accessibility_json();
+    assert_no_a11y_echo(&tree);
+    let children = a11y_find(&tree, "mixed").expect("mixed")["children"].as_array().expect("children");
+    assert_eq!(children.len(), 2);
+    assert_eq!((children[0]["key"].as_str(), children[0]["role"].as_str()), (Some("trigger"), Some("button")));
+    assert!(!a11y_has_descendant_role(&children[0], "switch") && !a11y_has_descendant_role(&children[0], "button") && !a11y_has_descendant_role(&children[0], "status"));
+    assert!(!children[0].to_string().contains("\"Beta\""));
+    assert_eq!(children[1]["key"], "trailing");
+    assert_eq!(a11y_find(&children[1], "sw").expect("sw")["role"], "switch");
+    assert_eq!(a11y_find(&children[1], "disconnect").expect("disconnect")["role"], "button");
+
+    // Independent Tab order: trigger -> sw -> disconnect.
+    assert!(rt.accessibility_action("trigger", Action::Focus, None));
+    settle(&mut rt);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/mixed/trigger")));
+    send_key(&mut rt, Key::Tab);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/mixed/trailing/sw")));
+    send_key(&mut rt, Key::Tab);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/mixed/trailing/disconnect")));
+}
+
+#[test]
+fn trailing_accessory_rtl_symmetry_chevron_sizes_and_disabled_state() {
+    #[derive(Default)]
+    struct App {
+        rtl_presses: u32,
+        dis_presses: u32,
+        trailing_presses: u32,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .role("list")
+            .w(320.0)
+            .child(
+                col()
+                    .w(320.0)
+                    .dir(Direction::Rtl)
+                    .child(ListRow::new("الإعدادات").key("rtl-plain").leading(el().key("lead").size(16.0, 16.0)).build(&k))
+                    .child(
+                        ListRow::new("الحساب")
+                            .key("rtl-acc")
+                            .leading(el().key("lead").size(16.0, 16.0))
+                            .trailing_accessory(Badge::new("جديد").build(&k).key("badge"))
+                            .chevron()
+                            .on_press(|s: &mut App| s.rtl_presses += 1)
+                            .build(&k),
+                    )
+                    .child(
+                        ListRow::new("المزامنة")
+                            .key("rtl-mixed")
+                            .leading(el().key("lead").size(16.0, 16.0))
+                            .trailing_accessory(Badge::new("تجريبي").build(&k).key("badge"))
+                            .trailing(IconButton::new(k.glyph.close).label("Remove").control_size(ControlSize::Small).build(&k).key("rm"))
+                            .on_press(|_: &mut App| {})
+                            .build(&k),
+                    ),
+            )
+            .child(ListRow::new("Disabled Accessory").key("dis-acc").disabled(true).trailing_accessory(Badge::new("Off").build(&k).key("badge")).chevron().on_press(|s: &mut App| s.dis_presses += 1).build(&k))
+            .child(
+                ListRow::new("Disabled Mixed")
+                    .key("dis-mixed")
+                    .disabled(true)
+                    .trailing_accessory(Badge::new("Old").build(&k).key("badge"))
+                    .trailing(IconButton::new(k.glyph.close).label("Clear").control_size(ControlSize::Small).on_press(|s: &mut App| s.trailing_presses += 1).build(&k).key("act"))
+                    .on_press(|s: &mut App| s.dis_presses += 1)
+                    .build(&k),
+            )
+            .child(ListRow::new("Mini").key("c-mini").control_size(ControlSize::Mini).chevron().build(&k))
+            .child(ListRow::new("Small").key("c-small").control_size(ControlSize::Small).chevron().build(&k))
+            .child(ListRow::new("Regular").key("c-regular").control_size(ControlSize::Regular).chevron().build(&k))
+            .child(ListRow::new("Large").key("c-large").control_size(ControlSize::Large).chevron().build(&k))
+            .child(ListRow::new("XL").key("c-xl").control_size(ControlSize::ExtraLarge).chevron().build(&k))
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (400.0, 500.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let els = rt.elements();
+    // RTL single accessory row: chevron | badge | content | leading, symmetric edge insets.
+    let (rtl_plain_lead, rtl_acc) = (by_path(&els, "/rtl-plain/leading").rect, by_path(&els, "/rtl-acc").rect);
+    let (rtl_acc_lead, rtl_acc_content) = (by_path(&els, "/rtl-acc/leading").rect, by_path(&els, "/rtl-acc/content").rect);
+    let rtl_acc_badge = by_path(&els, "/rtl-acc/trailing-accessory/badge").rect;
+    let rtl_acc_chev = by_path(&els, "/rtl-acc/trailing-accessory/chevron").rect;
+    assert!(rtl_acc_chev[0] + rtl_acc_chev[2] <= rtl_acc_badge[0] + 0.01);
+    assert!(rtl_acc_badge[0] + rtl_acc_badge[2] <= rtl_acc_content[0] + 0.01);
+    assert!(rtl_acc_content[0] + rtl_acc_content[2] <= rtl_acc_lead[0] + 0.01);
+    let (left_pad, right_pad) = (rtl_acc_chev[0] - rtl_acc[0], (rtl_acc[0] + rtl_acc[2]) - (rtl_acc_lead[0] + rtl_acc_lead[2]));
+    assert!((left_pad - right_pad).abs() < 0.5, "symmetric RTL insets: {left_pad} vs {right_pad}");
+    assert!(((rtl_plain_lead[0] + rtl_plain_lead[2]) - (rtl_acc_lead[0] + rtl_acc_lead[2])).abs() < 0.5);
+
+    // RTL mixed composite row: trailing | [accessory | content | leading].
+    let (rtl_mix_trail, rtl_mix_trig) = (by_path(&els, "/rtl-mixed/trailing").rect, by_path(&els, "/rtl-mixed/trigger").rect);
+    let rtl_mix_acc = by_path(&els, "/rtl-mixed/trigger/trailing-accessory").rect;
+    let (rtl_mix_content, rtl_mix_lead) = (by_path(&els, "/rtl-mixed/trigger/content").rect, by_path(&els, "/rtl-mixed/trigger/leading").rect);
+    assert!(rtl_mix_trail[0] + rtl_mix_trail[2] <= rtl_mix_trig[0] + 0.01);
+    assert!(rtl_mix_acc[0] + rtl_mix_acc[2] <= rtl_mix_content[0] + 0.01);
+    assert!(rtl_mix_content[0] + rtl_mix_content[2] <= rtl_mix_lead[0] + 0.01);
+
+    // Disabled accessory row dims entire row including chevron; mixed dims trigger+accessory only.
+    let dis_acc = by_path(&els, "/dis-acc");
+    let dis_chev = by_path(&els, "/dis-acc/trailing-accessory/chevron");
+    assert!(!dis_acc.focusable && (dis_acc.layer_opacity - 0.5).abs() < 0.01 && (dis_chev.layer_opacity - 0.5).abs() < 0.01);
+    let dis_mix_badge = by_path(&els, "/dis-mixed/trigger/trailing-accessory/badge");
+    let dis_mix_act = by_path(&els, "/dis-mixed/trailing/act");
+    assert!((dis_mix_badge.layer_opacity - 0.5).abs() < 0.01);
+    assert!((dis_mix_act.layer_opacity - 1.0).abs() < 0.01, "interactive trailing stays undimmed");
+    let (dis_chev_rect, dis_mix_badge_rect, dis_mix_act_rect) = (dis_chev.rect, dis_mix_badge.rect, dis_mix_act.rect);
+
+    for (key, expected) in [("c-mini", 12.0), ("c-small", 12.0), ("c-regular", 14.0), ("c-large", 16.0), ("c-xl", 16.0)] {
+        let r = by_path(&els, &format!("/{key}/trailing-accessory/chevron")).rect;
+        assert!((r[2] - expected).abs() < 0.01 && (r[3] - expected).abs() < 0.01, "{key}: {r:?}");
+    }
+    drop(els);
+
+    // RTL physical-left chevron hovers and fires on_press; disabled accessory blocks hover and click.
+    let (rcx, rcy) = rect_mid(rtl_acc_chev);
+    hover_at(&mut rt, rcx, rcy);
+    assert!((by_path(&rt.elements(), "/rtl-acc").hover - 1.0).abs() < 0.01);
+    click_rect(&mut rt, rtl_acc_chev);
+    assert_eq!(rt.state.rtl_presses, 1);
+
+    let (dcx, dcy) = rect_mid(dis_chev_rect);
+    hover_at(&mut rt, dcx, dcy);
+    assert_eq!(by_path(&rt.elements(), "/dis-acc").hover, 0.0);
+    click_rect(&mut rt, dis_chev_rect);
+    click_rect(&mut rt, dis_mix_badge_rect);
+    assert_eq!(rt.state.dis_presses, 0);
+    click_rect(&mut rt, dis_mix_act_rect);
+    assert_eq!(rt.state.trailing_presses, 1);
+
+    let tree = rt.accessibility_json();
+    let dis_node = a11y_find(&tree, "dis-acc").expect("dis-acc node");
+    assert!(a11y_states(dis_node).contains(&"disabled") && a11y_actions(dis_node).is_empty());
 }
