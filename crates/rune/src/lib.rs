@@ -258,6 +258,7 @@ pub use file_dialog::FileHandlesResult;
 pub use file_dialog::ScriptedFileDialog;
 pub use frame::capture::CaptureError;
 pub use frame::capture::FramePixels;
+pub use frame::capture::LinearFramePixels;
 pub use frame::encoded::FrameCacheCounts;
 pub use frame::encoded::FrameEncoded;
 pub use frame::encoded::FrameOutcome;
