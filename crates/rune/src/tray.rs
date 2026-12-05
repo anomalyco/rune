@@ -15,9 +15,10 @@
 //!
 //! Linux shows the icon only where a tray host runs (KDE, waybar, most bars; GNOME needs an
 //! extension). Without one, [`Tray::new`] still succeeds and the icon appears once a host
-//! starts; on Windows, if initial registration fails while Explorer is unavailable, the hidden
-//! top-level window stays alive and registers automatically once `TaskbarCreated` arrives. The
-//! Linux backend needs the default `dbus` feature.
+//! starts; call [`Tray::host_shown`] or listen for [`TrayEvent::HostChanged`] to tell whether a
+//! host currently displays it. On Windows, if initial registration fails while Explorer is
+//! unavailable, the hidden top-level window stays alive and registers automatically once
+//! `TaskbarCreated` arrives. The Linux backend needs the default `dbus` feature.
 #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
 use std::sync::Arc;
 
@@ -30,6 +31,9 @@ mod native;
 #[cfg(target_os = "windows")]
 #[path = "tray/win32.rs"]
 mod native;
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+#[path = "tray/sni_state.rs"]
+mod sni_state;
 #[cfg(any(target_os = "windows", test))]
 #[path = "tray/win32_state.rs"]
 mod win32_state;
@@ -126,6 +130,13 @@ pub enum TrayEvent {
     MenuOpened,
     /// A menu item's `id`.
     Menu(String),
+    /// Whether a tray host is currently showing the icon resolved or changed.
+    ///
+    /// Emitted only when [`Tray::host_shown`] transitions to a new `Some(bool)` value (including
+    /// the initial `None -> Some(bool)` resolution on Linux). On Windows, emitted when an icon
+    /// transitions between pending and registered (for example after `TaskbarCreated`). Never
+    /// emitted on macOS, where [`Tray::host_shown`] is `Some(true)` from construction.
+    HostChanged(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -354,6 +365,36 @@ impl Tray {
     pub fn rect(&self) -> Option<[i32; 4]> {
         #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
         { self.native.rect() }
+        #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
+        { None }
+    }
+
+    /// Returns whether a system tray host is currently showing the icon, or `None` while unknown.
+    ///
+    /// - Linux (`dbus` feature): `None` until the initial `org.kde.StatusNotifierWatcher`
+    ///   registration and `IsStatusNotifierHostRegistered` query completes, then `Some(true)` when
+    ///   a watcher is on the session bus with a registered host and `Some(false)` otherwise.
+    ///   Subsequent changes also fire [`TrayEvent::HostChanged`].
+    /// - Windows: `Some(true)` once `Shell_NotifyIconW(NIM_ADD, ...)` succeeds, or `Some(false)`
+    ///   while waiting for Explorer (`TaskbarCreated`). Transitions fire [`TrayEvent::HostChanged`].
+    /// - macOS: always `Some(true)` (the `NSStatusItem` is registered synchronously in
+    ///   [`Tray::new`]).
+    /// - Other platforms: `None`.
+    ///
+    /// ```no_run
+    /// use rune::{Tray, TrayIcon, TraySpec};
+    ///
+    /// let icon = TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]);
+    /// let tray = Tray::new(TraySpec::new("dev.rune.app", "App", icon), |_| {}).unwrap();
+    /// if tray.host_shown() == Some(false) {
+    ///     // No tray host is showing the icon; keep a window open as fallback.
+    /// }
+    /// ```
+    pub fn host_shown(&self) -> Option<bool> {
+        #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "windows"))]
+        { self.native.host_shown() }
+        #[cfg(target_os = "macos")]
+        { Some(true) }
         #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
         { None }
     }

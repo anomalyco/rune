@@ -1,7 +1,11 @@
 //! StatusNotifierItem (`org.kde.StatusNotifierItem`) with a `com.canonical.dbusmenu` menu, on
 //! its own session-bus connection and thread. The watcher is asked to show the item, again
 //! whenever a new watcher takes the name (a bar that starts later or restarts).
-use super::{DBUSMENU_ROOT as ROOT, DbusMenu, DbusMenuValue, Handler, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use super::{
+    DBUSMENU_ROOT as ROOT, DbusMenu, DbusMenuValue, Handler, TrayError, TrayEvent, TrayIcon,
+    TrayItem, TraySpec,
+    sni_state::{HostInput, HostState, classify_watcher_owner_change},
+};
 use crate::platform::portal;
 use async_channel::{Sender, unbounded};
 use futures_lite::{FutureExt, StreamExt};
@@ -31,6 +35,7 @@ struct Model {
     menu: DbusMenu,
     menu_on_primary_click: bool,
     token: Option<String>,
+    host: HostState,
 }
 impl Model {
     fn item_is_menu(&self) -> bool {
@@ -208,15 +213,65 @@ impl Menu {
     async fn layout_updated(emitter: &SignalEmitter<'_>, revision: u32, parent: i32) -> zbus::Result<()>;
 }
 
-/// Asks the watcher to show the item, named by this connection's unique name so the host
-/// finds it at `/StatusNotifierItem`. No watcher means no tray host yet.
-async fn register(conn: &Connection) {
-    let Some(name) = conn.unique_name().map(|n| n.to_string()) else { return };
-    let call = async {
-        let watcher = Proxy::new(conn, WATCHER, WATCHER_PATH, WATCHER).await?;
-        watcher.call::<_, _, ()>("RegisterStatusNotifierItem", &(name.as_str(),)).await
+/// Builds an uncached proxy for `org.kde.StatusNotifierWatcher` so reads of
+/// `IsStatusNotifierHostRegistered` always hit the current bus owner instead of relying on
+/// `PropertiesChanged` (which StatusNotifierWatcher implementations typically do not emit).
+async fn watcher_proxy(conn: &Connection) -> zbus::Result<Proxy<'static>> {
+    zbus::proxy::Builder::<Proxy<'static>>::new(conn)
+        .destination(WATCHER)?
+        .path(WATCHER_PATH)?
+        .interface(WATCHER)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+}
+
+/// Applies `input` to the shared [`HostState`] and emits [`TrayEvent::HostChanged`] without
+/// holding the model lock when the resolved `Option<bool>` changed.
+fn apply_host_input(model: &Shared, on_event: &Handler, input: HostInput) {
+    let changed = model.lock().unwrap_or_else(|e| e.into_inner()).host.apply(input);
+    if let Some(shown) = changed {
+        dispatch_event(on_event, TrayEvent::HostChanged(shown));
+    }
+}
+
+/// Asks the watcher to show the item, named by this connection's unique name so the host finds it
+/// at `/StatusNotifierItem`, then queries `IsStatusNotifierHostRegistered`. Returns
+/// [`HostInput::WatcherAbsent`] when no watcher owns the name on the session bus.
+async fn register_and_probe(conn: &Connection, watcher: &Proxy<'_>) -> HostInput {
+    let Some(name) = conn.unique_name().map(|n| n.to_string()) else {
+        return HostInput::WatcherAbsent;
     };
-    let _ = portal::timeout(RPC_TIMEOUT, call).await;
+    let call = async {
+        match watcher.call::<_, _, ()>("RegisterStatusNotifierItem", &(name.as_str(),)).await {
+            Ok(()) => {}
+            Err(err) if portal::is_unavailable(&err) => return HostInput::WatcherAbsent,
+            Err(_) => {}
+        }
+        match watcher.get_property::<bool>("IsStatusNotifierHostRegistered").await {
+            Ok(host_registered) => HostInput::WatcherQueried { host_registered },
+            Err(err) if portal::is_unavailable(&err) => HostInput::WatcherAbsent,
+            Err(_) => HostInput::WatcherQueried { host_registered: false },
+        }
+    };
+    portal::timeout(RPC_TIMEOUT, call)
+        .await
+        .unwrap_or(HostInput::WatcherQueried { host_registered: false })
+}
+
+/// Re-queries `IsStatusNotifierHostRegistered` after `StatusNotifierHostUnregistered` so
+/// multi-host sessions stay reported as shown while another host remains registered.
+async fn probe_after_unregister(watcher: &Proxy<'_>) -> HostInput {
+    match portal::timeout(
+        RPC_TIMEOUT,
+        watcher.get_property::<bool>("IsStatusNotifierHostRegistered"),
+    )
+    .await
+    {
+        Some(Ok(host_registered)) => HostInput::WatcherQueried { host_registered },
+        Some(Err(err)) if portal::is_unavailable(&err) => HostInput::WatcherAbsent,
+        Some(Err(_)) | None => HostInput::HostUnregistered,
+    }
 }
 
 impl Native {
@@ -231,6 +286,7 @@ impl Native {
             menu: DbusMenu::new(spec.menu),
             menu_on_primary_click: spec.menu_on_primary_click,
             token: None,
+            host: HostState::Unknown,
         }));
         let shared = model.clone();
         let (commands, receiver) = unbounded();
@@ -240,25 +296,36 @@ impl Native {
                 let setup = async {
                     let conn = zbus::connection::Builder::session()?
                         .serve_at(ITEM_PATH, Item { model: model.clone(), on_event: on_event.clone() })?
-                        .serve_at(MENU_PATH, Menu { model: model.clone(), on_event })?
+                        .serve_at(MENU_PATH, Menu { model: model.clone(), on_event: on_event.clone() })?
                         .build().await?;
                     let bus = Proxy::new(&conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
                     let owners = bus.receive_signal_with_args("NameOwnerChanged", &[(0, WATCHER)]).await?;
-                    Ok::<_, zbus::Error>((conn, owners))
+                    let watcher = watcher_proxy(&conn).await?;
+                    let host_registered = watcher.receive_signal("StatusNotifierHostRegistered").await?;
+                    let host_unregistered = watcher.receive_signal("StatusNotifierHostUnregistered").await?;
+                    Ok::<_, zbus::Error>((conn, owners, watcher, host_registered, host_unregistered))
                 };
-                let (conn, mut owners) = match portal::timeout(RPC_TIMEOUT, setup).await {
-                    Some(Ok(v)) => { ready.send(Ok(())).ok(); v }
-                    Some(Err(e)) => { ready.send(Err(backend(e))).ok(); return; }
-                    None => { ready.send(Err(backend("session bus timed out"))).ok(); return; }
-                };
-                register(&conn).await;
+                let (conn, mut owners, watcher, mut host_registered, mut host_unregistered) =
+                    match portal::timeout(RPC_TIMEOUT, setup).await {
+                        Some(Ok(v)) => { ready.send(Ok(())).ok(); v }
+                        Some(Err(e)) => { ready.send(Err(backend(e))).ok(); return; }
+                        None => { ready.send(Err(backend("session bus timed out"))).ok(); return; }
+                    };
+                let initial = register_and_probe(&conn, &watcher).await;
+                if !receiver.is_closed() {
+                    apply_host_input(&model, &on_event, initial);
+                }
                 enum Wake {
                     Command(Option<Command>),
                     Owner(Option<zbus::Message>),
+                    HostRegistered(Option<zbus::Message>),
+                    HostUnregistered(Option<zbus::Message>),
                 }
                 loop {
                     let next = async { Wake::Command(receiver.recv().await.ok()) }
                         .or(async { Wake::Owner(owners.next().await) })
+                        .or(async { Wake::HostRegistered(host_registered.next().await) })
+                        .or(async { Wake::HostUnregistered(host_unregistered.next().await) })
                         .await;
                     match next {
                         Wake::Command(Some(Command::LayoutUpdated { item_is_menu_changed })) => {
@@ -288,10 +355,36 @@ impl Native {
                             model.lock().unwrap().title = title;
                             if let Ok(emitter) = SignalEmitter::new(&conn, ITEM_PATH) { Item::new_title(&emitter).await.ok(); }
                         }
-                        Wake::Command(None) | Wake::Owner(None) => break,
+                        Wake::Command(None)
+                        | Wake::Owner(None)
+                        | Wake::HostRegistered(None)
+                        | Wake::HostUnregistered(None) => break,
                         Wake::Owner(Some(changed)) => {
-                            let owner = changed.body().deserialize::<(String, String, String)>().map(|(_, _, new)| new);
-                            if owner.is_ok_and(|new| !new.is_empty()) { register(&conn).await; }
+                            if let Ok((name, _, new_owner)) =
+                                changed.body().deserialize::<(String, String, String)>()
+                                && let Some(has_owner) =
+                                    classify_watcher_owner_change(&name, &new_owner, WATCHER)
+                            {
+                                let input = if has_owner {
+                                    register_and_probe(&conn, &watcher).await
+                                } else {
+                                    HostInput::WatcherAbsent
+                                };
+                                if !receiver.is_closed() {
+                                    apply_host_input(&model, &on_event, input);
+                                }
+                            }
+                        }
+                        Wake::HostRegistered(Some(_)) => {
+                            if !receiver.is_closed() {
+                                apply_host_input(&model, &on_event, HostInput::HostRegistered);
+                            }
+                        }
+                        Wake::HostUnregistered(Some(_)) => {
+                            let input = probe_after_unregister(&watcher).await;
+                            if !receiver.is_closed() {
+                                apply_host_input(&model, &on_event, input);
+                            }
                         }
                     }
                 }
@@ -336,6 +429,9 @@ impl Native {
         if let Some(c) = &self.commands { c.try_send(Command::Title(title)).ok(); }
     }
     pub(super) fn rect(&self) -> Option<[i32; 4]> { None }
+    pub(super) fn host_shown(&self) -> Option<bool> {
+        self.model.lock().unwrap_or_else(|e| e.into_inner()).host.host_shown()
+    }
 }
 
 impl Drop for Native {
