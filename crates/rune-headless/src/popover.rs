@@ -6,8 +6,7 @@ use rune::{El, HasPopup, Tx, row};
 
 use super::dismiss::Dismiss;
 use super::floating::FloatingPlacement;
-use crate::overlays::overlay::{content_key, scrim_key, trigger_key};
-use crate::{Placement, nonblank};
+use crate::{Placement, content_key, nonblank, scrim_key, trigger_key};
 
 /// Headless anchored popover builder.
 ///

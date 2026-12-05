@@ -81,7 +81,7 @@ jobs:
           status=0
           cargo test -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text --lib --no-fail-fast || status=1
           cargo test -j 2 -p rune --lib --no-fail-fast || status=1
-          cargo test -p rune-mermaid --lib --no-fail-fast || status=1
+          cargo test -p rune-headless -p rune-mermaid --lib --no-fail-fast || status=1
           cargo test -j 2 -p rune-kit --lib --no-fail-fast || status=1
           exit "$status"
       - name: Run rune-cli unit and integration tests
@@ -106,7 +106,7 @@ jobs:
           cache-on-failure: true
       - name: Run unit test suites (WARP)
         run: >-
-          cargo test -p rune -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-mermaid -p rune-kit
+          cargo test -p rune -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-headless -p rune-mermaid -p rune-kit
           --lib --no-fail-fast
       - name: Run rune-cli unit and integration tests
         run: cargo test -p rune-cli --all-targets --no-fail-fast

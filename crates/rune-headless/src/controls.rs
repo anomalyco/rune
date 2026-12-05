@@ -4,8 +4,7 @@
 
 use rune::{El, HasPopup, Tx};
 
-use crate::controls::actions::format_shortcut;
-use crate::{Acts, nonblank};
+use crate::{Acts, format_shortcut, nonblank};
 
 /// Headless button wrapping an arbitrary visual [`El`] with `role="button"`, focusability,
 /// keyboard activation (`Space` and optional `Enter`), ARIA states (`aria-expanded`,

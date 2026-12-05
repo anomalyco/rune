@@ -8,6 +8,7 @@ autotests = false
 
 [dependencies]
 rune = { workspace = true }
+rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
 rune-highlights = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }

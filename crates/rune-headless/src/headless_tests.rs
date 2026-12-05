@@ -4,7 +4,6 @@ use rune::{
 };
 
 use super::*;
-use crate::{Acts, ButtonSkin, ButtonVariant, Grip, Kit, Placement, State, over, popover, press_over, root};
 
 fn key(k: Key) -> KeyEvent {
     KeyEvent { key: k, mods: Mods::default() }
@@ -112,10 +111,10 @@ fn roving_focus_horizontal_rtl_typeahead_and_activation() {
 fn floating_placement_matches_anchor_rect_flips_shifts_and_respects_flags() {
     let win = (400.0, 300.0);
 
-    // Default FloatingPlacement matches popover::anchor_rect.
+    // Default FloatingPlacement flips above when below overflows the window.
     let trigger = [20.0, 250.0, 60.0, 270.0];
     let res = FloatingPlacement::new(Placement::BottomStart).gap(4.0).compute(trigger, (100.0, 80.0), win);
-    assert_eq!(res.rect, popover::anchor_rect(trigger, (100.0, 80.0), Placement::BottomStart, 4.0, win));
+    assert_eq!(res.rect, [20.0, 166.0, 120.0, 246.0]);
     assert!(res.flipped_side);
     assert_eq!(res.side, Side::Top);
     assert_eq!(res.placement, Placement::TopStart);
@@ -602,27 +601,24 @@ fn headless_menu_anchored_and_vertical_tabs_parts() {
 }
 
 #[test]
-fn public_reusable_utilities_work_together_for_custom_controls() {
-    let k = Kit::neutral(true);
-    let skin = ButtonSkin::for_variant(&k, ButtonVariant::Contrast);
+fn headless_non_visual_helpers_work_without_kit() {
     let mut acts = Acts::new();
     assert!(acts.is_empty());
     acts.press(|_: &mut ()| {});
     assert!(!acts.is_empty());
-
-    let custom = skin.paint(&k, el().size(80.0, 28.0), State::Rest, true);
-    let custom = k.disabled_dim(k.focus_ring_state(custom, 2.0, 2.0, false), false);
-    let _ = acts.apply(custom, true);
-
-    let blended = over(k.c.hover, k.c.bg_base);
-    assert!(blended.a >= k.c.bg_base.a);
-    let p_over = press_over(k.c.hover, k.c.pressed);
-    assert!((0.0..=1.0).contains(&p_over.a));
+    let _ = acts.apply(el().size(80.0, 28.0), true);
 
     let mut grip = Grip::default();
     assert_eq!(grip.press(42usize, Some([0.0, 0.0])), None);
     assert!(grip.is_held());
     assert_eq!(grip.release(), Some(42));
+
+    assert_eq!(nonblank("  "), None);
+    assert_eq!(nonblank("Save"), Some("Save".to_owned()));
+    assert_eq!(trigger_key("menu"), "menu-trigger");
+    assert_eq!(scrim_key("menu"), "menu-scrim");
+    assert_eq!(content_key("menu"), "menu-content");
+    assert!(!format_shortcut("CmdOrCtrl+S").is_empty());
 }
 
 #[test]

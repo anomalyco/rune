@@ -4,8 +4,7 @@ use std::rc::Rc;
 
 use rune::{El, Tx};
 
-use crate::overlays::overlay::{dismissal, dismissal_tx};
-use crate::{scrim, scrim_tx};
+use crate::{dismissal, dismissal_tx, scrim, scrim_tx};
 
 /// A full-window transparent press target mounted under an open overlay so primary or secondary
 /// presses outside dismiss it.

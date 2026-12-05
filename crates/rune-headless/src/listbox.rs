@@ -161,20 +161,20 @@ impl ListboxItem {
 
     /// Wires a single non-focusable `option` row for virtualized listboxes whose keys are stamped
     /// by `El::virtual_rows` and whose focus remains in an external field.
-    pub(crate) fn build_virtual_option(mut self, index: usize, count: usize, active: bool) -> El {
+    pub fn build_virtual_option(mut self, index: usize, count: usize, active: bool) -> El {
         let v = self.visual.take().unwrap_or_else(el);
         self.apply_to(v, ItemWire { default_role: "option", key: None, position: Some((index, count)), focusable: false, active, emit_aria_selected: false, preserve_blank_label: false })
     }
 
     /// Wires a single focusable `menuitem` (or checkable/radio override) keyed `key`.
-    pub(crate) fn build_menu_item(mut self, key: String, active: bool) -> El {
+    pub fn build_menu_item(mut self, key: String, active: bool) -> El {
         let v = self.visual.take().unwrap_or_else(el);
         self.apply_to(v, ItemWire { default_role: "menuitem", key: Some(key), position: None, focusable: true, active, emit_aria_selected: false, preserve_blank_label: false })
     }
 
     /// Wires a single focusable `menuitem` preserving its existing key and non-empty label when
     /// this item's label is blank (for menubar triggers).
-    pub(crate) fn build_menu_item_unkeyed(mut self, active: bool) -> El {
+    pub fn build_menu_item_unkeyed(mut self, active: bool) -> El {
         let v = self.visual.take().unwrap_or_else(el);
         self.apply_to(v, ItemWire { default_role: "menuitem", key: None, position: None, focusable: true, active, emit_aria_selected: false, preserve_blank_label: true })
     }
@@ -242,17 +242,20 @@ impl Listbox {
         self
     }
 
-    pub(crate) fn as_menubar(mut self) -> Self {
+    /// Switches the container role to `menubar` with horizontal `menuitem` rows.
+    pub fn as_menubar(mut self) -> Self {
         self.container_role = "menubar";
         self.item_role = "menuitem";
         self.orientation = Orientation::Horizontal;
         self
     }
 
-    pub(crate) fn focus_group(mut self, enabled: bool) -> Self { self.focus_group = enabled; self }
-    pub(crate) fn emit_orientation(mut self, emit: bool) -> Self { self.emit_orientation = emit; self }
+    /// Whether the container calls `El::focus_group()` (default `true`).
+    pub fn focus_group(mut self, enabled: bool) -> Self { self.focus_group = enabled; self }
+    /// Whether the container emits an accessibility orientation attribute (default `true`).
+    pub fn emit_orientation(mut self, emit: bool) -> Self { self.emit_orientation = emit; self }
     /// Returns `active` only when it is in bounds and refers to an enabled item.
-    pub(crate) fn clamp_active(active: Option<usize>, count: usize, is_disabled: impl Fn(usize) -> bool) -> Option<usize> {
+    pub fn clamp_active(active: Option<usize>, count: usize, is_disabled: impl Fn(usize) -> bool) -> Option<usize> {
         active.filter(|&i| i < count && !is_disabled(i))
     }
 
@@ -701,8 +704,10 @@ impl Menu {
         self
     }
 
-    pub(crate) fn emit_orientation(mut self, emit: bool) -> Self { self.listbox = self.listbox.emit_orientation(emit); self }
-    pub(crate) fn wire_trigger(&self, trigger: El) -> El {
+    /// Whether the menu container emits an accessibility orientation attribute (default `true`).
+    pub fn emit_orientation(mut self, emit: bool) -> Self { self.listbox = self.listbox.emit_orientation(emit); self }
+    /// Wires `expanded`, `has_popup(Menu)`, and `controls` onto a menu trigger element.
+    pub fn wire_trigger(&self, trigger: El) -> El {
         trigger.expanded(self.open).has_popup(HasPopup::Menu).controls(self.listbox.key.clone())
     }
 
@@ -714,7 +719,7 @@ impl Menu {
     /// Builds the trigger in place and mounts the menu as an anchored modal overlay in `layer`
     /// while `open` is true.
     pub fn build_anchored(mut self, layer: &mut Vec<El>) -> El {
-        self.listbox.key = crate::overlays::overlay::content_key(&self.key);
+        self.listbox.key = crate::content_key(&self.key);
         let mut pop = Popover::new(self.key)
             .open(self.open)
             .floating(self.floating)

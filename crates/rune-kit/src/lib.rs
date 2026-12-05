@@ -22,11 +22,8 @@ mod containers;
 mod controls;
 pub mod diff;
 mod feedback;
-pub mod grip;
-pub mod headless;
 pub mod image_zoom;
 pub mod line_selection;
-pub mod list_nav;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 #[cfg(feature = "math")]
@@ -136,7 +133,13 @@ pub use feedback::Progress;
 pub use feedback::ProgressCircle;
 pub use feedback::Skeleton;
 pub use feedback::Spinner;
-pub use grip::Grip;
+pub use rune_headless as headless;
+pub use rune_headless::Acts;
+pub use rune_headless::Grip;
+pub use rune_headless::grip;
+pub use rune_headless::list_nav;
+pub use rune_headless::root;
+pub(crate) use rune_headless::nonblank;
 pub use headless::DisclosureEffect;
 pub use headless::DisclosureEvent;
 pub use headless::DisclosurePhase;
@@ -305,7 +308,7 @@ pub use tree::natural_cmp;
 pub use zoom_pan::Canvas;
 pub use zoom_pan::ZoomPan;
 
-use rune::{Color, El, Shadow, Tx};
+use rune::{Color, El, Shadow};
 
 /// A forced visual state (Storybook's `data-state`). `Rest` lets the runtime drive hover/press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -329,44 +332,6 @@ pub enum ControlSize {
     Regular,
     Large,
     ExtraLarge,
-}
-
-type Apply = Box<dyn FnOnce(El) -> El>;
-
-/// Handlers collected by a builder and attached to its root once built (unless disabled).
-#[derive(Default)]
-pub struct Acts(Vec<Apply>);
-
-impl Acts {
-    /// Creates an empty handler collection.
-    pub fn new() -> Self {
-        Self(Vec::new())
-    }
-    /// Returns whether no handlers have been registered.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    /// Queues a state-typed press handler.
-    pub fn press<S: 'static>(&mut self, f: impl Fn(&mut S) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press(f)));
-    }
-    /// Queues a state-typed press handler receiving [`Tx`].
-    pub fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx(f)));
-    }
-    /// Queues a state-independent press handler receiving [`Tx`].
-    pub fn press_tx_any(&mut self, f: impl Fn(&mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx_any(f)));
-    }
-    /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
-    pub fn apply(self, mut e: El, enabled: bool) -> El {
-        if enabled {
-            for f in self.0 {
-                e = f(e);
-            }
-        }
-        e
-    }
 }
 
 /// Paints a list of box-shadow layers on `e`.
@@ -404,20 +369,6 @@ pub fn over(top: Color, bottom: Color) -> Color {
     Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a }
 }
 
-/// `s` when it says something after trimming, else `None`: one rule for every accessible name a
-/// builder takes, where a blank title means "unnamed".
-pub(crate) fn nonblank(s: impl Into<String>) -> Option<String> {
-    let s = s.into();
-    (!s.trim().is_empty()).then_some(s)
-}
-
-/// Mounts overlays above `base`: `base` fills the window and each overlay follows it in paint
-/// and hit order. Place dialog/popover/menu/select/tooltip contents and toast regions here.
-pub fn root(base: El, overlays: impl IntoIterator<Item = El>) -> El {
-    let within = base.hover_within_curves();
-    let root = rune::el().key("kit-root").w_full().h_full().child(base.w_full().h_full()).children(overlays);
-    match within {
-        Some((enter, exit)) => root.hover_motion_within(enter, exit),
-        None => root,
-    }
-}
+#[cfg(test)]
+#[path = "headless_parity_tests.rs"]
+mod headless_parity_tests;
