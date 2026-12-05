@@ -102,7 +102,7 @@ pub use rest::register_thread_rest_hook;
 mod scroll;
 pub(crate) mod selection;
 pub(crate) mod shared_state;
-pub(crate) use shared_state::{HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+pub(crate) use shared_state::{HeadlessLifecycle, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
 pub(crate) mod subtree_capture;
 mod system_settings;
 mod text_fill;

@@ -7,14 +7,26 @@ use crate::{App, ElementInfo, Env, Runtime};
 impl<S: 'static> App<S> {
     /// A runtime for this app with no window, as a headless render builds it: the state from
     /// `AppSpec::init` (or [`App::init`]'s closure), `AppSpec::setup` given a waker that does
-    /// nothing, the app's fonts, `poll` and `on_key`, any startup [`App::shared_window`] specs
-    /// materialized for [`Runtime::with_window`] / [`Runtime::shared_window_keys`] /
-    /// [`Runtime::request_close_window`], and its [`App::playground`] attached, closed, if it's
-    /// enabled (by default, in debug builds, so in `cargo test`). Nothing is read from the
-    /// command line. Call [`Runtime::frame`] to build the first frame.
+    /// nothing, the app's fonts, `poll` and `on_key`, its main-window close/quit hooks
+    /// ([`App::on_close_request`], [`App::on_quit_request`],
+    /// [`App::on_quit_request_with_reason`], [`App::on_close`], [`App::on_quit`]) for
+    /// [`Runtime::request_close`] / [`Runtime::request_quit`], any startup
+    /// [`App::shared_window`] specs materialized for [`Runtime::with_window`] /
+    /// [`Runtime::shared_window_keys`] / [`Runtime::request_close_window`], and its
+    /// [`App::playground`] attached, closed, if it's enabled (by default, in debug builds, so in
+    /// `cargo test`). Nothing is read from the command line. Call [`Runtime::frame`] to build
+    /// the first frame.
     pub fn headless_runtime(mut self, size: (f32, f32), env: Env) -> Runtime<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
+        let lifecycle = crate::runtime::HeadlessLifecycle {
+            on_close_request: self.on_close_request,
+            on_quit_request: self.on_quit_request,
+            on_close: self.on_close,
+            on_quit: self.on_quit,
+            closed: false,
+            quit_reason: None,
+        };
         let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&self);
         let startup_shared: Vec<_> = std::mem::take(&mut self.windows)
             .into_iter()
@@ -29,6 +41,7 @@ impl<S: 'static> App<S> {
             rt.attach_playground(Live::new(playground, &spec, false));
         }
         rt.headless_chrome(chrome, titlebar, borderless);
+        rt.attach_headless_lifecycle(lifecycle);
         rt.attach_headless_shared_windows(shared_defaults, env, startup_shared);
         *rt
     }

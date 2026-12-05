@@ -113,6 +113,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &super::PanicReport, &mut Tx)>>,
     pub(crate) playground: Option<Box<crate::playground::Live<S>>>,
     pub(crate) shared_windows: Option<Box<super::shared_state::HeadlessSharedState<S>>>,
+    pub(crate) headless_lifecycle: Option<Box<super::shared_state::HeadlessLifecycle<S>>>,
 }
 
 impl<S: 'static> RuntimeHooks<S> {
@@ -135,6 +136,7 @@ impl<S: 'static> RuntimeHooks<S> {
             on_panic: None,
             playground: None,
             shared_windows: None,
+            headless_lifecycle: None,
         }
     }
 }
