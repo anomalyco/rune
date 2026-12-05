@@ -74,7 +74,7 @@ fn horizontal_scroll_auto_help_only_when_truncated_or_hidden() {
             .overflow(TabOverflow::Scroll { fade_width: 16.0 })
             .tab_max_width(s.max_w)
             .active(Some("active-long"))
-            .on_close(|_, _, _| {})
+            .on_close(|_: &mut S, _, _| {})
             .tabs([
                 TabItem::new("short", "Proje1"),
                 TabItem::new("tiny-plain", "Hi").closable(false),
@@ -155,7 +155,7 @@ fn horizontal_shrink_then_scroll_full_borderline_compact_icon_only_and_pinned() 
                 fade_width: 16.0,
             })
             .active(Some("active-long"))
-            .on_close(|_, _, _| {})
+            .on_close(|_: &mut S, _, _| {})
             .tabs([
                 TabItem::new("pin", PIN_TITLE).pinned(true),
                 TabItem::new("short", "Home"),
@@ -254,7 +254,7 @@ fn vertical_strip_supports_title_subtitle_and_pinned_auto_help() {
         let k = Kit::neutral(true);
         let strip = TabStrip::new("side", TabOrientation::Vertical)
             .active(Some("active"))
-            .on_close(|_, _, _| {})
+            .on_close(|_: &mut S, _, _| {})
             .tabs([
                 TabItem::new("pin", "Pinned Vertical").pinned(true),
                 TabItem::new("short", "App").subtitle("core"),
@@ -307,7 +307,7 @@ fn explicit_help_overrides_without_shadowing_and_empty_suppresses() {
                 pinned_width: 36.0,
                 fade_width: 16.0,
             })
-            .on_close(|_, _, _| {})
+            .on_close(|_: &mut S, _, _| {})
             .tabs([
                 TabItem::new("pin-custom", "Pinned").pinned(true).help("Custom pinned tip"),
                 TabItem::new("pin-muted", "Pinned").pinned(true).help(""),
@@ -316,7 +316,7 @@ fn explicit_help_overrides_without_shadowing_and_empty_suppresses() {
                 TabItem::new("decorated", LONG).help("").decorate(|e, _| e.help("From decorate")),
             ])
             .build(&k);
-        let compact = TabStrip::new("c", TabOrientation::Horizontal)
+        let compact = TabStrip::<S>::new("c", TabOrientation::Horizontal)
             .overflow(TabOverflow::ShrinkThenScroll {
                 min_width: 54.0,
                 max_width: 54.0,
@@ -328,7 +328,7 @@ fn explicit_help_overrides_without_shadowing_and_empty_suppresses() {
                 TabItem::new("c-muted", "Beta").help(""),
             ])
             .build(&k);
-        let vert = TabStrip::new("v", TabOrientation::Vertical)
+        let vert = TabStrip::<S>::new("v", TabOrientation::Vertical)
             .tabs([
                 TabItem::new("v-custom", LONG).subtitle(SUB).help("/abs/file.rs"),
                 TabItem::new("v-muted", LONG).subtitle(SUB).help(""),
@@ -402,7 +402,7 @@ fn strip_toggle_and_inline_editor_suppress_auto_help_and_lazy_tabs_match() {
 
     fn view(s: &S, _: &mut rune::Cx<S>) -> El {
         let k = Kit::neutral(true);
-        let opt_out = TabStrip::new("off", TabOrientation::Horizontal)
+        let opt_out = TabStrip::<S>::new("off", TabOrientation::Horizontal)
             .help_when_truncated(false)
             .overflow(TabOverflow::ShrinkThenScroll {
                 min_width: 120.0,
@@ -416,7 +416,7 @@ fn strip_toggle_and_inline_editor_suppress_auto_help_and_lazy_tabs_match() {
                 TabItem::new("off-explicit", LONG).help("Still shown"),
             ])
             .build(&k);
-        let opt_out_compact = TabStrip::new("off-c", TabOrientation::Horizontal)
+        let opt_out_compact = TabStrip::<S>::new("off-c", TabOrientation::Horizontal)
             .help_when_truncated(false)
             .overflow(TabOverflow::ShrinkThenScroll {
                 min_width: 54.0,
@@ -426,19 +426,19 @@ fn strip_toggle_and_inline_editor_suppress_auto_help_and_lazy_tabs_match() {
             })
             .tabs([TabItem::new("off-compact", "Compact Off")])
             .build(&k);
-        let editing_compact = TabStrip::new("ed-c", TabOrientation::Horizontal)
+        let editing_compact = TabStrip::<S>::new("ed-c", TabOrientation::Horizontal)
             .overflow(TabOverflow::ShrinkThenScroll {
                 min_width: 54.0,
                 max_width: 54.0,
                 pinned_width: 36.0,
                 fade_width: 16.0,
             })
-            .tabs([TabItem::new("ed-compact", "Renaming Compact").editor(text_input(&s.edit_c).key("ed-c-in"))])
+            .tabs([TabItem::new("ed-compact", "Renaming Compact").editor(text_input(&s.edit_c, k.ty.ui_compact).key("ed-c-in"))])
             .build(&k);
-        let editing_vert = TabStrip::new("ed-v", TabOrientation::Vertical)
-            .tabs([TabItem::new("ed-vert", LONG).subtitle(SUB).editor(text_input(&s.edit_v).key("ed-v-in"))])
+        let editing_vert = TabStrip::<S>::new("ed-v", TabOrientation::Vertical)
+            .tabs([TabItem::new("ed-vert", LONG).subtitle(SUB).editor(text_input(&s.edit_v, k.ty.ui_compact).key("ed-v-in"))])
             .build(&k);
-        let lazy = TabStrip::new("lazy", TabOrientation::Horizontal)
+        let lazy = TabStrip::<S>::new("lazy", TabOrientation::Horizontal)
             .overflow(TabOverflow::Scroll { fade_width: 16.0 })
             .tab_max_width(120.0)
             .lazy_tabs(
@@ -473,10 +473,12 @@ fn strip_toggle_and_inline_editor_suppress_auto_help_and_lazy_tabs_match() {
     rt.frame(1.0 / 60.0);
 
     // `help_when_truncated(false)` suppresses automatic tooltips across densities while preserving explicit `.help(...)`.
-    assert_eq!(hover_tip(&mut rt, center(elem_by_key(&rt, "t-off-pin").rect).0, center(elem_by_key(&rt, "t-off-pin").rect).1), None);
+    let (opx, opy) = center(elem_by_key(&rt, "t-off-pin").rect);
+    assert_eq!(hover_tip(&mut rt, opx, opy), None);
     let off_lbl = child_by_suffix(&rt, "t-off-long", "/hovered/label");
     assert_eq!(hover_tip(&mut rt, center(off_lbl.rect).0, center(off_lbl.rect).1), None);
-    assert_eq!(hover_tip(&mut rt, center(elem_by_key(&rt, "t-off-compact").rect).0, center(elem_by_key(&rt, "t-off-compact").rect).1), None);
+    let (ocx, ocy) = center(elem_by_key(&rt, "t-off-compact").rect);
+    assert_eq!(hover_tip(&mut rt, ocx, ocy), None);
     let exp_lbl = child_by_suffix(&rt, "t-off-explicit", "/hovered/label");
     assert_eq!(hover_tip(&mut rt, center(exp_lbl.rect).0, center(exp_lbl.rect).1).as_deref(), Some("Still shown"));
 
