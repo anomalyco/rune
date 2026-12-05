@@ -876,8 +876,9 @@ fn span_style_letter_spacing_overrides_tracking_skips_controls_and_preserves_lin
     let wide = ts.layout_rich_styled(sample, &[], &ss, style, 1.0, None, RichLayoutOptions::new());
     let growth = wide.full_width() - base.full_width();
     assert!((growth - 4.0 * ls).abs() < 0.05, "4 U+202F atoms (controls skipped) should grow by {}, got {growth:.3}", 4.0 * ls);
-    let bm = base.get(0).unwrap().metrics();
-    let wm = wide.get(0).unwrap().metrics();
+    let base_line = base.get(0).unwrap();
+    let wide_line = wide.get(0).unwrap();
+    let (bm, wm) = (base_line.metrics(), wide_line.metrics());
     assert_eq!(wm.line_height.to_bits(), bm.line_height.to_bits());
     assert_eq!(wm.baseline.to_bits(), bm.baseline.to_bits());
 
@@ -915,8 +916,9 @@ fn inline_fit_clamps_smaller_code_pad_with_bidi_isolates_inside_tight_strut() {
         Span::new(code_end, close_end).size(13.5),
     ];
     let with_pad = ts.layout_rich(s, &spans, style, 1.0, None);
-    let pm = plain.get(0).unwrap().metrics();
-    let wm = with_pad.get(0).unwrap().metrics();
+    let plain_line = plain.get(0).unwrap();
+    let pad_line = with_pad.get(0).unwrap();
+    let (pm, wm) = (plain_line.metrics(), pad_line.metrics());
     assert!(
         wm.line_height <= pm.line_height + 1e-3,
         "smaller isolated CodePad must stay within tight strut ({:.3} vs plain {:.3})",
