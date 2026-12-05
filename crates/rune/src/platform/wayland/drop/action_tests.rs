@@ -1,11 +1,12 @@
 //! Tests for Wayland v3 DnD action negotiation: `source_actions`, `DropFeedback` ->
 //! `wl_data_offer.set_actions`, `Move` auto-finish, and `Ask` deferred `finish_drop` lifecycle.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use super::machine::{
     self, DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, Effect, Event,
-    OfferInfo, OfferSet, ReadOutcome, SelectedAction, State, WindowMap,
+    MAX_URI_LIST_BYTES, OfferInfo, OfferSet, ReadOutcome, SelectedAction, State, WindowMap,
     drag_operations_from_wayland_mask, wayland_actions_from_feedback,
     wayland_mask_from_drag_operations,
 };
@@ -20,7 +21,7 @@ fn step_vec(seq: &mut Seq, state: &mut State, event: Event) -> Vec<Effect> {
 }
 
 fn offer_with_actions(id: u32, version: u32, source_actions: DragOperations, selected: SelectedAction) -> OfferInfo {
-    OfferInfo { id, version, has_uri_list: true, source_actions: Some(source_actions), selected_action: selected }
+    OfferInfo { id, version, has_uri_list: true, text_mime: None, source_actions: Some(source_actions), selected_action: selected }
 }
 
 fn enter_hover(
@@ -197,7 +198,7 @@ fn set_feedback_updates_accept_and_set_actions_deduplicates_and_handles_refusal(
         preferred: DND_ACTION_MOVE,
     });
     assert_eq!(reaccept, vec![
-        Effect::AcceptOffer { offer: 41, serial: 10, mime: Some("text/uri-list") },
+        Effect::AcceptOffer { offer: 41, serial: 10, mime: Some(Cow::Borrowed("text/uri-list")) },
         Effect::SetActions { offer: 41, actions: DND_ACTION_COPY | DND_ACTION_MOVE, preferred: DND_ACTION_MOVE },
         Effect::Flush,
     ]);
@@ -362,9 +363,9 @@ fn unresolved_ask_offer_auto_cancels_on_window_close_next_drag_or_seat_gone() {
     assert_eq!(next, vec![
         Effect::DestroyOffer(61),
         Effect::Flush,
-        Effect::AcceptOffer { offer: 62, serial: 20, mime: Some("text/uri-list") },
+        Effect::AcceptOffer { offer: 62, serial: 20, mime: Some(Cow::Borrowed("text/uri-list")) },
         Effect::SetActions { offer: 62, actions: DND_ACTION_COPY, preferred: DND_ACTION_COPY },
-        Effect::StartRead { offer: 62, attempt: next_attempt, phase: super::machine::ReadPhase::Enter },
+        Effect::StartRead { offer: 62, mime: Cow::Borrowed("text/uri-list"), max_bytes: MAX_URI_LIST_BYTES, attempt: next_attempt, phase: super::machine::ReadPhase::Enter },
         Effect::Flush,
     ]);
 

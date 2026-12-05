@@ -273,11 +273,12 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
         (None, None) => true,
         (Some(x), Some(y)) => {
             let crate::el::DropSpec {
-                on_drop, on_drop_handles, accepts, accepts_drag, feedback, on_hover,
+                on_drop, on_drop_handles, on_drop_text, accepts, accepts_drag, feedback, on_hover,
                 on_reject, on_reject_handles, on_reject_hover, on_move, on_hover_within, on_move_within,
             } = &**y;
             x.on_drop.is_some() == on_drop.is_some()
                 && x.on_drop_handles.is_some() == on_drop_handles.is_some()
+                && x.on_drop_text.is_some() == on_drop_text.is_some()
                 && x.accepts.is_some() == accepts.is_some()
                 && x.accepts_drag.is_some() == accepts_drag.is_some()
                 && x.feedback.is_some() == feedback.is_some()

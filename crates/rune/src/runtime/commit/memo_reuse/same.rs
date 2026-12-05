@@ -217,6 +217,7 @@ fn same_drop(
             let crate::el::DropSpec {
                 on_drop,
                 on_drop_handles,
+                on_drop_text,
                 accepts,
                 accepts_drag,
                 feedback,
@@ -230,6 +231,7 @@ fn same_drop(
             } = x.as_ref();
             opt_rc_eq(on_drop, &y.on_drop)
                 && opt_rc_eq(on_drop_handles, &y.on_drop_handles)
+                && opt_rc_eq(on_drop_text, &y.on_drop_text)
                 && opt_rc_eq(accepts, &y.accepts)
                 && opt_rc_eq(accepts_drag, &y.accepts_drag)
                 && opt_rc_eq(feedback, &y.feedback)

@@ -12,12 +12,15 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
     l.apply_pointer_lock_core(rt, focused);
     l.apply_cursor_core(rt, focused);
     #[cfg(target_os = "macos")]
-    if rt.zoom() == 1.0 {
-        l.native.help.sync(&l.window, rt.help_regions());
-    } else {
-        // Window points: the view's times its zoom.
-        let regions: Vec<([f32; 4], String)> = rt.help_regions().iter().map(|(r, t)| (rt.to_window(*r), t.clone())).collect();
-        l.native.help.sync(&l.window, &regions);
+    {
+        crate::platform::macos::drop::set_feedback(&l.window, rt.drop_feedback());
+        if rt.zoom() == 1.0 {
+            l.native.help.sync(&l.window, rt.help_regions());
+        } else {
+            // Window points: the view's times its zoom.
+            let regions: Vec<([f32; 4], String)> = rt.help_regions().iter().map(|(r, t)| (rt.to_window(*r), t.clone())).collect();
+            l.native.help.sync(&l.window, &regions);
+        }
     }
     // The process has one menu theme: the active window's, so its window menu matches it.
     #[cfg(target_os = "windows")]

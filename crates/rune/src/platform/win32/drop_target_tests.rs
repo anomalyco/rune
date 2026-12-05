@@ -657,3 +657,94 @@ fn drop_target_com_methods_contain_panics_and_write_dropeffect_none() {
     drop(guard);
     assert!(DESTS.with(|d| !d.borrow().contains_key(&key)));
 }
+
+#[test]
+fn unicode_text_and_dual_file_text_ole_drags_enqueue_expected_steps() {
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    fn attach_text(data: &IDataObject, text: &str) {
+        let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        // SAFETY: allocates a movable HGLOBAL holding NUL-terminated UTF-16LE bytes and transfers
+        // ownership to `data.SetData` with `fRelease = true`.
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len());
+            assert!(!h.is_null());
+            let ptr = GlobalLock(h);
+            assert!(!ptr.is_null());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
+            GlobalUnlock(h);
+            let format = FORMATETC {
+                cfFormat: CF_UNICODETEXT.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let stg = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: HGLOBAL(h) },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
+            if data.SetData(&format, &stg, true).is_err() {
+                GlobalFree(h);
+                panic!("SetData(CF_UNICODETEXT) failed");
+            }
+        }
+    }
+
+    let win = MessageWindow::new();
+    let key = win.key();
+    let guard = install_hwnd(win.hwnd()).expect("install");
+    let target: IDropTarget = Target { hwnd: key, token: guard.token }.into();
+
+    // 1. Pure text drag emits EnterTextWith then DropTextWith.
+    let text_only = make_data_object(&[]);
+    attach_text(&text_only, "hello win32");
+    let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM calls on our live `IDropTarget` implementation.
+    unsafe {
+        target.DragEnter(&text_only, MODIFIERKEYS_FLAGS(0), POINTL { x: 10, y: 20 }, &mut eff).unwrap();
+    }
+    assert_eq!(eff, DROPEFFECT_COPY);
+    assert!(matches!(take_hwnd(key).as_slice(), [FileStep::EnterTextWith { .. }]));
+
+    let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
+    unsafe {
+        target.Drop(&text_only, MODIFIERKEYS_FLAGS(0), POINTL { x: 10, y: 20 }, &mut eff).unwrap();
+    }
+    assert_eq!(eff, DROPEFFECT_COPY);
+    assert!(matches!(
+        take_hwnd(key).as_slice(),
+        [FileStep::DropTextWith { text, .. }] if text == "hello win32"
+    ));
+
+    // 2. Dual CF_HDROP + CF_UNICODETEXT drag emits EnterFilesAndTextWith and DropFilesAndTextWith.
+    let dual = make_data_object(&["a.txt"]);
+    attach_text(&dual, "a.txt");
+    let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM calls on our live `IDropTarget` implementation.
+    unsafe {
+        target.DragEnter(&dual, MODIFIERKEYS_FLAGS(0), POINTL { x: 12, y: 22 }, &mut eff).unwrap();
+    }
+    assert!(matches!(
+        take_hwnd(key).as_slice(),
+        [FileStep::EnterFilesAndTextWith { paths, .. }] if paths == &[std::path::PathBuf::from("a.txt")]
+    ));
+    let mut eff = DROPEFFECT_COPY;
+    // SAFETY: in-process COM call on our live `IDropTarget` implementation.
+    unsafe {
+        target.Drop(&dual, MODIFIERKEYS_FLAGS(0), POINTL { x: 12, y: 22 }, &mut eff).unwrap();
+    }
+    assert!(matches!(
+        take_hwnd(key).as_slice(),
+        [FileStep::DropFilesAndTextWith { paths, text, .. }]
+            if paths == &[std::path::PathBuf::from("a.txt")] && text == "a.txt"
+    ));
+
+    drop(guard);
+}

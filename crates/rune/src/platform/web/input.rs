@@ -530,7 +530,7 @@ impl Running {
             Some("field_blur") => {
                 if !self.app.rt_mut().web_field_blur(event["key"].as_str().unwrap_or_default()) { return false; }
             }
-            Some("file_drag_over" | "file_drag_leave" | "file_drop") => return self.handle_file_drop(event, window),
+            Some("file_drag_over" | "file_drag_leave" | "file_drop" | "text_drag_over" | "text_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
                 let text = match event["text"].take() {
                     serde_json::Value::String(s) => s,

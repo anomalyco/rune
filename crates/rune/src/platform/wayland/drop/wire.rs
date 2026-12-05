@@ -28,9 +28,11 @@ use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 
+use std::borrow::Cow;
+
 use super::machine::{
-    self, Effect, Event, MAX_URI_LIST_BYTES, OfferId, OfferSet, ReadOutcome, ReadPhase,
-    SelectedAction, State, SurfaceId, URI_LIST_MIME, WindowMap, WindowToken,
+    self, Effect, Event, OfferId, OfferSet, ReadOutcome, ReadPhase,
+    SelectedAction, State, SurfaceId, WindowMap, WindowToken,
 };
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
@@ -329,7 +331,7 @@ impl QueueState {
             match effect {
                 Effect::AcceptOffer { offer, serial, mime } => {
                     if let Some(wl_offer) = self.offers.get(&offer) {
-                        wl_offer.accept(serial, mime.map(str::to_owned));
+                        wl_offer.accept(serial, mime.map(Cow::into_owned));
                     }
                 }
                 Effect::SetActions { offer, actions, preferred } => {
@@ -339,11 +341,11 @@ impl QueueState {
                         wl_offer.set_actions(DndAction::from_bits_truncate(actions), DndAction::from_bits_truncate(preferred));
                     }
                 }
-                Effect::StartRead { offer, attempt, phase } => {
+                Effect::StartRead { offer, mime, max_bytes, attempt, phase } => {
                     if self.tearing_down {
                         continue;
                     }
-                    self.start_read(seat_name, offer, attempt, phase);
+                    self.start_read(seat_name, offer, mime, max_bytes, attempt, phase);
                 }
                 Effect::CancelRead(attempt) => {
                     if let Some(reader) = self.readers.remove(&attempt) {
@@ -372,7 +374,15 @@ impl QueueState {
         }
     }
 
-    fn start_read(&mut self, seat_name: u32, offer: OfferId, attempt: Attempt, phase: ReadPhase) {
+    fn start_read(
+        &mut self,
+        seat_name: u32,
+        offer: OfferId,
+        mime: Cow<'static, str>,
+        max_bytes: usize,
+        attempt: Attempt,
+        phase: ReadPhase,
+    ) {
         let Some(wl_offer) = self.offers.get(&offer) else {
             self.reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome: ReadOutcome::Error }).ok();
             self.wakers.wake();
@@ -383,7 +393,7 @@ impl QueueState {
             self.wakers.wake();
             return;
         };
-        wl_offer.receive(URI_LIST_MIME.to_owned(), write_fd.as_fd());
+        wl_offer.receive(mime.into_owned(), write_fd.as_fd());
         drop(write_fd);
         self.needs_flush = true;
 
@@ -394,7 +404,7 @@ impl QueueState {
             "rune-wayland-drop-read",
             read_fd,
             cancel,
-            MAX_URI_LIST_BYTES,
+            max_bytes,
             phase.timeout(),
             move |outcome| {
                 if reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok() {

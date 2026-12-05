@@ -97,10 +97,31 @@ impl Running {
                 };
                 let changed = {
                     let rt = self.app.rt_mut();
-                    if rt.dragging_files() {
+                    if rt.dragging_files() && !rt.dragging_text() {
                         rt.drag_files_to_with(at, mods, allowed)
                     } else {
                         rt.drag_file_handles_with(at, mods, allowed);
+                        true
+                    }
+                };
+                if changed {
+                    self.commit_drop_frame(window);
+                }
+                let effect = format_drop_effect(self.app.rt().drop_feedback().and_then(|f| f.resolved_operation(mods)));
+                sync_drop(&self.input.handle, effect);
+                changed
+            }
+            Some("text_drag_over") => {
+                let (at, mods, allowed) = {
+                    let rt = self.app.rt();
+                    (drag_point(rt, event), drag_mods(event), parse_effect_allowed(event["allowed"].as_str()))
+                };
+                let changed = {
+                    let rt = self.app.rt_mut();
+                    if rt.dragging_text() {
+                        rt.drag_files_to_with(at, mods, allowed)
+                    } else {
+                        rt.drag_text_with(at, mods, allowed);
                         true
                     }
                 };
@@ -126,6 +147,25 @@ impl Running {
                 };
                 let handles = claim_drop_handles(&event["files"]);
                 self.app.rt_mut().drop_file_handles_with(handles, at, mods, allowed, None);
+                self.commit_drop_frame(window);
+                let claimed = self.app.rt_mut().take_last_drop_claimed();
+                sync_drop_claimed(&self.input.handle, claimed);
+                true
+            }
+            Some("text_drop") => {
+                let Some(text) = event["text"].as_str().filter(|s| !s.is_empty()) else {
+                    if self.app.rt().dragging_files() {
+                        self.app.rt_mut().drag_files_leave();
+                        self.commit_drop_frame(window);
+                    }
+                    sync_drop_claimed(&self.input.handle, false);
+                    return false;
+                };
+                let (at, mods, allowed) = {
+                    let rt = self.app.rt();
+                    (drag_point(rt, event), drag_mods(event), parse_effect_allowed(event["allowed"].as_str()))
+                };
+                self.app.rt_mut().drop_text_with(text, at, mods, allowed, None);
                 self.commit_drop_frame(window);
                 let claimed = self.app.rt_mut().take_last_drop_claimed();
                 sync_drop_claimed(&self.input.handle, claimed);
