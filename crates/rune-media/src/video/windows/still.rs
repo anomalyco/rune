@@ -95,11 +95,11 @@ fn copy(f: &ByteFrame) -> ByteFrame {
 
 /// Balances `CoInitializeEx` on a thumbnail worker thread after COM objects drop.
 #[allow(unsafe_code)]
-struct ComGuard(bool);
+pub(super) struct ComGuard(bool);
 
 #[allow(unsafe_code)]
 impl ComGuard {
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         // SAFETY: initialize MTA COM for this worker thread; matched in `Drop` when `is_ok()`.
         Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
     }

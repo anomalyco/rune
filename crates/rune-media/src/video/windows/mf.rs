@@ -96,7 +96,7 @@ impl Library {
         unsafe { (self.create_attributes)(&mut raw, count).ok().map_err(|e| e.message())?; Ok(IMFAttributes::from_raw(raw)) }
     }
 
-    fn media_type(&self) -> Result<IMFMediaType, String> {
+    pub(super) fn media_type(&self) -> Result<IMFMediaType, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: as `attributes`.
         unsafe { (self.create_media_type)(&mut raw).ok().map_err(|e| e.message())?; Ok(IMFMediaType::from_raw(raw)) }
@@ -305,7 +305,7 @@ pub(super) enum Decode<'a> {
     Cpu,
 }
 
-fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: Decode<'_>) -> Result<IMFSourceReader, String> {
+pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: Decode<'_>) -> Result<IMFSourceReader, String> {
     let attributes = lib.attributes(5)?;
     // SAFETY: plain attribute writes on an object this thread owns.
     unsafe {
@@ -415,7 +415,7 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
 }
 
 /// Caps the video decoder MFT's internal worker threads before streaming starts.
-unsafe fn cap_decoder_threads(reader: &IMFSourceReader, stream: u32) {
+pub(super) unsafe fn cap_decoder_threads(reader: &IMFSourceReader, stream: u32) {
     let Ok(ex) = reader.cast::<IMFSourceReaderEx>() else { return };
     for index in 0..4 {
         let mut category = GUID::zeroed();
@@ -437,7 +437,7 @@ unsafe fn cap_decoder_threads(reader: &IMFSourceReader, stream: u32) {
 }
 
 /// The indexes of the first video and the first audio stream.
-unsafe fn streams(reader: &IMFSourceReader) -> (Option<u32>, Option<u32>) {
+pub(super) unsafe fn streams(reader: &IMFSourceReader) -> (Option<u32>, Option<u32>) {
     let (mut video, mut audio) = (None, None);
     // SAFETY: native type reads on a live reader; an index past the last stream fails.
     unsafe {
@@ -472,7 +472,7 @@ unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<S
     }
 }
 
-fn no_decoder(e: windows::core::Error, what: &str) -> String {
+pub(super) fn no_decoder(e: windows::core::Error, what: &str) -> String {
     match e.code().0 as u32 {
         // MF_E_TOPO_CODEC_NOT_FOUND, MF_E_INVALIDMEDIATYPE
         0xC00D_5212 | 0xC00D_36B4 => format!("no {what} decoder for this codec (Media Foundation has none installed)"),
@@ -481,7 +481,7 @@ fn no_decoder(e: windows::core::Error, what: &str) -> String {
 }
 
 /// Facts about the decoded picture from the reader's NV12 type.
-unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
+pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
     // SAFETY: attribute reads on a live media type.
     unsafe {
         let size = t.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| "video track has no size".to_string())?;
@@ -532,7 +532,7 @@ fn rotation(degrees: u32) -> Orient {
 }
 
 /// The clip's length in seconds, 0 when it doesn't say (a live stream).
-unsafe fn duration(reader: &IMFSourceReader) -> f64 {
+pub(super) unsafe fn duration(reader: &IMFSourceReader) -> f64 {
     // SAFETY: a presentation attribute read; the PROPVARIANT holds a plain integer.
     unsafe {
         match reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) {

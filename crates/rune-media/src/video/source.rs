@@ -101,4 +101,20 @@ impl MediaRequest {
     pub fn thumbnails(self) -> ThumbnailRequest {
         ThumbnailRequest::with_headers(MediaSource::Url(self.url), self.headers)
     }
+    /// Synchronously probes container metadata for this URL, sending the configured request
+    /// headers without creating a [`Player`].
+    ///
+    /// Returns an error on Windows when headers are non-empty (Media Foundation's network source
+    /// does not accept custom headers), and on platforms without a metadata probe backend.
+    ///
+    /// ```no_run
+    /// let info = rune_media::Player::request("https://example.com/clip.mp4")
+    ///     .header("Authorization", "Bearer token")
+    ///     .probe()?;
+    /// # let _ = info;
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn probe(self) -> Result<super::MediaInfo, String> {
+        super::probe::probe_with_headers(&MediaSource::Url(self.url), &self.headers)
+    }
 }

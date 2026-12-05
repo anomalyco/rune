@@ -694,6 +694,7 @@ pub use tray::TrayEvent;
 pub use tray::TrayIcon;
 pub use tray::TrayItem;
 pub use tray::TraySpec;
+pub use video::MediaInfo;
 pub use video::MediaRequest;
 pub use video::MediaSource;
 pub use video::Player;
@@ -703,6 +704,7 @@ pub use video::ThumbnailPrecision;
 pub use video::ThumbnailRequest;
 pub use video::Thumbnails;
 pub use video::Video;
+pub use video::probe_media;
 pub use web_image::WebImageClip;
 pub use web_image::WebImageDraw;
 /// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same

@@ -4,12 +4,14 @@
 mod asset;
 mod park;
 mod port;
+mod probe;
 
 #[cfg(test)]
 pub(super) use asset::extension;
 #[cfg(test)]
 pub(crate) use asset::test_frames;
 pub(super) use asset::{decode, open_thumbnails, probe};
+pub(super) use self::probe::probe_info;
 #[cfg(test)]
 pub(super) use park::{held_capacity, on_kept, parked_free, parked_with};
 

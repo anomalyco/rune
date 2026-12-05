@@ -46,6 +46,7 @@ mod pcm;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod phases;
 mod player;
+mod probe;
 mod source;
 mod thumbnails;
 #[cfg(any(target_os = "macos", test))]
@@ -80,6 +81,8 @@ pub use player::Kind;
 pub use player::Player;
 pub use player::PlayerState;
 pub use player::Video;
+pub use probe::MediaInfo;
+pub use probe::probe_media;
 pub use source::MediaRequest;
 pub use source::MediaSource;
 pub use thumbnails::Thumbnail;
@@ -218,6 +221,8 @@ pub(crate) fn headless_clock() -> Option<f64> {
 
 #[cfg(test)]
 mod clock_tests;
+#[cfg(test)]
+mod probe_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

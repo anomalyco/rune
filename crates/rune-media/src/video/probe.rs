@@ -1,0 +1,143 @@
+//! Synchronous, zero-player-overhead container metadata probing.
+//!
+//! Call [`MediaInfo::probe`] (or [`probe_media`], or
+//! [`MediaRequest::probe`](super::MediaRequest::probe) for URLs with HTTP headers) from a
+//! background worker thread during asset import or indexing to inspect duration, frame duration,
+//! upright display dimensions, audio presence, and wide-gamut color primaries without creating a
+//! [`Player`](super::Player) or image generator.
+
+use super::MediaSource;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use super::Meta;
+use rune_image::ColorGamut;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(super) const UNSUPPORTED: &str = "media probing isn't supported on this platform yet";
+
+/// Container metadata returned by [`MediaInfo::probe`] (and [`probe_media`]) without creating a
+/// [`Player`](super::Player) or decoder session.
+///
+/// Additional fields may be added over time (`#[non_exhaustive]`).
+///
+/// ```no_run
+/// use rune_media::MediaInfo;
+///
+/// let info = MediaInfo::probe("clip.mp4")?;
+/// if let Some((w, h)) = info.natural_size {
+///     println!("{w}x{h} duration={:?} sound={} gamut={:?}", info.duration, info.has_sound, info.gamut);
+/// }
+/// # Ok::<(), String>(())
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct MediaInfo {
+    /// Total duration in seconds when reported as a finite positive length, or `None` when
+    /// unknown (for example live streams or untagged containers).
+    pub duration: Option<f64>,
+    /// Nominal duration of one video frame in seconds when the first video track reports a finite
+    /// positive rate; `None` for audio-only media or streams without a reported rate.
+    pub frame_duration: Option<f64>,
+    /// Upright display dimensions `(width, height)` in pixels with track transform / rotation and
+    /// pixel aspect ratio applied, or `None` for audio-only media.
+    pub natural_size: Option<(u32, u32)>,
+    /// Whether the media contains a playable audio track.
+    pub has_sound: bool,
+    /// Color gamut derived from the first video track's color primaries:
+    /// [`ColorGamut::DisplayP3`] when the track uses Display P3, DCI-P3, or Rec.2020 primaries on
+    /// macOS; otherwise [`ColorGamut::Srgb`].
+    pub gamut: ColorGamut,
+}
+
+impl MediaInfo {
+    /// Synchronously probes container metadata for `source` on the calling thread without
+    /// creating a [`Player`](super::Player) or image generator.
+    ///
+    /// This call performs blocking file or network I/O and is safe to run concurrently from
+    /// background worker threads without touching main-thread UI state.
+    ///
+    /// - **macOS (`AVURLAsset`):** opens local files with
+    ///   `AVAssetReferenceRestrictions::ForbidAll`, rejects unsupported containers (such as
+    ///   `.webm`, `.mkv`, or `.ogg`) immediately without opening `AVFoundation`, reads upright
+    ///   dimensions with `preferredTransform` applied, and checks `CMFormatDescription` color
+    ///   primaries for [`ColorGamut::DisplayP3`].
+    /// - **Windows (Media Foundation):** validates plain local disk paths and direct media
+    ///   container extensions, inspects stream metadata directly without spawning a player
+    ///   thread (with `ColorGamut::Srgb` default).
+    /// - **Other platforms and `wasm32`:** returns `Err(...)` cleanly without panicking.
+    ///
+    /// ```no_run
+    /// use rune_media::MediaInfo;
+    ///
+    /// let info = MediaInfo::probe("capture.mov")?;
+    /// assert!(info.natural_size.is_some() || info.has_sound);
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn probe(source: impl Into<MediaSource>) -> Result<Self, String> {
+        let source = source.into();
+        probe_with_headers(&source, &[])
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub(super) fn from_meta(meta: Meta, gamut: ColorGamut) -> Self {
+        Self {
+            duration: normalize_duration(meta.duration),
+            frame_duration: normalize_frame_duration(meta.frame),
+            natural_size: meta.size.filter(|&(w, h)| w > 0 && h > 0),
+            has_sound: meta.sound,
+            gamut,
+        }
+    }
+}
+
+/// Synchronously probes container metadata for `source` without creating a
+/// [`Player`](super::Player).
+///
+/// Convenience free-function alias for [`MediaInfo::probe`].
+///
+/// ```no_run
+/// let info = rune_media::probe_media("clip.mp4")?;
+/// # let _ = info;
+/// # Ok::<(), String>(())
+/// ```
+pub fn probe_media(source: impl Into<MediaSource>) -> Result<MediaInfo, String> {
+    MediaInfo::probe(source)
+}
+
+pub(super) fn probe_with_headers(source: &MediaSource, headers: &[(String, String)]) -> Result<MediaInfo, String> {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::probe_info(source, headers)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        super::windows::probe_info(source, headers)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (source, headers);
+        Err(UNSUPPORTED.into())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn normalize_duration(seconds: f64) -> Option<f64> {
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn normalize_frame_duration(seconds: Option<f64>) -> Option<f64> {
+    seconds.filter(|s| s.is_finite() && *s > 0.0)
+}
+
+/// Maps an ITU-T H.273 Table 2 (CICP) color-primaries integer code point to [`ColorGamut`].
+///
+/// Rec.2020 (`9`), SMPTE RP 431-2 / DCI-P3 (`11`), and SMPTE EG 432-1 / Display P3 (`12`) map to
+/// [`ColorGamut::DisplayP3`]; all other values (including BT.709 `1` and unspecified `2`) map to
+/// [`ColorGamut::Srgb`].
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn gamut_from_cicp_primaries(code: i32) -> ColorGamut {
+    match code {
+        9 | 11 | 12 => ColorGamut::DisplayP3,
+        _ => ColorGamut::Srgb,
+    }
+}
