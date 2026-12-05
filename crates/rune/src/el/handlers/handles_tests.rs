@@ -76,15 +76,22 @@ fn sizes_and_reexports_are_compact_and_unchanged() {
     assert_eq!(size_of::<EditLens>(), rc_size);
 
     // Both `rune::*` and `rune::el::*` expose the same types.
-    let _: fn(crate::el::StateAccess<'_>) = |_: StateAccess<'_>| {};
-    let _: fn(crate::el::TxHandler) -> TxHandler = |h| h;
-    let _: fn(crate::el::BoolHandler) -> BoolHandler = |h| h;
-    let _: fn(crate::el::KeyHandler) -> KeyHandler = |h| h;
-    let _: fn(crate::el::DragHandler) -> DragHandler = |h| h;
-    let _: fn(crate::el::LayoutHandler) -> LayoutHandler = |h| h;
-    let _: fn(crate::el::StepHandler) -> StepHandler = |h| h;
-    let _: fn(crate::el::ValueHandler) -> ValueHandler = |h| h;
-    let _: fn(crate::el::EditLens) -> EditLens = |h| h;
+    fn assert_same<A: 'static, B: 'static>() {
+        assert_eq!(std::any::TypeId::of::<A>(), std::any::TypeId::of::<B>());
+    }
+    fn same_access<'a>(a: crate::el::StateAccess<'a>) -> StateAccess<'a> {
+        a
+    }
+    let mut dummy = ();
+    assert!(same_access(StateAccess::new(States::one(&mut dummy))).cast::<()>().is_some());
+    assert_same::<crate::el::TxHandler, TxHandler>();
+    assert_same::<crate::el::BoolHandler, BoolHandler>();
+    assert_same::<crate::el::KeyHandler, KeyHandler>();
+    assert_same::<crate::el::DragHandler, DragHandler>();
+    assert_same::<crate::el::LayoutHandler, LayoutHandler>();
+    assert_same::<crate::el::StepHandler, StepHandler>();
+    assert_same::<crate::el::ValueHandler, ValueHandler>();
+    assert_same::<crate::el::EditLens, EditLens>();
 }
 
 #[test]
