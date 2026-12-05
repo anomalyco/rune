@@ -364,10 +364,9 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
     assert!(sec_node.text.as_ref().unwrap().cold.span_styles.is_empty());
 
     // 7. Incompatible with `live_text` (byte-indexed override disables live_text).
-    let live = crate::LiveText::new("updated");
     let mut rt_live = Runtime::new(
-        (),
-        move |_: &(), _| text("hello").key("l").span_baseline_offset(1..2, 4.0).live_text(&live),
+        crate::LiveText::new("updated"),
+        |live: &crate::LiveText, _| text("hello").key("l").span_baseline_offset(1..2, 4.0).live_text(live),
         (200.0, 60.0),
         Env::default(),
     );

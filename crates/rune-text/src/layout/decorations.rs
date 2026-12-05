@@ -125,17 +125,18 @@ impl TextSystem {
                     // one rect, as tall as its widest run, so a thin run in another font doesn't
                     // poke out as a sliver.
                     let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                    let merge = last_bg.is_some_and(|(i, last_base)| {
+                    let merge_idx = last_bg.and_then(|(i, last_base)| {
                         let (d, old_ring) = out[i].paint();
-                        (last_base - run_base).abs() < 0.5
+                        ((last_base - run_base).abs() < 0.5
                             && d.color == bg && old_ring == ring
                             && (d.radius - radius).abs() < 1e-3
                             && d.rect[1] < bot
                             && top < d.rect[1] + d.rect[3]
-                            && (d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.5
+                            && (d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.5)
+                            .then_some(i)
                     });
-                    if merge {
-                        let painted = &mut out[last_bg.unwrap().0];
+                    if let Some(prev_idx) = merge_idx {
+                        let painted = &mut out[prev_idx];
                         let (d, _) = painted.paint();
                         if rect[2] > d.rect[2] {
                             (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
