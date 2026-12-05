@@ -6,16 +6,17 @@ use crate::{App, ElementInfo, Env, Runtime};
 
 impl<S: 'static> App<S> {
     /// A runtime for this app with no window, as a headless render builds it: the state from
-    /// `AppSpec::init` (or [`App::init`]'s closure), `AppSpec::setup` given a waker that does
-    /// nothing, the app's fonts, `poll` and `on_key`, its main-window close/quit hooks
-    /// ([`App::on_close_request`], [`App::on_quit_request`],
-    /// [`App::on_quit_request_with_reason`], [`App::on_close`], [`App::on_quit`]) for
-    /// [`Runtime::request_close`] / [`Runtime::request_quit`], any startup
-    /// [`App::shared_window`] specs materialized for [`Runtime::with_window`] /
-    /// [`Runtime::shared_window_keys`] / [`Runtime::request_close_window`], and its
-    /// [`App::playground`] attached, closed, if it's enabled (by default, in debug builds, so in
-    /// `cargo test`). Nothing is read from the command line. Call [`Runtime::frame`] to build
-    /// the first frame.
+    /// `AppSpec::init` (or [`App::init`]'s closure), `AppSpec::setup` given a thread-safe waker
+    /// routed through the app's [`AppHandle`](crate::AppHandle) queue, the app's fonts, `poll`
+    /// and `on_key`, its [`AppHandle`](crate::AppHandle) update queue drained at the start of
+    /// [`Runtime::frame`], its main-window close/quit hooks ([`App::on_close_request`],
+    /// [`App::on_quit_request`], [`App::on_quit_request_with_reason`], [`App::on_close`],
+    /// [`App::on_quit`]) for [`Runtime::request_close`] / [`Runtime::request_quit`], any startup
+    /// [`App::shared_window`] or [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window)
+    /// specs materialized for [`Runtime::with_window`] / [`Runtime::shared_window_keys`] /
+    /// [`Runtime::request_close_window`], and its [`App::playground`] attached, closed, if it's
+    /// enabled (by default, in debug builds, so in `cargo test`). Nothing is read from the command
+    /// line. Call [`Runtime::frame`] to build the first frame.
     pub fn headless_runtime(mut self, size: (f32, f32), env: Env) -> Runtime<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
@@ -33,16 +34,30 @@ impl<S: 'static> App<S> {
             .filter_map(|w| w.into_shared_spec::<S>().ok())
             .collect();
         crate::credentials::note_headless_runtime();
-        let (spec, state, _, mut runtime) = self.into_parts(None);
+        let (spec, state, shared, mut runtime) = self.into_parts(None);
         runtime.respect_user_font_smoothing = false;
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, std::sync::Arc::new(|| {}), Some(runtime));
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let flag = std::sync::Arc::clone(&woken);
+            shared.core.connect(std::sync::Arc::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }));
+        }
+        let setup_waker = {
+            let core = std::sync::Arc::clone(&shared.core);
+            std::sync::Arc::new(move || core.wake_app())
+        };
+        let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
+        // Keep Live updates on their own `live_pending()` lane (matching desktop hosts) so they do
+        // not trip `AppHandle::wake`'s `woken` flag.
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
         rt.set_window_key(Some("main"));
         if let Some(playground) = playground.filter(Playground::is_enabled) {
             rt.attach_playground(Live::new(playground, &spec, false));
         }
         rt.headless_chrome(chrome, titlebar, borderless);
         rt.attach_headless_lifecycle(lifecycle);
-        rt.attach_headless_shared_windows(shared_defaults, env, startup_shared);
+        rt.attach_headless_shared_windows(shared, woken, shared_defaults, env, startup_shared);
         *rt
     }
 }

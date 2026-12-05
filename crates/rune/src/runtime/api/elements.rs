@@ -16,6 +16,52 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn find(&self, key: &str) -> Option<(f32, f32)> { self.core().find(key) }
 
+    /// Finishes active animations ([`Self::settle_all`]), renders a frame (`1.0 / 60.0` s),
+    /// moves the primary pointer to and clicks the visible centre of the element (or inline link
+    /// or text highlight) named `key`, and renders the resulting frame.
+    ///
+    /// `key` accepts the same selectors as [`Self::find`]: an authored key, a full path, or a
+    /// `/`-separated keyed suffix such as `"slider/knob"`. When `key` is partially clipped by a
+    /// scroll viewport, clipping ancestor, or the window edge, the click lands at the centre of
+    /// its visible intersection.
+    ///
+    /// Returns [`Err(ClickError)`](ClickError) without sending pointer events when `key` matches
+    /// no live (mounted, non-exiting) target, has zero or non-finite drawn size, or is completely
+    /// clipped outside its ancestors' clips and the viewport.
+    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
+        const DT: f64 = 1.0 / 60.0;
+        self.settle_all();
+        self.frame(DT);
+        let (x, y) = self.core().find_click_point(key)?;
+        self.pointer_move(x, y);
+        self.pointer_down(x, y);
+        self.pointer_up(x, y);
+        self.frame(DT);
+        Ok(())
+    }
+
+    /// Calls [`Self::try_click`] and panics with its error message if `key` cannot be clicked.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, col, el};
+    ///
+    /// fn view(_: &u32, _: &mut Cx<u32>) -> El {
+    ///     col().size(200.0, 100.0).child(
+    ///         el().key("save").size(80.0, 32.0).on_press(|n: &mut u32| *n += 1),
+    ///     )
+    /// }
+    ///
+    /// let mut rt = Runtime::new(0u32, view, (200.0, 100.0), Env::new(true, 1.0));
+    /// rt.click("save");
+    /// assert_eq!(rt.state, 1);
+    /// ```
+    #[track_caller]
+    pub fn click(&mut self, key: &str) {
+        if let Err(err) = self.try_click(key) {
+            panic!("{err}");
+        }
+    }
+
     #[inline(always)]
     pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> { self.core().presented(key) }
 

@@ -102,6 +102,12 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.span_box(..)` ranges")
     } else if !t.cold.no_wrap_ranges.is_empty() {
         Some("it has `.no_wrap_range(..)` ranges")
+    } else if !t.cold.case_ranges.is_empty() {
+        Some("it has `.text_case_range(..)` ranges")
+    } else if !t.cold.concealed.is_empty() {
+        Some("it has `.conceal(..)` ranges")
+    } else if !t.cold.replacements.is_empty() {
+        Some("it has `.replace_range(..)` ranges")
     } else if !t.cold.span_styles.is_empty() {
         Some("it has `.span_family(..)` or `.span_features(..)` ranges")
     } else if !t.cold.highlights.is_empty() {
@@ -118,6 +124,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.trailing_on_last_line(..)`")
     } else if !t.cold.line_widgets.is_empty() {
         Some("it has `.line_widget(..)`")
+    } else if t.cold.text_columns.is_active() {
+        Some("it has `.text_columns(..)`")
     } else {
         None
     }
@@ -204,7 +212,7 @@ fn prepare_text(
         t.apply_isolates();
     }
     if input.is_none()
-        && text.as_ref().is_some_and(|t| t.redacted || t.case.is_some() || !t.cold.rings.is_empty())
+        && text.as_ref().is_some_and(|t| t.redacted || t.has_display_projection() || !t.cold.rings.is_empty())
         && let Some(t) = text
     {
         t.apply_case();

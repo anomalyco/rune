@@ -292,6 +292,7 @@ impl TextSystem {
 pub fn resolved_family_of(layout: &TextLayout) -> Option<String> {
     match layout {
         TextLayout::Single(l) => layout_resolved_family(l),
+        TextLayout::Columns(c) => layout_resolved_family(&c.layout),
         TextLayout::Paragraphs(p) => p
             .paragraphs
             .iter()

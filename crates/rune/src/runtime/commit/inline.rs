@@ -251,16 +251,18 @@ pub(in crate::runtime) fn place_inline_children(
         place_line_widgets(taffy, text, nodes, parent_idx, scale);
         return;
     }
-    let Some(crate::text::TextLayout::Single(layout)) = nodes[parent_idx].text_layout.as_ref() else {
+    let Some(laid) = nodes[parent_idx].text_layout.clone() else {
         return;
     };
-    let layout = layout.clone();
-    let flow = TextFlow::Single(&layout);
+    let Some(layout) = laid.single().or_else(|| laid.columns().map(|c| &c.layout)).cloned() else {
+        return;
+    };
+    let flow = laid.view();
     let x0 = nodes[parent_idx].inset[0];
     let x1 = (nodes[parent_idx].local.w - nodes[parent_idx].inset[2]).max(x0);
     let y0 = nodes[parent_idx].inset[1];
     let y1 = (nodes[parent_idx].local.h - nodes[parent_idx].inset[3]).max(y0);
-    let ox = text_x(spec, x0, x1, text_width(layout.full_width()) / scale, flow.flow());
+    let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / scale, flow.flow());
     let oy = text_y(spec, y0, y1, text_height(spec, flow, scale) / scale);
     let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
 
@@ -295,22 +297,25 @@ pub(in crate::runtime) fn place_inline_children(
     // Map direct child ordinal -> placed `[x, y, w, h]` in parent-local points.
     let mut placed: Vec<Option<[f32; 4]>> = vec![None; direct.len()];
     if has_inline {
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::InlineBox(b) = item else { continue };
-                if b.id & INLINE_BOX == 0 {
-                    continue;
-                }
-                let run_idx = (b.id & !INLINE_BOX) as usize;
-                let Some(run) = runs.get(run_idx) else { continue };
-                let ord = run.child as usize;
-                if let Some(slot) = placed.get_mut(ord) {
-                    *slot = Some([
-                        ox + b.x / scale,
-                        oy + b.y / scale,
-                        b.width / scale,
-                        b.height / scale,
-                    ]);
+        for piece in flow.pieces() {
+            for li in piece.line_range() {
+                let Some(line) = piece.layout.get(li) else { continue };
+                for item in line.items() {
+                    let PositionedLayoutItem::InlineBox(b) = item else { continue };
+                    if b.id & INLINE_BOX == 0 {
+                        continue;
+                    }
+                    let run_idx = (b.id & !INLINE_BOX) as usize;
+                    let Some(run) = runs.get(run_idx) else { continue };
+                    let ord = run.child as usize;
+                    if let Some(slot) = placed.get_mut(ord) {
+                        *slot = Some([
+                            ox + (piece.x + b.x) / scale,
+                            oy + (piece.y + b.y) / scale,
+                            b.width / scale,
+                            b.height / scale,
+                        ]);
+                    }
                 }
             }
         }

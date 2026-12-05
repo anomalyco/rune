@@ -3,6 +3,7 @@
 pub(crate) mod box_decos;
 pub(crate) mod cache;
 pub(crate) mod case;
+pub(crate) mod columns;
 pub(crate) mod cursor;
 pub(crate) mod decorations;
 pub(crate) mod hash;

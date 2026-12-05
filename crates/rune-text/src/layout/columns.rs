@@ -1,0 +1,511 @@
+//! Multi-column text flow (CSS `column-count` and `column-gap`) over a single shaped
+//! [`parley::Layout`].
+//!
+//! All columns share one underlying Parley layout wrapped at the computed column width so shaping,
+//! in-place re-breaking on resize, UTF-8 byte offsets, rich span indices, inline boxes, pills,
+//! accessibility text, drag selection, link identity, and clipboard copy remain a single logical
+//! text element without synthetic separators.
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use parley::Layout;
+
+use crate::{Ink, Keep, RichLayoutOptions, Span, TextInput, TextSystem};
+use rune_core::tok::TextStyle;
+
+/// Rounding slack (in device pixels) absorbed when packing [`ColumnPolicy::Sequential`] lines so
+/// `1/64`-px `spec_height` quantization and point-to-device roundtrips never push a line that
+/// measured inside the column box into the next column.
+const SEQUENTIAL_SLACK_PX: f64 = 1.0 / 32.0;
+
+/// How wrapped lines distribute across columns in multi-column text flow
+/// ([`TextColumns`], `El::text_columns_with`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColumnPolicy {
+    /// Minimize the tallest column's height across the configured columns (CSS
+    /// `column-fill: balance`), placing extra lines in earlier columns on ties.
+    #[default]
+    Balanced,
+    /// Fill each column top-to-bottom up to the available height before flowing into the next
+    /// column (CSS `column-fill: auto`). Lines past the last column's height remain in the final
+    /// column; without a finite height constraint, all lines stay in the first column.
+    Sequential,
+}
+
+/// Multi-column text flow configuration: column count, horizontal gutter in logical points, and
+/// breaking [`ColumnPolicy`]. A `count <= 1` disables multi-column flow (single-column).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextColumns {
+    count: u16,
+    gap: f32,
+    policy: ColumnPolicy,
+}
+
+impl Default for TextColumns {
+    #[inline]
+    fn default() -> Self {
+        Self::SINGLE
+    }
+}
+
+impl Eq for TextColumns {}
+
+impl TextColumns {
+    /// Single-column default (`count = 1`, `gap = 0.0`, [`ColumnPolicy::Balanced`]).
+    pub const SINGLE: Self = Self {
+        count: 1,
+        gap: 0.0,
+        policy: ColumnPolicy::Balanced,
+    };
+
+    /// Creates a balanced multi-column configuration with `count` columns separated by `gap`
+    /// logical points. `count <= 1` produces single-column flow; non-finite or negative `gap`
+    /// clamps to `0.0`.
+    #[inline]
+    pub fn new(count: usize, gap: f32) -> Self {
+        let count = count.clamp(1, u16::MAX as usize) as u16;
+        let gap = if count > 1 && gap.is_finite() && gap > 0.0 {
+            gap
+        } else {
+            0.0
+        };
+        Self {
+            count,
+            gap,
+            policy: ColumnPolicy::Balanced,
+        }
+    }
+
+    /// Sets the column breaking [`ColumnPolicy`].
+    #[inline]
+    pub fn policy(mut self, policy: ColumnPolicy) -> Self {
+        if self.count > 1 {
+            self.policy = policy;
+        }
+        self
+    }
+
+    /// Configured column count (`>= 1`).
+    #[inline]
+    pub const fn count(self) -> usize {
+        self.count as usize
+    }
+
+    /// Horizontal gutter between adjacent columns in logical points (`>= 0.0`, always finite).
+    #[inline]
+    pub const fn gap(self) -> f32 {
+        self.gap
+    }
+
+    /// Column breaking policy.
+    #[inline]
+    pub const fn column_policy(self) -> ColumnPolicy {
+        self.policy
+    }
+
+    /// Whether multi-column flow is enabled (`count > 1`).
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        self.count > 1
+    }
+
+    /// Canonical `(count, gap_bits, policy_tag)` tuple for deterministic hashing and comparison.
+    #[doc(hidden)]
+    #[inline]
+    pub fn hash_bits(self) -> (u16, u32, u8) {
+        if !self.is_active() {
+            return (1, 0, 0);
+        }
+        let gap_bits = if self.gap == 0.0 { 0 } else { self.gap.to_bits() };
+        let tag = match self.policy {
+            ColumnPolicy::Balanced => 0,
+            ColumnPolicy::Sequential => 1,
+        };
+        (self.count, gap_bits, tag)
+    }
+}
+
+/// One populated visual column slice inside a [`ColumnLayout`], in device pixels relative to the
+/// text element's layout origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnSlice {
+    /// Non-empty contiguous visual line range inside [`ColumnLayout::layout`].
+    pub lines: Range<usize>,
+    /// Horizontal offset of this column's start edge from the text layout origin (device px).
+    pub x: f32,
+    /// Vertical offset added to lines in `lines` (`-block_min_coord` of `lines.start`), placing
+    /// the column's first line at `y = 0.0` (device px).
+    pub y_offset: f32,
+    /// Track width allocated to this column (device px).
+    pub col_width: f32,
+    /// Rendered vertical span of this column (device px).
+    pub height: f32,
+    /// Content UTF-8 byte range spanned by `lines` (`0..0` when only inline boxes appear).
+    pub byte_range: Range<usize>,
+}
+
+/// A single shaped [`Layout`] partitioned across side-by-side visual columns (in device pixels).
+pub struct ColumnLayout {
+    pub layout: Rc<Layout<Ink>>,
+    pub columns: Vec<ColumnSlice>,
+    pub config: TextColumns,
+    /// Column wrap width in device px.
+    pub col_width: f32,
+    /// Gutter width in device px.
+    pub gap_px: f32,
+    pub(crate) width: f32,
+    pub(crate) full_width: f32,
+    pub(crate) height: f32,
+    pub(crate) rtl: bool,
+}
+
+impl ColumnLayout {
+    /// Per-column wrap width (in device px) for container width `max_width` (in device px).
+    #[inline]
+    pub fn column_width_for(max_width: Option<f32>, config: TextColumns, scale: f32) -> Option<f32> {
+        let w = max_width?;
+        if !config.is_active() {
+            return Some(w);
+        }
+        let n = config.count() as f32;
+        let gap_px = config.gap() * scale;
+        Some(((w - gap_px * (n - 1.0)) / n).max(0.0))
+    }
+
+    /// Partitions all visual lines of `layout` into columns per `config`.
+    ///
+    /// `max_width` and `max_height` are in device pixels. `max_width` determines column track
+    /// spacing (falling back to `layout.full_width()` when `None`); `max_height` bounds each
+    /// column before overflowing to the next when `config.column_policy()` is
+    /// [`ColumnPolicy::Sequential`].
+    pub fn build(
+        layout: Rc<Layout<Ink>>,
+        config: TextColumns,
+        scale: f32,
+        max_width: Option<f32>,
+        max_height: Option<f32>,
+    ) -> Self {
+        Self::build_clamped(layout, config, scale, max_width, max_height, 0)
+    }
+
+    /// Like [`Self::build`], considering at most `max_lines` leading lines (`0` means all lines).
+    pub fn build_clamped(
+        layout: Rc<Layout<Ink>>,
+        config: TextColumns,
+        scale: f32,
+        max_width: Option<f32>,
+        max_height: Option<f32>,
+        max_lines: usize,
+    ) -> Self {
+        let count = config.count().max(1);
+        let n_f = count as f32;
+        let gap_px = if count > 1 { config.gap() * scale } else { 0.0 };
+        let gutters = gap_px * (n_f - 1.0);
+        let lfw = layout.full_width();
+        let lw = layout.width();
+        let col_w = match max_width {
+            Some(w) => ((w - gutters) / n_f).max(0.0),
+            None => lfw,
+        };
+        let line_count = if max_lines > 0 {
+            layout.len().min(max_lines)
+        } else {
+            layout.len()
+        };
+        let mut bounds: Vec<(f32, f32)> = Vec::with_capacity(line_count);
+        for li in 0..line_count {
+            if let Some(line) = layout.get(li) {
+                let m = line.metrics();
+                bounds.push((m.block_min_coord, m.block_max_coord.max(m.block_min_coord)));
+            }
+        }
+        let ranges = if bounds.is_empty() {
+            Vec::new()
+        } else if count <= 1 || bounds.len() <= 1 {
+            Vec::from([0..bounds.len()])
+        } else {
+            match config.column_policy() {
+                ColumnPolicy::Balanced => partition_balanced(&bounds, count),
+                ColumnPolicy::Sequential => partition_sequential(&bounds, count, max_height),
+            }
+        };
+        let rtl = layout.is_rtl();
+        let stride = col_w + gap_px;
+        let mut columns = Vec::with_capacity(ranges.len());
+        let mut max_col_h = 0.0f32;
+        for (ci, lines) in ranges.into_iter().enumerate() {
+            let top = bounds[lines.start].0;
+            let bot = bounds[lines.end - 1].1;
+            let h = (bot - top).max(0.0);
+            max_col_h = max_col_h.max(h);
+            let x = if rtl {
+                (count - 1 - ci) as f32 * stride
+            } else {
+                ci as f32 * stride
+            };
+            let (mut bs, mut be) = (usize::MAX, 0usize);
+            for li in lines.clone() {
+                if let Some(line) = layout.get(li) {
+                    let r = line.text_range();
+                    if r.start <= r.end {
+                        bs = bs.min(r.start);
+                        be = be.max(r.end);
+                    }
+                }
+            }
+            let byte_range = if bs <= be { bs..be } else { 0..0 };
+            columns.push(ColumnSlice {
+                lines,
+                x,
+                y_offset: -top,
+                col_width: col_w,
+                height: h,
+                byte_range,
+            });
+        }
+        // Preserve the fixed point `((measured_w - gutters) / N) == layout.width()` so shrink-to-fit
+        // measurement never re-wraps column 0 when `lay_out_text` runs at the returned width.
+        let width = if columns.is_empty() || (columns.len() == 1 && lw == 0.0) {
+            0.0
+        } else {
+            n_f * lw + gutters
+        };
+        let full_width = if columns.is_empty() || (columns.len() == 1 && lfw == 0.0) {
+            0.0
+        } else {
+            let track_w = match max_width {
+                Some(_) => col_w.max(lfw),
+                None => lfw,
+            };
+            n_f * track_w + gutters
+        };
+        Self {
+            layout,
+            columns,
+            config,
+            col_width: col_w,
+            gap_px,
+            width,
+            full_width,
+            height: max_col_h,
+            rtl,
+        }
+    }
+
+    /// Number of populated columns (`0..=config.count()`).
+    #[inline]
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Whether column progression runs right-to-left (`Flow::Rtl`).
+    #[inline]
+    pub fn is_rtl(&self) -> bool {
+        self.rtl
+    }
+
+    /// Column slice holding visual line `line_ix`, if within this layout.
+    #[inline]
+    pub fn column_for_line(&self, line_ix: usize) -> Option<&ColumnSlice> {
+        let idx = self.columns.partition_point(|c| c.lines.end <= line_ix);
+        self.columns.get(idx).filter(|c| c.lines.contains(&line_ix))
+    }
+
+    /// Column index holding content byte `at` with `affinity`.
+    pub(crate) fn column_index_for_byte(
+        &self,
+        at: usize,
+        affinity: parley::layout::Affinity,
+    ) -> Option<usize> {
+        if self.columns.is_empty() {
+            return None;
+        }
+        let (li, _) = super::cursor::line_for_cursor(&self.layout, at, affinity)?;
+        let idx = self.columns.partition_point(|c| c.lines.end <= li);
+        Some(idx.min(self.columns.len() - 1))
+    }
+
+    /// Column slice holding content byte `at` with `affinity`.
+    #[inline]
+    pub fn column_for_byte(
+        &self,
+        at: usize,
+        affinity: parley::layout::Affinity,
+    ) -> Option<&ColumnSlice> {
+        self.columns.get(self.column_index_for_byte(at, affinity)?)
+    }
+
+    /// Populated column containing horizontal coordinate `x` (device px from layout origin), or
+    /// the horizontally nearest populated column when `x` falls in a gutter or past either edge.
+    /// Exact gutter midpoints resolve to the leftmost adjacent column.
+    pub fn column_for_x(&self, x: f32) -> Option<&ColumnSlice> {
+        if self.columns.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self
+            .columns
+            .iter()
+            .find(|c| x >= c.x && x <= c.x + c.col_width)
+        {
+            return Some(hit);
+        }
+        let dist = |c: &ColumnSlice| {
+            if x < c.x {
+                c.x - x
+            } else if x > c.x + c.col_width {
+                x - (c.x + c.col_width)
+            } else {
+                0.0
+            }
+        };
+        self.columns
+            .iter()
+            .min_by(|a, b| dist(a).total_cmp(&dist(b)).then_with(|| a.x.total_cmp(&b.x)))
+    }
+}
+
+#[inline]
+fn span_height(bounds: &[(f32, f32)], start: usize, end: usize) -> f64 {
+    (f64::from(bounds[end - 1].1) - f64::from(bounds[start].0)).max(0.0)
+}
+
+fn partition_sequential(
+    bounds: &[(f32, f32)],
+    count: usize,
+    max_height: Option<f32>,
+) -> Vec<Range<usize>> {
+    let len = bounds.len();
+    let Some(cap) = max_height.filter(|h| h.is_finite()) else {
+        return Vec::from([0..len]);
+    };
+    let limit = f64::from(cap.max(0.0)) + SEQUENTIAL_SLACK_PX;
+    let mut start = 0usize;
+    let mut out = Vec::with_capacity(count.min(len));
+    for col in 0..count {
+        if start >= len {
+            break;
+        }
+        if col + 1 == count {
+            out.push(start..len);
+            break;
+        }
+        let mut end = start + 1;
+        while end < len && span_height(bounds, start, end + 1) <= limit {
+            end += 1;
+        }
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
+fn partition_balanced(bounds: &[(f32, f32)], count: usize) -> Vec<Range<usize>> {
+    let len = bounds.len();
+    let mut lo = (0..len)
+        .map(|i| span_height(bounds, i, i + 1))
+        .fold(0.0f64, f64::max);
+    let mut hi = span_height(bounds, 0, len);
+    let fits = |cap: f64| -> bool {
+        let mut cols = 0usize;
+        let mut start = 0usize;
+        while start < len {
+            cols += 1;
+            if cols > count {
+                return false;
+            }
+            let mut end = start + 1;
+            while end < len && span_height(bounds, start, end + 1) <= cap {
+                end += 1;
+            }
+            start = end;
+        }
+        true
+    };
+    for _ in 0..48 {
+        let mid = lo + (hi - lo) * 0.5;
+        if fits(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let best = hi + 1e-5 * hi.max(1.0);
+    let mut start = 0usize;
+    let mut out = Vec::with_capacity(count.min(len));
+    for col in 0..count {
+        if start >= len {
+            break;
+        }
+        if col + 1 == count {
+            out.push(start..len);
+            break;
+        }
+        let mut end = start + 1;
+        while end < len && span_height(bounds, start, end + 1) <= best {
+            end += 1;
+        }
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
+impl TextSystem {
+    /// Shapes and distributes `text` (with `spans`) across side-by-side columns per `columns`
+    /// inside a single [`ColumnLayout`] (in device pixels).
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_columns(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        style: TextStyle,
+        scale: f32,
+        max_width: Option<f32>,
+        max_height: Option<f32>,
+        columns: TextColumns,
+        options: RichLayoutOptions,
+    ) -> Rc<ColumnLayout> {
+        let col_w = ColumnLayout::column_width_for(max_width, columns, scale);
+        let input = TextInput {
+            mono_tab_columns: options.mono_tab_columns_value(),
+            line_height_mode: options.line_height_mode_value(),
+            wrap_anywhere: options.is_wrap_anywhere(),
+            dir: options.text_dir_value(),
+            ..TextInput::plain(text, spans, style)
+        };
+        let layout = self.layout_input(&input, scale, col_w, options.alignment(), Keep::Cached);
+        Rc::new(ColumnLayout::build(layout, columns, scale, max_width, max_height))
+    }
+
+    /// Lays out `spec` into a [`ColumnLayout`] using `break_width` (which may carry `FIT_SLACK`)
+    /// for line breaking and `track_width` (unslacked content width) for column track placement.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_text_columns(
+        &mut self,
+        spec: &TextInput<'_>,
+        columns: TextColumns,
+        scale: f32,
+        break_width: Option<f32>,
+        track_width: Option<f32>,
+        max_height: Option<f32>,
+        max_lines: usize,
+        align: parley::Alignment,
+    ) -> Rc<ColumnLayout> {
+        let col_w = ColumnLayout::column_width_for(break_width, columns, scale);
+        let layout = self.layout_for_spec(spec, scale, col_w, align);
+        Rc::new(ColumnLayout::build_clamped(
+            layout,
+            columns,
+            scale,
+            track_width,
+            max_height,
+            max_lines,
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "columns_tests.rs"]
+mod tests;

@@ -23,76 +23,149 @@ impl El {
     pub fn decorations(self, spans: impl Into<Vec<Span>>) -> Self {
         self.spans(spans)
     }
-    /// Hide byte `ranges` of a [`text_input`]'s text without removing them from [`TextEdit::text`].
+    /// Hide UTF-8 byte `ranges` of a [`text`](crate::text()), [`rich`], or [`text_input`]'s text
+    /// without removing them from the authored string (replaces any earlier concealed ranges; pass
+    /// an empty iterator to clear).
     ///
-    /// Concealed bytes take no advance width and draw nothing; caret motion (character, word,
-    /// line, Home/End, Up/Down) and pointer hit-testing step over them so the caret rests only at
-    /// their outer edges; and accessibility exposes only the visible text with mapped selection
-    /// offsets. Selection paints around concealed ranges while copy, cut, find and undo still
-    /// operate on the full model text. Whole lines (including their `\n`) may be concealed for
-    /// code folding. Offsets are UTF-8 byte ranges into `edit.text` and shift across any active
-    /// IME preedit as [`El::spans`] do. Ignored on [`El::secure`] fields.
+    /// Concealed bytes take no advance width and draw nothing, and take precedence over overlapping
+    /// [`El::replace_range`] spans. Whole lines or a trailing `\n` may be concealed (for code
+    /// folding or suppressing a phantom trailing blank line).
+    ///
+    /// - On [`text_input`]: caret motion and pointer hit-testing step over hidden ranges,
+    ///   accessibility exposes only the visible text with mapped selection offsets, and copy, cut,
+    ///   find, and undo operate on the full [`TextEdit::text`] (offsets shift across any active
+    ///   IME preedit as [`El::spans`] do).
+    /// - On static [`text`](crate::text()) / [`rich`]: follows [`El::text_case`] semantics —
+    ///   copying, [`TextSelection::text`](crate::TextSelection::text), accessibility, and
+    ///   [`ElementInfo::text`](crate::ElementInfo::text) keep the authored UTF-8 string (including
+    ///   leading/trailing hidden bytes when selecting to the edge), input byte ranges
+    ///   ([`Span`], [`Link`], [`TextHighlight`](crate::TextHighlight), etc.) remap onto displayed
+    ///   bytes, and selection/hit-test byte ranges stay in displayed bytes.
+    ///
+    /// Ranges are clamped to UTF-8 char boundaries, sorted, and merged when overlapping or
+    /// touching. Ignored on [`El::secure`] elements.
     pub fn conceal(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
         let ranges: Vec<std::ops::Range<usize>> = ranges.into_iter().collect();
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut())
-            && !inp.edit.is_secure()
-        {
-            inp.edit.set_concealed(ranges);
-            inp.concealed_override = Some(inp.edit.concealed().to_vec());
-            if let Some(t) = &mut self.text {
-                t.replace_content(inp.edit.display().0);
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if !inp.edit.is_secure() {
+                inp.edit.set_concealed(ranges);
+                inp.concealed_override = Some(inp.edit.concealed().to_vec());
+                if let Some(t) = &mut self.text {
+                    t.replace_content(inp.edit.display().0);
+                }
+                self.sync_input_pills();
+                self.sync_input_rich();
             }
-            self.sync_input_pills();
-            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text
+            && !t.redacted
+        {
+            let canon = crate::text::CaseSource::canonicalize_concealed(&t.content, ranges);
+            if canon.is_empty() {
+                if let Some(cold) = t.cold.get_mut_if_some()
+                    && !cold.concealed.is_empty()
+                {
+                    cold.concealed.clear();
+                    t.shape = None;
+                }
+            } else {
+                t.cold.concealed = canon;
+                t.shape = None;
+            }
         }
         self
     }
-    /// Draw `replacement` in place of model byte `range` on a [`text_input`] without mutating
-    /// [`TextEdit::text`] (appending to any existing replacements; see [`El::replace_ranges`]).
+    /// Draw literal `replacement` in place of authored UTF-8 byte `range` on a
+    /// [`text`](crate::text()), [`rich`], or [`text_input`] without mutating the authored string
+    /// (appending to any existing replacements; see [`El::replace_ranges`]).
     pub fn replace_range(
         mut self,
         range: std::ops::Range<usize>,
         replacement: impl Into<String>,
     ) -> Self {
         let replacement = replacement.into();
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut())
-            && !inp.edit.is_secure()
-        {
-            let mut list = inp.edit.replacements().to_vec();
-            list.push((range, replacement));
-            inp.edit.set_replacements(list);
-            inp.replacements_override = Some(inp.edit.replacements().to_vec());
-            if let Some(t) = &mut self.text {
-                t.replace_content(inp.edit.display().0);
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if !inp.edit.is_secure() {
+                let mut list = inp.edit.replacements().to_vec();
+                list.push((range, replacement));
+                inp.edit.set_replacements(list);
+                inp.replacements_override = Some(inp.edit.replacements().to_vec());
+                if let Some(t) = &mut self.text {
+                    t.replace_content(inp.edit.display().0);
+                }
+                self.sync_input_pills();
+                self.sync_input_rich();
             }
-            self.sync_input_pills();
-            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text
+            && !t.redacted
+        {
+            let len = t.content.len();
+            let s = t.content.floor_char_boundary(range.start.min(len));
+            let e = t.content.floor_char_boundary(range.end.min(len));
+            if s < e {
+                let entry = (s as u32, e as u32, replacement);
+                let reps = &mut t.cold.replacements;
+                let in_order = reps.last().is_none_or(|prev| prev.1 <= entry.0);
+                reps.push(entry);
+                if !in_order {
+                    crate::text::CaseSource::sort_dedup_replacements(reps);
+                }
+                t.shape = None;
+            }
         }
         self
     }
-    /// Draw arbitrary replacement strings in place of model byte ranges on a [`text_input`]
-    /// without mutating [`TextEdit::text`].
+    /// Draw literal replacement strings in place of authored UTF-8 byte ranges on a
+    /// [`text`](crate::text()), [`rich`], or [`text_input`] without mutating the authored string
+    /// (replaces any earlier replacements; pass an empty iterator to clear).
     ///
-    /// Each replacement is measured at its own width and treated visually as an atomic unit for
-    /// caret stepping, pointer hit-testing, selection, Backspace/Delete, and accessibility, while
-    /// Copy, Cut, find, and undo operate on the original model bytes. Ranges compose with
-    /// [`El::conceal`], [`El::spans`], and IME preedits. Ignored on [`El::secure`] fields.
+    /// Each replacement is measured at its own width and drawn verbatim (even under
+    /// [`El::text_case`] or [`El::text_case_range`]). Empty replacement strings behave as
+    /// concealed ranges. Ranges are clamped to UTF-8 char boundaries, sorted stably by
+    /// `(start, end)`, and overlapping later entries are skipped while touching non-overlapping
+    /// entries stay distinct. Composes with [`El::conceal`] (which takes precedence on overlap)
+    /// and [`El::spans`].
+    ///
+    /// - On [`text_input`]: replacements act as atomic units for caret stepping, hit-testing,
+    ///   selection, Backspace/Delete, and accessibility, while copy, cut, find, and undo operate
+    ///   on the original [`TextEdit::text`] (shifting across IME preedits).
+    /// - On static [`text`](crate::text()) / [`rich`]: follows [`El::text_case`] semantics —
+    ///   copying, [`TextSelection::text`](crate::TextSelection::text), accessibility, and
+    ///   [`ElementInfo::text`](crate::ElementInfo::text) keep the authored UTF-8 string, input
+    ///   byte ranges remap onto displayed bytes, and selection/hit-test byte ranges stay in
+    ///   displayed bytes.
+    ///
+    /// Ignored on [`El::secure`] elements.
     pub fn replace_ranges<S: Into<String>>(
         mut self,
         replacements: impl IntoIterator<Item = (std::ops::Range<usize>, S)>,
     ) -> Self {
         let list: Vec<(std::ops::Range<usize>, String)> =
             replacements.into_iter().map(|(r, s)| (r, s.into())).collect();
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut())
-            && !inp.edit.is_secure()
-        {
-            inp.edit.set_replacements(list);
-            inp.replacements_override = Some(inp.edit.replacements().to_vec());
-            if let Some(t) = &mut self.text {
-                t.replace_content(inp.edit.display().0);
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if !inp.edit.is_secure() {
+                inp.edit.set_replacements(list);
+                inp.replacements_override = Some(inp.edit.replacements().to_vec());
+                if let Some(t) = &mut self.text {
+                    t.replace_content(inp.edit.display().0);
+                }
+                self.sync_input_pills();
+                self.sync_input_rich();
             }
-            self.sync_input_pills();
-            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text
+            && !t.redacted
+        {
+            let canon = crate::text::CaseSource::canonicalize_replacements(&t.content, list);
+            if canon.is_empty() {
+                if let Some(cold) = t.cold.get_mut_if_some()
+                    && !cold.replacements.is_empty()
+                {
+                    cold.replacements.clear();
+                    t.shape = None;
+                }
+            } else {
+                t.cold.replacements = canon;
+                t.shape = None;
+            }
         }
         self
     }

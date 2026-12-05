@@ -8,6 +8,7 @@
 //! Callers normally reach these types through `rune`, which re-exports them.
 
 mod buffer;
+pub(crate) mod clip;
 pub(crate) mod input;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -22,6 +23,11 @@ mod unsupported;
 mod windows;
 mod worker;
 
+pub use clip::AudioClip;
+pub use clip::AudioClipError;
+pub use clip::AudioClipPlayer;
+pub use clip::AudioLoopBounds;
+pub use clip::AudioTrim;
 pub use input::AudioInputCallback;
 pub use input::AudioInputConfig;
 pub use input::AudioInputDevice;
@@ -696,6 +702,10 @@ impl AudioOutput {
         clock: ClockFn,
     ) -> Result<Self, AudioOutputError> {
         Ok(Self { shared: Shared::new_with_device(spec, device, Some(reopen), clock)? })
+    }
+
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<Shared> {
+        Arc::downgrade(&self.shared)
     }
 
     /// Sample encoding of this stream.

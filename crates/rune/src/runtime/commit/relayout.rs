@@ -628,14 +628,44 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         n.text_epoch = text.text_epoch();
         return;
     }
+    let is_input = n.input.is_some();
+    if !is_input && !live && spec.wrap && !spec.truncate && !spec.truncate_fade && spec.cold.text_columns.is_active() {
+        let cols = spec.cold.text_columns;
+        let break_w = Some(if w == 0.0 { 0.0 } else { w * scale + super::text_layout::FIT_SLACK * cols.count() as f32 });
+        let col_w_px = crate::text::ColumnLayout::column_width_for(break_w, cols, scale);
+        let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec));
+        let mut elided = None;
+        let col_w_unslacked = crate::text::ColumnLayout::column_width_for(Some(w * scale), cols, scale).unwrap_or(0.0);
+        if let Some((cut, e)) = clamped(text, spec, scale, col_w_unslacked, &layout) {
+            (layout, elided) = (cut, Some(e));
+        }
+        let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
+            .then(|| (n.local.h - n.inset[1] - n.inset[3]).max(0.0) * scale);
+        let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(
+            layout,
+            cols,
+            scale,
+            Some(w * scale),
+            col_h,
+        ));
+        n.text_layout = Some(TextLayout::Columns(col_layout));
+        n.elided = elided;
+        n.text_epoch = text.text_epoch();
+        return;
+    }
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
     // A by-paragraph field keeps what its last layout (still on it) shares with this one.
-    let is_input = n.input.is_some();
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
     } else {
         match text.layout_text(&spec.as_text_input(scale, is_input), is_input, scale, wrap, line_alignment(spec), n.text_layout.as_ref()) {
             TextLayout::Single(l) => l,
+            TextLayout::Columns(c) => {
+                n.text_layout = Some(TextLayout::Columns(c));
+                n.elided = None;
+                n.text_epoch = text.text_epoch();
+                return;
+            }
             TextLayout::Paragraphs(mut p) => {
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
                 n.text_layout = Some(TextLayout::Paragraphs(p));

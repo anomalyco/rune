@@ -9,6 +9,7 @@ impl<S: 'static> Runtime<S> {
     /// instances.
     #[inline(always)]
     pub fn frame(&mut self, dt: f64) -> bool {
+        self.drain_headless_handle_updates();
         let out = self.with_scoped_driver(|core, app| core.frame(app, dt));
         self.drain_headless_shared_windows();
         out
@@ -16,6 +17,7 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
+        self.drain_headless_handle_updates();
         let out = self.with_scoped_driver(|core, app| core.frame_split(app, catch_up, dt));
         self.drain_headless_shared_windows();
         out

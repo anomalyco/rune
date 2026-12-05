@@ -165,7 +165,7 @@ impl<S: 'static> App<S> {
         scene: Option<&str>,
     ) -> Result<(AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>), String> {
         let scene_fn = scene.map(|name| crate::tooling::resolve_scene(&self.spec, name)).transpose()?;
-        let (state, scene_setup) = crate::with_scene_setup(|| {
+        let (state, scene_setup, scene_windows) = crate::with_scene_setup_windows(|| {
             crate::tooling::perf_warn::launch::init(|| {
                 let mut state = Box::new(match self.init {
                     Some(init) => init(),
@@ -175,6 +175,13 @@ impl<S: 'static> App<S> {
                 state
             })
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        for spec in crate::downcast_scene_windows::<S>(scene_windows) {
+            let handle = crate::WindowHandle::new(&spec.key);
+            let _ = self.shared.push_shared_window(spec, handle);
+        }
+        #[cfg(target_arch = "wasm32")]
+        drop(scene_windows);
         if !scene_setup.is_empty() {
             self.runtime.scene_setup = Some(scene_setup);
         }

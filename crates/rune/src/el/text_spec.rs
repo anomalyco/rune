@@ -190,6 +190,19 @@ pub(crate) struct TextCold {
     pub(crate) span_boxes: Vec<crate::text::SpanBoxRun>,
     /// Unbreakable byte ranges over `content` (`El::no_wrap_range`), sorted and non-overlapping.
     pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
+    /// Per-range letter-casing overrides over `content` (`El::text_case_range`); kept in call
+    /// order so later overlapping entries win, and remapped onto shown bytes when applied.
+    pub(crate) case_ranges: Vec<(u32, u32, crate::TextCase)>,
+    /// Authored byte ranges hidden from static-text layout (`El::conceal`), sorted and disjoint;
+    /// drained into `TextSpec::source` when `apply_case` runs.
+    pub(crate) concealed: Vec<(u32, u32)>,
+    /// Authored byte ranges replaced with literal display strings on static text
+    /// (`El::replace_range` / `El::replace_ranges`), sorted and non-overlapping; drained into
+    /// `TextSpec::source` when `apply_case` runs.
+    pub(crate) replacements: Vec<(u32, u32, String)>,
+    /// Pre-projection `uncopied` ranges in `source.text` coordinates when `apply_case` collapses
+    /// at least one concealed range beside uncopied bytes (e.g. bidi isolate marks).
+    pub(crate) source_uncopied: Vec<(u32, u32)>,
     /// Per-range font family and OpenType feature overrides (`El::span_family`, `El::span_features`).
     pub(crate) span_styles: Vec<crate::text::SpanStyle>,
     /// Whole-element dynamic OpenType features (`El::font_features`) layered on top of `TextStyle::features`.
@@ -198,6 +211,8 @@ pub(crate) struct TextCold {
     pub(crate) mono_tab_columns: std::num::NonZeroU8,
     /// Paragraph line-height resolution and vertical run alignment (`El::line_height_mode`).
     pub(crate) line_height_mode: crate::text::LineHeightMode,
+    /// Multi-column flow configuration (`El::text_columns` / `El::text_columns_with`).
+    pub(crate) text_columns: crate::text::TextColumns,
     /// In-flow inline element slots over `content` (`El::inline`), keeping room for child elements.
     pub(crate) inline_boxes: Vec<crate::text::InlineBoxRun>,
     /// Authored byte anchors for `inline_boxes`, kept in lockstep so `El::live_text` updates
@@ -265,10 +280,15 @@ impl Empty for TextCold {
         overlines: Vec::new(),
         span_boxes: Vec::new(),
         no_wrap_ranges: Vec::new(),
+        case_ranges: Vec::new(),
+        concealed: Vec::new(),
+        replacements: Vec::new(),
+        source_uncopied: Vec::new(),
         span_styles: Vec::new(),
         font_features: Vec::new(),
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
         line_height_mode: crate::text::LineHeightMode::Relative,
+        text_columns: crate::text::TextColumns::SINGLE,
         inline_boxes: Vec::new(),
         inline_anchors: Vec::new(),
         trailing_last_line: None,
@@ -349,6 +369,16 @@ impl TextSpec {
 
     #[inline(always)]
     pub(crate) const fn greedy(&self) -> bool { self.flags.has(TextFlags::GREEDY) }
+
+    /// Whether this text carries any display-only projection (`El::text_case`,
+    /// `El::text_case_range`, or static-text `El::conceal` / `El::replace_range`).
+    #[inline]
+    pub(crate) fn has_display_projection(&self) -> bool {
+        self.case.is_some()
+            || self.cold.get().is_some_and(|c| {
+                !c.case_ranges.is_empty() || !c.concealed.is_empty() || !c.replacements.is_empty()
+            })
+    }
 
     /// Borrowed read-only layout inputs for `rune-text`.
     pub(crate) fn as_text_input(&self, scale: f32, input: bool) -> crate::text::TextInput<'_> {
@@ -447,6 +477,7 @@ impl TextSpec {
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
+            && !self.cold.text_columns.is_active()
             && (self.by_line || (input && !self.cold.line_widgets.is_empty()) || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 }

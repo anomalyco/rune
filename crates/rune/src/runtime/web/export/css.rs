@@ -418,12 +418,19 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
 pub(super) fn text_html(spec: &TextSpec) -> String {
     let content = spec.content_str();
+    if content.is_empty() && spec.source.is_some() {
+        return spec
+            .extract_slice(0, 0, crate::el::Extract::EXPORT)
+            .map(|t| escape(&t))
+            .unwrap_or_default();
+    }
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
         .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
         .collect();
     let mut cuts: Vec<usize> = vec![0, content.len()];
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
     for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
+    for &(s, e, _) in &spec.cold.case_ranges { cuts.extend([s as usize, e as usize]); }
     for s in &spec.cold.span_styles { cuts.extend([s.start() as usize, s.end() as usize]); }
     for (k, l) in spec.cold.links.iter().enumerate() {
         if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
@@ -463,6 +470,14 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
         if text.is_empty() { continue; }
         let piece = escape(&text);
         let mut style = String::new();
+        if let Some(&(_, _, range_case)) = spec.cold.case_ranges.iter().rev().find(|&&(s, e, _)| (s as usize) <= a && b <= e as usize)
+            && Some(range_case) != spec.case
+            && let Some(tt) = crate::runtime::web_a11y::text_transform_name(Some(range_case))
+        {
+            style.push_str("text-transform:");
+            style.push_str(tt);
+            style.push(';');
+        }
         if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
             if let Some(w) = s.weight { write!(style, "font-weight:{};", num(w)).ok(); }
             if s.mono { style.push_str("font-family:var(--rune-mono);"); }

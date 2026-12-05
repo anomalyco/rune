@@ -229,11 +229,11 @@ impl RuntimeCore {
             let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
             self.paint.glyph_scratch.clear();
             self.text.set_glyph_inks(color, spans);
-            let origin = [rest_origin[0], rest_origin[1] + piece.y * tk];
+            let origin = [rest_origin[0] + piece.x * tk, rest_origin[1] + piece.y * tk];
             self.text.set_glide(glide);
             let r_origin = match (scale_motion, leaf.still_origin) {
                 (ScaleMotion::Still, _) => origin,
-                (ScaleMotion::Moving, Some(so)) => [so[0], so[1] + piece.y * raster],
+                (ScaleMotion::Moving, Some(so)) => [so[0] + piece.x * raster, so[1] + piece.y * raster],
                 _ => [0.0, 0.0],
             };
             let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
@@ -246,7 +246,14 @@ impl RuntimeCore {
             } else {
                 f32::NEG_INFINITY..f32::INFINITY
             };
+            let piece_lines = piece.line_range();
+            let (band_lo, band_hi) = band_line_range(layout, &band);
+            let vis_lines = band_lo.max(piece_lines.start)..band_hi.min(piece_lines.end);
             let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
+            if vis_lines.is_empty() && n.run_layout.is_none() && tabular.is_none() {
+                self.text.set_glide([0.0; 2]);
+                continue;
+            }
             if has_grad {
                 self.paint.text_quads.remove(n.id, piece.index);
             }
@@ -262,6 +269,7 @@ impl RuntimeCore {
                         origin,
                         r_origin,
                         band: band.clone(),
+                        lines: vis_lines.clone(),
                         reveal,
                     };
                     effects::paint_text_effects(
@@ -309,7 +317,7 @@ impl RuntimeCore {
                     && let Some(layout_id) = self.text.layout_id(l)
                 {
                     use std::hash::{Hash, Hasher};
-                    let band_key = band_line_range(layout, &band);
+                    let band_key = (vis_lines.start, vis_lines.end);
                     let mut h = rune_motion::Fx::default();
                     (band_key, [tk, raster, s].map(f32::to_bits)).hash(&mut h);
                     (premul(color, o, srgb).map(f32::to_bits), color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), srgb, emit_key).hash(&mut h);
@@ -348,8 +356,8 @@ impl RuntimeCore {
                         self.text.glyphs_for_tabular(tab, r_origin, raster, bytes, band.clone(), &mut self.paint.glyph_scratch);
                     } else {
                         match shared.filter(|_| !direct && !secret) {
-                            Some(l) => self.text.glyphs_in_band_cached(l, r_origin, raster, bytes, band.clone(), &mut self.paint.glyph_scratch),
-                            None => self.text.glyphs_in_band(layout, r_origin, raster, bytes, band.clone(), &mut self.paint.glyph_scratch),
+                            Some(l) => self.text.glyphs_in_lines_cached(l, vis_lines.clone(), r_origin, raster, bytes, &mut self.paint.glyph_scratch),
+                            None => self.text.glyphs_in_lines(layout, vis_lines.clone(), r_origin, raster, bytes, &mut self.paint.glyph_scratch),
                         }
                     }
                 }
@@ -362,7 +370,7 @@ impl RuntimeCore {
                     } else if let Some(layout) = shared {
                         let mut masks = Vec::new();
                         self.text.set_emit(crate::text::outline::Emit::Atlas);
-                        self.text.glyphs_in_band_cached(layout, r_origin, raster, bytes, band, &mut masks);
+                        self.text.glyphs_in_lines_cached(layout, vis_lines, r_origin, raster, bytes, &mut masks);
                         self.text.set_emit(crate::text::outline::Emit::Outline);
                     }
                 }

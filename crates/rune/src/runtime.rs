@@ -224,9 +224,11 @@ use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_liv
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
-pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover};
-pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup};
-pub use elements::{ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
+pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover, scene_window};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use frame::scene_setup::downcast_scene_windows;
+pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
+pub use elements::{ClickError, ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
