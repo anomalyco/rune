@@ -1,6 +1,6 @@
 //! Badge / tag (`@opencode/ui` data-display/badge) and Divider (`layout/divider`).
 
-use rune::{El, TextStyle, el, row, text};
+use rune::{El, Icon, TextStyle, el, icon, row, text};
 
 use crate::Kit;
 
@@ -10,6 +10,17 @@ pub enum BadgeVariant {
     Neutral,
     Accent,
     Subtle,
+    /// Warning status surface (`c.warning.bg`, `c.warning.fg`, `c.warning.border`).
+    Warning,
+    /// Danger / error status surface (`c.danger.bg`, `c.danger.fg`, `c.danger.border`).
+    Danger,
+    /// Success status surface (`c.success.bg`, `c.success.fg`, `c.success.border`).
+    Success,
+}
+
+enum BadgeLeading {
+    Icon(&'static Icon),
+    El(El),
 }
 
 pub struct Badge {
@@ -17,11 +28,20 @@ pub struct Badge {
     variant: BadgeVariant,
     standard: bool,
     high_contrast: bool,
+    mono: bool,
+    leading: Option<BadgeLeading>,
 }
 
 impl Badge {
     pub fn new(label: impl Into<String>) -> Badge {
-        Badge { label: label.into(), variant: BadgeVariant::Neutral, standard: false, high_contrast: false }
+        Badge {
+            label: label.into(),
+            variant: BadgeVariant::Neutral,
+            standard: false,
+            high_contrast: false,
+            mono: false,
+            leading: None,
+        }
     }
     pub fn variant(mut self, v: BadgeVariant) -> Self {
         self.variant = v;
@@ -37,6 +57,25 @@ impl Badge {
         self.high_contrast = true;
         self
     }
+    /// Leading vector icon before the label, sized for the badge (12 pt compact, 14 pt standard)
+    /// and tinted in the variant's foreground colour. Replaces any prior [`Self::leading`] element.
+    pub fn icon(mut self, i: &'static Icon) -> Self {
+        self.leading = Some(BadgeLeading::Icon(i));
+        self
+    }
+    /// Leading element before the label (a status dot, swatch, or custom glyph). Hidden from
+    /// assistive technology so the status node reads its label cleanly. Replaces any prior
+    /// [`Self::icon`].
+    pub fn leading(mut self, el: El) -> Self {
+        self.leading = Some(BadgeLeading::El(el));
+        self
+    }
+    /// Set the label in the theme's monospace face (`k.ty.mono`), keeping the badge's size,
+    /// weight and line height (for codes, versions and counts).
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
@@ -47,15 +86,33 @@ impl Badge {
             }
             BadgeVariant::Accent => (c.bg_accent, c.text_contrast, None),
             BadgeVariant::Subtle => (c.layer_03, c.text_muted, None),
+            BadgeVariant::Warning => (c.warning.bg, c.warning.fg, Some(c.warning.border)),
+            BadgeVariant::Danger => (c.danger.bg, c.danger.fg, Some(c.danger.border)),
+            BadgeVariant::Success => (c.success.bg, c.success.fg, Some(c.success.border)),
         };
-        let (h, px, radius, font) = if self.standard {
-            (18.0, 6.0, k.radius.xs, k.ty.text_small_medium)
+        let (h, px, radius, base_font, icon_size) = if self.standard {
+            (18.0, 6.0, k.radius.xs, k.ty.text_small_medium, 14.0)
         } else {
-            (16.0, 4.0, 2.0, TextStyle { line_height: 11.0, ..k.ty.small_medium })
+            (16.0, 4.0, 2.0, TextStyle { line_height: 11.0, ..k.ty.small_medium }, 12.0)
         };
-        let e = row().role("status").label(self.label.clone()).center().gap(4.0).h(h).px(px).radius(radius).fill(fill);
+        let font = if self.mono {
+            TextStyle { size: base_font.size, weight: base_font.weight, line_height: base_font.line_height, ..k.ty.mono }
+        } else {
+            base_font
+        };
+        let mut e = row().role("status").label(self.label.clone()).center().gap(4.0).h(h).px(px).radius(radius).fill(fill);
+        let has_leading = self.leading.is_some();
         // A status: assistive technology announces a change to its label, politely.
-        let e = e.child(text(self.label).font(font).color(ink).a11y_hidden());
+        if let Some(leading) = self.leading {
+            let lead_el = match leading {
+                BadgeLeading::Icon(i) => icon(i, icon_size).key("icon").color(ink).a11y_hidden(),
+                BadgeLeading::El(el) => el.a11y_hidden(),
+            };
+            e = e.child(lead_el);
+        }
+        if !self.label.is_empty() || !has_leading {
+            e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
+        }
         match border {
             Some(b) => e.border(0.5, b),
             None => e,
@@ -81,3 +138,7 @@ impl Divider {
         if self.vertical { e.w(thickness).h_full() } else { e.h(thickness).w_full() }
     }
 }
+
+#[cfg(test)]
+#[path = "badge_tests.rs"]
+mod tests;
