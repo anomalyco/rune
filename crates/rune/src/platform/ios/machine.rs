@@ -15,6 +15,14 @@ use super::keys::{self, HeldKeys, MappedKey, RawUiKey, RepeatEffect, RepeatEvent
 use super::lifecycle;
 use super::touch::{self, TouchTracker};
 
+/// Maximum `wake_after_secs` delay for which [`Event::FrameDone`] keeps `CADisplayLink` running
+/// instead of pausing it behind [`Effect::ScheduleWakeAfter`].
+///
+/// Two 60 Hz refreshes (~33.3 ms): restarting a paused `CADisplayLink` delivers its first tick a
+/// refresh or two late, so stopping it for imminent wakes causes `poll`-driven motion (`Tx::wake_at`
+/// one frame ahead) to draw at most every other refresh.
+pub(crate) const KEEP_LINK_WAKE_THRESHOLD_SECS: f64 = 2.0 / 60.0;
+
 /// Attachment state of `RuneView`'s `CAMetalLayer` surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum Surface {
@@ -605,7 +613,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             } else if let Some(secs) = wake_after_secs
                 && secs.is_finite()
             {
-                if secs <= 0.0 {
+                if secs <= KEEP_LINK_WAKE_THRESHOLD_SECS {
                     ensure_link_running(state, &mut effects);
                 } else {
                     ensure_link_stopped(state, &mut effects);
@@ -614,6 +622,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     effects.push(Effect::ScheduleWakeAfter { attempt, secs });
                 }
             } else {
+                state.wake_timer = None;
                 ensure_link_stopped(state, &mut effects);
             }
         }

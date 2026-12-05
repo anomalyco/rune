@@ -1,7 +1,9 @@
 use crate::machine::Attempt;
 use crate::{Color, SystemAccent, TouchPhase};
 
-use super::machine::{self, Effect, Event, LinkState, State, Surface};
+use super::machine::{
+    self, Effect, Event, KEEP_LINK_WAKE_THRESHOLD_SECS, LinkState, State, Surface,
+};
 use super::touch::{
     UI_TOUCH_PHASE_BEGAN, UI_TOUCH_PHASE_ENDED, UI_TOUCH_PHASE_MOVED, UI_TOUCH_PHASE_STATIONARY,
 };
@@ -662,4 +664,234 @@ fn window_reattach_replays_every_environment_preference_including_keyboard_inset
             Effect::SetKeyboardInset(301.0),
         ]
     );
+}
+
+#[test]
+fn short_wake_keeps_display_link_running_without_stop_or_timer() {
+    let mut s = State::default();
+    let attached = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert!(attached.contains(&Effect::StartDisplayLink));
+    assert_eq!(s.link, LinkState::Running);
+
+    // Consecutive 120 Hz poll-driven wakes (~8 ms ahead) keep CADisplayLink running smoothly.
+    for tick in [1.008, 1.016, 1.025] {
+        assert_eq!(
+            collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(tick) }),
+            vec![Effect::DrawFrame { target_timestamp: Some(tick) }]
+        );
+        assert!(
+            collect(
+                &mut s,
+                Event::FrameDone {
+                    animating: false,
+                    wake_after_secs: Some(0.008),
+                },
+            )
+            .is_empty()
+        );
+        assert_eq!(s.link, LinkState::Running);
+        assert_eq!(s.wake_timer, None);
+    }
+
+    // Zero, negative, 60 Hz, and exact-threshold delays all keep the link running.
+    for delay in [-0.001, 0.0, 1.0 / 60.0, KEEP_LINK_WAKE_THRESHOLD_SECS] {
+        assert!(
+            collect(
+                &mut s,
+                Event::FrameDone {
+                    animating: false,
+                    wake_after_secs: Some(delay),
+                },
+            )
+            .is_empty(),
+            "delay {delay} should keep display link running"
+        );
+        assert_eq!(s.link, LinkState::Running);
+        assert_eq!(s.wake_timer, None);
+    }
+
+    // Once motion ends with no wake, the display link stops immediately.
+    assert_eq!(
+        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }),
+        vec![Effect::StopDisplayLink]
+    );
+    assert_eq!(s.link, LinkState::Stopped);
+}
+
+#[test]
+fn wake_above_threshold_stops_display_link_and_schedules_timer() {
+    for delay in [KEEP_LINK_WAKE_THRESHOLD_SECS + 0.001, 0.5] {
+        let mut s = State::default();
+        let _attached = collect(
+            &mut s,
+            Event::WindowAttached {
+                viewport: (393.0, 852.0),
+                scale: 3.0,
+                dark: true,
+                safe_area: [0.0; 4],
+            },
+        );
+        let fx = collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(delay),
+            },
+        );
+        assert_eq!(s.link, LinkState::Stopped);
+        assert_eq!(
+            fx,
+            vec![
+                Effect::StopDisplayLink,
+                Effect::ScheduleWakeAfter {
+                    attempt: Attempt(1),
+                    secs: delay,
+                },
+            ]
+        );
+        assert_eq!(s.wake_timer, Some(Attempt(1)));
+    }
+}
+
+#[test]
+fn short_wake_from_stopped_link_starts_link_and_supersedes_prior_timer() {
+    let mut s = State::default();
+    let _attached = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    let stopped = collect(
+        &mut s,
+        Event::FrameDone {
+            animating: false,
+            wake_after_secs: Some(0.5),
+        },
+    );
+    let old_attempt = match stopped.as_slice() {
+        [Effect::StopDisplayLink, Effect::ScheduleWakeAfter { attempt, .. }] => *attempt,
+        other => panic!("unexpected effects: {other:?}"),
+    };
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // An imminent wake while stopped restarts the link immediately and drops the older timer.
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(0.008),
+            },
+        ),
+        vec![Effect::StartDisplayLink]
+    );
+    assert_eq!(s.link, LinkState::Running);
+    assert_eq!(s.wake_timer, None);
+
+    // Settling again leaves the superseded timer ignored.
+    assert_eq!(
+        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }),
+        vec![Effect::StopDisplayLink]
+    );
+    assert!(collect(&mut s, Event::WakeTimer(old_attempt)).is_empty());
+    assert_eq!(s.link, LinkState::Stopped);
+}
+
+#[test]
+fn non_finite_wake_and_idle_frame_stop_link_and_clear_timer() {
+    let mut s = State::default();
+    let _attached = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            collect(
+                &mut s,
+                Event::FrameDone {
+                    animating: false,
+                    wake_after_secs: Some(bad),
+                },
+            ),
+            vec![Effect::StopDisplayLink],
+            "non-finite wake {bad:?} must stop display link without scheduling a timer"
+        );
+        assert_eq!(s.link, LinkState::Stopped);
+        assert_eq!(s.wake_timer, None);
+        assert_eq!(collect(&mut s, Event::Wake), vec![Effect::StartDisplayLink]);
+    }
+
+    // A settled FrameDone with no wake clears any still-armed wake timer.
+    let armed = collect(
+        &mut s,
+        Event::FrameDone {
+            animating: false,
+            wake_after_secs: Some(0.5),
+        },
+    );
+    let stale = match armed.as_slice() {
+        [Effect::StopDisplayLink, Effect::ScheduleWakeAfter { attempt, .. }] => *attempt,
+        other => panic!("unexpected effects: {other:?}"),
+    };
+    assert!(
+        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }).is_empty()
+    );
+    assert_eq!(s.wake_timer, None);
+    assert!(collect(&mut s, Event::WakeTimer(stale)).is_empty());
+    assert_eq!(s.link, LinkState::Stopped);
+}
+
+#[test]
+fn background_while_short_wake_keeps_link_running_preserves_pending_wake() {
+    let mut s = State::default();
+    let _attached = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert!(
+        collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(0.008),
+            },
+        )
+        .is_empty()
+    );
+    assert_eq!(s.link, LinkState::Running);
+
+    let bg = collect(&mut s, Event::Backgrounded);
+    assert!(bg.contains(&Effect::StopDisplayLink));
+    assert_eq!(s.link, LinkState::Stopped);
+    assert!(s.pending_wake);
+
+    assert_eq!(
+        collect(&mut s, Event::Foregrounded),
+        vec![Effect::SetVisible(true), Effect::StartDisplayLink]
+    );
+    assert_eq!(s.link, LinkState::Running);
+    assert!(!s.pending_wake);
 }
