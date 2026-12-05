@@ -315,3 +315,30 @@ fn split_build_inside_memo_and_resize_tracking() {
         assert_eq!(builds.get(), settled_builds);
     }
 }
+
+#[test]
+fn styled_combobox_shares_headless_state_types_and_filter_contract() {
+    // Re-exports in rune-kit must be type-identical to rune_headless.
+    let mut state: crate::headless::ComboboxState = ComboboxState::default();
+    let opts: Vec<crate::headless::ComboboxOption> = vec![
+        ComboboxOption::new("fast", "Fast").detail("Low latency"),
+        ComboboxOption::new("off", "Off").disabled(true),
+        ComboboxOption::new("smart", "Smart").detail("Reasoning"),
+    ];
+    state.step(ComboboxEvent::Toggle { current: Some("fast") });
+    assert_eq!(state.active(), Some("fast"));
+    let ranked = crate::headless::filter_combobox_options(&opts, "reason");
+    assert_eq!(ranked, vec![2]);
+    struct Parity { combo: crate::headless::ComboboxState, opts: Vec<crate::headless::ComboboxOption> }
+    fn view(s: &Parity, _: &mut Cx<Parity>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Combobox::new("p", &s.combo, &s.opts, |s: &mut Parity| &mut s.combo)
+            .label("Model")
+            .current(Some("fast"))
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    let rt = Runtime::new(Parity { combo: state, opts }, view, (400.0, 320.0), Env::new(true, 1.0));
+    assert!(rt.state.combo.is_open());
+}
