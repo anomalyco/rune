@@ -283,7 +283,7 @@ impl SessionLockWire {
 
     /// True while `unlock_and_destroy` has been sent and `wl_display.sync` is still pending.
     pub(crate) fn is_unlocking(&self) -> bool {
-        !self.dead && self.globals.session_lock().is_unlocking()
+        !self.dead && !self.globals.is_dead() && self.globals.session_lock().is_unlocking()
     }
 
     /// Requests a new `ext_session_lock_v1` lock.
@@ -597,6 +597,7 @@ impl SessionLockWire {
 
     fn handle_connection_failed(&mut self) -> Vec<WireOutcome> {
         self.dead = true;
+        self.globals.mark_dead();
         self.flush_pending = false;
         if let Some((_, cb)) = self.unlock_sync.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
@@ -622,6 +623,13 @@ impl SessionLockWire {
 impl Drop for SessionLockWire {
     fn drop(&mut self) {
         // Fail-closed: NEVER send `unlock_and_destroy` or `destroy` on a held `ext_session_lock_v1`.
+        if self.dead || self.globals.is_dead() {
+            self.globals.mark_dead();
+            if let Some((_, cb)) = self.unlock_sync.take() {
+                std::mem::forget(cb);
+            }
+            return;
+        }
         // Only destroy any unanswered local `wl_callback` proxy so `EventQueue` releases cleanly.
         if let Some((_, cb)) = self.unlock_sync.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();

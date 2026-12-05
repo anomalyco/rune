@@ -63,6 +63,10 @@ impl WaylandGuard {
 impl Drop for WaylandGuard {
     fn drop(&mut self) {
         if let Some(inhibitor) = self.inhibitor.take() {
+            if self.globals.is_dead() {
+                std::mem::forget(inhibitor);
+                return;
+            }
             inhibitor.destroy();
             self.globals.conn().flush().ok();
         }

@@ -367,6 +367,32 @@ impl DndState {
         while self.read_reply_rx.try_recv().is_ok() {}
         while self.writer_done_rx.try_recv().is_ok() {}
     }
+
+    /// Stops local DnD worker threads and forgets every Wayland proxy without calling into
+    /// `libwayland-client`, used when dropping a `LayerSurface` on a dead or closed display.
+    pub(super) fn abandon_dead_display(&mut self) {
+        self.tearing_down = true;
+        self.drag_serial.step(DragSerialEvent::Reset);
+        self.reply_pending.store(false, Ordering::Release);
+        self.pending_fds.clear();
+        for (_, mut live) in self.sources.drain() {
+            ActiveWriter::cancel_and_join_all(&mut live.writers);
+            std::mem::forget(live.icon);
+            std::mem::forget(live.source);
+        }
+        for (_, done) in self.pending_done.drain() {
+            report_done(done, DragOutcome::Cancelled);
+        }
+        ActiveReader::cancel_and_join_all(self.readers.drain().map(|(_, r)| r));
+        self.foreign_offer = None;
+        for _ in self.pending_offers.drain_ids() {}
+        for (_, offer) in self.offers.drain() {
+            std::mem::forget(offer);
+        }
+        std::mem::forget(self.device.take());
+        while self.read_reply_rx.try_recv().is_ok() {}
+        while self.writer_done_rx.try_recv().is_ok() {}
+    }
 }
 
 impl State {

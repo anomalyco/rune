@@ -770,6 +770,10 @@ impl Activator {
 impl Drop for Activator {
     fn drop(&mut self) {
         self.state.tearing_down = true;
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         if let Some((_, token)) = self.pending_token.take() {
             token.destroy();

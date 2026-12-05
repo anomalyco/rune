@@ -46,10 +46,12 @@ fn display_pool_reuses_live_entry_across_show_hide_cycles_and_drops_with_last_ho
     };
 
     // First overlay shows and retains a persistent handle across hides.
+    assert!(pool.get(0x1000).is_none());
     let persistent_holder = make(0x1000);
     assert_eq!(persistent_holder.id, 1);
     assert_eq!(created.load(Ordering::SeqCst), 1);
     assert_eq!(pool.len(), 1);
+    assert!(pool.get(0x1000).is_some_and(|g| Arc::ptr_eq(&g, &persistent_holder)));
 
     // Repeated transient show/hide cycles reuse the exact same entry without re-creating.
     for _ in 0..10 {

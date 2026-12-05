@@ -1,7 +1,8 @@
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use wayland_client::{Connection, Proxy};
@@ -29,6 +30,7 @@ pub(crate) enum ServerEvent {
 pub(crate) struct MockLockCompositor {
     server_tx: UnixStream,
     rx: mpsc::Receiver<ServerEvent>,
+    manager_destroyed: Arc<AtomicUsize>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -37,6 +39,8 @@ impl MockLockCompositor {
         let (client, mut server) = UnixStream::pair()?;
         let server_tx = server.try_clone()?;
         let (tx, rx) = mpsc::channel();
+        let manager_destroyed = Arc::new(AtomicUsize::new(0));
+        let manager_destroyed_srv = Arc::clone(&manager_destroyed);
         let handle = std::thread::spawn(move || {
             let mut registry_id = 0u32;
             let mut compositor_id = 0u32;
@@ -102,6 +106,9 @@ impl MockLockCompositor {
                 } else if sender_id == compositor_id && compositor_id != 0 && opcode == 0 && payload.len() >= 4 {
                     // wl_compositor.create_surface
                     wl_surface_ids.push(u32_at(&payload, 0));
+                } else if sender_id == manager_id && manager_id != 0 && opcode == 0 {
+                    // ext_session_lock_manager_v1.destroy (opcode 0)
+                    manager_destroyed_srv.fetch_add(1, Ordering::Release);
                 } else if sender_id == manager_id && manager_id != 0 && opcode == 1 && payload.len() >= 4 {
                     // ext_session_lock_manager_v1.lock (opcode 1)
                     let lock_id = u32_at(&payload, 0);
@@ -146,7 +153,7 @@ impl MockLockCompositor {
         );
         let raw = RawDisplayHandle::Wayland(wl_handle);
         // Trigger initial registry_queue_init via SessionLockWire::new in callers; registry_id arrives then.
-        let comp = Self { server_tx, rx, handle: Some(handle) };
+        let comp = Self { server_tx, rx, manager_destroyed, handle: Some(handle) };
         Ok((conn, raw, wl_handle, comp))
     }
 
@@ -182,12 +189,20 @@ impl MockLockCompositor {
         self.rx.recv_timeout(Duration::from_secs(2)).expect("expected wire event from client")
     }
 
-    fn try_next_event(&self, wait: Duration) -> Option<ServerEvent> {
+    pub(crate) fn try_next_event(&self, wait: Duration) -> Option<ServerEvent> {
         self.rx.recv_timeout(wait).ok()
     }
 
-    pub(crate) fn finish(mut self, conn: Connection) {
+    pub(crate) fn manager_destroyed(&self) -> usize {
+        self.manager_destroyed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn finish(self, conn: Connection) {
         drop(conn);
+        self.finish_without_conn();
+    }
+
+    fn finish_without_conn(mut self) {
         drop(self.server_tx);
         if let Some(handle) = self.handle.take() {
             handle.join().unwrap();
@@ -586,5 +601,72 @@ fn wire_wait_for_unlock_sync_reports_connection_lost_on_disconnect() -> std::io:
 
     drop(wire);
     comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_drop_on_dead_or_closed_display_skips_callback_and_manager_destroy() -> std::io::Result<()> {
+    use crate::platform::layer_shell::SharedGlobals;
+
+    // 1. Dead display while the socket is still readable: dropping SessionLockWire with a pending
+    //    unlock-sync wl_callback must neither destroy_object the callback nor send manager.destroy.
+    let (conn, _raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], false)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    assert!(wire.request_unlock().is_empty());
+    assert_eq!(comp.next_event(), ServerEvent::LockUnlockAndDestroy { lock_id });
+    assert!(matches!(comp.next_event(), ServerEvent::SyncRequested { .. }));
+    let pending_cb = wire.unlock_sync.as_ref().expect("pending unlock sync callback").1.clone();
+
+    SharedGlobals::mark_display_dead(wl_handle.display.as_ptr() as usize);
+    assert!(!wire.is_unlocking(), "dead globals skips exit unlock sync wait");
+    drop(wire);
+    assert!(pending_cb.is_alive(), "dead SessionLockWire::drop must not destroy_object pending wl_callback");
+    assert_eq!(comp.try_next_event(Duration::from_millis(40)), None);
+    let mgr_destroyed = Arc::clone(&comp.manager_destroyed);
+    comp.finish(conn);
+    assert_eq!(
+        mgr_destroyed.load(Ordering::Acquire),
+        0,
+        "dead drop must not send ext_session_lock_manager_v1.destroy"
+    );
+
+    // 2. Real compositor disconnect followed by closing conn (wl_display_disconnect) BEFORE
+    //    dropping SessionLockWire with an unanswered unlock-sync wl_callback.
+    let (conn2, _raw2, wl_handle2, mut comp2) = MockLockCompositor::spawn(true, vec![10], false)?;
+    let mut wire2 = SessionLockWire::new(wl_handle2).expect("wire2 connects");
+    assert!(wire2.request_lock().is_empty());
+    let _ = comp2.next_event();
+    let lock_id2 = match comp2.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    comp2.send_locked(lock_id2)?;
+    host_read_once(&conn2);
+    assert_eq!(wire2.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    assert!(wire2.request_unlock().is_empty());
+    assert_eq!(comp2.next_event(), ServerEvent::LockUnlockAndDestroy { lock_id: lock_id2 });
+    assert!(matches!(comp2.next_event(), ServerEvent::SyncRequested { .. }));
+    assert!(wire2.unlock_sync.is_some());
+
+    comp2.disconnect()?;
+    host_read_once(&conn2);
+    assert!(wire2.globals.move_inner_queue().is_err(), "foreign backend observes disconnect");
+    assert!(wire2.globals.is_dead());
+
+    // Close the owning wl_display BEFORE dropping SessionLockWire (and its last SharedGlobals Arc).
+    drop(conn2);
+    drop(wire2);
+    comp2.finish_without_conn();
     Ok(())
 }

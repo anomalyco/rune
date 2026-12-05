@@ -295,6 +295,10 @@ impl DisplayTransient {
 
 impl Drop for DisplayTransient {
     fn drop(&mut self) {
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         self.state.destroyed.clear();
         self.state.done_callbacks.clear();

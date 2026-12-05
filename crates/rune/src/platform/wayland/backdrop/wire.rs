@@ -336,6 +336,12 @@ impl SurfaceBlur {
         let Some(surface) = self.surface.take() else {
             return;
         };
+        if self.globals.is_dead() {
+            std::mem::forget(surface);
+            std::mem::forget(self.ext_surface.take());
+            std::mem::forget(self.kde_blur.take());
+            return;
+        }
         let mut seam = RealBlurSeam {
             globals: &self.globals,
             surface: &surface,

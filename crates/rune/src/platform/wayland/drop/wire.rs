@@ -773,13 +773,15 @@ impl Drop for Controller {
         // Stop and join the reader thread before draining or destroying proxies.
         self.watch = None;
         self.state.tearing_down = true;
+        let dead = crate::platform::wayland::foreign_connection_is_dead(&self.conn);
         self.unlink_clipboard();
-        self.state.drop_clipboard(false);
+        if dead { std::mem::forget(self.state.clipboard.take()); } else { self.state.drop_clipboard(false); }
         let workers = std::mem::take(&mut self.state.clipboard_workers);
         workers.iter().for_each(ClipboardWorker::cancel);
         workers.into_iter().for_each(ClipboardWorker::cancel_and_join);
         self.state.drag_source.on_shutdown(&self.conn, &self.state.wakers, &mut self.state.needs_flush);
         ActiveReader::cancel_and_join_all(self.state.readers.drain().map(|(_, r)| r));
+        if dead { crate::platform::wayland::forget_foreign_connection(&self.conn); return; }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
             self.state.remove_seat(seat_name, &self.conn);

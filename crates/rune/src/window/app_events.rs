@@ -237,14 +237,19 @@ pub(super) fn finish_wayland_teardown(event_loop: &ActiveEventLoop, has_display_
     {
         winit::platform::wayland::ActiveEventLoopExtWayland::reap_closed_wayland_windows(event_loop);
         crate::platform::wayland::teardown::shutdown_globals();
-        if !has_display_error
-            && is_wayland(event_loop)
-            && let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
-        {
-            let _ = crate::platform::wayland::teardown::sync_display(
-                display.as_raw(),
-                crate::platform::wayland::teardown::SYNC_TIMEOUT,
-            );
+        if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop) {
+            if !has_display_error && is_wayland(event_loop) {
+                let _ = crate::platform::wayland::teardown::sync_display(
+                    display.as_raw(),
+                    crate::platform::wayland::teardown::SYNC_TIMEOUT,
+                );
+            }
+            // Any external `Arc<SharedGlobals>` handle that outlives `finish_orderly_exiting`
+            // will drop after winit disconnects `wl_display`; mark it dead now so its `Drop`
+            // skips `libwayland-client` calls. Normal exits already dropped the last handle above.
+            if let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw() {
+                crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.display.as_ptr() as usize);
+            }
         }
     }
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]

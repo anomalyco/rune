@@ -227,6 +227,16 @@ impl SessionLockController {
         }
         hub().disconnect();
     }
+
+    /// Drops the Wayland `SessionLockWire` (and its `Arc<SharedGlobals>` handle) while winit's
+    /// `wl_display` is still open so neither proxy drop can run after `run_app` disconnects it.
+    /// Fail-closed: dropping while locked sends neither `unlock_and_destroy` nor `destroy`.
+    pub(super) fn release_wayland(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.wire = None;
+        }
+    }
 }
 
 #[cfg(test)]
