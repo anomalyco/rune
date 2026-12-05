@@ -10,7 +10,7 @@ use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::layout::{KeyboardStep, SortableLayout, can_step_from};
 use super::list::{SortableDragPresentation, group_key, item_key};
 use super::machine::{
-    PointerCommit, SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode,
+    PointerCommit, SLOP, SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode,
     SortableMove, SortableMultiMove, SortablePhase, SortableReveal, SortableState,
 };
 use super::measure::SortableMeasure;
@@ -135,10 +135,16 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
     }
 
     // Pointer drag handler (mixed-height midpoints + display-frame-paced edge auto-scroll).
+    // Claim vertical drags from pressable descendants (e.g. whole-row on_press/on_double_press)
+    // once pointer travel passes SLOP so clicks/double-clicks stay with the child while vertical
+    // drags reorder the slot without requiring a dedicated grip handle.
     {
         let ctx = ctx.clone();
         let item = item.clone();
-        slot = slot.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+        slot = slot
+            .claims_drag_axis(false)
+            .drag_threshold(SLOP)
+            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
             let (effects, commit, started_drag, visual_changed, animate_move) =
                 ctx.measure.with_drag_snapshot(|layout, drop_onto_flags| match d.phase {
                     Phase::Down => {

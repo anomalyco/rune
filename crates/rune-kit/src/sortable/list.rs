@@ -1,11 +1,8 @@
 //! General-purpose grouped/flat/virtualized sortable list component built on [`SortableState`].
 
-use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{El, Live, ScrollSpec, Spring, Tx, col, el, text};
+use rune::{El, LayoutHandler, Live, ScrollSpec, Spring, Tx, col, el, text};
 
 use super::handlers::{
     DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler, StateAccess,
@@ -17,9 +14,9 @@ pub use super::items::{
     scroll_viewport_key,
 };
 use super::items::{
-    DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, ItemStyleCtx, attach_drop_indicator,
-    build_ghost_el, collect_selected_ids_from, flat_static_layout, grouped_static_layout,
-    style_item_inner, wrap_with_scroll,
+    DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, ItemStyleCtx, ScrollWrapOptions,
+    attach_drop_indicator, attach_item_press_handlers, build_ghost_el, collect_selected_ids_from,
+    flat_static_layout, grouped_static_layout, style_item_inner, wrap_with_scroll,
 };
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::layout::SortableLayout;
@@ -41,7 +38,7 @@ enum ScrollConfig {
     Disabled,
 }
 
-enum ListContent<S: 'static> {
+pub(super) enum ListContent<S: 'static> {
     Flat(Vec<SortableItem>),
     Grouped(Vec<SortableGroup>),
     Virtual(VirtualSpec<S>),
@@ -54,12 +51,16 @@ enum ListContent<S: 'static> {
 pub struct SortableList<S: 'static> {
     key: String,
     label: Option<String>,
-    content: ListContent<S>,
-    virtual_opts: VirtualOptions<S>,
+    pub(super) content: ListContent<S>,
+    pub(super) virtual_opts: VirtualOptions<S>,
     gap: f32,
     group_gap: f32,
     scroll: ScrollConfig,
     external_scroll_key: Option<String>,
+    no_scroll_anchor: bool,
+    on_layout: Option<LayoutHandler>,
+    on_viewport_layout: Option<LayoutHandler>,
+    decorate_viewport: Option<Box<dyn FnOnce(El) -> El>>,
     keyboard_mode: SortableKeyboardMode,
     presentation: SortableDragPresentation,
     allow_drop_onto: bool,
@@ -85,6 +86,10 @@ impl<S: 'static> SortableList<S> {
             group_gap: 12.0,
             scroll: ScrollConfig::Auto,
             external_scroll_key: None,
+            no_scroll_anchor: false,
+            on_layout: None,
+            on_viewport_layout: None,
+            decorate_viewport: None,
             keyboard_mode: SortableKeyboardMode::Standard,
             presentation: SortableDragPresentation::default(),
             allow_drop_onto: false,
@@ -149,79 +154,44 @@ impl<S: 'static> SortableList<S> {
         self
     }
 
-    /// Populates a flat virtualized sortable list backed by [`El::virtual_rows`], building only
-    /// rows inside the mounted scroll window (replaces any eager items or groups).
+    /// Disables automatic scroll anchoring on the virtual rows body (when using
+    /// [`Self::virtual_rows`]) and on the built-in vertical scroll viewport (when enabled),
+    /// forwarding [`El::no_scroll_anchor`].
+    pub fn no_scroll_anchor(mut self) -> Self {
+        self.no_scroll_anchor = true;
+        self
+    }
+
+    /// Observes layout geometry `[x, y, width, height]` of the virtual rows body element
+    /// (`"{key}-body"`) when using [`Self::virtual_rows`], or of the list container (`"{key}"`)
+    /// for eager lists, forwarding [`El::chain_on_layout_tx`].
+    pub fn on_layout_tx(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        self.on_layout = Some(LayoutHandler::new(f));
+        self
+    }
+
+    /// Observes layout geometry `[x, y, width, height]` of the built-in vertical scroll viewport
+    /// (`scroll_viewport_key(key)`) when enabled, forwarding [`El::chain_on_layout_tx`].
     ///
-    /// - `count`: total number of rows (`0..count`).
-    /// - `estimated_row_height`: uniform height estimate in points for unvisited rows (or supply
-    ///   exact per-row heights with [`Self::virtual_row_heights`]).
-    /// - `id_fn`: returns the stable item id for row `i` from window state `&S`.
-    /// - `build_row`: lazily builds the [`SortableItem`] for row `i` only when mounted.
-    ///
-    /// When neither [`Self::scrollable`], [`Self::scroll`], nor [`Self::scroll_viewport_key`] is
-    /// configured, the built-in vertical scroll viewport is enabled automatically (matching
-    /// [`Table`](crate::Table)). Callers can still override scroll settings or attach an external
-    /// viewport via [`Self::scroll_viewport_key`] and [`watch_scroll_viewport`](super::watch_scroll_viewport).
-    ///
-    /// Hierarchical trees flatten to indexed rows and can control nesting per row via
-    /// [`SortableItem::allow_drop_onto`]. For multi-item drags that include offscreen selected
-    /// rows, pair with [`Self::virtual_selected`].
-    pub fn virtual_rows(
+    /// When using an external scroll viewport via [`Self::scroll_viewport_key`], attach
+    /// [`El::on_layout_tx`] directly to that external viewport instead.
+    pub fn on_viewport_layout_tx(
         mut self,
-        count: usize,
-        estimated_row_height: f32,
-        id_fn: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
-        build_row: impl Fn(&S, usize) -> SortableItem + 'static,
+        f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static,
     ) -> Self {
-        self.content = ListContent::Virtual(VirtualSpec {
-            count,
-            estimated_row_height,
-            id_fn: Rc::new(id_fn),
-            build_row: Rc::new(build_row),
-        });
+        self.on_viewport_layout = Some(LayoutHandler::new(f));
         self
     }
 
-    /// Forwards per-row known heights to [`El::virtual_row_heights`] for a virtualized list.
+    /// Customizes the built-in vertical scroll viewport element (`scroll_viewport_key(key)`)
+    /// before `SortableList` attaches its internal rect and scroll-offset watchers (e.g. to add
+    /// `scroll_edge_fade`, `preserve_scroll_proportion`, or `on_scroll_offset`).
     ///
-    /// Return either an `f32` or `Option<f32>` (`None` falls back to `estimated_row_height`). May
-    /// be called before or after [`Self::virtual_rows`].
-    pub fn virtual_row_heights<H: Into<Option<f32>>>(
-        mut self,
-        height: impl Fn(&S, usize) -> H + 'static,
-    ) -> Self {
-        self.virtual_opts.heights = Some(Rc::new(move |s, i| height(s, i).into()));
-        self
-    }
-
-    /// Forwards `(overscan, edge)` viewport multipliers to [`El::virtual_overscan`] for a
-    /// virtualized list. Non-finite inputs are ignored. May be called before or after
-    /// [`Self::virtual_rows`].
-    pub fn virtual_overscan(mut self, overscan: f32, edge: f32) -> Self {
-        if overscan.is_finite() && edge.is_finite() {
-            self.virtual_opts.overscan = Some((overscan, edge));
-        }
-        self
-    }
-
-    /// Forwards a key-version hash to [`El::virtual_rows_version`] so unchanged large lists skip
-    /// calling `id_fn` for every row on commit. Bump `version` whenever rows are reordered or
-    /// replaced without changing `count`. May be called before or after [`Self::virtual_rows`].
-    pub fn virtual_rows_version(mut self, version: impl Hash) -> Self {
-        let mut h = DefaultHasher::new();
-        version.hash(&mut h);
-        self.virtual_opts.version = Some(h.finish());
-        self
-    }
-
-    /// Supplies an offscreen selection predicate for multi-item drags in [`Self::virtual_rows`]
-    /// mode so [`Self::on_move_multi`] includes selected rows scrolled outside the mounted window
-    /// without allocating an ID `Vec` every frame.
-    ///
-    /// Evaluated on mounted rows and scanned once across `0..count` on pointer down when starting
-    /// a drag from a selected row. May be called before or after [`Self::virtual_rows`].
-    pub fn virtual_selected(mut self, selected: impl Fn(&S, usize) -> bool + 'static) -> Self {
-        self.virtual_opts.selected = Some(Rc::new(selected));
+    /// Internal scroll-offset tracking is chained via [`El::chain_scroll_offset`], so any scroll
+    /// offset listener registered inside `f` continues to fire. Ignored when no built-in scroll
+    /// viewport is active.
+    pub fn decorate_scroll_viewport(mut self, f: impl FnOnce(El) -> El + 'static) -> Self {
+        self.decorate_viewport = Some(Box::new(f));
         self
     }
 
@@ -406,8 +376,15 @@ impl<S: 'static> SortableList<S> {
         };
         measure.set_host_is_scrolled(effective_scroll.is_none() && self.external_scroll_key.is_some());
 
+        let scroll_opts = ScrollWrapOptions {
+            no_scroll_anchor: self.no_scroll_anchor,
+            on_viewport_layout: self.on_viewport_layout.take(),
+            decorate_viewport: self.decorate_viewport.take(),
+        };
         let content = std::mem::replace(&mut self.content, ListContent::Flat(Vec::new()));
         if let ListContent::Virtual(spec) = content {
+            self.virtual_opts.no_scroll_anchor = self.no_scroll_anchor;
+            self.virtual_opts.on_layout = self.on_layout.take();
             let built = build_virtual_list(
                 VirtualBuildArgs {
                     list_key: self.key.clone(),
@@ -441,7 +418,14 @@ impl<S: 'static> SortableList<S> {
                 list = list.label(label.clone());
             }
             list = (built.wire_container)(list);
-            return wrap_with_scroll(&self.key, list, built.ghost, effective_scroll, &measure);
+            return wrap_with_scroll(
+                &self.key,
+                list,
+                built.ghost,
+                effective_scroll,
+                scroll_opts,
+                &measure,
+            );
         }
 
         let mut measured_groups = Vec::new();
@@ -520,8 +504,11 @@ impl<S: 'static> SortableList<S> {
         if let Some(ref label) = self.label {
             list = list.label(label.clone());
         }
+        if let Some(on_layout) = self.on_layout.take() {
+            list = list.chain_on_layout_handler(on_layout);
+        }
 
-        wrap_with_scroll(&self.key, list, ghost_el, effective_scroll, &measure)
+        wrap_with_scroll(&self.key, list, ghost_el, effective_scroll, scroll_opts, &measure)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -728,6 +715,8 @@ impl<S: 'static> SortableList<S> {
                 .w_full()
                 .drawn_rect_into(&rect)
                 .child(inner);
+
+            slot = attach_item_press_handlers(slot, item.on_press, item.on_double_press);
 
             if show_drop_bar {
                 slot = attach_drop_indicator(slot, &self.key, self.gap, index, count, active_target, k);

@@ -32,6 +32,8 @@ mod machine_tests;
 #[cfg(test)]
 mod multi_drag_tests;
 #[cfg(test)]
+mod press_and_hooks_tests;
+#[cfg(test)]
 mod virtual_rows_tests;
 
 pub use auto_scroll::{

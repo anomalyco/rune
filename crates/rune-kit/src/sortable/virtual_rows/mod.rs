@@ -6,18 +6,22 @@ mod measure;
 mod step;
 
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, Spring, col, el};
+use rune::{El, GrowthSpec, LayoutHandler, Spring, col, el};
 
 use super::handlers::{
     DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
 };
 use super::items::{
-    ItemStyleCtx, SortableDragPresentation, SortableItem, attach_drop_indicator, build_ghost_el,
-    item_key, style_item_inner,
+    ItemStyleCtx, SortableDragPresentation, SortableItem, attach_drop_indicator,
+    attach_item_press_handlers, build_ghost_el, item_key, style_item_inner,
 };
 use super::labels::LabelsFn;
+use super::list::{ListContent, SortableList};
 use super::machine::{SortableKeyboardMode, SortablePhase, SortableState};
 use super::measure::SortableMeasure;
 use crate::Kit;
@@ -29,6 +33,7 @@ pub(crate) type RowIdFn<S> = Rc<dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>>;
 pub(crate) type RowBuildFn<S> = Rc<dyn Fn(&S, usize) -> SortableItem>;
 pub(crate) type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
 pub(crate) type RowSelectedFn<S> = Rc<dyn Fn(&S, usize) -> bool>;
+pub(crate) type VisibleRowsFn<S> = Rc<dyn Fn(&mut S, Range<usize>) -> bool>;
 
 /// Primary virtual-row source attached via [`SortableList::virtual_rows`](super::SortableList::virtual_rows).
 pub(crate) struct VirtualSpec<S: 'static> {
@@ -45,11 +50,148 @@ pub(crate) struct VirtualOptions<S: 'static> {
     pub overscan: Option<(f32, f32)>,
     pub version: Option<u64>,
     pub selected: Option<RowSelectedFn<S>>,
+    pub reveal_selected: Option<bool>,
+    pub selected_row: Option<Option<String>>,
+    pub no_scroll_anchor: bool,
+    pub on_visible_rows: Option<VisibleRowsFn<S>>,
+    pub on_layout: Option<LayoutHandler>,
+    pub decorate_body: Option<Box<dyn FnOnce(El) -> El>>,
 }
 
 impl<S: 'static> Default for VirtualOptions<S> {
     fn default() -> Self {
-        Self { heights: None, overscan: None, version: None, selected: None }
+        Self {
+            heights: None,
+            overscan: None,
+            version: None,
+            selected: None,
+            reveal_selected: None,
+            selected_row: None,
+            no_scroll_anchor: false,
+            on_visible_rows: None,
+            on_layout: None,
+            decorate_body: None,
+        }
+    }
+}
+
+impl<S: 'static> SortableList<S> {
+    /// Populates a flat virtualized sortable list backed by [`El::virtual_rows`], building only
+    /// rows inside the mounted scroll window (replaces any eager items or groups).
+    ///
+    /// - `count`: total number of rows (`0..count`).
+    /// - `estimated_row_height`: uniform height estimate in points for unvisited rows (or supply
+    ///   exact per-row heights with [`Self::virtual_row_heights`]).
+    /// - `id_fn`: returns the stable item id for row `i` from window state `&S`.
+    /// - `build_row`: lazily builds the [`SortableItem`] for row `i` only when mounted.
+    ///
+    /// When neither [`Self::scrollable`], [`Self::scroll`], nor [`Self::scroll_viewport_key`] is
+    /// configured, the built-in vertical scroll viewport is enabled automatically (matching
+    /// [`Table`](crate::Table)). Callers can still override scroll settings or attach an external
+    /// viewport via [`Self::scroll_viewport_key`] and [`watch_scroll_viewport`](super::watch_scroll_viewport).
+    ///
+    /// Hierarchical trees flatten to indexed rows and can control nesting per row via
+    /// [`SortableItem::allow_drop_onto`]. For multi-item drags that include offscreen selected
+    /// rows, pair with [`Self::virtual_selected`].
+    pub fn virtual_rows(
+        mut self,
+        count: usize,
+        estimated_row_height: f32,
+        id_fn: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        build_row: impl Fn(&S, usize) -> SortableItem + 'static,
+    ) -> Self {
+        self.content = ListContent::Virtual(VirtualSpec {
+            count,
+            estimated_row_height,
+            id_fn: Rc::new(id_fn),
+            build_row: Rc::new(build_row),
+        });
+        self
+    }
+
+    /// Forwards per-row known heights to [`El::virtual_row_heights`] for a virtualized list.
+    ///
+    /// Return either an `f32` or `Option<f32>` (`None` falls back to `estimated_row_height`). May
+    /// be called before or after [`Self::virtual_rows`].
+    pub fn virtual_row_heights<H: Into<Option<f32>>>(
+        mut self,
+        height: impl Fn(&S, usize) -> H + 'static,
+    ) -> Self {
+        self.virtual_opts.heights = Some(Rc::new(move |s, i| height(s, i).into()));
+        self
+    }
+
+    /// Forwards `(overscan, edge)` viewport multipliers to [`El::virtual_overscan`] for a
+    /// virtualized list. Non-finite inputs are ignored. May be called before or after
+    /// [`Self::virtual_rows`].
+    pub fn virtual_overscan(mut self, overscan: f32, edge: f32) -> Self {
+        if overscan.is_finite() && edge.is_finite() {
+            self.virtual_opts.overscan = Some((overscan, edge));
+        }
+        self
+    }
+
+    /// Forwards a key-version hash to [`El::virtual_rows_version`] so unchanged large lists skip
+    /// calling `id_fn` for every row on commit. Bump `version` whenever rows are reordered or
+    /// replaced without changing `count`. May be called before or after [`Self::virtual_rows`].
+    pub fn virtual_rows_version(mut self, version: impl Hash) -> Self {
+        let mut h = DefaultHasher::new();
+        version.hash(&mut h);
+        self.virtual_opts.version = Some(h.finish());
+        self
+    }
+
+    /// Supplies an offscreen selection predicate for multi-item drags in [`Self::virtual_rows`]
+    /// mode so [`Self::on_move_multi`] includes selected rows scrolled outside the mounted window
+    /// without allocating an ID `Vec` every frame.
+    ///
+    /// Evaluated on mounted rows and scanned once across `0..count` on pointer down when starting
+    /// a drag from a selected row. May be called before or after [`Self::virtual_rows`].
+    pub fn virtual_selected(mut self, selected: impl Fn(&S, usize) -> bool + 'static) -> Self {
+        self.virtual_opts.selected = Some(Rc::new(selected));
+        self
+    }
+
+    /// Forwards [`El::reveal_selected`] to the underlying [`El::virtual_rows`] body element so
+    /// changing [`Self::virtual_selected_row`] scrolls that row into view automatically (except on
+    /// hover-dispatching frames). May be called before or after [`Self::virtual_rows`].
+    pub fn reveal_selected(mut self, enabled: bool) -> Self {
+        self.virtual_opts.reveal_selected = Some(enabled);
+        self
+    }
+
+    /// Forwards [`El::virtual_selected_row`] to the underlying [`El::virtual_rows`] body element.
+    ///
+    /// Pass the caller's bare item id (the same string returned by `virtual_rows`'s `id_fn`), or
+    /// `None` when nothing is selected; `SortableList` maps `Some(id)` through [`item_key`]
+    /// automatically. Pair with [`Self::reveal_selected`]. May be called before or after
+    /// [`Self::virtual_rows`].
+    pub fn virtual_selected_row(mut self, item_id: Option<&str>) -> Self {
+        self.virtual_opts.selected_row = Some(item_id.map(str::to_owned));
+        self
+    }
+
+    /// Forwards [`El::on_visible_rows`] for a virtualized list while preserving `SortableList`'s
+    /// internal visible-range tracking. Return `true` if state read by the view changed. May be
+    /// called before or after [`Self::virtual_rows`].
+    pub fn on_visible_rows(
+        mut self,
+        f: impl Fn(&mut S, Range<usize>) -> bool + 'static,
+    ) -> Self {
+        self.virtual_opts.on_visible_rows = Some(Rc::new(f));
+        self
+    }
+
+    /// Customizes the underlying [`El::virtual_rows`] body element (`"{key}-body"`) before
+    /// `SortableList` finishes attaching its internal `drawn_rect_into` and `on_visible_rows`
+    /// trackers (e.g. to attach `virtual_rows_append_only`, `virtual_sticky_headers`, or padding).
+    ///
+    /// Use [`Self::on_visible_rows`] instead of calling [`El::on_visible_rows`] directly inside
+    /// `f`, and prefer [`El::chain_on_layout_tx`] when combining with [`Self::on_layout_tx`].
+    /// May be called before or after [`Self::virtual_rows`].
+    pub fn decorate_virtual_body(mut self, f: impl FnOnce(El) -> El + 'static) -> Self {
+        self.virtual_opts.decorate_body = Some(Box::new(f));
+        self
     }
 }
 
@@ -251,6 +393,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             .drawn_rect_into(&rect)
             .child(inner);
 
+        slot = attach_item_press_handlers(slot, item.on_press, item.on_double_press);
+
         if show_drop_bar {
             slot = attach_drop_indicator(
                 slot,
@@ -279,22 +423,18 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     };
 
     let vis_measure = measure.clone();
+    let user_visible_rows = opts.on_visible_rows;
     let mut body = col()
         .key(format!("{list_key}-body"))
         .w_full()
         .gap(gap)
         .growth(GrowthSpec::default())
-        .drawn_rect_into(measure.virtual_measure().body_rect())
         .virtual_rows(
             count,
             est_h,
             move |s: &S, i| Cow::Owned(item_key(&key_list, &key_id_fn(s, i))),
             row_builder,
-        )
-        .on_visible_rows(move |_: &mut S, range| {
-            vis_measure.virtual_measure().set_visible_range(range);
-            false
-        });
+        );
 
     if let Some(heights) = opts.heights {
         body = body.virtual_row_heights(move |s: &S, i| heights(s, i));
@@ -305,6 +445,28 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     if let Some(version) = opts.version {
         body = body.virtual_rows_version(version);
     }
+    if let Some(reveal) = opts.reveal_selected {
+        body = body.reveal_selected(reveal);
+    }
+    if let Some(selected_row) = opts.selected_row {
+        let keyed = selected_row.as_deref().map(|id| item_key(&list_key, id));
+        body = body.virtual_selected_row(keyed.as_deref());
+    }
+    if opts.no_scroll_anchor {
+        body = body.no_scroll_anchor();
+    }
+    if let Some(on_layout) = opts.on_layout {
+        body = body.chain_on_layout_handler(on_layout);
+    }
+    if let Some(decorate) = opts.decorate_body {
+        body = decorate(body);
+    }
+    body = body
+        .drawn_rect_into(measure.virtual_measure().body_rect())
+        .on_visible_rows(move |s: &mut S, range| {
+            vis_measure.virtual_measure().set_visible_range(range.clone());
+            user_visible_rows.as_ref().is_some_and(|f| f(s, range))
+        });
 
     VirtualBuilt { body, ghost, wire_container }
 }
