@@ -211,6 +211,8 @@ pub(crate) struct TextCold {
     pub(crate) mono_tab_columns: std::num::NonZeroU8,
     /// Paragraph line-height resolution and vertical run alignment (`El::line_height_mode`).
     pub(crate) line_height_mode: crate::text::LineHeightMode,
+    /// Multi-column flow configuration (`El::text_columns` / `El::text_columns_with`).
+    pub(crate) text_columns: crate::text::TextColumns,
     /// In-flow inline element slots over `content` (`El::inline`), keeping room for child elements.
     pub(crate) inline_boxes: Vec<crate::text::InlineBoxRun>,
     /// Authored byte anchors for `inline_boxes`, kept in lockstep so `El::live_text` updates
@@ -286,6 +288,7 @@ impl Empty for TextCold {
         font_features: Vec::new(),
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
         line_height_mode: crate::text::LineHeightMode::Relative,
+        text_columns: crate::text::TextColumns::SINGLE,
         inline_boxes: Vec::new(),
         inline_anchors: Vec::new(),
         trailing_last_line: None,
@@ -474,6 +477,7 @@ impl TextSpec {
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
+            && !self.cold.text_columns.is_active()
             && (self.by_line || (input && !self.cold.line_widgets.is_empty()) || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 }

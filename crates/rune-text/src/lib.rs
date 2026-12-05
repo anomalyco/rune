@@ -127,12 +127,18 @@ pub use icon::set_icon_swap_size;
 #[doc(hidden)]
 pub use layout::box_decos::span_box_decorations;
 #[doc(hidden)]
+pub use layout::box_decos::span_box_decorations_in_lines;
+#[doc(hidden)]
 pub use layout::cache::CachedElision;
 #[doc(hidden)]
 pub use layout::cache::Keep;
 #[doc(hidden)]
 pub use layout::case::Source as CaseSource;
 pub use layout::case::TextCase;
+pub use layout::columns::ColumnLayout;
+pub use layout::columns::ColumnPolicy;
+pub use layout::columns::ColumnSlice;
+pub use layout::columns::TextColumns;
 #[doc(hidden)]
 pub use layout::cursor::cursor_from_point;
 #[doc(hidden)]
@@ -194,10 +200,14 @@ pub use layout::ltr_units::ltr_units;
 #[doc(hidden)]
 pub use layout::pill_chips::bare_icons;
 #[doc(hidden)]
+pub use layout::pill_chips::bare_icons_in_lines;
+#[doc(hidden)]
 pub use layout::pill_chips::pill_chips;
 #[doc(hidden)]
 pub use layout::pill_chips::PillIcon;
 pub use layout::pill_chips::pill_chips_with_images;
+#[doc(hidden)]
+pub use layout::pill_chips::pill_chips_with_images_in_lines;
 #[doc(hidden)]
 pub use layout::pretty::pretty_wrap;
 pub use layout::pretty::set_pretty_wrap;

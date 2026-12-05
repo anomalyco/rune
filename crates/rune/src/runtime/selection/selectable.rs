@@ -152,6 +152,11 @@ pub(crate) fn extend(origin: (usize, usize), at: (usize, usize)) -> (usize, usiz
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_selection(out: &mut Vec<Instance>, flow: TextFlow<'_>, a: usize, b: usize, origin: [f32; 2], k: f32,
     fill: [f32; 4], s: f32, clip: [f32; 4], fade: [f32; 4], join_from: usize) {
+    if flow.is_multi_column() {
+        // Multi-column line boxes share y bands across gutters; never bridge them with `extend_run`.
+        push_field_selection(out, flow, a, b, origin, k, fill, s, clip, fade);
+        return;
+    }
     for (bb, _) in flow.range_boxes(a, b, true) {
         let rect = super::text_marks::pixel_rect(origin, bb, k);
         if !super::visibility::rect_in_clip(rect, clip) { continue; }

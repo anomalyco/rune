@@ -225,6 +225,31 @@ impl TextSystem {
         band: std::ops::Range<f32>,
         out: &mut Vec<GlyphQuad>,
     ) {
+        let lo = first_line_in_band(layout, band.start);
+        let mut hi = lo;
+        while layout.get(hi).is_some_and(|l| l.metrics().block_min_coord <= band.end) {
+            hi += 1;
+        }
+        self.glyphs_in_lines_cached(layout, lo..hi, origin, k, bytes, out);
+    }
+
+    /// Like [`Self::glyphs_in_band_cached`], emitting only the visual lines in `line_range`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn glyphs_in_lines_cached(
+        &mut self,
+        layout: &Rc<Layout<Ink>>,
+        line_range: std::ops::Range<usize>,
+        origin: [f32; 2],
+        k: f32,
+        bytes: bool,
+        out: &mut Vec<GlyphQuad>,
+    ) {
+        let end = line_range.end.min(layout.len());
+        let start = line_range.start.min(end);
+        if start >= end {
+            return;
+        }
         let mut cache = std::mem::take(&mut self.glyph_cache);
         let skia = self.direct_write();
         let tag = self.smoothing.outline_key().unwrap_or_else(|| self.apple.key());
@@ -255,25 +280,22 @@ impl TextSystem {
         // A raster factor in motion changes every frame: draw directly until it rests.
         if !fits && entry.used + 1 >= frame {
             self.glyph_cache = cache;
-            return self.glyphs_in_band(layout, origin, k, bytes, band, out);
+            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
         if !fits || entry.glyphs.len() * size_of::<Glyph>() > ENTRY_BYTES {
             (entry.k, entry.inks) = (k.to_bits(), inks.to_vec());
             entry.clear(layout.len());
         }
         entry.used = frame;
-        let lo = first_line_in_band(layout, band.start);
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
         let mut cursor = 0usize;
-        let mut i = lo;
-        while layout.get(i).is_some_and(|l| l.metrics().block_min_coord <= band.end) {
+        for i in start..end {
             if entry.lines[i].0 == UNFLAT {
                 entry.flatten(layout, i, &mut table, &mut coords);
                 cache.flattened += 1;
             }
             self.replay(entry, i, origin, k, bytes, &mut cursor, out);
-            i += 1;
         }
         self.cluster_scratch = table;
         self.coords_scratch = coords;

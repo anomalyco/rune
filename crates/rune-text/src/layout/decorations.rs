@@ -60,7 +60,7 @@ impl TextSystem {
     /// Backgrounds and underlines for `spans` (device px, layout top-left at `origin`). Touching
     /// runs with the same background merge into one rect rounded by [`SPAN_RADIUS`].
     pub fn decorations(&self, layout: &Layout<Ink>, spans: &[Span], scale: f32, origin: [f32; 2], out: &mut Vec<Deco>) {
-        self.decorations_into(layout, spans, &[], SPAN_RADIUS, scale, origin, out);
+        self.decorations_into(layout, 0..layout.len(), spans, &[], SPAN_RADIUS, scale, origin, out);
     }
 
     /// [`Self::decorations`] with backgrounds rounded by `radius` points, plus inset border
@@ -77,22 +77,40 @@ impl TextSystem {
         origin: [f32; 2],
         out: &mut Vec<PaintedDeco>,
     ) {
-        self.decorations_into(layout, spans, rings, radius, scale, origin, out);
+        self.decorations_into(layout, 0..layout.len(), spans, rings, radius, scale, origin, out);
+    }
+
+    /// Like [`Self::decorations_with_rings`], restricted to visual lines inside `lines`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn decorations_with_rings_in_lines(
+        &self,
+        layout: &Layout<Ink>,
+        lines: std::ops::Range<usize>,
+        spans: &[Span],
+        rings: &[(u32, u32, Color, f32)],
+        radius: f32,
+        scale: f32,
+        origin: [f32; 2],
+        out: &mut Vec<PaintedDeco>,
+    ) {
+        self.decorations_into(layout, lines, spans, rings, radius, scale, origin, out);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn decorations_into<D: Decoration>(
-        &self, layout: &Layout<Ink>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
+        &self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
         radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<D>,
     ) {
-        if spans.iter().all(|s| s.bg.is_none() && s.underline.is_none()) {
+        if lines.is_empty() || spans.iter().all(|s| s.bg.is_none() && s.underline.is_none()) {
             return;
         }
         let layout_spans: Vec<&Span> = super::span::layout_spans(spans).collect();
         let mut ring_lookup = RingLookup::new(rings);
         let radius = radius * scale;
         let mut last_bg: Option<(usize, f32)> = None;
-        for line in layout.lines() {
+        for li in lines.start..lines.end.min(layout.len()) {
+            let Some(line) = layout.get(li) else { continue };
             let mut line_end = None;
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
@@ -165,7 +183,17 @@ impl TextSystem {
         &self, layout: &Layout<Ink>, spans: &[Span], strikes: &[(u32, u32, Option<Color>)],
         default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
-        self.line_decorations(layout, spans, strikes, default_color, scale, origin, LineDecoKind::Strike, out);
+        self.line_decorations(layout, 0..layout.len(), spans, strikes, default_color, scale, origin, LineDecoKind::Strike, out);
+    }
+
+    /// Like [`Self::strike_decorations`], restricted to visual lines inside `lines`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn strike_decorations_in_lines(
+        &self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, spans: &[Span], strikes: &[(u32, u32, Option<Color>)],
+        default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
+    ) {
+        self.line_decorations(layout, lines, spans, strikes, default_color, scale, origin, LineDecoKind::Strike, out);
     }
 
     /// Double strikethrough pairs for `strikes` (`(start_byte, end_byte, color)`) in device px,
@@ -176,7 +204,17 @@ impl TextSystem {
         &self, layout: &Layout<Ink>, spans: &[Span], strikes: &[(u32, u32, Option<Color>)],
         default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
-        self.line_decorations(layout, spans, strikes, default_color, scale, origin, LineDecoKind::DoubleStrike, out);
+        self.line_decorations(layout, 0..layout.len(), spans, strikes, default_color, scale, origin, LineDecoKind::DoubleStrike, out);
+    }
+
+    /// Like [`Self::double_strike_decorations`], restricted to visual lines inside `lines`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn double_strike_decorations_in_lines(
+        &self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, spans: &[Span], strikes: &[(u32, u32, Option<Color>)],
+        default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
+    ) {
+        self.line_decorations(layout, lines, spans, strikes, default_color, scale, origin, LineDecoKind::DoubleStrike, out);
     }
 
     /// Double underline pairs for `underlines` (`(start_byte, end_byte, color)`) in device px,
@@ -187,7 +225,17 @@ impl TextSystem {
         &self, layout: &Layout<Ink>, spans: &[Span], underlines: &[(u32, u32, Option<Color>)],
         default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
-        self.line_decorations(layout, spans, underlines, default_color, scale, origin, LineDecoKind::DoubleUnderline, out);
+        self.line_decorations(layout, 0..layout.len(), spans, underlines, default_color, scale, origin, LineDecoKind::DoubleUnderline, out);
+    }
+
+    /// Like [`Self::double_underline_decorations`], restricted to visual lines inside `lines`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn double_underline_decorations_in_lines(
+        &self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, spans: &[Span], underlines: &[(u32, u32, Option<Color>)],
+        default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
+    ) {
+        self.line_decorations(layout, lines, spans, underlines, default_color, scale, origin, LineDecoKind::DoubleUnderline, out);
     }
 
     /// Overline lines for `overlines` (`(start_byte, end_byte, color)`) in device px, drawn along
@@ -199,13 +247,24 @@ impl TextSystem {
         &self, layout: &Layout<Ink>, spans: &[Span], overlines: &[(u32, u32, Option<Color>)],
         default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
-        self.line_decorations(layout, spans, overlines, default_color, scale, origin, LineDecoKind::Overline, out);
+        self.line_decorations(layout, 0..layout.len(), spans, overlines, default_color, scale, origin, LineDecoKind::Overline, out);
+    }
+
+    /// Like [`Self::overline_decorations`], restricted to visual lines inside `lines`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn overline_decorations_in_lines(
+        &self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, spans: &[Span], overlines: &[(u32, u32, Option<Color>)],
+        default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
+    ) {
+        self.line_decorations(layout, lines, spans, overlines, default_color, scale, origin, LineDecoKind::Overline, out);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn line_decorations(
         &self,
         layout: &Layout<Ink>,
+        lines: std::ops::Range<usize>,
         spans: &[Span],
         ranges: &[(u32, u32, Option<Color>)],
         default_color: Color,
@@ -214,7 +273,7 @@ impl TextSystem {
         kind: LineDecoKind,
         out: &mut Vec<PaintedDeco>,
     ) {
-        if ranges.is_empty() {
+        if ranges.is_empty() || lines.is_empty() {
             return;
         }
         let mut span_index: Option<StrikeSpanIndex> = None;
@@ -242,6 +301,9 @@ impl TextSystem {
             let boxes = range_boxes(layout, a, b, false);
             let use_cache = multi || boxes.len() > 1;
             for (bb, line_idx) in boxes {
+                if !lines.contains(&line_idx) {
+                    continue;
+                }
                 let w = (bb.x1 - bb.x0) as f32;
                 if w <= 0.0 {
                     continue;
@@ -327,6 +389,38 @@ impl TextSystem {
                 TextFlow::Single(l) => {
                     let boxes = range_boxes(l, a, b, false);
                     push_highlight_boxes(l, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
+                }
+                TextFlow::Columns(cl) => {
+                    let all_boxes = range_boxes(&cl.layout, a, b, false);
+                    for (ci, col) in cl.columns.iter().enumerate() {
+                        if col.height < rows.start || 0.0 > rows.end {
+                            continue;
+                        }
+                        let col_boxes: Vec<_> = all_boxes
+                            .iter()
+                            .copied()
+                            .filter(|&(_, li)| col.lines.contains(&li))
+                            .collect();
+                        if col_boxes.is_empty() {
+                            continue;
+                        }
+                        push_highlight_boxes(
+                            &cl.layout,
+                            ci,
+                            cache.as_mut(),
+                            col_boxes,
+                            a..b,
+                            [origin[0] + col.x, origin[1] + col.y_offset],
+                            pad,
+                            vpad,
+                            radius,
+                            h.bg,
+                            ring,
+                            byte,
+                            None,
+                            out,
+                        );
+                    }
                 }
                 TextFlow::Paragraphs(pl) => {
                     for p in pl.paragraph_window(a, b) {

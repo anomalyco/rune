@@ -186,7 +186,7 @@ fn by_line_rich_log_with_underline_defers_offscreen_plain_lines() {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("log")).unwrap();
         match n.text_layout.as_ref().unwrap() {
             crate::text::TextLayout::Paragraphs(p) => p.clone(),
-            crate::text::TextLayout::Single(_) => panic!("expected ParagraphLayout"),
+            crate::text::TextLayout::Single(_) | crate::text::TextLayout::Columns(_) => panic!("expected ParagraphLayout"),
         }
     };
 

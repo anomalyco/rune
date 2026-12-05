@@ -14,7 +14,22 @@ pub fn span_box_decorations(
     origin: [f32; 2],
     out: &mut Vec<PaintedDeco>,
 ) {
-    if span_boxes.is_empty() {
+    span_box_decorations_in_lines(layout, 0..layout.len(), span_boxes, size, scale, origin, out);
+}
+
+/// Like [`span_box_decorations`], restricted to visual lines inside `lines`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn span_box_decorations_in_lines(
+    layout: &Layout<Ink>,
+    lines: std::ops::Range<usize>,
+    span_boxes: &[SpanBoxRun],
+    size: f32,
+    scale: f32,
+    origin: [f32; 2],
+    out: &mut Vec<PaintedDeco>,
+) {
+    if span_boxes.is_empty() || lines.is_empty() {
         return;
     }
     for (i, sb) in span_boxes.iter().enumerate() {
@@ -35,6 +50,9 @@ pub fn span_box_decorations(
         let ring = sb.style.border_ring().map(|(c, w)| (c, w * scale));
         let raw_corners = sb.style.corner_radii().map(|r| r * scale);
         for (bb, line_idx) in boxes {
+            if !lines.contains(&line_idx) {
+                continue;
+            }
             let Some(line) = layout.get(line_idx) else { continue };
             let (gx0, gx1) = (bb.x0 as f32, bb.x1 as f32);
             if gx1 <= gx0 {

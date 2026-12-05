@@ -21,16 +21,25 @@ impl LinkFx {
 
     pub(in crate::runtime) fn decos_piece(&self, piece: &crate::text::Piece<'_>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         if self.is_empty() { return; }
-        if piece.is_whole() { return self.decos(piece.layout, len, s, origin, out); }
+        let lines = piece.line_range();
+        if piece.is_whole() { return self.decos_in_lines(piece.layout, lines, len, s, origin, out); }
         let clipped: Vec<_> = self.0.iter().filter_map(|&(a, b, p, pad, rings)| {
             let (sa, sb) = piece.clip((a as usize).min(len), (b as usize).min(len))?;
             Some((sa as u32, sb as u32, p, pad, rings))
         }).collect();
-        if !clipped.is_empty() { LinkFx(clipped).decos(piece.layout, piece.shaped(piece.end), s, origin, out); }
+        if !clipped.is_empty() { LinkFx(clipped).decos_in_lines(piece.layout, lines, piece.shaped(piece.end), s, origin, out); }
     }
 
     /// Backgrounds and underlines (device px, layout top-left at `origin`).
+    #[allow(dead_code)]
     pub(in crate::runtime) fn decos(&self, layout: &Layout<Ink>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+        self.decos_in_lines(layout, 0..layout.len(), len, s, origin, out);
+    }
+
+    fn decos_in_lines(&self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+        if lines.is_empty() {
+            return;
+        }
         let mut total_bg = 0usize;
         let mut total_ul = 0usize;
         let link_boxes: Vec<_> = self.0.iter().filter_map(|&(a, b, p, bg_pad, has_rings)| {
@@ -38,7 +47,7 @@ impl LinkFx {
             if !has_bg && p.underline.is_none() {
                 return None;
             }
-            let bs = boxes(layout, len, a, b);
+            let bs: Vec<_> = boxes(layout, len, a, b).into_iter().filter(|&(_, li)| lines.contains(&li)).collect();
             if has_bg { total_bg += bs.len(); }
             if p.underline.is_some() { total_ul += bs.len(); }
             Some((a, b, p, bg_pad, has_rings, bs))

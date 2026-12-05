@@ -6,10 +6,24 @@ use crate::*;
 /// word after it; an image replacing its label fills its box on the baseline.
 #[doc(hidden)]
 pub fn bare_icons(layout: &Layout<Ink>, pills: &[PillChip], scale: f32, origin: [f32; 2], out: &mut Vec<(usize, [f32; 2], [f32; 2])>) {
-    if pills.iter().all(|p| p.bare.is_none()) {
+    bare_icons_in_lines(layout, 0..layout.len(), pills, scale, origin, out);
+}
+
+/// Like [`bare_icons`], restricted to visual lines inside `lines`.
+#[doc(hidden)]
+pub fn bare_icons_in_lines(
+    layout: &Layout<Ink>,
+    lines: std::ops::Range<usize>,
+    pills: &[PillChip],
+    scale: f32,
+    origin: [f32; 2],
+    out: &mut Vec<(usize, [f32; 2], [f32; 2])>,
+) {
+    if lines.is_empty() || pills.iter().all(|p| p.bare.is_none()) {
         return;
     }
-    for line in layout.lines() {
+    for li in lines.start..lines.end.min(layout.len()) {
+        let Some(line) = layout.get(li) else { continue };
         let m = line.metrics();
         for item in line.items() {
             let PositionedLayoutItem::InlineBox(b) = item else { continue };
@@ -74,7 +88,7 @@ pub fn pill_chips(
     out: &mut Vec<PaintedDeco>,
     icons: &mut Vec<(&'static Icon, u32, [f32; 2], Option<Color>)>,
 ) {
-    pill_chips_into(layout, pills, size, scale, origin, bg, out, |pi| icons.push((pi.icon, pi.px, pi.at, pi.fg)), None);
+    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, |pi| icons.push((pi.icon, pi.px, pi.at, pi.fg)), None);
 }
 
 /// `pill_chips` also collecting any leading full-colour Pixels images and per-pill icon animation
@@ -92,12 +106,31 @@ pub fn pill_chips_with_images(
     icons: &mut Vec<PillIcon>,
     images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
 ) {
-    pill_chips_into(layout, pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
+    pill_chips_into(layout, 0..layout.len(), pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
+}
+
+/// Like [`pill_chips_with_images`], restricted to visual lines inside `lines`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn pill_chips_with_images_in_lines(
+    layout: &Layout<Ink>,
+    lines: std::ops::Range<usize>,
+    pills: &[PillChip],
+    size: f32,
+    scale: f32,
+    origin: [f32; 2],
+    bg: Color,
+    out: &mut Vec<PaintedDeco>,
+    icons: &mut Vec<PillIcon>,
+    images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
+) {
+    pill_chips_into(layout, lines, pills, size, scale, origin, bg, out, |pi| icons.push(pi), Some(images));
 }
 
 #[allow(clippy::too_many_arguments)]
 fn pill_chips_into(
     layout: &Layout<Ink>,
+    lines: std::ops::Range<usize>,
     pills: &[PillChip],
     size: f32,
     scale: f32,
@@ -107,11 +140,12 @@ fn pill_chips_into(
     mut push_icon: impl FnMut(PillIcon),
     mut images: Option<&mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>>,
 ) {
-    if pills.is_empty() {
+    if pills.is_empty() || lines.is_empty() {
         return;
     }
     let pm = PillMetrics::new(size);
-    for line in layout.lines() {
+    for li in lines.start..lines.end.min(layout.len()) {
+        let Some(line) = layout.get(li) else { continue };
         let m = line.metrics();
         let boxes: Vec<parley::PositionedInlineBox> = line
             .items()

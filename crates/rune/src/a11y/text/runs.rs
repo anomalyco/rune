@@ -29,7 +29,7 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
     let mut out = Vec::new();
     let waiting = match layout {
         TextFlow::Paragraphs(pl) => pl.waiting_ascii(),
-        TextFlow::Single(_) => None,
+        TextFlow::Single(_) | TextFlow::Columns(_) => None,
     };
     let mut y_acc = 0.0f64;
     for p in layout.pieces() {
@@ -517,10 +517,12 @@ fn push_piece_runs(
     origin: [f32; 2],
     out: &mut Vec<Line>,
 ) {
+    let origin = [origin[0] + p.x / s, origin[1]];
     let first = out.len();
     let piece_pills = p.pills(pills);
     if !p.is_blank() {
-        for (li, ln) in p.layout.lines().enumerate() {
+        for li in p.line_range() {
+            let Some(ln) = p.layout.get(li) else { break };
             if !push_bidi_line_runs(&p, ln, li, content, &piece_pills, s, origin, out) {
                 break;
             }
@@ -595,6 +597,7 @@ pub(super) fn push_piece_lines_in(
     out: &mut Vec<Line>,
 ) {
     if out.len() >= max_out { return; }
+    let origin = [origin[0] + p.x / s, origin[1]];
     let first = out.len();
     if p.is_blank() {
         if band.is_none_or(|(top_px, bot_px)| p.y + p.height >= top_px && p.y <= bot_px) {
@@ -614,10 +617,12 @@ pub(super) fn push_piece_lines_in(
         }
         return;
     }
-    let total = p.layout.len();
+    let range = p.line_range();
+    let total = range.end.min(p.layout.len());
+    let start = range.start.min(total);
     let lo = match band {
         Some((top_px, _)) => {
-            let (mut l, mut h) = (0usize, total);
+            let (mut l, mut h) = (start, total);
             while l < h {
                 let mid = l + (h - l) / 2;
                 if p.layout.get(mid).is_some_and(|ln| p.y + ln.metrics().block_max_coord < top_px) {
@@ -628,7 +633,7 @@ pub(super) fn push_piece_lines_in(
             }
             l
         }
-        None => 0,
+        None => start,
     };
     let mut last_built = None;
     for li in lo..total {
@@ -681,7 +686,8 @@ pub(super) fn layout_end_byte(layout: TextFlow<'_>, content: &str) -> Option<usi
     } else if p.is_blank() || p.layout.is_empty() {
         if p.is_whole() { 0 } else { p.start }
     } else {
-        let last_ln = p.layout.get(p.layout.len() - 1)?;
+        let last_ix = p.line_range().end.min(p.layout.len()).checked_sub(1)?;
+        let last_ln = p.layout.get(last_ix)?;
         p.content(last_ln.text_range().end)
     };
     if end > content.len() { return None; }

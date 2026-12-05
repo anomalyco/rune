@@ -80,6 +80,7 @@ mod springs;
 mod stream_overflow;
 mod stream_pace;
 mod text_align_y;
+mod text_columns;
 mod text_effects;
 mod text_glide;
 mod text_gradient;
