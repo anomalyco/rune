@@ -66,9 +66,15 @@ jobs:
           shared-key: linux-tests
           cache-on-failure: true
       - name: Run unit test suites (lavapipe)
-        run: >-
-          cargo test -p rune -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-mermaid -p rune-kit
-          --lib --no-fail-fast
+        # Run rune and rune-kit test targets in separate invocations so their large rustc/lld jobs
+        # do not peak simultaneously and trip the 16 GB ubuntu-latest runner OOM killer (exit 143).
+        run: |
+          status=0
+          cargo test -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text --lib --no-fail-fast || status=1
+          cargo test -p rune --lib --no-fail-fast || status=1
+          cargo test -p rune-mermaid --lib --no-fail-fast || status=1
+          cargo test -p rune-kit --lib --no-fail-fast || status=1
+          exit "$status"
       - name: Run rune-cli unit and integration tests
         run: cargo test -p rune-cli --all-targets --no-fail-fast
       - name: Run rune-psychoscript tests
