@@ -351,7 +351,7 @@ impl PaintState {
         changed
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos"))]
     #[inline]
     pub(crate) fn native_materials(&self) -> bool {
         self.native_materials

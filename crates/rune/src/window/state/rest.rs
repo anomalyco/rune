@@ -28,7 +28,7 @@ pub(crate) const REST_AFTER: Duration = Duration::from_secs(10);
 /// The same while the system says memory is low.
 pub(crate) const PRESSED_AFTER: Duration = Duration::from_secs(1);
 /// How long continuous drawing may keep pushing [`REST_AFTER`] out before issuing one periodic
-/// soft [`RestEffect::GiveBackUnused`] trim (aligned with `heap_trim::TRIM_MIN_GAP`).
+/// soft [`RestEffect::TrimUnused`] trim (aligned with `heap_trim::TRIM_MIN_GAP`).
 pub(crate) const SUSTAINED_TRIM_AFTER: Duration = Duration::from_secs(30);
 
 /// What the renderer may hold that a rest gives back.
@@ -58,7 +58,10 @@ pub(crate) enum RestEvent {
 /// What a transition asks for (`Host::give_back` / `OverlayCore::give_back`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestEffect {
-    /// What the screen on show doesn't use.
+    /// Periodic renderer unused-pool and allocator trim during sustained animation; skips
+    /// `RuntimeCore::rest` and `App::on_rest` so mid-animation frames never run idle compaction.
+    TrimUnused,
+    /// What the screen on show doesn't use (runtime caches, `App::on_rest`, and renderer pools).
     GiveBackUnused,
     /// Everything the renderer keeps between frames.
     GiveBackAll,
@@ -96,7 +99,7 @@ pub(crate) fn step(state: &mut Rest, event: RestEvent) -> Effects<RestEffect> {
         }
         (Rest::Drawing { due, soft_due }, E::Woke { now }) if now >= soft_due => {
             *state = Rest::Drawing { due, soft_due: now + SUSTAINED_TRIM_AFTER };
-            Effects::one(RestEffect::GiveBackUnused)
+            Effects::one(RestEffect::TrimUnused)
         }
         (Rest::Drawing { .. } | Rest::Idle, E::Unseen) => {
             *state = Rest::Rested;
@@ -156,13 +159,13 @@ mod tests {
             let now = t0 + Duration::from_secs(sec);
             let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
             if !eff.is_empty() {
-                assert_eq!(eff, vec![RestEffect::GiveBackUnused]);
+                assert_eq!(eff, vec![RestEffect::TrimUnused], "sustained trim must emit TrimUnused, not GiveBackUnused");
                 assert!(matches!(state, Rest::Drawing { .. }), "soft trim stays Drawing");
                 trims.push(sec);
             }
             assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
         }
-        assert_eq!(trims, vec![30, 60, 90], "soft give_back fires once every SUSTAINED_TRIM_AFTER");
+        assert_eq!(trims, vec![30, 60, 90], "soft trim fires once every SUSTAINED_TRIM_AFTER");
 
         // Stopping animation transitions to Idle after REST_AFTER with no periodic idle timer.
         let idle_at = t0 + Duration::from_secs(95) + REST_AFTER;

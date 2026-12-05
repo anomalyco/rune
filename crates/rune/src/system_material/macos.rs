@@ -101,7 +101,7 @@ impl Materials {
             return false;
         }
         let mode = self.mode;
-        let has_glass = AnyClass::get(c"NSGlassEffectView").is_some();
+        let has_glass = glass_effect_class().is_some();
         slots_match_draws_by(
             self.slots.len(),
             |i| {
@@ -207,7 +207,11 @@ impl Materials {
                 }
                 return true;
             }
-            if let Some(on) = self.update_flag(|f| f.materials(false)) {
+            // When synced views are still shown and transactions are already active, keep them
+            // armed until `present()` finishes committing the hiding `CATransaction`.
+            if (!has_shown || self.mode == Mode::Unsynced)
+                && let Some(on) = self.update_flag(|f| f.materials(false))
+            {
                 crate::platform::macos::present_with_transaction(surface, on);
             }
             return false;
@@ -439,18 +443,24 @@ pub(super) fn unwatch_live_end(token: &AnyObject) {
     }
 }
 
+/// Cached lookup of AppKit's `NSGlassEffectView` class (present on macOS 26+).
+fn glass_effect_class() -> Option<&'static AnyClass> {
+    static CLASS: std::sync::OnceLock<Option<&'static AnyClass>> = std::sync::OnceLock::new();
+    *CLASS.get_or_init(|| AnyClass::get(c"NSGlassEffectView"))
+}
+
 impl Mode {
     /// The material actually shown: `Glass` falls back to the popover effect view before
     /// macOS 26 and in legacy mode; `Popover` and `Sidebar` stay as requested.
     pub(super) fn resolve(self, material: SystemMaterial) -> SystemMaterial {
-        self.resolve_with(material, AnyClass::get(c"NSGlassEffectView").is_some())
+        self.resolve_with(material, glass_effect_class().is_some())
     }
 }
 
 /// A transparent material view in `host`.
 pub(super) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
     let glass = material == SystemMaterial::Glass;
-    let class = AnyClass::get(if glass { c"NSGlassEffectView" } else { c"NSVisualEffectView" })?;
+    let class = if glass { glass_effect_class() } else { AnyClass::get(c"NSVisualEffectView") }?;
     // SAFETY: AppKit initializers and setters on the main thread; the view is retained by its slot.
     unsafe {
         let alloc: *mut AnyObject = msg_send![class, alloc];

@@ -333,6 +333,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             if !event_loop.exiting() {
                 let pending = take_pending_display_ticks();
+                let had_pending = !pending.is_empty();
                 for slot in pending {
                     if let Some(Some(host)) = this.hosts.get_mut(slot) {
                         host.user_event(event_loop, WakeEvent::DisplayTick(slot));
@@ -340,6 +341,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     if event_loop.exiting() {
                         break;
                     }
+                }
+                if had_pending {
+                    this.cleanup(event_loop);
                 }
             } else {
                 clear_pending_display_ticks();

@@ -16,7 +16,7 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
         crate::platform::macos::drop::set_feedback(&l.window, rt.drop_feedback());
         let skip_help = should_skip_macos_help_sync(
             rt.animating,
-            rt.scrolling(),
+            rt.a11y_scroll_active(),
             rt.is_app_dragging(),
             rt.has_active_drag_out(),
             rt.pointer_mode().grab != crate::PointerGrab::None,
