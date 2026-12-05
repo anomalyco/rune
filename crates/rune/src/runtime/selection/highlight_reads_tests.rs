@@ -3,7 +3,7 @@
 
 use crate::runtime::count_span_box_queries;
 use crate::{
-    Color, Cx, El, Env, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, Runtime,
+    Color, Cx, El, Env, GrowthSpec, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, Runtime,
     ScrollSpec, TextHighlight, TextStyle, Tx, col, el, row, text,
 };
 
@@ -541,7 +541,7 @@ fn virtual_rows_resolves_newly_mounted_highlight_after_same_frame_scroll() {
     }
 
     fn view(_: &Virt, _: &mut Cx<Virt>) -> El {
-        let rows = col().key("rows").w_full().virtual_rows(
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
             200,
             20.0,
             |_: &Virt, i| format!("vr-{i}").into(),

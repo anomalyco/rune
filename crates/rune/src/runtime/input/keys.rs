@@ -12,7 +12,7 @@ impl RuntimeCore {
     }
 
     fn route_key_inner(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
-        use input::KeyOutcome::{Handled, Ignored, Scrolled};
+        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
         let physical_key = one.physical_key;
         one.by_keys = true;
         one.focused = self.focused_key().map(String::into_boxed_str);
@@ -164,7 +164,7 @@ impl RuntimeCore {
         }
         // Selected text takes the Cmd+A and Cmd+C nothing else took, as AppKit's responder chain
         // gives a key equivalent to the menu bar before the text view: an app's shortcut wins.
-        if !repeat && self.selection_key(app, ev, one) { one.local_only = true; return Handled; }
+        if !repeat && self.selection_key(app, ev, one) { one.local_only = true; return Local; }
         if self.selection_extend_key(app, ev, one) { one.local_only = true; return Handled; }
         if !repeat && self.context_menu_key(app, ev, one) { return Handled; }
         if self.page_scroll(app, ev) { return Scrolled; }

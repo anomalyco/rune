@@ -48,6 +48,9 @@ pub(in crate::runtime) enum KeyOutcome {
     /// Built-in keyboard scrolling took the key without running an app handler or changing
     /// view state: the key is consumed, and no view commit is needed.
     Scrolled,
+    /// Built-in runtime handling (such as selectable-text Cmd+A / Cmd+C) took the key without
+    /// running an app handler or mutating state: consumed, and no view commit is needed.
+    Local,
     /// A handler or state-changing action took the key.
     Handled,
 }

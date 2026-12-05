@@ -179,7 +179,7 @@ fn selectable_text_respects_per_element_subtree_override_memo_and_virtual_rows()
                             .key("vlist")
                             .w_full()
                             .growth(GrowthSpec::default())
-                            .virtual_rows(4, 24.0, |_: &S, i| format!("r{i}").into(), v_row),
+                            .virtual_rows(4, 24.0, |_: &S, i| format!("vr-{i}").into(), v_row),
                     ),
             );
         match s.root_opt {
