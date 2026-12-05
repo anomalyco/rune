@@ -273,6 +273,7 @@ impl ApplicationHandler<Wake> for Browser {
         let mut running = self.running.borrow_mut();
         let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
         let _input = crate::input::time::arrived(&event);
+        if _input.is_some() { r.frame_reports.note_input_now(); }
         if r.window_input(&event, window) { r.full_redraw = true; window.request_redraw(); return; }
         match event {
             // Reconfiguring the surface clears the canvas. These arrive from winit's

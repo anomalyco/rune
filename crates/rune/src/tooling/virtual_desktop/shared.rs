@@ -43,6 +43,12 @@ impl Window {
         let on_frame_encoded = spec
             .on_frame_encoded
             .map(|mut f| Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded);
+        let on_frame_observation = spec.on_frame_observation.map(|(gate, mut f)| {
+            crate::frame::stage::ObservationSlot::new(crate::frame::stage::ObservationRegistration {
+                gate,
+                hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
+            })
+        });
         let typed = Box::new(TypedDesktopApp {
             rt: HostRuntime::Shared(shared_rt),
             shared,
@@ -77,6 +83,7 @@ impl Window {
                 initial_gpu: None,
                 on_ready,
                 on_frame_encoded,
+                on_frame_observation,
                 fps: args.fps.max(1.0),
                 scroll_bars: args.scroll_bars,
                 key_warnings: selected && args.tree.is_some(),

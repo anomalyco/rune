@@ -102,9 +102,10 @@ pub(super) fn rebind_capture_target(
     state.has_comp = win.app.has_compositor();
     state.placed = win.placed.clone();
     if let Some(p) = win.early_place.take() { state.early_place = Some(p); }
-    state.reports = crate::frame::encoded::FrameReports::with_presented_seq(
+    state.reports = crate::frame::encoded::FrameReports::with_observability(
         win.on_frame_encoded.take(),
         win.observability.wants_stages(),
+        win.observability.observation_slot(),
         Some(&win.key),
     );
     state.reports.set_refresh(Some(fps));

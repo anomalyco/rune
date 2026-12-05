@@ -412,6 +412,7 @@ impl FrameHost for DesktopFrame<'_> {
 
     #[inline]
     fn settle(&mut self, _submitted: Instant, info: &StepInfo) {
+        self.window.reports.set_cache_counts(self.window.app.rt().cache_counts());
         self.window.reports.drawn(self.encoded_stamp, None, self.frame_start, info.update_ms);
     }
 }

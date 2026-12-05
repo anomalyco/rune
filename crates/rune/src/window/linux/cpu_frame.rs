@@ -252,8 +252,8 @@ impl Host {
     /// changed, and only those rectangles go to the display.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
         self.reset_frame_hold();
-        let seq = self.frame_reports.next_seq();
-        let _stage_scope = self.observability.scope_stages(seq);
+        let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+        let saved_attempt = frame_scope.saved_attempt();
         let mut frame = CpuWindowFrame {
             host: self,
             resizing,
@@ -261,9 +261,10 @@ impl Host {
             now: None,
             encoded: None,
             sent: false,
-            redraw_stage: crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Redraw),
+            frame_scope,
         };
         host_step::run(&mut frame);
+        self.frame_reports.end_attempt(saved_attempt);
     }
 }
 
@@ -276,7 +277,7 @@ struct CpuWindowFrame<'a> {
     encoded: Option<Instant>,
     /// This frame sent pixels to the display.
     sent: bool,
-    redraw_stage: crate::frame::stage::StageGuard,
+    frame_scope: crate::frame::stage::FrameStageScope,
 }
 
 impl FrameHost for CpuWindowFrame<'_> {
@@ -291,7 +292,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         let owed = cpu.frames.exposed(false);
         let covered = !owed && (!self.host.life.uncovered() || l.minimized());
         if covered {
-            self.redraw_stage.end();
+            self.frame_scope.end();
             self.host.covered_frame();
             return Gate::Skip;
         }
@@ -320,6 +321,7 @@ impl FrameHost for CpuWindowFrame<'_> {
 
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
+        self.host.frame_reports.latch_input();
         let now = crate::time::now();
         self.now = Some(now);
         let (animating, dt) = self.host.app.clock_advance(&mut self.host.clock, now, false);
@@ -490,7 +492,8 @@ impl FrameHost for CpuWindowFrame<'_> {
         let now = self.now.unwrap_or(submitted);
         self.host.meter.presented();
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
-        self.redraw_stage.end();
+        self.frame_scope.end();
+        self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());
         self.host.frame_reports.drawn_with_present(self.encoded, self.encoded, None, now, info.update_ms, false);
         self.host.app.inspect_frame();
         let Some(l) = self.host.win.as_mut() else { return };

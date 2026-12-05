@@ -46,8 +46,18 @@ thread_local! {
 
 fn counted(size: usize) {
     ALLOCS.fetch_add(1, Relaxed);
-    THREAD_ALLOCS.try_with(|c| c.set(c.get() + 1)).ok();
+    THREAD_ALLOCS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
     THREAD_BYTES.try_with(|c| c.set(c.get().wrapping_add(size as u64))).ok();
+}
+
+/// Allocation requests and requested bytes observed on one thread.
+///
+/// Counts every successful `alloc`, `alloc_zeroed`, and `realloc` (a `realloc` counts as one
+/// request for its full new size); frees are not subtracted. Traffic, not retained memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadTraffic {
+    pub requests: u64,
+    pub bytes: u64,
 }
 
 /// Allocations (and reallocations) made on this thread so far; 0 unless [`Counting`] is the
@@ -64,6 +74,28 @@ pub fn thread_allocated_bytes() -> Option<u64> {
         return None;
     }
     THREAD_BYTES.try_with(Cell::get).ok()
+}
+
+/// Non-resetting allocation traffic on this thread so far.
+///
+/// Returns `None` until [`Counting`] has served a request or if thread-local storage is
+/// unavailable. Never allocates.
+pub fn thread_traffic() -> Option<ThreadTraffic> {
+    if INSTALLED.load(Relaxed) == 0 {
+        return None;
+    }
+    let requests = THREAD_ALLOCS.try_with(Cell::get).ok()?;
+    let bytes = THREAD_BYTES.try_with(Cell::get).ok()?;
+    Some(ThreadTraffic { requests, bytes })
+}
+
+/// Live heap bytes currently counted by [`Counting`] across the process, or `None` until
+/// [`Counting`] has served a request. Unlike [`heap`], never allocates or enumerates tags.
+pub fn live_bytes() -> Option<i64> {
+    if INSTALLED.load(Relaxed) == 0 {
+        return None;
+    }
+    Some(LIVE.load(Relaxed))
 }
 
 pub struct Counting<A = System> {

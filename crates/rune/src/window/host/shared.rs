@@ -41,13 +41,22 @@ pub(super) fn take_shared_frame_config<S: 'static>(
         .on_frame_presented
         .take()
         .map(|mut f| Box::new(move |p: &crate::FramePresented| f(p)) as crate::frame::presented::OnFramePresented);
-    let on_frame_stage = spec
-        .on_frame_stage
-        .take()
-        .map(|mut f| Box::new(move |e: &crate::FrameStageEvent| f(e)) as crate::frame::stage::OnFrameStage);
+    let on_frame_stage = spec.on_frame_stage.take().map(|(gate, mut f)| {
+        crate::frame::stage::StageRegistration {
+            gate,
+            hook: Box::new(move |e: &crate::FrameStageEvent| f(e)),
+        }
+    });
+    let on_frame_observation = spec.on_frame_observation.take().map(|(gate, mut f)| {
+        crate::frame::stage::ObservationRegistration {
+            gate,
+            hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
+        }
+    });
     let observability = crate::frame::stage::HostObservability::new(
         crate::frame::stage::WindowObservability {
             on_frame_stage,
+            on_frame_observation,
             ..Default::default()
         },
         Some(window_key),

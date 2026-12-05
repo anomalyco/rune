@@ -395,6 +395,15 @@ impl PaintState {
         }
     }
 
+    pub(in crate::runtime) fn reset_keep_frame_counts(&mut self) {
+        self.keep.frame_hits = 0;
+        self.keep.frame_misses = 0;
+    }
+
+    pub(in crate::runtime) fn keep_frame_counts(&self) -> (u32, u32) {
+        (self.keep.frame_hits, self.keep.frame_misses)
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn keep_last_kept(&self) -> usize {
         self.keep.last_kept

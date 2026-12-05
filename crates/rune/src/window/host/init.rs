@@ -410,9 +410,10 @@ impl Host {
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut frame_presented = crate::frame::presented::FramePresentReports::new(on_frame_presented, Some(native_handle.key()));
         let track_presented = frame_presented.wanted();
-        let frame_reports = crate::frame::encoded::FrameReports::with_presented_seq(
+        let frame_reports = crate::frame::encoded::FrameReports::with_observability(
             on_frame_encoded,
             track_presented || observability.wants_stages(),
+            observability.observation_slot(),
             Some(native_handle.key()),
         );
         app.rt_mut().set_subtree_capture_hosted(true);

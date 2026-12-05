@@ -3,6 +3,9 @@
 #[test]
 fn counters_are_unknown_without_the_allocator() {
     drop(std::hint::black_box(vec![0u8; 64]));
+    assert_eq!(procwatch::alloc::thread_allocations(), 0);
     assert_eq!(procwatch::alloc::thread_allocated_bytes(), None);
+    assert_eq!(procwatch::alloc::thread_traffic(), None);
+    assert_eq!(procwatch::alloc::live_bytes(), None);
     assert_eq!(procwatch::alloc::heap(), None);
 }

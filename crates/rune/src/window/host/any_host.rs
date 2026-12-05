@@ -176,6 +176,7 @@ impl AnyHost for Host {
         if self.wayland {
             self.idle_inhibit.release();
             self.flush_wayland_external_links(None);
+            self.frame_reports.clear_input();
             self.notify_window_released();
             self.win = None;
         }
@@ -290,6 +291,7 @@ impl Host {
             return;
         }
         let _input = crate::input::time::arrived_now();
+        self.note_input_now();
         self.app.rt_mut().pointer_motion(mx, my);
         self.reset_frame_hold();
         if let Some(w) = self.win.as_mut() {
@@ -761,6 +763,7 @@ impl Host {
     /// Drains landed completions, then drops orphaned in-flight presentation tracking after a
     /// surface replacement, hide, release, or device loss.
     pub(in crate::window) fn reset_frame_presented(&mut self) {
+        self.frame_reports.clear_input();
         self.drain_frame_presented();
         self.frame_presented.reset();
         #[cfg(target_os = "windows")]

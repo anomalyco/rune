@@ -76,7 +76,10 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_frame_drawn: Option<Box<dyn FnMut(&crate::Runtime<S>) + Send>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[allow(clippy::type_complexity)]
-    pub(crate) on_frame_stage: Option<Box<dyn FnMut(&crate::FrameStageEvent) + Send>>,
+    pub(crate) on_frame_stage: Option<(Option<crate::FrameGate>, Box<dyn FnMut(&crate::FrameStageEvent) + Send>)>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_observation: Option<(crate::FrameGate, Box<dyn FnMut(crate::FrameObservation<'_>) + Send>)>,
 }
 
 impl<S: 'static> SharedWindowSpec<S> {
@@ -130,6 +133,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_frame_presented: None,
             on_frame_drawn: None,
             on_frame_stage: None,
+            on_frame_observation: None,
         }
     }
 
@@ -445,7 +449,30 @@ impl<S: 'static> SharedWindowSpec<S> {
         mut self,
         f: impl FnMut(&crate::FrameStageEvent) + Send + 'static,
     ) -> Self {
-        self.on_frame_stage = Some(Box::new(f));
+        self.on_frame_stage = Some((None, Box::new(f)));
+        self
+    }
+
+    /// Runs on the UI thread at each stage boundary of this window when `gate` is enabled at
+    /// scope entry, like [`App::on_frame_stage_when`](crate::App::on_frame_stage_when).
+    pub fn on_frame_stage_when(
+        mut self,
+        gate: crate::FrameGate,
+        f: impl FnMut(&crate::FrameStageEvent) + Send + 'static,
+    ) -> Self {
+        self.on_frame_stage = Some((Some(gate), Box::new(f)));
+        self
+    }
+
+    /// Runs on the UI thread for both stage boundaries and finished frame reports of this window
+    /// when `gate` is enabled at redraw entry, like
+    /// [`App::on_frame_observation_when`](crate::App::on_frame_observation_when).
+    pub fn on_frame_observation_when(
+        mut self,
+        gate: crate::FrameGate,
+        f: impl FnMut(crate::FrameObservation<'_>) + Send + 'static,
+    ) -> Self {
+        self.on_frame_observation = Some((gate, Box::new(f)));
         self
     }
 }

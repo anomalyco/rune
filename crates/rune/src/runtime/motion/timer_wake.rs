@@ -39,6 +39,7 @@ pub(crate) struct FrameState {
     /// Incremented once per frame when `latch_live` mutates an in-scene, non-secure `LiveText`
     /// in place without a commit, so accessibility stamps notice in O(1).
     pub(crate) live_text_gen: u64,
+    pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
     last_dt: f64,
     /// Record `events` without a trace: headless runs. Live hosts turn it off.
     record_events: bool,
@@ -68,6 +69,7 @@ impl FrameState {
             timer_wake: Default::default(),
             poll_capped: false,
             compositor_redraw: false,
+            cache_counts: crate::FrameCacheCounts::default(),
             idle_meter: Default::default(),
             last_dt: 0.0,
             scene_setup: None,

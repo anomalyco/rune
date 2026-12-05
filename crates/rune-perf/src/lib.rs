@@ -7,6 +7,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod incident;
+pub mod live;
 mod recorder;
 #[cfg(not(target_arch = "wasm32"))]
 mod stats;

@@ -1,0 +1,475 @@
+use std::time::Duration;
+
+use rune::time::Instant;
+use rune::{FrameCacheCounts, FrameOutcome, FrameStage, StageBoundary, SurfaceCounts};
+
+use super::*;
+
+#[global_allocator]
+static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
+
+fn t(base: Instant, us: u64) -> Instant {
+    base + Duration::from_micros(us)
+}
+
+fn cache_counts(mh: u32, mm: u32, ph: u32, pm: u32) -> FrameCacheCounts {
+    let mut c = FrameCacheCounts::default();
+    c.memo_hits = mh;
+    c.memo_misses = mm;
+    c.paint_hits = ph;
+    c.paint_misses = pm;
+    c
+}
+
+#[test]
+fn config_validation_rejects_invalid_values() {
+    assert_eq!(
+        WindowMonitor::new(MonitorConfig { work_budget: Duration::ZERO, ..Default::default() })
+            .err(),
+        Some(ConfigError::ZeroWorkBudget)
+    );
+    assert_eq!(
+        WindowMonitor::new(MonitorConfig { minimum_samples: 0, ..Default::default() }).err(),
+        Some(ConfigError::InvalidMinimumSamples)
+    );
+    assert_eq!(
+        WindowMonitor::new(MonitorConfig { minimum_samples: 1_001, ..Default::default() }).err(),
+        Some(ConfigError::InvalidMinimumSamples)
+    );
+    for bad in [-0.1, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            WindowMonitor::new(MonitorConfig {
+                unchanged_hz_threshold: bad,
+                ..Default::default()
+            })
+            .err(),
+            Some(ConfigError::InvalidRateThreshold)
+        );
+        assert_eq!(
+            WindowMonitor::new(MonitorConfig { quiet_drawn_hz: bad, ..Default::default() }).err(),
+            Some(ConfigError::InvalidRateThreshold)
+        );
+    }
+    assert!(WindowMonitor::new(MonitorConfig::default()).is_ok());
+}
+
+#[test]
+fn exclusive_stage_unwinding_pacing_separation_and_cache_rates() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+
+    mon.observe_stage_parts(t(base, 0), FrameStage::TextWarm, StageBoundary::Begin, None);
+    mon.observe_stage_parts(t(base, 500), FrameStage::TextWarm, StageBoundary::End, None);
+
+    let events = [
+        (0, FrameStage::Redraw, StageBoundary::Begin),
+        (200, FrameStage::Runtime, StageBoundary::Begin),
+        (300, FrameStage::Commit, StageBoundary::Begin),
+        (400, FrameStage::View, StageBoundary::Begin),
+        (800, FrameStage::View, StageBoundary::End),
+        (900, FrameStage::Layout, StageBoundary::Begin),
+        (1000, FrameStage::Text, StageBoundary::Begin),
+        (1100, FrameStage::SystemFontFallback, StageBoundary::Begin),
+        (1400, FrameStage::SystemFontFallback, StageBoundary::End),
+        (1500, FrameStage::Text, StageBoundary::Begin),
+        (1700, FrameStage::Text, StageBoundary::End),
+        (1800, FrameStage::Text, StageBoundary::End),
+        (2300, FrameStage::Layout, StageBoundary::End),
+        (2500, FrameStage::Commit, StageBoundary::End),
+        (2600, FrameStage::Paint, StageBoundary::Begin),
+        (3100, FrameStage::Paint, StageBoundary::End),
+        (3200, FrameStage::Runtime, StageBoundary::End),
+        (3300, FrameStage::Encode, StageBoundary::Begin),
+        (4300, FrameStage::Encode, StageBoundary::End),
+        (4500, FrameStage::Present, StageBoundary::Begin),
+        (5500, FrameStage::Present, StageBoundary::End),
+        (6000, FrameStage::Redraw, StageBoundary::End),
+    ];
+    for (us, stage, boundary) in events {
+        mon.observe_stage_parts(t(base, us), stage, boundary, Some(0));
+    }
+
+    mon.observe_encoded_parts(
+        t(base, 6_000),
+        0,
+        FrameOutcome::Drawn,
+        Some(3.0),
+        Some(2.0),
+        Some(Duration::from_millis(8)),
+        Some(cache_counts(99, 1, 95, 5)),
+    );
+    mon.record_cache(0, CacheCounts::new(990, 10));
+
+    let snap = mon.snapshot(t(base, 6_000));
+    assert_eq!(snap.eligible_stage_frames(), 1);
+    let sample = snap.frames().next().unwrap();
+    assert_eq!(sample.work, Some(Duration::from_millis(5)));
+    assert_eq!(sample.input_to_frame, Some(Duration::from_millis(8)));
+    assert!(sample.ui_alloc.is_some());
+
+    let st = sample.stages.unwrap();
+    assert_eq!(st.get(FrameStage::Redraw), Duration::from_micros(1_000));
+    assert_eq!(st.get(FrameStage::Runtime), Duration::from_micros(300));
+    assert_eq!(st.get(FrameStage::Commit), Duration::from_micros(400));
+    assert_eq!(st.get(FrameStage::View), Duration::from_micros(400));
+    assert_eq!(st.get(FrameStage::Layout), Duration::from_micros(600));
+    assert_eq!(st.get(FrameStage::Text), Duration::from_micros(500));
+    assert_eq!(st.get(FrameStage::SystemFontFallback), Duration::from_micros(300));
+    assert_eq!(st.get(FrameStage::Paint), Duration::from_micros(500));
+    assert_eq!(st.get(FrameStage::Encode), Duration::from_micros(1_000));
+    assert_eq!(st.get(FrameStage::Present), Duration::from_micros(1_000));
+    assert_eq!(st.pacing_calls(), Duration::from_micros(1_000));
+    assert_eq!(st.largest_non_pacing_stage(), Some(FrameStage::Encode));
+    assert_eq!(snap.dominant_breach_stage(), Some(FrameStage::Encode));
+    assert_eq!(snap.mean_stages(), Some(st));
+
+    let cs = snap.cache_summary();
+    assert!((cs.memo.hit_rate().unwrap() - 0.99).abs() < 1e-12);
+    assert!((cs.paint.hit_rate().unwrap() - 0.95).abs() < 1e-12);
+    assert!((snap.app_cache(0).hit_rate().unwrap() - 0.99).abs() < 1e-12);
+    assert_eq!(snap.app_cache(1).hit_rate(), None);
+}
+
+#[test]
+fn invalid_stage_sequences_drop_only_stage_attribution_and_recover_next_frame() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(0));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Runtime, StageBoundary::Begin, Some(0));
+    mon.observe_stage_parts(t(base, 200), FrameStage::Paint, StageBoundary::End, Some(0));
+    mon.observe_stage_parts(t(base, 300), FrameStage::Redraw, StageBoundary::End, Some(0));
+    mon.observe_encoded_parts(t(base, 300), 0, FrameOutcome::Drawn, Some(1.0), Some(1.0), None, None);
+
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe(rune::FrameObservation::Interrupted);
+    mon.observe_stage_parts(t(base, 1_500), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(t(base, 1_500), 1, FrameOutcome::Drawn, Some(1.5), Some(0.5), None, None);
+
+    mon.observe_stage_parts(t(base, 2_000), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(base, 1_900), FrameStage::Runtime, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(base, 2_500), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(t(base, 2_500), 2, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+
+    mon.observe_stage_parts(t(base, 3_000), FrameStage::Redraw, StageBoundary::Begin, Some(3));
+    for d in 1..=65u64 {
+        mon.observe_stage_parts(t(base, 3_000 + d), FrameStage::Text, StageBoundary::Begin, Some(3));
+    }
+    mon.observe_encoded_parts(t(base, 3_500), 3, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+
+    mon.observe_stage_parts(t(base, 4_000), FrameStage::Redraw, StageBoundary::Begin, Some(4));
+    mon.observe_stage_parts(t(base, 4_100), FrameStage::Runtime, StageBoundary::Begin, Some(4));
+    mon.observe_stage_parts(t(base, 5_000), FrameStage::Redraw, StageBoundary::Begin, Some(4));
+    mon.observe_stage_parts(t(base, 5_100), FrameStage::Paint, StageBoundary::Begin, Some(4));
+    mon.observe_stage_parts(t(base, 5_600), FrameStage::Paint, StageBoundary::End, Some(4));
+    mon.observe_stage_parts(t(base, 5_800), FrameStage::Redraw, StageBoundary::End, Some(4));
+    mon.observe_encoded_parts(t(base, 5_800), 4, FrameOutcome::Drawn, Some(2.0), Some(1.0), None, None);
+
+    let snap = mon.snapshot(t(base, 5_800));
+    let frames: Vec<_> = snap.frames().collect();
+    assert_eq!(frames.len(), 5);
+    for f in &frames[..4] {
+        assert!(f.work.is_some());
+        assert!(f.stages.is_none());
+        assert!(f.ui_alloc.is_none());
+    }
+    assert_eq!(frames[4].work, Some(Duration::from_millis(3)));
+    assert_eq!(frames[4].stages.unwrap().get(FrameStage::Paint), Duration::from_micros(500));
+    assert_eq!(snap.eligible_stage_frames(), 1);
+}
+
+#[test]
+fn gate_capture_armed_trigger_freeze_at_caller_instant_and_peak_expiry() {
+    let cfg = MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        minimum_samples: 5,
+        peak_hold: Duration::from_millis(1_000),
+        ..Default::default()
+    };
+    let mut mon = WindowMonitor::new(cfg).unwrap();
+    let gate = mon.gate();
+    assert!(!gate.enabled());
+
+    mon.set_visible(true);
+    assert!(gate.enabled());
+
+    let base = rune::time::now();
+    mon.control(Control::Arm, base);
+    assert_eq!(mon.snapshot(base).capture(), Capture::ArmedTrigger);
+
+    mon.observe_encoded_parts(t(base, 0), 0, FrameOutcome::Drawn, Some(1.0), Some(1.0), None, None);
+    mon.observe_encoded_parts(t(base, 200_000), 1, FrameOutcome::Drawn, Some(1.5), Some(1.0), None, None);
+    mon.observe_encoded_parts(t(base, 600_000), 2, FrameOutcome::Drawn, Some(4.0), Some(2.5), None, None);
+    assert!(!gate.enabled());
+    assert_eq!(mon.snapshot(t(base, 600_000)).capture(), Capture::Frozen);
+
+    mon.observe_encoded_parts(t(base, 700_000), 3, FrameOutcome::Drawn, Some(20.0), Some(10.0), None, None);
+
+    let pinned = mon.snapshot(base + Duration::from_secs(10));
+    assert_eq!(pinned.frames().count(), 3);
+    assert_eq!(pinned.recent_breaches().count(), 1);
+    assert_eq!(pinned.held_peak().unwrap().seq, 2);
+    assert!(matches!(pinned.activity(), Activity::Active { .. }));
+
+    // Freezing an already-idle window at `idle_at` MUST pin at `idle_at` (Idle), never jump back to last frame!
+    mon.control(Control::Resume, base + Duration::from_secs(10));
+    let idle_base = base + Duration::from_secs(11);
+    mon.observe_encoded_parts(idle_base, 4, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    let freeze_at = idle_base + Duration::from_secs(5);
+    mon.control(Control::Freeze, freeze_at);
+    assert_eq!(mon.snapshot(freeze_at + Duration::from_secs(10)).activity(), Activity::Idle);
+    assert_eq!(mon.snapshot(freeze_at + Duration::from_secs(10)).held_peak(), None);
+
+    // Value-owned peak survives eviction from the 180-entry plot ring.
+    mon.control(Control::Resume, freeze_at + Duration::from_secs(1));
+    let p_base = freeze_at + Duration::from_secs(2);
+    mon.observe_encoded_parts(p_base, 10, FrameOutcome::Drawn, Some(8.0), Some(2.0), None, None);
+    for i in 1..=200u64 {
+        mon.observe_encoded_parts(
+            p_base + Duration::from_millis(i * 2),
+            10 + i,
+            FrameOutcome::Drawn,
+            Some(0.5),
+            Some(0.5),
+            None,
+            None,
+        );
+    }
+    let after_plot_evict = mon.snapshot(p_base + Duration::from_millis(500));
+    assert_eq!(after_plot_evict.frames().count(), 180);
+    assert_eq!(after_plot_evict.held_peak().unwrap().seq, 10);
+    assert_eq!(after_plot_evict.worst().unwrap().work, Some(Duration::from_millis(1)));
+    // 2 breaches (seq 2 and seq 10) out of 205 frames -> rank 204 is at/above budget.
+    assert_eq!(after_plot_evict.verdict(), BudgetVerdict::Breach);
+    // Adding 200 calm frames brings n=405 (rank 403, 405 - 2 == 403 -> Calm).
+    for i in 201..=400u64 {
+        mon.observe_encoded_parts(
+            p_base + Duration::from_millis(i * 2),
+            10 + i,
+            FrameOutcome::Drawn,
+            Some(0.5),
+            Some(0.5),
+            None,
+            None,
+        );
+    }
+    assert_eq!(mon.snapshot(p_base + Duration::from_millis(900)).verdict(), BudgetVerdict::Calm);
+
+    mon.control(Control::Clear, p_base + Duration::from_secs(1));
+    let cleared = mon.snapshot(p_base + Duration::from_secs(1));
+    assert_eq!(cleared.frames().count(), 0);
+    assert_eq!(cleared.recent_breaches().count(), 0);
+    assert_eq!(cleared.held_peak(), None);
+    assert_eq!(cleared.verdict(), BudgetVerdict::Warming { count: 0, target: 5 });
+}
+
+#[test]
+fn activity_handles_high_hz_rest_idle_phantom_wake_zero_threshold_and_surface() {
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        unchanged_hz_threshold: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+    mon.observe_encoded_parts(base, 0, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    // Even with unchanged_hz_threshold == 0.0, an idle window must report Idle, NEVER PhantomWake(0.0).
+    assert_eq!(mon.snapshot(base + Duration::from_secs(3)).activity(), Activity::Idle);
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    assert_eq!(mon.snapshot(base).activity(), Activity::Unknown);
+
+    for i in 0..500u64 {
+        mon.observe_encoded_parts(
+            base + Duration::from_millis(i * 2),
+            i,
+            FrameOutcome::Drawn,
+            Some(0.5),
+            Some(0.5),
+            None,
+            None,
+        );
+    }
+    let active = mon.snapshot(base + Duration::from_secs(1)).activity();
+    assert!(matches!(active, Activity::Active { drawn_hz } if drawn_hz > 200.0));
+    assert_eq!(mon.snapshot(base + Duration::from_secs(4)).activity(), Activity::Idle);
+
+    mon.rest(base + Duration::from_secs(4));
+    assert_eq!(mon.snapshot(base + Duration::from_secs(4)).activity(), Activity::Rest);
+
+    let before_len = mon.snapshot(base + Duration::from_secs(5)).latency().len();
+    let pw_base = base + Duration::from_secs(5);
+    for i in 0..40u64 {
+        mon.observe_encoded_parts(
+            pw_base + Duration::from_millis(i * 25),
+            1_000 + i,
+            FrameOutcome::Unchanged,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    let pw_snap = mon.snapshot(pw_base + Duration::from_secs(1));
+    assert_eq!(pw_snap.latency().len(), before_len);
+    assert!(matches!(pw_snap.activity(), Activity::PhantomWake { unchanged_hz } if unchanged_hz >= 10.0));
+
+    mon.control(Control::Clear, base + Duration::from_secs(19));
+    let s_base = base + Duration::from_secs(20);
+    let counts = |redraws, presents| {
+        let mut c = SurfaceCounts::default();
+        c.redraws = redraws;
+        c.presents = presents;
+        c
+    };
+    mon.surface(s_base, counts(10, 10));
+    mon.surface(s_base + Duration::from_secs(1), counts(70, 70));
+    assert!(matches!(
+        mon.snapshot(s_base + Duration::from_secs(1)).activity(),
+        Activity::Active { drawn_hz } if (drawn_hz - 60.0).abs() < 1.0
+    ));
+    mon.surface(s_base + Duration::from_secs(2), counts(1, 1));
+    assert_eq!(mon.snapshot(s_base + Duration::from_secs(2)).activity(), Activity::Idle);
+}
+
+#[test]
+fn non_finite_or_negative_upstream_timings_are_rejected_without_corrupting_histogram() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+    for (seq, (u, e)) in [
+        (0, (f64::NAN, 1.0)),
+        (1, (1.0, f64::INFINITY)),
+        (2, (-0.5, 1.0)),
+        (3, (1.0, -0.1)),
+    ] {
+        mon.observe_encoded_parts(t(base, seq * 1_000), seq, FrameOutcome::Drawn, Some(u), Some(e), None, None);
+    }
+    let snap = mon.snapshot(t(base, 5_000));
+    assert!(snap.latency().is_empty());
+    assert_eq!(snap.frames().count(), 4);
+    assert!(snap.frames().all(|f| f.work.is_none()));
+}
+
+#[test]
+fn steady_state_observations_allocate_zero_bytes_and_preserve_recorder_watermark() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+
+    let _ = rune_perf::take_allocated_bytes();
+    let known = std::hint::black_box(vec![0u8; 512]);
+    drop(known);
+
+    let before_reqs = procwatch::alloc::thread_allocations();
+    for i in 0..1_200u64 {
+        let start = base + Duration::from_millis(i * 4);
+        mon.observe_stage_parts(start, FrameStage::Redraw, StageBoundary::Begin, Some(i));
+        mon.observe_stage_parts(start + Duration::from_micros(100), FrameStage::Layout, StageBoundary::Begin, Some(i));
+        mon.observe_stage_parts(start + Duration::from_micros(600), FrameStage::Layout, StageBoundary::End, Some(i));
+        mon.observe_stage_parts(start + Duration::from_micros(1_200), FrameStage::Redraw, StageBoundary::End, Some(i));
+        mon.observe_encoded_parts(
+            start + Duration::from_micros(1_200),
+            i,
+            FrameOutcome::Drawn,
+            Some(0.8),
+            Some(0.4),
+            None,
+            Some(cache_counts(99, 1, 90, 10)),
+        );
+        mon.record_cache(0, CacheCounts::new(10, 0));
+        let snap = mon.snapshot(start + Duration::from_micros(1_200));
+        let _ = std::hint::black_box(snap.latency().quantile(Quantile::P995));
+        let _ = std::hint::black_box(snap.verdict());
+        let _ = std::hint::black_box(snap.cache_summary());
+        let _ = std::hint::black_box(snap.mean_stages());
+        let _ = std::hint::black_box(snap.activity());
+    }
+    assert_eq!(procwatch::alloc::thread_allocations(), before_reqs);
+    assert_eq!(rune_perf::take_allocated_bytes(), Some(512));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn process_history_and_demand_driven_sampler_clears_latest_on_last_lease_drop() {
+    let sampler = ProcessSampler::default();
+    assert_eq!(sampler.latest(), None);
+
+    let lease = sampler.subscribe();
+    lease.request();
+    let deadline = rune::time::now() + Duration::from_secs(2);
+    let mut got = None;
+    while rune::time::now() < deadline {
+        if let Some(s) = sampler.latest() {
+            got = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(got.is_some());
+    drop(lease);
+    assert_eq!(sampler.latest(), None, "dropping last lease must clear stale sample");
+
+    let mut hist = ProcessHistory::default();
+    let base = rune::time::now();
+    let mk = |secs: u64, rss: u64| {
+        let mut usage = Usage::default();
+        usage.resident = Some(rss);
+        MemorySample { at: base + Duration::from_secs(secs), usage, heap_live_bytes: Some(1024) }
+    };
+    hist.push(mk(0, 100 << 20));
+    hist.push(mk(2, 102 << 20));
+    hist.push(mk(5, 105 << 20));
+    hist.push(mk(1, 500 << 20));
+    let slope = hist.rss_bytes_per_second().unwrap();
+    assert!((slope - (1u64 << 20) as f64).abs() < 1.0, "slope={slope}");
+
+    let r1_at = base + Duration::from_secs(6);
+    hist.record_rest_reclaim(r1_at, 120 << 20, 100 << 20);
+    assert_eq!(hist.last_rest_reclaim(), Some(RestReclaim { at: r1_at, delta_bytes: 20i128 << 20 }));
+    assert_eq!(hist.last_rest_rss_drop_bytes(), Some(20i128 << 20));
+
+    let r2_at = base + Duration::from_secs(7);
+    hist.record_rest_reclaim(r2_at, 100 << 20, 110 << 20);
+    assert_eq!(hist.last_rest_reclaim(), Some(RestReclaim { at: r2_at, delta_bytes: -(10i128 << 20) }));
+    assert_eq!(hist.last_rest_rss_drop_bytes(), Some(-(10i128 << 20)));
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn process_sampler_generation_rejects_stale_inflight_completion() {
+    let sampler = ProcessSampler::default();
+    let lease1 = sampler.subscribe();
+    let stale_gen = sampler.generation();
+    drop(lease1);
+
+    let _lease2 = sampler.subscribe();
+    let fresh_gen = sampler.generation();
+    assert_ne!(stale_gen, fresh_gen);
+
+    let mut usage = Usage::default();
+    usage.resident = Some(123_456);
+    let stale_sample = MemorySample { at: rune::time::now(), usage, heap_live_bytes: Some(1) };
+    // Stale read from before unsubscribe must be ignored.
+    sampler.complete_read_for_test(stale_gen, stale_sample);
+    assert_eq!(sampler.latest(), None);
+
+    // Matching generation is accepted.
+    sampler.complete_read_for_test(fresh_gen, stale_sample);
+    assert_eq!(sampler.latest(), Some(stale_sample));
+}
+
+#[test]
+fn record_cache_is_noop_while_hidden() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let now = rune::time::now();
+    // Hidden by default: record_cache must be ignored.
+    mon.record_cache(0, CacheCounts::new(50, 5));
+    assert_eq!(mon.snapshot(now).app_cache(0), CacheCounts::default());
+
+    mon.set_visible(true);
+    mon.record_cache(0, CacheCounts::new(50, 5));
+    assert_eq!(mon.snapshot(now).app_cache(0), CacheCounts::new(50, 5));
+}

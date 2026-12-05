@@ -487,6 +487,12 @@ impl<S: 'static> WindowSpec<S> {
         /// Reports each CPU wall-time frame, runtime, glyph/atlas, and text stage boundary for
         /// this window, like [`App::on_frame_stage`].
         on_frame_stage(f: impl FnMut(&crate::FrameStageEvent) + 'static);
+        /// Reports each stage boundary for this window when `gate` is enabled at scope entry,
+        /// like [`App::on_frame_stage_when`].
+        on_frame_stage_when(gate: crate::FrameGate, f: impl FnMut(&crate::FrameStageEvent) + 'static);
+        /// Reports both stage boundaries and finished frame reports for this window when `gate`
+        /// is enabled at redraw entry, like [`App::on_frame_observation_when`].
+        on_frame_observation_when(gate: crate::FrameGate, f: impl FnMut(crate::FrameObservation<'_>) + 'static);
         /// Reports native key receipt on this window before routing, like [`App::on_window_key`].
         on_window_key(f: impl FnMut(&crate::WindowKeyEvent) + 'static);
         /// Reports native focus changes on this window, like [`App::on_window_focus`].

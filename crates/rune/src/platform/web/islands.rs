@@ -391,7 +391,7 @@ impl IslandManager {
             let spec_size = pending.size;
             let window_key = pending.window_key.clone();
             let on_ready = pending.on_ready.take();
-            let frame_reports = crate::frame::encoded::FrameReports::new(pending.on_frame_encoded.take(), Some(&window_key));
+            let on_frame_encoded = pending.on_frame_encoded.take();
             let on_gpu_fallback = pending.on_gpu_fallback.take();
             let late_fonts = std::mem::take(&mut pending.late_font_urls);
             let scale = slot.window.scale_factor() as f32;
@@ -411,6 +411,12 @@ impl IslandManager {
                 Env::new(dark, scale),
                 wake.clone(),
                 live_wake,
+            );
+            let frame_reports = crate::frame::encoded::FrameReports::with_observability(
+                on_frame_encoded,
+                observability.wants_stages(),
+                observability.observation_slot(),
+                Some(&window_key),
             );
             let sync_proxy = proxy.clone();
             app.install_state_notify(Box::new(move |group_id| {
@@ -503,7 +509,6 @@ impl IslandManager {
                 on_ready,
                 frame_reports,
                 observability,
-                frame_seq: 0,
                 late_fonts,
                 fonts: spec_fonts,
                 band: None,
@@ -645,6 +650,7 @@ impl IslandManager {
         let mut running = slot.running.borrow_mut();
         let Some(r) = &mut *running else { return true };
         let _input = crate::input::time::arrived(&event);
+        if _input.is_some() { r.frame_reports.note_input_now(); }
         if r.window_input(&event, &slot.window) {
             r.full_redraw = true;
             slot.window.request_redraw();

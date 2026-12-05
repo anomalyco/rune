@@ -310,8 +310,8 @@ mod live {
         /// Draws a macOS frame on `CpuPainter` and presents it via `CALayer.contents`.
         pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
             self.reset_frame_hold();
-            let seq = self.frame_reports.next_seq();
-            let _stage_scope = self.observability.scope_stages(seq);
+            let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+            let saved_attempt = frame_scope.saved_attempt();
             let mut frame = MacCpuWindowFrame {
                 host: self,
                 resizing,
@@ -319,11 +319,10 @@ mod live {
                 owed: false,
                 now: None,
                 encoded: None,
-                redraw_stage: crate::frame::stage::StageGuard::enter(
-                    crate::frame::stage::FrameStage::Redraw,
-                ),
+                frame_scope,
             };
             host_step::run(&mut frame);
+            self.frame_reports.end_attempt(saved_attempt);
         }
     }
 
@@ -334,7 +333,7 @@ mod live {
         owed: bool,
         now: Option<Instant>,
         encoded: Option<Instant>,
-        redraw_stage: crate::frame::stage::StageGuard,
+        frame_scope: crate::frame::stage::FrameStageScope,
     }
 
     impl FrameHost for MacCpuWindowFrame<'_> {
@@ -353,7 +352,7 @@ mod live {
             let hidden = launcher && !self.host.life.shown();
             let covered = (!launcher && !self.host.life.uncovered()) || l.minimized();
             if covered {
-                self.redraw_stage.end();
+                self.frame_scope.end();
                 self.host.covered_frame();
                 return Gate::Skip;
             }
@@ -367,7 +366,7 @@ mod live {
                     l.native.prime.stop();
                 } else if !l.native.prime.presumes() {
                     self.host.meter.skipped();
-                    self.redraw_stage.end();
+                    self.frame_scope.end();
                     self.host.missed_frame(Missed::Occluded, false);
                     return Gate::Skip;
                 } else if !crate::platform::macos::launching() {
@@ -410,6 +409,7 @@ mod live {
         fn step_runtime(&mut self) -> StepInfo {
             let _runtime =
                 crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
+            self.host.frame_reports.latch_input();
             let now = crate::time::now();
             self.now = Some(now);
             let (animating, dt) = self.host.app.clock_advance(&mut self.host.clock, now, self.hidden);
@@ -604,7 +604,8 @@ mod live {
                 self.host.meter.presented();
             }
             crate::haptics::flush_live(self.host.app.rt_mut(), false);
-            self.redraw_stage.end();
+            self.frame_scope.end();
+            self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());
             self.host.frame_reports.drawn_with_present(
                 self.encoded,
                 self.encoded,

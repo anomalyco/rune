@@ -14,7 +14,7 @@ use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
     self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
 };
-use crate::frame::stage::{FrameStage, StageGuard};
+use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::chrome::sync_platform_core;
@@ -202,14 +202,15 @@ impl Host {
         // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
         #[cfg(target_os = "macos")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
-        let seq = self.frame_reports.next_seq();
-        let _stage_scope = self.observability.scope_stages(seq);
+        let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+        let saved_attempt = frame_scope.saved_attempt();
         let mut frame = WindowFrame {
             host: self,
             resizing,
-            state: FrameState { redraw_stage: StageGuard::enter(FrameStage::Redraw), ..FrameState::default() },
+            state: FrameState { frame_scope, ..FrameState::default() },
         };
         host_step::run(&mut frame);
+        self.frame_reports.end_attempt(saved_attempt);
     }
 }
 
@@ -231,12 +232,13 @@ struct FrameState {
     #[cfg(target_os = "macos")]
     frame_time: Option<Instant>,
     only_loops: bool,
+    ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
     post_acquire_done: bool,
     now: Option<Instant>,
     encoded: Option<Instant>,
-    redraw_stage: StageGuard,
+    frame_scope: FrameStageScope,
     present_returned: Option<Instant>,
     urgent_admitted: bool,
 }
