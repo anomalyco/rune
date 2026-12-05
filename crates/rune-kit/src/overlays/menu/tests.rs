@@ -587,7 +587,7 @@ fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
             .child(
                 crate::headless::Menu::new("h")
                     .label("Edit actions")
-                    .item(crate::headless::MenuItem::new("undo", "Undo").shortcut("Ctrl+Z").help("Undo last edit"))
+                    .item(crate::headless::MenuItem::new("undo", "Undo").shortcut("Ctrl+Z").help("Revert last edit"))
                     .item(crate::headless::MenuItem::new("redo", "Redo").disabled(true))
                     .item(crate::headless::MenuItem::new("wrap", "Word wrap").checked(true))
                     .item(crate::headless::MenuItem::new("sort", "By name").radio(true))
@@ -612,7 +612,7 @@ fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
     let h_undo = find_a11y(&h_tree, "h-menu-item-undo").expect("headless undo");
     assert_eq!(h_undo["role"], "menu-item");
     assert_eq!(h_undo["shortcut"], "Ctrl+Z");
-    assert_eq!(h_undo["description"], "Undo last edit");
+    assert_eq!(h_undo["description"], "Revert last edit");
     assert!(has_state(find_a11y(&h_tree, "h-menu-item-redo").unwrap(), "disabled"));
     let h_wrap = find_a11y(&h_tree, "h-menu-item-wrap").expect("headless checkbox");
     assert_eq!(h_wrap["role"], "menu-item-check-box");

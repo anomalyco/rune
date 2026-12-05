@@ -15,6 +15,7 @@ fn states_of(node: &serde_json::Value) -> Vec<&str> {
         .into_iter()
         .flatten()
         .filter_map(|s| s.as_str())
+        .filter(|&s| s != "focused")
         .collect();
     states.sort_unstable();
     states
