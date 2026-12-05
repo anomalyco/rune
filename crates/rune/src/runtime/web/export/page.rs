@@ -24,7 +24,7 @@ fn initial(prop: &str) -> &'static str {
         "flex-wrap" => "nowrap",
         "flex-grow" | "row-gap" | "column-gap" | "border-radius" => "0",
         "flex-shrink" | "opacity" => "1",
-        "background" | "box-shadow" | "filter" | "backdrop-filter" => "none",
+        "background" | "box-shadow" | "filter" | "backdrop-filter" | "clip-path" => "none",
         _ => "unset",
     }
 }

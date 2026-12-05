@@ -502,11 +502,10 @@ impl RuntimeCore {
                     ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                     (*clip, *fade, *fade_origin),
                     *rounded,
-                    sc * s,
-                    slot_o,
+                    (sc * s, slot_o, n.vis.slant),
                 );
                 self.paint.has_compositor_markers = true;
-                if blur_hole.is_none() {
+                if blur_hole.is_none() && n.vis.slant == 0.0 {
                     blur_hole = Some(hole);
                 }
             }

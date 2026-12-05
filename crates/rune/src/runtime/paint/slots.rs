@@ -10,7 +10,7 @@ use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, LayerSpec, NO_CLI
 /// is set, the slot skips that layer and carries `o` in `fill[3]` (`EffectSite::opacity`).
 /// Returns the index of the slot when wrapped in an isolated layer.
 pub(in crate::runtime) fn push_effect(instances: &mut Vec<Instance>, (effect, mark): (crate::el::effect::EffectSlot, u32),
-    (rect, radii, clip, fade): ([f32; 4], [f32; 4], [f32; 4], [u32; 4]), k_px: f32, o: f32) -> Option<usize> {
+    (rect, radii, clip, fade): ([f32; 4], [f32; 4], [f32; 4], [u32; 4]), k_px: f32, o: f32, slant: f32) -> Option<usize> {
     let o = o.clamp(0.0, 1.0);
     if effect.applies_opacity && o <= 0.001 {
         return None;
@@ -19,7 +19,7 @@ pub(in crate::runtime) fn push_effect(instances: &mut Vec<Instance>, (effect, ma
         rect,
         radii,
         fill: [0.0, 0.0, 0.0, if effect.applies_opacity { o } else { 1.0 }],
-        border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, 0.0, 0.0],
+        border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, 0.0],
         params: [if effect.backdrop { 1.0 } else { 0.0 }, KIND_EFFECT, effect.bleed * k_px, k_px],
         uv: effect.data,
         clip,
@@ -47,14 +47,13 @@ pub(in crate::runtime) fn push_backdrop_effect(
     (rect, radii, continuous): ([f32; 4], [f32; 4], bool),
     (clip, fade, fade_origin): ([f32; 4], [f32; 4], [f32; 4]),
     rounded: Option<([f32; 4], [f32; 4])>,
-    k_px: f32,
-    o: f32,
+    (k_px, o, slant): (f32, f32, f32),
 ) -> f32 {
     let mut slot = Instance {
         rect,
         radii: if continuous { radii.map(|v| -v) } else { radii },
         fill: [0.0, 0.0, 0.0, o.clamp(0.0, 1.0)],
-        border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, 0.0, 0.0],
+        border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, 0.0],
         params: [1.0, KIND_EFFECT, effect.bleed * k_px, k_px],
         uv: effect.data,
         clip,

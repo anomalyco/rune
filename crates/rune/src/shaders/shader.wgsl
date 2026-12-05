@@ -463,15 +463,21 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let center = i.rect.xy + half;
     var col = vec4<f32>(0.0);
     if (kind < 0.5) {
-        let d = sd_rounded(screen - center, half, i.radii);
+        let slanted = i.uv.z == 0.0 && i.uv.w < 0.0;
+        var d: f32;
+        if (slanted) {
+            d = sd_slanted(screen - center, half, i.radii, i.uv.x);
+        } else {
+            d = sd_rounded(screen - center, half, i.radii);
+        }
         let soft = max(i.params.z, 0.5);
         let bw = i.params.x;
         if (bw > 0.0) {
             // Per-side widths (top, right, bottom, left) in `uv`, as CSS `border-bottom` and the
-            // like; all zero is `bw` all round, and a band window (runtime/bands.rs) has a
-            // negative `uv.z`.
+            // like; all zero is `bw` all round, a band window (runtime/bands.rs) has a negative
+            // `uv.z`, and a slanted rect carries `[tan, 0, 0, -1]`.
             let w = i.uv;
-            let sides = w.z >= 0.0 && any(w != vec4<f32>(0.0));
+            let sides = !slanted && w.z >= 0.0 && any(w != vec4<f32>(0.0));
             var inner_d = d + bw;
             if (sides) {
                 let ih = max(half - vec2<f32>(w.y + w.w, w.x + w.z) * 0.5, vec2<f32>(0.0));
@@ -479,7 +485,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let cut = vec4<f32>(max(w.x, w.w), max(w.x, w.y), max(w.z, w.y), max(w.z, w.w));
                 inner_d = sd_rounded(screen - ic, ih, sign(i.radii) * max(abs(i.radii) - cut, vec4<f32>(0.0)));
             }
-            col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params.w, !sides && any(i.radii != vec4<f32>(0.0)));
+            col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params.w, !sides && (slanted || any(i.radii != vec4<f32>(0.0))));
         } else {
             col = i.fill * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
         }
@@ -496,12 +502,16 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     } else if (kind > 6.5) {
         let d = sd_rounded(screen - center, half, i.radii);
         if (kind > 10.5) {
-            // Radial (`uv.z > 0`), conic (`uv.z < 0`) or angled linear (`uv.z == 0`) gradient
-            // stop segment from `fill` at t0 (`params.x`) to `border` at t1 (`params.w`);
-            // `+ 2.0` marks an open interior stop boundary so adjacent segments partition the quad
-            // without overlap.
+            // Radial (`uv.z > 0`), conic (`uv.z < 0`) or angled linear (`uv.z == 0`, `uv.w` = slant
+            // tangent) gradient stop segment from `fill` at t0 (`params.x`) to `border` at t1
+            // (`params.w`); `+ 2.0` marks an open interior stop boundary so adjacent segments
+            // partition the quad without overlap.
+            var gd = d;
+            if (i.uv.z == 0.0 && i.uv.w != 0.0) {
+                gd = sd_slanted(screen - center, half, i.radii, i.uv.w);
+            }
             let soft = max(i.params.z, 0.5);
-            let cov = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
+            let cov = clamp(0.5 - gd / (soft * 2.0), 0.0, 1.0);
             let t0_raw = i.params.x;
             let t1_raw = i.params.w;
             let lower_open = t0_raw >= 1.5;

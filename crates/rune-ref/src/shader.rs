@@ -26,6 +26,16 @@ fn sd(p: [f32; 2], h: [f32; 2], radii: [f32; 4]) -> f32 {
     let b = q[1].max(0.0);
     q[0].max(q[1]).min(0.0) + sqrtf(a * a + b * b) - r
 }
+fn sd_slanted(p: [f32; 2], h: [f32; 2], radii: [f32; 4], slant: f32) -> f32 {
+    if slant == 0.0 || !slant.is_finite() || h[1] <= 0.0 {
+        return sd(p, h, radii);
+    }
+    let max_t = h[0] / h[1];
+    let t = slant.clamp(-max_t, max_t);
+    let hx = (h[0] - t.abs() * h[1]).max(0.0);
+    let c = 1.0 / sqrtf(1.0 + t * t);
+    sd([(p[0] + t * p[1]) * c, p[1]], [hx * c, h[1]], radii)
+}
 /// Apple's continuous corner: from (K·r, K·r) inside the corner, the curve lies K·r·g(u) away.
 fn sd_continuous(p: [f32; 2], h: [f32; 2], r: f32) -> f32 {
     let e = 1.528_664_8 * r;
@@ -296,13 +306,15 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
     let mut col = [0.0; 4];
     match kind {
         0 => {
-            let d = sd(q, h, i.radii);
+            let slanted = i.uv[2] == 0.0 && i.uv[3] < 0.0;
+            let d = if slanted { sd_slanted(q, h, i.radii, i.uv[0]) } else { sd(q, h, i.radii) };
             let soft = i.params[2].max(0.5);
             let bw = i.params[0];
             if bw > 0.0 {
-                // Per-side widths (top, right, bottom, left) in `uv`; a band window has uv[2] < 0.
+                // Per-side widths (top, right, bottom, left) in `uv`; a band window has uv[2] < 0;
+                // a slanted rect carries `[tan, 0, 0, -1]`.
                 let w = i.uv;
-                let sides = w[2] >= 0.0 && w != [0.0; 4];
+                let sides = !slanted && w[2] >= 0.0 && w != [0.0; 4];
                 let inner_d = if sides {
                     let ih = [(h[0] - (w[1] + w[3]) * 0.5).max(0.0), (h[1] - (w[0] + w[2]) * 0.5).max(0.0)];
                     let at = [q[0] - (w[3] - w[1]) * 0.5, q[1] - (w[0] - w[2]) * 0.5];
@@ -311,7 +323,7 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
                 } else {
                     d + bw
                 };
-                col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params[3], !sides && i.radii != [0.0; 4]);
+                col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params[3], !sides && (slanted || i.radii != [0.0; 4]));
             } else {
                 col = i.fill.map(|c| c * clamp(0.5 - d / (soft * 2.0)));
             }
@@ -411,7 +423,11 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
             col = std::array::from_fn(|c| mix(i.fill[c], i.border[c], t) * cov);
         }
         11 => {
-            let d = sd(q, h, i.radii);
+            let d = if i.uv[2] == 0.0 && i.uv[3] != 0.0 {
+                sd_slanted(q, h, i.radii, i.uv[3])
+            } else {
+                sd(q, h, i.radii)
+            };
             let soft = i.params[2].max(0.5);
             let cov = clamp(0.5 - d / (soft * 2.0));
             let t0_raw = i.params[0];

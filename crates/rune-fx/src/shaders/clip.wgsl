@@ -32,6 +32,21 @@ fn sd_rounded(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
+// Signed distance to a slanted rounded box inscribed inside `[-half, half]`: `slant` is
+// `tan(radians)` (positive leans the top edge right), clamped to `half.x / half.y` so narrow
+// boxes stay inside their rect. Scaling `x` by `cos(theta) = inverseSqrt(1 + t * t)` gives true
+// Euclidean distance on all four edges (uniform border width and 1 px anti-aliasing).
+fn sd_slanted(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, slant: f32) -> f32 {
+    if (slant == 0.0 || half.y <= 0.0) {
+        return sd_rounded(p, half, radii);
+    }
+    let max_t = half.x / half.y;
+    let t = clamp(slant, -max_t, max_t);
+    let hx = max(half.x - abs(t) * half.y, 0.0);
+    let c = inverseSqrt(1.0 + t * t);
+    return sd_rounded(vec2<f32>((p.x + t * p.y) * c, p.y), vec2<f32>(hx * c, half.y), radii);
+}
+
 // A soft edge's coverage `d` in from it: smoothstep over `fade`, linear over `-fade` when it's
 // negative (`El::clip_fade_linear`), and a hard, anti-aliased edge at zero.
 fn ramp(d: f32, fade: f32) -> f32 {

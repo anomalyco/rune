@@ -579,6 +579,10 @@ pub struct EffectSlot<'a> {
     /// matches `EffectSite::opacity`). Always `1.0` unless `El::effect_applies_opacity(true)`
     /// was set on a self-fading slot.
     pub opacity: f32,
+    /// Tangent of the slot's horizontal box slant (`El::slant(radians).tan()`,
+    /// `instance.border[2]`, matches `EffectSite::slant`), positive leaning the top edge right
+    /// and `0.0` when upright. Pass directly to `sd_slanted` in [`CLIP_WGSL`](crate::render::CLIP_WGSL).
+    pub slant: f32,
     /// Bleed past `rect` in device pixels (`El::effect_bleed`, `instance.params[2]`).
     pub bleed: f32,
     /// Whether the slot requested a backdrop copy (`El::effect_backdrop(true)`).
@@ -603,6 +607,7 @@ impl<S: 'static> Runtime<S> {
                 rect: instance.rect,
                 scale: instance.params[3],
                 opacity: instance.fill[3],
+                slant: instance.border[2],
                 bleed: instance.params[2],
                 backdrop: instance.params[0] != 0.0,
             })

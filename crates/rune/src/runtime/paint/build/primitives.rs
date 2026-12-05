@@ -227,9 +227,11 @@ impl RuntimeCore {
         // (`El::dim`), or filled with a translucent colour, it leaves that middle clear, as
         // CSS clips box-shadow to outside the box: a 6% white button shows the surface
         // under it, not its own shadows.
-        let opaque = solid && o >= 1.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && n.vis.surface.is_none();
+        let slant = n.vis.slant;
+        let slant_uv = if slant != 0.0 { [slant, 0.0, 0.0, -1.0] } else { [0.0; 4] };
+        let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && n.vis.surface.is_none();
         let see_through = casts && fill_a > 0.0 && fill_a < 1.0;
-        let dim_hole = ((solid && o < 1.0) || see_through).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
+        let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
         let cast = shadow_paint::Caster {
             rect: [r[0], r[1], w, h], radii, shape: if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii },
             k_px, scale: s, opacity: o, srgb, clip, fade, hole: native_material.or(wayland_blur_hole).or(windows_blur_hole).or(blur_hole).or(dim_hole), opaque,
@@ -315,13 +317,14 @@ impl RuntimeCore {
         // The border's own instance, `o` in `params.w` so the shader knows how much it
         // hides the fill under it (shader.wgsl `border_over`). With inset shadows it draws
         // apart, over them, as CSS layers an inset box-shadow between background and border.
+        let upright_border = slant != 0.0 && bw > 0.0 && border_a > 0.0005 && (sides.is_some() || border_kind != KIND_RECT);
         let ring = Instance {
             rect: [r[0], r[1], w, h],
             radii,
             fill: [0.0; 4],
             border,
             params: [bw, border_kind, blur * s, o],
-            uv: if border_kind == KIND_RECT { sides.unwrap_or([0.0; 4]) } else { border_uv },
+            uv: if border_kind != KIND_RECT { border_uv } else if bw > 0.0 { sides.unwrap_or(slant_uv) } else { slant_uv },
             clip,
             fade: crate::render::pack_fade(fade, clip, clip),
         };
@@ -338,7 +341,7 @@ impl RuntimeCore {
                     fill,
                     border: [0.0; 4],
                     params: [0.0, KIND_RECT, blur * s, 1.0],
-                    uv: [0.0; 4],
+                    uv: slant_uv,
                     clip,
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
@@ -415,7 +418,7 @@ impl RuntimeCore {
                             let (sin, cos) = angle.sin_cos();
                             let (dx, dy) = (sin, -cos);
                             let span = (dx.abs() * w + dy.abs() * h).max(1e-3);
-                            ([r[0], r[1], w, h], radii, [dx / span, dy / span, 0.0, 0.0])
+                            ([r[0], r[1], w, h], radii, [dx / span, dy / span, 0.0, slant])
                         }
                         crate::el::GradientGeometry::Conic { center, from_angle } => {
                             let cx = center[0] * w;
@@ -460,19 +463,29 @@ impl RuntimeCore {
             }
             let ov = overlay.map(|c| c * o);
             if apart && ov[3] > 0.0005 {
-                let under = border_paint::fill_under(Instance { fill: ov, ..ring }, false);
+                let mut under = border_paint::fill_under(Instance { fill: ov, ..ring }, false);
+                if upright_border { under.uv = slant_uv; }
                 if under.rect[2] > 0.0 && under.rect[3] > 0.0 { self.instances.push(under); }
             } else if has_area && !apart && (ov[3] > 0.0005 || border_a > 0.0005) {
-                self.instances.push(Instance { fill: ov, ..ring });
+                if upright_border && ov[3] > 0.0005 {
+                    self.instances.push(Instance { fill: ov, border: [0.0; 4], params: [0.0, KIND_RECT, blur * s, 1.0], uv: slant_uv, ..ring });
+                    self.instances.push(ring);
+                } else {
+                    self.instances.push(Instance { fill: ov, ..ring });
+                }
             }
         } else if apart {
             if fill[3] > 0.0005 {
-                let under = border_paint::fill_under(Instance { fill, ..ring }, true);
+                let mut under = border_paint::fill_under(Instance { fill, ..ring }, true);
+                if upright_border { under.uv = slant_uv; }
                 if under.rect[2] > 0.0 && under.rect[3] > 0.0 { self.instances.push(under); }
             }
         } else if has_area && (fill[3] > 0.0005 || border_a > 0.0005) {
             if fill == [0.0; 4] && border_kind == KIND_RECT && bw > 0.0 && sides.is_none() {
                 bands::push_ring(&mut self.instances, ring);
+            } else if upright_border && fill[3] > 0.0005 {
+                self.instances.push(Instance { fill, border: [0.0; 4], params: [0.0, KIND_RECT, blur * s, 1.0], uv: slant_uv, ..ring });
+                self.instances.push(ring);
             } else {
                 if let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind)
                     && !self.reduced_motion && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
@@ -528,7 +541,7 @@ impl RuntimeCore {
         if !effect_emitted && let Some(effect) = n.vis.effect {
             let fade = crate::render::pack_fade(fade, clip, clip);
             let before_effect = self.instances.len();
-            faded_slot = paint_slots::push_effect(&mut self.instances, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), k_px, o);
+            faded_slot = paint_slots::push_effect(&mut self.instances, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), k_px, o, slant);
             if self.instances.len() > before_effect {
                 self.paint.has_compositor_markers = true;
             }
@@ -551,13 +564,17 @@ impl RuntimeCore {
                 _ => radii.map(|v| if v != 0.0 { v + g.copysign(v) } else { 0.0 }),
             };
             if c.a > 0.0 && ol.width > 0.0 {
+                let (gx, ol_uv) = if slant != 0.0 && h > 0.0 {
+                    let t = slant.clamp(-(w / h), w / h);
+                    (g * ((1.0 + t * t).sqrt() + t.abs()), [t, 0.0, 0.0, -1.0])
+                } else { (g, [0.0; 4]) };
                 self.instances.push(Instance {
-                    rect: [r[0] - g, r[1] - g, w + 2.0 * g, h + 2.0 * g],
+                    rect: [r[0] - gx, r[1] - g, w + 2.0 * gx, h + 2.0 * g],
                     radii: ring_radii,
                     fill: [0.0; 4],
                     border: premul(c, o, srgb),
                     params: [ow, KIND_RECT, 0.0, 1.0],
-                    uv: [0.0; 4],
+                    uv: ol_uv,
                     clip,
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
@@ -777,3 +794,7 @@ mod tests;
 #[cfg(test)]
 #[path = "group_paint_tests.rs"]
 mod group_paint_tests;
+
+#[cfg(test)]
+#[path = "slant_tests.rs"]
+mod slant_tests;

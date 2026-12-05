@@ -237,7 +237,7 @@ impl Default for LayerSpec {
     fn default() -> Self { Self { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0 } }
 }
 
-/// WGSL for clipping like Rune does: `sd_rounded`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
+/// WGSL for clipping like Rune does: `sd_rounded`, `sd_slanted`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
 /// a window device-pixel position, `clip` an instance's `clip` and `fade` (`vec4<u32>`) its packed
 /// soft edges and rounded-clip radius, so a compositor shader cuts its effect with the same
 /// rectangle, feathers and circular or continuous corners as the primitives around it. Prepend it
@@ -272,6 +272,10 @@ pub struct EffectSite<'a> {
     /// and is fading on its own; when `in_layer` is `true`, any enclosing layer's opacity is
     /// still applied by Rune when that layer composites.
     pub opacity: f32,
+    /// Tangent of the slot's horizontal box slant (`El::slant(radians).tan()`, `instance.border[2]`),
+    /// positive leaning the top edge right and `0.0` when upright. Pass directly to `sd_slanted`
+    /// in [`CLIP_WGSL`].
+    pub slant: f32,
     /// Format of the pass being recorded.
     pub format: wgpu::TextureFormat,
     /// Window device-pixel position of this pass's top-left pixel: zero in the frame target,

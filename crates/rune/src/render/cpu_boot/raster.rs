@@ -315,12 +315,12 @@ impl Painter<'_, '_> {
             Some(Kind::Shadow) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.shadow(i, r, &clip); }
             Some(Kind::Radial) => {
                 let clip = Clip::of_stops(i, self.scene.fade_stops);
-                let solid = Solid {
+                let solid = (i.uv[2] != 0.0 || i.uv[3] == 0.0).then(|| Solid {
                     edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]],
                     radii: i.radii,
                     inset: i.params[2].max(shader_consts::SOFT_MIN),
-                };
-                self.shaded(i, Kind::Radial, r, &clip, Some(solid));
+                });
+                self.shaded(i, Kind::Radial, r, &clip, solid);
             }
             Some(kind @ (Kind::Inset | Kind::Segment | Kind::Triangle | Kind::Dashed)) => {
                 let clip = Clip::of_stops(i, self.scene.fade_stops);
