@@ -8,7 +8,8 @@ use super::{ARROW_STEP, Bar, PAGE_DELAY, PAGE_EVERY, Track, offset_along, thumb_
 use crate::grip::Grip;
 
 /// How long the thumb rests before the next move counts as a fine nudge (100 ms).
-pub(super) const NUDGE_REST: f64 = 0.1;
+#[cfg(test)]
+pub(super) const NUDGE_REST: f64 = rune_headless::scroll_bar::NUDGE_REST_SECS;
 
 /// What a press on the bar holds: the thumb, caught `grab` points below its top, the track,
 /// paging toward the pointer (-1 up/start, 1 down/end), or an end arrow stepping one line.
@@ -37,29 +38,13 @@ pub(super) enum BarPress {
 ///   move `(round(|to - shown| / pitch - 0.25) + 0.25) * pitch` in the drag direction so every
 ///   step reads as a quarter row forward while staying within half a row of `to`.
 pub(super) fn steer_drag(shown: f32, to: f32, last_to: f32, dt: f64, max: f32, pitch: f32) -> f32 {
-    if pitch <= 0.0 || to <= 0.0 || to >= max {
-        return to;
-    }
-    if dt >= NUDGE_REST {
-        return (shown + (to - last_to)).clamp(0.0, max);
-    }
-    let delta = to - shown;
-    if delta.abs() < 0.5 * pitch {
-        return to;
-    }
-    let step = ((delta.abs() / pitch - 0.25).round() + 0.25) * pitch;
-    (shown + step.copysign(delta)).clamp(0.0, max)
+    rune_headless::scroll_bar::steer_drag(shown, to, last_to, dt, max, pitch)
 }
 
 /// Quarter-row steered page step when `0.9 * visible` holds at least one row of `pitch`;
 /// `None` falls back to the linear `0.9 * visible` page step.
 pub(super) fn page_step(visible: f32, pitch: f32) -> Option<f32> {
-    let raw = visible * 0.9;
-    if pitch > 0.0 && raw >= pitch {
-        Some(((raw / pitch - 0.25).round() + 0.25) * pitch)
-    } else {
-        None
-    }
+    rune_headless::scroll_bar::page_step(visible, pitch)
 }
 
 fn scroll_page(target: &str, at: ScrollPos, t: Track, toward: i32, tx: &mut rune::Tx) {

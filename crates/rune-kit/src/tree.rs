@@ -48,7 +48,6 @@ use std::cmp::Ordering;
 use rune::{KeyEvent, Tx};
 
 mod file_tree;
-mod meta;
 mod view;
 
 #[cfg(test)]
@@ -57,26 +56,16 @@ mod leading_tests;
 mod tests;
 
 pub use file_tree::{FileNode, FileTree, file_icon, natural_cmp};
+pub use rune_headless::tree::{TreeKey, TreeRow};
 pub use view::{Tree, TreeItem, TreeStyle};
 
-use meta::TreeMeta;
-
-/// What a key did to a [`TreeModel`] ([`TreeModel::key`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TreeKey {
-    /// Not a tree key; it goes on to the window.
-    Ignored,
-    /// It moved the cursor, the selection or a folder.
-    Handled,
-    /// Return or Space on a leaf row: the app opens this id.
-    Open(String),
-}
+use rune_headless::tree::TreeState;
 
 /// An outline's nodes, open folders, selection and keyboard cursor, kept in the app's state and
 /// drawn by [`Tree`]. Nodes are keyed by string ids unique across the tree (a file tree uses
 /// paths). Mutating methods take `&mut self`; the visible rows are worked out on the next read.
 pub struct TreeModel<T> {
-    meta: TreeMeta,
+    meta: TreeState,
     data: Vec<T>,
 }
 
@@ -88,7 +77,7 @@ impl<T> Default for TreeModel<T> {
 
 impl<T> TreeModel<T> {
     pub fn new() -> TreeModel<T> {
-        TreeModel { meta: TreeMeta::new(), data: Vec::new() }
+        TreeModel { meta: TreeState::new(), data: Vec::new() }
     }
 
     /// The tree's element key (`"tree"` by default). Its rows are keyed by id inside it, and
@@ -266,34 +255,4 @@ impl<T> TreeModel<T> {
     }
 }
 
-/// A row's state as the tree draws it.
-#[derive(Clone, Copy, Debug)]
-pub struct TreeRow<'a> {
-    pub id: &'a str,
-    /// 0 at the top level.
-    pub depth: u32,
-    /// `Some(open)` for a branch (a node marked as a branch or with children; under a filter,
-    /// one with shown children), `None` for a leaf.
-    pub expanded: Option<bool>,
-    pub selected: bool,
-    /// The keyboard cursor is on it.
-    pub cursor: bool,
-    /// A filter matched it (false without a filter).
-    pub matched: bool,
-    multi: bool,
-}
 
-impl TreeRow<'_> {
-    /// A row's state for drawing a [`TreeItem`] outside a [`Tree`] (a sidebar, say).
-    pub fn new(id: &str, depth: u32) -> TreeRow<'_> {
-        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false }
-    }
-    pub fn expanded(mut self, open: Option<bool>) -> Self {
-        self.expanded = open;
-        self
-    }
-    pub fn selected(mut self, on: bool) -> Self {
-        self.selected = on;
-        self
-    }
-}

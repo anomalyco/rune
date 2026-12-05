@@ -56,21 +56,16 @@ pub(super) struct GroupLane {
 }
 
 impl GroupLane {
-    /// Minimum clamped travel along the strip (dragging to `lo_unit`).
-    pub(super) fn min_delta(&self) -> f32 {
-        -self.units[self.lo_unit..self.unit_index].iter().map(|u| u.span).sum::<f32>()
-    }
-
-    /// Maximum clamped travel along the strip (dragging to `hi_unit - 1`).
-    pub(super) fn max_delta(&self) -> f32 {
-        self.units[(self.unit_index + 1)..self.hi_unit].iter().map(|u| u.span).sum::<f32>()
+    fn spans(&self) -> Vec<f32> {
+        self.units.iter().map(|u| u.span).collect()
     }
 
     /// Whether `along` is still over the group's strip lane (within one header pitch of either
     /// end), used to decide when a torn-out group reattaches.
     pub(super) fn over(&self, along: f32) -> bool {
-        let margin = self.header_pitch.max(1.0);
-        (self.min_delta() - margin..=self.max_delta() + margin).contains(&along)
+        let spans = self.spans();
+        let (min_d, max_d) = rune_headless::tab_strip::lane_delta_bounds(&spans, self.unit_index, self.lo_unit, self.hi_unit);
+        rune_headless::tab_strip::is_over_lane(along, min_d, max_d, self.header_pitch)
     }
 
     /// Resolves a pointer travel `along` into `(to_unit, clamped_delta, to_tab, to_group)`.
@@ -79,31 +74,8 @@ impl GroupLane {
     /// all previously crossed units — monotonic and hysteresis-free across variable-width groups
     /// and ungrouped tabs, never splitting another group.
     pub(super) fn resolve(&self, along: f32) -> (usize, f32, usize, usize) {
-        let delta = along.clamp(self.min_delta().min(0.0), self.max_delta().max(0.0));
-        let mut to_unit = self.unit_index;
-        if delta > 0.0 {
-            let mut acc = 0.0;
-            for u in (self.unit_index + 1)..self.hi_unit {
-                let span = self.units[u].span;
-                if delta >= acc + span * 0.5 {
-                    acc += span;
-                    to_unit = u;
-                } else {
-                    break;
-                }
-            }
-        } else if delta < 0.0 {
-            let mut acc = 0.0;
-            for u in (self.lo_unit..self.unit_index).rev() {
-                let span = self.units[u].span;
-                if delta <= -(acc + span * 0.5) {
-                    acc += span;
-                    to_unit = u;
-                } else {
-                    break;
-                }
-            }
-        }
+        let spans = self.spans();
+        let (to_unit, delta) = rune_headless::tab_strip::resolve_reorder_slot(&spans, self.unit_index, self.lo_unit, self.hi_unit, along);
         let (to_tab, to_group) = self.destination(to_unit);
         (to_unit, delta, to_tab, to_group)
     }
@@ -112,23 +84,16 @@ impl GroupLane {
     /// - `to_tab`: start index in the tab list after draining `self.range`
     /// - `to_group`: index among the strip's groups after removing `self.group_index`
     fn destination(&self, to_unit: usize) -> (usize, usize) {
-        if to_unit == self.unit_index {
-            (self.range.start, self.group_index)
-        } else if to_unit > self.unit_index {
-            let passed_groups = self.units[(self.unit_index + 1)..=to_unit]
-                .iter()
-                .filter(|u| u.group_index.is_some())
-                .count();
-            let to_tab = self.units[to_unit].tab_range.end.saturating_sub(self.range.len());
-            (to_tab, self.group_index + passed_groups)
-        } else {
-            let passed_groups = self.units[to_unit..self.unit_index]
-                .iter()
-                .filter(|u| u.group_index.is_some())
-                .count();
-            let to_tab = self.units[to_unit].tab_range.start;
-            (to_tab, self.group_index.saturating_sub(passed_groups))
-        }
+        let ranges: Vec<Range<usize>> = self.units.iter().map(|u| u.tab_range.clone()).collect();
+        let is_group: Vec<bool> = self.units.iter().map(|u| u.group_index.is_some()).collect();
+        rune_headless::tab_strip::group_reorder_destination(
+            self.unit_index,
+            to_unit,
+            self.group_index,
+            &self.range,
+            &ranges,
+            &is_group,
+        )
     }
 }
 
@@ -164,13 +129,10 @@ impl PreparedGroups {
             g.header_length = g.header_length.max(0.0);
         }
         groups.sort_by_key(|g| (g.range.start, g.range.end));
-        // Enforce strictly non-overlapping group ranges defensively.
-        let mut cursor = pinned;
-        for g in &mut groups {
-            let start = g.range.start.max(cursor);
-            let end = g.range.end.max(start);
-            g.range = start..end;
-            cursor = end;
+        let mut ranges: Vec<Range<usize>> = groups.iter().map(|g| g.range.clone()).collect();
+        rune_headless::tab_strip::normalize_group_ranges(&mut ranges, pinned, count);
+        for (g, r) in groups.iter_mut().zip(ranges) {
+            g.range = r;
         }
 
         let mut tab_group = vec![None; count];
