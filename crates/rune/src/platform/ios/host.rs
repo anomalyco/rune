@@ -191,6 +191,47 @@ mod native {
         }
     }
 
+    /// Resolves the `UISceneConfiguration` for a connecting `UISceneSession`, preserving any
+    /// delegate class declared in `Info.plist` and defaulting primary application window scenes
+    /// with no configured delegate class to `RuneIosSceneDelegate`.
+    fn scene_configuration_for_session(session: *mut AnyObject) -> Option<Retained<AnyObject>> {
+        if session.is_null() {
+            return None;
+        }
+        // SAFETY: UIKit invokes `application:configurationForConnectingSceneSession:options:`
+        // on the main thread with a live `UISceneSession *`.
+        unsafe {
+            let existing: *mut AnyObject = msg_send![session, configuration];
+            let existing_name: *mut AnyObject = if !existing.is_null() {
+                let existing_delegate: *const AnyClass = msg_send![existing, delegateClass];
+                if !existing_delegate.is_null() {
+                    return Retained::retain(existing);
+                }
+                msg_send![existing, name]
+            } else {
+                ptr::null_mut()
+            };
+
+            let role: *mut AnyObject = msg_send![session, role];
+            let Some(cfg_cls) = AnyClass::get(c"UISceneConfiguration") else {
+                return Retained::retain(existing);
+            };
+            let config: Option<Retained<AnyObject>> = msg_send![
+                cfg_cls,
+                configurationWithName: existing_name,
+                sessionRole: role
+            ];
+            if let Some(ref config) = config {
+                let delegate_cls: *const AnyClass = msg_send![&**config, delegateClass];
+                let role_str = nsstring_to_str(role);
+                if should_assign_default_scene_delegate(!delegate_cls.is_null(), role_str) {
+                    let _: () = msg_send![&**config, setDelegateClass: RuneSceneDelegate::class()];
+                }
+            }
+            config
+        }
+    }
+
     define_class!(
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
@@ -278,43 +319,8 @@ mod native {
                 session: *mut AnyObject,
                 _options: *mut AnyObject,
             ) -> Option<Retained<AnyObject>> {
-                if session.is_null() {
-                    return None;
-                }
-                // SAFETY: UIKit invokes `application:configurationForConnectingSceneSession:options:`
-                // on the main thread with a live `UISceneSession *`.
-                unsafe {
-                    let existing: *mut AnyObject = msg_send![session, configuration];
-                    let existing_name: *mut AnyObject = if !existing.is_null() {
-                        let existing_delegate: *const AnyClass =
-                            msg_send![existing, delegateClass];
-                        if !existing_delegate.is_null() {
-                            return Retained::retain(existing);
-                        }
-                        msg_send![existing, name]
-                    } else {
-                        ptr::null_mut()
-                    };
-
-                    let role: *mut AnyObject = msg_send![session, role];
-                    let Some(cfg_cls) = AnyClass::get(c"UISceneConfiguration") else {
-                        return Retained::retain(existing);
-                    };
-                    let config: Option<Retained<AnyObject>> = msg_send![
-                        cfg_cls,
-                        configurationWithName: existing_name,
-                        sessionRole: role
-                    ];
-                    if let Some(ref config) = config {
-                        let delegate_cls: *const AnyClass = msg_send![&**config, delegateClass];
-                        let role_str = nsstring_to_str(role);
-                        if should_assign_default_scene_delegate(!delegate_cls.is_null(), role_str) {
-                            let _: () =
-                                msg_send![&**config, setDelegateClass: RuneSceneDelegate::class()];
-                        }
-                    }
-                    config
-                }
+                // Delegate to a helper so early returns avoid `method_id`'s `RetainedReturnValue` wrapper.
+                scene_configuration_for_session(session)
             }
 
             #[unsafe(method(application:openURL:options:))]
