@@ -262,6 +262,8 @@ pub use measure::measure_inline;
 pub use measure::measure_inline_with;
 #[doc(hidden)]
 pub use measure::measure_lines;
+#[doc(hidden)]
+pub use measure::measure_lines_with;
 pub use measure::measure_styled;
 pub use measure::measure_with;
 #[doc(hidden)]

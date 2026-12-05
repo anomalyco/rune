@@ -1,6 +1,7 @@
-//! A multi-line code editor component built on [`TextEdit`] with a line-number
-//! gutter, active-line highlight, cached syntax highlighting, bracket matching, horizontal scroll
-//! (or opt-in soft wrap), tab/shift-tab indent and outdent, and auto-indent on Enter.
+//! Multi-line code editor ([`CodeEditor`]), read-only `&str` source view ([`CodeView`]), and
+//! standalone line-number gutter ([`LineNumberGutter`]) sharing cached syntax highlighting,
+//! active-line highlight, configurable `first_line` / digit-lane gutter sizing, horizontal scroll,
+//! word wrap, and `wrap_anywhere` visual-row alignment.
 //!
 //! ```
 //! # use rune::TextEdit;
@@ -21,9 +22,12 @@ mod brackets;
 mod edit;
 mod gutter;
 mod highlight;
-mod view;
+mod source;
+#[cfg(test)]
+mod source_tests;
 #[cfg(test)]
 mod tests;
+mod view;
 
 use std::hash::Hash;
 use std::panic::Location;
@@ -44,7 +48,9 @@ use crate::{ScrollBarStyle, State};
 
 pub use self::brackets::find_matching_bracket as match_bracket;
 pub use self::edit::{IndentStyle, auto_indent_enter, indent_selection, outdent_selection};
+pub use self::gutter::{LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
 pub use self::highlight::HighlightSpanFn;
+pub use self::source::CodeView;
 
 /// Vertical padding inside the editor viewport (shared by gutter and code pane).
 pub(super) const PAD_Y: f32 = 8.0;
@@ -88,9 +94,13 @@ pub struct CodeEditor {
     pub(super) plain: bool,
     pub(super) scroll_bar: EditorScrollBar,
     pub(super) line_numbers: bool,
+    pub(super) first_line: usize,
+    pub(super) gutter_digits: Option<usize>,
+    pub(super) gutter_width: Option<f32>,
     pub(super) highlight_active_line: bool,
     pub(super) highlight_matching_brackets: bool,
     pub(super) wrap: bool,
+    pub(super) wrap_anywhere: bool,
     pub(super) indent: IndentStyle,
     pub(super) indent_with_tab: bool,
     pub(super) auto_indent: bool,
@@ -145,9 +155,13 @@ impl CodeEditor {
             plain: false,
             scroll_bar: EditorScrollBar::None,
             line_numbers: true,
+            first_line: 1,
+            gutter_digits: None,
+            gutter_width: None,
             highlight_active_line: true,
             highlight_matching_brackets: true,
             wrap: false,
+            wrap_anywhere: false,
             indent: IndentStyle::default(),
             indent_with_tab: true,
             auto_indent: true,
@@ -246,6 +260,27 @@ impl CodeEditor {
         self
     }
 
+    /// Sets the 1-based line number shown for the first logical line (clamped to `>= 1`;
+    /// defaults to `1`).
+    pub fn first_line(mut self, line: usize) -> Self {
+        self.first_line = line.max(1);
+        self
+    }
+
+    /// Sets a minimum digit-lane width in characters (clamped to `>= 1`) so multiple editors or
+    /// chunked views align their gutters consistently.
+    pub fn gutter_digits(mut self, digits: usize) -> Self {
+        self.gutter_digits = Some(digits.max(1));
+        self
+    }
+
+    /// Sets an explicit outer gutter width in points (finite values `> 0.0` skip digit
+    /// measurement; other values revert to automatic sizing).
+    pub fn gutter_width(mut self, width: f32) -> Self {
+        self.gutter_width = (width.is_finite() && width > 0.0).then_some(width);
+        self
+    }
+
     /// Highlights the active caret line across both the gutter and code pane (`true` by default).
     pub fn highlight_active_line(mut self, on: bool) -> Self {
         self.highlight_active_line = on;
@@ -260,9 +295,23 @@ impl CodeEditor {
     }
 
     /// Wraps long lines to the editor width when `true`; keeps lines unwrapped with horizontal
-    /// scrolling when `false` (the default).
+    /// scrolling when `false` (the default). Setting `false` also clears [`Self::wrap_anywhere`].
     pub fn wrap(mut self, on: bool) -> Self {
         self.wrap = on;
+        if !on {
+            self.wrap_anywhere = false;
+        }
+        self
+    }
+
+    /// Wraps long lines using [`El::wrap_anywhere`](rune::El::wrap_anywhere) so unbroken tokens
+    /// break inside the viewport without horizontal overflow (`false` by default). Enabling
+    /// `wrap_anywhere(true)` also enables [`Self::wrap`].
+    pub fn wrap_anywhere(mut self, on: bool) -> Self {
+        self.wrap_anywhere = on;
+        if on {
+            self.wrap = true;
+        }
         self
     }
 
