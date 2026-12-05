@@ -7,5 +7,6 @@ pub(crate) mod card;
 pub(crate) mod collapsible;
 pub(crate) mod keybind;
 pub(crate) mod list;
+pub(crate) mod list_row;
 pub(crate) mod rolling_text;
 pub(crate) mod table;
