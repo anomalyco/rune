@@ -61,6 +61,11 @@ fn double_click<S: 'static>(rt: &mut Runtime<S>, (x, y): (f32, f32)) {
     rt.frame(1.0 / 60.0);
 }
 
+fn double_click_byte<S: 'static>(rt: &mut Runtime<S>, key: &str, byte: usize) {
+    let pt = point_at_byte(rt, key, byte);
+    double_click(rt, pt);
+}
+
 fn expected_default(word: &str, trailing: &str) -> String {
     if WIN { format!("{word}{trailing}") } else { word.to_owned() }
 }
@@ -204,25 +209,25 @@ fn selectable_text_respects_per_element_subtree_override_memo_and_virtual_rows()
     // Default line keeps Windows trailing space; code line selects only the word.
     let cfg_off = LINE.find("config").unwrap() + 2;
     let fn_off = LINE.find("ParseConfig").unwrap() + 3;
-    double_click(&mut rt, point_at_byte(&rt, "default-line", cfg_off));
+    double_click_byte(&mut rt, "default-line", cfg_off);
     assert_eq!(rt.selected_text(), Some(expected_default("config", " ")));
 
-    double_click(&mut rt, point_at_byte(&rt, "code-line", 1));
+    double_click_byte(&mut rt, "code-line", 1);
     assert_eq!(rt.selected_text().as_deref(), Some("var"));
 
-    double_click(&mut rt, point_at_byte(&rt, "code-line", cfg_off));
+    double_click_byte(&mut rt, "code-line", cfg_off);
     assert_eq!(rt.selected_text().as_deref(), Some("config"));
     rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
     rt.frame(1.0 / 60.0);
     assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("config"));
 
-    double_click(&mut rt, point_at_byte(&rt, "code-line", fn_off));
+    double_click_byte(&mut rt, "code-line", fn_off);
     assert_eq!(rt.selected_text().as_deref(), Some("ParseConfig"));
 
     // Tabs and multiple trailing spaces are also excluded when disabled.
-    double_click(&mut rt, point_at_byte(&rt, "tab-line", 1));
+    double_click_byte(&mut rt, "tab-line", 1);
     assert_eq!(rt.selected_text().as_deref(), Some("var"));
-    double_click(&mut rt, point_at_byte(&rt, "tab-line", 6));
+    double_click_byte(&mut rt, "tab-line", 6);
     assert_eq!(rt.selected_text().as_deref(), Some("config"));
 
     // Turning it off on the root reaches plain text, reused memo subtrees, and mounted virtual rows,
@@ -237,20 +242,20 @@ fn selectable_text_respects_per_element_subtree_override_memo_and_virtual_rows()
     assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "memo-text")));
     assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "vr-0")));
 
-    double_click(&mut rt, point_at_byte(&rt, "default-line", cfg_off));
+    double_click_byte(&mut rt, "default-line", cfg_off);
     assert_eq!(rt.selected_text().as_deref(), Some("config"));
-    double_click(&mut rt, point_at_byte(&rt, "memo-text", 1));
+    double_click_byte(&mut rt, "memo-text", 1);
     assert_eq!(rt.selected_text().as_deref(), Some("memo"));
-    double_click(&mut rt, point_at_byte(&rt, "vr-0", 1));
+    double_click_byte(&mut rt, "vr-0", 1);
     assert_eq!(rt.selected_text().as_deref(), Some("row0"));
-    double_click(&mut rt, point_at_byte(&rt, "prose", 1));
+    double_click_byte(&mut rt, "prose", 1);
     assert_eq!(rt.selected_text(), Some(expected_default("alpha", " ")));
 
     // Turning root back on propagates back into the reused memo without rebuilding it.
     rt.update(|s, _| s.root_opt = Some(true));
     rt.frame(0.0);
     assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "memo-text")));
-    double_click(&mut rt, point_at_byte(&rt, "memo-text", 1));
+    double_click_byte(&mut rt, "memo-text", 1);
     assert_eq!(rt.selected_text(), Some(expected_default("memo", " ")));
 }
 
@@ -275,7 +280,7 @@ fn dir_by_paragraph_split_pieces_inherit_trailing_space_setting() {
     rt.frame(0.0);
     let p0 = node_index(&rt, "p0");
     assert!(!rt.core().trailing_space_on_double_click_for(p0));
-    double_click(&mut rt, point_at_byte(&rt, "p0", 2));
+    double_click_byte(&mut rt, "p0", 2);
     assert_eq!(rt.selected_text().as_deref(), Some("first"));
 }
 
@@ -379,10 +384,10 @@ fn text_fields_and_backward_word_drag_respect_trailing_space_setting() {
     assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "multi-code")));
     assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "multi-inherited")));
 
-    double_click(&mut rt, point_at_byte(&rt, "single-default", cfg_off));
+    double_click_byte(&mut rt, "single-default", cfg_off);
     assert_eq!(rt.state.single_default.selected(), expected_default("config", " "));
 
-    double_click(&mut rt, point_at_byte(&rt, "single-code", cfg_off));
+    double_click_byte(&mut rt, "single-code", cfg_off);
     assert_eq!(rt.state.single_code.selected(), "config");
 
     // Double-click "config" and drag left onto "var": anchor stays at end of "config" (byte 10),
@@ -403,16 +408,16 @@ fn text_fields_and_backward_word_drag_respect_trailing_space_setting() {
 
     // Multi-line code field and container-inherited field select only the word.
     let m_cfg = rt.state.multi_code.text.find("config").unwrap() + 2;
-    double_click(&mut rt, point_at_byte(&rt, "multi-code", m_cfg));
+    double_click_byte(&mut rt, "multi-code", m_cfg);
     assert_eq!(rt.state.multi_code.selected(), "config");
 
-    double_click(&mut rt, point_at_byte(&rt, "multi-inherited", 1));
+    double_click_byte(&mut rt, "multi-inherited", 1);
     assert_eq!(rt.state.multi_inherited.selected(), "one");
 
     // Toggling the field back to `true` restores Windows' trailing-space rule.
     rt.update(|s, _| s.field_opt_in = true);
     rt.frame(0.0);
     assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "single-code")));
-    double_click(&mut rt, point_at_byte(&rt, "single-code", cfg_off));
+    double_click_byte(&mut rt, "single-code", cfg_off);
     assert_eq!(rt.state.single_code.selected(), expected_default("config", " "));
 }
