@@ -7,8 +7,10 @@
 //! end are skipped; in what's left, an instance whose bytes are in both lists didn't change (its
 //! place is in its bytes), so a typed glyph that pushes the rest of the list along changes only
 //! itself and the caret. The bounds of the instances only one list has are the change, gathered
-//! into at most `RECTS` rectangles. If the instances both lists have were drawn in another order,
-//! everything changed.
+//! into at most `RECTS` rectangles. If shared instances were reordered or more than `MANY` were
+//! added, the differing middle slice is bounded as a single union rectangle when its layer stack
+//! and instance kinds are safe to localize and that union covers at most `MOST` of the target;
+//! otherwise everything changed.
 //!
 //! The whole window is drawn when anything else could have moved pixels (`Renderer::
 //! redraws_in_place`), when the size or clear colour changed, after a new swap chain, and when
@@ -21,10 +23,11 @@ use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
-/// Past this many instances the new list has that the old doesn't, a frame draws all of it without
-/// looking for where they are: a scroll moves every row, and checking the order of thousands of
-/// instances and bounding them only to find they cover the window costs a list's frame hundreds of
-/// microseconds. A typed glyph, a streamed line or a hover changes far fewer.
+/// Past this many instances the new list has that the old doesn't, `changed` skips per-instance
+/// order checking and bounds the differing middle slice as one union rectangle (stopping early and
+/// falling back to the whole frame as soon as the union exceeds `MOST` or hits an unsafe layer or
+/// effect). A scrolled full window still exits quickly; a text-heavy card growing inside a large
+/// transparent overlay stays bounded to the card.
 const MANY: usize = 256;
 /// Rectangles a change is gathered into, at most.
 pub(super) const RECTS: usize = crate::render::MAX_RECTS;
@@ -249,7 +252,7 @@ fn classify_changed(
         Area::Rects(r) if r.is_empty() && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
             (Area::All, "glyph atlas")
         }
-        Area::Rects(r) if r.iter().map(|r| u64::from(area(*r))).sum::<u64>() as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 => {
+        Area::Rects(r) if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 => {
             (Area::All, "most of it changed")
         }
         Area::All => (Area::All, "reordered"),
@@ -477,9 +480,12 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
         let count = &mut s.counts.entry(*h).or_insert((0, old.len() + i)).0;
         *count -= 1;
         if *count < 0 { added += 1; }
-        if added > MANY { return Area::Many; }
+        if added > MANY {
+            return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::Many);
+        }
     }
-    // The instances both lists have, in order: drawn in another order, anything may have changed.
+    // The instances both lists have, in order: if reordered, bound the differing middle slice as
+    // a single union rectangle when safe and within `MOST`.
     let counts = &s.counts;
     s.each.clear();
     if !has_layer {
@@ -488,10 +494,14 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
             if counts[&h].0 != 0 { continue; }
             if j < s.new.len() && s.new[j] == h { j += 1; continue; }
             while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
-            if j >= s.new.len() || s.new[j] != h { return Area::All; }
+            if j >= s.new.len() || s.new[j] != h {
+                return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All);
+            }
             j += 1;
         }
-        if s.new[j..].iter().any(|h| counts[h].0 == 0) { return Area::All; }
+        if s.new[j..].iter().any(|h| counts[h].0 == 0) {
+            return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All);
+        }
     } else {
         s.old_layers.clear();
         s.new_layers.clear();
@@ -506,7 +516,9 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
                 step_layer_stack(&new[j], s.new[j], &mut new_base, &mut s.new_layers);
                 j += 1;
             }
-            if j >= s.new.len() || s.new[j] != h { return Area::All; }
+            if j >= s.new.len() || s.new[j] != h {
+                return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All);
+            }
             if (old_base != new_base || s.old_layers != s.new_layers)
                 && let Some(r) = bounds(&old[i], size)
             {
@@ -517,7 +529,9 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
             j += 1;
         }
         for (k, &h) in s.new[j..].iter().enumerate() {
-            if counts[&h].0 == 0 { return Area::All; }
+            if counts[&h].0 == 0 {
+                return middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All);
+            }
             step_layer_stack(&new[j + k], h, &mut new_base, &mut s.new_layers);
         }
         if old_base != new_base
@@ -544,13 +558,107 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
     }
     // A scrolled list changes thousands of instances over most of the window: their union says
     // so (the plan draws whole above `MOST`) without gathering them into rectangles.
-    if s.each.len() > 256 && let Some(all) = s.each.iter().copied().reduce(join) && area(all) as f32 > MOST * (size.0 * size.1) as f32 {
+    if s.each.len() > 256
+        && let Some(all) = s.each.iter().copied().reduce(join)
+        && area_u64(all) as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32
+    {
         return Area::Rects(vec![all]);
     }
     s.each.sort_unstable_by_key(|r| (r[1], r[0]));
     let mut rects = Vec::new();
     for r in s.each.iter().copied() { add(&mut rects, r); }
     Area::Rects(rects)
+}
+
+#[derive(Clone, Copy)]
+struct UnionCtx { size: (u32, u32), prefix_clip: Option<[u32; 4]>, max_area: f32 }
+
+enum MiddleStep { Done(usize), Most, Unsafe }
+
+/// Pointwise `Kind::Layer` check (no blur, rotation, or custom element shader; `params[3]` is
+/// `0.0` plain or `1.0` `El::cache`).
+fn layer_is_in_place(inst: &Instance) -> bool {
+    inst.params[2].is_finite() && inst.params[2] <= 0.0 && inst.border[1] == 0.0 && (inst.params[3] == 0.0 || inst.params[3] == 1.0)
+}
+
+/// Validates open `Kind::Layer` scopes in `prefix` and returns their intersected clip, or `None`
+/// if an unclosed prefix layer is non-pointwise, has a `NaN` clip, or pops past depth zero.
+fn prefix_layer_clip(prefix: &[Instance], size: (u32, u32), clip_stack: &mut Vec<[u32; 4]>) -> Option<Option<[u32; 4]>> {
+    clip_stack.clear();
+    let mut unsafe_depth: Option<usize> = None;
+    for inst in prefix {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if unsafe_depth.is_none() && (!layer_is_in_place(inst) || inst.clip.iter().any(|v| v.is_nan())) {
+                    unsafe_depth = Some(clip_stack.len());
+                }
+                let clip = clip_bounds(inst.clip, size);
+                clip_stack.push(clip_stack.last().map_or(clip, |&p| intersect_rect(p, clip).unwrap_or([0; 4])));
+            }
+            Some(Kind::LayerEnd) => {
+                clip_stack.pop()?;
+                if unsafe_depth == Some(clip_stack.len()) { unsafe_depth = None; }
+            }
+            _ => {}
+        }
+    }
+    unsafe_depth.is_none().then(|| clip_stack.last().copied())
+}
+
+/// Walks `full[start..slice_end]` and any suffix tail needed to close layers opened in that slice.
+fn accumulate_slice_union(
+    full: &[Instance], start: usize, slice_end: usize, ctx: UnionCtx,
+    clip_stack: &mut Vec<[u32; 4]>, acc: &mut Option<[u32; 4]>,
+) -> MiddleStep {
+    clip_stack.clear();
+    let mut k = start;
+    while k < slice_end || !clip_stack.is_empty() {
+        let Some(inst) = full.get(k) else { return MiddleStep::Unsafe; };
+        let active_clip = clip_stack.last().copied().or(ctx.prefix_clip);
+        let clip_for_inst = match inst.kind() {
+            Some(Kind::Layer) => {
+                if !layer_is_in_place(inst) || inst.clip.iter().any(|v| v.is_nan()) { return MiddleStep::Unsafe; }
+                let layer_clip = clip_bounds(inst.clip, ctx.size);
+                let next = active_clip.map_or(layer_clip, |p| intersect_rect(p, layer_clip).unwrap_or([0; 4]));
+                clip_stack.push(next);
+                Some(next)
+            }
+            Some(Kind::LayerEnd) => {
+                if clip_stack.pop().is_none() { return MiddleStep::Unsafe; }
+                k += 1;
+                continue;
+            }
+            Some(Kind::Effect | Kind::BackdropBlur) | None => return MiddleStep::Unsafe,
+            Some(_) => active_clip,
+        };
+        let Some(maybe_r) = checked_bounds(inst, ctx.size) else { return MiddleStep::Unsafe; };
+        if let Some(r) = maybe_r.and_then(|r| clip_for_inst.map_or(Some(r), |c| intersect_rect(r, c))) {
+            let u = acc.map_or(r, |a| join(a, r));
+            if area_u64(u) as f32 > ctx.max_area { return MiddleStep::Most; }
+            *acc = Some(u);
+        }
+        k += 1;
+    }
+    MiddleStep::Done(k - slice_end)
+}
+
+/// Bounds a reordered or `> MANY` middle slice (plus any matching suffix layer tail) as one union
+/// rect, returning `Area::All` if unsafe or `fallback` if the union exceeds `MOST` of `size`.
+fn middle_union(
+    old_full: &[Instance], new_full: &[Instance], start: usize, end: usize,
+    size: (u32, u32), clip_stack: &mut Vec<[u32; 4]>, fallback: Area,
+) -> Area {
+    let Some(prefix_clip) = prefix_layer_clip(&old_full[..start], size, clip_stack) else { return Area::All; };
+    let ctx = UnionCtx { size, prefix_clip, max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32 };
+    let mut acc = None;
+    let old_tail = match accumulate_slice_union(old_full, start, old_full.len() - end, ctx, clip_stack, &mut acc) {
+        MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
+    };
+    let new_tail = match accumulate_slice_union(new_full, start, new_full.len() - end, ctx, clip_stack, &mut acc) {
+        MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
+    };
+    if old_tail != new_tail { return Area::All; }
+    Area::Rects(acc.into_iter().collect())
 }
 
 fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, stack: &mut Vec<u64>) {
@@ -654,7 +762,7 @@ fn add(rects: &mut Vec<[u32; 4]>, r: [u32; 4]) {
         return add(rects, merged);
     }
     if rects.len() < RECTS { rects.push(r); return; }
-    let grow = |q: [u32; 4]| area(join(q, r)) - area(q);
+    let grow = |q: [u32; 4]| area_u64(join(q, r)) - area_u64(q);
     let i = (0..rects.len()).min_by_key(|&i| grow(rects[i])).unwrap_or(0);
     let merged = join(rects.swap_remove(i), r);
     add(rects, merged);
@@ -667,17 +775,28 @@ fn near(a: [u32; 4], b: [u32; 4]) -> bool {
 
 fn join(a: [u32; 4], b: [u32; 4]) -> [u32; 4] { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] }
 
-/// The pixels an instance can touch: its quad as the shader grows it, inside its clip.
-fn bounds(i: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
-    let (x0, y0, x1, y1) = i.damage_quad_bounds()?;
+fn bounds_from_quad(x0: f32, y0: f32, x1: f32, y1: f32, c: [f32; 4], size: (u32, u32)) -> Option<[u32; 4]> {
     if x1 <= x0 || y1 <= y0 { return None; }
-    let c = i.clip;
     let (x0, y0) = ((x0.max(c[0]) - 1.0).floor().max(0.0), (y0.max(c[1]) - 1.0).floor().max(0.0));
     let (x1, y1) = ((x1.min(c[2]) + 1.0).ceil().min(size.0 as f32), (y1.min(c[3]) + 1.0).ceil().min(size.1 as f32));
     (x1 > x0 && y1 > y0).then_some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
 }
 
-fn area(r: [u32; 4]) -> u32 { (r[2] - r[0]) * (r[3] - r[1]) }
+/// The pixels an instance can touch: its quad as the shader grows it, inside its clip.
+fn bounds(i: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
+    let (x0, y0, x1, y1) = i.damage_quad_bounds()?;
+    bounds_from_quad(x0, y0, x1, y1, i.clip, size)
+}
+
+/// Like [`bounds`], returning `None` when the clip or quad contains `NaN`.
+fn checked_bounds(i: &Instance, size: (u32, u32)) -> Option<Option<[u32; 4]>> {
+    if i.clip.iter().any(|v| v.is_nan()) { return None; }
+    let Some((x0, y0, x1, y1)) = i.damage_quad_bounds() else { return Some(None); };
+    if [x0, y0, x1, y1].iter().any(|v| v.is_nan()) { return None; }
+    Some(bounds_from_quad(x0, y0, x1, y1, i.clip, size))
+}
+
+fn area_u64(r: [u32; 4]) -> u64 { u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]) }
 
 #[cfg(test)]
 #[path = "damage_tests.rs"]
