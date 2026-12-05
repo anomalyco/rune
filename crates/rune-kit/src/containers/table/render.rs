@@ -19,22 +19,15 @@ pub(super) fn build_row_el(
 ) -> El {
     let style = &spec.style;
     let selected = st.is_selected(id);
-    let mut r = row()
-        .key(id.to_owned())
-        .role("row")
-        .focus_selected(selected)
-        .w_full()
-        .h(style.row_height)
-        .center_y();
-    if let Some(rt) = &row_tree {
-        r = r.level(rt.nesting.depth().saturating_add(1));
-        if let Some(open) = rt.nesting.expanded() {
-            r = r.expanded(open);
-        }
-    }
-    if spec.plan.grid_coords {
-        r = r.row_index(i + 1);
-    }
+    let mut r = rune_headless::table::aria_row(
+        row().key(id.to_owned()),
+        Some(selected),
+        spec.plan.grid_coords.then_some(i + 1),
+        row_tree.as_ref().map(|rt| rt.nesting),
+    )
+    .w_full()
+    .h(style.row_height)
+    .center_y();
     let frozen_fill = if selected {
         r = r.fill(style.selected);
         window::opaque_over(spec.bg, style.selected)
@@ -133,7 +126,7 @@ fn cell_inner(c: &TableColumn, cell: Cell, style: &TableStyle, selectable: bool,
 fn cell_el(c: &TableColumn, w: Width, cell: Cell, spec: &RowSpec, row_tree: Option<&RowTreeBind<'_>>) -> El {
     let style = &spec.style;
     let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
-    let base = justify(sized(row().role("gridcell").h_full().px(style.cell_pad).center_y().clip_soft(0.0), c, w), c.align);
+    let base = justify(sized(rune_headless::table::aria_cell(row(), true, None, None).h_full().px(style.cell_pad).center_y().clip_soft(0.0), c, w), c.align);
     match (row_tree, &spec.tree) {
         (Some(rt), Some(tv)) => tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner),
         _ => base.child(inner),
@@ -143,7 +136,7 @@ fn cell_el(c: &TableColumn, w: Width, cell: Cell, spec: &RowSpec, row_tree: Opti
 fn spanned_cell_el(c: &TableColumn, cell: Cell, spec: &RowSpec, tv: &TreeVisuals, rt: &RowTreeBind<'_>) -> El {
     let style = &spec.style;
     let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
-    let base = justify(row().role("gridcell").w_full().h_full().px(style.cell_pad).center_y().clip_soft(0.0), c.align);
+    let base = justify(rune_headless::table::aria_cell(row(), true, None, None).w_full().h_full().px(style.cell_pad).center_y().clip_soft(0.0), c.align);
     tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner)
 }
 
@@ -161,9 +154,7 @@ pub(super) fn header_row(
     if plan.frozen_active {
         rule = rule.paint_order(1);
     }
-    let mut h = row()
-        .key("header")
-        .role("row")
+    let mut h = rune_headless::table::aria_row(row().key("header"), None, None, None)
         .w_full()
         .h(style.header_height)
         .child(rule);
@@ -193,7 +184,7 @@ pub(super) fn header_row(
         }
         let mut cell = justify(
             sized(
-                row().role("columnheader").label(c.accessible_label().to_owned()).sorted(sorted.map(|d| d == SortDir::Ascending)).h_full().px(style.cell_pad).center_y(),
+                rune_headless::table::aria_column_header(row(), c.accessible_label().to_owned(), sorted, None).h_full().px(style.cell_pad).center_y(),
                 c,
                 sizes[j],
             ),
@@ -235,10 +226,7 @@ pub(super) fn header_row(
 /// dragged, clamped to its bounds. A double click puts the column back.
 fn resize_handle(c: TableColumn, rule: Color, last: bool, bind: &dyn TableBind) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
-    let handle = row()
-        .key("resize")
-        .role("separator")
-        .label(format!("Resize {}", c.accessible_label()))
+    let handle = rune_headless::table::aria_resize_handle(row().key("resize"), c.accessible_label())
         .pin(None, Some(6.0), Some(-4.0), Some(6.0))
         .w(9.0)
         .justify_center()

@@ -5,7 +5,7 @@ use rune::{Drag, Phase};
 use super::{TableColumn, TableState};
 
 /// Points the pointer travels before a press on a header becomes a column drag.
-const SLOP: f32 = 4.0;
+const SLOP: f32 = rune_headless::table::COLUMN_DRAG_SLOP;
 
 /// A header held by a press: still a press inside the slop (a click that sorts), then a drag
 /// that carries the column from its place `from` among the visible columns, `dx` points sideways
@@ -73,19 +73,11 @@ impl TableState {
     /// assert_eq!(state.column_order(), ["b", "c", "a"]);
     /// ```
     pub fn move_column(&mut self, columns: &[TableColumn], from: usize, to: usize) {
-        let mut visible: Vec<String> = self.visible_columns(columns).into_iter().map(|c| c.id).collect();
-        if from == to || from >= visible.len() || to >= visible.len() {
-            return;
+        let visible: Vec<String> = self.visible_columns(columns).into_iter().map(|c| c.id).collect();
+        let all: Vec<String> = self.ordered(columns).into_iter().map(|c| c.id.clone()).collect();
+        if let Some(next) = rune_headless::table::reorder_visible_columns(&all, &visible, from, to) {
+            self.order = next;
         }
-        let mut all: Vec<String> = self.ordered(columns).into_iter().map(|c| c.id.clone()).collect();
-        let id = visible.remove(from);
-        all.retain(|c| *c != id);
-        let at = match visible.get(to) {
-            Some(next) => all.iter().position(|c| c == next),
-            None => visible.last().and_then(|last| all.iter().position(|c| c == last)).map(|i| i + 1),
-        };
-        all.insert(at.unwrap_or(all.len()), id);
-        self.order = all;
     }
     /// The width `column`'s header was last laid out at, in points: what a flex column
     /// resolved to. `None` before the header first lays out.
@@ -95,14 +87,11 @@ impl TableState {
 
     /// Every declared column, hidden ones included, in the current order.
     pub(super) fn ordered<'c>(&self, columns: &'c [TableColumn]) -> Vec<&'c TableColumn> {
-        let mut out: Vec<&TableColumn> = Vec::with_capacity(columns.len());
-        let listed = self.order.iter().filter_map(|id| columns.iter().find(|c| c.id == *id));
-        for c in listed.chain(columns) {
-            if !out.iter().any(|o| o.id == c.id) {
-                out.push(c);
-            }
-        }
-        out
+        let declared: Vec<&str> = columns.iter().map(|c| c.id.as_str()).collect();
+        rune_headless::table::ordered_column_indices(&declared, &self.order)
+            .into_iter()
+            .map(|i| &columns[i])
+            .collect()
     }
 
     /// The header being dragged sideways to move its column (once it left the press slop): its
@@ -211,17 +200,7 @@ struct ColumnDragEvent {
 /// Where the column at `from` lands when its header is dropped `dx` points from where it was
 /// pressed: past each neighbour whose middle its own middle crossed.
 fn target_slot(widths: &[f32], from: usize, dx: f32) -> usize {
-    let mut x = 0.0;
-    let middles: Vec<f32> = widths
-        .iter()
-        .map(|w| {
-            let m = x + w / 2.0;
-            x += w;
-            m
-        })
-        .collect();
-    let dropped = middles[from] + dx;
-    middles.iter().enumerate().filter(|&(i, &m)| i != from && m < dropped).count()
+    rune_headless::table::target_column_slot(widths, from, dx)
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! [`Canvas`]: the pane that draws content in a [`ZoomPan`] view.
 
-use rune::{Cursor, Drag, El, KeyEvent, Tx, el};
+use rune::{Cursor, El, el};
 
-use super::{Geom, ZoomPan};
+use super::{CanvasBounds, ZoomPan, ZoomPanGeom, bind_canvas};
 
 type Lens<S> = std::rc::Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ZoomPan>;
 
@@ -54,7 +54,7 @@ impl<S: 'static> Canvas<S> {
     }
 
     fn with_body(lens: Lens<S>, content_size: [f32; 2], body: Body) -> Canvas<S> {
-        let g = Geom::default();
+        let g = ZoomPanGeom::default();
         Canvas {
             lens,
             content: content_size,
@@ -110,19 +110,20 @@ impl<S: 'static> Canvas<S> {
     /// The pane, `size` points (as the app measured it, e.g. with `Cx::layout_size`). It fills
     /// its parent's width and grows in a column.
     pub fn build(self, zoom: &ZoomPan, size: [f32; 2]) -> El {
-        let (scale, [x, y]) = zoom.measure(Geom {
+        let (scale, [x, y]) = zoom.measure(ZoomPanGeom {
             content: [self.content[0].max(1.0), self.content[1].max(1.0)],
             viewport: size,
             padding: self.padding,
             min_scale: self.min_scale,
             max_scale: self.max_scale,
             grows: self.grows,
+            bounds: CanvasBounds::Bounded,
         });
         let content = match self.body {
             Body::El(e) => e,
             Body::Scaled(f) => f(scale),
         };
-        let content = content.absolute(x, y).size(self.content[0], self.content[1]).origin(0.0, 0.0).scale(scale).live_offset(&zoom.pan);
+        let content = content.absolute(x, y).size(self.content[0], self.content[1]).origin(0.0, 0.0).scale(scale).live_offset(zoom.pan_live_binding());
         let cursor = match (zoom.panning(), zoom.overflows()) {
             (true, _) => Cursor::Grabbing,
             (false, true) => Cursor::Grab,
@@ -138,17 +139,6 @@ impl<S: 'static> Canvas<S> {
             .focusable(true)
             .cursor(cursor);
         if let Some(label) = self.label { pane = pane.label(label); }
-        bind(pane, self.lens, self.key).child(content)
+        bind_canvas(pane, self.lens, self.key).child(content)
     }
-}
-
-fn bind<S: 'static>(pane: El, lens: Lens<S>, key: String) -> El {
-    let (drag_lens, wheel_lens, key_lens, magnify_lens) = (lens.clone(), lens.clone(), lens.clone(), lens);
-    pane.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-        if d.phase == rune::Phase::Down { tx.focus(key.clone(), false); }
-        drag_lens(s).drag(d, tx)
-    })
-    .on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx))
-    .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| key_lens(s).key(ev, tx))
-    .on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx))
 }
