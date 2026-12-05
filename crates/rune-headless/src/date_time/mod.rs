@@ -1,0 +1,51 @@
+//! Headless local civil date/time primitives: validated values, proleptic Gregorian calendar grid
+//! geometry, segment editing state machines, and unstyled WAI-ARIA `spinbutton`/`grid`/`gridcell`
+//! builders for [`TimeField`], [`DateField`], [`DateTimeField`], and [`DatePicker`].
+
+mod bind;
+mod calendar;
+mod date_field;
+mod date_state;
+mod dt_field;
+mod dt_state;
+mod keys;
+mod machine;
+mod picker;
+mod picker_state;
+mod slots;
+mod time_field;
+mod time_state;
+mod value;
+mod wiring;
+
+pub use calendar::{CalendarDay, CalendarMonth, MonthGrid, day_key, end_of_week, start_of_week};
+pub use date_field::DateField;
+pub use date_state::DateFieldState;
+pub use dt_field::DateTimeField;
+pub use dt_state::DateTimeFieldState;
+pub use keys::picker_key_event;
+pub use machine::{
+    DateSegment, DateTimeSegment, PickerButtonState, SegmentEditEffect, SegmentEditEvent,
+    SegmentEditPhase, SegmentState, TimeSegment, TimeSeparator, date_segments, date_time_segments,
+    seg_key, step_segment_phase, time_segments,
+};
+pub use picker::{
+    CalendarDayState, CalendarNavAction, CalendarNavState, CalendarWeekdayState, DatePicker,
+    DatePickerPopover,
+};
+pub use picker_state::{
+    DatePickerEffect, DatePickerEvent, DatePickerPhase, DatePickerState, DatePopoverPhase,
+};
+pub use time_field::TimeField;
+pub use time_state::TimeFieldState;
+pub use value::{
+    DateOrder, DateTimeValue, DateValue, HourCycle, ParseDateTimeError, TimeValue, Weekday,
+};
+
+#[cfg(test)]
+#[path = "unit_tests.rs"]
+mod unit_tests;
+
+#[cfg(test)]
+#[path = "widget_tests.rs"]
+mod widget_tests;

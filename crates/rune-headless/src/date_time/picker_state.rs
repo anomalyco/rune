@@ -1,5 +1,5 @@
-//! Explicit state machines for [`DatePicker`](super::DatePicker), [`DateField`](super::DateField),
-//! and the calendar popover shared with [`DateTimeField`](crate::DateTimeField).
+//! Explicit state machine for [`DatePicker`](super::DatePicker) and the calendar popover shared
+//! between [`DateField`](super::DateField) and [`DateTimeField`](super::DateTimeField).
 
 use rune::machine::Effects;
 
@@ -7,9 +7,8 @@ use super::calendar::{
     CalendarMonth, DEFAULT_ANCHOR_DATE, DateConstraints, MAX_CIVIL_DATE, MIN_CIVIL_DATE,
     end_of_week, start_of_week,
 };
-use crate::controls::time_field::segment_ui::next_field_id;
-use crate::controls::time_field::value::clamp_year;
-use crate::{DateValue, Weekday};
+use super::machine::next_field_id;
+use super::value::{DateValue, Weekday, clamp_year};
 
 /// Focus phase of a [`DatePickerState`].
 ///
@@ -111,6 +110,11 @@ impl DatePickerState {
             selected,
             phase: DatePickerPhase::Idle { focused },
         }
+    }
+
+    /// Unique per-instance identifier used to build default calendar keys (`"date-picker-{id}"`).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// The currently selected date, if any.
@@ -230,7 +234,8 @@ impl DatePickerState {
                 } else {
                     let max_d = DateValue::days_in_month(self.view.year, self.view.month);
                     let d = self.focused().day().min(max_d);
-                    DateValue::new(self.view.year, self.view.month, d).unwrap_or(self.view.first_day())
+                    DateValue::new(self.view.year, self.view.month, d)
+                        .unwrap_or(self.view.first_day())
                 };
                 let raw = base
                     .add_months(delta)
@@ -251,7 +256,8 @@ impl DatePickerState {
                 } else {
                     let max_d = DateValue::days_in_month(self.view.year, self.view.month);
                     let d = self.focused().day().min(max_d);
-                    DateValue::new(self.view.year, self.view.month, d).unwrap_or(self.view.first_day())
+                    DateValue::new(self.view.year, self.view.month, d)
+                        .unwrap_or(self.view.first_day())
                 };
                 let raw = base
                     .add_years(delta)
@@ -292,10 +298,10 @@ impl DatePickerState {
     }
 }
 
-/// Popover phase for a field with an attached calendar picker ([`DateFieldState`](super::DateFieldState) and
-/// [`DateTimeFieldState`](crate::DateTimeFieldState)).
+/// Popover phase for a field with an attached calendar picker
+/// ([`DateFieldState`](super::DateFieldState) and [`DateTimeFieldState`](super::DateTimeFieldState)).
 ///
-/// Only `Open` carries a [`DatePickerState`], so closing drops stale navigation state.
+/// Only [`Self::Open`] carries a [`DatePickerState`], so closing drops stale navigation state.
 #[derive(Clone, Debug, Default)]
 pub enum DatePopoverPhase {
     #[default]
@@ -304,18 +310,21 @@ pub enum DatePopoverPhase {
 }
 
 impl DatePopoverPhase {
-    pub(crate) fn is_open(&self) -> bool {
+    /// Whether the calendar popover is open.
+    pub fn is_open(&self) -> bool {
         matches!(self, DatePopoverPhase::Open(_))
     }
 
-    pub(crate) fn picker(&self) -> Option<&DatePickerState> {
+    /// Reference to the open [`DatePickerState`], if open.
+    pub fn picker(&self) -> Option<&DatePickerState> {
         match self {
             DatePopoverPhase::Open(p) => Some(p),
             DatePopoverPhase::Closed => None,
         }
     }
 
-    pub(crate) fn picker_mut(&mut self) -> Option<&mut DatePickerState> {
+    /// Mutable reference to the open [`DatePickerState`], if open.
+    pub fn picker_mut(&mut self) -> Option<&mut DatePickerState> {
         match self {
             DatePopoverPhase::Open(p) => Some(p),
             DatePopoverPhase::Closed => None,
@@ -339,4 +348,3 @@ impl DatePopoverPhase {
         *self = DatePopoverPhase::Closed;
     }
 }
-
