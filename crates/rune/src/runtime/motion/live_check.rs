@@ -220,7 +220,7 @@ impl NodePrint {
             }
         };
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 23] = [
+        let parts: [TextPart; 25] = [
             ("text", |t| key(|h| t.cold.live.is_none().then_some(&t.content).hash(h)), Some(snippet)),
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
@@ -246,6 +246,8 @@ impl NodePrint {
             }), None),
             ("rings", |t| key(|h| for &(a, b, c, w) in &t.cold.rings { (a, b, c, w.to_bits()).hash(h) }), None),
             ("strikes", |t| key(|h| t.cold.strikes.hash(h)), None),
+            ("double strikes", |t| key(|h| t.cold.double_strikes.hash(h)), None),
+            ("double underlines", |t| key(|h| t.cold.double_underlines.hash(h)), None),
             ("overlines", |t| key(|h| t.cold.overlines.hash(h)), None),
             ("span boxes", |t| key(|h| for b in &t.cold.span_boxes {
                 (

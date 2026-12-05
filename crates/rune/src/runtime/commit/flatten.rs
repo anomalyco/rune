@@ -90,6 +90,10 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has span border rings")
     } else if !t.cold.strikes.is_empty() {
         Some("it has `.strike(..)` ranges")
+    } else if !t.cold.double_strikes.is_empty() {
+        Some("it has `.double_strike(..)` ranges")
+    } else if !t.cold.double_underlines.is_empty() {
+        Some("it has `.double_underline(..)` ranges")
     } else if !t.cold.overlines.is_empty() {
         Some("it has `.overline(..)` ranges")
     } else if !t.cold.span_boxes.is_empty() {

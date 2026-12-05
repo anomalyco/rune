@@ -163,22 +163,38 @@ impl RuntimeCore {
         for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
             let d_origin = [base_d_origin[0], base_d_origin[1] + piece.y];
             let strikes = piece.strikes(&spec.cold.strikes);
+            let double_strikes = piece.double_strikes(&spec.cold.double_strikes);
+            let double_underlines = piece.double_underlines(&spec.cold.double_underlines);
             let overlines = piece.overlines(&spec.cold.overlines);
             let from = self.paint.deco_scratch.len();
-            if !strikes.is_empty() || !overlines.is_empty() {
+            // Run link hover/focus/press updates before range line decorations so a hovered link
+            // only recolors resting `Span::underline` rects and never one half of a double line.
+            link_fx.decos_piece(&piece, drawn_len, s, d_origin, &mut self.paint.deco_scratch);
+            if !strikes.is_empty()
+                || !double_strikes.is_empty()
+                || !double_underlines.is_empty()
+                || !overlines.is_empty()
+            {
                 let spans_here = piece.spans(&spec.spans);
                 let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
                 let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
+                if !double_underlines.is_empty() {
+                    let drawn = n.elided.map(|e| e.double_underlines(&double_underlines));
+                    self.text.double_underline_decorations(piece.layout, spans, drawn.as_deref().unwrap_or(&double_underlines), color, s, d_origin, &mut self.paint.deco_scratch);
+                }
                 if !strikes.is_empty() {
                     let drawn = n.elided.map(|e| e.strikes(&strikes));
                     self.text.strike_decorations(piece.layout, spans, drawn.as_deref().unwrap_or(&strikes), color, s, d_origin, &mut self.paint.deco_scratch);
+                }
+                if !double_strikes.is_empty() {
+                    let drawn = n.elided.map(|e| e.double_strikes(&double_strikes));
+                    self.text.double_strike_decorations(piece.layout, spans, drawn.as_deref().unwrap_or(&double_strikes), color, s, d_origin, &mut self.paint.deco_scratch);
                 }
                 if !overlines.is_empty() {
                     let drawn = n.elided.map(|e| e.overlines(&overlines));
                     self.text.overline_decorations(piece.layout, spans, drawn.as_deref().unwrap_or(&overlines), color, s, d_origin, &mut self.paint.deco_scratch);
                 }
             }
-            link_fx.decos_piece(&piece, drawn_len, s, d_origin, &mut self.paint.deco_scratch);
             if !piece.is_whole() {
                 for d in &mut self.paint.deco_scratch[from..] {
                     d.byte = piece.content(d.byte as usize) as u32;

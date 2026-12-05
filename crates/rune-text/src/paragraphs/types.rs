@@ -222,6 +222,16 @@ impl<'a> Piece<'a> {
         }).collect())
     }
 
+    /// Double-underline byte ranges over its words, on its shaped text.
+    pub fn double_underlines<'s>(&self, underlines: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> {
+        self.strikes(underlines)
+    }
+
+    /// Double-strikethrough byte ranges over its words, on its shaped text.
+    pub fn double_strikes<'s>(&self, strikes: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> {
+        self.strikes(strikes)
+    }
+
     /// Overline byte ranges over its words, on its shaped text.
     pub fn overlines<'s>(&self, overlines: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> {
         self.strikes(overlines)

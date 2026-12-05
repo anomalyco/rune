@@ -213,7 +213,7 @@ fn inline_html(spec: &crate::el::TextSpec, a: usize, b: usize) -> String {
         cuts.push(start);
         cuts.push(end);
     }
-    for &(start, end, _) in strikes {
+    for &(start, end, _) in strikes.iter().chain(&spec.cold.double_strikes) {
         let (start, end) = (start as usize, end as usize);
         if start >= end || end <= a || start >= b { continue; }
         marks.push((start, end, MARK_STRIKE));

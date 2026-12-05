@@ -178,6 +178,10 @@ pub(crate) struct TextCold {
     pub(crate) middle_truncate: Option<crate::text::MiddleTruncate>,
     /// Strikethrough byte ranges `(start, end, color)` of `content`.
     pub(crate) strikes: Vec<(u32, u32, Option<Color>)>,
+    /// Double-strikethrough byte ranges `(start, end, color)` of `content`.
+    pub(crate) double_strikes: Vec<(u32, u32, Option<Color>)>,
+    /// Double-underline byte ranges `(start, end, color)` of `content`.
+    pub(crate) double_underlines: Vec<(u32, u32, Option<Color>)>,
     /// Overline byte ranges `(start, end, color)` of `content`.
     pub(crate) overlines: Vec<(u32, u32, Option<Color>)>,
     /// Padded inline boxes over `content` (`El::span_box`), sorted and non-overlapping.
@@ -251,6 +255,8 @@ impl Empty for TextCold {
         fade_em: crate::el::TRUNCATE_FADE_EM,
         middle_truncate: None,
         strikes: Vec::new(),
+        double_strikes: Vec::new(),
+        double_underlines: Vec::new(),
         overlines: Vec::new(),
         span_boxes: Vec::new(),
         no_wrap_ranges: Vec::new(),
