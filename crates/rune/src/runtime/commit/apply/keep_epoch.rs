@@ -89,7 +89,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
     let crate::el::TextCold {
         live, positioned, links, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
         caret, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
-        text_indent, hanging_indent, align_y, fade_em, strikes, overlines, span_boxes, no_wrap_ranges,
+        text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, overlines, span_boxes, no_wrap_ranges,
         span_styles, font_features, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
@@ -121,6 +121,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.hanging_indent == *hanging_indent
         && a.align_y == *align_y
         && a.fade_em.to_bits() == fade_em.to_bits()
+        && a.middle_truncate == *middle_truncate
         && a.strikes == *strikes
         && a.overlines == *overlines
         && a.span_boxes == *span_boxes

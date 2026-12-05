@@ -151,6 +151,32 @@ impl El {
         self.set_elide(Elide::Middle);
         self
     }
+    /// [`El::truncate_middle`] with a configurable trailing grapheme count and custom ellipsis
+    /// string ([`crate::text::MiddleTruncate`]).
+    ///
+    /// When `options.tail_graphemes` is `Some(n)`, the last `n` extended grapheme clusters stay
+    /// intact whenever `ellipsis + tail` fits in the box, shrinking only the prefix; when the box
+    /// is narrower than `ellipsis + tail` (or `n` is at least the string's grapheme count, or
+    /// `0`), truncation falls back to standard end truncation with the same ellipsis. Copying,
+    /// selection, and accessibility keep the full original string. Passing
+    /// [`MiddleTruncate::default()`](crate::text::MiddleTruncate::default) matches
+    /// [`El::truncate_middle`] without allocating cold text state. Preserves any explicit
+    /// [`El::min_w`] and leaves `min-height` untouched. A [`text_input`] ignores it.
+    pub fn truncate_middle_with(mut self, options: crate::text::MiddleTruncate) -> Self {
+        self.set_truncate_middle_with(options);
+        self
+    }
+    /// [`El::truncate_middle_with`] in place.
+    pub fn set_truncate_middle_with(&mut self, options: crate::text::MiddleTruncate) -> &mut Self {
+        if self.cold.input.is_some() { return self; }
+        self.set_one_line(|t| {
+            t.truncate = true;
+            t.elide = Elide::Middle;
+            t.truncate_fade = false;
+            set_middle_truncate_cold(t, options);
+        });
+        self
+    }
     /// [`El::truncate`] keeping the end: "…" replaces the start. Preserves any explicit
     /// [`El::min_w`] and leaves `min-height` untouched.
     pub fn truncate_head(mut self) -> Self {
@@ -164,6 +190,7 @@ impl El {
             t.truncate = true;
             t.elide = elide;
             t.truncate_fade = false;
+            clear_middle_truncate_cold(t);
         });
     }
     /// One unwrapped line that shrinks with its parent; `cut` sets how an overflow is cut.
@@ -221,6 +248,21 @@ impl El {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
             t.elide = Elide::Middle;
+            clear_middle_truncate_cold(t);
+        }
+        self
+    }
+    /// [`El::elide_middle`] with a configurable trailing grapheme count and custom ellipsis string
+    /// ([`crate::text::MiddleTruncate`]), without changing wrapping or [`El::max_lines`].
+    ///
+    /// Combine with [`El::max_lines`] in either order (`.max_lines(2).elide_middle_with(opts)` or
+    /// `.elide_middle_with(opts).max_lines(2)`). For single-line middle truncation, see
+    /// [`El::truncate_middle_with`]. A [`text_input`] ignores it.
+    pub fn elide_middle_with(mut self, options: crate::text::MiddleTruncate) -> Self {
+        if self.cold.input.is_some() { return self; }
+        if let Some(t) = &mut self.text {
+            t.elide = Elide::Middle;
+            set_middle_truncate_cold(t, options);
         }
         self
     }
@@ -243,6 +285,7 @@ impl El {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
             t.elide = Elide::Head;
+            clear_middle_truncate_cold(t);
         }
         self
     }
@@ -314,5 +357,19 @@ impl El {
             self.drop_widget_children(dropped);
         }
         self
+    }
+}
+
+fn clear_middle_truncate_cold(t: &mut TextSpec) {
+    if t.cold.get().is_some_and(|c| c.middle_truncate.is_some()) {
+        t.cold.middle_truncate = None;
+    }
+}
+
+fn set_middle_truncate_cold(t: &mut TextSpec, options: crate::text::MiddleTruncate) {
+    if options.is_default() {
+        clear_middle_truncate_cold(t);
+    } else {
+        t.cold.middle_truncate = Some(options);
     }
 }

@@ -245,11 +245,14 @@ pub use layout::underline::underline_edges;
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
 pub use measure::FontsGuard;
+pub use measure::MiddleFit;
+pub use measure::MiddleTruncate;
 pub use measure::TextInk;
 pub use measure::advance;
 #[doc(hidden)]
 pub use measure::ascii_metrics;
 pub use measure::content_widths;
+pub use measure::fit_middle;
 pub use measure::font_epoch;
 pub use measure::ink;
 #[doc(hidden)]

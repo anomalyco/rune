@@ -619,6 +619,8 @@ pub use text::InlineAlign;
 pub use text::InlineBox;
 pub use text::Link;
 pub use text::LinkPaint;
+pub use text::MiddleFit;
+pub use text::MiddleTruncate;
 pub use text::PositionedText;
 pub use text::ScriptTag;
 pub use text::SmoothingSupport;
