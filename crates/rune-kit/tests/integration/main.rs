@@ -86,4 +86,5 @@ mod toast;
 mod tooltip;
 mod tree;
 mod tx_callbacks;
+mod word_select_trailing_space;
 mod zoom_pan;

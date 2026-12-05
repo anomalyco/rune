@@ -205,6 +205,7 @@ enum DiffScrollBar {
 pub struct DiffView<S> {
     key: String,
     fold_row: FoldRow,
+    trailing_space_on_double_click: bool,
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
     scroll_bar: DiffScrollBar,
@@ -216,6 +217,7 @@ impl<S: 'static> DiffView<S> {
         DiffView {
             key: "diff".into(),
             fold_row: FoldRow::default(),
+            trailing_space_on_double_click: false,
             look: look::LookSpec::default(),
             labels: None,
             scroll_bar: DiffScrollBar::None,
@@ -240,6 +242,16 @@ impl<S: 'static> DiffView<S> {
     /// How folded unchanged lines draw: [`FoldRow::Summary`] by default, or Pierre's
     /// [`FoldRow::LineInfo`] as OpenCode Desktop's review has them.
     pub fn fold_row(mut self, fold_row: FoldRow) -> Self { self.fold_row = fold_row; self }
+
+    /// Whether double-clicking a word in a code line on Windows also selects immediately following
+    /// spaces and tabs
+    /// ([`El::trailing_space_on_double_click`](rune::El::trailing_space_on_double_click)).
+    /// Defaults to `false` so code words select without trailing whitespace; pass `true` to
+    /// restore Windows' prose default. Comment annotations are unaffected.
+    pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
+        self.trailing_space_on_double_click = on;
+        self
+    }
 
     /// Localise or rename every visible and accessible string `DiffView` emits.
     ///
@@ -424,6 +436,7 @@ impl<S: 'static> DiffView<S> {
         let view = Rc::new(View {
             look: Look::new(k, self.look),
             fold_row: self.fold_row,
+            trailing_space_on_double_click: self.trailing_space_on_double_click,
             labels: self.labels,
             labels_version,
             scroll_bar,
@@ -465,6 +478,7 @@ impl Cell<'_> {
 struct View {
     look: Look,
     fold_row: FoldRow,
+    trailing_space_on_double_click: bool,
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
@@ -606,6 +620,7 @@ impl View {
                     st.selection().map(|s| s.start.side),
                     self.comment_sides(st, r),
                     self.labels_version,
+                    self.trailing_space_on_double_click,
                 );
                 memo(key, version, || self.line(s, st, i))
             }

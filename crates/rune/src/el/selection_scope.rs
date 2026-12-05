@@ -35,6 +35,32 @@ impl El {
         self.cold_mut().selection_enabled = Some(on);
         self
     }
+
+    /// Whether double-clicking a word on Windows widens the selection over immediately following
+    /// spaces and tabs (matching Chromium's `select_trailing_whitespace_enabled`, `true` by
+    /// default when unset). Applies to this element (whether [`El::selectable`] text or a
+    /// [`text_input`](crate::text_input) field) and everything under it until a descendant sets
+    /// its own value.
+    ///
+    /// Pass `false` on code lines, code fields, or a view's root so double-clicking `config` in
+    /// `var config = ParseConfig(path)` selects `"config"` alone instead of `"config "` on
+    /// Windows, matching code editors. Pass `true` on a descendant under a `false` ancestor to
+    /// restore the platform rule for prose inside it. On macOS, Linux, web, iOS, and Android,
+    /// double-click already selects the word alone regardless of this setting.
+    ///
+    /// ```
+    /// use rune::{El, col, text};
+    ///
+    /// let _view: El = col()
+    ///     .trailing_space_on_double_click(false)
+    ///     .child(text("var config = ParseConfig(path);").selectable(true))
+    ///     // Prose inside opts back in to Windows' default trailing-space selection.
+    ///     .child(text("Plain prose sentence.").selectable(true).trailing_space_on_double_click(true));
+    /// ```
+    pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
+        self.cold_mut().trailing_space_on_double_click = Some(on);
+        self
+    }
 }
 
 /// Whether an element with `own` ([`El::selection_enabled`]) under a parent with `parent_off`

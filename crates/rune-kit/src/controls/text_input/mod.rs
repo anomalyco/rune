@@ -226,6 +226,15 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.selection_style(style));
             self
         }
+        /// Whether double-clicking a word on Windows widens the selection over immediately
+        /// following spaces and tabs
+        /// ([`El::trailing_space_on_double_click`](rune::El::trailing_space_on_double_click)).
+        /// Inherits the enclosing subtree's setting (or Windows' default `true`) when unset; pass
+        /// `false` for code fields.
+        pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
+            self.edits.visual(move |e| e.trailing_space_on_double_click(on));
+            self
+        }
         /// Virtual keyboard layout and input mode hint ([`El::input_mode`](rune::El::input_mode)).
         pub fn input_mode(mut self, mode: rune::InputMode) -> Self {
             self.edits.visual(move |e| e.input_mode(mode));
