@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use rune::{Cursor, Cx, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, Runtime, WheelEvent, el};
+use rune::{Cursor, Cx, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, Runtime, ScrollSpec, TouchPhase, WheelEvent, col, el};
 use rune_kit::{ImageZoom, Kit, Preview, Stage, StageZoom, image_zoom};
 
 struct App { zoom: ImageZoom, open: bool, hooked: bool, stepped: u32 }
@@ -461,4 +461,89 @@ fn preview_and_stage_accept_phased_pinch_magnify_on_every_platform() {
     assert!(rt.state.zoom.zoomed(), "Stage must zoom on phased MagnifyEvent");
     let zoomed = rect_of(&rt, "stage-picture");
     assert!(approx4(zoomed, [-136.0, -102.0, 672.0, 504.0]), "2x pinched stage rect: {zoomed:?}");
+}
+
+#[test]
+fn stage_touch_pan_survives_zero_delta_began_while_unzoomed_and_mouse_wheel_scrolls_outer() {
+    // 1. Unzoomed Stage: zero-delta touch Began keeps ownership so a pinch + pan moves the image.
+    let mut rt = stage_rt([400.0, 300.0]);
+    assert!(!rt.state.zoom.zoomed());
+    let builds = rt.state.builds.get();
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Began).precise(true).touch(true));
+    rt.frame(0.05);
+    assert!(!rt.state.zoom.zoomed(), "zero-delta touch Began must keep Stage unzoomed");
+    assert_eq!(rt.state.builds.get(), builds, "zero-delta touch Began must not rebuild the view");
+
+    rt.magnify_event(MagnifyEvent::new(0.0).at(200.0, 150.0).phase(GesturePhase::Began));
+    rt.magnify_event(MagnifyEvent::new(1.0).at(200.0, 150.0).phase(GesturePhase::Moved));
+    rt.wheel_event(WheelEvent::new(40.0, -25.0).at(200.0, 150.0).phase(GesturePhase::Moved).precise(true).touch(true));
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Ended).precise(true).touch(true));
+    rt.magnify_event(MagnifyEvent::new(0.0).at(200.0, 150.0).phase(GesturePhase::Ended));
+    rt.frame(0.1);
+    assert!(rt.state.zoom.zoomed(), "Stage must zoom on pinch");
+    let now = rect_of(&rt, "stage-picture");
+    // At 2x zoom in 400x300, pan-zero rect is [-136, -102, 672, 504]; pan (+40, -25) -> [-96, -127, 672, 504].
+    assert!(
+        approx4(now, [-96.0, -127.0, 672.0, 504.0]),
+        "Stage must pan after zero-delta touch Began while unzoomed: {now:?}",
+    );
+
+    // 2. End-to-end two-finger touch pinch then drift pans an initially unzoomed Stage.
+    let mut rt = stage_rt([400.0, 300.0]);
+    rt.touch(1, TouchPhase::Started, 150.0, 150.0, 0.0);
+    rt.touch(2, TouchPhase::Started, 250.0, 150.0, 0.01);
+    rt.touch(1, TouchPhase::Moved, 110.0, 150.0, 0.02);
+    rt.touch(2, TouchPhase::Moved, 290.0, 150.0, 0.03);
+    rt.frame(0.04);
+    let after_pinch = rect_of(&rt, "stage-picture");
+    assert!(rt.state.zoom.zoomed(), "two-finger pinch must zoom Stage");
+    // Drift both fingers together in small steps by (+30, -20) total.
+    for step in 1..=5 {
+        let dx = 6.0 * step as f32;
+        let dy = -4.0 * step as f32;
+        let t = 0.04 + 0.01 * step as f64;
+        rt.touch(1, TouchPhase::Moved, 110.0 + dx, 150.0 + dy, t);
+        rt.touch(2, TouchPhase::Moved, 290.0 + dx, 150.0 + dy, t + 0.005);
+    }
+    rt.touch(2, TouchPhase::Ended, 320.0, 130.0, 0.11);
+    rt.touch(1, TouchPhase::Ended, 140.0, 130.0, 0.12);
+    rt.frame(0.15);
+    let after_drift = rect_of(&rt, "stage-picture");
+    assert!(
+        (after_drift[0] - (after_pinch[0] + 30.0)).abs() < 2.0
+            && (after_drift[1] - (after_pinch[1] - 20.0)).abs() < 2.0,
+        "two-finger drift must pan Stage: before={after_pinch:?} after={after_drift:?}",
+    );
+
+    // 3. Mouse wheel on an unzoomed Stage still returns false so an outer scroll view scrolls.
+    struct ScrolledStage {
+        zoom: StageZoom,
+    }
+    fn scrolled_stage_view(s: &ScrolledStage, _: &mut Cx<ScrolledStage>) -> El {
+        let stage = Stage::new(
+            |s: &mut ScrolledStage| &mut s.zoom,
+            [1600.0, 1200.0],
+            el().key("stage-picture").fill(rune::Color::WHITE),
+        )
+        .build(&s.zoom, &Kit::neutral(true), [400.0, 300.0]);
+        col()
+            .key("outer-scroll")
+            .size(400.0, 300.0)
+            .scroll(ScrollSpec::default())
+            .child(col().size(400.0, 300.0).child(stage))
+            .child(el().key("below").size(400.0, 600.0))
+    }
+    let mut rt = Runtime::new(
+        ScrolledStage { zoom: StageZoom::default() },
+        scrolled_stage_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let before_scroll = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("below")).unwrap().scrolled[1];
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(200.0, 150.0));
+    rt.frame(0.1);
+    let after_scroll = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("below")).unwrap().scrolled[1];
+    assert!(!rt.state.zoom.zoomed(), "mouse wheel must leave unzoomed Stage unzoomed");
+    assert!(after_scroll > before_scroll, "mouse wheel on unzoomed Stage must scroll outer view: {before_scroll} -> {after_scroll}");
 }
