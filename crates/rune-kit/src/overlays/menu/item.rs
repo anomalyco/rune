@@ -230,6 +230,14 @@ impl MenuItem {
         self
     }
 
+    pub(super) fn is_enabled(&self) -> bool {
+        self.state != State::Disabled
+    }
+
+    pub(super) fn resolved_key(&self, menu_key: &str, index: usize) -> String {
+        self.key.clone().unwrap_or_else(|| format!("{menu_key}-item{index}"))
+    }
+
     /// Number of 16 pt trailing accessory columns this item occupies (check indicator and/or
     /// submenu chevron).
     pub(super) fn trailing_slots(&self) -> u8 {
