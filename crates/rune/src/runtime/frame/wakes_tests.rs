@@ -1,8 +1,22 @@
-//! A requested deadline no clock can reach: it never arms a wake and never panics.
+//! Timer wake scheduling, keyed wake replacement/cancellation, and zero-drift no-op re-requests.
 
-use crate::{Cx, El, Env, Runtime};
+use std::time::Duration;
+
+use crate::{Cx, El, Env, ManualClock, Runtime, Tx, WakeKey};
 
 fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
+
+fn view_state<S>(_: &S, _: &mut Cx<S>) -> El { crate::el() }
+
+fn install_manual_clock<S>(rt: &mut Runtime<S>) {
+    rt.wall_start = Some(crate::time::now());
+    rt.frame.set_test_clock(ManualClock::new(60.0));
+}
+
+fn advance_manual_clock<S>(rt: &mut Runtime<S>, secs: f64) {
+    let clock = rt.frame.test_clock_mut().expect("test clock installed");
+    clock.seek(clock.now() + secs);
+}
 
 #[test]
 fn an_unreachable_deadline_never_arms_a_wake() {
@@ -13,4 +27,444 @@ fn an_unreachable_deadline_never_arms_a_wake() {
     assert_eq!(rt.wake_deadline(), Some(31_536_000.0), "a deadline past Duration's range waits a year");
     rt.core_mut().wake_at(1.5);
     assert_eq!(rt.wake_deadline(), Some(1.5), "reachable deadlines still arm");
+}
+
+#[test]
+fn wake_at_key_then_cancel_disarms_and_skips_timer_poll() {
+    const K: WakeKey = WakeKey::new(1);
+
+    let mut rt = Runtime::new(Vec::<f64>::new(), view_state, (100.0, 100.0), Env::default());
+    rt.poll = Some(|seen, clock, _tx| {
+        seen.push(clock);
+        false
+    });
+    rt.frame(0.0);
+    rt.state.clear();
+
+    // Arm at 5.0, then cancel before it fires and flush pending wakes.
+    rt.update(|_, tx| tx.wake_at_key(K, 5.0));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(5.0));
+
+    rt.update(|_, tx| tx.cancel_wake(K));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), None, "cancelled wake clears deadline");
+    assert!(!rt.core().has_pending_wakes());
+
+    // A coarse step past 5.0 runs no intermediate timer poll at 5.0 (only the explicit frame at 6.0).
+    rt.frame(6.0);
+    assert_eq!(rt.state, [6.0], "cancelled wake must not fire at 5.0");
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Cancelling via `update` immediately before a coarse `frame` (without `schedule_pending_wakes`)
+    // also skips the superseded 11.0 timer sub-step.
+    rt.state.clear();
+    rt.update(|_, tx| tx.wake_at_key(K, 11.0));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(11.0));
+    rt.update(|_, tx| tx.cancel_wake(K));
+    rt.frame(6.0);
+    assert_eq!(rt.state, [12.0], "pending cancel suppresses stale timer sub-step");
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn cancelling_one_of_two_keyed_wakes_preserves_the_other() {
+    const EARLY: WakeKey = WakeKey::new(1);
+    const LATE: WakeKey = WakeKey::new(2);
+
+    // Cancel the later wake: the earlier still fires.
+    let mut rt = Runtime::new(Vec::<f64>::new(), view_state, (100.0, 100.0), Env::default());
+    rt.poll = Some(|seen, clock, _tx| {
+        seen.push(clock);
+        false
+    });
+    rt.frame(0.0);
+    rt.state.clear();
+
+    rt.update(|_, tx| {
+        tx.wake_at_key(EARLY, 3.0);
+        tx.wake_at_key(LATE, 7.0);
+    });
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(3.0));
+
+    rt.update(|_, tx| tx.cancel_wake(LATE));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(3.0));
+    rt.frame(8.0);
+    assert_eq!(rt.state, [3.0, 8.0], "earlier wake fires at 3.0; cancelled 7.0 wake does not");
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Cancel the earlier wake: deadline moves forward to the later one.
+    rt.state.clear();
+    rt.update(|_, tx| {
+        tx.wake_at_key(EARLY, 10.0);
+        tx.wake_at_key(LATE, 14.0);
+    });
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(10.0));
+    rt.update(|_, tx| tx.cancel_wake(EARLY));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(14.0));
+    rt.frame(8.0);
+    assert_eq!(rt.state, [14.0, 16.0], "later wake still fires at 14.0");
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn cancelling_shared_deadline_preserves_other_keys_and_unkeyed_wakes() {
+    const K1: WakeKey = WakeKey::new(10);
+    const K2: WakeKey = WakeKey::new(20);
+
+    let mut rt = Runtime::new((), view, (100.0, 100.0), Env::default());
+    rt.frame(0.0);
+
+    // Two keys sharing 5.0 plus an unkeyed wake at 5.0.
+    rt.update(|_, tx| {
+        tx.wake_at(5.0);
+        tx.wake_at_key(K1, 5.0);
+        tx.wake_at_key(K2, 5.0);
+    });
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(5.0));
+
+    rt.update(|_, tx| tx.cancel_wake(K1));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(5.0));
+    assert_eq!(rt.core().frame.keyed_wakes().len(), 1);
+    assert_eq!(rt.core().frame.keyed_wakes()[0].key, K2);
+
+    rt.update(|_, tx| tx.cancel_wake(K2));
+    rt.schedule_pending_wakes();
+    assert!(rt.core().frame.keyed_wakes().is_empty());
+    assert_eq!(rt.wake_deadline(), Some(5.0), "unkeyed wake at 5.0 remains armed");
+
+    // Advance past 5.0 to drain the unkeyed wake.
+    rt.frame(5.0);
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn cancelling_unknown_or_already_fired_key_is_a_noop() {
+    const K: WakeKey = WakeKey::new(99);
+
+    let mut rt = Runtime::new((), view, (100.0, 100.0), Env::default());
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.cancel_wake(K));
+    assert!(!rt.core().has_pending_wakes(), "pending cancel alone does not claim an active wake");
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(rt.core().frame.keyed_wake_mutations(), 0);
+
+    // Arm, let it fire, then cancel the spent key.
+    rt.update(|_, tx| tx.wake_at_key(K, 2.0));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(2.0));
+    rt.frame(3.0);
+    assert_eq!(rt.wake_deadline(), None);
+
+    let mutations_after_fire = rt.core().frame.keyed_wake_mutations();
+    rt.update(|_, tx| tx.cancel_wake(K));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(rt.core().frame.keyed_wake_mutations(), mutations_after_fire);
+}
+
+#[test]
+fn wake_at_key_replaces_deadline_without_accumulating_or_reallocating() {
+    const A: WakeKey = WakeKey::new(1);
+    const B: WakeKey = WakeKey::new(2);
+    const C: WakeKey = WakeKey::new(3);
+
+    let mut rt = Runtime::new(Vec::<f64>::new(), view_state, (100.0, 100.0), Env::default());
+    rt.poll = Some(|seen, clock, _tx| {
+        seen.push(clock);
+        false
+    });
+    rt.frame(0.0);
+    rt.state.clear();
+
+    // Move a single key later (5.0 -> 9.0) and verify coarse frame(6.0) skips stale 5.0.
+    rt.update(|_, tx| tx.wake_at_key(A, 5.0));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(5.0));
+
+    rt.update(|_, tx| tx.wake_at_key(A, 9.0));
+    rt.frame(6.0);
+    assert_eq!(rt.state, [6.0], "replaced 5.0 deadline must not fire");
+    assert_eq!(rt.wake_deadline(), Some(9.0));
+    assert_eq!(rt.core().frame.keyed_wakes().len(), 1);
+
+    // Add two more keys and verify in-place and reordering updates keep capacity constant.
+    rt.update(|_, tx| {
+        tx.wake_at_key(B, 12.0);
+        tx.wake_at_key(C, 15.0);
+    });
+    rt.schedule_pending_wakes();
+    let cap = rt.core().frame.keyed_wakes_capacity();
+    assert_eq!(rt.core().frame.keyed_wakes().len(), 3);
+
+    // Move middle within neighbors (12.0 -> 13.0), then to front (13.0 -> 7.0), then to back (7.0 -> 20.0).
+    for (due, expected) in [
+        (13.0, [(A, 9.0), (B, 13.0), (C, 15.0)]),
+        (7.0, [(B, 7.0), (A, 9.0), (C, 15.0)]),
+        (20.0, [(A, 9.0), (C, 15.0), (B, 20.0)]),
+    ] {
+        rt.update(|_, tx| tx.wake_at_key(B, due));
+        rt.schedule_pending_wakes();
+        let got: Vec<_> = rt.core().frame.keyed_wakes().iter().map(|e| (e.key, e.deadline)).collect();
+        assert_eq!(got, expected);
+        assert_eq!(rt.core().frame.keyed_wakes_capacity(), cap, "updating existing key must not reallocate");
+    }
+    assert_eq!(rt.wake_deadline(), Some(9.0));
+}
+
+#[test]
+fn rerequesting_same_key_and_instant_across_frames_is_a_noop() {
+    const RELATIVE_TIME: WakeKey = WakeKey::new(7);
+    const TARGET: f64 = 5.0;
+
+    let mut rt = Runtime::new(0u32, view_state, (100.0, 100.0), Env::default());
+    rt.poll = Some(|polls, _clock, tx| {
+        *polls += 1;
+        tx.wake_at_key(RELATIVE_TIME, TARGET);
+        false
+    });
+    install_manual_clock(&mut rt);
+
+    // First frame arms the key at TARGET.
+    rt.frame(0.0);
+    assert_eq!(rt.wake_deadline().map(f64::to_bits), Some(TARGET.to_bits()));
+    let initial_host_wake = crate::window::wall_wake_deadline(&rt).expect("host wake armed");
+    let mutations_after_arm = rt.core().frame.keyed_wake_mutations();
+    let cap_after_arm = rt.core().frame.keyed_wakes_capacity();
+    assert_eq!(mutations_after_arm, 1);
+
+    // Simulate 120 animated frames advancing by 1/60s (non-dyadic f64 increments where relative
+    // `(due - clock) + now` round-tripping would drift). Each poll asks for the same `(key, due)`.
+    for frame in 0..120 {
+        advance_manual_clock(&mut rt, 1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.wake_deadline().map(f64::to_bits),
+            Some(TARGET.to_bits()),
+            "frame {frame}: logical deadline must stay bit-identical without float drift",
+        );
+        assert_eq!(
+            crate::window::wall_wake_deadline(&rt),
+            Some(initial_host_wake),
+            "frame {frame}: host wake deadline must not change",
+        );
+        assert_eq!(
+            rt.core().frame.keyed_wake_mutations(),
+            mutations_after_arm,
+            "frame {frame}: identical (key, due) must be a no-op with no re-sort or mutation",
+        );
+        assert_eq!(rt.core().frame.keyed_wakes().len(), 1);
+        assert_eq!(rt.core().frame.keyed_wakes_capacity(), cap_after_arm);
+    }
+    assert_eq!(rt.state, 121);
+}
+
+#[test]
+fn wake_after_key_debounces_without_accumulating_stale_deadlines() {
+    const DEBOUNCE: WakeKey = WakeKey::new(3);
+
+    struct State {
+        keep_arming: bool,
+        polls: Vec<f64>,
+    }
+
+    let mut rt = Runtime::new(
+        State { keep_arming: true, polls: Vec::new() },
+        view_state,
+        (100.0, 100.0),
+        Env::default(),
+    );
+    rt.poll = Some(|s, clock, tx| {
+        s.polls.push(clock);
+        if s.keep_arming {
+            tx.wake_after_key(DEBOUNCE, Duration::from_secs(1));
+        }
+        false
+    });
+
+    rt.frame(0.0);
+    let cap = rt.core().frame.keyed_wakes_capacity();
+    for _ in 0..20 {
+        rt.frame(0.1);
+        assert_eq!(rt.core().frame.keyed_wakes().len(), 1, "debounce must not accumulate stale deadlines");
+        assert_eq!(rt.core().frame.keyed_wakes_capacity(), cap);
+        let due = rt.wake_deadline().expect("armed");
+        assert!((due - (rt.clock + 1.0)).abs() < 1e-12);
+    }
+
+    // Stop re-arming: the single remaining deadline fires once and clears.
+    let expected_due = rt.wake_deadline().expect("armed");
+    rt.state.keep_arming = false;
+    rt.state.polls.clear();
+    rt.frame(2.0);
+    assert_eq!(rt.state.polls.len(), 2, "fires once at debounced deadline plus final frame");
+    assert!((rt.state.polls[0] - expected_due).abs() < 1e-12);
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn non_finite_wake_at_key_cancels_existing_and_extremes_normalize() {
+    const K: WakeKey = WakeKey::new(5);
+
+    let mut rt = Runtime::new((), view, (100.0, 100.0), Env::default());
+    rt.frame(0.0);
+
+    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        rt.update(|_, tx| tx.wake_at_key(K, 5.0));
+        rt.schedule_pending_wakes();
+        assert_eq!(rt.wake_deadline(), Some(5.0));
+
+        rt.update(|_, tx| tx.wake_at_key(K, bad));
+        rt.schedule_pending_wakes();
+        assert_eq!(rt.wake_deadline(), None, "non-finite {bad:?} cancels armed key");
+        assert!(rt.core().frame.keyed_wakes().is_empty());
+    }
+
+    // Finite past Duration's range clamps to clock + 1 year.
+    rt.update(|_, tx| tx.wake_at_key(K, f64::MAX));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(31_536_000.0));
+
+    // Duration::MAX via wake_after_key also clamps safely without panicking.
+    rt.update(|_, tx| tx.wake_after_key(K, Duration::MAX));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(31_536_000.0));
+
+    // Negative and -0.0 normalize to +0.0, and repeating with +0.0 is a zero-mutation no-op.
+    rt.update(|_, tx| tx.wake_at_key(K, -0.0));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline().map(f64::to_bits), Some(0.0_f64.to_bits()));
+    let mutations = rt.core().frame.keyed_wake_mutations();
+    rt.update(|_, tx| tx.wake_at_key(K, 0.0));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.core().frame.keyed_wake_mutations(), mutations);
+}
+
+#[test]
+fn same_turn_and_merged_update_ordering_is_last_call_wins() {
+    const K: WakeKey = WakeKey::new(11);
+
+    let mut rt = Runtime::new((), view, (100.0, 100.0), Env::default());
+    rt.frame(0.0);
+
+    // Pre-arm at 3.0.
+    rt.update(|_, tx| tx.wake_at_key(K, 3.0));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(3.0));
+
+    // Same Tx: wake_at_key then cancel_wake disarms.
+    rt.update(|_, tx| {
+        tx.wake_at_key(K, 5.0);
+        tx.cancel_wake(K);
+    });
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Same Tx: cancel_wake then wake_at_key arms the new deadline.
+    rt.update(|_, tx| {
+        tx.cancel_wake(K);
+        tx.wake_at_key(K, 9.0);
+    });
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(9.0));
+
+    // Separate merged updates before scheduling: last update wins in both orders.
+    rt.update(|_, tx| tx.wake_at_key(K, 4.0));
+    rt.update(|_, tx| tx.cancel_wake(K));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), None);
+
+    rt.update(|_, tx| tx.cancel_wake(K));
+    rt.update(|_, tx| tx.wake_at_key(K, 8.0));
+    rt.schedule_pending_wakes();
+    assert_eq!(rt.wake_deadline(), Some(8.0));
+}
+
+#[test]
+fn resting_wake_and_hidden_poll_handle_keyed_wakes_and_cancellations() {
+    const K1: WakeKey = WakeKey::new(1);
+    const K2: WakeKey = WakeKey::new(2);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        StepKeyed,
+        StepThenCancel,
+        CancelK2,
+        Idle,
+    }
+
+    let mut rt = Runtime::new(Mode::Idle, view_state, (100.0, 100.0), Env::default());
+    rt.poll = Some(|mode, _clock, tx| {
+        match *mode {
+            Mode::StepKeyed => tx.wake_after_key(K1, Duration::ZERO),
+            Mode::StepThenCancel => {
+                tx.wake_after_key(K1, Duration::ZERO);
+                tx.cancel_wake(K1);
+            }
+            Mode::CancelK2 => tx.cancel_wake(K2),
+            Mode::Idle => {}
+        }
+        false
+    });
+    install_manual_clock(&mut rt);
+    rt.frame(0.0);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert!(!rt.animating);
+
+    // Arm K1 at 2.0 and K2 at 10.0; resting wake at 2.0 cancels K2 without asking for a frame.
+    rt.update(|_, tx| {
+        tx.wake_at_key(K1, 2.0);
+        tx.wake_at_key(K2, 10.0);
+    });
+    rt.schedule_pending_wakes();
+    rt.state = Mode::CancelK2;
+    advance_manual_clock(&mut rt, 2.1);
+    assert_eq!(rt.resting_wake(), Some(false), "cancelling K2 needs no redraw");
+    rt.resting_wake_frame(false);
+    assert_eq!(rt.wake_deadline(), None, "K1 spent and K2 cancelled");
+
+    // StepThenCancel in resting_wake must not claim a frame is needed.
+    rt.update(|_, tx| tx.wake_at_key(K1, 4.0));
+    rt.schedule_pending_wakes();
+    rt.state = Mode::StepThenCancel;
+    advance_manual_clock(&mut rt, 2.0);
+    assert_eq!(rt.resting_wake(), Some(false));
+    rt.resting_wake_frame(false);
+    assert_eq!(rt.wake_deadline(), None);
+
+    // StepKeyed (`wake_after_key(K1, ZERO)`) asks for a frame just like `wake_after(ZERO)`.
+    rt.update(|_, tx| tx.wake_at_key(K1, 6.0));
+    rt.schedule_pending_wakes();
+    rt.state = Mode::StepKeyed;
+    advance_manual_clock(&mut rt, 2.0);
+    assert_eq!(rt.resting_wake(), Some(true));
+    rt.resting_wake_frame(false);
+    assert!(rt.wake_deadline().is_some_and(|d| d <= rt.clock));
+
+    // Hidden poll drains the due keyed wake when poll turns idle.
+    rt.state = Mode::Idle;
+    assert!(!rt.poll_hidden());
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn unkeyed_wake_methods_still_return_unit_and_sizes_stay_within_budget() {
+    let _: fn(&mut Tx, f64) = Tx::wake_at;
+    let _: fn(&mut Tx, Duration) = Tx::wake_after;
+    let _: fn(&mut Tx, WakeKey, f64) = Tx::wake_at_key;
+    let _: fn(&mut Tx, WakeKey, Duration) = Tx::wake_after_key;
+    let _: fn(&mut Tx, WakeKey) = Tx::cancel_wake;
+
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<Tx>() <= 400);
+    assert_eq!(std::mem::size_of::<WakeKey>(), 8);
 }

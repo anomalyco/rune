@@ -191,7 +191,7 @@ impl RuntimeCore {
     /// sooner than a frame interval after the last poll. None when the step's own poll at
     /// `target` takes everything due.
     pub(super) fn timer_step(&self, target: f64) -> Option<f64> {
-        let deadline = self.logical_wake_deadline()?;
+        let deadline = self.timer_step_wake_deadline()?;
         let at = deadline.max(self.clock + crate::window::TIMER_FRAME.as_secs_f64());
         (at < target).then_some(at)
     }
@@ -271,7 +271,7 @@ impl RuntimeCore {
         let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock);
         let due_help = self.pointer.help_wait_due(self.clock);
         let due_repeat = self.pointer.press_repeat_due(self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due > 0 || due_touch || due_help || due_repeat, live_woke);
+        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
@@ -414,7 +414,7 @@ impl RuntimeCore {
             self.latch_requests(app, &mut tx);
         }
         self.release_files();
-        self.schedule_wakes(tx.wakes.drain(..));
+        self.schedule_tx_wakes(&mut tx);
         if self.edit.caret_watch && self.caret_moved(None) { self.commit.dirty = true; }
         if self.app_drag_view_dirty() { self.commit.dirty = true; }
         let read_moved = self.layout_reads_moved();

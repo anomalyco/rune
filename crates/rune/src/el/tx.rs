@@ -24,6 +24,7 @@ mod pick;
 mod press;
 mod rects;
 mod scroll;
+mod wake;
 mod window;
 
 pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
@@ -33,6 +34,8 @@ pub(crate) use focus::{FocusAsk, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
+pub use wake::WakeKey;
+pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
 pub use window::Shell;
 

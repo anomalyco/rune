@@ -614,7 +614,7 @@ impl RuntimeCore {
             if std::mem::take(&mut one.request_poll) {
                 one.wakes.push(std::time::Duration::ZERO);
             }
-            self.schedule_wakes(one.wakes.drain(..));
+            self.schedule_tx_wakes(&mut one);
             merge(&mut self.frame.pending, one);
         }
         if ran_shared {

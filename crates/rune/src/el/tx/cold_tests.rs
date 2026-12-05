@@ -97,7 +97,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 13] = [
+    let others: [(&str, Ask); 16] = [
         ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
         ("drag_repeat_next_frame", |tx| tx.drag_repeat_next_frame()),
         ("recheck_held_drag", |tx| tx.recheck_held_drag("track")),
@@ -111,6 +111,9 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("set_trackpad_momentum", |tx| tx.set_trackpad_momentum(false)),
         ("set_drop_operation", |tx| tx.set_drop_operation(None)),
         ("set_drop_description", |tx| tx.set_drop_description(None)),
+        ("wake_at_key", |tx| tx.wake_at_key(WakeKey::new(1), 5.0)),
+        ("wake_after_key", |tx| tx.wake_after_key(WakeKey::new(1), std::time::Duration::from_secs(1))),
+        ("cancel_wake", |tx| tx.cancel_wake(WakeKey::new(1))),
     ];
     for (name, ask) in others {
         let mut tx = Tx::default();
