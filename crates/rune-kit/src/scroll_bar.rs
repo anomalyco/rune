@@ -237,12 +237,38 @@ fn show_overlay(mode: ShowMode) -> bool {
     }
 }
 
-fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, target: String, jumps: bool) -> El {
+fn attach_overlay_hit(
+    host: El,
+    bar: &Rc<Bar>,
+    place: impl Fn(El) -> El,
+    delay: f32,
+    on_drag: Rc<dyn Fn(&mut rune::Drag, &mut rune::Tx)>,
+) -> El {
+    let d_main = on_drag.clone();
+    let main = place(el().key("press-strip").absolute(0.0, 0.0))
+        .live_opacity(bar.hit.smooth_with(rune::Anim::INSTANT).rest_with(rune::Anim::INSTANT))
+        .on_drag_any(move |d, tx| d_main(d, tx));
+    let host = host.child(main);
+    if delay > 0.0 {
+        let hover = place(el().key("press-hover").absolute(0.0, 0.0))
+            .live_opacity(
+                bar.hover_hit
+                    .smooth_with(rune::Anim { delay, ..rune::Anim::INSTANT })
+                    .rest_with(rune::Anim::INSTANT),
+            )
+            .on_drag_any(move |d, tx| on_drag(d, tx));
+        host.child(hover)
+    } else {
+        host
+    }
+}
+
+fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, overlay: bool, track_key: &'static str, target: String, jumps: bool) -> El {
     let (drag, follows) = (bar.clone(), target.clone());
-    let on_drag = move |d: &mut rune::Drag, tx: &mut rune::Tx| {
+    let on_drag: Rc<dyn Fn(&mut rune::Drag, &mut rune::Tx)> = Rc::new(move |d: &mut rune::Drag, tx: &mut rune::Tx| {
         drag.note_now(tx.clock());
         drag.drag(&target, jumps, d, tx);
-    };
+    });
     let slot = el().key("thumb-slot").absolute(0.0, 0.0).live_rect(bar.slot.smooth(style.track.tint)).child(
         el().key("thumb").absolute(0.0, 0.0).live_rect(bar.thumb.smooth(style.track.tint))
             .radius(style.thumb_radius()).live_fill(bar.fill.smooth(style.track.tint)),
@@ -280,9 +306,22 @@ fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, ta
         }
         track = track.child(start).child(end);
     }
-    // The transparent area beyond a ScrollView/MenuScroll thumb belongs to the viewport. A
-    // press there must not capture a drag, swallow a row's click, page or start a repeat timer.
-    if style.track.thumb_only { track.child(slot.on_drag_any(on_drag)) } else { track.on_drag_any(on_drag).child(slot) }
+    // The transparent area beyond a thumb-only thumb belongs to the viewport, and an overlay bar
+    // that is faded out, fading past its hold, or still settling its edge-hover reveal passes
+    // presses through to underlying controls rather than capturing drags on an invisible strip.
+    let gated_overlay = overlay && !style.track.gutter;
+    if style.track.thumb_only {
+        let slot = if gated_overlay {
+            attach_overlay_hit(slot, bar, |e| e.live_rect(bar.slot_hit.smooth(style.track.tint)), style.reveal_hit_delay(), on_drag)
+        } else {
+            slot.on_drag_any(move |d, tx| on_drag(d, tx))
+        };
+        track.child(slot)
+    } else if gated_overlay {
+        attach_overlay_hit(track, bar, |e| e.live_rect(&bar.hit_rect), style.reveal_hit_delay(), on_drag).child(slot)
+    } else {
+        track.on_drag_any(move |d, tx| on_drag(d, tx)).child(slot)
+    }
 }
 
 fn attach(style: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {
@@ -299,7 +338,7 @@ fn attach(style: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {
             let bar = kept(area_path);
             bar.restyle_with_corner(style, 0.0);
             let target = rune::child_path(area_path, &key);
-            let track = build_track(&bar, style, "scroll-bar", target, jumps);
+            let track = build_track(&bar, style, overlay, "scroll-bar", target, jumps);
             let (moved, left) = (bar.clone(), bar);
             patch
                 .on_pointer_move_any(move |p, tx| {
@@ -342,8 +381,8 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
             v_bar.restyle_with_corner(vertical, cv);
             h_bar.restyle_with_corner(horizontal, ch);
             let target = rune::child_path(area_path, &key);
-            let v_track = build_track(&v_bar, vertical, "scroll-bar", target.clone(), jumps);
-            let h_track = build_track(&h_bar, horizontal, "scroll-bar-x", target, jumps);
+            let v_track = build_track(&v_bar, vertical, v_overlay, "scroll-bar", target.clone(), jumps);
+            let h_track = build_track(&h_bar, horizontal, h_overlay, "scroll-bar-x", target, jumps);
             let (v_moved, h_moved) = (v_bar.clone(), h_bar.clone());
             patch
                 .on_pointer_move_any(move |p, tx| {
@@ -370,6 +409,8 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod hit_tests;
 #[cfg(test)]
 mod motion_tests;
 #[cfg(test)]
