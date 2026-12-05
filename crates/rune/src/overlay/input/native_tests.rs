@@ -5,7 +5,7 @@ use crate::overlay::{Overlay, OverlayOptions, OverlaySpec, Presence};
 use crate::tooling::AppSpec;
 use crate::{Cx, El, OverlayInput};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ZoomState {
     zoom: f32,
     show_hits: bool,
@@ -33,7 +33,7 @@ fn bar_view(s: &ZoomState, cx: &mut Cx<ZoomState>) -> El {
 
 fn make_overlay(zoom: f32, show_hits: bool, window_scale: f32) -> Overlay<ZoomState> {
     let initial = ZoomState { zoom, show_hits, chevron_clicks: 0 };
-    let app = AppSpec::new("zoom-regions", (400.0, 200.0), move || initial, bar_view);
+    let app = AppSpec::new("zoom-regions", (400.0, 200.0), ZoomState::default, bar_view);
     let spec = OverlaySpec::new("zoom-regions", app.size, bar_view)
         .options(OverlayOptions { input: OverlayInput::Regions, ..Default::default() });
     let (mut overlay, _) = Overlay::new(spec, initial, &app);
