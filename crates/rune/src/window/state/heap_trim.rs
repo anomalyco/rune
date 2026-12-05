@@ -44,6 +44,11 @@ pub(crate) const TRIM_MIN_GAP: Duration = Duration::from_secs(30);
 /// `uordblks + hblkhd`.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 pub(super) const PROBE_SIZE: usize = 32 * 1024;
+/// Fallback probe size (4 MiB) used only when concurrent multithreaded heap traffic masks all
+/// `PROBE_SIZE` attempts: large enough to stand out cleanly in glibc's `hblkhd` while remaining
+/// invisible to foreign allocators (mimalloc, jemalloc).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const PROBE_FALLBACK_SIZE: usize = 4 * 1024 * 1024;
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 const PROBE_MAX_DELTA: usize = 1 << 30;
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
@@ -182,19 +187,34 @@ pub(super) fn probe_glibc_used(
     alloc: impl Fn(Layout) -> *mut u8,
     dealloc: impl Fn(*mut u8, Layout),
 ) -> bool {
-    let Ok(layout) = Layout::from_size_align(PROBE_SIZE, 8) else {
+    probe_glibc_used_size(PROBE_SIZE, mask, &sample_used, &alloc, &dealloc)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[allow(unsafe_code)]
+fn probe_glibc_used_size(
+    size: usize,
+    mask: usize,
+    sample_used: &impl Fn() -> usize,
+    alloc: &impl Fn(Layout) -> *mut u8,
+    dealloc: &impl Fn(*mut u8, Layout),
+) -> bool {
+    let Ok(layout) = Layout::from_size_align(size, 8) else {
         return false;
     };
-    for _ in 0..PROBE_ATTEMPTS {
+    for attempt in 0..PROBE_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::yield_now();
+        }
         let before = sample_used();
         let ptr = alloc(layout);
         if ptr.is_null() {
             continue;
         }
-        // SAFETY: `ptr` is a non-null `PROBE_SIZE`-byte allocation from `alloc(layout)`.
+        // SAFETY: `ptr` is a non-null `size`-byte allocation from `alloc(layout)`.
         unsafe {
             std::ptr::write_volatile(ptr, 0xA5);
-            std::ptr::write_volatile(ptr.add(PROBE_SIZE - 1), 0x5A);
+            std::ptr::write_volatile(ptr.add(size - 1), 0x5A);
         }
         std::hint::black_box(ptr);
         let during = sample_used();
@@ -202,8 +222,8 @@ pub(super) fn probe_glibc_used(
         let after = sample_used();
         let grew = during.wrapping_sub(before) & mask;
         let shrank = during.wrapping_sub(after) & mask;
-        if (PROBE_SIZE..PROBE_MAX_DELTA).contains(&grew)
-            && (PROBE_SIZE..PROBE_MAX_DELTA).contains(&shrank)
+        if (size..PROBE_MAX_DELTA).contains(&grew)
+            && (size..PROBE_MAX_DELTA).contains(&shrank)
         {
             return true;
         }
@@ -214,7 +234,10 @@ pub(super) fn probe_glibc_used(
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
 mod glibc {
-    use super::{TrimEffect, TrimEvent, TrimState, probe_glibc_used, step, trim_c_heap_enabled, trim_enabled};
+    use super::{
+        PROBE_FALLBACK_SIZE, PROBE_SIZE, TrimEffect, TrimEvent, TrimState, probe_glibc_used_size,
+        step, trim_c_heap_enabled, trim_enabled,
+    };
     use std::ffi::{CStr, c_int};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -291,43 +314,33 @@ mod glibc {
         let trim_fn: MallocTrimFn = unsafe { dlsym_default(c"malloc_trim")? };
         // SAFETY: `mallinfo2` matches glibc `<malloc.h>` ABI.
         let info2 = unsafe { dlsym_default::<Mallinfo2Fn>(c"mallinfo2") };
+        let alloc_fn = |layout| {
+            // SAFETY: `layout` has non-zero size (`PROBE_SIZE` or `PROBE_FALLBACK_SIZE`) and alignment 8.
+            unsafe { std::alloc::alloc(layout) }
+        };
+        let dealloc_fn = |ptr, layout| {
+            // SAFETY: `ptr` was returned by `std::alloc::alloc(layout)`.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        };
         let probed = if let Some(info2) = info2 {
-            probe_glibc_used(
-                usize::MAX,
-                || {
-                    // SAFETY: `mallinfo2` takes no arguments and returns by value.
-                    let info = unsafe { info2() };
-                    info.uordblks.wrapping_add(info.hblkhd)
-                },
-                |layout| {
-                    // SAFETY: `layout` has non-zero size (32 KiB) and valid alignment (8).
-                    unsafe { std::alloc::alloc(layout) }
-                },
-                |ptr, layout| {
-                    // SAFETY: `ptr` was returned by `std::alloc::alloc(layout)`.
-                    unsafe { std::alloc::dealloc(ptr, layout) };
-                },
-            )
+            let sample = || {
+                // SAFETY: `mallinfo2` takes no arguments and returns by value.
+                let info = unsafe { info2() };
+                info.uordblks.wrapping_add(info.hblkhd)
+            };
+            probe_glibc_used_size(PROBE_SIZE, usize::MAX, &sample, &alloc_fn, &dealloc_fn)
+                || probe_glibc_used_size(PROBE_FALLBACK_SIZE, usize::MAX, &sample, &alloc_fn, &dealloc_fn)
         } else if let Some(info1) = {
             // SAFETY: `mallinfo` matches glibc `<malloc.h>` ABI.
             unsafe { dlsym_default::<MallinfoFn>(c"mallinfo") }
         } {
-            probe_glibc_used(
-                u32::MAX as usize,
-                || {
-                    // SAFETY: `mallinfo` takes no arguments and returns by value.
-                    let info = unsafe { info1() };
-                    (info.uordblks as u32).wrapping_add(info.hblkhd as u32) as usize
-                },
-                |layout| {
-                    // SAFETY: `layout` has non-zero size (32 KiB) and valid alignment (8).
-                    unsafe { std::alloc::alloc(layout) }
-                },
-                |ptr, layout| {
-                    // SAFETY: `ptr` was returned by `std::alloc::alloc(layout)`.
-                    unsafe { std::alloc::dealloc(ptr, layout) };
-                },
-            )
+            let sample = || {
+                // SAFETY: `mallinfo` takes no arguments and returns by value.
+                let info = unsafe { info1() };
+                (info.uordblks as u32).wrapping_add(info.hblkhd as u32) as usize
+            };
+            probe_glibc_used_size(PROBE_SIZE, u32::MAX as usize, &sample, &alloc_fn, &dealloc_fn)
+                || probe_glibc_used_size(PROBE_FALLBACK_SIZE, u32::MAX as usize, &sample, &alloc_fn, &dealloc_fn)
         } else {
             false
         };
