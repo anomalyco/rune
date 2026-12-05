@@ -288,3 +288,217 @@ fn narrow_clamped_menu_keeps_shortcuts_aligned_when_labels_truncate() {
         "truncated plain shortcut ({plain_right}) must align with checked shortcut ({checked_right})"
     );
 }
+
+#[test]
+fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use rune::{Key, KeyEvent, Mods};
+    use serde_json::Value;
+    use crate::Button;
+
+    fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+        if node.get("key").and_then(Value::as_str) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(Value::as_array)
+            .and_then(|kids| kids.iter().find_map(|k| find_a11y(k, key)))
+    }
+
+    fn a11y_list<'a>(node: &'a Value, field: &str) -> Vec<&'a str> {
+        node.get(field)
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    struct App {
+        open: bool,
+        sub_open: bool,
+        picked: Vec<String>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let builds = s.memo_builds.clone();
+        let open = s.open;
+        let kit_memo = k.clone();
+
+        let panel = rune::memo("menu-panel", open, move || {
+            builds.set(builds.get() + 1);
+            let btn = Button::new("Actions")
+                .on_press(|s: &mut App| s.open = !s.open)
+                .build(&kit_memo)
+                .key("actions-btn");
+            let trigger = Menu::new("actions").trigger(btn).open(open).build_trigger(&kit_memo);
+            col().key("clipped-menu-box").pt(12.0).pl(16.0).w(180.0).h(48.0).clip_soft(0.0).child(trigger)
+        });
+
+        let mut layer = Vec::new();
+        let sub = vec![MenuEntry::item(
+            MenuItem::new("Export PDF")
+                .key("export-pdf")
+                .on_select(|s: &mut App| {
+                    s.picked.push("pdf".into());
+                    s.open = false;
+                }),
+        )];
+        Menu::new("actions")
+            .label("Actions menu")
+            .open(s.open)
+            .on_close(|s: &mut App| s.open = false)
+            .item(MenuItem::new("Rename").key("rename").on_select(|s: &mut App| {
+                s.picked.push("rename".into());
+                s.open = false;
+            }))
+            .item(
+                MenuItem::new("Export")
+                    .key("export")
+                    .submenu(sub, s.sub_open)
+                    .on_submenu(|s: &mut App, o| s.sub_open = o),
+            )
+            .item(MenuItem::new("Delete").key("delete"))
+            .build_overlay(&k, &mut layer);
+
+        root(col().w_full().h_full().child(panel), layer)
+    }
+
+    let memo_builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        App { open: false, sub_open: false, picked: Vec::new(), memo_builds: memo_builds.clone() },
+        view,
+        (480.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(memo_builds.get(), 1);
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("actions-menu")));
+
+    let closed_a11y = rt.accessibility_json();
+    let btn_a11y = find_a11y(&closed_a11y, "actions-btn").expect("trigger button in a11y");
+    assert_eq!(btn_a11y["hasPopup"].as_str(), Some("menu"));
+    assert_eq!(a11y_list(btn_a11y, "controls"), ["actions-menu"]);
+    assert!(a11y_list(btn_a11y, "states").contains(&"collapsed"));
+
+    // Click memoized trigger to open root-mounted menu escaping the 48 pt clipped panel.
+    let btn_rect = find_key(&rt, "actions-btn").rect;
+    rt.pointer_down(btn_rect[0] + 10.0, btn_rect[1] + 10.0);
+    rt.pointer_up(btn_rect[0] + 10.0, btn_rect[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.open);
+    let open_builds = memo_builds.get();
+
+    let menu_el = find_key(&rt, "actions-menu");
+    assert!(menu_el.rect[1] >= btn_rect[1] + btn_rect[3] - 0.5, "menu sits below trigger");
+    assert!(menu_el.rect[1] + menu_el.rect[3] > 48.0, "menu extends past clipped panel");
+    assert!((menu_el.visible[3] - menu_el.rect[3]).abs() < 0.5, "root menu must not be clipped");
+    let open_a11y = rt.accessibility_json();
+    assert!(a11y_list(find_a11y(&open_a11y, "actions-btn").unwrap(), "states").contains(&"expanded"));
+
+    // Opening a controlled submenu inside the overlay does not rebuild the memoized trigger panel.
+    rt.update(|s, _| s.sub_open = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(memo_builds.get(), open_builds);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("export-pdf") && !e.exiting));
+
+    // Picking a root item closes controlled submenus, closes menu, and returns focus to trigger.
+    let rename = find_key(&rt, "rename").rect;
+    rt.pointer_down(rename[0] + 10.0, rename[1] + 10.0);
+    rt.pointer_up(rename[0] + 10.0, rename[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open);
+    assert!(!rt.state.sub_open, "selecting an item must close open controlled submenus");
+    assert_eq!(rt.state.picked, ["rename"]);
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("actions-btn"));
+
+    // Escape closes menu + controlled submenu and returns focus to trigger button.
+    rt.update(|s, _| {
+        s.open = true;
+        s.sub_open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open);
+    assert!(!rt.state.sub_open);
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("actions-btn"));
+
+    // Monolithic Menu::build and split build_trigger + build_overlay emit identical a11y trees.
+    fn pair_view(split: &bool, _: &mut Cx<bool>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let btn = Button::new("File").build(&k).key("file-btn");
+        let trigger = if *split {
+            let t = Menu::new("file").trigger(btn).open(true).build_trigger(&k);
+            Menu::new("file")
+                .label("File")
+                .open(true)
+                .item(MenuItem::new("New"))
+                .item(MenuItem::new("Revert").disabled(true))
+                .build_overlay(&k, &mut layer);
+            t
+        } else {
+            Menu::new("file")
+                .label("File")
+                .trigger(btn)
+                .open(true)
+                .item(MenuItem::new("New"))
+                .item(MenuItem::new("Revert").disabled(true))
+                .build(&k, &mut layer)
+        };
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    let mut mono = Runtime::new(false, pair_view, (400.0, 300.0), Env::new(true, 1.0));
+    mono.frame(0.0);
+    let mut split = Runtime::new(true, pair_view, (400.0, 300.0), Env::new(true, 1.0));
+    split.frame(0.0);
+    assert_eq!(split.accessibility_json(), mono.accessibility_json());
+}
+
+#[test]
+fn split_context_menu_leaves_trigger_unannotated_and_anchors_to_point() {
+    use serde_json::Value;
+
+    fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+        if node.get("key").and_then(Value::as_str) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(Value::as_array)
+            .and_then(|kids| kids.iter().find_map(|k| find_a11y(k, key)))
+    }
+
+    fn view(point: &Option<PointerPress>, _: &mut Cx<Option<PointerPress>>) -> El {
+        let k = Kit::neutral(true);
+        let area = el().key("canvas-area").role("button").label("Canvas").size(240.0, 160.0);
+        let trigger = context_menu("ctx", area, *point).build_trigger(&k);
+        let bare = Menu::new("bare").build_trigger(&k);
+        let mut layer = Vec::new();
+        context_menu("ctx", el(), *point)
+            .item(MenuItem::new("Copy").key("ctx-copy"))
+            .on_close(|p: &mut Option<PointerPress>| *p = None)
+            .build_overlay(&k, &mut layer);
+        root(col().w_full().h_full().child(trigger).child(bare), layer)
+    }
+
+    let mut rt = Runtime::new(None, view, (480.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("bare-trigger")));
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("ctx-menu")));
+    let closed_tree = rt.accessibility_json();
+    let closed_area = find_a11y(&closed_tree, "canvas-area").expect("canvas in a11y");
+    assert!(closed_area.get("hasPopup").is_none());
+    assert!(closed_area.get("controls").is_none());
+
+    rt.update(|p, _| *p = Some(PointerPress { x: 140.0, y: 90.0 }));
+    rt.frame(1.0 / 60.0);
+    let open_tree = rt.accessibility_json();
+    let open_area = find_a11y(&open_tree, "canvas-area").expect("canvas in a11y");
+    assert!(open_area.get("hasPopup").is_none(), "context menu trigger must stay unannotated");
+    let menu_rect = find_key(&rt, "ctx-menu").rect;
+    assert!((menu_rect[0] - 140.0).abs() < 1.0 && (menu_rect[1] - 90.0).abs() < 1.0, "menu_rect={menu_rect:?}");
+}

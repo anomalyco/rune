@@ -51,6 +51,7 @@ pub struct SelectOption {
     label: String,
     group: Option<String>,
     detail: Option<String>,
+    disabled: bool,
 }
 
 impl SelectOption {
@@ -65,6 +66,7 @@ impl SelectOption {
             label: label.into(),
             group: None,
             detail: None,
+            disabled: false,
         }
     }
 
@@ -79,6 +81,14 @@ impl SelectOption {
     /// Blank values are ignored.
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = crate::nonblank(detail);
+        self
+    }
+
+    /// Marks this option as disabled: dimmed in the listbox, skipped by keyboard navigation and
+    /// closed arrow stepping ([`Select::step_closed`]), exposed as disabled to assistive
+    /// technology, and ignored on pointer press.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -100,21 +110,19 @@ impl From<&SelectOption> for SelectOption {
 }
 
 type Choose = Box<dyn Fn(&str) -> Box<dyn FnOnce(El) -> El>>;
-type StepClosed = Box<dyn FnOnce(El, Vec<String>, Option<String>) -> El>;
+type StepClosed = Box<dyn FnOnce(El, Vec<(String, bool)>, Option<String>) -> El>;
 
-/// Previous or next option in `options` while a select is closed, clamping at both ends.
-/// When `current` is absent (or no longer in `options`), Down picks the first and Up the last.
-fn step_option<'a>(options: &'a [String], current: Option<&str>, down: bool) -> Option<&'a str> {
-    if options.is_empty() {
-        return None;
-    }
-    let next = match current.and_then(|c| options.iter().position(|o| o == c)) {
-        Some(i) if down => (i + 1).min(options.len() - 1),
-        Some(i) => i.saturating_sub(1),
-        None if down => 0,
-        None => options.len() - 1,
+/// Previous or next enabled option in `options` (`(id, disabled)` pairs) while a select is
+/// closed, clamping at the first and last enabled option. When `current` is absent (or no longer
+/// in `options`), Down picks the first enabled option and Up picks the last enabled option.
+fn step_option<'a>(options: &'a [(String, bool)], current: Option<&str>, down: bool) -> Option<&'a str> {
+    let next = match current.and_then(|c| options.iter().position(|(id, _)| id == c)) {
+        Some(i) if down => ((i + 1)..options.len()).find(|&j| !options[j].1)?,
+        Some(i) => (0..i).rev().find(|&j| !options[j].1)?,
+        None if down => options.iter().position(|(_, disabled)| !disabled)?,
+        None => options.iter().rposition(|(_, disabled)| !disabled)?,
     };
-    Some(options[next].as_str())
+    Some(options[next].0.as_str())
 }
 
 /// `Select::new("fruit", &FRUITS).current(s.fruit.as_deref()).open(..).on_choose(|s, v, _| ..)`.
@@ -129,6 +137,7 @@ pub struct Select {
     fill: bool,
     menu_width: Option<f32>,
     current: Option<String>,
+    current_label: Option<String>,
     placeholder: String,
     name: Option<String>,
     icon: Option<&'static Icon>,
@@ -157,7 +166,7 @@ impl Select {
                 .iter()
                 .map(|o| {
                     let label = o.as_ref().to_owned();
-                    SelectOption { id: label.clone(), label, group: None, detail: None }
+                    SelectOption { id: label.clone(), label, group: None, detail: None, disabled: false }
                 })
                 .collect(),
             keyed_options: false,
@@ -166,6 +175,7 @@ impl Select {
             fill: false,
             menu_width: None,
             current: None,
+            current_label: None,
             placeholder: String::new(),
             name: None,
             icon: None,
@@ -225,7 +235,7 @@ impl Select {
             .iter()
             .map(|(g, o)| {
                 let label = (*o).to_owned();
-                SelectOption { id: label.clone(), label, group: Some((*g).to_owned()), detail: None }
+                SelectOption { id: label.clone(), label, group: Some((*g).to_owned()), detail: None, disabled: false }
             })
             .collect();
         s
@@ -276,6 +286,26 @@ impl Select {
     /// [`SelectOption::id`] for [`Self::options`]).
     pub fn current(mut self, c: Option<&str>) -> Self {
         self.current = c.map(str::to_owned);
+        self
+    }
+    /// Explicit display label shown on the trigger (and exposed as its accessibility value)
+    /// instead of looking up [`Self::current`] inside `options`.
+    ///
+    /// Useful with [`Self::options`] for custom or out-of-list values (such as `"1:750"` in a
+    /// scale preset dropdown) or with [`Self::build_trigger`] inside a `rune::memo` subtree
+    /// passed an empty option slice (matching [`crate::Combobox::current_label`]).
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Select, SelectOption};
+    /// # let kit = Kit::neutral(true);
+    /// let presets = [SelectOption::new("100", "1:100"), SelectOption::new("500", "1:500")];
+    /// let _trigger = Select::options("scale", &presets)
+    ///     .current(Some("custom"))
+    ///     .current_label(Some("1:750"))
+    ///     .build_trigger(&kit);
+    /// ```
+    pub fn current_label(mut self, label: Option<impl Into<String>>) -> Self {
+        self.current_label = label.map(Into::into);
         self
     }
     pub fn placeholder(mut self, p: impl Into<String>) -> Self {
@@ -464,7 +494,7 @@ impl Select {
             let (f, v) = (f.clone(), v.to_owned());
             Box::new(move |e: El| e.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &v, tx)))
         }));
-        self.step_key = Some(Box::new(move |e: El, options: Vec<String>, current: Option<String>| {
+        self.step_key = Some(Box::new(move |e: El, options: Vec<(String, bool)>, current: Option<String>| {
             e.on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
                 if ev.mods != rune::Mods::default() || !matches!(ev.key, rune::Key::Up | rune::Key::Down) {
                     return false;
@@ -487,12 +517,27 @@ impl Select {
         self.field(k)
     }
 
-    pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
-        let trigger = self.field(k)
+    fn trigger_el(&mut self, k: &Kit) -> El {
+        self.field(k)
             .has_popup(rune::HasPopup::Listbox)
-            .controls(content_key(&self.key));
+            .controls(content_key(&self.key))
+    }
+
+    /// Builds only the keyed trigger element (`{key}-trigger`) with listbox popup semantics
+    /// without mounting any overlay, for pairing with [`Self::build_overlay`] using the same
+    /// `key` when the trigger sits inside a clipped or `rune::memo` subtree and overlays mount
+    /// at the window root (matching [`crate::Combobox::build_trigger`]).
+    pub fn build_trigger(mut self, k: &Kit) -> El {
+        self.trigger_el(k)
+    }
+
+    /// Pushes only the open listbox's dismiss scrim and anchored surface (`{key}-content`,
+    /// anchored to `{key}-trigger` with focus return) into `layer`. Does nothing while closed or
+    /// disabled. Pair with [`Self::build_trigger`] using the same `key` (matching
+    /// [`crate::Combobox::build_overlay`]).
+    pub fn build_overlay(self, k: &Kit, layer: &mut Vec<El>) {
         if self.state == State::Disabled || !self.open {
-            return trigger;
+            return;
         }
         let c = &k.c;
         let row_m = k.popup_row_metrics();
@@ -528,7 +573,9 @@ impl Select {
             let mut item = row()
                 .key(row_key)
                 .role("option")
-                .focusable(true).focus_selected(selected)
+                .focusable(!opt.disabled)
+                .focus_selected(selected)
+                .disabled(opt.disabled)
                 .label(opt.label.clone())
                 .position_in_set(i + 1, count)
                 .h(row_m.height)
@@ -547,14 +594,17 @@ impl Select {
             if let Some(d) = self.details.get(i).and_then(|d| d.as_deref()).or(opt.detail.as_deref()) {
                 item = item.description(d);
             }
-            if self.highlighted.as_deref() == Some(opt.id.as_str()) {
-                item = item.fill(c.hover);
-            } else {
-                item = item.focus_highlight(c.hover);
+            if !opt.disabled {
+                if self.highlighted.as_deref() == Some(opt.id.as_str()) {
+                    item = item.fill(c.hover);
+                } else {
+                    item = item.focus_highlight(c.hover);
+                }
+                if let Some(f) = &self.choose {
+                    item = f(&opt.id)(item);
+                }
             }
-            if let Some(f) = &self.choose {
-                item = f(&opt.id)(item);
-            }
+            item = k.disabled_dim(item, opt.disabled);
             list = list.child(item);
             after_item = true;
         }
@@ -583,6 +633,11 @@ impl Select {
             &k.elevation.floating,
         );
         push_anchored_modal(k, layer, self.dismiss, content, &anchor_key, self.placement, 2.0, self.modal_wheel_outside);
+    }
+
+    pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
+        let trigger = self.trigger_el(k);
+        self.build_overlay(k, layer);
         trigger
     }
 
@@ -592,12 +647,14 @@ impl Select {
         let disabled = self.state == State::Disabled;
         let anchor_key = trigger_key(&self.key);
         let red = self.invalid && !disabled && k.invalid_text;
-        let current_label = self.current.as_deref().and_then(|id| {
-            if self.keyed_options {
-                self.options.iter().find(|opt| opt.id == id).map(|opt| opt.label.clone())
-            } else {
-                Some(id.to_owned())
-            }
+        let current_label = self.current_label.take().or_else(|| {
+            self.current.as_deref().and_then(|id| {
+                if self.keyed_options {
+                    self.options.iter().find(|opt| opt.id == id).map(|opt| opt.label.clone())
+                } else {
+                    Some(id.to_owned())
+                }
+            })
         });
         let (label, ink) = match &current_label {
             Some(v) => (v.clone(), if red { c.danger.fg } else { c.text_base }),
@@ -704,9 +761,13 @@ impl Select {
             trigger = f(trigger);
         }
         if self.step_closed && !self.open && let Some(step) = self.step_key.take() {
-            let options: Vec<String> = self.options.iter().map(|opt| opt.id.clone()).collect();
+            let options: Vec<(String, bool)> = self.options.iter().map(|opt| (opt.id.clone(), opt.disabled)).collect();
             trigger = step(trigger, options, self.current.clone());
         }
         trigger
     }
 }
+
+#[cfg(test)]
+#[path = "select_tests.rs"]
+mod tests;
