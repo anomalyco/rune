@@ -12,6 +12,7 @@ use std::rc::Rc;
 use rune::{El, Live, ScrollPos};
 
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
+use super::virtual_rows::VirtualMeasure;
 
 /// Upper bound on cached list entries across views; once exceeded, stale entries clear and
 /// rebuild cleanly on their next commit.
@@ -54,6 +55,7 @@ pub(crate) struct SortableMeasure {
     /// Its `id`/`label` strings and `Vec` capacities are built once per view build, then only the
     /// rects are refreshed in place on each frame or pointer move.
     cache: RefCell<SnapshotCache>,
+    virtual_state: VirtualMeasure,
 }
 
 thread_local! {
@@ -81,6 +83,7 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
                     host_is_scrolled: Cell::new(false),
                     groups: RefCell::new(Vec::new()),
                     cache: RefCell::new(SnapshotCache::default()),
+                    virtual_state: VirtualMeasure::new(),
                 })
             })
             .clone()
@@ -266,6 +269,19 @@ impl SortableMeasure {
     pub(crate) fn scroll_x_bounds(&self) -> (f32, f32) {
         let pos = self.scroll_pos.get();
         (pos.offset[0], pos.max[0])
+    }
+
+    /// Per-list bounded measurement state used when rendering via [`SortableList::virtual_rows`].
+    pub(crate) fn virtual_measure(&self) -> &VirtualMeasure {
+        &self.virtual_state
+    }
+
+    /// Reads `(viewport_rect, scroll_offset_y, max_scroll_y)` without touching group snapshots.
+    pub(crate) fn viewport_snapshot(&self) -> (Option<[f32; 4]>, f32, f32) {
+        let pos = self.scroll_pos.get();
+        let vr = self.viewport_rect.get();
+        let viewport = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
+        (viewport, pos.offset[1], pos.max[1])
     }
 
     /// Reads a plain-data [`SortableLayout`] snapshot, cloning the cached layout.

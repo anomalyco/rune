@@ -114,11 +114,11 @@ pub(crate) fn destination_index_to_gap(
     }
 }
 
-fn rect_has_height(r: [f32; 4]) -> bool {
+pub(crate) fn rect_has_height(r: [f32; 4]) -> bool {
     r[1].is_finite() && r[3].is_finite() && r[3] > 0.0
 }
 
-fn rect_contains_y(r: [f32; 4], y: f32) -> bool {
+pub(crate) fn rect_contains_y(r: [f32; 4], y: f32) -> bool {
     rect_has_height(r) && y >= r[1] && y <= r[1] + r[3]
 }
 
@@ -145,9 +145,14 @@ fn group_vertical_span(g: &SortableGroupLayout) -> Option<(f32, f32)> {
 }
 
 fn gap_from_midpoints(items: &[SortableItemLayout], pointer_y: f32) -> usize {
+    let mut first_measured = false;
     let mut gap = 0;
     for (idx, it) in items.iter().enumerate() {
         if rect_has_height(it.rect) {
+            if !first_measured {
+                first_measured = true;
+                gap = idx;
+            }
             let mid = it.rect[1] + it.rect[3] * 0.5;
             if pointer_y >= mid {
                 gap = idx + 1;
@@ -349,13 +354,13 @@ pub(crate) fn find_item_rect(
     None
 }
 
-enum DragIdSet<'a> {
+pub(crate) enum DragIdSet<'a> {
     Slice(&'a [String]),
     Set(HashSet<&'a str>),
 }
 
 impl<'a> DragIdSet<'a> {
-    fn new(ids: &'a [String]) -> Self {
+    pub(crate) fn new(ids: &'a [String]) -> Self {
         if ids.len() > 16 {
             Self::Set(ids.iter().map(String::as_str).collect())
         } else {
@@ -363,7 +368,7 @@ impl<'a> DragIdSet<'a> {
         }
     }
 
-    fn contains(&self, id: &str) -> bool {
+    pub(crate) fn contains(&self, id: &str) -> bool {
         match self {
             Self::Slice(s) => s.iter().any(|d| d == id),
             Self::Set(set) => set.contains(id),
@@ -422,7 +427,7 @@ pub(crate) fn is_multi_move_noop(
 
 /// Top and bottom edge-band fraction for drop-onto-enabled items (`0.25` top / `0.50` middle /
 /// `0.25` bottom).
-const DROP_ONTO_EDGE_FRACTION: f32 = 0.25;
+pub(crate) const DROP_ONTO_EDGE_FRACTION: f32 = 0.25;
 
 /// Outcome of resolving a pointer's vertical position during a pointer drag.
 #[derive(Clone, Debug, PartialEq, Eq)]

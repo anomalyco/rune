@@ -1,0 +1,478 @@
+//! Item, group, drag-presentation builders, stable key helpers, and shared slot styling for
+//! [`SortableList`](super::SortableList).
+
+use rune::{Anim, El, MotionIntent, Spring, Transition, el, text};
+
+use super::machine::{SortableState, SortableTarget};
+use super::measure::SortableMeasure;
+use crate::Kit;
+
+/// Default opacity of the floating dragged copy in [`SortableDragPresentation::Ghost`].
+pub const DEFAULT_GHOST_OPACITY: f32 = 0.95;
+/// Default opacity of the dimmed source slot in [`SortableDragPresentation::Ghost`].
+pub const DEFAULT_GHOST_SOURCE_OPACITY: f32 = 0.5;
+/// Opacity used for dimmed source rows in [`SortableDragPresentation::Indicator`] and secondary
+/// selected rows left in place during a multi-item [`SortableDragPresentation::Lift`] drag.
+pub(crate) const DIMMED_ROW_OPACITY: f32 = 0.45;
+/// Background tint alpha for highlighted drop targets (group headers and drop-onto items).
+pub(crate) const DROP_TARGET_FILL_ALPHA: f32 = 0.14;
+/// Focus-border width in points for highlighted drop targets (group headers and drop-onto items).
+pub(crate) const DROP_TARGET_BORDER_WIDTH: f32 = 1.5;
+
+/// How a pointer-dragged item is presented while dragging in a [`SortableList`](super::SortableList).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum SortableDragPresentation {
+    /// Lift the dragged item directly out of the list (the
+    /// [`SidebarRow::reorder`](crate::SidebarRow::reorder) look): it follows the pointer while
+    /// raised and elevated, neighbouring items spring aside to open the landing gap, and on drop
+    /// the item settles into its new slot on the list's spring (landing at once under Reduce
+    /// Motion).
+    #[default]
+    Lift,
+    /// Keep the dimmed source item in its original slot and draw the 2-point insertion bar at the
+    /// landing gap (no sibling motion), while drawing a raised, elevated copy of the item at the
+    /// pointer's grab offset.
+    Ghost {
+        /// Opacity of the raised copy following the pointer (`0.0..=1.0`, default `0.95`).
+        opacity: f32,
+        /// Opacity of the dimmed source slot left in place (`0.0..=1.0`, default `0.5`).
+        source_opacity: f32,
+    },
+    /// Indicator-only presentation: dim the item in place (`opacity(0.45)`) and draw only the
+    /// 2-point insertion bar at the landing gap, with no floating copy or sibling motion.
+    Indicator,
+}
+
+impl SortableDragPresentation {
+    /// Creates [`Self::Ghost`] with the default `0.95` copy opacity and `0.5` dimmed source
+    /// opacity.
+    pub const fn ghost() -> Self {
+        Self::Ghost {
+            opacity: DEFAULT_GHOST_OPACITY,
+            source_opacity: DEFAULT_GHOST_SOURCE_OPACITY,
+        }
+    }
+
+    /// Creates [`Self::Ghost`] with custom `opacity` (copy) and `source_opacity` (dimmed slot),
+    /// each clamped to `0.0..=1.0`.
+    pub fn ghost_with(opacity: f32, source_opacity: f32) -> Self {
+        let clamp = |v: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
+        };
+        Self::Ghost {
+            opacity: clamp(opacity, DEFAULT_GHOST_OPACITY),
+            source_opacity: clamp(source_opacity, DEFAULT_GHOST_SOURCE_OPACITY),
+        }
+    }
+}
+
+/// Stable element key for an item slot inside a [`SortableList`](super::SortableList) keyed `list_key`.
+pub fn item_key(list_key: &str, item_id: &str) -> String {
+    format!("{list_key}-item-{item_id}")
+}
+
+/// Stable element key for a group container inside a [`SortableList`](super::SortableList) keyed `list_key`.
+pub fn group_key(list_key: &str, group_id: &str) -> String {
+    format!("{list_key}-group-{group_id}")
+}
+
+/// Stable element key for a group header inside a [`SortableList`](super::SortableList) keyed `list_key`.
+pub fn group_header_key(list_key: &str, group_id: &str) -> String {
+    format!("{list_key}-header-{group_id}")
+}
+
+/// Stable element key for the built-in scroll viewport of a [`SortableList`](super::SortableList) keyed `list_key`.
+pub fn scroll_viewport_key(list_key: &str) -> String {
+    format!("{list_key}-scroll")
+}
+
+/// Stable element key for the floating ghost copy in [`SortableDragPresentation::Ghost`] inside a
+/// [`SortableList`](super::SortableList) keyed `list_key`.
+pub fn drag_ghost_key(list_key: &str) -> String {
+    format!("{list_key}-ghost")
+}
+
+/// Stable element key for the count badge shown during a multi-item drag inside a
+/// [`SortableList`](super::SortableList) keyed `list_key`.
+pub fn drag_count_badge_key(list_key: &str) -> String {
+    format!("{list_key}-drag-count")
+}
+
+/// One sortable item wrapping any arbitrary [`El`] (of any height).
+pub struct SortableItem {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) content: El,
+    pub(crate) selected: bool,
+    pub(crate) allow_drop_onto: Option<bool>,
+}
+
+impl SortableItem {
+    /// Creates a sortable item with a stable `id`, accessible `label` (used for screen-reader
+    /// announcements and `El::label`), and arbitrary `content` element.
+    pub fn new(id: impl Into<String>, label: impl Into<String>, content: El) -> Self {
+        Self { id: id.into(), label: label.into(), content, selected: false, allow_drop_onto: None }
+    }
+
+    /// Marks this item as selected for multi-item pointer drags (default `false`).
+    ///
+    /// Dragging a selected item carries every selected item across the list in display order;
+    /// dragging an unselected item moves only that item. Register
+    /// [`SortableList::on_move_multi`](super::SortableList::on_move_multi) (or
+    /// [`SortableList::on_move_multi_tx`](super::SortableList::on_move_multi_tx)) to receive
+    /// multi-item commits.
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// Overrides [`SortableList::allow_drop_onto`](super::SortableList::allow_drop_onto) for this item.
+    ///
+    /// When `true`, pointer-dragging another item into the middle 50% band of this row targets it
+    /// for [`SortableList::on_drop_onto`](super::SortableList::on_drop_onto) while the top and
+    /// bottom 25% bands reorder before or after it. When `false`, the entire row falls back to gap
+    /// reordering (useful when inspecting [`SortableState::dragging_ids`] to exclude descendants of
+    /// a dragged row or locked items).
+    pub fn allow_drop_onto(mut self, allow: bool) -> Self {
+        self.allow_drop_onto = Some(allow);
+        self
+    }
+}
+
+/// A named group inside a [`SortableList`](super::SortableList), supporting cross-group moves,
+/// header drops, collapsed groups, and empty-group drop zones.
+pub struct SortableGroup {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) header: Option<El>,
+    pub(crate) collapsed: bool,
+    pub(crate) empty_placeholder: Option<El>,
+    pub(crate) items: Vec<SortableItem>,
+}
+
+impl SortableGroup {
+    /// Creates a new group with a stable `id` and display/accessible `label`.
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            header: None,
+            collapsed: false,
+            empty_placeholder: None,
+            items: Vec::new(),
+        }
+    }
+
+    /// Replaces the default themed group header with a custom element. Dragging an item from
+    /// another group onto the header appends it to this group.
+    pub fn header(mut self, header: El) -> Self {
+        self.header = Some(header);
+        self
+    }
+
+    /// Collapses or expands this group. Collapsed groups hide their items while keeping their
+    /// header as a drop target (appending dropped items to the group).
+    pub fn collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
+        self
+    }
+
+    /// Custom placeholder shown when the group has no items.
+    pub fn empty_placeholder(mut self, placeholder: El) -> Self {
+        self.empty_placeholder = Some(placeholder);
+        self
+    }
+
+    /// Appends one item to the group.
+    pub fn item(mut self, item: SortableItem) -> Self {
+        self.items.push(item);
+        self
+    }
+
+    /// Appends an iterator of items to the group.
+    pub fn items(mut self, items: impl IntoIterator<Item = SortableItem>) -> Self {
+        self.items.extend(items);
+        self
+    }
+}
+
+pub(crate) struct ItemStyleCtx<'a> {
+    pub list_key: &'a str,
+    pub item_id: &'a str,
+    pub group_id: Option<&'a str>,
+    pub index: usize,
+    pub gap: f32,
+    pub drag_count: usize,
+    pub presentation: SortableDragPresentation,
+    pub list_spring: Spring,
+    pub snapshot: &'a SortableState,
+    pub is_pointer_dragged: bool,
+    pub is_in_drag_group: bool,
+    pub is_drop_onto_target: bool,
+    pub is_kbd_lifted: bool,
+    /// When `true` in `Lift` mode, the dragged item is rendered by the host-level floating copy
+    /// because its source slot has scrolled outside the visible virtual viewport.
+    pub hide_inline_lift: bool,
+}
+
+/// Wraps an item's arbitrary content element with Lift / Ghost / Indicator styling.
+pub(crate) fn style_item_inner(content: El, ctx: ItemStyleCtx<'_>, k: &Kit) -> El {
+    let is_secondary_dragged = ctx.is_in_drag_group && !ctx.is_pointer_dragged;
+    let mut inner = el().key("inner").w_full().radius(k.radius.sm).child(content);
+    match ctx.presentation {
+        SortableDragPresentation::Lift => {
+            let shift = if ctx.is_pointer_dragged && ctx.hide_inline_lift {
+                0.0
+            } else {
+                ctx.snapshot.item_shift(ctx.group_id, ctx.index, ctx.gap)
+            };
+            inner = inner
+                .opacity_motion(Anim::INSTANT)
+                .matched(format!("{}-fly-{}", ctx.list_key, ctx.item_id))
+                .matched_motion(ctx.list_spring)
+                .offset(0.0, shift);
+            if ctx.is_pointer_dragged {
+                if ctx.hide_inline_lift {
+                    inner = inner.opacity(0.0).motion_intent(MotionIntent::CUT);
+                } else {
+                    if ctx.drag_count > 1 {
+                        inner = inner.child(drag_count_badge(ctx.list_key, ctx.drag_count, k));
+                    }
+                    inner = k.elevate(
+                        inner
+                            .raise()
+                            .offset_motion(Anim::INSTANT)
+                            .fill(crate::over(k.c.layer_02, k.c.bg_base)),
+                        &k.elevation.raised,
+                    );
+                }
+            } else if is_secondary_dragged {
+                inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);
+            } else if ctx.is_drop_onto_target {
+                inner = inner
+                    .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+                    .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
+            } else if ctx.is_kbd_lifted {
+                inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
+            }
+        }
+        SortableDragPresentation::Ghost { source_opacity, .. } => {
+            inner = inner.opacity_motion(Anim::INSTANT);
+            if ctx.is_in_drag_group {
+                let alpha = if source_opacity.is_finite() {
+                    source_opacity.clamp(0.0, 1.0)
+                } else {
+                    DEFAULT_GHOST_SOURCE_OPACITY
+                };
+                inner = inner.opacity(alpha).motion_intent(MotionIntent::CUT);
+            } else if ctx.is_drop_onto_target {
+                inner = inner
+                    .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+                    .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
+            } else if ctx.is_kbd_lifted {
+                inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
+            }
+        }
+        SortableDragPresentation::Indicator => {
+            inner = inner.opacity_motion(Anim::INSTANT);
+            if ctx.is_in_drag_group {
+                inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);
+            } else if ctx.is_drop_onto_target {
+                inner = inner
+                    .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+                    .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
+            } else if ctx.is_kbd_lifted {
+                inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
+            }
+        }
+    }
+    inner
+}
+
+/// Overlays the 2-point drop indicator bar with zero layout shift so measured midpoints never
+/// oscillate.
+pub(crate) fn attach_drop_indicator(
+    mut slot: El,
+    list_key: &str,
+    gap: f32,
+    index: usize,
+    count: usize,
+    active_target: Option<&SortableTarget>,
+    k: &Kit,
+) -> El {
+    let Some(t) = active_target else {
+        return slot;
+    };
+    let half_gap = gap * 0.5;
+    if t.gap == index {
+        let bar =
+            drop_indicator_bar(list_key, k).pin(Some(0.0), Some(-1.0 - half_gap), Some(0.0), None);
+        slot = slot.child(bar);
+    } else if t.gap == count && index + 1 == count {
+        let bar =
+            drop_indicator_bar(list_key, k).pin(Some(0.0), None, Some(0.0), Some(-1.0 - half_gap));
+        slot = slot.child(bar);
+    }
+    slot
+}
+
+/// Builds the host-level floating copy used by [`SortableDragPresentation::Ghost`] and by virtual
+/// [`SortableDragPresentation::Lift`] once the source row scrolls outside the visible viewport.
+pub(crate) fn build_ghost_el(
+    list_key: &str,
+    content: El,
+    opacity: f32,
+    snapshot: &SortableState,
+    measure: &SortableMeasure,
+    k: &Kit,
+) -> El {
+    let alpha = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { DEFAULT_GHOST_OPACITY };
+    let mut ghost = el()
+        .key(drag_ghost_key(list_key))
+        .absolute(0.0, 0.0)
+        .live_offset(measure.ghost_offset())
+        .radius(k.radius.sm)
+        .fill(crate::over(k.c.layer_02, k.c.bg_base))
+        .layer_opacity(alpha)
+        .raise()
+        .transition(Transition::none())
+        .motion_intent(MotionIntent::CUT)
+        .a11y_hidden()
+        .focusable(false)
+        .hover_passes_below()
+        .child(content);
+    let drag_count = snapshot.dragging_ids().len();
+    if drag_count > 1 {
+        ghost = ghost.child(drag_count_badge(list_key, drag_count, k));
+    }
+    if let Some([_, _, w, h]) = snapshot.dragged_rect()
+        && w > 0.0
+        && h > 0.0
+    {
+        ghost = ghost.size(w, h);
+    }
+    k.elevate(ghost, &k.elevation.raised)
+}
+
+pub(crate) fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
+    el().key(format!("{list_key}-drop-bar"))
+        .h(2.0)
+        .radius(1.0)
+        .fill(k.c.border_focus)
+        .transition(Transition::none())
+        .motion_intent(MotionIntent::CUT)
+}
+
+pub(crate) fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
+    el().key(drag_count_badge_key(list_key))
+        .pin(None, Some(4.0), Some(6.0), None)
+        .h(18.0)
+        .min_w(18.0)
+        .px(5.0)
+        .radius(9.0)
+        .center()
+        .fill(k.c.bg_accent)
+        .a11y_hidden()
+        .focusable(false)
+        .hover_passes_below()
+        .child(text(count.to_string()).font(k.ty.small_medium).color(k.c.text_contrast))
+}
+
+pub(crate) fn wrap_with_scroll(
+    list_key: &str,
+    list: El,
+    ghost_el: Option<El>,
+    scroll: Option<rune::ScrollSpec>,
+    measure: &std::rc::Rc<SortableMeasure>,
+) -> El {
+    if let Some(spec) = scroll {
+        let sk = scroll_viewport_key(list_key);
+        let viewport = super::measure::watch_scroll_inner(
+            rune::col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list),
+            measure,
+        );
+        el().key(format!("{list_key}-host"))
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .drawn_rect_into(measure.host_rect())
+            .child(viewport)
+            .children(ghost_el)
+    } else {
+        list.drawn_rect_into(measure.host_rect()).children(ghost_el)
+    }
+}
+
+pub(crate) fn collect_selected_ids_from<'a>(
+    items: impl Iterator<Item = &'a SortableItem>,
+) -> Option<std::rc::Rc<Vec<String>>> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: Option<std::collections::HashSet<String>> = None;
+    for item in items {
+        if !item.selected {
+            continue;
+        }
+        if let Some(set) = &mut seen {
+            if set.insert(item.id.clone()) {
+                ids.push(item.id.clone());
+            }
+        } else if !ids.iter().any(|existing| existing == &item.id) {
+            ids.push(item.id.clone());
+            if ids.len() >= 16 {
+                seen = Some(ids.iter().cloned().collect());
+            }
+        }
+    }
+    (ids.len() > 1).then(|| std::rc::Rc::new(ids))
+}
+
+pub(crate) fn flat_static_layout(items: &[SortableItem]) -> super::layout::SortableLayout {
+    super::layout::SortableLayout {
+        groups: vec![super::layout::SortableGroupLayout {
+            id: None,
+            label: String::new(),
+            header_rect: None,
+            body_rect: None,
+            collapsed: false,
+            items: items
+                .iter()
+                .map(|it| super::layout::SortableItemLayout {
+                    id: it.id.clone(),
+                    label: it.label.clone(),
+                    rect: [0.0; 4],
+                })
+                .collect(),
+        }],
+        viewport_rect: None,
+        scroll_offset: 0.0,
+        max_scroll: 0.0,
+    }
+}
+
+pub(crate) fn grouped_static_layout(groups: &[SortableGroup]) -> super::layout::SortableLayout {
+    super::layout::SortableLayout {
+        groups: groups
+            .iter()
+            .map(|g| super::layout::SortableGroupLayout {
+                id: Some(g.id.clone()),
+                label: g.label.clone(),
+                header_rect: None,
+                body_rect: None,
+                collapsed: g.collapsed,
+                items: g
+                    .items
+                    .iter()
+                    .map(|it| super::layout::SortableItemLayout {
+                        id: it.id.clone(),
+                        label: it.label.clone(),
+                        rect: [0.0; 4],
+                    })
+                    .collect(),
+            })
+            .collect(),
+        viewport_rect: None,
+        scroll_offset: 0.0,
+        max_scroll: 0.0,
+    }
+}

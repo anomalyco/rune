@@ -183,10 +183,15 @@ impl RuntimeCore {
     fn send_press_repeat(&mut self, path: &str) {
         let Some(held) = self.pointer.press.held().filter(|h| h.path == path) else { return };
         let (d, at, button, activation) = (held.drag, held.at, held.button, held.activation);
-        let Some(i) = self.live_index(path) else { return };
         let (x, y) = self.pointer.pos.unwrap_or(at);
-        let [lx, ly] = self.to_local(i, x, y);
         let (dx, dy) = (x - at.0, y - at.1);
+        let [lx, ly] = if let Some(i) = self.live_index(path) {
+            self.to_local(i, x, y)
+        } else if held.drag_handler.is_some() && self.virtual_drag_alive(path) {
+            [d.start_x + dx, d.start_y + dy]
+        } else {
+            return;
+        };
         self.frame.queue.push_press(Action::DragRepeat(path.to_owned(), Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), ..d }, button), activation);
     }
 }

@@ -678,6 +678,11 @@ impl PointerState {
         self.drag_gone.iter().position(|g| g.0 == path).map(|i| self.drag_gone.remove(i).1)
     }
 
+    #[inline]
+    pub(super) fn peek_drag_gone(&self, path: &str) -> Option<crate::el::DragFn> {
+        self.drag_gone.iter().find(|g| g.0 == path).map(|g| g.1.clone())
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     #[inline]
     pub(super) fn clear_drag_gone(&mut self) {

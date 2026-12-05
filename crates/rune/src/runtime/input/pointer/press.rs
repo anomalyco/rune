@@ -357,7 +357,24 @@ impl RuntimeCore {
             }
             return moved;
         }
-        let Some(i) = self.live_index(&path) else { return moved };
+        let Some(i) = self.live_index(&path) else {
+            if let Some(handler) = drag_handler
+                && self.virtual_drag_alive(&path)
+            {
+                let (dx, dy) = (x - at.0, y - at.1);
+                let [lx, ly] = [d.start_x + dx, d.start_y + dy];
+                self.pointer.push_drag_gone(path.clone(), handler);
+                self.frame.queue.push_press(
+                    Action::Drag(
+                        path,
+                        Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), ..d },
+                        button,
+                    ),
+                    activation,
+                );
+            }
+            return moved;
+        };
         let n = &self.tree.nodes[i];
         // A button the element didn't opt in to is the middle button's click on a link or on
         // `on_middle_press`: neither its `on_press` nor its `on_drag` hears it. Secondary

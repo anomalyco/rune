@@ -108,8 +108,39 @@ impl RuntimeCore {
         (!already_live).then(|| next.path.clone())
     }
 
+    /// Whether `path` belongs to a row that is still present in a live, interactive virtual list
+    /// (`El::virtual_rows` / `El::virtualize`) and only left `self.tree.nodes` because its row
+    /// scrolled outside the mounted window.
+    ///
+    /// Returns `false` if the row was deleted from the list's keys, if the row is mounted (so a
+    /// removed descendant or dropped `on_drag` handler truly ended the drag), or if the virtual
+    /// list container itself left the tree, started exiting, or became inert / modal-blocked.
+    pub(in crate::runtime) fn virtual_drag_alive(&self, path: &str) -> bool {
+        for (vpath, v) in &self.commit.virtuals {
+            let Some(rest) = path.strip_prefix(vpath.as_str()).and_then(|r| r.strip_prefix('/')) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let Some(vi) = self.live_index(vpath) else {
+                continue;
+            };
+            if !self.allowed(vi) {
+                continue;
+            }
+            if let Some(row_idx) = matching_virtual_row_index(v, rest)
+                && !v.is_mounted(row_idx)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// After a commit: a held drag whose element left the tree, started exiting, turned inert
-    /// or stopped dragging ends with a cancelled `Phase::Up`; one that stayed live refreshes
+    /// or stopped dragging ends with a cancelled `Phase::Up` (unless it lives inside an unmounted
+    /// virtual row that is still present in a live virtual list); one that stayed live refreshes
     /// its fallback handler from the new view.
     pub(in crate::runtime) fn sync_held_drag(&mut self) {
         self.sync_held_edge_drag();
@@ -125,6 +156,9 @@ impl RuntimeCore {
             if let Some(held) = self.pointer.press.held_mut() {
                 held.drag_handler = fresh;
             }
+            return;
+        }
+        if self.virtual_drag_alive(&path) {
             return;
         }
         self.cancel_drag();
@@ -176,6 +210,23 @@ impl RuntimeCore {
             self.pointer_leave();
         }
     }
+}
+
+/// Matches the virtual row key prefix of `rest` (the path suffix after `vpath/`), checking the
+/// full suffix first and walking back across `/` boundaries so row keys containing `/` still
+/// resolve without allocating.
+fn matching_virtual_row_index(v: &crate::el::virtual_list::VirtualList, rest: &str) -> Option<usize> {
+    if let Some(i) = v.index_of(rest) {
+        return Some(i);
+    }
+    let mut end = rest.len();
+    while let Some(slash) = rest[..end].rfind('/') {
+        if let Some(i) = v.index_of(&rest[..slash]) {
+            return Some(i);
+        }
+        end = slash;
+    }
+    None
 }
 
 #[cfg(test)]
