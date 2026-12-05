@@ -92,7 +92,7 @@ fn cycle_badge_with_text_child_steps_loop_only_and_matches_ordinary_frames() {
 
             let anim = stepped.frame(0.0);
             assert_eq!(anim, fps == Cycle::DISPLAY_RATE);
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().set_loop_check_clock(stepped.clock);
             ordinary.frame(0.0);
 
             let paint0 = stepped.core().paint_count();
@@ -124,7 +124,7 @@ fn cycle_badge_with_text_child_steps_loop_only_and_matches_ordinary_frames() {
                 assert_eq!(patched, vec![layer_idx as u32]);
                 assert_eq!(stepped.core().paint_count(), paint0, "loop_step must skip full paint");
 
-                ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+                ordinary.core_mut().set_loop_check_clock(stepped.clock);
                 ordinary.frame(dt);
                 let label = format!("scale={scale} fps={fps} step={step}");
                 assert_instances_close(&stepped.instances, &ordinary.instances, 0.0, &label);
@@ -157,7 +157,7 @@ fn cycle_badge_with_text_child_steps_loop_only_and_matches_ordinary_frames() {
 
     // Initial ordinary paint landing directly on peak stop t = 0.5 (v == 1.0) still records a slot.
     let mut at_peak = Runtime::new(20.0f32, view, (160.0, 60.0), Env::new(true, 1.0));
-    at_peak.core_mut().paint.keep.cycles.check_clock = Some(0.5);
+    at_peak.core_mut().set_loop_check_clock(0.5);
     at_peak.clock = 0.5;
     set_wall_clock(&mut at_peak, 0.5);
     at_peak.frame(0.0);
@@ -205,7 +205,7 @@ fn cycle_container_with_single_child_primitive_folds_and_steps_under_faded_paren
         ordinary.wall_start = stepped.wall_start;
 
         stepped.frame(0.0);
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().set_loop_check_clock(stepped.clock);
         ordinary.frame(0.0);
         assert!(
             !stepped.instances.iter().any(|q| q.params[1] == KIND_LAYER),
@@ -227,7 +227,7 @@ fn cycle_container_with_single_child_primitive_folds_and_steps_under_faded_paren
                 .unwrap_or_else(|why| panic!("{label} step {step}: refused: {why}"));
             assert_eq!(patched, vec![0]);
             assert_eq!(stepped.core().paint_count(), paint0);
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().set_loop_check_clock(stepped.clock);
             ordinary.frame(dt);
             assert_instances_close(&stepped.instances, &ordinary.instances, 1e-5, &format!("{label} step {step}"));
             assert_inh_close(&stepped, &ordinary, badge, &format!("{label} step {step}"));
@@ -350,7 +350,7 @@ fn cycle_unisolated_leaves_text_fill_text_icons_and_border_step_loop_only() {
         ordinary.wall_start = stepped.wall_start;
 
         stepped.frame(0.0);
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().set_loop_check_clock(stepped.clock);
         ordinary.frame(0.0);
         if label == "color_icon_leaf" {
             assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_IMAGE));
@@ -371,7 +371,7 @@ fn cycle_unisolated_leaves_text_fill_text_icons_and_border_step_loop_only() {
             );
             assert!(patched.windows(2).all(|w| w[0] < w[1]), "{label}: patched ascending: {patched:?}");
             assert_eq!(stepped.core().paint_count(), paint0);
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().set_loop_check_clock(stepped.clock);
             ordinary.frame(dt);
             assert_instances_close(&stepped.instances, &ordinary.instances, 1e-5, &format!("{label} step {step}"));
             assert_inh_close(&stepped, &ordinary, leaf, &format!("{label} step {step}"));
@@ -448,12 +448,12 @@ fn cycle_with_children_works_when_paint_keep_copies_descendant() {
 
     let mut stepped = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
     let mut ordinary = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
-    stepped.core_mut().paint.keep.force_copy = true;
-    stepped.core_mut().paint.keep.cycles.check_clock = Some(0.0);
+    stepped.core_mut().set_paint_keep_force_copy(true);
+    stepped.core_mut().set_loop_check_clock(0.0);
     set_wall_clock(&mut stepped, 0.0);
     stepped.frame(0.0);
     // Second ordinary paint at the same clock so PaintKeep can reuse the unchanged child subtree.
-    stepped.core_mut().paint.keep.cycles.check_clock = Some(0.0);
+    stepped.core_mut().set_loop_check_clock(0.0);
     stepped.invalidate();
     stepped.frame(0.0);
 
@@ -464,7 +464,7 @@ fn cycle_with_children_works_when_paint_keep_copies_descendant() {
     assert_eq!(patched.len(), 1);
     assert_eq!(stepped.core().paint_count(), paint0);
 
-    ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+    ordinary.core_mut().set_loop_check_clock(stepped.clock);
     ordinary.frame(0.0);
     assert_instances_close(&stepped.instances, &ordinary.instances, 0.0, "after paint_keep copy");
     assert_inh_close(&stepped, &ordinary, glyph, "after paint_keep copy");

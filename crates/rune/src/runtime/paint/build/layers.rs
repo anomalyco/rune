@@ -540,6 +540,7 @@ impl RuntimeCore {
                 self.paint.element_shaders.push(draw);
             }
             let marker_rect = marker.rect;
+            let node_id = n.id;
             self.instances.push(marker);
             self.maybe_open_cycle_layer(paint_keep::cycle::CycleLayerOpen {
                 node: i,
@@ -570,8 +571,8 @@ impl RuntimeCore {
                     h.finish()
                 };
                 let (scale, pass, frame) =
-                    if let Some(entry) = self.paint.node_caches.get(&n.id) {
-                        let is_resident = self.text.atlas.resident_caches.get(&n.id.0) == Some(&entry.signature);
+                    if let Some(entry) = self.paint.node_caches.get(&node_id) {
+                        let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature);
                         entry.open(eff_scale, s, self.settled, now, self.commit.commit_gen(), is_resident,
                             scale_motion, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
                     } else {
@@ -583,7 +584,7 @@ impl RuntimeCore {
                 }
                 *active_cache = Some(ActiveCache {
                     node_index: i,
-                    node_id: n.id,
+                    node_id,
                     instance_start: start_idx,
                     origin: [r[0], r[1]],
                     size: [w, h],
@@ -605,7 +606,7 @@ impl RuntimeCore {
         let primitive_start = self.instances.len();
         let surface_start = self.surfaces.len();
         // Include native surface geometry, which lives beside the primitive stream.
-        if !skip_paint && n.vis.surface.is_some() {
+        if !skip_paint && self.tree.nodes[i].vis.surface.is_some() {
             for &(_, at, _) in layers.iter() {
                 let b = &mut self.instances[at].rect;
                 let hi = [(b[0] + b[2]).max(r[2].min(clip[2])), (b[1] + b[3]).max(r[3].min(clip[3]))];

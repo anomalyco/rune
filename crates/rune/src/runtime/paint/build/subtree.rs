@@ -564,7 +564,7 @@ impl RuntimeCore {
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None,
-                m, effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
+                m, base_own: 1.0, base_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark, visible, dissolve,
                 additive_parent, is_flight, allow_cache: false, own_turn,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash: 0, glyph_count,
@@ -585,7 +585,7 @@ impl RuntimeCore {
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size),
                     radii, w, h, sc,
                     o: o * hairline_alpha,
-                    effective_opacity, base_opacity,
+                    base_own: 1.0, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,
                     m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion, scale_lands_at_one: false,

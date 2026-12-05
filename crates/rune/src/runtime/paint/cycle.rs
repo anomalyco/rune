@@ -18,12 +18,12 @@ pub(in crate::runtime) struct CyclePaint {
     slots: Vec<Slot>,
     rotations: Vec<RotationSlot>,
     pub(super) slides: Vec<super::slide::Slide>,
-    pub(super) icons: Vec<IconSlot>,
+    pub(in crate::runtime::paint) icons: Vec<IconSlot>,
     mixed: bool,
     /// The node paint last reached, and how many instances it had drawn by then.
     pub(super) opened: (usize, usize),
     /// The sliding window whose subtree paints now.
-    pub(super) open: Option<usize>,
+    pub(in crate::runtime::paint) open: Option<usize>,
     /// The isolated opacity-cycle subtree whose `KIND_LAYER` is currently open.
     pub(super) open_cycle: Option<OpenCycle>,
     /// Why this paint recorded no window, rotation, or cycle slot for a loop it drew, if it didn't.
@@ -348,6 +348,11 @@ impl CyclePaint {
             kind: SlotKind::Rect { at, ink, rect },
             descendants: Vec::new(),
         });
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn has_open_cycle(&self) -> bool {
+        self.open_cycle.is_some()
     }
 
     pub(in crate::runtime::paint) fn disqualify_open(&mut self, why: &'static str) {
@@ -786,6 +791,16 @@ impl RuntimeCore {
     #[cfg(test)]
     pub(in crate::runtime) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
         self.loop_step_with_check(dt, true)
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn set_loop_check_clock(&mut self, clock: f64) {
+        self.paint.keep.cycles.check_clock = Some(clock);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn set_paint_keep_force_copy(&mut self, on: bool) {
+        self.paint.keep.force_copy = on;
     }
 
     fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {

@@ -250,7 +250,7 @@ impl RuntimeCore {
                 blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
                 self.paint.keep.cycles.drop_slot_for(i);
             }
-            if self.paint.keep.cycles.open_cycle.is_some() {
+            if self.paint.keep.cycles.has_open_cycle() {
                 self.paint.keep.cycles.observe_node(i, self.paint.node_animated_icon);
             }
             let final_hit_opacity = hit_opacity * kids_fade;
