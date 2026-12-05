@@ -535,11 +535,25 @@ fn handlerless_explicit_cursor_child_overrides_hit_target_without_intercepting_i
     rt.pointer_move(170.0, 105.0);
     assert_eq!(rt.cursor(), Cursor::Default, "handler-less cursor behind a `.hit()` cover stays ignored");
 
-    // Idle frame + repeated moves reuse the cache without rebuilding.
+    // Repeated moves within the same commit reuse the cache without rebuilding.
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 1);
+
+    // Flushing the queued `on_pointer_move` on `obs` commits once and invalidates the cache;
+    // a subsequent genuinely idle frame + repeated moves reuse the cache without rebuilding.
+    let gen_before_flush = rt.core().commit.commit_gen();
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.commit_gen(), gen_before_flush + 1);
     rt.pointer_move(10.0, 20.0);
     assert_eq!(rt.cursor(), Cursor::Grab);
-    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 1);
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 2);
+
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.commit_gen(), gen_before_flush + 1);
+    rt.pointer_move(20.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Grab);
+    rt.pointer_move(10.0, 20.0);
+    assert_eq!(rt.cursor(), Cursor::Grab);
+    assert_eq!(rt.core().hit.disabled_cursor_cache.borrow().rebuilds, 2);
 
     // Grip is NOT in `hit.hits`, NOT `Pick::interactive`, NOT `hovered`, and passes clicks/drags to `row`.
     let picked = rt.element_at_with(10.0, 20.0, Pick::default().interactive(true));
