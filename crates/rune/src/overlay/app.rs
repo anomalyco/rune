@@ -930,6 +930,8 @@ impl<T: 'static> Overlay<T> {
     #[cfg(target_os = "macos")]
     pub(super) fn occluded(&mut self, occluded: bool) { with_app!(self, |core, app| core.occluded(&mut app, occluded)) }
     #[cfg(target_os = "macos")]
+    pub(super) fn occluded_at(&mut self, occluded: bool, now: Instant) { with_app!(self, |core, app| core.occluded_at(&mut app, occluded, now)) }
+    #[cfg(target_os = "macos")]
     pub(super) fn set_occluded(&mut self, occluded: bool) { with_app!(self, |core, app| core.set_occluded(&mut app, occluded)) }
     #[cfg(target_os = "macos")]
     pub(super) fn sync_occlusion(&mut self) { with_app!(self, |core, app| core.sync_occlusion(&mut app)) }
