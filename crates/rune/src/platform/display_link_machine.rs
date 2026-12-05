@@ -439,13 +439,14 @@ fn permits_paced(
     hw_period: Duration,
 ) -> bool {
     // Reject back-to-back burst submissions right after a very late present or idle restart
-    // without halving the refresh rate for frames that finished well inside their budget.
+    // without halving 60 Hz to a 30 Hz cliff when a frame takes 13-14.5 ms (> 75% of 16.67 ms).
     // CoreVideo's `output.hostTime` is ~1.4-2 refreshes ahead of `now`, so an on-time tick for
-    // the next refresh arrives while `last_target` is still in the future. Requiring `> period / 4`
-    // since the previous present (rather than `>= period / 2`) allows frames using up to 75% of
-    // their budget (12.5 ms at 60 Hz, 6.25 ms at 120 Hz) to admit the next on-time vsync while
-    // genuinely late renders and bursts (`<= period / 4`) are still skipped.
-    let min_present_gap = period / 4;
+    // the next refresh arrives while `last_target` is still in the future. `min_gap` on `target`
+    // enforces the refresh-rate cadence (including ambient/thermal caps), while `min_present_gap`
+    // (capped at 2 ms, scaling down as `period / 4` above 125 Hz) guards only against duplicate
+    // or burst fires immediately after a present.
+    const MAX_MIN_PRESENT_GAP: Duration = Duration::from_millis(2);
+    let min_present_gap = (period / 4).min(MAX_MIN_PRESENT_GAP);
     let min_gap = if period == hw_period {
         period * 3 / 4
     } else {

@@ -371,10 +371,17 @@ pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surface
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
     meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<wgpu::SurfaceTexture, Missed> {
+    // Native Metal checks `occluded(&self.layer)` inside `MetalSurface::get_current_texture`
+    // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     #[cfg(target_os = "macos")]
-    let occluded = check_occlusion && crate::platform::macos::surface_occluded(surface);
+    let native_metal = crate::gpu::native(&gpu.queue);
     #[cfg(not(target_os = "macos"))]
-    let occluded = { let _ = check_occlusion; false };
+    let native_metal = false;
+    #[cfg(target_os = "macos")]
+    let occluded = check_occlusion && !native_metal && crate::platform::macos::surface_occluded(surface);
+    #[cfg(not(target_os = "macos"))]
+    let occluded = false;
+    let skip_occluded_failure = check_occlusion && native_metal;
     acquire_checked_with(
         gpu.is_lost(),
         config,
@@ -382,6 +389,7 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
         reconfigures,
         meter,
         occluded,
+        skip_occluded_failure,
         || Missed::of(surface.get_current_texture()),
         || super::configure(surface, gpu, config),
     )
@@ -396,6 +404,7 @@ fn acquire_checked_with<T>(
     mut reconfigures: u32,
     meter: &mut SurfaceMeter,
     occluded: bool,
+    skip_occluded_failure: bool,
     mut get_texture: impl FnMut() -> Result<T, Missed>,
     mut reconfigure: impl FnMut() -> Result<(), String>,
 ) -> Result<T, Missed> {
@@ -418,7 +427,13 @@ fn acquire_checked_with<T>(
     }
     loop {
         let status = get_texture();
-        if let Err(missed) = status { meter.failed(missed); }
+        if let Err(missed) = status {
+            if skip_occluded_failure && missed == Missed::Occluded {
+                meter.skipped();
+            } else {
+                meter.failed(missed);
+            }
+        }
         match status {
             // A surface that won't take its configuration again is reported rather than
             // panicking in wgpu's default error handler.

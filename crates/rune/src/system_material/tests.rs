@@ -911,3 +911,46 @@ fn launch_transaction_flag_restores_async_present_without_clearing_materials_or_
     assert_eq!(flag.materials(false), Some(false));
     assert!(!flag.written());
 }
+
+#[test]
+fn slots_match_draws_and_static_settle_flag_drop_transactions_on_static_materials() {
+    let draw = MaterialDraw {
+        id: NodeId(7),
+        material: SystemMaterial::Glass,
+        rect: [20.0, 40.0, 200.0, 100.0],
+        radius: 24.0,
+        continuous: true,
+        opacity: 1.0,
+        params: MaterialParams::new(),
+    };
+    let slot = MaterialSlotState {
+        material: SystemMaterial::Popover, // resolved Glass on pre-26 macOS
+        owner: Some(NodeId(7)),
+        shape: Some(([10.0, 20.0, 100.0, 50.0], 12.0, true)),
+        shown: Some(1.0),
+    };
+    let spare = MaterialSlotState { material: SystemMaterial::Sidebar, owner: None, shape: None, shown: None };
+    let resolve = |m| Mode::Legacy.resolve_with(m, true);
+    assert!(slots_match_draws(&[slot, spare], &[draw], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[draw], 1.0, resolve), "scale change updates points");
+    assert!(!slots_match_draws(&[slot], &[MaterialDraw { rect: [22.0, 40.0, 200.0, 100.0], ..draw }], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[MaterialDraw { radius: 16.0, ..draw }], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[MaterialDraw { opacity: 0.5, ..draw }], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[MaterialDraw { id: NodeId(8), ..draw }], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[], 2.0, resolve), "hiding a shown slot is a change");
+    assert!(slots_match_draws(&[spare], &[], 2.0, resolve), "only hidden spares matches empty draws");
+
+    // Settle hysteresis holds transactions for sub-rate changes and drops them once static.
+    let mut static_frames = 0u8;
+    assert_eq!(material_sync_flag(true, &mut static_frames), Some(true));
+    for _ in 0..STATIC_SETTLE_FRAMES - 1 {
+        assert_eq!(material_sync_flag(false, &mut static_frames), None);
+    }
+    assert_eq!(material_sync_flag(true, &mut static_frames), Some(true), "motion resets settle counter");
+    for _ in 0..STATIC_SETTLE_FRAMES - 1 {
+        assert_eq!(material_sync_flag(false, &mut static_frames), None);
+    }
+    assert_eq!(material_sync_flag(false, &mut static_frames), Some(false));
+    assert_eq!(material_sync_flag(false, &mut static_frames), Some(false));
+    assert_eq!(material_sync_flag(true, &mut static_frames), Some(true));
+}

@@ -350,6 +350,90 @@ pub(crate) fn assign(views: &[(SystemMaterial, Option<NodeId>)], draws: &[(Syste
     out
 }
 
+/// Consecutive unchanged frames before dropping `presentsWithTransaction` for static native
+/// materials. Long enough to avoid flip-flopping (and reacquiring drawables) when a material
+/// moves below the display refresh rate, short enough (~33 ms at 120 Hz) that sustained
+/// scrolling or typing beside a static sidebar or glass pill presents asynchronously.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const STATIC_SETTLE_FRAMES: u8 = 4;
+
+/// Snapshot of one native material slot's visible properties in window points.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MaterialSlotState {
+    pub(crate) material: SystemMaterial,
+    pub(crate) owner: Option<NodeId>,
+    pub(crate) shape: Option<([f64; 4], f64, bool)>,
+    pub(crate) shown: Option<f64>,
+}
+
+/// Whether applying `draws` (at window backing `scale`, with `resolve` mapping each draw's
+/// `SystemMaterial` to the native view kind) leaves every currently shown slot identical and
+/// adds or hides none.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn slots_match_draws_by(
+    slot_count: usize,
+    slot_at: impl Fn(usize) -> MaterialSlotState,
+    draws: &[MaterialDraw],
+    scale: f32,
+    mut resolve: impl FnMut(SystemMaterial) -> SystemMaterial,
+) -> bool {
+    let draws = &draws[..draws.len().min(MAX_NATIVE_MATERIALS_CAP)];
+    if slot_count > 128 {
+        return false;
+    }
+    let shown_count = (0..slot_count).filter(|&i| slot_at(i).shown.is_some()).count();
+    if shown_count != draws.len() {
+        return false;
+    }
+    let mut matched = 0u128;
+    for draw in draws {
+        let material = resolve(draw.material);
+        let (frame, radius) = draw.points(scale);
+        let shape = (frame, radius, draw.continuous);
+        let alpha = f64::from(draw.opacity.clamp(0.0, 1.0));
+        let Some(idx) = (0..slot_count).find(|&i| {
+            if (matched & (1u128 << i)) != 0 {
+                return false;
+            }
+            let s = slot_at(i);
+            s.material == material
+                && s.owner == Some(draw.id)
+                && s.shape == Some(shape)
+                && s.shown == Some(alpha)
+        }) else {
+            return false;
+        };
+        matched |= 1u128 << idx;
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn slots_match_draws(
+    slots: &[MaterialSlotState],
+    draws: &[MaterialDraw],
+    scale: f32,
+    resolve: impl FnMut(SystemMaterial) -> SystemMaterial,
+) -> bool {
+    slots_match_draws_by(slots.len(), |i| slots[i], draws, scale, resolve)
+}
+
+/// Updates the consecutive unchanged-frame counter for active synced native materials and
+/// returns the desired `PresentFlag::materials` state: `Some(true)` when any material changed,
+/// `Some(false)` once `STATIC_SETTLE_FRAMES` unchanged frames have passed, or `None` while
+/// still settling.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn material_sync_flag(changed: bool, static_frames: &mut u8) -> Option<bool> {
+    if changed {
+        *static_frames = 0;
+        Some(true)
+    } else {
+        *static_frames = static_frames.saturating_add(1);
+        (*static_frames >= STATIC_SETTLE_FRAMES).then_some(false)
+    }
+}
+
 /// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame,
 /// a live resize, and a newly created window's order-in launch frame all need. One owner, so none
 /// turns it off under another.

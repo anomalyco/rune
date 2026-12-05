@@ -439,15 +439,19 @@ impl Shared {
         Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
     }
 
-    /// Waits until at most `IN_FLIGHT - 1` presented frames are still on the GPU.
+    /// Waits until at most `IN_FLIGHT - 1` presented frames are still on the GPU, then reaps any
+    /// completed command buffers so their `CAMetalDrawable`s return to the layer pool before
+    /// `nextDrawable`.
     pub(super) fn pace(&self) {
         let oldest = {
             let mut st = self.lock();
             if st.frames.len() < IN_FLIGHT { return }
             st.frames.pop_front()
         };
-        if let Some(at) = oldest.filter(|at| self.event.signaledValue() < *at) {
-            self.event.waitUntilSignaledValue_timeoutMS(at, 1000);
+        if let Some(at) = oldest.filter(|at| self.event.signaledValue() < *at)
+            && self.event.waitUntilSignaledValue_timeoutMS(at, 1000)
+        {
+            self.reap();
         }
     }
 

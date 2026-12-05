@@ -259,6 +259,7 @@ impl FrameHost for WindowFrame<'_> {
         };
         self.state.profile.take_loop_check(self.host.app.rt_mut());
         let _ = self.host.poll_gpu_loss();
+        self.state.quiet_step = Some(now.elapsed());
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: self.state.target }
     }
 
@@ -298,6 +299,9 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn on_quiet_will_draw(&mut self) {
+        // Clear pre-acquire timestamp so `acquire()` stamps a post-acquire `now` without leaking
+        // `DisplayLink` or `Acquire` waits into `update_ms` / `encode_ms`.
+        self.state.now = None;
         // It draws: the link starts, and still says draw at once.
         #[cfg(target_os = "macos")]
         if self.state.deferred && let Some(l) = self.host.win.as_mut() && let Some(pacing) = &mut l.native.pacing {
@@ -432,8 +436,10 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if !self.state.materials_checked {
             self.state.materials_checked = true;
+            let (draws, scale) = crate::system_material::present_draws(self.host.app.rt());
+            let transparent = self.host.app.rt().transparent;
             if let Some(l) = self.host.win.as_mut()
-                && l.surface.as_ref().is_some_and(|surface| l.native.materials.update(self.host.app.rt().transparent, !self.host.app.rt().paint.materials().is_empty(), &l.window, surface))
+                && l.surface.as_ref().is_some_and(|surface| l.native.materials.update_draws(transparent, draws, scale, &l.window, surface))
             {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }
@@ -494,6 +500,9 @@ impl FrameHost for WindowFrame<'_> {
                 #[cfg(target_os = "macos")]
                 {
                     let native = self.host.win.as_ref().is_some_and(|l| l.native.materials.native());
+                    if self.host.app.rt().paint.native_materials() == native {
+                        return true;
+                    }
                     self.host.app.rt_mut().paint.set_native_materials(native);
                 }
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -560,7 +569,9 @@ impl FrameHost for WindowFrame<'_> {
         }
         l.backoff_step(BackoffEvent::Presented);
         if self.state.hidden { l.hidden_pace.rendered(now); }
-        info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
+        let (update_ms, report_started) = quiet_adjusted_timing(now, crate::time::now(), self.state.quiet_step);
+        info.update_ms = update_ms;
+        self.state.report_started = Some(report_started);
         self.state.profile.mark_built();
         sync_platform_core(l, self.host.app.rt_mut(), &mut self.host.secure_input, &mut self.host.ime, self.host.ime_waits, &self.host.clipboard, menu_scheme);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -634,7 +645,8 @@ impl FrameHost for WindowFrame<'_> {
         self.state.frame_scope.end();
         let cache = if self.state.ran_loop_step { crate::FrameCacheCounts::default() } else { self.host.app.rt().cache_counts() };
         self.host.frame_reports.set_cache_counts(cache);
-        let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, now, info.update_ms, self.state.urgent_admitted);
+        let report_started = self.state.report_started.unwrap_or(now);
+        let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, report_started, info.update_ms, self.state.urgent_admitted);
         self.host.app.inspect_frame();
         let drawable = self.state.drawable;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

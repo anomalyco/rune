@@ -724,6 +724,7 @@ impl Host {
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {
         for effect in rest::step(&mut self.rest, event) {
             match effect {
+                RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back(false),
                 RestEffect::GiveBackAll => self.give_back(true),
             }
@@ -742,6 +743,13 @@ impl Host {
                 renderer.trim_uploads();
             }
         }
+    }
+
+    fn trim_unused(&mut self) {
+        if let Some((gpu, renderer)) = &mut self.gpu {
+            self.retire.give_back(gpu, renderer, self.app.rt_mut(), false, crate::time::now());
+        }
+        crate::window::rest::maybe_trim_heap();
     }
 
     fn give_back(&mut self, all: bool) {
