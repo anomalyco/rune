@@ -61,6 +61,7 @@ pub(super) struct Bar {
     pub(super) thumb: Live<[f32; 4]>,
     pub(super) fill: Live<Color>,
     pub(super) track_fill: Live<Color>,
+    pub(super) track_border: Live<Color>,
     pub(super) opacity: Live<f32>,
     pub(super) arrow_start: Live<[f32; 4]>,
     pub(super) arrow_end: Live<[f32; 4]>,
@@ -103,6 +104,7 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
                     thumb: Live::new([0.0; 4]),
                     fill: Live::new(Color::TRANSPARENT),
                     track_fill: Live::new(Color::TRANSPARENT),
+                    track_border: Live::new(Color::TRANSPARENT),
                     opacity: Live::new(1.0),
                     arrow_start: Live::new([0.0; 4]),
                     arrow_end: Live::new([0.0; 4]),
@@ -343,6 +345,7 @@ impl Bar {
         }
         self.fill.snap(self.thumb_fill());
         self.track_fill.snap(self.track_fill_color());
+        self.track_border.snap(style.track_border.map_or(Color::TRANSPARENT, |(_, c)| c));
         let (sf, si) = self.arrow_colors(ArrowHit::Start);
         let (ef, ei) = self.arrow_colors(ArrowHit::End);
         self.arrow_start_fill.snap(sf);

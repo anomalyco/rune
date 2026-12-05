@@ -82,10 +82,9 @@ fn footer_band_divider_padding_fill_corners_scrolling_and_rtl() {
         k.metrics.divider_thickness = s.divider;
         k.metrics.dialog = s.metrics;
         let mut layer = Vec::new();
-        let list = col()
+        let mut list = col()
             .key("list")
             .w_full()
-            .grow(1.0)
             .shrink()
             .min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false })
@@ -95,6 +94,9 @@ fn footer_band_divider_padding_fill_corners_scrolling_and_rtl() {
                     .h(20.0)
                     .child(text(format!("Row {i}")))
             }));
+        if !matches!(s.mode, HeightMode::Fit) {
+            list = list.grow(1.0);
+        }
         let actions = row().key("actions").gap(8.0).child(
             Button::new("Save")
                 .on_press(|s: &mut FooterApp| s.clicks += 1)

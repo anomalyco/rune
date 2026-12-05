@@ -5,6 +5,7 @@
 //! sibling trigger immediately switches menus while an outside click still dismisses and swallows
 //! by default (matching native Win32, GTK and macOS menu bars).
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
@@ -396,7 +397,7 @@ impl Menubar {
             bar = bar.label(label);
         }
 
-        let any_open = active_idx.is_some();
+        let live_open = Rc::new(Cell::new(active_idx));
         let mut active_menu: Option<(Menu, String, String)> = None;
         let mut active_enabled_pos: Option<usize> = None;
         let mut enabled_cursor = 0usize;
@@ -450,7 +451,7 @@ impl Menubar {
             }
 
             if let (Some(info), Some(bind)) = (slot_info, self.change.as_ref()) {
-                trigger = wire_trigger(trigger, info, is_open, any_open, &active_closers, bind);
+                trigger = wire_trigger(trigger, info, idx, &live_open, &active_closers, bind);
             }
 
             // Use `role("none")` on the anchor wrapper so `role="menuitem"` triggers appear as
@@ -524,12 +525,14 @@ impl Menubar {
 fn wire_trigger(
     mut trigger: El,
     info: EnabledSlot,
-    is_open: bool,
-    any_open: bool,
+    idx: usize,
+    live_open: &Rc<Cell<Option<usize>>>,
     active_closers: &Closers,
     bind: &ChangeBind,
 ) -> El {
+    let is_open = live_open.get() == Some(idx);
     let press_info = info.clone();
+    let press_open = live_open.clone();
     let press_closers = active_closers.clone();
     let press_set = bind.set.clone();
     trigger = (bind.press)(
@@ -538,24 +541,34 @@ fn wire_trigger(
             close_submenus(&press_closers, s);
             let ring = tx.by_keys();
             if is_open {
-                press_set(s, None, tx);
-                tx.return_focus(press_info.anchor_key.clone(), ring);
-            } else {
+                if press_open.replace(None).is_some() {
+                    press_set(s, None, tx);
+                    tx.return_focus(press_info.anchor_key.clone(), ring);
+                } else {
+                    tx.live_only();
+                }
+            } else if press_open.replace(Some(idx)) != Some(idx) {
                 press_set(s, Some(&press_info.key), tx);
                 focus_slot_menu(tx, &press_info, ring, false);
+            } else {
+                tx.live_only();
             }
         }),
     );
 
     // Always attach `on_hover_change` so a trigger the pointer already rests on when another menu
     // opens programmatically does not fire a spurious enter transition and hijack focus.
+    // Checking `live_open` prevents a duplicate `on_open_change` when press and hover-enter drain
+    // in the same frame before `Menubar::build` runs again.
     let hover_info = info.clone();
+    let hover_open = live_open.clone();
     let hover_closers = active_closers.clone();
     let hover_set = bind.set.clone();
     trigger = (bind.hover)(
         trigger,
         Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
-            if inside && any_open && !is_open {
+            if inside && hover_open.get().is_some() && hover_open.get() != Some(idx) {
+                hover_open.set(Some(idx));
                 close_submenus(&hover_closers, s);
                 hover_set(s, Some(&hover_info.key), tx);
                 focus_slot_menu(tx, &hover_info, false, false);
@@ -566,11 +579,12 @@ fn wire_trigger(
     );
 
     let key_info = info;
+    let key_open = live_open.clone();
     let key_set = bind.set.clone();
     (bind.key)(
         trigger,
         Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
-            if !plain(ev) || is_open {
+            if !plain(ev) || key_open.get() == Some(idx) {
                 return false;
             }
             let open_last = match &ev.key {
@@ -579,6 +593,7 @@ fn wire_trigger(
                 Key::Up => true,
                 _ => return false,
             };
+            key_open.set(Some(idx));
             key_set(s, Some(&key_info.key), tx);
             focus_slot_menu(tx, &key_info, true, open_last);
             true

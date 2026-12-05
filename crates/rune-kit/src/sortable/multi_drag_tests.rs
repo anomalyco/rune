@@ -460,7 +460,10 @@ fn on_drag_start_fires_once_past_slop_and_not_on_click_or_keyboard_lift() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.drag_starts.is_empty());
 
-    // Keyboard lift: on_drag_start must NOT fire, and on_move_multi receives single-item commit.
+    // Keyboard lift: clear click focus on "a" so Tab focuses "a" cleanly; on_drag_start must NOT
+    // fire, and on_move_multi receives single-item commit.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(1.0 / 60.0);
     rt.key(KeyEvent::from(Key::Tab));
     rt.frame(1.0 / 60.0);
     rt.key(KeyEvent::from(Key::Text(" ".into())));
