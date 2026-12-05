@@ -37,6 +37,9 @@ use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManag
 use super::text::undo::UndoGestureState;
 
 mod lifecycle;
+mod scale;
+#[cfg(test)]
+mod scale_tests;
 mod selection;
 mod share;
 mod step;
