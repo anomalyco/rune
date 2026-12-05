@@ -264,6 +264,7 @@ fn shield_does_not_block_on_key_containers_web_focus_buttons_or_selectable_text(
                     .child(
                         row()
                             .key("grid-row")
+                            .role("row")
                             .w_full()
                             .h(28.0)
                             .on_press(|s: &mut InteractiveApp| s.row_clicks += 1)

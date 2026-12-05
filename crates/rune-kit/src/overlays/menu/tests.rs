@@ -333,7 +333,7 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus(
                 .build(&kit_memo)
                 .key("actions-btn");
             let trigger = Menu::new("actions").trigger(btn).open(open).build_trigger(&kit_memo);
-            col().key("clipped-menu-box").pt(12.0).pl(16.0).w(180.0).h(48.0).clip_soft(0.0).child(trigger)
+            col().pt(12.0).pl(16.0).w(180.0).h(48.0).clip_soft(0.0).child(trigger)
         });
 
         let mut layer = Vec::new();
@@ -379,7 +379,7 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus(
     let closed_a11y = rt.accessibility_json();
     let btn_a11y = find_a11y(&closed_a11y, "actions-btn").expect("trigger button in a11y");
     assert_eq!(btn_a11y["hasPopup"].as_str(), Some("menu"));
-    assert_eq!(a11y_list(btn_a11y, "controls"), ["actions-menu"]);
+    assert!(a11y_list(btn_a11y, "controls").is_empty(), "closed overlay omits dangling controls ref");
     assert!(a11y_list(btn_a11y, "states").contains(&"collapsed"));
 
     // Click memoized trigger to open root-mounted menu escaping the 48 pt clipped panel.
@@ -395,7 +395,9 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus(
     assert!(menu_el.rect[1] + menu_el.rect[3] > 48.0, "menu extends past clipped panel");
     assert!((menu_el.visible[3] - menu_el.rect[3]).abs() < 0.5, "root menu must not be clipped");
     let open_a11y = rt.accessibility_json();
-    assert!(a11y_list(find_a11y(&open_a11y, "actions-btn").unwrap(), "states").contains(&"expanded"));
+    let open_btn = find_a11y(&open_a11y, "actions-btn").expect("open trigger button in a11y");
+    assert_eq!(a11y_list(open_btn, "controls"), ["actions-menu"]);
+    assert!(a11y_list(open_btn, "states").contains(&"expanded"));
 
     // Opening a controlled submenu inside the overlay does not rebuild the memoized trigger panel.
     rt.update(|s, _| s.sub_open = true);
@@ -497,8 +499,29 @@ fn split_context_menu_leaves_trigger_unannotated_and_anchors_to_point() {
     rt.update(|p, _| *p = Some(PointerPress { x: 140.0, y: 90.0 }));
     rt.frame(1.0 / 60.0);
     let open_tree = rt.accessibility_json();
-    let open_area = find_a11y(&open_tree, "canvas-area").expect("canvas in a11y");
-    assert!(open_area.get("hasPopup").is_none(), "context menu trigger must stay unannotated");
+    // Point-anchored modal context menu prunes unrelated background nodes (unlike dropdown triggers).
+    assert!(find_a11y(&open_tree, "ctx-menu").is_some(), "context menu in a11y");
+    assert!(find_a11y(&open_tree, "canvas-area").is_none(), "background pruned behind point modal");
     let menu_rect = find_key(&rt, "ctx-menu").rect;
     assert!((menu_rect[0] - 140.0).abs() < 1.0 && (menu_rect[1] - 90.0).abs() < 1.0, "menu_rect={menu_rect:?}");
+
+    // Even when built with an active point (open == true), build_trigger leaves the trigger unannotated.
+    fn trigger_only(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let area = el().key("canvas-area").role("button").label("Canvas").size(240.0, 160.0);
+        let trigger = context_menu("ctx", area, Some(PointerPress { x: 140.0, y: 90.0 })).build_trigger(&k);
+        root(col().w_full().h_full().child(trigger), Vec::new())
+    }
+    let mut trig_rt = Runtime::new((), trigger_only, (480.0, 320.0), Env::new(true, 1.0));
+    trig_rt.frame(0.0);
+    let trig_tree = trig_rt.accessibility_json();
+    let trig_area = find_a11y(&trig_tree, "canvas-area").expect("trigger-only canvas in a11y");
+    assert!(trig_area.get("hasPopup").is_none(), "context menu trigger must stay unannotated");
+    assert!(trig_area.get("controls").is_none(), "context menu trigger must have no controls");
+    assert!(
+        trig_area.get("states").and_then(Value::as_array).is_none_or(|s| {
+            !s.iter().any(|v| matches!(v.as_str(), Some("expanded" | "collapsed")))
+        }),
+        "context menu trigger must not report expanded/collapsed"
+    );
 }
