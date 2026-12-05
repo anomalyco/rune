@@ -12,10 +12,15 @@ use super::reach::{self, Reach, ReachEffect, ReachEvent};
 #[cfg(test)]
 use super::style::MIN_THUMB;
 use super::style::{KEPT, REVEAL, ScrollBarStyle, Track};
-use super::visibility::{self, BarState, Event as BarEvent, Follow, Opacity};
+use super::visibility::{self, BarState, Event as BarEvent, FADE_TAIL, Follow, Opacity, Phase};
 use crate::grip::Grip;
 #[cfg(doc)]
 use super::ScrollBar;
+
+/// Opacity used on armed, unpainted overlay hit strips: well above Rune's `0.001` hit-test
+/// threshold (even inside semi-transparent ancestors) while staying at or below `motion_gate`'s
+/// `0.02` ink floor so instant hit-gate toggles never register as visible fade snaps.
+const HIT_ON: f32 = 0.019;
 
 /// Which end arrow button (if any) the pointer currently hovers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,6 +29,26 @@ pub(super) enum ArrowHit {
     None,
     Start,
     End,
+}
+
+/// Whether an overlay bar's pointer press strip is currently interactive, waiting on the
+/// hover-reveal dwell delay, or gated off so clicks pass through to underlying controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum HitGate {
+    #[default]
+    Off,
+    Pending { since: f64 },
+    Ready,
+}
+
+impl HitGate {
+    fn is_ready(self, delay: f64, now: f64) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Pending { since } => now >= since + delay,
+            Self::Ready => true,
+        }
+    }
 }
 
 /// What one scroll bar keeps across rebuilds: where its viewport stands, its visibility state,
@@ -53,16 +78,26 @@ pub(super) struct Bar {
     /// The style the last view built the bar with; `None` until the first.
     pub(super) style: Cell<Option<ScrollBarStyle>>,
     pub(super) last_now: Cell<f64>,
+    /// Interactivity state mirrored to `hit` (immediate/pulsed) and `hover_hit` (delayed).
+    pub(super) hit_gate: Cell<HitGate>,
     pub(super) track: Live<[f32; 4]>,
+    /// Local `[0, 0, w, h]` matching `track` for gated overlay press-strip hit elements.
+    pub(super) hit_rect: Live<[f32; 4]>,
     /// Where the thumb runs on the track, as wide as it gets. It glides with the thumb's length,
     /// on the same spring, so the thumb stays in it.
     pub(super) slot: Live<[f32; 4]>,
+    /// Local `[0, 0, w, h]` matching `slot` for gated `thumb_only` overlay hit elements.
+    pub(super) slot_hit: Live<[f32; 4]>,
     /// The thumb drawn in its slot, against the slot's right edge (or centred in it).
     pub(super) thumb: Live<[f32; 4]>,
     pub(super) fill: Live<Color>,
     pub(super) track_fill: Live<Color>,
     pub(super) track_border: Live<Color>,
     pub(super) opacity: Live<f32>,
+    /// Live opacity gate for immediate/scroll-pulsed overlay hits (snaps off as fade-out starts).
+    pub(super) hit: Live<f32>,
+    /// Live opacity gate for hover-revealed overlay hits (arms after `reveal_hit_delay`).
+    pub(super) hover_hit: Live<f32>,
     pub(super) arrow_start: Live<[f32; 4]>,
     pub(super) arrow_end: Live<[f32; 4]>,
     pub(super) arrow_start_fill: Live<Color>,
@@ -99,13 +134,18 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
                     corner: Cell::new(0.0),
                     style: Cell::new(None),
                     last_now: Cell::new(0.0),
+                    hit_gate: Cell::new(HitGate::Off),
                     track: Live::new([0.0; 4]),
+                    hit_rect: Live::new([0.0; 4]),
                     slot: Live::new([0.0; 4]),
+                    slot_hit: Live::new([0.0; 4]),
                     thumb: Live::new([0.0; 4]),
                     fill: Live::new(Color::TRANSPARENT),
                     track_fill: Live::new(Color::TRANSPARENT),
                     track_border: Live::new(Color::TRANSPARENT),
                     opacity: Live::new(1.0),
+                    hit: Live::new(0.0),
+                    hover_hit: Live::new(0.0),
                     arrow_start: Live::new([0.0; 4]),
                     arrow_end: Live::new([0.0; 4]),
                     arrow_start_fill: Live::new(Color::TRANSPARENT),
@@ -358,10 +398,14 @@ impl Bar {
         let (top, h) = style.track.pill(thumb_along(at, len.max(0.0), style.track.min_thumb, style.track.along(), style.track.pixels));
         let h = if shows { h } else { 0.0 };
         let (start_r, end_r) = self.arrow_rects(strip_len, shows);
-        self.track.snap(self.track_rect(at, strip_len));
+        let track_r = self.track_rect(at, strip_len);
+        self.track.snap(track_r);
+        self.hit_rect.snap([0.0, 0.0, track_r[2], track_r[3]]);
         self.arrow_start.snap(start_r);
         self.arrow_end.snap(end_r);
-        self.slot.snap(self.slot_rect(top, h));
+        let slot_r = self.slot_rect(top, h);
+        self.slot.snap(slot_r);
+        self.slot_hit.snap([0.0, 0.0, slot_r[2], slot_r[3]]);
         self.thumb.snap(self.thumb_rect(h));
     }
 
@@ -402,17 +446,93 @@ impl Bar {
     /// Steps what the bar shows, carrying out the step's effects: says whether the thumb glides
     /// to its new length, and whether a glide it was in was cut.
     pub(super) fn visibility(&self, event: BarEvent) -> (bool, bool) {
-        let mut state = self.state.get();
+        let prev = self.state.get();
+        let mut state = prev;
         let effects = visibility::step(&mut state, event);
         self.state.set(state);
         let (mut glides, mut cut) = (false, false);
+        let mut opacity_change = None;
         for effect in effects {
             match effect {
                 visibility::Effect::Glide { glides: g, cut: c } => (glides, cut) = (g, c),
-                visibility::Effect::Opacity(change) => self.fade(change),
+                visibility::Effect::Opacity(change) => {
+                    self.fade(change);
+                    opacity_change = Some(change);
+                }
             }
         }
+        if let Some(change) = opacity_change {
+            self.sync_hit(prev, state, event, change);
+        }
         (glides, cut)
+    }
+
+    /// Synchronises overlay hit-test gates with the visibility state machine so faded-out bars,
+    /// fade-out tails past `hold`, and un-settled edge-hover reveals pass presses straight through
+    /// to underlying controls while visible bars remain draggable and pageable.
+    fn sync_hit(&self, prev: BarState, next: BarState, event: BarEvent, opacity: Opacity) {
+        let now = self.last_now.get();
+        let delay = f64::from(self.style().reveal_hit_delay());
+        let from_scroll = matches!(event, BarEvent::Follow(f) if f.scrolled && !f.instant);
+        let from_let_go = matches!(event, BarEvent::LetGo { .. });
+        let ready = match prev {
+            BarState::Always { .. } => true,
+            BarState::Overlay { phase: Phase::Pulsing { until }, .. } => {
+                self.hit_gate.get() == HitGate::Ready && now < until - FADE_TAIL
+            }
+            BarState::Overlay { phase: Phase::Held | Phase::HeldScrolled { .. }, .. } => {
+                self.hit_gate.get().is_ready(delay, now)
+            }
+            BarState::Overlay { phase: Phase::Hidden, .. }
+            | BarState::NoOverflow
+            | BarState::Uninit => false,
+        };
+        match next {
+            BarState::Uninit | BarState::NoOverflow | BarState::Overlay { phase: Phase::Hidden, .. } => {
+                self.hit_gate.set(HitGate::Off);
+                self.hit.snap(0.0);
+                self.hover_hit.snap(0.0);
+            }
+            BarState::Always { .. } => {
+                self.hit_gate.set(HitGate::Ready);
+                self.hit.snap(HIT_ON);
+                self.hover_hit.snap(0.0);
+            }
+            BarState::Overlay { phase: Phase::Pulsing { .. }, .. } => {
+                self.hover_hit.snap(0.0);
+                let Opacity::Pulse { hold } = opacity else {
+                    self.hit_gate.set(HitGate::Off);
+                    self.hit.snap(0.0);
+                    return;
+                };
+                if (from_let_go && !ready) || hold.is_zero() {
+                    self.hit_gate.set(HitGate::Off);
+                    self.hit.snap(0.0);
+                } else {
+                    self.hit_gate.set(HitGate::Ready);
+                    self.hit.pulse(HIT_ON, 0.0, hold);
+                }
+            }
+            BarState::Overlay { phase: Phase::Held | Phase::HeldScrolled { .. }, .. } => {
+                if from_scroll || ready || self.pressed() || delay <= 0.0 {
+                    let was_hover = matches!(self.hit_gate.get(), HitGate::Pending { .. });
+                    self.hit_gate.set(HitGate::Ready);
+                    if was_hover && self.pressed() {
+                        self.hover_hit.snap(HIT_ON);
+                        self.hit.snap(0.0);
+                    } else {
+                        self.hover_hit.snap(0.0);
+                        self.hit.snap(HIT_ON);
+                    }
+                } else {
+                    if !matches!(self.hit_gate.get(), HitGate::Pending { .. }) {
+                        self.hit_gate.set(HitGate::Pending { since: now });
+                    }
+                    self.hit.snap(0.0);
+                    self.hover_hit.set(HIT_ON);
+                }
+            }
+        }
     }
 
     /// Sets the bar's opacity at once, eases it, or pulses it up and back down after a hold.
@@ -466,7 +586,8 @@ impl Bar {
         let on_thumb = |(across, along): (f32, f32)| {
             in_strip(across, along)
                 && hit_arrow((across, along)) == ArrowHit::None
-                && (!(t.area_reveals || t.arrow > 0.0) || (lo + t.arrow + top..=lo + t.arrow + top + h).contains(&along))
+                && (!(t.area_reveals || t.arrow > 0.0 || t.thumb_only || t.scroll_only)
+                    || (lo + t.arrow + top..=lo + t.arrow + top + h).contains(&along))
         };
         // A bar its hover target reveals shows here only under the pointer on its thumb, which
         // belongs to the target as a ScrollView's thumb mounted in the target's track does.
@@ -565,7 +686,9 @@ impl Bar {
         let a = t.along();
         let scrolled = scrolled && (prev_at.offset[a] - at.offset[a]).abs() > 0.01;
         let (start_r, end_r) = self.arrow_rects(strip_len, shows);
-        self.track.set(self.track_rect(at, strip_len));
+        let track_r = self.track_rect(at, strip_len);
+        self.track.set(track_r);
+        self.hit_rect.set([0.0, 0.0, track_r[2], track_r[3]]);
         self.arrow_start.set(start_r);
         self.arrow_end.set(end_r);
         let (top, h) = t.pill(thumb_along(at, len.max(0.0), style.track.min_thumb, a, t.pixels));
@@ -590,6 +713,7 @@ impl Bar {
         let slot = self.slot_rect(top, h);
         let to = |live: &Live<[f32; 4]>, rect| if glides { live.set(rect) } else { live.snap(rect) };
         to(&self.slot, slot);
+        to(&self.slot_hit, [0.0, 0.0, slot[2], slot[3]]);
         // A scroll leaves the thumb's width alone, so it doesn't cut a widening short.
         if cut || self.thumb_len() != h {
             to(&self.thumb, self.thumb_rect(h));

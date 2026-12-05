@@ -28,6 +28,8 @@ pub(super) const MIN_THUMB: f32 = 24.0;
 pub(super) const HOLD: Duration = Duration::from_millis(750);
 pub(super) const ENTER: Anim = Anim::new(Curve::Spring(Spring::new(0.14, 0.0)));
 pub(super) const LEAVE: Anim = Anim::new(Curve::Spring(Spring::new(0.28, 0.0)));
+/// Dwell delay (s) matching `ENTER`'s response before a hover-revealed overlay takes hits.
+pub(super) const REVEAL_HIT_DELAY: f32 = 0.14;
 /// CSS `transition: opacity 200ms ease`: a new fade starts from where the last one stopped, at
 /// rest, as a CSS transition does, and lands exactly on its end value.
 pub(super) const CSS_FADE: Anim = Anim { blend: Blend::Merge, velocity: Velocity::Zero, ..Anim::new(Curve::tween(0.2, Easing::EASE)) };
@@ -478,6 +480,24 @@ impl ScrollBarStyle {
         self
     }
 
+    /// Places the strip beside the viewport in reserved gutter space instead of over its edge.
+    pub fn gutter(mut self) -> Self {
+        self.track.gutter = true;
+        self
+    }
+
+    /// Captures pointer drags only on the thumb, letting clicks on empty track space pass through.
+    pub fn thumb_only(mut self) -> Self {
+        self.track.thumb_only = true;
+        self
+    }
+
+    /// Reveals an overlay bar only while scrolling (holding while hovered on the shown thumb).
+    pub fn scroll_only(mut self) -> Self {
+        self.track.scroll_only = true;
+        self
+    }
+
     /// The bar along the bottom edge of a viewport that scrolls sideways
     /// ([`El::scroll_x`](rune::El::scroll_x))
     /// rather than down its right edge.
@@ -767,5 +787,10 @@ impl ScrollBarStyle {
 
     pub(crate) fn end_offset(&self) -> f32 {
         self.track.end
+    }
+
+    /// Delay before a hover-revealed overlay strip accepts pointer hits (0 for instant bars).
+    pub(super) fn reveal_hit_delay(&self) -> f32 {
+        if self.track.enter == Anim::INSTANT { 0.0 } else { REVEAL_HIT_DELAY }
     }
 }
