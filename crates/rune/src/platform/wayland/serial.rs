@@ -255,7 +255,9 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 if info.pointer_focus == Some(surface) {
                     info.pointer_focus = None;
                 }
-                if info.last_input.is_some_and(|e| e.kind == InputKind::Pointer && e.surface == Some(surface)) {
+                if info.last_input.is_some_and(|e| {
+                    e.kind == InputKind::Pointer && (e.surface == Some(surface) || e.surface.is_none())
+                }) {
                     info.last_input = None;
                 }
             }
@@ -301,7 +303,9 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 if info.keyboard_focus == Some(surface) {
                     info.keyboard_focus = None;
                 }
-                if info.last_input.is_some_and(|e| e.kind == InputKind::Keyboard && e.surface == Some(surface)) {
+                if info.last_input.is_some_and(|e| {
+                    e.kind == InputKind::Keyboard && (e.surface == Some(surface) || e.surface.is_none())
+                }) {
                     info.last_input = None;
                 }
             }

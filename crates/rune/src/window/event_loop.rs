@@ -291,6 +291,8 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if let Some(ptr) = wayland_display_ptr {
         crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
+        crate::platform::wayland::drop::mark_display_dead(ptr);
+        crate::platform::wayland::serial::wire::mark_display_dead(ptr);
     }
     // The windows' interaction timing queued its last rollups as they closed.
     crate::tooling::interaction::flush();

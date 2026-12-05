@@ -206,6 +206,18 @@ impl WorkerSlot {
         sender.send(Request::WriteDirect { offer, reply }).is_ok()
     }
 
+    /// Advances the write generation after a direct UI-thread write (Wayland focused
+    /// `wl_data_device`) so any in-flight encode is superseded and, if the worker is already
+    /// running, its secret hold / lost notice / pill state is released without spawning a thread.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    pub(super) fn note_external_write(&self) {
+        let state = lock(&self.inner.state);
+        state.latest_write.fetch_add(1, Ordering::AcqRel);
+        if let Some(worker) = &state.worker {
+            worker.sender.send(Request::SupersedeWrite).ok();
+        }
+    }
+
     pub(super) fn set_keep_alive(&self, keep_alive: Option<Duration>) {
         let mut state = lock(&self.inner.state);
         if state.keep_alive == keep_alive {
@@ -336,6 +348,8 @@ fn reply_no_clipboard(request: Request) {
         }
         #[cfg(any(target_os = "linux", test))]
         Request::ReadPrimaryDirect { reply } => { reply.send(None).ok(); }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        Request::SupersedeWrite => {}
         Request::Clear(_) | Request::Shutdown | Request::Wake => {}
     }
 }
@@ -390,6 +404,11 @@ fn run_worker<B: Backend>(
         };
         if matches!(request, Request::Shutdown) { break; }
         if matches!(request, Request::Wake) { continue; }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        if matches!(request, Request::SupersedeWrite) && clipboard.is_none() && core.is_idle() {
+            idle_since = Some(crate::time::now());
+            continue;
+        }
         if matches!(request, Request::Clear(_)) && core.hold.is_free() {
             if !clipboard.as_ref().is_some_and(Backend::holds_selection) {
                 idle_since = Some(crate::time::now());

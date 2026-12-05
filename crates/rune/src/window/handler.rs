@@ -312,27 +312,31 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let now = crate::time::now();
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            let primary_watch = wayland
-                && !event_loop.exiting()
-                && crate::platform::wayland::primary_selection::wire::needs_wake_on_read();
+            let (primary_watch, primary_pending, clipboard_watch, clipboard_pending) =
+                if wayland && !event_loop.exiting() {
+                    let pw = crate::platform::wayland::primary_selection::wire::needs_wake_on_read();
+                    let pp = pw && crate::platform::wayland::primary_selection::wire::has_pending_events();
+                    let cw = crate::platform::wayland::drop::needs_clipboard_wake();
+                    let cp = cw && crate::platform::wayland::drop::has_pending_clipboard_events();
+                    (pw, pp, cw, cp)
+                } else {
+                    (false, false, false, false)
+                };
             #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            let primary_watch = false;
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            let primary_pending = primary_watch
-                && crate::platform::wayland::primary_selection::wire::has_pending_events();
-            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            let primary_pending = false;
+            let (primary_watch, primary_pending, clipboard_watch, clipboard_pending) = (false, false, false, false);
             let has_display_watch = wayland
                 && !event_loop.exiting()
                 && (display_queue::has_watches()
                     || this.display_watch.needs_wayland_wake()
                     || this.session_lock.needs_wayland_wake()
-                    || primary_watch);
+                    || primary_watch
+                    || clipboard_watch);
             let has_pending_display = has_display_watch
                 && (display_queue::has_pending()
                     || this.display_watch.has_pending_wayland_events()
                     || this.session_lock.has_pending_wayland_events()
-                    || primary_pending);
+                    || primary_pending
+                    || clipboard_pending);
             let effects = wayland_wake::about_to_wait(&mut this.wayland_wake, &this.hosts, has_display_watch, has_pending_display);
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
@@ -368,7 +372,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
             && let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
             && let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw()
         {
-            crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.display.as_ptr() as usize);
+            let ptr = wl.display.as_ptr() as usize;
+            crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
+            crate::platform::wayland::drop::mark_display_dead(ptr);
+            crate::platform::wayland::serial::wire::mark_display_dead(ptr);
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let has_display_error = false;

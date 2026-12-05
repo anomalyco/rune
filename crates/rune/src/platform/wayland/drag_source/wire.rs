@@ -257,6 +257,22 @@ impl DragSourceWire {
         }
     }
 
+    /// Stops writer threads and forgets every Wayland proxy without touching `libwayland-client`,
+    /// used when the foreign display connection has already failed or closed.
+    pub(in crate::platform::wayland) fn abandon_dead_display(&mut self) {
+        self.pending_fds.clear();
+        for (_, mut live) in self.sources.drain() {
+            ActiveWriter::cancel_and_join_all(&mut live.writers);
+            std::mem::forget(live.icon);
+            std::mem::forget(live.source);
+        }
+        for (_, done) in self.pending_done.drain() {
+            report_done(done, DragOutcome::Cancelled);
+        }
+        std::mem::forget(self.shm.take());
+        std::mem::forget(self.compositor.take());
+    }
+
     pub(in crate::platform::wayland) fn on_shutdown(
         &mut self,
         conn: &Connection,
@@ -264,17 +280,7 @@ impl DragSourceWire {
         needs_flush: &mut bool,
     ) {
         if crate::platform::wayland::foreign_connection_is_dead(conn) {
-            self.pending_fds.clear();
-            for (_, mut live) in self.sources.drain() {
-                ActiveWriter::cancel_and_join_all(&mut live.writers);
-                std::mem::forget(live.icon);
-                std::mem::forget(live.source);
-            }
-            for (_, done) in self.pending_done.drain() {
-                report_done(done, DragOutcome::Cancelled);
-            }
-            std::mem::forget(self.shm.take());
-            std::mem::forget(self.compositor.take());
+            self.abandon_dead_display();
             return;
         }
         let effects = machine::step(&mut self.state, Event::Shutdown);

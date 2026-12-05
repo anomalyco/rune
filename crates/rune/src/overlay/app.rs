@@ -958,6 +958,9 @@ impl<T: 'static> Overlay<T> {
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod tests;
+#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[path = "clipboard_tests.rs"]
+mod clipboard_tests;
 #[cfg(test)]
 #[path = "primary_selection_tests.rs"]
 mod primary_selection_tests;
