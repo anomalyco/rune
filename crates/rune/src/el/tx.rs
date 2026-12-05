@@ -126,6 +126,8 @@ pub struct Tx {
     pub(crate) blur: bool,
     /// `Tx::focus_visible`.
     pub(crate) focus_visible: bool,
+    /// `Tx::keyboard_focus_only`.
+    pub(crate) keyboard_focus_only: bool,
     /// `Tx::assistive_technology`.
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.

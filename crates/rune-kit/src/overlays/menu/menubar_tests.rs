@@ -56,6 +56,11 @@ struct BarApp {
     non_blocking: bool,
     wheel_dismiss: bool,
     rtl: bool,
+    keyboard_focus_only: bool,
+    blur_on_close: bool,
+    focus_on_save: Option<&'static str>,
+    last_tx_kfo: Option<bool>,
+    window_keys: Vec<Key>,
     changes: Vec<Option<String>>,
     selected: Vec<String>,
     canvas_clicks: usize,
@@ -64,7 +69,10 @@ struct BarApp {
     tx_announced: bool,
 }
 
-fn bar_view(s: &BarApp, _: &mut Cx<BarApp>) -> El {
+fn bar_view(s: &BarApp, cx: &mut Cx<BarApp>) -> El {
+    if s.keyboard_focus_only {
+        cx.keyboard_focus_only();
+    }
     let k = Kit::neutral(true);
     let mut layer = Vec::new();
 
@@ -102,9 +110,12 @@ fn bar_view(s: &BarApp, _: &mut Cx<BarApp>) -> El {
                 .submenu(share_entries, s.share_open)
                 .on_submenu(|s: &mut BarApp, open| s.share_open = open),
         )
-        .item(MenuItem::new("Save").key("file-save").on_select(|s: &mut BarApp| {
+        .item(MenuItem::new("Save").key("file-save").on_select_tx(|s: &mut BarApp, tx| {
             s.selected.push("file-save".into());
             s.open = None;
+            if let Some(target) = s.focus_on_save {
+                tx.focus(target, true);
+            }
         }));
 
     let edit = Menu::new("edit")
@@ -139,7 +150,11 @@ fn bar_view(s: &BarApp, _: &mut Cx<BarApp>) -> El {
         .on_open_change_tx(|s: &mut BarApp, open: Option<&str>, tx| {
             s.open = open.map(str::to_owned);
             s.changes.push(s.open.clone());
+            s.last_tx_kfo = Some(tx.keyboard_focus_only());
             s.tx_announced = true;
+            if open.is_none() && s.blur_on_close {
+                tx.blur();
+            }
             tx.instant();
         })
         .menu(MenubarMenu::new("File", file))
@@ -168,7 +183,20 @@ fn bar_view(s: &BarApp, _: &mut Cx<BarApp>) -> El {
                 .on_middle_press(|s: &mut BarApp, _| s.canvas_middle += 1),
         );
 
-    let body = col().w_full().h_full().child(row().w_full().h(36.0).px(12.0).center_y().child(bar)).child(canvas);
+    let body = col()
+        .w_full()
+        .h_full()
+        .child(row().w_full().h(36.0).px(12.0).center_y().child(bar))
+        .child(canvas)
+        .children(s.keyboard_focus_only.then(|| {
+            el().key("opt-in-btn")
+                .role("button")
+                .label("Opt in")
+                .absolute(420.0, 160.0)
+                .size(120.0, 28.0)
+                .focusable(true)
+                .focus_on_press()
+        }));
     let tree = root(body, layer);
     if s.rtl { tree.dir(Direction::Rtl) } else { tree }
 }
@@ -624,4 +652,231 @@ fn accessibility_tree_exposes_menubar_direct_menuitems_states_and_menu_names() {
         .filter_map(|n| n.get("t").and_then(|v| v.as_str()))
         .collect();
     assert_eq!(direct_items, vec!["File", "Edit", "Format", "Tools", "View"]);
+}
+
+#[test]
+fn keyboard_focus_only_pointer_dismiss_drops_focus_and_preserves_window_shortcuts() {
+    let mut rt = make_rt(BarApp { keyboard_focus_only: true, ..Default::default() });
+    rt.on_key = Some(|s, ev, _| {
+        s.window_keys.push(ev.key.clone());
+        false
+    });
+
+    // Pointer open + re-click active trigger (blocking scrim) drops focus so Space hits window on_key.
+    click_key(&mut rt, "file-trigger");
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    assert_eq!(rt.state.last_tx_kfo, Some(true));
+    click_key(&mut rt, "file-trigger");
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt), None, "re-clicking active trigger must drop focus");
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.open, None, "Space must not reopen menubar trigger after pointer dismiss");
+    assert_eq!(rt.state.window_keys, vec![Key::Text(" ".into())]);
+
+    // Primary, secondary, middle, wheel, and disabled-placeholder clicks on scrim all drop focus.
+    click_key(&mut rt, "file-trigger");
+    rt.pointer_down(500.0, 300.0);
+    rt.pointer_up(500.0, 300.0);
+    settle(&mut rt);
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    click_key(&mut rt, "file-trigger");
+    rt.secondary_down(500.0, 300.0);
+    rt.secondary_up(500.0, 300.0);
+    settle(&mut rt);
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    // Even after arrowing inside the menu (keyboard modality), middle/wheel/re-click drop focus.
+    click_key(&mut rt, "file-trigger");
+    press_key(&mut rt, Key::Down);
+    assert!(focused_visible(&rt));
+    rt.button_down(500.0, 300.0, PointerButton::Middle);
+    rt.button_up(500.0, 300.0, PointerButton::Middle);
+    settle(&mut rt);
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    rt.update(|s, _| s.wheel_dismiss = true);
+    settle(&mut rt);
+    click_key(&mut rt, "file-trigger");
+    press_key(&mut rt, Key::Down);
+    rt.wheel(500.0, 300.0, -80.0);
+    settle(&mut rt);
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    click_key(&mut rt, "file-trigger");
+    press_key(&mut rt, Key::Down);
+    click_key(&mut rt, "file-trigger");
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    click_key(&mut rt, "file-trigger");
+    click_key(&mut rt, "format-trigger");
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    // Selecting a menu item by pointer (same-frame and split down/up) drops focus without tx.blur().
+    click_key(&mut rt, "file-trigger");
+    click_key(&mut rt, "file-new");
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt), None, "same-frame pointer item select must drop focus");
+
+    click_key(&mut rt, "file-trigger");
+    let (nx, ny) = rt.find("file-new").unwrap();
+    rt.pointer_move(nx, ny);
+    settle(&mut rt);
+    rt.pointer_down(nx, ny);
+    rt.frame(0.0);
+    rt.pointer_up(nx, ny);
+    settle(&mut rt);
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    // Hover-switching to a sibling menu and selecting an item by pointer drops focus.
+    click_key(&mut rt, "file-trigger");
+    let (ex, ey) = rt.find("edit-trigger").unwrap();
+    rt.pointer_move(ex, ey);
+    settle(&mut rt);
+    assert_eq!(rt.state.open.as_deref(), Some("edit"));
+    click_key(&mut rt, "edit-undo");
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    // Selecting a submenu item by pointer drops focus.
+    click_key(&mut rt, "file-trigger");
+    rt.update(|s, _| s.share_open = true);
+    settle(&mut rt);
+    let (sx, sy) = rt.find("share-mail").unwrap();
+    rt.pointer_move(sx, sy);
+    settle(&mut rt);
+    click_key(&mut rt, "share-mail");
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    // Non-blocking dismiss: trigger re-click and canvas click drop focus; focus_on_press keeps focus.
+    rt.update(|s, _| s.non_blocking = true);
+    settle(&mut rt);
+    click_key(&mut rt, "file-trigger");
+    click_key(&mut rt, "file-trigger");
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    click_key(&mut rt, "file-trigger");
+    rt.pointer_down(500.0, 300.0);
+    rt.pointer_up(500.0, 300.0);
+    settle(&mut rt);
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+    assert_eq!(rt.state.canvas_clicks, 1);
+
+    click_key(&mut rt, "file-trigger");
+    click_key(&mut rt, "opt-in-btn");
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("opt-in-btn"));
+}
+
+#[test]
+fn keyboard_focus_only_preserves_keyboard_return_explicit_focus_and_tx_blur_override() {
+    let mut rt = make_rt(BarApp { keyboard_focus_only: true, ..Default::default() });
+
+    // Keyboard open + Escape still returns focus to the trigger with its keyboard ring.
+    rt.update(|_, tx| tx.focus("file-trigger", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    assert!(focused_visible(&rt));
+
+    // Keyboard open + Enter on an item still returns focus to the trigger with its ring.
+    press_key(&mut rt, Key::Enter);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    assert!(focused_visible(&rt));
+
+    // Pointer open + Escape returns focus to the trigger with its ring.
+    rt.update(|_, tx| tx.blur());
+    settle(&mut rt);
+    click_key(&mut rt, "file-trigger");
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    assert!(focused_visible(&rt));
+
+    // Explicit tx.focus inside an item's on_select_tx wins over pointer-dismiss drop.
+    rt.update(|s, tx| {
+        s.focus_on_save = Some("edit-trigger");
+        tx.blur();
+    });
+    settle(&mut rt);
+    click_key(&mut rt, "file-trigger");
+    click_key(&mut rt, "file-save");
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("edit-button"));
+    assert!(focused_visible(&rt));
+
+    // Without Cx::keyboard_focus_only(), pointer re-click keeps returning focus unless on_open_change_tx blurs.
+    let mut default_rt = make_rt(BarApp::default());
+    click_key(&mut default_rt, "file-trigger");
+    assert_eq!(default_rt.state.last_tx_kfo, Some(false));
+    click_key(&mut default_rt, "file-trigger");
+    assert_eq!(focused_key(&default_rt).as_deref(), Some("file-button"));
+    assert!(!focused_visible(&default_rt));
+
+    default_rt.update(|s, _| s.blur_on_close = true);
+    settle(&mut default_rt);
+    click_key(&mut default_rt, "file-trigger");
+    click_key(&mut default_rt, "file-trigger");
+    assert_eq!(focused_key(&default_rt), None, "tx.blur() in on_open_change_tx must beat scrim return_focus");
+
+    default_rt.update(|s, _| s.non_blocking = true);
+    settle(&mut default_rt);
+    click_key(&mut default_rt, "file-trigger");
+    click_key(&mut default_rt, "file-trigger");
+    assert_eq!(focused_key(&default_rt), None, "tx.blur() in on_open_change_tx must beat trigger return_focus");
+}
+
+#[test]
+fn keyboard_focus_only_empty_menu_and_opt_in_trigger_focus_policy() {
+    #[derive(Default)]
+    struct Edge {
+        open: Option<String>,
+    }
+    fn view(s: &Edge, cx: &mut Cx<Edge>) -> El {
+        cx.keyboard_focus_only();
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let opt_in = row().key("opt-custom-btn").h(24.0).px(8.0).center_y().focus_on_press().child(text("Opt"));
+        let bar = Menubar::new("edge-bar")
+            .open(s.open.as_deref())
+            .on_open_change(|s: &mut Edge, open| s.open = open.map(str::to_owned))
+            .menu(MenubarMenu::new("Empty", Menu::new("empty")))
+            .menu(
+                MenubarMenu::new("Opt", Menu::new("opt").item(MenuItem::new("Go").key("opt-go").on_select(|s: &mut Edge| s.open = None)))
+                    .trigger(opt_in),
+            )
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().child(bar), layer)
+    }
+    let mut rt = Runtime::new(Edge::default(), view, (360.0, 200.0), Env::new(true, 1.0));
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    // Empty menu opened by pointer does not focus its trigger under Cx::keyboard_focus_only().
+    click_key(&mut rt, "empty-trigger");
+    assert_eq!(rt.state.open.as_deref(), Some("empty"));
+    assert_eq!(focused_key(&rt), None);
+    click_key(&mut rt, "empty-trigger");
+    assert_eq!((rt.state.open.as_deref(), focused_key(&rt)), (None, None));
+
+    // Empty menu opened by keyboard still focuses its trigger with a keyboard ring.
+    rt.update(|_, tx| tx.focus("empty-trigger", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.open.as_deref(), Some("empty"));
+    assert_eq!(focused_key(&rt).as_deref(), Some("empty-button"));
+    assert!(focused_visible(&rt));
+    press_key(&mut rt, Key::Escape);
+
+    // Custom trigger opted in with focus_on_press() still receives focus on pointer re-click.
+    rt.update(|_, tx| tx.blur());
+    settle(&mut rt);
+    click_key(&mut rt, "opt-trigger");
+    click_key(&mut rt, "opt-trigger");
+    assert_eq!(rt.state.open, None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("opt-custom-btn"));
 }

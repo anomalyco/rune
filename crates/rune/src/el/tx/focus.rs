@@ -56,12 +56,25 @@ impl Tx {
     /// same change (a dialog a menu's pick opens) keeps focus, and as it closes hands it back to
     /// where focus was before that change, as a web dialog that opened from a menu item records
     /// that item: when it's gone, nothing has focus. Focus this change already asked for (a
-    /// pick that focused something with [`Tx::focus`]) stays asked, as a web menu's restore
-    /// finds focus moved outside the menu and leaves it.
+    /// pick that focused something with [`Tx::focus`]) or an explicit [`Tx::blur`] stays asked, as
+    /// a web menu's restore finds focus moved or cleared outside the menu and leaves it. A
+    /// non-ring hand-back (`ring == false`) under pointer modality drops focus instead of focusing
+    /// a non-textbox target suppressed by [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only)
+    /// or [`El::keyboard_focus_only`](crate::El::keyboard_focus_only) (unless marked
+    /// [`El::focus_on_press`](crate::El::focus_on_press)).
     pub fn return_focus(&mut self, key: impl Into<String>, ring: bool) {
-        if self.cold().and_then(|cold| cold.focus_to.as_ref()).is_none_or(|(.., ask)| *ask == FocusAsk::Return) {
+        if !self.blur
+            && self.cold().and_then(|cold| cold.focus_to.as_ref()).is_none_or(|(.., ask)| *ask == FocusAsk::Return)
+        {
             self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::Return));
         }
+    }
+
+    /// Whether this window enables [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only),
+    /// keeping pointer presses off non-textbox controls unless marked
+    /// [`El::focus_on_press`](crate::El::focus_on_press).
+    pub fn keyboard_focus_only(&self) -> bool {
+        self.keyboard_focus_only
     }
 
     /// Whether keyboard focus was showing its ring (`:focus-visible`) as this event arrived

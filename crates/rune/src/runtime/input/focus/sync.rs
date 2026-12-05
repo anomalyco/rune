@@ -36,6 +36,10 @@ impl RuntimeCore {
                 Some((j, k))
             })
         };
+        let pointer_return_blocked = |j: usize| {
+            !self.kbd.focus.keyboard() && !self.allows_press_focus(&nodes[j]) && nodes[j].input.is_none()
+        };
+        let mut restore_suppressed = false;
         let restore = (!blurred).then(|| self.tree.nodes.iter().enumerate().rev().find_map(|(i, old)| {
             let key = old.focus.return_to.as_deref()?;
             if self.subtree_exiting(i) || nodes.iter().any(|n| n.path == old.path) { return None; }
@@ -63,6 +67,10 @@ impl RuntimeCore {
                     .map(|j| (j, first_link(j)))
             });
             let (j, link) = by_key.or_else(|| link_target(key).map(|(j, k)| (j, Some(k))))?;
+            if pointer_return_blocked(j) {
+                restore_suppressed = true;
+                return None;
+            }
             Some((nodes[j].path.clone(), link))
         })).flatten();
         // With `Cx::focus_into_popovers`, a non-modal dialog (a popover) mounting while the
@@ -87,6 +95,7 @@ impl RuntimeCore {
         }).flatten();
         // `Tx::focus`: the first shown element with the key, or its first focusable child,
         // else a shown text's `Link` with that id.
+        let mut return_suppressed = false;
         let asked = asked.and_then(|(key, ring, ask)| {
             let by_key = (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j))
                 .and_then(|anchor| {
@@ -95,6 +104,10 @@ impl RuntimeCore {
                         .map(|j| (j, first_link(j)))
                 });
             let (j, link) = by_key.or_else(|| link_target(key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
+                return_suppressed = true;
+                return None;
+            }
             Some((nodes[j].path.clone(), link, ring, ask))
         });
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
@@ -124,20 +137,23 @@ impl RuntimeCore {
         let newly_requested = |p: &str, edit: &crate::edit::TextEdit| {
             !self.kbd.focus.is(p) && !was_focused(edit, p)
         };
+        let drop_return = (restore.is_none() && restore_suppressed)
+            || (asked.is_none() && return_suppressed);
+        let keep_focus = !blurred && !drop_return;
         let next = requested.clone().find(|&(p, edit)| newly_requested(p, edit))
             .or_else(|| virtual_req().filter(|&(p, edit)| newly_requested(p, edit)).min_by_key(|&(p, _)| p))
             .map(|(p, _)| p.to_owned())
             .or_else(|| asked.as_ref().map(|(p, ..)| p.clone()))
             .or_else(|| restore.as_ref().map(|(p, _)| p.clone()))
             .or_else(|| entered.clone())
-            .or_else(|| (!blurred).then(|| self.kbd.focus.owned().filter(|p| nodes.iter().enumerate().any(|(j, n)| &n.path == p
+            .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| nodes.iter().enumerate().any(|(j, n)| &n.path == p
                 && (self.takes_focus(n) || (!n.focus.disabled && !n.focus.opt_out && n.input.as_ref().is_some_and(|i| i.edit.focused)))
                 && (node_sized(nodes, j) || n.input.is_some())
                 && node_visible(nodes, j)
                 && !ancestor_disabled(nodes, j))
                 || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused))).flatten())
-            .or_else(|| (!blurred).then(|| requested.into_iter().next().or_else(|| virtual_req().min_by_key(|&(p, _)| p)).map(|(p, _)| p.to_owned())).flatten())
-            .or_else(|| (!blurred && !no_focus_rescue).then(|| self.focus_fallback(nodes)).flatten());
+            .or_else(|| keep_focus.then(|| requested.into_iter().next().or_else(|| virtual_req().min_by_key(|&(p, _)| p)).map(|(p, _)| p.to_owned())).flatten())
+            .or_else(|| (keep_focus && !no_focus_rescue).then(|| self.focus_fallback(nodes)).flatten());
         // State may have deleted a row. Only the new view's accessors are valid now.
         // Use the same focus path as input events, then restore the old presentation
         // tree so apply can retain its exit visuals.
@@ -147,6 +163,7 @@ impl RuntimeCore {
         let keep_entry = explicit.is_none() && next.as_deref() == self.kbd.focus.path();
         let keyboard = explicit.map_or_else(|| self.kbd.focus.keyboard(), |(_, _, ring, _)| *ring);
         self.kbd.set_focus_returned(matches!(explicit, Some((_, _, _, crate::el::FocusAsk::Return))));
+        if drop_return && next.is_none() { self.kbd.focus_before_commit = None; }
         if asked.is_none() && let Some(owed) = waits { self.kbd.focus_owed = Some(owed); }
         let old_path = self.kbd.focus.owned();
         let moved = old_path.as_deref() != next.as_deref();
@@ -174,13 +191,13 @@ impl RuntimeCore {
             if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
         }
-        if (blurred || no_focus_rescue) && self.kbd.focus.path().is_none() {
-            // An explicit blur or `Cx::no_focus_rescue` hands nothing on from a gone control.
-            // Keep `blurred` intact while a pointer press is held unless this was an explicit
-            // `Tx::blur`, so a scrim press that closes an `El::focus_return` popover still
-            // sees what was blurred on pointer-up.
+        if (blurred || drop_return || no_focus_rescue) && self.kbd.focus.path().is_none() {
+            // An explicit blur, suppressed pointer focus-return, or `Cx::no_focus_rescue` hands
+            // nothing on from a gone control. Keep `blurred` intact while a pointer press is held
+            // unless this was an explicit `Tx::blur` or suppressed focus-return, so a scrim press
+            // that closes an `El::focus_return` popover still sees what was blurred on pointer-up.
             self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
-            if blurred {
+            if blurred || drop_return {
                 self.kbd.focus.step(focus_machine::FocusEvent::Settled);
             }
         }
