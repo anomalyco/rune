@@ -158,16 +158,16 @@ fn taskbar_created_deletes_before_adding_and_update_preserves_pending_icon() {
     assert_eq!(context.icon_state.get(), IconState::Pending);
 
     // TaskbarCreated must delete before adding and register the swapped icon handle.
-    let mut sequence = Vec::new();
+    let sequence = RefCell::new(Vec::new());
     handle_taskbar_created(
         &context,
-        || sequence.push((NIM_DELETE, context.icon.get())),
+        || sequence.borrow_mut().push((NIM_DELETE, context.icon.get())),
         || {
-            sequence.push((NIM_ADD, context.icon.get()));
+            sequence.borrow_mut().push((NIM_ADD, context.icon.get()));
             true
         },
     );
-    assert_eq!(sequence, vec![(NIM_DELETE, second), (NIM_ADD, second)]);
+    assert_eq!(sequence.into_inner(), vec![(NIM_DELETE, second), (NIM_ADD, second)]);
     assert_eq!(context.icon_state.get(), IconState::Registered);
 
     // Subsequent updates use NIM_MODIFY once registered.
@@ -187,25 +187,25 @@ fn taskbar_created_deletes_before_adding_and_update_preserves_pending_icon() {
 
 #[test]
 fn cancel_active_menu_falls_back_to_cancel_mode_only_when_end_menu_fails() {
-    let mut log = Vec::new();
+    let log = RefCell::new(Vec::new());
     cancel_active_menu_with(
         || {
-            log.push("end_menu_ok");
+            log.borrow_mut().push("end_menu_ok");
             true
         },
-        || log.push("cancel_mode"),
+        || log.borrow_mut().push("cancel_mode"),
     );
-    assert_eq!(log, vec!["end_menu_ok"]);
+    assert_eq!(*log.borrow(), vec!["end_menu_ok"]);
 
-    log.clear();
+    log.borrow_mut().clear();
     cancel_active_menu_with(
         || {
-            log.push("end_menu_fail");
+            log.borrow_mut().push("end_menu_fail");
             false
         },
-        || log.push("cancel_mode"),
+        || log.borrow_mut().push("cancel_mode"),
     );
-    assert_eq!(log, vec!["end_menu_fail", "cancel_mode"]);
+    assert_eq!(log.into_inner(), vec!["end_menu_fail", "cancel_mode"]);
 }
 
 #[test]
