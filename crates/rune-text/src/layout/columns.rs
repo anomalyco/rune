@@ -202,8 +202,11 @@ impl ColumnLayout {
         let n_f = count as f32;
         let gap_px = if count > 1 { config.gap() * scale } else { 0.0 };
         let gutters = gap_px * (n_f - 1.0);
-        let lfw = layout.full_width();
-        let lw = layout.width();
+        // Parley shapes a synthetic space for "" to hold strut metrics; treat contentless
+        // layouts as zero-width so empty multi-column text never reports synthetic space + gutters.
+        let has_content = super::line_metrics::layout_has_content(&layout);
+        let lfw = if has_content { layout.full_width() } else { 0.0 };
+        let lw = if has_content { layout.width() } else { 0.0 };
         let col_w = match max_width {
             Some(w) => ((w - gutters) / n_f).max(0.0),
             None => lfw,

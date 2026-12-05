@@ -132,18 +132,40 @@ fn window_hit_regions_maps_through_zoom_and_preserves_view_hit_regions() {
     assert_eq!(overlay.rt.state.chevron_clicks, 1, "window click divided by zoom hits chevron");
 
     // Dynamic zoom updates: 0.8, 0.75, 1.5, and back to 1.0.
+    // At scale 0.8, `64 * 0.8 = 51.2` is non-integer, so paint lands non-multiple-of-5 extents
+    // (chevron's 24x16) on the 1/64-device-pixel grid before `window_hit_regions` scales by zoom.
     overlay.rt.update(|s, _| s.zoom = 0.8);
     overlay.rt.frame(0.0);
-    assert_rects_eq(overlay.rt.hit_regions(), &view_expected, "view regions at zoom 0.8");
-    assert_rects_eq(
-        &window_hit_regions(overlay.rt.core()),
-        &[
-            [0.0, 0.0, 80.0, 16.0],
-            [8.0, 3.2, 24.0, 11.2],
-            [176.0, 6.4, 195.2, 19.2],
+    let view_08 = [
+        [0.0, 0.0, 100.0, 20.0],
+        [10.0, 4.0, 30.0, 14.0],
+        [
+            220.0,
+            8.0,
+            220.0 + rune_motion::snap::grid(24.0, 0.8),
+            8.0 + rune_motion::snap::grid(16.0, 0.8),
         ],
-        "window regions at zoom 0.8",
+    ];
+    assert_rects_eq(overlay.rt.hit_regions(), &view_08, "view regions at zoom 0.8");
+    let z08 = window_hit_regions(overlay.rt.core());
+    assert_rects_eq(
+        &z08,
+        &view_08.map(|r| r.map(|v| v * 0.8)),
+        "window regions at zoom 0.8 (exact to_window)",
     );
+    let win_08_unsnapped = [
+        [0.0, 0.0, 80.0, 16.0],
+        [8.0, 3.2, 24.0, 11.2],
+        [176.0, 6.4, 195.2, 19.2],
+    ];
+    for (i, (a, e)) in z08.iter().zip(win_08_unsnapped.iter()).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - e[c]).abs() <= 0.5 / 64.0 + 1e-5,
+                "window regions at zoom 0.8: rect[{i}][{c}] exceeded half-quantum snap: got {a:?}, expected ~{e:?}",
+            );
+        }
+    }
 
     overlay.rt.update(|s, _| s.zoom = 0.75);
     overlay.rt.frame(0.0);

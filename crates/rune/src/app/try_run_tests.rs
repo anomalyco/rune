@@ -333,6 +333,7 @@ const CHILD_MODE_ENV: &str = "RUNE_TRY_RUN_CHILD_MODE";
 #[test]
 fn child_app_run_exit_codes() {
     let Some(mode) = std::env::var_os(CHILD_MODE_ENV) else { return };
+    let _turn = crate::tooling::headless_run::test_turn();
     match mode.to_string_lossy().as_ref() {
         "help" => scene_app(None).args(["--help".into()]).run(),
         "bad-flag" => scene_app(None).args(["--size".into(), "bad".into()]).run(),

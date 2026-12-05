@@ -337,7 +337,7 @@ impl RuntimeCore {
                     None => self.scene.clear_transition_motion(id),
                 }
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
-            } else if tx.commit.lands() { self.scene.land_waiting(id); }
+            } else if tx.commit.lands() { self.scene.enter_now(id); }
             self.scene.set_ride_trailing(id, nodes[i].vis_flags.ride_trailing());
             let rides_i = rides_y.get(i).copied().unwrap_or(false);
             if fit_ride != 0.0 || !anchor_unchanged {
