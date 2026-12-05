@@ -568,8 +568,8 @@ pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u
 }
 
 /// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
-/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs).
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs and `Pixels::to_rgba` /
+/// `Pixels::with_copy_pixels` on Display P3 `Pixels` buffers).
 pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
     let srgb = &*SRGB;
     for p in rgba.as_chunks_mut::<4>().0 {

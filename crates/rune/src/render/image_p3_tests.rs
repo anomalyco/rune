@@ -7,7 +7,7 @@ use crate::render::{
     Gpu, KIND_IMAGE, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, cpu_boot,
     instance::shader_consts as sc,
 };
-use crate::{Color, ColorGamut, Env, ImageCache, ImageFilter, PixelsWrap, Runtime, el, row};
+use crate::{Color, ColorGamut, Env, ImageCache, ImageFilter, Pixels, PixelsWrap, Runtime, el, row};
 
 fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
@@ -325,4 +325,169 @@ fn display_p3_image_on_linear_8bit_srgb_target_clamps_cleanly() {
         warm[0].abs_diff(213) <= 1 && warm[1].abs_diff(115) <= 1 && warm[2].abs_diff(42) <= 1 && warm[3] == 255,
         "P3 warm orange on 8-bit linear-blend surface: {warm:?}",
     );
+}
+
+#[test]
+fn display_p3_pixels_set_shared_and_set_gamut_render_matching_color_p3_and_png() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Straight-alpha 4x1 Display P3 strip via Pixels::set_shared_gamut.
+    let shared_px = Pixels::new();
+    let shared_bytes: Arc<[u8]> = Arc::from([
+        255u8, 0, 0, 255,
+        0, 255, 0, 255,
+        255, 0, 0, 128,
+        200, 120, 60, 255,
+    ]);
+    shared_px.set_shared_gamut(4, 1, shared_bytes, ColorGamut::DisplayP3);
+    assert_eq!(shared_px.gamut(), ColorGamut::DisplayP3);
+
+    // Owned 1x1 Display P3 red via Pixels::set_gamut.
+    let owned_p3 = Pixels::new();
+    owned_p3.set_gamut(1, 1, vec![255, 0, 0, 255], ColorGamut::DisplayP3);
+    assert_eq!(owned_p3.gamut(), ColorGamut::DisplayP3);
+
+    // Default 1x1 sRGB red via Pixels::set (baseline: must stay unclamped at (1, 0, 0)).
+    let srgb_px = Pixels::new();
+    srgb_px.set(1, 1, vec![255, 0, 0, 255]);
+    assert_eq!(srgb_px.gamut(), ColorGamut::Srgb);
+
+    // Reference decoded Display P3 PNG red via ImageCache::load.
+    let png_img = cache.load(encode_display_p3_png(1, 1, &[255, 0, 0, 255]));
+    assert_eq!(png_img.wait(), Ok([1, 1]));
+
+    // Layout (96x16):
+    // [0..64]:  shared_px 4x1 P3 strip nearest (16px per pixel)
+    // [64..72]: owned_p3 1x1 P3 red nearest
+    // [72..80]: png_img 1x1 P3 red nearest
+    // [80..88]: Color::p3(1, 0, 0) swatch
+    // [88..96]: srgb_px 1x1 sRGB red nearest
+    let (w, h) = (96u32, 16u32);
+    let mut rt = Runtime::new(
+        (shared_px.clone(), owned_p3, png_img, srgb_px),
+        |(shared, owned, png, srgb), _| {
+            row()
+                .size(96.0, 16.0)
+                .fill(Color::BLACK)
+                .child(el().size(64.0, 16.0).pixels(shared).image_filter(ImageFilter::Nearest))
+                .child(el().size(8.0, 16.0).pixels(owned).image_filter(ImageFilter::Nearest))
+                .child(el().size(8.0, 16.0).pixels(png.pixels()).image_filter(ImageFilter::Nearest))
+                .child(el().size(8.0, 16.0).fill(Color::p3(1.0, 0.0, 0.0)))
+                .child(el().size(8.0, 16.0).pixels(srgb).image_filter(ImageFilter::Nearest))
+        },
+        (w as f32, h as f32),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+
+    let imgs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    assert_eq!(imgs.len(), 4);
+    assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3);
+    assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3);
+    assert_eq!(
+        imgs[2].params[2] as u32,
+        sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3,
+    );
+    assert_eq!(imgs[3].params[2] as u32, sc::IMAGE_FLAG_NEAREST);
+
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let mut renderer = Renderer::new(&gpu.device, format);
+    let target = Offscreen::with_format(&gpu.device, w, h, format);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let bytes = target.read(&gpu.device);
+    let sample = |x: u32, y: u32| -> [f32; 4] {
+        let at = ((y * w + x) * 8) as usize;
+        [
+            half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32(),
+            half::f16::from_le_bytes([bytes[at + 2], bytes[at + 3]]).to_f32(),
+            half::f16::from_le_bytes([bytes[at + 4], bytes[at + 5]]).to_f32(),
+            half::f16::from_le_bytes([bytes[at + 6], bytes[at + 7]]).to_f32(),
+        ]
+    };
+
+    let shared_red = sample(8, 8);
+    let owned_red = sample(68, 8);
+    let png_red = sample(76, 8);
+    let swatch_red = sample(84, 8);
+    let srgb_red = sample(92, 8);
+
+    assert!(shared_red[0] > 1.2, "shared P3 red r must exceed 1.2: {shared_red:?}");
+    assert!(shared_red[1] < -0.04, "shared P3 red g must be negative: {shared_red:?}");
+    assert!(shared_red[2] < -0.015, "shared P3 red b must be negative: {shared_red:?}");
+    for c in 0..4 {
+        assert!((shared_red[c] - swatch_red[c]).abs() < 0.005, "shared vs swatch ch {c}: {shared_red:?} vs {swatch_red:?}");
+        assert!((shared_red[c] - png_red[c]).abs() < 0.005, "shared vs png ch {c}: {shared_red:?} vs {png_red:?}");
+        assert!((owned_red[c] - swatch_red[c]).abs() < 0.005, "owned vs swatch ch {c}: {owned_red:?} vs {swatch_red:?}");
+    }
+    assert!(
+        (srgb_red[0] - 1.0).abs() < 0.005 && srgb_red[1].abs() < 0.005 && srgb_red[2].abs() < 0.005,
+        "default Pixels::set red must remain sRGB (1,0,0): {srgb_red:?}",
+    );
+
+    let shared_green = sample(24, 8);
+    assert!(shared_green[0] < -0.22 && shared_green[1] > 1.04 && shared_green[2] < -0.07, "P3 green: {shared_green:?}");
+
+    let p3_red = Color::p3(1.0, 0.0, 0.0);
+    let half_red = sample(40, 8);
+    let a = 128.0 / 255.0;
+    assert!((half_red[0] - p3_red.r * a).abs() < 0.02, "half P3 red r: {half_red:?}");
+    assert!((half_red[1] - p3_red.g * a).abs() < 0.01, "half P3 red g: {half_red:?}");
+    assert!((half_red[2] - p3_red.b * a).abs() < 0.01, "half P3 red b: {half_red:?}");
+
+    let warm = sample(56, 8);
+    let want_warm = Color::p3(200.0 / 255.0, 120.0 / 255.0, 60.0 / 255.0);
+    assert!(
+        (warm[0] - want_warm.r).abs() < 0.005
+            && (warm[1] - want_warm.g).abs() < 0.005
+            && (warm[2] - want_warm.b).abs() < 0.005,
+        "warm: {warm:?} vs {want_warm:?}",
+    );
+
+    // Also verify srgb_blend GPU vs cpu_boot parity on straight-alpha Display P3 Pixels.
+    let (sw, sh) = (64u32, 16u32);
+    let clear = Color::BLACK.premul_srgb(1.0);
+    let mut rt_srgb = Runtime::new(
+        shared_px,
+        |shared, _| {
+            el().size(64.0, 16.0).fill(Color::BLACK)
+                .child(el().size(64.0, 16.0).pixels(shared).image_filter(ImageFilter::Nearest))
+        },
+        (sw as f32, sh as f32),
+        Env::new(true, 1.0),
+    );
+    rt_srgb.set_srgb_blend(true);
+    rt_srgb.frame(0.0);
+
+    let bgra_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer_srgb = Renderer::new(&gpu.device, bgra_fmt);
+    renderer_srgb.set_srgb_blend(true);
+    let target_srgb = Offscreen::with_format(&gpu.device, sw, sh, bgra_fmt);
+    renderer_srgb.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_srgb, &mut rt_srgb);
+    let gpu_bgra = target_srgb.read(&gpu.device);
+
+    let mut cpu_bgra = vec![0u8; (sw * sh * 4) as usize];
+    let scene = cpu_boot::Scene::new(&rt_srgb.instances, &rt_srgb.text.atlas, &rt_srgb.images, (sw, sh), clear)
+        .srgb_blend(true);
+    assert_eq!(scene.needs_gpu(), None);
+    cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_bgra, sw, sh), 1).unwrap();
+
+    let rgba_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * sw + x) * 4) as usize;
+        [buf[i + 2], buf[i + 1], buf[i], buf[i + 3]]
+    };
+    let warm_srgb = rgba_at(&gpu_bgra, 56, 8);
+    assert!(
+        warm_srgb[0].abs_diff(213) <= 1 && warm_srgb[1].abs_diff(115) <= 1 && warm_srgb[2].abs_diff(42) <= 1,
+        "straight-alpha P3 warm orange on srgb_blend: {warm_srgb:?}",
+    );
+    for y in 0..sh {
+        for x in 0..sw {
+            let g = rgba_at(&gpu_bgra, x, y);
+            let c = rgba_at(&cpu_bgra, x, y);
+            let d = (0..4).map(|k| g[k].abs_diff(c[k])).max().unwrap();
+            assert!(d <= 1, "GPU vs cpu_boot mismatch at ({x},{y}): gpu={g:?} cpu={c:?}");
+        }
+    }
 }

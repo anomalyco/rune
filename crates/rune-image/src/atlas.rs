@@ -189,7 +189,7 @@ impl ImageAtlas {
                 return None;
             }
             let dirty_rects = match (&frame.data, existing_slot) {
-                (FrameData::Rgba(_), Some((sw, sh, sgen)))
+                (FrameData::Rgba(..), Some((sw, sh, sgen)))
                     if sw == frame.width && sh == frame.height && sgen != frame.generation =>
                 {
                     frame.dirty.rects_since(sgen, frame.width, frame.height)
@@ -208,10 +208,7 @@ impl ImageAtlas {
         let mut animated = false;
         let mut stream_frame: Option<Arc<Vec<crate::Mip>>> = None;
         let premultiplied = matches!(data, FrameData::Mips(_));
-        let gamut = match &data {
-            FrameData::Mips(decoded) => decoded.gamut,
-            FrameData::Empty | FrameData::Rgba(_) | FrameData::SharedRgba(_) => crate::ColorGamut::Srgb,
-        };
+        let gamut = data.gamut();
         let bytes: &[u8] = match &data {
             FrameData::Mips(decoded) => {
                 animated = decoded.motion.is_some();
@@ -240,8 +237,8 @@ impl ImageAtlas {
                 (w, h) = (mip.width, mip.height);
                 &mip.pixels
             }
-            FrameData::Rgba(rgba) => rgba,
-            FrameData::SharedRgba(rgba) => rgba,
+            FrameData::Rgba(rgba, _) => rgba,
+            FrameData::SharedRgba(rgba, _) => rgba,
             FrameData::Empty => return None,
         };
         if w > limit || h > limit { return None; }
@@ -694,13 +691,13 @@ impl ImageAtlas {
         }
         match &data {
             FrameData::Empty => None,
-            FrameData::Rgba(rgba) => {
+            FrameData::Rgba(rgba, _) => {
                 if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
                     f(rgba.as_slice());
                 }
                 None
             }
-            FrameData::SharedRgba(rgba) => {
+            FrameData::SharedRgba(rgba, _) => {
                 if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
                     f(rgba.as_ref());
                 }
