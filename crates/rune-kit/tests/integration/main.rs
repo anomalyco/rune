@@ -2,6 +2,7 @@ mod button_label;
 mod closure_builders;
 mod collapsible;
 mod combobox;
+mod combobox_custom;
 mod context_menu;
 #[allow(deprecated)]
 mod control_size;
