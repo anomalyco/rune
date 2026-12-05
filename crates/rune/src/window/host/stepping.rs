@@ -349,6 +349,7 @@ impl Host {
             let rt = self.app.rt();
             let active_drag = rt.has_active_drag_out()
                 || rt.has_pending_drop_finish()
+                || crate::app_drag::is_globally_active()
                 || self.win.as_ref().is_some_and(|w| crate::platform::wayland::drop::has_active_drag(&w.window));
             crate::platform::wayland::drop::binding::SyncKey {
                 commit: rt.commit_generation(),
