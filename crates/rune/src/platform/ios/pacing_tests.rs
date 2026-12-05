@@ -578,3 +578,54 @@ fn touch_instant_and_touch_to_frame_latency_match_media_clock_delta() {
         Duration::ZERO
     );
 }
+
+#[test]
+fn display_link_enables_fallback_pacer_on_all_ios_builds() {
+    let src = include_str!("display_link.rs");
+    assert!(
+        !src.contains("target_abi"),
+        "display_link.rs must run the Pacer watchdog on physical iOS devices as well as simulators"
+    );
+    for hook in [
+        "PacingEvent::NativeTick",
+        "PacingEvent::Pause",
+        "PacingEvent::Resume",
+        "PacingEvent::Invalidate",
+    ] {
+        assert!(
+            src.contains(hook),
+            "display_link.rs must keep {hook} wired for native yield, pause/background, and teardown"
+        );
+    }
+}
+
+#[test]
+fn reentrant_pause_on_fallback_tick_stops_in_flight_timer_chain() {
+    let t0 = now();
+    let mut p = Pacer::default();
+
+    // Active view with silent CADisplayLink crosses the 250 ms watchdog window.
+    let (a1, d1) = expect_timer(&collect(&mut p, Event::Resume { now: t0 }));
+    assert_eq!(d1, WATCHDOG_TIMEOUT);
+    let t1 = t(t0, WATCHDOG_TIMEOUT);
+    let (a2, _) = expect_timer_then_tick(&collect(&mut p, Event::TimerFired { attempt: a1, now: t1 }));
+
+    // Frame settles idle or app enters background during DeliverTick (after ScheduleTimer queued a2).
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    let expected_due = t(t1, FALLBACK_PERIOD);
+    assert_eq!(p.state, State::FallbackPaused { next_due: expected_due });
+
+    // Firing the already-queued timer while paused/backgrounded delivers no frame and arms no timer.
+    assert!(
+        collect(&mut p, Event::TimerFired { attempt: a2, now: expected_due }).is_empty()
+    );
+    assert_eq!(p.state, State::FallbackPaused { next_due: expected_due });
+
+    // Backgrounding during a freshly resumed fallback tick also stops the chain cleanly.
+    let fg_at = t(t1, Duration::from_secs(30));
+    let (a3, delay) = expect_timer(&collect(&mut p, Event::Resume { now: fg_at }));
+    assert_eq!(delay, Duration::ZERO);
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    assert!(collect(&mut p, Event::TimerFired { attempt: a3, now: fg_at }).is_empty());
+    assert_eq!(p.state, State::FallbackPaused { next_due: fg_at });
+}
