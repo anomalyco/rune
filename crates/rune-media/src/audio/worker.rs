@@ -468,6 +468,19 @@ impl Shared {
         result
     }
 
+    /// Transitions a pull-mode stream to draining/ended from inside its own render callback
+    /// without re-entering `sync_inline` (safe on both native worker threads and `wasm32`).
+    pub(crate) fn finish_from_callback(&self) {
+        let now = (self.clock)();
+        let rate = self.sample_rate();
+        let outcome = {
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let has_buffered = !self.is_pull_mode() && !g.buffer.is_empty();
+            apply_event(&mut g, rate, Event::Finish { now, has_buffered })
+        };
+        self.finish_outcome(outcome);
+    }
+
     pub(super) fn finish_outcome(&self, outcome: StepOutcome) {
         if outcome.wake_worker {
             self.notify_worker();
@@ -704,15 +717,22 @@ fn pull_quantum(
     }
 
     if rendered == 0 {
-        {
+        let (is_draining, is_ended) = {
             let mut g = shared.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if g.flush_seq == flush_seq && g.phase.pending_device().is_none() {
                 g.render.commit(0);
             }
+            (
+                matches!(g.phase, Phase::Draining { .. }),
+                matches!(g.phase, Phase::Ended { .. }),
+            )
+        };
+        if is_ended {
+            return Work::Park;
         }
-        if started {
-            let poll = poll_empty(shared, device_slot, reopen, reopen_spec, buffers, false);
-            if matches!(poll, Work::Exit | Work::Again) {
+        if started || is_draining {
+            let poll = poll_empty(shared, device_slot, reopen, reopen_spec, buffers, is_draining);
+            if matches!(poll, Work::Exit | Work::Again | Work::Park) {
                 return poll;
             }
         }
