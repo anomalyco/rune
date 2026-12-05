@@ -2,7 +2,7 @@
 
 use rune::{Color, El, Icon, TextStyle, Tx, icon, row, text};
 
-use crate::{Acts, ControlSize, Kit, RollingText, State};
+use crate::{Acts, ControlSize, Kit, RollingText, State, headless};
 
 /// The older button sizes. A `Button` is 24, 28 or 32 points tall and an `IconButton` 20, 24
 /// or 28. For a `Button`, `Small` is `ControlSize::Regular`, `Normal` is `ControlSize::Large`
@@ -203,16 +203,51 @@ pub struct Button {
     acts: Acts,
 }
 
-/// What assistive technology reads for a button besides its label: its tooltip text as the
-/// description, its shortcut, and whether the menu or popover it opens is open.
-fn describe(e: El, help: Option<&str>, shortcut: Option<&str>, expanded: Option<bool>) -> El {
-    let mut e = e.description(help.unwrap_or_default());
-    if let Some(s) = shortcut.map(format_shortcut).filter(|s| !s.is_empty()) {
-        e = e.shortcut_hint(s);
-    }
-    match expanded {
-        Some(open) => e.expanded(open),
-        None => e,
+/// Shared accessibility, focusability, keyboard activation, and disabled-safe handler wiring
+/// delegated to [`headless::Toggle`] (for plain toggle buttons) and [`headless::Button`]. Styled
+/// buttons leave `press_on_return(false)` so `Return` stays routed to `El::default_button` unless
+/// the window opts into `Cx::press_on_return` or the caller chains `.press_on_return()`.
+struct HeadlessButton<'a> {
+    label: Option<String>,
+    description: Option<&'a str>,
+    shortcut: Option<&'a str>,
+    expanded: Option<bool>,
+    pressed: Option<bool>,
+    disabled: bool,
+    acts: Acts,
+}
+
+impl HeadlessButton<'_> {
+    fn apply(self, content: El) -> El {
+        if let (Some(on), None, None) = (self.pressed, self.expanded, self.shortcut) {
+            let mut toggle = headless::Toggle::new(on, content)
+                .description(self.description.unwrap_or_default())
+                .disabled(self.disabled)
+                .press_on_return(false)
+                .with_acts(self.acts);
+            if let Some(label) = self.label {
+                toggle = toggle.label(label);
+            }
+            return toggle.build();
+        }
+        let mut btn = headless::Button::new(content)
+            .description(self.description.unwrap_or_default())
+            .disabled(self.disabled)
+            .press_on_return(false)
+            .with_acts(self.acts);
+        if let Some(label) = self.label {
+            btn = btn.label(label);
+        }
+        if let Some(shortcut) = self.shortcut {
+            btn = btn.shortcut(shortcut);
+        }
+        if let Some(open) = self.expanded {
+            btn = btn.expanded(open);
+        }
+        if let Some(on) = self.pressed {
+            btn = btn.pressed(on);
+        }
+        btn.build()
     }
 }
 
@@ -386,13 +421,9 @@ impl Button {
         let interactive = self.variant != ButtonVariant::Loading;
         let enabled = self.state != State::Disabled && interactive;
         let tip = compose_help(self.help.as_deref(), Some(&self.label), self.shortcut.as_deref());
-        let mut e = row().role("button").label(self.label.clone()).h(h).px(px).gap(gap).center().radius(radius);
+        let mut e = row().h(h).px(px).gap(gap).center().radius(radius);
         if let Some(t) = tip {
             e = e.help(t);
-        }
-        e = describe(e, self.help.as_deref(), self.shortcut.as_deref(), self.expanded);
-        if let Some(on) = self.pressed {
-            e = e.checked(on);
         }
         e = paint(k, e, s, self.state, interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
@@ -407,6 +438,7 @@ impl Button {
             if rolling { ic = ic.width_leads(); }
             e = e.child(ic);
         }
+        let a11y_label = self.label.clone();
         e = match self.look {
             Label::Text => {
                 let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
@@ -429,7 +461,16 @@ impl Button {
             e = e.child(trail);
         }
         e = k.disabled_dim_alpha(e, self.state == State::Disabled, disabled_alpha);
-        self.acts.apply(e.disabled(!enabled), enabled)
+        HeadlessButton {
+            label: Some(a11y_label),
+            description: self.help.as_deref(),
+            shortcut: self.shortcut.as_deref(),
+            expanded: self.expanded,
+            pressed: self.pressed,
+            disabled: !enabled,
+            acts: self.acts,
+        }
+        .apply(e)
     }
 }
 
@@ -651,16 +692,10 @@ impl IconButton {
         let disabled_alpha = s.disabled_opacity;
         let enabled = self.state != State::Disabled;
         let tip = compose_help(self.help.as_deref(), self.label.as_deref(), self.shortcut.as_deref());
-        let mut e = row().role("button").size(side, side).center().radius(radius);
         // A help text that names the button isn't read twice as its description.
-        let description = self.label.is_some().then_some(self.help.as_deref()).flatten();
-        e = describe(e, description, self.shortcut.as_deref(), self.expanded);
-        if let Some(on) = self.pressed {
-            e = e.checked(on);
-        }
-        if let Some(l) = self.label.or(self.help) {
-            e = e.label(l);
-        }
+        let description = self.label.is_some().then(|| self.help.clone()).flatten();
+        let a11y_label = self.label.or(self.help);
+        let mut e = row().size(side, side).center().radius(radius);
         if let Some(t) = tip {
             e = e.help(t);
         }
@@ -704,10 +739,23 @@ impl IconButton {
             IconGlyph::ElWith(mut f) => e.child(f(ink).a11y_hidden()),
         };
         e = k.disabled_dim_alpha(e, self.state == State::Disabled, disabled_alpha);
-        self.acts.apply(e.disabled(!enabled), enabled)
+        HeadlessButton {
+            label: a11y_label,
+            description: description.as_deref(),
+            shortcut: self.shortcut.as_deref(),
+            expanded: self.expanded,
+            pressed: self.pressed,
+            disabled: !enabled,
+            acts: self.acts,
+        }
+        .apply(e)
     }
 }
 
 #[cfg(test)]
 #[path = "actions_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "actions_parity_tests.rs"]
+mod parity_tests;

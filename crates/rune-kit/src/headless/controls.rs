@@ -124,6 +124,12 @@ impl Button {
         self
     }
 
+    /// Replaces any queued press handlers with those collected in `acts`.
+    pub fn with_acts(mut self, acts: Acts) -> Self {
+        self.acts = acts;
+        self
+    }
+
     /// Returns the caller's [`El`] decorated with headless button behaviour and ARIA attributes.
     pub fn build(self) -> El {
         let interactive = !self.disabled && !self.aria_disabled;
@@ -170,13 +176,22 @@ pub struct Toggle {
     label: Option<String>,
     description: Option<String>,
     disabled: bool,
+    return_activates: bool,
     acts: Acts,
 }
 
 impl Toggle {
     /// Creates a headless toggle button in state `pressed` around `content`.
     pub fn new(pressed: bool, content: El) -> Self {
-        Self { pressed, content, label: None, description: None, disabled: false, acts: Acts::default() }
+        Self {
+            pressed,
+            content,
+            label: None,
+            description: None,
+            disabled: false,
+            return_activates: true,
+            acts: Acts::default(),
+        }
     }
 
     /// Accessible name (`aria-label`).
@@ -197,6 +212,12 @@ impl Toggle {
         self
     }
 
+    /// Whether `Enter` toggles this button while focused in addition to `Space` (default `true`).
+    pub fn press_on_return(mut self, enabled: bool) -> Self {
+        self.return_activates = enabled;
+        self
+    }
+
     /// Called on click, `Space`, or `Enter` when enabled.
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.acts.press(f);
@@ -215,16 +236,25 @@ impl Toggle {
         self
     }
 
+    /// Replaces any queued toggle handlers with those collected in `acts`.
+    pub fn with_acts(mut self, acts: Acts) -> Self {
+        self.acts = acts;
+        self
+    }
+
     /// Returns `content` decorated as an accessible toggle button.
     pub fn build(self) -> El {
-        let mut btn = Button::new(self.content).pressed(self.pressed).disabled(self.disabled);
+        let mut btn = Button::new(self.content)
+            .pressed(self.pressed)
+            .disabled(self.disabled)
+            .press_on_return(self.return_activates)
+            .with_acts(self.acts);
         if let Some(label) = self.label {
             btn = btn.label(label);
         }
         if let Some(desc) = self.description {
             btn = btn.description(desc);
         }
-        btn.acts = self.acts;
         btn.build()
     }
 }
@@ -236,13 +266,22 @@ pub struct Switch {
     label: Option<String>,
     description: Option<String>,
     disabled: bool,
+    return_activates: bool,
     acts: Acts,
 }
 
 impl Switch {
     /// Creates a headless switch in state `checked` around `content`.
     pub fn new(checked: bool, content: El) -> Self {
-        Self { checked, content, label: None, description: None, disabled: false, acts: Acts::default() }
+        Self {
+            checked,
+            content,
+            label: None,
+            description: None,
+            disabled: false,
+            return_activates: true,
+            acts: Acts::default(),
+        }
     }
 
     /// Accessible name (`aria-label`).
@@ -263,6 +302,12 @@ impl Switch {
         self
     }
 
+    /// Whether `Enter` toggles this switch while focused in addition to `Space` (default `true`).
+    pub fn press_on_return(mut self, enabled: bool) -> Self {
+        self.return_activates = enabled;
+        self
+    }
+
     /// Called on click, `Space`, or `Enter` when enabled.
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.acts.press(f);
@@ -281,6 +326,12 @@ impl Switch {
         self
     }
 
+    /// Replaces any queued toggle handlers with those collected in `acts`.
+    pub fn with_acts(mut self, acts: Acts) -> Self {
+        self.acts = acts;
+        self
+    }
+
     /// Returns `content` decorated with `role="switch"` and `aria-checked`.
     pub fn build(self) -> El {
         let enabled = !self.disabled;
@@ -290,7 +341,7 @@ impl Switch {
             .checked(self.checked)
             .focusable(enabled)
             .disabled(self.disabled);
-        if enabled {
+        if enabled && self.return_activates {
             e = e.press_on_return();
         }
         if let Some(label) = self.label {
@@ -369,6 +420,12 @@ impl Checkbox {
     /// State-independent toggle handler.
     pub fn on_toggle_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
         self.acts.press_tx_any(f);
+        self
+    }
+
+    /// Replaces any queued toggle handlers with those collected in `acts`.
+    pub fn with_acts(mut self, acts: Acts) -> Self {
+        self.acts = acts;
         self
     }
 

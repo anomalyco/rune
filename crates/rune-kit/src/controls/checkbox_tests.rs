@@ -116,3 +116,167 @@ fn kit_checked_colours_hold_at_rest_and_under_the_pointer() {
     assert_eq!((control.fill, control.border_color), (base.c.surface_weak, Some(base.c.std_border)));
     assert_eq!(mark.text_color, Some(base.c.std_icon));
 }
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v["key"] == key {
+        return Some(v);
+    }
+    v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn states_of(node: &serde_json::Value) -> Vec<&str> {
+    let mut states: Vec<&str> = node["states"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str())
+        .collect();
+    states.sort_unstable();
+    states
+}
+
+fn actions_of(node: &serde_json::Value) -> Vec<&str> {
+    let mut actions: Vec<&str> = node["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str())
+        .collect();
+    actions.sort_unstable();
+    actions
+}
+
+#[test]
+fn styled_and_headless_checkbox_match_a11y_and_keyboard_activation() {
+    use rune::{Key, KeyEvent, Mods};
+
+    #[derive(Default)]
+    struct App {
+        styled_checked: bool,
+        headless_checked: bool,
+        styled_mixed: bool,
+        headless_mixed: bool,
+        disabled_toggles: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut h_acts = Acts::new();
+        h_acts.press(|s: &mut App| {
+            s.headless_mixed = false;
+            s.headless_checked = !s.headless_checked;
+        });
+        col()
+            .padding(8.0)
+            .gap(6.0)
+            .child(
+                Checkbox::new(s.styled_checked)
+                    .indeterminate(s.styled_mixed)
+                    .label("Sync files")
+                    .description("Keep local folder updated")
+                    .on_toggle(|s: &mut App| {
+                        s.styled_mixed = false;
+                        s.styled_checked = !s.styled_checked;
+                    })
+                    .build(&k)
+                    .key("styled-cb"),
+            )
+            .child(
+                headless::Checkbox::new(s.headless_checked, el().size(80.0, 20.0))
+                    .indeterminate(s.headless_mixed)
+                    .label("Sync files")
+                    .description("Keep local folder updated")
+                    .with_acts(h_acts)
+                    .build()
+                    .key("headless-cb"),
+            )
+            .child(
+                Checkbox::new(true)
+                    .label("Locked")
+                    .disabled(true)
+                    .on_toggle(|s: &mut App| s.disabled_toggles += 1)
+                    .build(&k)
+                    .key("styled-dis"),
+            )
+            .child(
+                headless::Checkbox::new(true, el().size(80.0, 20.0))
+                    .label("Locked")
+                    .disabled(true)
+                    .on_toggle(|s: &mut App| s.disabled_toggles += 1)
+                    .build()
+                    .key("headless-dis"),
+            )
+            .child(
+                Checkbox::new(false)
+                    .description("No visible label")
+                    .build(&k)
+                    .key("styled-desc-only"),
+            )
+            .child(
+                headless::Checkbox::new(false, el().size(80.0, 20.0))
+                    .description("No visible label")
+                    .build()
+                    .key("headless-desc-only"),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { styled_mixed: true, headless_mixed: true, ..Default::default() },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let send = |rt: &mut Runtime<App>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    };
+
+    let tree = rt.accessibility_json();
+    let assert_same = |tree: &serde_json::Value, a: &str, b: &str| {
+        let na = find_a11y(tree, a).unwrap_or_else(|| panic!("missing {a}"));
+        let nb = find_a11y(tree, b).unwrap_or_else(|| panic!("missing {b}"));
+        assert_eq!(na["role"], nb["role"], "{a} vs {b} role");
+        assert_eq!(na["name"], nb["name"], "{a} vs {b} name");
+        assert_eq!(na["description"], nb["description"], "{a} vs {b} description");
+        assert_eq!(states_of(na), states_of(nb), "{a} vs {b} states");
+        assert_eq!(actions_of(na), actions_of(nb), "{a} vs {b} actions");
+    };
+
+    assert_same(&tree, "styled-cb", "headless-cb");
+    assert_eq!(find_a11y(&tree, "styled-cb").unwrap()["role"], "check-box");
+    assert_eq!(states_of(find_a11y(&tree, "styled-cb").unwrap()), vec!["mixed"]);
+    assert_same(&tree, "styled-dis", "headless-dis");
+    assert_eq!(states_of(find_a11y(&tree, "styled-dis").unwrap()), vec!["checked", "disabled"]);
+    assert!(actions_of(find_a11y(&tree, "styled-dis").unwrap()).is_empty());
+    assert_same(&tree, "styled-desc-only", "headless-desc-only");
+
+    // WAI-ARIA APG Checkbox: Enter does NOT toggle; Space toggles both styled and headless.
+    for (k_name, expect_checked) in [("styled-cb", (true, false)), ("headless-cb", (true, true))] {
+        rt.update(move |_, tx| tx.focus(k_name, true));
+        rt.frame(0.0);
+        let before = (rt.state.styled_checked, rt.state.headless_checked);
+        send(&mut rt, Key::Enter);
+        assert_eq!((rt.state.styled_checked, rt.state.headless_checked), before, "{k_name} ignores Enter");
+        send(&mut rt, Key::Text(" ".into()));
+        assert_eq!((rt.state.styled_checked, rt.state.headless_checked), expect_checked, "{k_name} toggles on Space");
+    }
+
+    let tree = rt.accessibility_json();
+    assert_same(&tree, "styled-cb", "headless-cb");
+    assert_eq!(states_of(find_a11y(&tree, "styled-cb").unwrap()), vec!["checked"]);
+
+    // Disabled checkboxes reject focus and pointer clicks.
+    for key in ["styled-dis", "headless-dis"] {
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        assert!(rt.elements().iter().find(|e| e.focused).and_then(|e| e.key.as_deref()) != Some(key));
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        rt.pointer_down(r[0] + 4.0, r[1] + 4.0);
+        rt.pointer_up(r[0] + 4.0, r[1] + 4.0);
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.disabled_toggles, 0);
+}
