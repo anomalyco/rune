@@ -641,16 +641,19 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
             })
     };
     let mut body = String::new();
-    // Consecutive fills of one colour share a path.
-    let mut fill: Option<(Color, String)> = None;
-    let flush = |body: &mut String, fill: &mut Option<(Color, String)>| {
-        if let Some((c, d)) = fill.take() { write!(body, "<path fill=\"{}\" d=\"{d}\"/>", color(c)).ok(); }
+    // Consecutive fills of one colour and edge rendering mode share a path.
+    let mut fill: Option<(Color, bool, String)> = None;
+    let flush = |body: &mut String, fill: &mut Option<(Color, bool, String)>| {
+        if let Some((c, aa, d)) = fill.take() {
+            let sr = if aa { "" } else { " shape-rendering=\"crispEdges\"" };
+            write!(body, "<path fill=\"{}\"{sr} d=\"{d}\"/>", color(c)).ok();
+        }
     };
     for op in &shape.ops {
         match op {
-            crate::shape::Op::Fill { points: pts, color: c } => {
-                if fill.as_ref().is_some_and(|(fc, _)| fc != c) { flush(&mut body, &mut fill); }
-                let d = &mut fill.get_or_insert_with(|| (*c, String::new())).1;
+            crate::shape::Op::Fill { points: pts, color: c, anti_alias: aa } => {
+                if fill.as_ref().is_some_and(|(fc, faa, _)| fc != c || faa != aa) { flush(&mut body, &mut fill); }
+                let d = &mut fill.get_or_insert_with(|| (*c, *aa, String::new())).2;
                 write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
             }
             crate::shape::Op::Tris { points: pts, colors } => {
@@ -658,15 +661,15 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                 for (i, tri) in pts.as_chunks::<3>().0.iter().enumerate() {
                     if tri.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) { continue; }
                     let c = colors[i.min(colors.len() - 1)];
-                    if fill.as_ref().is_some_and(|(fc, _)| *fc != c) { flush(&mut body, &mut fill); }
-                    let d = &mut fill.get_or_insert_with(|| (c, String::new())).1;
+                    if fill.as_ref().is_some_and(|(fc, faa, _)| *fc != c || !*faa) { flush(&mut body, &mut fill); }
+                    let d = &mut fill.get_or_insert_with(|| (c, true, String::new())).2;
                     write!(d, "M{}Z", points(tri).replace(' ', "L")).ok();
                 }
             }
             crate::shape::Op::FillCompound { .. } | crate::shape::Op::FillArea { .. } => {
-                let (contours, rule, c) = match op {
-                    crate::shape::Op::FillCompound { contours, rule, color } => (contours.as_slice(), *rule, *color),
-                    crate::shape::Op::FillArea { area, color } => (area.contours(), area.rule(), *color),
+                let (contours, rule, c, aa) = match op {
+                    crate::shape::Op::FillCompound { contours, rule, color, anti_alias } => (contours.as_slice(), *rule, *color, *anti_alias),
+                    crate::shape::Op::FillArea { area, color, anti_alias } => (area.contours(), area.rule(), *color, *anti_alias),
                     _ => unreachable!(),
                 };
                 flush(&mut body, &mut fill);
@@ -675,12 +678,9 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
                 }
                 if !d.is_empty() {
-                    let attr = if rule == crate::shape::FillRule::EvenOdd {
-                        " fill-rule=\"evenodd\""
-                    } else {
-                        ""
-                    };
-                    write!(body, "<path fill=\"{}\"{attr} d=\"{d}\"/>", color(c)).ok();
+                    let rule_attr = if rule == crate::shape::FillRule::EvenOdd { " fill-rule=\"evenodd\"" } else { "" };
+                    let sr = if aa { "" } else { " shape-rendering=\"crispEdges\"" };
+                    write!(body, "<path fill=\"{}\"{rule_attr}{sr} d=\"{d}\"/>", color(c)).ok();
                 }
             }
             crate::shape::Op::Stroke { points: pts, closed, width, cap, color: c } => {

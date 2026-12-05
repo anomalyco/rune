@@ -259,3 +259,38 @@ fn area_fill_paints_the_same_pixels_as_a_path_fill() {
     assert!(px(&by_area, 200, 20, 20)[3] > 200, "the frame is filled");
     assert!(by_area == by_path, "an Area paints exactly as fill_path_with under the same rule");
 }
+
+#[test]
+fn fill_svg_crisp_renders_binary_pixels_on_cpu_and_gpu_at_2x() {
+    const D: &str = "M1 1H3V5H1Z M4 2H5V4H4Z";
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let shape = Shape::new().view_box(7.0, 7.0).fill_svg_crisp(D, Color::BLACK);
+        el().size(20.0, 20.0).fill(Color::WHITE).child(canvas(shape).size(20.0, 20.0))
+    }
+
+    let mut rt = Runtime::new((), view, (20.0, 20.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let check = |buf: &[u8], tag: &str| {
+        let (mut black, mut white) = (0usize, 0usize);
+        for (idx, p) in buf.chunks_exact(4).enumerate() {
+            match [p[0], p[1], p[2], p[3]] {
+                BLACK => black += 1,
+                WHITE => white += 1,
+                other => panic!("{tag}: unexpected intermediate pixel {other:?} at ({}, {})", idx % 40, idx / 40),
+            }
+        }
+        assert!(black > 0 && white > 0, "{tag}: expected black ({black}) and white ({white}) pixels");
+    };
+
+    let cpu = render_cpu(&rt, 40, 40);
+    check(&cpu, "cpu_boot");
+    if let Some(gpu) = Gpu::test_headless() {
+        let gpu_buf = render_gpu(&gpu, &mut rt, 40, 40);
+        check(&gpu_buf, "gpu");
+        assert_eq!(gpu_buf, cpu, "GPU and CPU crisp fills match byte-for-byte");
+    }
+}

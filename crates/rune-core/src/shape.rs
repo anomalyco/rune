@@ -71,15 +71,18 @@ pub enum Op {
     Fill {
         points: Vec<[f32; 2]>,
         color: Color,
+        anti_alias: bool,
     },
     FillCompound {
         contours: Vec<Vec<[f32; 2]>>,
         rule: FillRule,
         color: Color,
+        anti_alias: bool,
     },
     FillArea {
         area: Area,
         color: Color,
+        anti_alias: bool,
     },
     Rect {
         rect: [f32; 4],
@@ -170,13 +173,23 @@ impl Shape {
         self.stroke_with(vec![a, b], false, width, cap, color)
     }
 
-    /// The inside of the simple polygon through `points` (either winding; not self-intersecting).
-    pub fn fill(mut self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
+    fn push_fill(mut self, points: impl Into<Vec<[f32; 2]>>, color: Color, anti_alias: bool) -> Shape {
         let points = points.into();
         if points.len() >= 3 {
-            self.ops.push(Op::Fill { points, color });
+            self.ops.push(Op::Fill { points, color, anti_alias });
         }
         self
+    }
+
+    /// The inside of the simple polygon through `points` (either winding; not self-intersecting).
+    pub fn fill(self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
+        self.push_fill(points, color, true)
+    }
+
+    /// Like [`Self::fill`], with hard pixel-center edge coverage (no antialiasing, like SVG
+    /// `shape-rendering="crispEdges"`).
+    pub fn fill_crisp(self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
+        self.push_fill(points, color, false)
     }
 
     /// Paints ready-made triangles: every three points in `points` form one triangle, painted with
@@ -254,6 +267,19 @@ impl Shape {
         self.fill_path_with(path, FillRule::NonZero, color)
     }
 
+    fn push_fill_path(mut self, path: &Path, rule: FillRule, color: Color, anti_alias: bool) -> Shape {
+        let contours: Vec<Vec<[f32; 2]>> = path
+            .subpaths
+            .iter()
+            .filter(|sub| sub.points.len() >= 3)
+            .map(|sub| sub.points.clone())
+            .collect();
+        if !contours.is_empty() {
+            self.ops.push(Op::FillCompound { contours, rule, color, anti_alias });
+        }
+        self
+    }
+
     /// Fills all subpaths of `path` together as one compound region under `rule`
     /// ([`FillRule::NonZero`] or [`FillRule::EvenOdd`]). Nested subpaths leave transparent holes
     /// according to `rule`, and overlapping or self-intersecting contours resolve without
@@ -269,17 +295,20 @@ impl Shape {
     /// let shape = Shape::new().fill_path_with(&path, FillRule::EvenOdd, Color::WHITE);
     /// assert!(!shape.is_empty());
     /// ```
-    pub fn fill_path_with(mut self, path: &Path, rule: FillRule, color: Color) -> Shape {
-        let contours: Vec<Vec<[f32; 2]>> = path
-            .subpaths
-            .iter()
-            .filter(|sub| sub.points.len() >= 3)
-            .map(|sub| sub.points.clone())
-            .collect();
-        if !contours.is_empty() {
-            self.ops.push(Op::FillCompound { contours, rule, color });
-        }
-        self
+    pub fn fill_path_with(self, path: &Path, rule: FillRule, color: Color) -> Shape {
+        self.push_fill_path(path, rule, color, true)
+    }
+
+    /// Like [`Self::fill_path`], with hard pixel-center edge coverage (no antialiasing, like SVG
+    /// `shape-rendering="crispEdges"`).
+    pub fn fill_path_crisp(self, path: &Path, color: Color) -> Shape {
+        self.fill_path_crisp_with(path, FillRule::NonZero, color)
+    }
+
+    /// Like [`Self::fill_path_with`], with hard pixel-center edge coverage (no antialiasing, like
+    /// SVG `shape-rendering="crispEdges"`).
+    pub fn fill_path_crisp_with(self, path: &Path, rule: FillRule, color: Color) -> Shape {
+        self.push_fill_path(path, rule, color, false)
     }
 
     /// Fills `area`, triangulated when it was made, so drawing it again (a map kept in state,
@@ -298,7 +327,16 @@ impl Shape {
     /// ```
     pub fn fill_area(mut self, area: &Area, color: Color) -> Shape {
         if !area.is_empty() {
-            self.ops.push(Op::FillArea { area: area.clone(), color });
+            self.ops.push(Op::FillArea { area: area.clone(), color, anti_alias: true });
+        }
+        self
+    }
+
+    /// Like [`Self::fill_area`], with hard pixel-center edge coverage (no antialiasing, like SVG
+    /// `shape-rendering="crispEdges"`).
+    pub fn fill_area_crisp(mut self, area: &Area, color: Color) -> Shape {
+        if !area.is_empty() {
+            self.ops.push(Op::FillArea { area: area.clone(), color, anti_alias: false });
         }
         self
     }
@@ -331,6 +369,28 @@ impl Shape {
     pub fn fill_svg_with(self, d: &str, rule: FillRule, color: Color) -> Shape {
         let path = Path::from_svg(d);
         self.fill_path_with(&path, rule, color)
+    }
+
+    /// Like [`Self::fill_svg`], with hard pixel-center edge coverage (no antialiasing, like SVG
+    /// `shape-rendering="crispEdges"`) so binary grid artwork produces no gray fringe pixels at
+    /// fractional coordinates or backing scales.
+    ///
+    /// ```
+    /// use rune_core::Color;
+    /// use rune_core::shape::Shape;
+    ///
+    /// let grid = Shape::new().view_box(7.0, 7.0).fill_svg_crisp("M1 1H3V5H1Z M4 2H5V4H4Z", Color::BLACK);
+    /// assert!(!grid.is_empty());
+    /// ```
+    pub fn fill_svg_crisp(self, d: &str, color: Color) -> Shape {
+        self.fill_svg_crisp_with(d, FillRule::NonZero, color)
+    }
+
+    /// Like [`Self::fill_svg_with`], with hard pixel-center edge coverage (no antialiasing, like
+    /// SVG `shape-rendering="crispEdges"`).
+    pub fn fill_svg_crisp_with(self, d: &str, rule: FillRule, color: Color) -> Shape {
+        let path = Path::from_svg(d);
+        self.fill_path_crisp_with(&path, rule, color)
     }
 
     /// Parses SVG 2 path data `d` with [`Path::from_svg`] and strokes every subpath, closed
@@ -427,26 +487,35 @@ impl Shape {
                     }
                     done += l;
                 }
-                Op::Fill { points, color } => {
+                Op::Fill { points, color, anti_alias } => {
                     let a = fill_fade(total, done, at, t);
                     if a > 0.0 {
-                        ops.push(Op::Fill { points: points.clone(), color: Color { a: color.a * a, ..*color } });
+                        ops.push(Op::Fill {
+                            points: points.clone(),
+                            color: Color { a: color.a * a, ..*color },
+                            anti_alias: *anti_alias,
+                        });
                     }
                 }
-                Op::FillCompound { contours, rule, color } => {
+                Op::FillCompound { contours, rule, color, anti_alias } => {
                     let a = fill_fade(total, done, at, t);
                     if a > 0.0 {
                         ops.push(Op::FillCompound {
                             contours: contours.clone(),
                             rule: *rule,
                             color: Color { a: color.a * a, ..*color },
+                            anti_alias: *anti_alias,
                         });
                     }
                 }
-                Op::FillArea { area, color } => {
+                Op::FillArea { area, color, anti_alias } => {
                     let a = fill_fade(total, done, at, t);
                     if a > 0.0 {
-                        ops.push(Op::FillArea { area: area.clone(), color: Color { a: color.a * a, ..*color } });
+                        ops.push(Op::FillArea {
+                            area: area.clone(),
+                            color: Color { a: color.a * a, ..*color },
+                            anti_alias: *anti_alias,
+                        });
                     }
                 }
                 Op::Rect { rect, radii, color } => {

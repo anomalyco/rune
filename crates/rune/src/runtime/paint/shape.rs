@@ -95,29 +95,29 @@ pub(in crate::runtime) fn push_shape(
                     });
                 }
             }
-            Op::Fill { points, color } => {
+            Op::Fill { points, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let tris = crate::shape::triangulate(points);
-                push_triangles(out, points, &tris, at, |_| fill, clip, fade);
+                push_triangles(out, points, &tris, *anti_alias, at, |_| fill, clip, fade);
             }
-            Op::FillCompound { contours, rule, color } => {
+            Op::FillCompound { contours, rule, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
-                push_triangles(out, &verts, &tris, at, |_| fill, clip, fade);
+                push_triangles(out, &verts, &tris, *anti_alias, at, |_| fill, clip, fade);
             }
-            Op::FillArea { area, color } => {
+            Op::FillArea { area, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let (verts, tris) = area.triangles();
-                push_triangles(out, verts, tris, at, |_| fill, clip, fade);
+                push_triangles(out, verts, tris, *anti_alias, at, |_| fill, clip, fade);
             }
             Op::Tris { points, colors } => {
                 if colors.is_empty() || points.len() < 3 {
@@ -128,7 +128,7 @@ pub(in crate::runtime) fn push_shape(
                     continue;
                 }
                 let (tris, fills) = ready_triangles(points, &palette);
-                push_triangles(out, points, &tris, at, |i| fills[i], clip, fade);
+                push_triangles(out, points, &tris, true, at, |i| fills[i], clip, fade);
             }
             Op::Rect { rect, radii, color } => {
                 let fill = premul(*color, opacity, srgb);
@@ -142,7 +142,7 @@ pub(in crate::runtime) fn push_shape(
                 if direct_turn.is_some() {
                     let pts = crate::shape::rounded_rect_points(*rect, *radii);
                     let tris = crate::shape::triangulate(&pts);
-                    push_triangles(out, &pts, &tris, at, |_| fill, clip, fade);
+                    push_triangles(out, &pts, &tris, true, at, |_| fill, clip, fade);
                     continue;
                 }
                 let [x0, y0, x1, y1] = resolve_rect_edges(rect, origin, k, rect_snap);
@@ -282,18 +282,34 @@ fn ready_triangles(
     (tris, fills)
 }
 
+/// Signed orientation matching the shader's canonicalized `owns` edge test.
+#[inline]
+fn owns_side(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    let swap = a[0] > b[0] || (a[0] == b[0] && a[1] > b[1]);
+    let (lo, hi) = if swap { (b, a) } else { (a, b) };
+    (hi[0] - lo[0]) * (c[1] - lo[1]) - (hi[1] - lo[1]) * (c[0] - lo[0])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_triangles(
     out: &mut Vec<Instance>,
     verts: &[[f32; 2]],
     tris: &[([usize; 3], u32)],
+    anti_alias: bool,
     at: impl Fn([f32; 2]) -> [f32; 2],
     fill: impl Fn(usize) -> [f32; 4],
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
+    let nz = |s: f32| s.is_finite() && s != 0.0;
     for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
         let (a, b, c) = (at(verts[ia]), at(verts[ib]), at(verts[ic]));
+        let mask = if anti_alias { aa } else { 0 };
+        // In `owns`, `side == 0.0` takes the `v < 0.0` branch, so a collinear triangle whose
+        // edges are all hard (`mask == 0`) would fill the half-plane inside its 1 px padded quad.
+        if mask == 0 && !(nz(owns_side(a, b, c)) && nz(owns_side(b, c, a)) && nz(owns_side(c, a, b))) {
+            continue;
+        }
         let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
         let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
         out.push(Instance {
@@ -301,7 +317,7 @@ fn push_triangles(
             radii: [a[0], a[1], b[0], b[1]],
             fill: fill(ti),
             border: [0.0; 4],
-            params: [aa as f32, KIND_TRIANGLE, 0.0, 1.0],
+            params: [mask as f32, KIND_TRIANGLE, 0.0, 1.0],
             uv: [c[0], c[1], 0.0, 0.0],
             clip,
             fade: crate::render::pack_fade(fade, clip, clip),

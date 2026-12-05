@@ -353,22 +353,26 @@ impl super::Shape {
                 cap: *cap,
                 color: *color,
             },
-            super::Op::Fill { points, color } => super::Op::Fill {
+            super::Op::Fill { points, color, anti_alias } => super::Op::Fill {
                 points: points.iter().copied().map(rot).collect(),
                 color: *color,
+                anti_alias: *anti_alias,
             },
-            super::Op::FillCompound { contours, rule, color } => super::Op::FillCompound {
+            super::Op::FillCompound { contours, rule, color, anti_alias } => super::Op::FillCompound {
                 contours: contours.iter().map(|c| c.iter().copied().map(rot).collect()).collect(),
                 rule: *rule,
                 color: *color,
+                anti_alias: *anti_alias,
             },
-            super::Op::FillArea { area, color } => super::Op::FillArea {
+            super::Op::FillArea { area, color, anti_alias } => super::Op::FillArea {
                 area: area.rotated(radians, pivot),
                 color: *color,
+                anti_alias: *anti_alias,
             },
             super::Op::Rect { rect, radii, color } => super::Op::Fill {
                 points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),
                 color: *color,
+                anti_alias: true,
             },
             super::Op::Tris { points, colors } => super::Op::Tris {
                 points: points.iter().copied().map(rot).collect(),

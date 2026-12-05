@@ -443,3 +443,57 @@ fn triangles_op_handles_empty_short_truncation_overlap_and_trim() {
     );
     assert!(two.drawn(0.0).is_empty());
 }
+
+#[test]
+fn crisp_fill_builders_clear_anti_alias_and_survive_trim_and_rotate() {
+    let tri = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let ring_d = "M0 0 H20 V20 H0 Z M5 5 H15 V15 H5 Z";
+    let ring_path = Path::from_svg(ring_d);
+    let area = Area::new(&ring_path, FillRule::EvenOdd);
+
+    // Empty / degenerate inputs still add nothing.
+    let empty = Shape::new()
+        .fill_crisp([[0.0, 0.0], [1.0, 1.0]], Color::BLACK)
+        .fill_path_crisp(&Path::new(), Color::BLACK)
+        .fill_svg_crisp("", Color::BLACK)
+        .fill_svg_crisp_with("M0 0 L5 5", FillRule::EvenOdd, Color::BLACK)
+        .fill_area_crisp(&Area::new(&Path::new(), FillRule::NonZero), Color::BLACK);
+    assert!(empty.is_empty());
+
+    // SVG crisp builders match path crisp builders and differ from antialiased defaults.
+    let svg_nz = Shape::new().fill_svg_crisp(ring_d, Color::BLACK);
+    assert_eq!(svg_nz, Shape::new().fill_path_crisp(&ring_path, Color::BLACK));
+    assert_ne!(svg_nz, Shape::new().fill_svg(ring_d, Color::BLACK));
+    assert!(!svg_nz.overlaps(), "single crisp compound fill needs no isolation layer");
+
+    let svg_eo = Shape::new().fill_svg_crisp_with(ring_d, FillRule::EvenOdd, Color::BLACK);
+    assert_eq!(svg_eo, Shape::new().fill_path_crisp_with(&ring_path, FillRule::EvenOdd, Color::BLACK));
+    assert_ne!(svg_eo, Shape::new().fill_svg_with(ring_d, FillRule::EvenOdd, Color::BLACK));
+
+    let combined = Shape::new()
+        .fill_crisp(tri, Color::BLACK)
+        .fill_path_crisp_with(&ring_path, FillRule::EvenOdd, Color::BLACK)
+        .fill_area_crisp(&area, Color::BLACK);
+    let check_all_crisp = |sh: &Shape, label: &str| {
+        assert_eq!(sh.ops.len(), 3, "{label}");
+        assert!(matches!(sh.ops[0], Op::Fill { anti_alias: false, .. }), "{label}: Fill");
+        assert!(
+            matches!(sh.ops[1], Op::FillCompound { rule: FillRule::EvenOdd, anti_alias: false, .. }),
+            "{label}: FillCompound"
+        );
+        assert!(matches!(sh.ops[2], Op::FillArea { anti_alias: false, .. }), "{label}: FillArea");
+    };
+    check_all_crisp(&combined, "original");
+    check_all_crisp(&combined.drawn(0.5), "drawn(0.5)");
+    check_all_crisp(&combined.trimmed(0.0, 0.5), "trimmed");
+    check_all_crisp(&combined.rotated(0.4, [10.0, 10.0]), "rotated");
+
+    // Default builders keep anti_alias == true.
+    let smooth = Shape::new()
+        .fill(tri, Color::BLACK)
+        .fill_svg(ring_d, Color::BLACK)
+        .fill_area(&area, Color::BLACK);
+    assert!(matches!(smooth.ops[0], Op::Fill { anti_alias: true, .. }));
+    assert!(matches!(smooth.ops[1], Op::FillCompound { anti_alias: true, .. }));
+    assert!(matches!(smooth.ops[2], Op::FillArea { anti_alias: true, .. }));
+}
