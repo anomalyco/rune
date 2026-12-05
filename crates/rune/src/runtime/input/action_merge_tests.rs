@@ -37,6 +37,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     later.scroll_into_view("b");
     later.keep_on_screen("held");
     later.stop_scroll("list");
+    later.release_stick_bottom("chat");
     later.set_srgb_blend(false);
     later.set_wheel_glide(false);
     later.set_trackpad_momentum(false);
@@ -52,6 +53,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     assert_eq!(cold.scroll_bottom, [("list".to_owned(), true)]);
     assert_eq!(cold.keep_on_screen, ["held"]);
     assert_eq!(cold.scroll_stops, ["list"]);
+    assert_eq!(cold.scroll_releases, ["chat"]);
     assert_eq!(cold.srgb_blend, Some(false), "the later blend wins");
     assert_eq!(cold.font_smoothing, Some(crate::text::FontSmoothing::Off), "an unset mode keeps the earlier one");
     assert_eq!(cold.wheel_glide, Some(false), "the later wheel_glide wins");

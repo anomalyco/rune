@@ -922,7 +922,7 @@ impl RuntimeCore {
                     let decay = (-SCROLL_DECAY * dt).exp();
                     st.offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
                     let edge = st.offset <= 0.0 || st.offset >= st.max;
-                    st.mode = if edge { st.mode.to_rest() } else { st.mode.to_momentum(v * decay) };
+                    st.mode = if edge { st.let_down = false; st.mode.to_rest() } else { st.mode.to_momentum(v * decay) };
                     if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Momentum); }
                     moving = true;
                 }
@@ -954,11 +954,11 @@ impl RuntimeCore {
             if (clamped - st.offset).abs() > 1e-6 {
                 // A reader who scrolled up and lands on the content's new end as it shrinks past
                 // them stays detached: the shrink moved them, not their hand.
-                if clamped < st.offset && !was_pinned { st.let_down = true; }
+                if clamped < st.offset && !was_pinned && sp.stick_bottom { st.let_down = true; }
                 st.offset = clamped;
                 st.note_source(crate::ScrollSource::Programmatic);
             }
-            if st.scrolling() || !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 { st.let_down = false; }
+            if !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 { st.let_down = false; }
             // Landed on a shrinking stack's new end: stick once its rows are within half a point
             // of it, not while they're still short of it. A glide that reaches the end hands it
             // to the pin.

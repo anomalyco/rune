@@ -63,7 +63,7 @@ impl Measurement<'_> {
             }
             let sticky = !v.horizontal && scroll_spec.stick_bottom;
             let kept = self.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
-            let held = !v.horizontal && ((pin_bottom && sticky) || (!kept && self.scrolls.get(&scroll.id).map_or(sticky, |s| s.pinned())));
+            let held = !v.horizontal && sticky && (pin_bottom || (!kept && self.scrolls.get(&scroll.id).map_or(true, |s| s.pinned())));
             let owned = self.scroll_requests.owns(&v.scroll_path);
             if !held && !owned {
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll.id, v.horizontal, v.anchor_delta());
@@ -211,7 +211,7 @@ impl Measurement<'_> {
         let pinned = if horizontal {
             false
         } else {
-            (tx.commit.pins_bottom() && sticky) || (!kept && old_scroll.map_or(sticky, |s| s.pinned()))
+            sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.map_or(true, |s| s.pinned())))
         };
         let mut offset = if horizontal {
             old_scroll.map_or(0.0, |s| s.x.offset as f32)

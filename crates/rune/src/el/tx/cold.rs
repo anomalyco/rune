@@ -153,6 +153,8 @@ tx_cold_fields! {
             scroll_offsets: Vec<crate::runtime::ScrollRequest>,
             /// Scroll viewports to halt where they stand (`Tx::stop_scroll`).
             scroll_stops: Vec<String>,
+            /// `stick_bottom` viewports whose bottom-follow to release without scrolling (`Tx::release_stick_bottom`).
+            scroll_releases: Vec<String>,
             /// Elements to hold where they show across this commit (`Tx::keep_on_screen`).
             keep_on_screen: Vec<String>,
             /// `Tx::fly_text`: (source, destination).
@@ -394,8 +396,8 @@ impl TxCold {
         !self.scroll_to.is_empty() || !self.scroll_bottom.is_empty() || !self.scroll_pages.is_empty() || !self.scroll_offsets.is_empty()
     }
 
-    /// Whether a stop, a reveal or a destination waits for `finish_scroll_requests`.
+    /// Whether a stop, a stick-bottom release, a reveal or a destination waits for `finish_scroll_requests`.
     pub(crate) fn scrolls(&self) -> bool {
-        self.scroll_requested() || !self.scroll_stops.is_empty()
+        self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty()
     }
 }

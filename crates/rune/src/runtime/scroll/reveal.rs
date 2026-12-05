@@ -3,24 +3,40 @@
 use super::*;
 use crate::el::virtual_list::VirtualList;
 
-/// One `Tx::scroll_into_view` or `Tx::scroll_center` request.
+/// One `Tx::scroll_into_view`, `Tx::scroll_center` or `Tx::scroll_center_highlight_*` request.
 #[derive(Clone, Debug)]
 pub(crate) struct ScrollReveal {
     pub scope: Option<String>,
     pub key: String,
+    /// Optional `TextHighlight` key resolved anywhere inside `key`'s subtree.
+    pub highlight: Option<String>,
     /// Centre the target vertically rather than scroll it just into view.
     pub center: bool,
+    /// Skip vertical scrolling when the target is already fully visible inside the viewport.
+    pub unless_visible: bool,
     /// Glide there on the scroll spring rather than jump.
     pub animated: bool,
 }
 
 impl ScrollReveal {
     pub fn into_view(scope: Option<String>, key: String) -> Self {
-        ScrollReveal { scope, key, center: false, animated: false }
+        ScrollReveal { scope, key, highlight: None, center: false, unless_visible: false, animated: false }
     }
 
     pub fn center(scope: Option<String>, key: String, animated: bool) -> Self {
-        ScrollReveal { scope, key, center: true, animated }
+        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: false, animated }
+    }
+
+    pub fn center_unless_visible(scope: Option<String>, key: String, animated: bool) -> Self {
+        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: true, animated }
+    }
+
+    pub fn center_highlight(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
+        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: false, animated }
+    }
+
+    pub fn center_highlight_unless_visible(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
+        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: true, animated }
     }
 }
 
@@ -130,13 +146,13 @@ impl RuntimeCore {
     /// so this places it again from what the commit measured until it stays put. Those commits
     /// are `instant` when the request's was, or when it glides: the glide then starts back
     /// where the viewport stood and runs to that place, keeping the speed of one already running.
-    pub(in crate::runtime) fn reveal_row(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool) {
-        let (scope, key) = (r.scope.as_deref(), r.key.as_str());
+    pub(in crate::runtime) fn reveal_row(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId]) {
+        let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
-        let (mut window, was) = self.reveal_row_once(app, scope, key, r.center, true, instant || glide);
+        let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, released);
         for _ in 0..8 {
             if !window { break; }
-            window = self.reveal_row_once(app, scope, key, r.center, false, instant || glide).0;
+            window = self.reveal_row_once(app, r, false, instant || glide, released).0;
         }
         if glide && let Some(Was { id, offset: start, glide: v, viewport }) = was
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
@@ -147,7 +163,8 @@ impl RuntimeCore {
             let reach = scroll_bottom::GLIDE_REACH * viewport;
             let before = st.offset;
             st.offset = start.clamp(end - reach, end + reach);
-            st.mode = st.mode.to_glide(scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v.unwrap_or(0.0), end), GlideTo::Offset(end));
+            let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
+            st.mode = st.mode.to_glide(scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v.unwrap_or(0.0), end), aim);
             st.spring = None;
             st.moved();
             if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
@@ -155,30 +172,28 @@ impl RuntimeCore {
                 self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             }
         }
-        self.reveal_row_x(app, scope, key, instant || glide);
+        self.reveal_row_x(app, scope, key, highlight, instant || glide);
     }
 
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
     /// viewport stood before. After the first, it moves only when the row would land somewhere
     /// else.
-    fn reveal_row_once(&mut self, app: &mut dyn AppDriver, scope: Option<&str>, key: &str, center: bool, first: bool, instant: bool) -> (bool, Option<Was>) {
-        let target_node = self.live_named(scope, key)
-            .map(|i| (i, self.tree.nodes[i].target[1], self.tree.nodes[i].local.h, true))
-            .or_else(|| {
-                let (i, [_, y0, _, y1]) = self.highlight_target_in(&self.tree.nodes, scope, key)?;
-                (!self.subtree_exiting(i)).then_some((i, y0, (y1 - y0).max(0.0), false))
-            });
+    fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, instant: bool, released: &[NodeId]) -> (bool, Option<Was>) {
+        let (scope, key, highlight, center) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref(), r.center);
+        let target_node = self.resolve_reveal_target(scope, key, highlight)
+            .map(|(i, [_, y0, _, y1], is_whole_node)| (i, y0, (y1 - y0).max(0.0), is_whole_node));
+        let mut estimated = false;
         let geometry = target_node.and_then(|(i, target_top, target_h, is_whole_node)| {
             let s = self.viewport_of(i).filter(|&s| in_scope(&self.tree.nodes[s].path, scope))?;
             let parent = &self.tree.nodes[s];
             let (laid_top, laid_h) = (target_top - parent.target[1], target_h);
             let (top, height) = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
                 .take_while(|&p| p != s)
-                .find_map(|r| {
-                    let c = self.tree.nodes[r].parent?;
+                .find_map(|row| {
+                    let c = self.tree.nodes[row].parent?;
                     self.tree.nodes[c].growth.as_ref()?;
                     let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
-                    let rid = self.tree.nodes[r].id;
+                    let rid = self.tree.nodes[row].id;
                     let mut count = 0usize;
                     let before_r: f32 = stack.order.iter()
                         .take_while(|&&id| id != rid)
@@ -186,11 +201,11 @@ impl RuntimeCore {
                         .map(|g| { count += 1; g.h })
                         .sum::<f32>() + stack.gap * count as f32;
                     let r_top = (self.tree.nodes[c].target[1] - parent.target[1]) + stack.pad_top + before_r;
-                    let r_h = self.motion.grows.get(&rid).map_or(self.tree.nodes[r].local.h, |g| g.h);
-                    if i == r && is_whole_node {
+                    let r_h = self.motion.grows.get(&rid).map_or(self.tree.nodes[row].local.h, |g| g.h);
+                    if i == row && is_whole_node {
                         Some((r_top, r_h))
                     } else {
-                        let in_row = target_top - self.tree.nodes[r].target[1];
+                        let in_row = target_top - self.tree.nodes[row].target[1];
                         Some((r_top + in_row, target_h))
                     }
                 })
@@ -200,6 +215,7 @@ impl RuntimeCore {
         }).or_else(|| {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
+            estimated = true;
             let top = f64::from(v.top + v.pad_top + v.item_offset(index));
             let height = f64::from(v.item_extent(index));
             let end = f64::from(v.top + v.pad_top + v.prefix(v.row_count()) + v.pad_bottom);
@@ -207,39 +223,55 @@ impl RuntimeCore {
         });
         let Some((path, top, height, viewport, laid_top, laid_h, laid_end)) = geometry else { return (false, None) };
         // Stuck headers cover the viewport's top: land the row below them.
-        let Some(cover) = self.stuck_cover(&path, scope, key) else { return (false, None) };
+        let Some(cover) = self.stuck_cover_for(&path, scope, key, highlight) else { return (false, None) };
         let (top, height) = (top - cover, height + cover);
         let (laid_top, laid_h) = (laid_top - cover, laid_h + cover);
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
         let Some(&id) = self.tree.path_ids.get(&path) else { return (false, None) };
         let Some(&s_idx) = self.tree.node_index.get(&id) else { return (false, None) };
         let stick = self.tree.nodes[s_idx].scroll.is_some_and(|s| s.stick_bottom);
+        let detach = stick && released.contains(&id);
         let max = self.scroll_overflow(s_idx).max(0.0);
         let Some(scroll) = self.scroll.scrolls.get_mut(&id) else { return (false, None) };
         let was = first.then_some(Was { id, offset: scroll.offset, glide: scroll.glide(), viewport });
         scroll.max = max;
-        if first { scroll.halt(); }
+        if first {
+            if detach { scroll.release_pin(); } else { scroll.halt(); }
+        }
+        // Only test visibility on the initial mounted placement so an unmounted row temporarily
+        // brought into view on pass 0 is still centred on its measured highlight in pass 1.
+        if r.unless_visible && first && !estimated {
+            let reveal_to = scroll_edge::reveal(scroll.offset, top, height, viewport, margin).clamp(0.0, scroll.max);
+            if (reveal_to - scroll.offset).abs() <= 0.5 {
+                if detach { scroll.release_pin(); }
+                self.scroll.requests.step(requests::Event::Stop { viewport: &path });
+                return (false, was);
+            }
+        }
+        if first && !detach { scroll.let_down = false; }
         let offset = place(center, scroll.offset, top, height, viewport, margin).clamp(0.0, scroll.max);
         let laid_max = (laid_end - viewport).max(0.0);
         let laid_to = place(center, scroll.offset, laid_top, laid_h, viewport, margin).clamp(0.0, laid_max);
-        let at_end = stick && (scroll.pinned() || offset >= scroll.max - 0.5) && laid_to >= laid_max - 0.5;
-        let effects = self.scroll.requests.step(requests::Event::Place { first, scope, key, viewport: &path,
-            center, at_end, from: scroll.offset, to: offset });
+        let at_end = !detach && stick && (scroll.pinned() || offset >= scroll.max - 0.5) && laid_to >= laid_max - 0.5;
+        let effects = self.scroll.requests.step(requests::Event::Place { first, scope, key, highlight,
+            viewport: &path, center, detach, at_end, from: scroll.offset, to: offset });
         let Some(effect) = effects.into_iter().next() else { return (false, was) };
         match effect {
             requests::Effect::Move(to) => {
                 let before = scroll.offset;
                 scroll.offset = to;
                 scroll.mode = scroll.mode.to_rest();
+                if detach && scroll.offset >= scroll.max - 0.5 { scroll.let_down = true; }
                 scroll.moved();
                 if (scroll.offset - before).abs() > 1e-6 { scroll.note_source(crate::ScrollSource::Programmatic); }
             }
             requests::Effect::Rest => {
                 scroll.mode = scroll.mode.to_rest();
+                if detach && scroll.offset >= scroll.max - 0.5 { scroll.let_down = true; }
                 return (false, was);
             }
         }
-        let window = if first { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
+        let window = if first || estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
         if window {
             self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
             // The commit measured rows that were estimates: the next placement clamps to the end
@@ -249,6 +281,7 @@ impl RuntimeCore {
                 if let Some(scroll) = self.scroll.scrolls.get_mut(&id) {
                     scroll.max = max;
                     scroll.mode = scroll.mode.to_rest();
+                    if detach && scroll.offset >= scroll.max - 0.5 { scroll.let_down = true; }
                 }
             }
         }

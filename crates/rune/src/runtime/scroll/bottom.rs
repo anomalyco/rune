@@ -147,18 +147,23 @@ impl ScrollState {
 pub(in crate::runtime) fn glide(st: &mut ScrollState, dt: f32) -> bool {
     let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode else { return false };
     let to = aim.offset().map_or(st.max, |to| to.min(st.max));
+    let detach = matches!(aim, GlideTo::OffsetDetached(_));
     // Content shrinking past the glide's end lands it there, rather than its speed carrying
     // it past and springing back.
     if st.offset >= st.max && to >= st.max {
         st.offset = st.max;
         st.mode = st.mode.to_rest();
+        st.let_down = detach;
         return false;
     }
     let mut glide = Some(v);
     let moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.offset, &mut glide, to, dt);
     st.mode = match glide {
         Some(v) => st.mode.to_glide_with(v, aim, direct),
-        None => st.mode.to_rest(),
+        None => {
+            st.let_down = detach && st.offset >= st.max - 0.5;
+            st.mode.to_rest()
+        }
     };
     moving
 }
@@ -465,6 +470,13 @@ impl RuntimeCore {
     pub fn scroll_at_bottom(&self, key: &str) -> Option<bool> {
         let i = self.scroll_viewport(key)?;
         self.scroll.at_bottom(self.tree.nodes[i].id)
+    }
+
+    /// Whether the vertical scroll viewport keyed `key` (or the nearest one containing it) is
+    /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.
+    pub fn scroll_pinned(&self, key: &str) -> Option<bool> {
+        let i = self.scroll_viewport(key)?;
+        self.scroll.scrolls.get(&self.tree.nodes[i].id).map(|st| st.pinned())
     }
 }
 

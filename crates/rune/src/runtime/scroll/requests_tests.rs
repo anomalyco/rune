@@ -116,7 +116,7 @@ fn drive(requests: &mut Requests, input: Input) -> Placement {
         FoldOpen { viewport, mounted, end } => requests.step(FoldOpens { viewport, end,
             index: |path: &str| (Some(path) == mounted).then_some(1) }),
         Place { viewport, first, to, at_end } => requests.step(Event::Place { viewport, scope: Some("scope"),
-            key: "mark", center: viewport == "a", first, at_end, from: 5.0, to }),
+            key: "mark", highlight: None, center: viewport == "a", detach: false, first, at_end, from: 5.0, to }),
         Tail => requests.step(Event::NewTail { viewport: "a", key: "new" }),
         EndGives { header, pinned } => requests.step(EndTakesOver { giving: &[&header.to_string()],
             pinned: |v: &str| v == pinned }),
@@ -195,8 +195,8 @@ fn stop_drops_only_the_target_viewports_reveals_and_keeps_holds() {
     let anchor = |v: &str| Keep { path: "item".into(), viewport: v.into(), was: 7.0, virtual_row: None, hold: None, fallbacks: Vec::new(), explicit: true };
     reqs.step(Event::Arrive(Request::Capture(anchor("a"))));
     reqs.step(Event::Arrive(Request::Capture(anchor("b"))));
-    reqs.step(Event::Place { first: true, scope: None, key: "r1", viewport: "a", center: true, at_end: false, from: 0.0, to: 100.0 });
-    reqs.step(Event::Place { first: true, scope: None, key: "r2", viewport: "b", center: true, at_end: false, from: 0.0, to: 100.0 });
+    reqs.step(Event::Place { first: true, scope: None, key: "r1", highlight: None, viewport: "a", center: true, detach: false, at_end: false, from: 0.0, to: 100.0 });
+    reqs.step(Event::Place { first: true, scope: None, key: "r2", highlight: None, viewport: "b", center: true, detach: false, at_end: false, from: 0.0, to: 100.0 });
 
     reqs.step(Event::Stop { viewport: "missing" });
     assert_eq!(reqs.reveals().count(), 2);
@@ -207,4 +207,22 @@ fn stop_drops_only_the_target_viewports_reveals_and_keeps_holds() {
     let keeps: Vec<&str> = reqs.keeps().map(|k| k.viewport.as_str()).collect();
     assert_eq!(reveals, vec!["b"], "only viewport a's reveal was dropped");
     assert_eq!(keeps, vec!["a", "b"], "keep_on_screen holds stay intact");
+}
+
+#[test]
+fn release_pin_clears_at_end_and_marks_only_target_viewport_detached() {
+    let mut reqs = Requests::default();
+    reqs.step(Event::Place { first: true, scope: None, key: "r1", highlight: Some("m1"), viewport: "a", center: true, detach: false, at_end: true, from: 0.0, to: 100.0 });
+    reqs.step(Event::Place { first: true, scope: None, key: "r2", highlight: None, viewport: "b", center: true, detach: false, at_end: true, from: 0.0, to: 100.0 });
+
+    reqs.step(Event::ReleasePin { viewport: "a" });
+    let a = reqs.reveals().find(|r| r.viewport == "a").expect("a stays registered");
+    let b = reqs.reveals().find(|r| r.viewport == "b").expect("b stays registered");
+    assert!(!a.at_end && a.detach, "viewport a reveal detached and at_end cleared");
+    assert!(b.at_end && !b.detach, "viewport b reveal untouched");
+
+    // Follow-up placement on detached viewport cannot re-enable at_end.
+    reqs.step(Event::Place { first: false, scope: None, key: "r1", highlight: Some("m1"), viewport: "a", center: true, detach: false, at_end: true, from: 100.0, to: 100.0 });
+    let a = reqs.reveals().find(|r| r.viewport == "a").unwrap();
+    assert!(!a.at_end && a.detach, "follow-up place preserves detach");
 }

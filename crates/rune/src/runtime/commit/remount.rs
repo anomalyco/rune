@@ -112,7 +112,7 @@ impl Measurement<'_> {
             let horizontal = v.horizontal;
             let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
             let old_scroll = self.scrolls.get(&scroll_id);
-            let held = if horizontal { false } else { old_scroll.map_or(sticky, |s| s.pinned()) };
+            let held = !horizontal && sticky && old_scroll.map_or(true, |s| s.pinned());
             let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset as f32) } else { old_scroll.map_or(0.0, |s| s.offset as f32) };
             v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = v.locate(offset, held);

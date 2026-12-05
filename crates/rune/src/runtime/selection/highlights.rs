@@ -93,6 +93,93 @@ impl RuntimeCore {
         Some((first_node?, union?))
     }
 
+    /// Unscrolled target rect `[x0, y0, x1, y1]` (in window points) and first live node index for
+    /// the highlight keyed `key` anywhere inside `root`'s subtree (`root` itself or any live,
+    /// non-exiting, mounted descendant).
+    pub(in crate::runtime) fn highlight_target_in_subtree(&self, root: usize, key: &str) -> Option<(usize, [f32; 4])> {
+        let nodes = &self.tree.nodes;
+        let root_path = nodes.get(root)?.path.as_str();
+        let in_subtree = |path: &str| {
+            path == root_path || (path.starts_with(root_path) && path.as_bytes().get(root_path.len()) == Some(&b'/'))
+        };
+        let mut first_node = None;
+        let mut union: Option<[f32; 4]> = None;
+        let mut visit = |i: usize| {
+            let n = &nodes[i];
+            if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !in_subtree(&n.path) || self.subtree_exiting(i) || self.subtree_unmounted(i) { return; }
+            for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
+                h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
+            }) {
+                first_node.get_or_insert(i);
+                union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
+            }
+        };
+        match self.key_index_for(nodes) {
+            Some(index) => index.marked(key).into_iter().for_each(&mut visit),
+            None => {
+                visit(root);
+                for i in (root + 1)..nodes.len() {
+                    if !in_subtree(&nodes[i].path) { break; }
+                    visit(i);
+                }
+            }
+        }
+        Some((first_node?, union?))
+    }
+
+    /// Resolves a live reveal target `(scope, key, highlight)` to
+    /// `(node_index, [x0, y0, x1, y1], is_whole_node)` in unscrolled window target points.
+    ///
+    /// When `highlight` is `Some(hkey)`, locates live element `key` within `scope` and returns
+    /// the union rect of matching `TextHighlight` line boxes anywhere in its subtree (falling back
+    /// to `key`'s own box when no highlight matches). When `highlight` is `None`, matches a live
+    /// element `key`, then `highlight_target_in`, then a `"row/mark"` split locating highlight
+    /// `mark` anywhere inside live element `row` (across keyed intermediate wrappers).
+    pub(in crate::runtime) fn resolve_reveal_target(
+        &self,
+        scope: Option<&str>,
+        key: &str,
+        highlight: Option<&str>,
+    ) -> Option<(usize, [f32; 4], bool)> {
+        let find_row = |row_key: &str| {
+            self.live_named(scope, row_key).or_else(|| {
+                let s = scope?;
+                (row_key == s).then(|| self.live_named(None, row_key)).flatten()
+            })
+        };
+        if let Some(hkey) = highlight {
+            let row = find_row(key)?;
+            if !hkey.is_empty()
+                && let Some((i, rect)) = self.highlight_target_in_subtree(row, hkey)
+            {
+                return Some((i, rect, false));
+            }
+            return Some((row, self.tree.nodes[row].target, true));
+        }
+        if let Some(i) = self.live_named(scope, key) {
+            return Some((i, self.tree.nodes[i].target, true));
+        }
+        if let Some((i, rect)) = self.highlight_target_in(&self.tree.nodes, scope, key)
+            && !self.subtree_exiting(i)
+            && !self.subtree_unmounted(i)
+        {
+            return Some((i, rect, false));
+        }
+        if key.contains('/') {
+            for (at, _) in key.rmatch_indices('/') {
+                let (row_key, mark_key) = (&key[..at], &key[at + 1..]);
+                if row_key.is_empty() || mark_key.is_empty() { continue; }
+                if let Some(row) = find_row(row_key)
+                    && let Some((i, rect)) = self.highlight_target_in_subtree(row, mark_key)
+                {
+                    return Some((i, rect, false));
+                }
+            }
+        }
+        None
+    }
+
     /// Centre of the first drawn line box of the highlight keyed `key`, in points.
     pub(in crate::runtime) fn find_highlight(&self, key: &str) -> Option<(f32, f32)> {
         (0..self.tree.nodes.len()).filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
