@@ -117,8 +117,18 @@ fn focus_slot_menu(tx: &mut Tx, slot: &EnabledSlot, ring: bool, focus_last: bool
         tx.focus_when_shown(last.clone(), ring);
     } else if slot.has_focusable_item {
         tx.focus_when_shown(slot.menu_key.clone(), ring);
-    } else {
+    } else if ring || !tx.keyboard_focus_only() {
         tx.focus(slot.anchor_key.clone(), ring);
+    } else {
+        tx.blur();
+    }
+}
+
+fn dismiss_scrim(s: &mut AnyState, tx: &mut Tx, closers: &Closers, set: &OpenChangeFn) {
+    close_submenus(closers, s);
+    set(s, None, tx);
+    if tx.keyboard_focus_only() {
+        tx.blur();
     }
 }
 
@@ -629,8 +639,7 @@ fn build_scrim(
         scrim,
         Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
             let Some(point) = tx.press_point() else {
-                close_submenus(&closers, s);
-                set(s, None, tx);
+                dismiss_scrim(s, tx, &closers, &set);
                 return;
             };
             let slots = enabled_slots.clone();
@@ -643,23 +652,22 @@ fn build_scrim(
                 point.window_x,
                 point.window_y,
                 Rc::new(move |s: &mut AnyState, stack: Vec<Picked>, tx: &mut Tx| {
-                    close_submenus(&closers, s);
                     let hit = stack.iter().find_map(|picked| {
                         let key = picked.key()?;
                         slots.iter().find(|slot| slot.anchor_key == key)
                     });
                     match hit {
                         Some(slot) if slot.anchor_key == active => {
+                            close_submenus(&closers, s);
                             set(s, None, tx);
                             tx.return_focus(active.clone(), false);
                         }
                         Some(slot) => {
+                            close_submenus(&closers, s);
                             set(s, Some(&slot.key), tx);
                             focus_slot_menu(tx, slot, false, false);
                         }
-                        None => {
-                            set(s, None, tx);
-                        }
+                        None => dismiss_scrim(s, tx, &closers, &set),
                     }
                 }),
             );
@@ -670,19 +678,13 @@ fn build_scrim(
     let sec_closers = active_closers.clone();
     scrim = (bind.secondary)(
         scrim,
-        Rc::new(move |s: &mut AnyState, _, tx: &mut Tx| {
-            close_submenus(&sec_closers, s);
-            sec_set(s, None, tx);
-        }),
+        Rc::new(move |s: &mut AnyState, _, tx: &mut Tx| dismiss_scrim(s, tx, &sec_closers, &sec_set)),
     );
 
     let mid_set = bind.set.clone();
     (bind.middle)(
         scrim,
-        Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-            close_submenus(&active_closers, s);
-            mid_set(s, None, tx);
-        }),
+        Rc::new(move |s: &mut AnyState, tx: &mut Tx| dismiss_scrim(s, tx, &active_closers, &mid_set)),
     )
 }
 

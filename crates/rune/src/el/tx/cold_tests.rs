@@ -151,3 +151,13 @@ fn return_focus_keeps_a_focus_already_asked() {
     tx.return_focus("trigger", false);
     assert_eq!(tx.cold().and_then(|cold| cold.focus_to.clone()), Some(("picked".into(), true, FocusAsk::Focus)));
 }
+
+#[test]
+fn return_focus_respects_explicit_blur() {
+    let mut tx = Tx::default();
+    assert!(!tx.keyboard_focus_only());
+    tx.blur();
+    tx.return_focus("trigger", false);
+    assert!(tx.cold().and_then(|cold| cold.focus_to.as_ref()).is_none());
+    assert!(tx.blur);
+}
