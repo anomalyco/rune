@@ -2,7 +2,7 @@
 
 use rune::{El, Icon, col, icon, row, text};
 
-use crate::Kit;
+use crate::{Kit, headless};
 
 pub static INFO: Icon = Icon {
     name: "kit-field-info",
@@ -104,11 +104,12 @@ impl Field {
         let c = &k.c;
         // A group named by the label and described by the help text around the control, which
         // a reader hears on entering it.
-        let mut root = col().role("group").gap(8.0).w_full().items_start();
-        let help: Vec<&str> = [self.prefix.as_deref(), self.suffix.as_deref()].into_iter().flatten().collect();
-        root = root.description(help.join(". "));
+        let mut root = headless::FieldGroup::new(col().gap(8.0).w_full().items_start())
+            .label_opt(self.label.clone())
+            .description_opt(self.prefix.as_deref())
+            .description_opt(self.suffix.as_deref())
+            .build();
         if let Some(l) = self.label {
-            root = root.label(l.clone());
             let mut lab = row().key("label").w_full().min_h(16.0).gap(4.0).center_y().child(
                 text(l).key("text").font(rune::TextStyle { line_height: 16.0, ..k.ty.ui_medium }).color(c.text_base),
             );

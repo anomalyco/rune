@@ -3,9 +3,7 @@
 //! working in [`Hsv`].
 
 mod bind;
-mod hsv;
 mod input;
-mod labels;
 mod wiring;
 
 use std::cell::Cell;
@@ -18,15 +16,16 @@ use self::bind::{
     Bind, ChangeFn, Erased, InputsLensFn, LensFn, erase_inputs_lens, erase_lens, state,
     typed,
 };
-pub use self::hsv::Hsv;
-use self::hsv::unit;
-pub use self::input::{ColorFormat, ColorInputState};
-pub use self::labels::ColorPickerLabel;
-use self::labels::{LabelsFn, resolve};
+use rune_headless::color_picker::{ColorLabelsFn as LabelsFn, resolve_label as resolve};
+#[cfg(test)]
+use rune_headless::color_picker::{COLOR_STEP as STEP, pack_sv as pack, snap_unit as snap, unpack_sv as unpack};
+pub use rune_headless::{ColorFormat, ColorPickerLabel, Hsv};
+
+pub use self::input::ColorInputState;
 use self::wiring::Wiring;
 use crate::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, NumberField, NumberFieldState,
-    State, TextInput, glyphs,
+    State, TextInput, glyphs, headless,
 };
 
 type ButtonFn = Box<dyn FnOnce(IconButton) -> IconButton>;
@@ -99,8 +98,6 @@ pub struct ColorPicker {
     bind: Option<Rc<dyn Bind>>,
 }
 
-/// One keyboard or assistive step of the square and strip: 1% saturation or brightness, 1°.
-const STEP: f32 = 0.01;
 const STRIP_H: f32 = 12.0;
 const THUMB: f32 = 14.0;
 const SWATCH: f32 = 20.0;
@@ -277,7 +274,10 @@ impl ColorPicker {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let (w, h) = (self.width, self.height);
-        let hsv = Hsv { h: clamp_hue(self.hsv.h), s: unit(self.hsv.s), v: unit(self.hsv.v) };
+        let mut picker = headless::ColorPicker::new(self.hsv)
+            .disabled(self.disabled)
+            .labels_rc(self.labels.clone());
+        let hsv = picker.hsv();
         let labels = self.labels.as_ref();
         let live = self.bind.as_ref().filter(|_| !self.disabled).map(|b| Wiring {
             bind: Rc::clone(b),
@@ -288,6 +288,9 @@ impl ColorPicker {
             lens: self.hex.as_ref().map(|x| Rc::clone(&x.lens)),
             inputs_lens: self.inputs.as_ref().map(|x| Rc::clone(&x.lens)),
         });
+        if let Some(wire) = &live {
+            picker = picker.with_live_hsv(Rc::clone(&wire.live)).on_hsv_event(wire.hsv_emitter());
+        }
 
         let thumb = |key: &str, x: f32, y: f32| {
             el().key(key.to_owned())
@@ -302,52 +305,29 @@ impl ColorPicker {
         let layer =
             |key: &str| el().key(key.to_owned()).size(w, h).absolute(0.0, 0.0).radius(k.radius.sm).a11y_hidden();
         let pure = Hsv { h: hsv.h, s: 1.0, v: 1.0 }.to_color();
-        let (sat_pct, val_pct) = (pct(hsv.s), pct(hsv.v));
-        let mut square = el()
+        let square = el()
             .key("square")
-            .role("slider")
-            .label(resolve(labels, ColorPickerLabel::Square))
-            .range_value(f64::from(sat_pct), 0.0, 100.0)
-            .range_step(1.0)
-            .a11y_value(resolve(
-                labels,
-                ColorPickerLabel::SquareValue { saturation: sat_pct, brightness: val_pct },
-            ))
             .size(w, h)
             .radius(k.radius.sm)
             .fill(pure)
             .child(layer("whites").linear_gradient(FRAC_PI_2, [(0.0, Color::WHITE), (1.0, Color::WHITE.alpha(0.0))]))
             .child(layer("blacks").gradient(Color::BLACK.alpha(0.0), Color::BLACK))
             .child(thumb("square-thumb", hsv.s * w, (1.0 - hsv.v) * h));
-        square = k.focus_ring(square, 2.0, 2.0);
+        let square = picker.wire_plane(k.focus_ring(square, 2.0, 2.0));
 
         let hue_stops: Vec<(f32, Color)> =
             (0..=6).map(|i| (i as f32 / 6.0, Hsv { h: i as f32 * 60.0, s: 1.0, v: 1.0 }.to_color())).collect();
-        let degrees = hue_deg(hsv.h);
-        let mut hue = el()
+        let hue = el()
             .key("hue")
-            .role("slider")
-            .label(resolve(labels, ColorPickerLabel::Hue))
-            .range_value(f64::from(degrees), 0.0, 360.0)
-            .range_step(1.0)
-            .a11y_value(resolve(labels, ColorPickerLabel::HueValue { degrees }))
             .size(w, STRIP_H)
             .radius(STRIP_H * 0.5)
             .linear_gradient(FRAC_PI_2, hue_stops)
             .child(thumb("hue-thumb", hsv.h / 360.0 * w, STRIP_H * 0.5).fill(pure));
-        hue = k.focus_ring(hue, 2.0, 2.0);
+        let hue = picker.wire_hue(k.focus_ring(hue, 2.0, 2.0));
 
-        if let Some(wire) = &live {
-            square = wire.square(square);
-            hue = wire.hue(hue);
-        } else {
-            square = square.focusable(!self.disabled).disabled(self.disabled);
-            hue = hue.focusable(!self.disabled).disabled(self.disabled);
-        }
-
-        let mut root = col().role("group").gap(10.0).w(w).items_start();
+        let mut root = picker.wire_group(col().gap(10.0).w(w).items_start(), self.label.as_deref());
         if let Some(l) = &self.label {
-            root = root.label(l.clone()).child(
+            root = root.child(
                 text(l.clone())
                     .key("label")
                     .font(TextStyle { line_height: 16.0, ..k.ty.small })
@@ -374,38 +354,19 @@ impl ColorPicker {
         if !self.swatches.is_empty() {
             let n = self.swatches.len();
             let current = hsv.hex();
-            let mut group = row()
-                .key("swatches")
-                .role("radiogroup")
-                .label(resolve(labels, ColorPickerLabel::Swatches))
-                .focus_group()
-                .gap(6.0)
-                .w(w)
-                .flex_wrap();
+            let mut group = picker.wire_swatch_group(row().key("swatches").gap(6.0).w(w).flex_wrap());
             for (i, sw) in self.swatches.into_iter().enumerate() {
-                let code = sw.hex();
-                let chosen = code == current;
+                let chosen = sw.hex() == current;
                 let mut e = el()
                     .key(format!("swatch{i}"))
-                    .role("radio")
-                    .label(code)
                     .size(SWATCH, SWATCH)
                     .radius(k.radius.sm)
                     .fill(sw.to_color())
-                    .border(1.0, c.border_weak)
-                    .position_in_set(i + 1, n)
-                    .focusable(!self.disabled)
-                    .focus_selected(chosen)
-                    .checked(chosen)
-                    .disabled(self.disabled);
+                    .border(1.0, c.border_weak);
                 if chosen {
                     e = e.outline(2.0, 2.0, c.border_strong);
                 }
-                e = k.focus_ring(e, 2.0, 2.0);
-                if let Some(wire) = &live {
-                    e = wire.swatch(e, sw.keep_hue(hsv));
-                }
-                group = group.child(e);
+                group = group.child(picker.wire_swatch(k.focus_ring(e, 2.0, 2.0), sw, i, n));
             }
             root = root.child(group);
         }
@@ -414,7 +375,7 @@ impl ColorPicker {
             root = root.child(col().key("footer").w(w).gap(8.0).items_start().children(self.footer));
         }
 
-        k.disabled_dim(root.disabled(self.disabled), self.disabled)
+        k.disabled_dim(root, self.disabled)
     }
 }
 
@@ -446,18 +407,6 @@ fn build_tools(
         let mut r = row().key("tools").w(w).gap(6.0).items_start().child(preview);
         let current_fmt = inputs.state.format();
         match current_fmt {
-            ColorFormat::Hex => {
-                let mut field = TextInput::new(inputs.state.hex())
-                    .label(resolve(labels, ColorPickerLabel::Hex))
-                    .placeholder(resolve(labels, ColorPickerLabel::HexPlaceholder))
-                    .height(ROW_H)
-                    .width(None)
-                    .disabled(disabled);
-                if let Some(wire) = live {
-                    field = wire.inputs_hex(field, Rc::clone(&inputs.lens));
-                }
-                r = r.child(field.build(k).key("hex").grow(1.0).min_w(0.0));
-            }
             ColorFormat::Rgb => {
                 let channels = [
                     (0, "rgb-r", "rgb-r-field", "rgb-r-label", ColorPickerLabel::Red, ColorPickerLabel::RedShort),
@@ -496,6 +445,18 @@ fn build_tools(
                     );
                 }
                 r = r.child(rgb_row);
+            }
+            _ => {
+                let mut field = TextInput::new(inputs.state.hex())
+                    .label(resolve(labels, ColorPickerLabel::Hex))
+                    .placeholder(resolve(labels, ColorPickerLabel::HexPlaceholder))
+                    .height(ROW_H)
+                    .width(None)
+                    .disabled(disabled);
+                if let Some(wire) = live {
+                    field = wire.inputs_hex(field, Rc::clone(&inputs.lens));
+                }
+                r = r.child(field.build(k).key("hex").grow(1.0).min_w(0.0));
             }
         }
         let next_fmt = current_fmt.toggle();
@@ -548,35 +509,6 @@ fn build_tools(
     }
 
     Some(tools)
-}
-
-fn clamp_hue(h: f32) -> f32 {
-    if h.is_nan() { 0.0 } else { h.clamp(0.0, 360.0) }
-}
-
-fn pct(x: f32) -> u8 {
-    (unit(x) * 100.0).round() as u8
-}
-
-fn hue_deg(h: f32) -> u16 {
-    clamp_hue(h).round() as u16
-}
-
-/// Rounds to the keyboard's 1% grid.
-fn snap(x: f32) -> f32 {
-    unit((x / STEP).round() * STEP)
-}
-
-/// A drag's starting saturation and value in its one `f32` of scratch: 12 bits each, an
-/// integer under 2^24 so it is exact.
-fn pack(s: f32, v: f32) -> f32 {
-    let q = |x: f32| (unit(x) * 4095.0).round();
-    q(s) * 4096.0 + q(v)
-}
-
-fn unpack(data: f32) -> (f32, f32) {
-    let n = data.max(0.0) as u32;
-    ((n / 4096) as f32 / 4095.0, (n % 4096) as f32 / 4095.0)
 }
 
 #[cfg(test)]
