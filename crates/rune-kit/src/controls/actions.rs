@@ -441,10 +441,11 @@ pub enum IconButtonVariant {
     /// `c.danger.fg` glyph; hover, press and disabled opacity match [`Self::Ghost`].
     Danger,
     /// Ghost at rest (transparent surface, `c.icon_muted` glyph, no border), switching to
-    /// `c.danger.bg` fill and (for [`IconButton::new`] icon glyphs) `c.danger.fg` on hover and
-    /// press (`over(c.pressed, c.danger.bg)` while pressed). Custom [`IconButton::from_el`]
-    /// elements keep their own colours while getting the danger hover and press surface fills.
-    /// Active (`expanded(true)` / `pressed(true)`) and disabled states match [`Self::Ghost`].
+    /// `c.danger.bg` fill and (for [`IconButton::new`] icon glyphs and [`IconButton::from_el_with`]
+    /// custom elements) `c.danger.fg` on hover and press (`over(c.pressed, c.danger.bg)` while
+    /// pressed). Fixed [`IconButton::from_el`] elements keep their own colours while getting the
+    /// danger hover and press surface fills. Active (`expanded(true)` / `pressed(true)`) and
+    /// disabled states match [`Self::Ghost`].
     GhostDanger,
     Contrast,
     Submit,
@@ -452,10 +453,12 @@ pub enum IconButtonVariant {
     GhostMuted,
 }
 
-/// What an [`IconButton`] draws at its centre: a static vector [`Icon`] or a caller-supplied [`El`].
+/// What an [`IconButton`] draws at its centre: a static vector [`Icon`], a fixed
+/// caller-supplied [`El`], or a closure producing an [`El`] from the resolved icon ink colour.
 enum IconGlyph {
     Icon(&'static Icon),
     El(El),
+    ElWith(Box<dyn FnMut(Color) -> El>),
 }
 
 /// A square icon-only button: `IconButton::new(&icons::PLUS).build(&kit)` or
@@ -498,11 +501,40 @@ impl IconButton {
     /// Square button carrying a custom glyph element (e.g. a rasterized icon via
     /// [`El::pixels`], a brand logo, or a colour swatch) with standard `IconButton` sizing,
     /// elevation, hover/press surface washes, focus ring, and disabled opacity. The element keeps
-    /// its own colours (variant glyph tinting, including [`IconButtonVariant::GhostDanger`]'s
-    /// hover and press glyph tint, applies only to [`Self::new`] icon glyphs) and is hidden from
-    /// assistive technology; name the button with [`Self::label`] or [`Self::help`].
+    /// its own colours (use [`Self::from_el_with`] to tint a custom element with the variant's
+    /// resolved icon ink, including [`IconButtonVariant::GhostDanger`]'s hover and press tint) and
+    /// is hidden from assistive technology; name the button with [`Self::label`] or [`Self::help`].
     pub fn from_el(e: El) -> IconButton {
         Self::with_glyph(IconGlyph::El(e))
+    }
+    /// Square button whose custom glyph element is built from the variant's resolved icon ink
+    /// colour (e.g. an [`El::pixels`] alpha mask with [`El::pixels_tint`], a colour-keyed cached
+    /// SVG raster, or a custom vector shape).
+    ///
+    /// For live (`State::Rest`, inactive) [`IconButtonVariant::GhostDanger`] when the rest ink
+    /// (`c.icon_muted`) differs from `c.danger.fg`, `f` is invoked twice — first with the rest ink
+    /// and then with `c.danger.fg` — and both layers are centred and cross-faded inside the
+    /// button's own pointer hover group so hovering an enclosing `.hover_group()` row or moving
+    /// keyboard focus onto the button does not tint it prematurely. For every other variant,
+    /// forced state (`Hover`, `Pressed`, `Focus`, `Disabled`), active (`expanded(true)` /
+    /// `pressed(true)`) toggle, or theme where both inks match, `f` is invoked once with that
+    /// state's resolved ink. The returned element(s) are hidden from assistive technology; name
+    /// the button with [`Self::label`] or [`Self::help`].
+    ///
+    /// ```
+    /// # use rune::{Pixels, el};
+    /// # use rune_kit::{IconButton, IconButtonVariant, Kit};
+    /// # let k = Kit::neutral(true);
+    /// let mask = Pixels::from_rgba(2, 2, vec![255; 16]);
+    /// let _button = IconButton::from_el_with(move |ink| {
+    ///     el().size(16.0, 16.0).pixels(&mask).pixels_tint(ink)
+    /// })
+    /// .variant(IconButtonVariant::GhostDanger)
+    /// .label("Delete")
+    /// .build(&k);
+    /// ```
+    pub fn from_el_with(f: impl FnMut(Color) -> El + 'static) -> IconButton {
+        Self::with_glyph(IconGlyph::ElWith(Box::new(f)))
     }
     pub fn variant(mut self, v: IconButtonVariant) -> Self {
         self.variant = v;
@@ -632,24 +664,45 @@ impl IconButton {
         if let Some(t) = tip {
             e = e.help(t);
         }
-        let danger_icon_live = self.variant == IconButtonVariant::GhostDanger
-            && self.state == State::Rest
-            && matches!(self.glyph, IconGlyph::Icon(_));
+        let danger_live =
+            self.variant == IconButtonVariant::GhostDanger && self.state == State::Rest && !active;
+        let danger_icon_live = danger_live && matches!(self.glyph, IconGlyph::Icon(_));
+        let danger_custom_live =
+            danger_live && ink != k.c.danger.fg && matches!(self.glyph, IconGlyph::ElWith(_));
         e = paint(k, e, s, self.state, true);
         if danger_icon_live {
-            e = e.press_color(k.c.danger.fg);
+            e = e.hover_group_pointer().press_color(k.c.danger.fg);
+        } else if danger_custom_live {
+            e = e.hover_group_pointer();
         }
-        let child = match self.glyph {
+        e = match self.glyph {
             IconGlyph::Icon(i) => {
                 let mut ic = icon(i, glyph).key("icon").color(ink).a11y_hidden();
                 if danger_icon_live {
                     ic = ic.group_color(k.c.danger.fg);
                 }
-                ic
+                e.child(ic)
             }
-            IconGlyph::El(el) => el.a11y_hidden(),
+            IconGlyph::El(el) => e.child(el.a11y_hidden()),
+            IconGlyph::ElWith(mut f) if danger_custom_live => {
+                let rest_layer = row()
+                    .key("glyph-rest")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .group_opacity(1.0, 0.0)
+                    .a11y_hidden()
+                    .child(f(ink));
+                let hover_layer = row()
+                    .key("glyph-hover")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .group_opacity(0.0, 1.0)
+                    .a11y_hidden()
+                    .child(f(k.c.danger.fg));
+                e.child(rest_layer).child(hover_layer)
+            }
+            IconGlyph::ElWith(mut f) => e.child(f(ink).a11y_hidden()),
         };
-        e = e.child(child);
         e = k.disabled_dim_alpha(e, self.state == State::Disabled, disabled_alpha);
         self.acts.apply(e.disabled(!enabled), enabled)
     }
