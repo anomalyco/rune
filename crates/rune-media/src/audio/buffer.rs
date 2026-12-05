@@ -203,6 +203,22 @@ impl PcmBuffer {
         }
     }
 
+    /// Zero-capacity buffer used in pull / render callback mode so no ring memory is allocated.
+    pub(crate) fn empty(format: SampleFormat, channels: u16) -> Self {
+        let channels = usize::from(channels);
+        let frame_bytes = (format.bytes_per_sample() * channels).max(1);
+        Self {
+            format,
+            channels,
+            frame_bytes,
+            capacity_frames: 0,
+            ring: ByteRing::new(0),
+            tail: ByteRing::new(0),
+            front: ByteRing::new(0),
+            rewind_scratch: Box::new([]),
+        }
+    }
+
     pub(crate) fn queued_frames(&self) -> usize {
         (self.front.len() + self.ring.len()) / self.frame_bytes
     }

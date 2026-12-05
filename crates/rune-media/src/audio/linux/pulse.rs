@@ -117,9 +117,14 @@ pub(super) fn pa_format(format: SampleFormat) -> c_int {
 /// Computes frame-aligned `pa_buffer_attr` targeting ~60 ms `tlength` and ~10 ms `minreq`,
 /// leaving `maxlength`, `prebuf`, and `fragsize` at `u32::MAX` (server defaults).
 pub(super) fn buffer_attr(sample_rate: u32, frame_bytes: usize) -> PaBufferAttr {
+    buffer_attr_with_latency(sample_rate, frame_bytes, TARGET_LATENCY_MS)
+}
+
+pub(super) fn buffer_attr_with_latency(sample_rate: u32, frame_bytes: usize, target_ms: u64) -> PaBufferAttr {
     let fb = (frame_bytes.max(1)) as u64;
-    let tlength_frames = (u64::from(sample_rate) * TARGET_LATENCY_MS / 1_000).max(1);
-    let minreq_frames = (u64::from(sample_rate) * MINREQ_MS / 1_000).clamp(1, tlength_frames);
+    let tlength_frames = (u64::from(sample_rate) * target_ms.max(1) / 1_000).max(1);
+    let minreq_ms = MINREQ_MS.min((target_ms / 2).max(1));
+    let minreq_frames = (u64::from(sample_rate) * minreq_ms / 1_000).clamp(1, tlength_frames);
     let tlength = tlength_frames.saturating_mul(fb).min(u64::from(u32::MAX - 1)) as u32;
     let minreq = minreq_frames.saturating_mul(fb).min(u64::from(tlength)) as u32;
     PaBufferAttr {
@@ -188,7 +193,7 @@ impl PulseSink {
             rate: spec.sample_rate,
             channels: spec.channels as u8,
         };
-        let attr = buffer_attr(spec.sample_rate, spec.frame_bytes);
+        let attr = buffer_attr_with_latency(spec.sample_rate, spec.frame_bytes, spec.target_latency_ms(TARGET_LATENCY_MS));
         let mut err: c_int = 0;
         // SAFETY: all pointers are either NULL or valid for the duration of `pa_simple_new`.
         let handle = unsafe {

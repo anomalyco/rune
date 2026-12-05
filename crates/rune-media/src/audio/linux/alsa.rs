@@ -168,7 +168,7 @@ impl AlsaSink {
                 c_uint::from(spec.channels),
                 spec.sample_rate as c_uint,
                 1,
-                ALSA_LATENCY_US,
+                spec.target_latency_us(ALSA_LATENCY_US),
             )
         };
         if set_rc < 0 {

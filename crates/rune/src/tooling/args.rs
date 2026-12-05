@@ -398,7 +398,11 @@ pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::Os
 /// `Args::parse_from(..).headless()` instead.
 pub fn is_headless() -> bool {
     static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HEADLESS.get_or_init(|| Args::parse_process().headless())
+    let headless = *HEADLESS.get_or_init(|| Args::parse_process().headless());
+    if headless {
+        crate::audio::set_headless_audio(true);
+    }
+    headless
 }
 
 /// The tooling help, generated from the same flag table the parser reads

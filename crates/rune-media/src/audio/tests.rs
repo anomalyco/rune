@@ -183,7 +183,7 @@ fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
 
 #[test]
 fn open_returns_unsupported_and_validates_spec_ranges() {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     assert_eq!(
         AudioOutput::open(AudioOutputSpec::new(SampleFormat::I16, 48_000, 2)).unwrap_err(),
         AudioOutputError::Unsupported

@@ -19,12 +19,21 @@ pub(in crate::audio) use pulse::{
     pulse_fns,
 };
 
-use super::{AudioOutputError, SinkDevice, ValidatedSpec};
+use super::{AudioOutputError, OpenedSink, ReopenSpec, SinkDevice, ValidatedSpec};
 use std::ffi::{CStr, CString, c_void};
 
+/// Whether this backend can open real OS audio devices.
+pub(in crate::audio) const IS_SUPPORTED: bool = true;
+
 /// Opens the best available Linux audio output sink for `spec`: PulseAudio first, then ALSA.
-pub(in crate::audio) fn open(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, AudioOutputError> {
-    open_with(spec, pulse::open, alsa::open)
+pub(in crate::audio) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
+    let validated = spec.to_backend_spec();
+    let device = open_with(&validated, pulse::open, alsa::open)?;
+    Ok(OpenedSink {
+        device,
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+    })
 }
 
 pub(super) fn open_with(
