@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{Align, Color, El, GrowthSpec, Side, Transition, Tx, col, el, row, text};
+use rune::{Align, Color, El, GrowthSpec, PointerButton, PointerEvent, Side, Transition, Tx, col, el, row, text};
 
 use super::overlay::{Placement, anchor_origin, content_key, scrim, scrim_key};
 use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
@@ -141,13 +141,14 @@ type ActiveFn<S> = Rc<dyn Fn(&mut S, usize)>;
 type HoverChangeFn<S> = Rc<dyn Fn(&mut S, Option<usize>)>;
 type ChooseFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 type CloseFn<S> = Rc<dyn Fn(&mut S)>;
+type OutsidePressFn<S> = Rc<dyn Fn(&mut S, PointerButton, PointerEvent, &mut Tx)>;
 
 pub(super) trait PopupBind {
     fn bind_disabled_item(&self, item: El) -> El;
     fn bind_item(&self, item: El, index: usize, id: String) -> El;
     fn bind_viewport(&self, viewport: El) -> El;
     fn scrim(&self, key: String) -> Option<El>;
-    fn bind_content(&self, content: El, non_blocking_dismiss: bool) -> El;
+    fn bind_content(&self, content: El) -> El;
     /// `list` as a virtual list of `count` rows keyed by `key` and built by `build` with these
     /// handlers, as each mounts.
     fn virtual_rows(&self, list: El, count: usize, row_h: f32, key: RowKey, build: RowBuild) -> El;
@@ -217,20 +218,8 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
         })
     }
 
-    fn bind_content(&self, content: El, non_blocking_dismiss: bool) -> El {
-        let content = content.on_press(|_: &mut S| {});
-        if non_blocking_dismiss
-            && let Some(close) = &self.on_close
-        {
-            let close = close.clone();
-            content.on_any_press(move |s: &mut S, _, p, _| {
-                if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
-                    close(s);
-                }
-            })
-        } else {
-            content
-        }
+    fn bind_content(&self, content: El) -> El {
+        content.on_press(|_: &mut S| {})
     }
 
     fn virtual_rows(&self, list: El, count: usize, row_h: f32, key: RowKey, build: RowBuild) -> El {
@@ -354,7 +343,7 @@ impl PopupListCore {
             )
     }
 
-    fn build(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn PopupBind) {
+    fn build(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn PopupBind, outside_observer: Option<El>) {
         if !self.open {
             return;
         }
@@ -380,9 +369,11 @@ impl PopupListCore {
                 .preserve_focus_on_press(true)
                 .w(width)
                 .padding(padding),
-            non_blocking,
-        )
-        .child(list);
+        );
+        if let Some(observer) = outside_observer {
+            content = content.child(observer);
+        }
+        content = content.child(list);
         if instant {
             content = content.instant_changes();
         }
@@ -448,6 +439,33 @@ fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, 
     }
 }
 
+/// Passive outside-press observer mounted on a hidden pinned child covering `{key}-content`'s
+/// full layout box (Rune borders take no layout space), leaving the returned surface element's
+/// own `on_any_press` slot free for callers.
+fn outside_press_observer<S: 'static>(
+    on_outside_press: Option<OutsidePressFn<S>>,
+    on_close: Option<CloseFn<S>>,
+) -> Option<El> {
+    if on_outside_press.is_none() && on_close.is_none() {
+        return None;
+    }
+    Some(
+        el().key("dismiss-observer")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .a11y_hidden()
+            .on_any_press(move |s: &mut S, btn, p, tx| {
+                if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
+                    if let Some(outside) = &on_outside_press {
+                        outside(s, btn, p, tx);
+                    }
+                    if let Some(close) = &on_close {
+                        close(s);
+                    }
+                }
+            }),
+    )
+}
+
 /// An anchored popup listbox driven by an outside field:
 /// `PopupList::new("mentions", "composer").open(s.open).items(items).active(s.active).build(&k, &mut layer)`.
 ///
@@ -456,6 +474,7 @@ fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, 
 pub struct PopupList<S> {
     core: PopupListCore,
     handlers: PopupHandlers<S>,
+    on_outside_press: Option<OutsidePressFn<S>>,
 }
 
 impl<S: 'static> PopupList<S> {
@@ -468,6 +487,7 @@ impl<S: 'static> PopupList<S> {
                 on_choose: None,
                 on_close: None,
             },
+            on_outside_press: None,
         }
     }
     pub fn anchor(mut self, anchor: impl Into<String>) -> Self { self.core.anchor = anchor.into(); self }
@@ -629,6 +649,37 @@ impl<S: 'static> PopupList<S> {
     }
     pub fn on_choose(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self { self.handlers.on_choose = Some(Rc::new(f)); self }
     pub fn on_close(mut self, f: impl Fn(&mut S) + 'static) -> Self { self.handlers.on_close = Some(Rc::new(f)); self }
+    /// Called on pointer button-down outside the popup surface when [`Self::non_blocking_dismiss`]
+    /// is `true` (in any builder call order), receiving the pressed [`PointerButton`], a
+    /// [`PointerEvent`] relative to the popup surface's layout box (plus window coordinates), and
+    /// the action's [`Tx`].
+    ///
+    /// Runs before [`Self::on_close`] (so popup state is still intact when inspecting or recording
+    /// dismissal context, such as flagging an underlying canvas to swallow the dismissing click)
+    /// and before the underlying target's press handler. Also works without [`Self::on_close`] for
+    /// conditional dismissal by button or coordinates. Applies only to [`Self::build`]; when
+    /// `non_blocking_dismiss` is `false`, the blocking scrim intercepts outside presses instead
+    /// and this callback is not invoked.
+    ///
+    /// ```
+    /// use rune::{PointerButton, PointerEvent, Tx};
+    /// use rune_kit::PopupList;
+    ///
+    /// struct App { open: bool, swallow_canvas: bool }
+    /// let _list = PopupList::<App>::new("entities", "click")
+    ///     .non_blocking_dismiss(true)
+    ///     .on_outside_press(|s: &mut App, btn: PointerButton, _p: PointerEvent, _tx: &mut Tx| {
+    ///         s.swallow_canvas = btn == PointerButton::Primary;
+    ///     })
+    ///     .on_close(|s: &mut App| s.open = false);
+    /// ```
+    pub fn on_outside_press(
+        mut self,
+        f: impl Fn(&mut S, PointerButton, PointerEvent, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_outside_press = Some(Rc::new(f));
+        self
+    }
     /// Dismisses the popup list on a non-momentum wheel event outside its surface and forwards
     /// that wheel to what lies beneath (matching [`El::modal_wheel_outside`](rune::El::modal_wheel_outside))
     /// without stealing keyboard focus from the outside field.
@@ -641,11 +692,14 @@ impl<S: 'static> PopupList<S> {
     }
     /// Dismisses on outside pointer presses without mounting a blocking scrim (`false` by default).
     ///
-    /// When `true` (and [`Self::on_close`] is set, in any order), no full-window scrim is pushed
-    /// to `layer`; instead, the popup surface passively observes window presses via
-    /// [`El::on_any_press`](rune::El::on_any_press) and calls [`Self::on_close`] when a press
-    /// lands outside the popup's bounds, letting underlying clicks (such as toolbar or dock
-    /// buttons), hover, and wheel events pass straight through.
+    /// When `true` (and [`Self::on_close`] or [`Self::on_outside_press`] is set, in any order),
+    /// no full-window scrim is pushed to `layer`; instead, a hidden pinned child covering the
+    /// popup surface passively observes window presses via
+    /// [`El::on_any_press`](rune::El::on_any_press), leaving the returned surface element's own
+    /// `on_any_press` slot untouched if a caller attaches one. When a press lands outside the
+    /// popup's bounds, [`Self::on_outside_press`] (if set) runs first, then [`Self::on_close`]
+    /// (if set), letting underlying clicks (such as toolbar or dock buttons), hover, and wheel
+    /// events pass straight through.
     ///
     /// ```
     /// use rune_kit::PopupList;
@@ -681,7 +735,15 @@ impl<S: 'static> PopupList<S> {
     }
 
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
-        self.core.build(k, layer, &self.handlers);
+        if !self.core.open {
+            return;
+        }
+        let outside_observer = if self.core.non_blocking_dismiss {
+            outside_press_observer(self.on_outside_press, self.handlers.on_close.clone())
+        } else {
+            None
+        };
+        self.core.build(k, layer, &self.handlers, outside_observer);
     }
 }
 
