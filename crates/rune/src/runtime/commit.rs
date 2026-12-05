@@ -327,6 +327,11 @@ impl CommitState {
         self.commit_gen = generation;
     }
 
+    #[inline]
+    pub(in crate::runtime) fn note_revealed(&mut self) {
+        self.apply_scratch.has_revealed = true;
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};
         self.memo.rest();

@@ -952,3 +952,44 @@ fn apply_hovered_skips_action_hover_without_handler_and_queues_when_present() {
     assert_eq!(rt.state.changes, vec![true]);
     assert_eq!(rt.state.hovers, 1);
 }
+
+#[test]
+fn hover_change_and_hover_focus_suppress_reveal_selected_scroll() {
+    #[derive(Default)]
+    struct S { selected: Option<usize> }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let sel = s.selected.map(|i| format!("r{i}"));
+        let list = col().key("rows").w_full().growth(GrowthSpec::default()).reveal_selected(true)
+            .virtual_selected_row(sel.as_deref())
+            .virtual_rows(
+                100,
+                20.0,
+                |_: &S, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &S, i| el().w_full().h(20.0).on_hover_change(move |s: &mut S, on, _| {
+                    if on && i == 0 { s.selected = Some(80); }
+                }),
+            );
+        col().w_full().h_full().child(col().key("list").w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+    }
+    let settle = |rt: &mut Runtime<S>| {
+        for _ in 0..60 { if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() { break; } }
+    };
+    let mut rt = Runtime::new(S { selected: Some(0) }, v, (200.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let (x0, y0) = rt.find("r0").unwrap();
+    rt.pointer_move(x0, y0);
+    settle(&mut rt);
+    assert_eq!(rt.state.selected, Some(80));
+    assert!(rt.find("r80").is_none(), "HoverChange(_, true) must suppress reveal_selected auto-scroll");
+
+    let r1_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().path.clone();
+    rt.frame.queue.push(Action::HoverFocus(Some(r1_path)));
+    rt.update(|s, _| s.selected = Some(85));
+    settle(&mut rt);
+    assert!(rt.find("r85").is_none(), "HoverFocus(Some(_)) must suppress reveal_selected auto-scroll");
+
+    rt.update(|s, _| s.selected = Some(90));
+    settle(&mut rt);
+    assert!(rt.find("r90").is_some(), "non-hover selection change still reveals selected row");
+}
+

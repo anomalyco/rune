@@ -160,17 +160,24 @@ fn cached_span(rt_id: u64, key: &str, axis: SplitAxis) -> Option<f32> {
         return None;
     }
     SPLITS.with(|map| {
-        map.borrow().iter().find_map(|((id, _), drag)| {
+        let mut found = None;
+        for ((id, _), drag) in map.borrow().iter() {
             if *id == rt_id
-                && drag.axis.get() == axis
+                && Rc::strong_count(drag) > 1
                 && drag.key.get().is_some_and(|k| k == key)
             {
+                if found.is_some() || drag.axis.get() != axis {
+                    return None;
+                }
                 let sp = drag.span.get();
-                (sp > 0.0 && sp.is_finite()).then_some(sp)
-            } else {
-                None
+                if sp > 0.0 && sp.is_finite() {
+                    found = Some(sp);
+                } else {
+                    return None;
+                }
             }
-        })
+        }
+        found
     })
 }
 
@@ -714,13 +721,12 @@ impl SplitPane {
                 let Some(drag) = cell_layout.get() else { tx.live_only(); return; };
                 let prev_span = drag.span.get();
                 let new_span = axis.span([rect[2], rect[3]]);
-                let moved = (prev_span - new_span).abs();
-                if moved > f32::EPSILON {
+                if (prev_span - new_span).abs() > f32::EPSILON {
                     drag.span.set(new_span);
-                }
-                if moved > 0.5 && !track_layout {
-                    let next = clamp_ratio(raw_ratio, (new_span - divider_width).max(0.0), min_first, min_second);
-                    if (next - clamped).abs() > 1e-4 { return; }
+                    if !track_layout {
+                        let next = clamp_ratio(raw_ratio, (new_span - divider_width).max(0.0), min_first, min_second);
+                        if (next - clamped).abs() > 1e-4 { return; }
+                    }
                 }
                 tx.live_only();
             })

@@ -176,6 +176,7 @@ impl RuntimeCore {
             did || (sync_all && flags_need_sync)
         };
         let mut reveal_caret = false;
+        let mut saw_revealed = false;
         for n in &mut self.tree.nodes {
             if let Some(input) = &mut n.input {
                 let focused = next == Some(n.path.as_str());
@@ -183,7 +184,13 @@ impl RuntimeCore {
                     reveal_caret = true;
                 }
                 changed |= sync_one(n.path.as_str(), input, focused);
+                if input.edit.masking() == crate::edit::Masking::Shown {
+                    saw_revealed = true;
+                }
             }
+        }
+        if saw_revealed {
+            self.commit.note_revealed();
         }
         for (p, input) in &mut self.commit.virtual_inputs {
             let focused = next == Some(p.as_str());
