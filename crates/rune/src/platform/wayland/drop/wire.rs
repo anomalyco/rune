@@ -125,7 +125,7 @@ pub(crate) fn begin_drag(
     let mut done_opt = Some(done);
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
-        let Some(controller) = map.get_mut(&display_ptr) else {
+        let Some(controller) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else {
             return;
         };
         if let Some(done) = done_opt.take() {
@@ -655,13 +655,20 @@ impl Controller {
     fn unregister(&mut self, surface: SurfaceId, token: WindowToken) {
         self.state.wakers.remove(token);
         if !self.state.windows.unregister(surface, token) { return; }
+        if self.is_dead() {
+            self.mark_dead_and_abandon_clipboard(true);
+            self.state.drag_source.abandon_dead_display();
+            self.state.on_app_drag_display_lost();
+            self.state.app_drag.unregister_steps(surface, token);
+            return;
+        }
         self.state.drag_source.on_window_closed(surface, &self.state.wakers, &mut self.state.needs_flush);
         self.state.on_app_drag_unregister(surface, token);
         for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
             self.state.step_seat(seat_name, Event::UnregisterWindow { surface, token });
         }
         if self.state.windows.is_empty() && !self.state.drag_source.is_active() && !self.state.app_drag.is_active() { self.watch = None; }
-        if !self.is_dead() && self.state.needs_flush { self.state.needs_flush = false; self.queue.flush().ok(); }
+        if self.state.needs_flush { self.state.needs_flush = false; self.queue.flush().ok(); }
     }
 
     fn is_empty(&self) -> bool {

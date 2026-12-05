@@ -59,7 +59,8 @@ use crate::platform::wayland::wire_test_support::{
 };
 use crate::{Cx, DragPayload, El, Env, PayloadDragOutcome, PayloadHoverPhase, Runtime, Tx, el};
 
-const SERVER_OFFER_BASE: u32 = 0xff00_0001;
+/// First server-allocated Wayland object ID (`WL_SERVER_ID_START` in `libwayland-client`).
+const SERVER_OFFER_BASE: u32 = 0xff00_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WireReq {
@@ -194,12 +195,15 @@ fn send_msg_with_fd(
 }
 
 struct MockCompositor {
-    host: Connection,
-    host_queue: EventQueue<HostState>,
-    host_globals: Option<GlobalList>,
-    compositor: Option<WlCompositor>,
-    surface_a: Option<WlSurface>,
+    // Foreign-display guards drop before `host` disconnects `wl_display` (even during unwind).
+    _serial_guard: Option<serial_wire::SerialGuard>,
+    _cleanup: WireCleanupGuard,
     surface_b: Option<WlSurface>,
+    surface_a: Option<WlSurface>,
+    compositor: Option<WlCompositor>,
+    host_globals: Option<GlobalList>,
+    host_queue: Option<EventQueue<HostState>>,
+    host: Option<Connection>,
     surface_a_id: u32,
     surface_b_id: u32,
     display_ptr: usize,
@@ -211,8 +215,6 @@ struct MockCompositor {
     reqs: Arc<Mutex<Vec<WireReq>>>,
     req_rx: mpsc::Receiver<WireReq>,
     server_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
-    _serial_guard: Option<serial_wire::SerialGuard>,
-    _cleanup: WireCleanupGuard,
 }
 
 impl MockCompositor {
@@ -413,12 +415,14 @@ impl MockCompositor {
         host_queue.roundtrip(&mut HostState).expect("serial get_pointer roundtrip");
 
         Ok(Some(Self {
-            host,
-            host_queue,
-            host_globals: Some(host_globals),
-            compositor: Some(compositor),
-            surface_a: Some(surface_a),
+            _serial_guard: serial_guard,
+            _cleanup: cleanup,
             surface_b: Some(surface_b),
+            surface_a: Some(surface_a),
+            compositor: Some(compositor),
+            host_globals: Some(host_globals),
+            host_queue: Some(host_queue),
+            host: Some(host),
             surface_a_id,
             surface_b_id,
             display_ptr,
@@ -430,8 +434,6 @@ impl MockCompositor {
             reqs,
             req_rx,
             server_thread: Some(server_thread),
-            _serial_guard: serial_guard,
-            _cleanup: cleanup,
         }))
     }
 
@@ -441,7 +443,7 @@ impl MockCompositor {
     }
 
     fn roundtrip(&mut self) {
-        self.host_queue.roundtrip(&mut HostState).expect("roundtrip");
+        self.host_queue.as_mut().expect("host queue").roundtrip(&mut HostState).expect("roundtrip");
     }
 
     fn sync_and_pump(&mut self) -> bool {
@@ -556,33 +558,44 @@ impl MockCompositor {
         }
     }
 
-    fn finish(mut self, shutdown_server_socket: bool) {
+    fn teardown(
+        &mut self,
+        shutdown_server_socket: bool,
+    ) -> Option<std::thread::JoinHandle<std::io::Result<()>>> {
         self._serial_guard = None;
         shutdown();
-        if let Some(s) = self.surface_b.take() {
-            s.destroy();
+        if let Some(host) = self.host.as_ref() {
+            if let Some(s) = self.surface_b.take() { s.destroy(); }
+            if let Some(s) = self.surface_a.take() { s.destroy(); }
+            if let Some(comp) = self.compositor.take() {
+                host.backend().destroy_object(&comp.id()).ok();
+            }
+            if let Some(globals) = self.host_globals.take() { destroy_globals(host, globals); }
         }
-        if let Some(s) = self.surface_a.take() {
-            s.destroy();
-        }
-        if let Some(comp) = self.compositor.take() {
-            self.host.backend().destroy_object(&comp.id()).ok();
-        }
-        if let Some(globals) = self.host_globals.take() {
-            destroy_globals(&self.host, globals);
-        }
-        self.host_queue.flush().ok();
+        if let Some(queue) = self.host_queue.as_mut() { queue.flush().ok(); }
         if shutdown_server_socket && let Some(tx) = &self.server_write {
-            tx.lock().unwrap().shutdown(std::net::Shutdown::Both).ok();
+            tx.lock().unwrap_or_else(|e| e.into_inner()).shutdown(std::net::Shutdown::Both).ok();
         }
-        drop(self.server_write.take());
-        drop(self.host_queue);
-        drop(self.host);
-        if let Some(thread) = self.server_thread.take() {
+        self.server_write = None;
+        self.host_queue = None;
+        self.host = None;
+        self.server_thread.take()
+    }
+
+    fn finish(mut self, shutdown_server_socket: bool) {
+        if let Some(thread) = self.teardown(shutdown_server_socket) {
             thread
                 .join()
                 .expect("mock compositor thread panicked")
                 .expect("mock compositor socket closed cleanly");
+        }
+    }
+}
+
+impl Drop for MockCompositor {
+    fn drop(&mut self) {
+        if let Some(thread) = self.teardown(true) {
+            thread.join().ok();
         }
     }
 }
