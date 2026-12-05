@@ -185,7 +185,7 @@ impl RuntimeCore {
             let now = self.input_clock();
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
             self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer);
-            if !touch && self.kbd.focus.path().is_some() {
+            if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
             }
             return true;

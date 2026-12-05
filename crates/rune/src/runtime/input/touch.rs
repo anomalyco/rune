@@ -436,8 +436,10 @@ impl RuntimeCore {
                 TouchEffect::EndScroll { scroll, velocity } => self.touch_scroll_end(scroll, velocity),
                 TouchEffect::BeginTouchSelectionDrag { origin: (x, y) } => self.begin_touch_selection_drag(x, y),
                 TouchEffect::CommitTap((x, y)) => self.commit_touch_tap(app, x, y),
-                TouchEffect::CommitWindowDragTap => {
-                    if self.kbd.focus.path().is_some() {
+                TouchEffect::CommitWindowDragTap { origin: (x, y) } => {
+                    if self.kbd.focus.path().is_some()
+                        && !self.primary_target(x, y).is_some_and(|t| self.press_keeps_focus(t))
+                    {
                         self.frame.queue.push(Action::Blur);
                     }
                 }

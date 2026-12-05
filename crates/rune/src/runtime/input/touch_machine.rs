@@ -286,7 +286,7 @@ pub(super) enum TouchEffect {
     EndScroll { scroll: Option<NodeId>, velocity: f32 },
     BeginTouchSelectionDrag { origin: (f32, f32) },
     CommitTap((f32, f32)),
-    CommitWindowDragTap,
+    CommitWindowDragTap { origin: (f32, f32) },
     PointerMove((f32, f32)),
     PointerUp((f32, f32)),
     PointerLeave,
@@ -530,7 +530,7 @@ fn step_single_end(
         return effects;
     }
     if f.mode == Mode::WindowDragPending {
-        effects.push(TouchEffect::CommitWindowDragTap);
+        effects.push(TouchEffect::CommitWindowDragTap { origin: f.origin });
         effects.push(TouchEffect::ReleaseWithoutClick);
         return effects;
     }
