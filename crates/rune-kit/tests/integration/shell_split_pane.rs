@@ -512,7 +512,6 @@ fn overlay_view(s: &OverlayApp, _: &mut Cx<OverlayApp>) -> El {
     } else {
         el()
             .key("ov-second")
-            .focusable(true)
             .child(
                 el().key("ov-second-btn")
                     .w(60.0)
@@ -538,8 +537,10 @@ fn overlay_view(s: &OverlayApp, _: &mut Cx<OverlayApp>) -> El {
     if s.dismissable {
         split = split.on_overlay_dismiss_tx(|s: &mut OverlayApp, _| s.dismisses += 1);
     }
-    let root = el().key("ov-frame").w(s.width).h(s.height).child(split.build(&k));
-    if s.rtl { root.dir(Direction::Rtl) } else { root }
+    // Wrap `ov-frame` in a viewport-sized stage so root sizing does not stretch it to (1400, 800).
+    let frame = el().key("ov-frame").w(s.width).h(s.height).child(split.build(&k));
+    let frame = if s.rtl { frame.dir(Direction::Rtl) } else { frame };
+    el().key("ov-stage").items_start().child(frame)
 }
 
 fn mount_overlay(s: OverlayApp) -> Runtime<OverlayApp> {
