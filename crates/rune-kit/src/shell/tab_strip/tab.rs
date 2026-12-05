@@ -30,6 +30,19 @@ const BADGE: f32 = 6.0;
 /// The title fades out over its last 16 points (`tab-nav.css`'s mask).
 const FADE: f32 = 16.0;
 
+/// Whether the tab's title is omitted or hides under the pointer (so automatic tooltips attach
+/// to the tab slot instead of the inner title label).
+fn title_hides_on_hover(at: &Place, has_slot: bool, room: f32) -> bool {
+    match at.density {
+        TabDensity::IconOnly => true,
+        TabDensity::Compact => {
+            !at.content_width
+                || (has_slot && at.width.is_some_and(|w| w - LEAD_CHROME - room <= 0.0))
+        }
+        TabDensity::Full => false,
+    }
+}
+
 /// The title font: `text-[13px] font-medium` with zero tracking (compact UI type has -0.04).
 pub(super) fn title_font(k: &Kit) -> rune::TextStyle {
     rune::TextStyle { weight: k.ty.ui_medium.weight, tracking: 0.0, ..k.ty.ui_compact }
@@ -155,10 +168,19 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let touch = st.hover_none && closable && !icon_only;
     let has_slot = closable || status.is_some();
     let room = if touch && status.is_some() { TOUCH_STATUS_ROOM } else { SLOT_ROOM };
-    let title = (!icon_only).then(|| title(&item.title, item.editor, &at, TitleLook { vertical, emphasized: emphasized || touch, has_slot, room }, k));
+    let auto_help = st.help_when_truncated && item.help.is_none() && !editing;
+    let slot_auto_title = auto_help && (item.pinned || title_hides_on_hover(&at, has_slot, room));
+    let auto_label_help = auto_help && !slot_auto_title;
+    let title = (!icon_only).then(|| {
+        title(&item.title, item.editor, &at, TitleLook { vertical, emphasized: emphasized || touch, has_slot, room, help_when_truncated: auto_label_help }, k)
+    });
     pill = match (item.subtitle, title) {
         (Some(sub), Some(t)) if vertical => {
-            let sub = text(sub.into_owned()).key("subtitle").font(k.ty.ui_compact).color(c.text_muted).truncate_fade_width(FADE / k.ty.ui_compact.size).a11y_hidden();
+            let sub_text = sub.into_owned();
+            let mut sub = text(sub_text.clone()).key("subtitle").font(k.ty.ui_compact).color(c.text_muted).truncate_fade_width(FADE / k.ty.ui_compact.size).a11y_hidden();
+            if auto_label_help && !sub_text.is_empty() {
+                sub = sub.help_when_truncated(sub_text);
+            }
             let first = row().key("line1").w_full().gap(6.0).center_y().child(lead).child(t);
             pill.child(col().key("lines").grow(1.0).shrink().min_w(0.0).child(first).child(row().key("line2").w_full().pl(16.0 + 6.0).pr(SLOT_END + SLOT).child(sub)))
         }
@@ -198,9 +220,14 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     };
     let shift = st.drag.tab_shift(at.index, at.unit, vertical);
     let reordering = st.drag.gap_open() || st.drag.reordering_or_pressed();
-    let mut slot = el()
-        .key(format!("t-{id}"))
-        .label(item.title.into_owned());
+    let mut slot = el().key(format!("t-{id}"));
+    match item.help {
+        Some(h) if !h.is_empty() => slot = slot.help(h),
+        Some(_) => {}
+        None if slot_auto_title && !item.title.is_empty() => slot = slot.help(item.title.as_ref()),
+        None => {}
+    }
+    slot = slot.label(item.title.into_owned());
     slot = match status {
         Some(s) => slot.description(status_words(st.words, s)),
         None => slot.description_static(""),
@@ -327,11 +354,12 @@ struct TitleLook {
     emphasized: bool,
     has_slot: bool,
     room: f32,
+    help_when_truncated: bool,
 }
 
 /// The title: clipped, never ellipsised, fading out before the status and close slot.
 fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook, k: &Kit) -> El {
-    let TitleLook { vertical, emphasized, has_slot, room } = look;
+    let TitleLook { vertical, emphasized, has_slot, room, help_when_truncated } = look;
     let c = &k.c;
     let font = title_font(k);
     let ink = if at.active || editor.is_some() { c.text_base } else { c.text_faint };
@@ -342,14 +370,16 @@ fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook, k: &Kit) 
     // fading row (`wrap` or `hovered`) the row itself carries `Direction::Auto` so `label`
     // inherits it and the row's logical end fade (`clip_fade_linear(0, 0, FADE, 0)`) always
     // lands at the end of the title's own text, whether the strip runs LTR or RTL.
-    let label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
+    let mut label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
+    if help_when_truncated && !title.is_empty() {
+        label = label.help_when_truncated(title.to_owned());
+    }
     let compact = at.density == TabDensity::Compact;
     if at.content_width {
         // Content-width tabs reserve the close/status slot at rest so hovering never covers a
         // short label or shifts neighbours. Fade only when the label overflows its clamped box.
         let margin = if has_slot { room } else { PLAIN_END };
-        let title_space = at.width.map_or(f32::INFINITY, |w| w - LEAD_CHROME - margin);
-        if compact && has_slot && title_space <= 0.0 {
+        if title_hides_on_hover(at, has_slot, room) {
             if emphasized {
                 let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
                 return row().key("title").grow(1.0).shrink().min_w(0.0).child(hidden(label.truncate_fade_width(0.0).opacity(0.0)).instant_changes());
