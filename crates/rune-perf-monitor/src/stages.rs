@@ -7,7 +7,28 @@ use rune::time::Instant;
 use rune::{FrameStage, FrameStageEvent, StageBoundary};
 
 pub(crate) const KNOWN_STAGES: usize = 17;
-const MAX_STACK_DEPTH: usize = 64;
+pub(crate) const MAX_STACK_DEPTH: usize = 64;
+
+/// Canonical stable wire names matching [`ALL_STAGES`] index-for-index.
+pub const STAGE_NAMES: [&str; KNOWN_STAGES] = [
+    "redraw",
+    "display_link",
+    "acquire",
+    "runtime",
+    "view",
+    "commit",
+    "layout",
+    "text",
+    "glyph_atlas",
+    "paint",
+    "apply",
+    "upload",
+    "encode",
+    "submit",
+    "present",
+    "text_warm",
+    "system_font_fallback",
+];
 
 /// Canonical table of known [`FrameStage`] variants. Never exposes enum discriminants as wire IDs.
 pub(crate) const ALL_STAGES: [FrameStage; KNOWN_STAGES] = [
@@ -52,6 +73,16 @@ pub(crate) fn stage_index(stage: FrameStage) -> Option<usize> {
         FrameStage::SystemFontFallback => Some(16),
         _ => None,
     }
+}
+
+#[inline]
+pub(crate) fn stage_name_by_index(idx: usize) -> &'static str {
+    STAGE_NAMES.get(idx).copied().unwrap_or("other")
+}
+
+#[inline]
+pub(crate) fn stage_name(stage: FrameStage) -> &'static str {
+    stage_index(stage).map_or("other", stage_name_by_index)
 }
 
 /// Optional default UI presentation grouping over raw exclusive [`FrameStage`] durations.
@@ -180,6 +211,14 @@ impl StageTimes {
 
     pub(crate) fn known_slice(&self) -> &[Duration; KNOWN_STAGES] {
         &self.known
+    }
+
+    pub(crate) fn total_exclusive_nanos(&self) -> u128 {
+        let mut sum = self.other.as_nanos();
+        for d in &self.known {
+            sum = sum.saturating_add(d.as_nanos());
+        }
+        sum
     }
 
     pub(crate) fn from_mean_nanos(known_ns: &[u128; KNOWN_STAGES], other_ns: u128, count: usize) -> Self {

@@ -8,6 +8,9 @@ use rune_perf::live::RssTrend;
 
 const HISTORY_CAPACITY: usize = 24;
 
+/// Capacity of the lazily allocated process memory export ring (~4 min at 1 Hz).
+pub const EXPORT_MEMORY_CAPACITY: usize = 240;
+
 /// One point-in-time process memory reading stamped at acquisition time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemorySample {
@@ -304,8 +307,45 @@ impl Drop for SamplingLease {
     }
 }
 
-/// Bounded per-process memory history shared across windows, with OLS resident memory trend and
-/// signed rest-reclaim delta tracking.
+#[derive(Clone, Debug)]
+struct ExportMemoryRing {
+    samples: Vec<MemorySample>,
+    head: usize,
+    len: usize,
+}
+
+impl ExportMemoryRing {
+    fn try_new() -> Option<Self> {
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(EXPORT_MEMORY_CAPACITY).ok()?;
+        Some(Self { samples, head: 0, len: 0 })
+    }
+
+    fn push(&mut self, sample: MemorySample) {
+        if self.len > 0 {
+            let back_idx = (self.head + self.len - 1) % self.samples.len();
+            let last = self.samples[back_idx];
+            if sample.at < last.at {
+                return;
+            }
+            if sample.at == last.at {
+                self.samples[back_idx] = sample;
+                return;
+            }
+        }
+        if self.samples.len() < EXPORT_MEMORY_CAPACITY {
+            self.samples.push(sample);
+            self.len = self.samples.len();
+        } else {
+            self.samples[self.head] = sample;
+            self.head = (self.head + 1) % EXPORT_MEMORY_CAPACITY;
+            self.len = EXPORT_MEMORY_CAPACITY;
+        }
+    }
+}
+
+/// Bounded per-process memory history shared across windows, with OLS resident memory trend,
+/// signed rest-reclaim delta tracking, and a separate lazily allocated 240-sample export ring.
 #[derive(Clone, Debug)]
 pub struct ProcessHistory {
     samples: [Option<MemorySample>; HISTORY_CAPACITY],
@@ -314,6 +354,7 @@ pub struct ProcessHistory {
     origin: Option<Instant>,
     trend: RssTrend,
     last_rest: Option<RestReclaim>,
+    export: Option<ExportMemoryRing>,
 }
 
 impl Default for ProcessHistory {
@@ -325,6 +366,7 @@ impl Default for ProcessHistory {
             origin: None,
             trend: RssTrend::new(Duration::from_secs(30), Duration::from_secs(2)),
             last_rest: None,
+            export: None,
         }
     }
 }
@@ -339,6 +381,9 @@ impl ProcessHistory {
                 }
                 if sample.at == last.at {
                     self.samples[back_idx] = Some(sample);
+                    if let Some(exp) = self.export.as_mut() {
+                        exp.push(sample);
+                    }
                     if let (Some(origin), Some(rss)) = (self.origin, sample.usage.resident) {
                         self.trend.push(sample.at.saturating_duration_since(origin), rss);
                     }
@@ -355,6 +400,12 @@ impl ProcessHistory {
             self.samples[idx] = Some(sample);
             self.len += 1;
         }
+        if self.export.is_none() {
+            self.export = ExportMemoryRing::try_new();
+        }
+        if let Some(exp) = self.export.as_mut() {
+            exp.push(sample);
+        }
         if let Some(rss) = sample.usage.resident {
             self.trend.push(sample.at.saturating_duration_since(origin), rss);
         }
@@ -362,6 +413,27 @@ impl ProcessHistory {
 
     pub fn samples(&self) -> impl Iterator<Item = &MemorySample> + '_ {
         HistoryIter { history: self, offset: 0 }
+    }
+
+    /// Chronological iterator over the lazily allocated 240-sample export history ring.
+    pub fn export_samples(&self) -> impl Iterator<Item = &MemorySample> + '_ {
+        ExportHistoryIter { ring: self.export.as_ref(), offset: 0 }
+    }
+
+    /// Number of deduplicated samples currently retained in the export history ring.
+    pub fn export_sample_count(&self) -> usize {
+        self.export.as_ref().map_or(0, |r| r.len)
+    }
+
+    /// Whether the lazily allocated export memory history ring currently holds heap memory.
+    pub fn is_export_history_allocated(&self) -> bool {
+        self.export.is_some()
+    }
+
+    /// Releases the lazily allocated export memory history ring while leaving the 24-sample live
+    /// sparkline intact (use [`Self::clear`] to clear both).
+    pub fn release_export_history(&mut self) {
+        self.export = None;
     }
 
     pub fn rss_bytes_per_second(&self) -> Option<f64> {
@@ -387,6 +459,26 @@ impl ProcessHistory {
         self.origin = None;
         self.trend.clear();
         self.last_rest = None;
+        self.export = None;
+    }
+}
+
+struct ExportHistoryIter<'a> {
+    ring: Option<&'a ExportMemoryRing>,
+    offset: usize,
+}
+
+impl<'a> Iterator for ExportHistoryIter<'a> {
+    type Item = &'a MemorySample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let ring = self.ring?;
+        if self.offset >= ring.len {
+            return None;
+        }
+        let idx = (ring.head + self.offset) % ring.samples.len();
+        self.offset += 1;
+        Some(&ring.samples[idx])
     }
 }
 

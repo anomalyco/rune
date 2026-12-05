@@ -9,13 +9,27 @@
 
 mod activity;
 mod config;
+mod export;
+mod export_ring;
+mod json_fmt;
 mod monitor;
 mod process;
+mod spans;
 mod stages;
 
 pub use activity::Activity;
 pub use config::ConfigError;
+pub use config::DEFAULT_EXPORT_CAPACITY;
+pub use config::DEFAULT_QUIET_ATTEMPT_THRESHOLD_US;
 pub use config::MonitorConfig;
+pub use export::CaptureExport;
+pub use export::EXPORT_SCHEMA_VERSION;
+pub use export::ExportMeta;
+pub use export_ring::EXPORT_FLAG_BREACH;
+pub use export_ring::EXPORT_FLAG_HOST_VALID;
+pub use export_ring::EXPORT_FLAG_STAGE_VALID;
+pub use export_ring::EXPORT_FLAG_TRIGGER_HIT;
+pub use export_ring::ExportFrame;
 pub use monitor::APP_CACHE_SLOTS;
 pub use monitor::Capture;
 pub use monitor::Control;
@@ -24,6 +38,7 @@ pub use monitor::FrameSample;
 pub use monitor::Readiness;
 pub use monitor::WindowMonitor;
 pub use monitor::WindowSnapshot;
+pub use process::EXPORT_MEMORY_CAPACITY;
 pub use process::MemorySample;
 pub use process::ProcessHistory;
 pub use process::ProcessSampler;
@@ -36,9 +51,24 @@ pub use rune_perf::live::BudgetVerdict;
 pub use rune_perf::live::CacheCounts;
 pub use rune_perf::live::LatencyHistogram;
 pub use rune_perf::live::Quantile;
+pub use spans::EXPORT_TOP_SPANS;
+pub use spans::HostAttribution;
+pub use spans::HostSpanEntry;
+pub use spans::HostSpanError;
+pub use spans::HostSpanHandle;
+pub use spans::HostSpanId;
+pub use spans::HostSpanInvalidReason;
+pub use spans::HostSpanSummary;
+pub use spans::HostSpanTable;
+pub use spans::HostSpanToken;
+pub use spans::MAX_HOST_SPANS;
+pub use spans::MAX_SPAN_DEPTH;
+pub use stages::STAGE_NAMES;
 pub use stages::StageGroup;
 pub use stages::StageTimes;
 pub use stages::default_stage_group;
 
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod tests;

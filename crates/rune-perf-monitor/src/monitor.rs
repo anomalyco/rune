@@ -14,6 +14,10 @@ use rune_perf::live::{
 
 use crate::activity::{Activity, ActivityTracker};
 use crate::config::{ConfigError, MonitorConfig};
+use crate::export::{CaptureExport, ExportMeta, build_export};
+use crate::export_ring::{AttemptRecord, ExportRing, ExportRingState, RingEvent};
+use crate::process::ProcessHistory;
+use crate::spans::{HostAttribution, HostSpanHandle, HostSpanTable};
 use crate::stages::{ALL_STAGES, AttemptReducer, KNOWN_STAGES, StageTimes};
 
 const PLOT_CAPACITY: usize = 180;
@@ -155,6 +159,8 @@ impl<'a, T> Iterator for RingIter<'a, T> {
 struct StatsWindowSlot {
     stages: Option<StageTimes>,
     cache: Option<FrameCacheCounts>,
+    input_to_frame: Option<Duration>,
+    ui_alloc_bytes: Option<u64>,
     breached: bool,
 }
 
@@ -169,6 +175,8 @@ struct StatsWindow {
     sum_other_ns: u128,
     breach_known_ns: [u128; KNOWN_STAGES],
     cache_summary: FrameCacheSummary,
+    alloc_sum_bytes: u128,
+    alloc_count: usize,
 }
 
 impl StatsWindow {
@@ -182,6 +190,8 @@ impl StatsWindow {
             sum_other_ns: 0,
             breach_known_ns: [0; KNOWN_STAGES],
             cache_summary: FrameCacheSummary::default(),
+            alloc_sum_bytes: 0,
+            alloc_count: 0,
         }
     }
 
@@ -189,10 +199,12 @@ impl StatsWindow {
         &mut self,
         stages: Option<StageTimes>,
         cache: Option<FrameCacheCounts>,
+        input_to_frame: Option<Duration>,
+        ui_alloc_bytes: Option<u64>,
         breached: bool,
     ) {
         let cap = self.slots.len();
-        let next = StatsWindowSlot { stages, cache, breached };
+        let next = StatsWindowSlot { stages, cache, input_to_frame, ui_alloc_bytes, breached };
         if self.len == cap {
             let old = self.slots[self.head];
             self.sub_slot(old);
@@ -217,6 +229,10 @@ impl StatsWindow {
                 .paint
                 .saturating_add(CacheCounts::new(u64::from(c.paint_hits), u64::from(c.paint_misses)));
         }
+        if let Some(bytes) = slot.ui_alloc_bytes {
+            self.alloc_sum_bytes = self.alloc_sum_bytes.saturating_add(u128::from(bytes));
+            self.alloc_count += 1;
+        }
         let Some(times) = slot.stages else { return };
         self.eligible_count += 1;
         for (i, d) in times.known_slice().iter().enumerate() {
@@ -240,6 +256,10 @@ impl StatsWindow {
                 .paint
                 .saturating_sub(CacheCounts::new(u64::from(c.paint_hits), u64::from(c.paint_misses)));
         }
+        if let Some(bytes) = slot.ui_alloc_bytes {
+            self.alloc_sum_bytes = self.alloc_sum_bytes.saturating_sub(u128::from(bytes));
+            self.alloc_count = self.alloc_count.saturating_sub(1);
+        }
         let Some(times) = slot.stages else { return };
         self.eligible_count = self.eligible_count.saturating_sub(1);
         for (i, d) in times.known_slice().iter().enumerate() {
@@ -250,6 +270,20 @@ impl StatsWindow {
             }
         }
         self.sum_other_ns = self.sum_other_ns.saturating_sub(times.other().as_nanos());
+    }
+
+    fn mean_alloc_bytes(&self) -> Option<f64> {
+        (self.alloc_count > 0).then(|| self.alloc_sum_bytes as f64 / self.alloc_count as f64)
+    }
+
+    fn input_to_frame_p95(&self) -> Option<Duration> {
+        let cap = self.slots.len();
+        let mut vals: Vec<_> = (0..self.len)
+            .filter_map(|o| self.slots[(self.head + o) % cap].input_to_frame)
+            .collect();
+        if vals.is_empty() { return None; }
+        vals.sort_unstable();
+        Some(vals[Quantile::P95.rank(vals.len()).saturating_sub(1).min(vals.len() - 1)])
     }
 
     fn mean_stages(&self) -> Option<StageTimes> {
@@ -294,6 +328,8 @@ impl StatsWindow {
         self.sum_other_ns = 0;
         self.breach_known_ns = [0; KNOWN_STAGES];
         self.cache_summary = FrameCacheSummary::default();
+        self.alloc_sum_bytes = 0;
+        self.alloc_count = 0;
     }
 }
 
@@ -304,12 +340,17 @@ pub struct WindowMonitor {
     visibility: Visibility,
     capture: CaptureState,
     attempt: AttemptReducer,
+    spans: HostSpanHandle,
+    last_host_attribution: Option<HostAttribution>,
+    export_ring: ExportRingState,
+    epoch: Option<Instant>,
     latency: Box<LatencyHistogram>,
     frames: Ring<FrameSample>,
     recent_breaches: Ring<FrameSample>,
     held_peak: Option<HeldPeak>,
     stats_window: StatsWindow,
     app_caches: [CacheCounts; APP_CACHE_SLOTS],
+    pending_app_cache: CacheCounts,
     activity: ActivityTracker,
 }
 
@@ -317,20 +358,74 @@ impl WindowMonitor {
     /// Creates a new monitor starting hidden (gate disabled) in [`Capture::Live`] mode.
     pub fn new(config: MonitorConfig) -> Result<Self, ConfigError> {
         config.validate()?;
+        let gate = FrameGate::new(false);
+        let spans = HostSpanHandle::new(gate.clone(), HostSpanTable::empty());
         Ok(Self {
             config,
-            gate: FrameGate::new(false),
+            gate,
             visibility: Visibility::Hidden,
             capture: CaptureState::Live,
             attempt: AttemptReducer::default(),
+            spans,
+            last_host_attribution: None,
+            export_ring: ExportRingState::Inactive,
+            epoch: None,
             latency: Box::new(LatencyHistogram::new(config.work_budget)),
             frames: Ring::new(PLOT_CAPACITY),
             recent_breaches: Ring::new(BREACH_CAPACITY),
             held_peak: None,
             stats_window: StatsWindow::new(),
             app_caches: [CacheCounts::default(); APP_CACHE_SLOTS],
+            pending_app_cache: CacheCounts::default(),
             activity: ActivityTracker::default(),
         })
+    }
+
+    /// Builder attaching an immutable allowlisted [`HostSpanTable`] before recording begins.
+    pub fn with_host_span_table(mut self, table: HostSpanTable) -> Self {
+        self.set_host_span_table(table);
+        self
+    }
+
+    /// Replaces the active allowlisted [`HostSpanTable`]. Resets in-flight span scratch and clears
+    /// retained export frames when the table changes so dictionary indices stay consistent.
+    pub fn set_host_span_table(&mut self, table: HostSpanTable) {
+        if self.spans.set_table(table) {
+            self.last_host_attribution = None;
+            self.export_ring.step(RingEvent::Clear);
+        }
+    }
+
+    /// Returns the active [`HostSpanTable`].
+    pub fn host_span_table(&self) -> HostSpanTable { self.spans.table() }
+    /// Returns a cloneable window-bound [`HostSpanHandle`] for zero-allocation sub-span recording.
+    pub fn host_spans(&self) -> HostSpanHandle { self.spans.clone() }
+    /// Returns the most recently drained [`HostAttribution`].
+    pub fn last_host_attribution(&self) -> Option<HostAttribution> { self.last_host_attribution }
+
+    /// Lazily allocates (`active && export_capacity > 0`) or drops (`!active`) the export ring.
+    /// Dropping is deferred while [`Capture::Frozen`] until unfreeze or [`Self::release_export_ring`].
+    pub fn set_export_recording(&mut self, active: bool) {
+        let frozen = matches!(self.capture, CaptureState::Frozen { .. });
+        let capacity = self.config.export_capacity;
+        self.export_ring.step(RingEvent::SetRecording { active, frozen, capacity });
+    }
+
+    /// Unconditionally drops the rolling export ring and frees its heap memory.
+    pub fn release_export_ring(&mut self) { self.export_ring.step(RingEvent::Release); }
+    /// Number of frame attempts currently retained in the rolling export ring (`0` when inactive).
+    pub fn export_frame_count(&self) -> usize { self.export_ring.len() }
+    /// Whether the rolling export ring currently holds allocated heap storage.
+    pub fn is_export_ring_allocated(&self) -> bool { self.export_ring.is_allocated() }
+
+    /// Captures an owned, `Send + 'static` export snapshot at `rune::time::now()` (or freeze instant).
+    pub fn capture_export(&self, meta: ExportMeta, process: Option<&ProcessHistory>, process_status: &'static str) -> CaptureExport {
+        self.capture_export_at(rune::time::now(), meta, process, process_status)
+    }
+
+    /// Deterministic-clock variant of [`Self::capture_export`] evaluated at monotonic instant `at`.
+    pub fn capture_export_at(&self, at: Instant, meta: ExportMeta, process: Option<&ProcessHistory>, process_status: &'static str) -> CaptureExport {
+        build_export(self, at, meta, process, process_status)
     }
 
     /// Returns a clone of the [`FrameGate`] controlling producer collection for this window.
@@ -347,6 +442,7 @@ impl WindowMonitor {
         self.visibility = next;
         if next == Visibility::Visible && !matches!(self.capture, CaptureState::Frozen { .. }) {
             self.attempt.reset();
+            self.spans.reset();
             self.activity.reset();
         }
         self.sync_gate();
@@ -360,9 +456,11 @@ impl WindowMonitor {
         match event {
             FrameObservation::Stage(stage_ev) => {
                 self.attempt.on_stage(stage_ev);
+                self.spans.on_stage(stage_ev);
             }
             FrameObservation::Interrupted => {
                 self.attempt.on_interrupted();
+                self.spans.on_interrupted();
             }
             FrameObservation::Encoded(enc) => {
                 self.observe_encoded(enc);
@@ -379,7 +477,9 @@ impl WindowMonitor {
             Control::Arm => {
                 if matches!(self.capture, CaptureState::Frozen { .. }) {
                     self.attempt.reset();
+                    self.spans.reset();
                     self.activity.reset();
+                    self.export_ring.step(RingEvent::Unfreeze);
                 }
                 self.capture = CaptureState::ArmedTrigger;
             }
@@ -391,18 +491,25 @@ impl WindowMonitor {
             Control::Resume => {
                 if matches!(self.capture, CaptureState::Frozen { .. }) {
                     self.attempt.reset();
+                    self.spans.reset();
                     self.activity.reset();
+                    self.export_ring.step(RingEvent::Unfreeze);
                 }
                 self.capture = CaptureState::Live;
             }
             Control::Clear => {
                 self.attempt.reset();
+                self.spans.reset();
+                self.last_host_attribution = None;
+                self.export_ring.step(RingEvent::Clear);
+                self.epoch = None;
                 self.latency.clear();
                 self.frames.clear();
                 self.recent_breaches.clear();
                 self.held_peak = None;
                 self.stats_window.clear();
                 self.app_caches = [CacheCounts::default(); APP_CACHE_SLOTS];
+                self.pending_app_cache = CacheCounts::default();
                 self.activity.reset();
                 if let CaptureState::Frozen { frozen_at } = &mut self.capture {
                     *frozen_at = at;
@@ -438,6 +545,7 @@ impl WindowMonitor {
         }
         if let Some(dest) = self.app_caches.get_mut(slot) {
             *dest = dest.saturating_add(counts);
+            self.pending_app_cache = self.pending_app_cache.saturating_add(counts);
         }
     }
 
@@ -448,6 +556,15 @@ impl WindowMonitor {
             _ => at,
         };
         WindowSnapshot { monitor: self, eval_at }
+    }
+
+    pub(crate) fn config_ref(&self) -> &MonitorConfig { &self.config }
+    pub(crate) fn epoch(&self) -> Option<Instant> { self.epoch }
+    pub(crate) fn export_ring_ref(&self) -> Option<&ExportRing> { self.export_ring.readable() }
+    pub(crate) fn mean_alloc_bytes(&self) -> Option<f64> { self.stats_window.mean_alloc_bytes() }
+    pub(crate) fn input_to_frame_p95(&self) -> Option<Duration> { self.stats_window.input_to_frame_p95() }
+    pub(crate) fn total_app_cache(&self) -> CacheCounts {
+        self.app_caches.iter().copied().fold(CacheCounts::default(), CacheCounts::saturating_add)
     }
 
     fn sync_gate(&self) {
@@ -468,6 +585,7 @@ impl WindowMonitor {
             return;
         }
         self.attempt.on_stage_parts(at, stage, boundary, seq);
+        self.spans.on_stage_parts(at, stage, boundary, seq);
     }
 
     fn observe_encoded(&mut self, enc: &FrameEncoded) {
@@ -496,18 +614,39 @@ impl WindowMonitor {
         if matches!(self.capture, CaptureState::Frozen { .. }) {
             return;
         }
+        let epoch = *self.epoch.get_or_insert(at);
         self.activity.on_outcome(at, outcome);
         let (stages, ui_alloc) = self.attempt.take_for_encoded(seq);
+        let host_attr = self.spans.take_for_encoded(seq);
+        self.last_host_attribution = Some(host_attr);
+        let app_cache_delta = std::mem::take(&mut self.pending_app_cache);
 
-        if outcome != FrameOutcome::Drawn {
+        let is_drawn = outcome == FrameOutcome::Drawn;
+        let work = if is_drawn { frame_work_parts(update_ms, encode_ms) } else { None };
+        let breached = is_drawn && work.is_some_and(|w| w >= self.config.work_budget);
+        let trigger_hit = self.capture == CaptureState::ArmedTrigger && breached;
+
+        if let Some(ring) = self.export_ring.active_mut() {
+            let quiet_threshold_us = self.config.quiet_attempt_threshold_us;
+            ring.record_attempt(AttemptRecord {
+                seq, epoch, at, outcome, work, stages, host_attr, input_to_frame,
+                ui_alloc, cache, app_cache_delta, breached, trigger_hit, quiet_threshold_us,
+            });
+        }
+
+        if !is_drawn {
             return;
         }
 
-        let work = frame_work_parts(update_ms, encode_ms);
-        let breached = work.is_some_and(|w| w >= self.config.work_budget);
         let rolling_p995 = if let Some(w) = work {
             self.latency.push(w);
-            self.stats_window.push(stages, cache, breached);
+            self.stats_window.push(
+                stages,
+                cache,
+                input_to_frame,
+                ui_alloc.map(|a| a.bytes),
+                breached,
+            );
             self.latency.quantile(Quantile::P995)
         } else {
             None
