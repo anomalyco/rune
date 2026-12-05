@@ -43,6 +43,20 @@ pub struct WheelEvent {
     /// Touch pan deltas reach [`El::on_wheel`] handlers only (locked to the `Began` owner) and
     /// never fall through to scroll views.
     pub touch: bool,
+    /// Raw vertical wheel line-delta notches (positive moving content down), independent of OS
+    /// scroll-lines scaling and preserved under Shift-to-horizontal re-routing and page-scroll
+    /// modes (Windows `WHEEL_PAGESCROLL`). For browser `DOM_DELTA_PAGE` events ([`Self::page`]
+    /// is `true`), holds the raw vertical page count. `None` for point-precise deltas (trackpads,
+    /// `DOM_DELTA_PIXEL`, touch pans).
+    pub ticks: Option<f32>,
+    /// Pre-shift vertical delta in view points when Shift re-routed a vertical wheel delta into
+    /// [`Self::dx`]; `None` when no Shift re-routing occurred (fall back to [`Self::dy`]). Always
+    /// in view points—never mixed with raw notch counts—and computed along the vertical axis for
+    /// page-scroll events (viewport or scroller height rather than width).
+    pub unrouted_dy: Option<f32>,
+    /// It came from a page-granularity wheel event (Windows
+    /// `SPI_GETWHEELSCROLLLINES == WHEEL_PAGESCROLL` or browser `WheelEvent.DOM_DELTA_PAGE`).
+    pub page: bool,
 }
 
 impl WheelEvent {
@@ -75,6 +89,38 @@ impl WheelEvent {
     /// assert!(!WheelEvent::new(12.0, -8.0).touch);
     /// ```
     pub fn touch(mut self, touch: bool) -> Self { self.touch = touch; self }
+    /// Sets raw vertical line-delta notches (`WheelEvent::ticks`).
+    ///
+    /// ```
+    /// use rune::WheelEvent;
+    ///
+    /// let ev = WheelEvent::new(-100.0, 0.0).ticks(Some(-1.0));
+    /// assert_eq!(ev.ticks, Some(-1.0));
+    /// assert_eq!(WheelEvent::new(0.0, -12.0).ticks, None);
+    /// ```
+    pub fn ticks(mut self, ticks: Option<f32>) -> Self { self.ticks = ticks; self }
+    /// Sets the pre-shift vertical delta in view points (`WheelEvent::unrouted_dy`).
+    ///
+    /// ```
+    /// use rune::WheelEvent;
+    ///
+    /// let ev = WheelEvent::new(-100.0, 0.0).unrouted_dy(Some(-100.0));
+    /// assert_eq!(ev.unrouted_dy, Some(-100.0));
+    /// assert_eq!(ev.unrouted_dy.unwrap_or(ev.dy), -100.0);
+    /// assert_eq!(WheelEvent::new(0.0, -12.0).unrouted_dy, None);
+    /// ```
+    pub fn unrouted_dy(mut self, unrouted_dy: Option<f32>) -> Self { self.unrouted_dy = unrouted_dy; self }
+    /// Marks this event as page-granularity scrolling (`WheelEvent::page`), such as Windows
+    /// `WHEEL_PAGESCROLL` or browser `DOM_DELTA_PAGE`.
+    ///
+    /// ```
+    /// use rune::WheelEvent;
+    ///
+    /// let ev = WheelEvent::new(0.0, -350.0).page(true).ticks(Some(-1.0));
+    /// assert!(ev.page);
+    /// assert!(!WheelEvent::new(0.0, -100.0).page);
+    /// ```
+    pub fn page(mut self, page: bool) -> Self { self.page = page; self }
 }
 
 /// A pinch an [`El::on_magnify`] handler sees.

@@ -112,7 +112,7 @@ fn pointer_wheel_hover_and_ime_area_scale_by_view_zoom() {
     rt.frame(0.0);
     assert_eq!(rt.state.clicks, ["mid", "top"]);
 
-    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, mods, phase: GesturePhase::Moved, precise: true, notch: false, pinch: false };
+    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, unrouted_dy: None, page: false, mods, phase: GesturePhase::Moved, precise: true, notch: false, pinch: false };
     let (redraw, used) = web_wheel(rt.core_mut(), wheel_in(0.0, -30.0, crate::Mods::default()), false, false);
     assert!(redraw && used.is_none());
     rt.frame(0.0);
@@ -163,7 +163,7 @@ fn web_page_wheel_scales_by_viewport_zoom_and_respects_shift_without_double_swap
     let (dx, dy) = wheel_page_delta(rt.core(), 0.0, -1.0, false);
     assert!((dx - 0.0).abs() < 1e-4 && (dy - (-175.0)).abs() < 1e-4);
     let page_in = |dx, dy, mods| WheelInput {
-        dx, dy, ticks: None, mods, phase: GesturePhase::Moved, precise: false, notch: true, pinch: false,
+        dx, dy, ticks: None, unrouted_dy: None, page: true, mods, phase: GesturePhase::Moved, precise: false, notch: true, pinch: false,
     };
     let (redraw, _) = web_wheel(rt.core_mut(), page_in(dx, dy, crate::Mods::default()), false, false);
     assert!(redraw);
@@ -896,11 +896,11 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
     // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
     assert_eq!(
-        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 700.0, ticks: Some(1.0), mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 700.0, ticks: Some(1.0), unrouted_dy: None, page: true, mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
         WheelOutcome::Pinched,
     );
     assert_eq!(
-        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 0.0, ticks: Some(1.0), mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 0.0, ticks: Some(1.0), unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
         WheelOutcome::Pinched,
     );
     rt.frame(0.0);

@@ -154,7 +154,7 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     let notch = line_delta_is_notch(delta, false, true);
     assert!(notch, "whole Linux LineDelta must be classified as a notch");
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, precise: false, notch, pinch: true,
     });
     assert!(rt.frame(DT), "first frame after notch starts glide");
@@ -183,7 +183,7 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     // Reduced motion jumps the full notch distance immediately.
     rt.set_system_reduced_motion(true);
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, precise: false, notch: true, pinch: true,
     });
     assert!(!rt.frame(DT), "reduced motion must not animate wheel glide");
@@ -395,7 +395,7 @@ fn coasting_interrupts_immediately_on_next_trackpad_pointer_wheel_or_touch() {
     start_coast(&mut rt);
     let before_notch = scroll_offset(&rt, "list").0;
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, precise: false, notch: true, pinch: true,
     });
     settle(&mut rt, 40);

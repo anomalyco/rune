@@ -283,7 +283,7 @@ impl<S: 'static> Runtime<S> {
     pub fn fling_xy(&mut self, x: f32, y: f32, vx: f32, vy: f32) { self.core_mut().fling_xy(x, y, vx, vy); }
     #[cfg(target_os = "windows")]
     #[inline(always)]
-    pub(crate) fn windows_wheel_points(&self, delta: winit::event::MouseScrollDelta, shift: bool) -> f32 {
+    pub(crate) fn windows_wheel_points(&self, delta: winit::event::MouseScrollDelta, shift: bool) -> (f32, f32, bool) {
         self.core().windows_wheel_points(delta, shift)
     }
     #[inline(always)]

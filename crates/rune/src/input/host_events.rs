@@ -39,9 +39,16 @@ pub(crate) struct KeyInput {
 pub(crate) struct WheelInput {
     pub dx: f32,
     pub dy: f32,
-    /// Vertical wheel ticks (notches) for line-delta wheels, independent of OS scroll-lines
-    /// scaling; `None` for pixel-precise deltas or Shift-turned horizontal wheels.
+    /// Raw vertical wheel ticks (notches for line-delta wheels, page counts for browser
+    /// `DOM_DELTA_PAGE`), independent of OS scroll-lines scaling and preserved under Shift
+    /// re-routing and page-scroll modes; `None` for pixel-precise deltas.
     pub ticks: Option<f32>,
+    /// Pre-shift vertical delta in window points (before dividing by `rt.zoom()`) when Shift
+    /// re-routed a vertical wheel delta into `dx`; `None` when no Shift re-routing occurred.
+    pub unrouted_dy: Option<f32>,
+    /// Whether this input came from a page-granularity wheel event (Windows
+    /// `SPI_GETWHEELSCROLLLINES == WHEEL_PAGESCROLL` or browser `DOM_DELTA_PAGE`).
+    pub page: bool,
     pub mods: crate::Mods,
     pub phase: crate::GesturePhase,
     pub precise: bool,

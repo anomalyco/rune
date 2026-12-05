@@ -52,6 +52,8 @@ fn send_wheel_for_platform(
             dx,
             dy,
             ticks,
+            unrouted_dy: None,
+            page: false,
             mods: crate::Mods::default(),
             phase,
             precise,
@@ -258,7 +260,7 @@ fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_dire
         let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
         let notch = line_delta_is_notch(delta, is_mac, !is_mac);
         let input = WheelInput {
-            dx, dy, ticks: None, mods: crate::Mods::default(),
+            dx, dy, ticks: None, unrouted_dy: None, page: false, mods: crate::Mods::default(),
             phase: GesturePhase::Moved, precise, notch, pinch: false,
         };
         web_wheel(rt, input, false, false)
@@ -583,4 +585,127 @@ fn shift_keeps_pixel_delta_vertical_in_on_wheel_and_turns_line_delta() {
     } else {
         assert_eq!(scroll_offset(&rt, "board"), (24.0, 0.0));
     }
+}
+
+#[test]
+fn windows_wheel_metadata_preserves_ticks_unrouted_dy_and_page_across_shift_and_zoom() {
+    #[derive(Default)]
+    struct S { seen: Vec<WheelEvent> }
+    // Window viewport 800x400 at zoom 2.0 -> view viewport 400x200; scroller is 300x120 view pt.
+    fn view(_: &S, cx: &mut Cx<S>) -> El {
+        cx.zoom(2.0);
+        col().size(400.0, 200.0).child(
+            col().key("scroller").size(300.0, 120.0).scroll_xy()
+                .on_wheel(|s: &mut S, ev, _| { s.seen.push(ev); true })
+                .child(el().size(2000.0, 2000.0)),
+        )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (800.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 50.0);
+
+    let plain = crate::Mods::default();
+    let shift = crate::Mods { shift: true, ..plain };
+    let ctrl_shift = crate::Mods { ctrl: true, shift: true, ..plain };
+
+    // 1. Standard 3 scroll lines (100 window pt = 50 view pt at zoom 2.0), unshifted.
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, plain, 3);
+    // 2. Shift + vertical line delta routes into dx, preserving ticks and view-point unrouted_dy.
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, shift, 3);
+    // 3. Shift + native horizontal wheel keeps unrouted_dy == None and ticks == Some(0.0).
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(-1.0, 0.0), GesturePhase::Moved, 2.0, shift, 1);
+    rt.frame(0.5); // Fresh wheel run so fractional detent classifies as notch == false.
+    // 4. Fractional high-resolution detent under Shift keeps exact ticks and notch == false.
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -0.25), GesturePhase::Moved, 2.0, shift, 3);
+    // 5. PixelDelta (trackpad) has ticks == None, unrouted_dy == None, page == false even with Shift.
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)), GesturePhase::Moved, 2.0, shift, 3);
+    // 6. Ctrl + Shift stays vertical (no Shift swap).
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, ctrl_shift, 3);
+    // 7. WHEEL_PAGESCROLL (u32::MAX) without Shift uses vertical scroller height (120 * 0.875 = 105 view pt).
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, plain, u32::MAX);
+    // 8. WHEEL_PAGESCROLL with Shift routes width (300 * 0.875 = 262.5) to dx and height (-105) to unrouted_dy.
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, shift, u32::MAX);
+    // 9. Native horizontal LineDelta with identical (-50, 0) stays distinct from Shift-routed vertical and never sets page == true.
+    assert!(!rt.core().resolve_windows_wheel_points(MouseScrollDelta::LineDelta(-1.0, 0.0), u32::MAX, true).2);
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(-1.0, 0.0), GesturePhase::Moved, 2.0, shift, 3);
+    // 10. Explicit wheel_line override disables WHEEL_PAGESCROLL expansion (page == false).
+    rt.core_mut().set_wheel_line(Some(60.0));
+    windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, shift, u32::MAX);
+    rt.frame(DT);
+
+    let ev = &rt.state.seen;
+    assert_eq!(ev.len(), 10);
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+    assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -50.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
+    assert!(near(ev[1].dx, -50.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(-1.0) && ev[1].unrouted_dy.is_some_and(|d| near(d, -50.0)) && !ev[1].page);
+    assert!(near(ev[2].dx, -(50.0 / 3.0)) && near(ev[2].dy, 0.0) && ev[2].ticks == Some(0.0) && ev[2].unrouted_dy.is_none() && !ev[2].page);
+    assert!(near(ev[3].dx, -12.5) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-0.25) && ev[3].unrouted_dy.is_some_and(|d| near(d, -12.5)) && !ev[3].page && !ev[3].notch);
+    assert!(near(ev[4].dx, 0.0) && near(ev[4].dy, -12.0) && ev[4].ticks.is_none() && ev[4].unrouted_dy.is_none() && !ev[4].page && ev[4].precise);
+    assert!(near(ev[5].dx, 0.0) && near(ev[5].dy, -50.0) && ev[5].ticks == Some(-1.0) && ev[5].unrouted_dy.is_none() && !ev[5].page);
+    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -105.0) && ev[6].ticks == Some(-1.0) && ev[6].unrouted_dy.is_none() && ev[6].page);
+    assert!(near(ev[7].dx, -262.5) && near(ev[7].dy, 0.0) && ev[7].ticks == Some(-1.0) && ev[7].unrouted_dy.is_some_and(|d| near(d, -105.0)) && ev[7].page);
+    assert!(near(ev[8].dx, -50.0) && near(ev[8].dy, 0.0) && ev[8].ticks == Some(0.0) && ev[8].unrouted_dy.is_none() && !ev[8].page);
+    assert!(near(ev[9].dx, -30.0) && near(ev[9].dy, 0.0) && ev[9].ticks == Some(-1.0) && ev[9].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[9].page);
+}
+
+#[test]
+fn wheel_from_delta_and_web_helpers_populate_metadata_with_zoom() {
+    #[derive(Default)]
+    struct S { seen: Vec<WheelEvent> }
+    fn view(_: &S, cx: &mut Cx<S>) -> El {
+        cx.zoom(2.0);
+        el().size(200.0, 100.0).hit().on_wheel(|s: &mut S, ev, _| { s.seen.push(ev); true })
+    }
+    let mut rt = Runtime::new(S::default(), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().set_wheel_line(Some(60.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 50.0);
+
+    let plain = crate::Mods::default();
+    let shift = crate::Mods { shift: true, ..plain };
+
+    // Native wheel_from_delta with wheel_line(60.0) at zoom 2.0 -> 30 view pt per notch.
+    wheel_from_delta(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 1.0, shift);
+    wheel_from_delta(rt.core_mut(), MouseScrollDelta::LineDelta(-1.0, 0.0), GesturePhase::Moved, 1.0, shift);
+
+    // Web DOM_DELTA_PAGE (400x200 window, zoom 2.0 -> 200x100 view: h page = 87.5, w page = 175).
+    let p_plain = wheel_page_input(rt.core(), 0.0, -1.0, plain, false);
+    assert!(web_wheel(rt.core_mut(), p_plain, false, false).0);
+    let p_shift = wheel_page_input(rt.core(), 0.0, -1.0, shift, true);
+    assert!(web_wheel(rt.core_mut(), p_shift, false, false).0);
+    let p_horiz = wheel_page_input(rt.core(), -1.0, 0.0, shift, true);
+    assert!(web_wheel(rt.core_mut(), p_horiz, false, false).0);
+
+    // Web DOM_DELTA_LINE (Firefox non-macOS vs macOS) and DOM_DELTA_PIXEL (non-macOS Shift swap).
+    let w_line_win = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.0, shift, false, 40.0);
+    assert!(web_wheel(rt.core_mut(), w_line_win, false, false).0);
+    let w_line_mac = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.0, shift, true, 40.0);
+    assert!(web_wheel(rt.core_mut(), w_line_mac, false, false).0);
+    let w_px_swap = web_mouse_wheel_input(MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -40.0)), GesturePhase::Moved, 1.0, shift, false, 40.0);
+    assert!(web_wheel(rt.core_mut(), w_px_swap, false, false).0);
+    let w_px_horiz = web_mouse_wheel_input(MouseScrollDelta::PixelDelta(PhysicalPosition::new(-40.0, 0.0)), GesturePhase::Moved, 1.0, shift, false, 40.0);
+    assert!(web_wheel(rt.core_mut(), w_px_horiz, false, false).0);
+    rt.frame(DT);
+
+    let ev = &rt.state.seen;
+    assert_eq!(ev.len(), 9);
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+    if crate::runtime::SHIFT_TURNS_WHEEL {
+        assert!(near(ev[0].dx, -30.0) && near(ev[0].dy, 0.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[0].page);
+    } else {
+        assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -30.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
+    }
+    assert!(near(ev[1].dx, -30.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(0.0) && ev[1].unrouted_dy.is_none() && !ev[1].page);
+
+    assert!(near(ev[2].dx, 0.0) && near(ev[2].dy, -87.5) && ev[2].ticks == Some(-1.0) && ev[2].unrouted_dy.is_none() && ev[2].page);
+    assert!(near(ev[3].dx, -175.0) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-1.0) && ev[3].unrouted_dy.is_some_and(|d| near(d, -87.5)) && ev[3].page);
+    assert!(near(ev[4].dx, -175.0) && near(ev[4].dy, 0.0) && ev[4].ticks == Some(0.0) && ev[4].unrouted_dy.is_none() && ev[4].page);
+
+    assert!(near(ev[5].dx, -60.0) && near(ev[5].dy, 0.0) && ev[5].ticks == Some(-3.0) && ev[5].unrouted_dy.is_some_and(|d| near(d, -60.0)) && !ev[5].page && ev[5].notch);
+    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -60.0) && ev[6].ticks == Some(-3.0) && ev[6].unrouted_dy.is_none() && !ev[6].page && ev[6].notch);
+    assert!(near(ev[7].dx, -20.0) && near(ev[7].dy, 0.0) && ev[7].ticks.is_none() && ev[7].unrouted_dy.is_some_and(|d| near(d, -20.0)) && !ev[7].page && ev[7].precise);
+    assert!(near(ev[8].dx, -20.0) && near(ev[8].dy, 0.0) && ev[8].ticks.is_none() && ev[8].unrouted_dy.is_none() && !ev[8].page && ev[8].precise);
 }
