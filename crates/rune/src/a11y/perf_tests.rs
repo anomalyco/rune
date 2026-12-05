@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TreeId};
+use accesskit::Role;
 
 use super::AccessibilityLink;
 use super::key_index::Relations;
@@ -18,15 +18,20 @@ use super::throttle::{self, Effect, Event, SYNC_INTERVAL, State};
 use crate::edit::TextEdit;
 use crate::{Align, Cx, El, Env, Link, LiveRegion, Runtime, ScrollSpec, Side, TouchPhase, Transition, col, el, rich, row, text, text_input};
 
-fn scroll_offset_request<S: 'static>(rt: &Runtime<S>, key: &str, x: f64, y: f64) -> ActionRequest {
-    let tree = rt.accessibility_tree();
-    let (target_node, _) = ak_node(&tree, key);
-    ActionRequest {
-        action: Ak::SetScrollOffset,
-        target_tree: TreeId::ROOT,
-        target_node,
-        data: Some(ActionData::SetScrollOffset(accesskit::Point { x, y })),
-    }
+/// Scrolls `key` to `(x, y)` without triggering a commit, exercising the `scrolled_only` and
+/// non-urgent desktop pacing paths (unlike `Action::SetScrollOffset`, which marks the view dirty).
+fn scroll_without_commit<S: 'static>(rt: &mut Runtime<S>, key: &str, x: f32, y: f32) {
+    let commits_before = rt.core().commit.commits;
+    let _ = rt.update_if(|_, tx| {
+        tx.scroll_to_instant(key, x, y);
+        false
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.core().commit.commits,
+        commits_before,
+        "instant scroll via update_if(..., false) must not trigger a commit",
+    );
 }
 
 #[test]
@@ -298,9 +303,7 @@ fn scrolled_only_updates_sticky_top_bottom_and_text_subnodes_without_touching_re
     let _init = rt.a11y_update().expect("initial full tree");
 
     // Scroll down 150 pt: Section A sticks, Section B is still below viewport and not stuck.
-    let down = scroll_offset_request(&rt, "scroller", 0.0, 150.0);
-    assert!(rt.a11y_action(&down));
-    rt.frame(0.0);
+    scroll_without_commit(&mut rt, "scroller", 0.0, 150.0);
     // `a11y_update` runs `a11y_check_sent()` internally, asserting bit-for-bit equality with `accessibility_tree()`.
     let u1 = rt.a11y_update().expect("scroll down update");
     let emitted_keys: Vec<&str> = u1.nodes.iter().filter_map(|(_, n)| n.author_id()).collect();
@@ -321,18 +324,14 @@ fn scrolled_only_updates_sticky_top_bottom_and_text_subnodes_without_touching_re
     assert!(screen_top.abs() <= 0.1, "hdr-a pinned at y=0, got {screen_top}");
 
     // Scroll further down into Section B (700 pt): Section B sticks and footer moves cleanly.
-    let down2 = scroll_offset_request(&rt, "scroller", 0.0, 700.0);
-    assert!(rt.a11y_action(&down2));
-    rt.frame(0.0);
+    scroll_without_commit(&mut rt, "scroller", 0.0, 700.0);
     let u2 = rt.a11y_update().expect("scroll into sec-b update");
     let keys2: Vec<&str> = u2.nodes.iter().filter_map(|(_, n)| n.author_id()).collect();
     assert!(keys2.contains(&"hdr-b"), "hdr-b stuck: {keys2:?}");
     assert!(keys2.iter().all(|k| !k.starts_with("ra-") && !k.starts_with("rb-")), "{keys2:?}");
 
     // Scroll all the way back to top (0 pt): headers un-stick and match full walk exactly.
-    let top = scroll_offset_request(&rt, "scroller", 0.0, 0.0);
-    assert!(rt.a11y_action(&top));
-    rt.frame(0.0);
+    scroll_without_commit(&mut rt, "scroller", 0.0, 0.0);
     let u3 = rt.a11y_update().expect("scroll back to top update");
     assert!(u3.nodes.iter().any(|(_, n)| n.author_id() == Some("hdr-a")));
 }
@@ -369,9 +368,7 @@ fn scrolled_only_updates_sticky_left_nested_scroller_and_anchored_popup() {
 
     // Scroll horizontally & vertically in outer viewport; `a11y_check_sent()` verifies exact parity
     // for `h-act`, nested `inner` scroller, and anchored `pop`.
-    let move_outer = scroll_offset_request(&rt, "outer", 200.0, 60.0);
-    assert!(rt.a11y_action(&move_outer));
-    rt.frame(0.0);
+    scroll_without_commit(&mut rt, "outer", 200.0, 60.0);
     let u = rt.a11y_update().expect("outer scrolled");
     let keys: Vec<&str> = u.nodes.iter().filter_map(|(_, n)| n.author_id()).collect();
     assert!(keys.contains(&"outer"), "{keys:?}");
@@ -405,9 +402,7 @@ fn scrolled_only_updates_anchored_popup_in_non_sticky_viewport() {
     let init = rt.a11y_update().expect("initial full tree");
     let before_y = ak_node(&init, "pop").1.bounds().expect("initial pop bounds").y0;
 
-    let down = scroll_offset_request(&rt, "scroller", 0.0, 60.0);
-    assert!(rt.a11y_action(&down));
-    rt.frame(0.0);
+    scroll_without_commit(&mut rt, "scroller", 0.0, 60.0);
     // `a11y_update()` runs `a11y_check_sent()` internally against `accessibility_tree()`.
     let u = rt.a11y_update().expect("scroll update");
     let keys: Vec<&str> = u.nodes.iter().filter_map(|(_, n)| n.author_id()).collect();
@@ -584,7 +579,9 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
 
     // End touch scroll and let momentum settle; next paced turn returns to Rest.
     rt.touch(1, TouchPhase::Ended, 150.0, 20.0, 0.16);
-    for _ in 0..120 {
+    // SCROLL_DECAY = 2.002 s^-1 decays a ~1000 pt/s swipe below 1 pt/s in ~3.5 s (~210 frames);
+    // allow up to 360 frames (6 s) so even higher fling velocities settle naturally.
+    for _ in 0..360 {
         rt.frame(1.0 / 60.0);
         if !rt.core().a11y_scroll_active() {
             break;
@@ -630,9 +627,8 @@ fn paced_link_throttles_while_pointer_captured_and_flushes_on_release() {
     assert_eq!(throttle, State::Cooldown { last_sync: t0 });
 
     // A non-urgent scroll change 16 ms later while pointer stays captured is deferred.
-    let down = scroll_offset_request(&rt, "scroller", 0.0, 60.0);
-    assert!(rt.a11y_action(&down));
-    rt.frame(0.0);
+    scroll_without_commit(&mut rt, "scroller", 0.0, 60.0);
+    assert!(rt.pointer_captured());
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(16)).is_none());
     assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
 
