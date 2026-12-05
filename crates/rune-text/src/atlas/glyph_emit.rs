@@ -104,13 +104,37 @@ impl TextSystem {
         band: std::ops::Range<f32>,
         out: &mut Vec<GlyphQuad>,
     ) {
+        let lo = first_line_in_band(layout, band.start);
+        let mut hi = lo;
+        while layout.get(hi).is_some_and(|l| l.metrics().block_min_coord <= band.end) {
+            hi += 1;
+        }
+        self.glyphs_in_lines(layout, lo..hi, origin, k, bytes, out);
+    }
+
+    /// Like [`Self::glyphs_in_band`], emitting only the visual lines in `line_range`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn glyphs_in_lines(
+        &mut self,
+        layout: &Layout<Ink>,
+        line_range: std::ops::Range<usize>,
+        origin: [f32; 2],
+        k: f32,
+        bytes: bool,
+        out: &mut Vec<GlyphQuad>,
+    ) {
+        let end = line_range.end.min(layout.len());
+        let start = line_range.start.min(end);
+        if start >= end {
+            return;
+        }
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
-        let lo = first_line_in_band(layout, band.start);
         let need_bytes = bytes || !self.ink_spans.is_empty();
         let mut cursor = 0usize;
-        let lines = (lo..layout.len()).map_while(|i| layout.get(i).filter(|l| l.metrics().block_min_coord <= band.end));
-        for line in lines {
+        for li in start..end {
+            let Some(line) = layout.get(li) else { break };
             if need_bytes {
                 line_glyph_bytes(&line, &mut table);
             }

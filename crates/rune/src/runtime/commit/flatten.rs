@@ -124,6 +124,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.trailing_on_last_line(..)`")
     } else if !t.cold.line_widgets.is_empty() {
         Some("it has `.line_widget(..)`")
+    } else if t.cold.text_columns.is_active() {
+        Some("it has `.text_columns(..)`")
     } else {
         None
     }

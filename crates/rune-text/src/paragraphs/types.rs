@@ -2,25 +2,36 @@
 
 use super::*;
 
-/// A text node's layout: one paragraph layout, or a by-paragraph field's stack of them.
+/// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
+/// by-paragraph field's stack of them.
 #[derive(Clone)]
 pub enum TextLayout {
     Single(Rc<Layout<Ink>>),
+    Columns(Rc<crate::ColumnLayout>),
     Paragraphs(Rc<ParagraphLayout>),
 }
 
 impl TextLayout {
-    /// The one layout, when it is one: everything but a by-paragraph field.
+    /// The one layout, when it is a single-column layout.
     pub fn single(&self) -> Option<&Rc<Layout<Ink>>> {
         match self {
             TextLayout::Single(l) => Some(l),
-            TextLayout::Paragraphs(_) => None,
+            TextLayout::Columns(_) | TextLayout::Paragraphs(_) => None,
+        }
+    }
+
+    /// The multi-column layout, when this text flows across columns.
+    pub fn columns(&self) -> Option<&Rc<crate::ColumnLayout>> {
+        match self {
+            TextLayout::Columns(c) => Some(c),
+            TextLayout::Single(_) | TextLayout::Paragraphs(_) => None,
         }
     }
 
     pub fn view(&self) -> TextFlow<'_> {
         match self {
             TextLayout::Single(l) => TextFlow::Single(l),
+            TextLayout::Columns(c) => TextFlow::Columns(c),
             TextLayout::Paragraphs(p) => TextFlow::Paragraphs(p),
         }
     }
@@ -29,13 +40,14 @@ impl TextLayout {
     pub fn address(&self) -> usize {
         match self {
             TextLayout::Single(l) => Rc::as_ptr(l) as usize,
+            TextLayout::Columns(c) => Rc::as_ptr(c) as usize,
             TextLayout::Paragraphs(p) => Rc::as_ptr(p) as usize,
         }
     }
 
     pub fn content_key(&self) -> Option<u64> {
         match self {
-            TextLayout::Single(_) => None,
+            TextLayout::Single(_) | TextLayout::Columns(_) => None,
             TextLayout::Paragraphs(p) => Some(p.whole),
         }
     }
@@ -149,37 +161,52 @@ pub struct Paragraph {
     pub(super) run: bool,
 }
 
-/// One layout of a text and where it sits: its whole layout, or one paragraph of a field's.
+/// One layout of a text and where it sits: its whole layout, one column slice of a
+/// multi-column layout, or one paragraph of a field's.
 #[derive(Clone, Copy)]
 pub struct Piece<'a> {
     pub layout: &'a Layout<Ink>,
-    /// A paragraph's own layout, which glyph caching keys on.
+    /// A paragraph's or column flow's shared layout, which glyph caching keys on.
     pub shared: Option<&'a Rc<Layout<Ink>>>,
     /// Its content bytes; a whole layout's run past the end.
     pub start: usize,
     pub end: usize,
+    /// Horizontal offset in device px from the text origin (non-zero for columns past the first).
+    pub x: f32,
     pub y: f32,
     pub height: f32,
     pub flow: Flow,
-    /// Its paragraph's index in the field, for its [`Block`].
+    /// Its paragraph index (or column index for multi-column layouts).
     pub index: usize,
     pub shaped: bool,
     pub(super) pad: [f32; 2],
     isolates: &'a [(u32, u32)],
     disjoint_spans: bool,
     pub(super) whole: bool,
+    line_start: usize,
+    line_end: usize,
 }
 
 impl<'a> Piece<'a> {
     pub(crate) fn of_paragraph(k: usize, p: &'a Paragraph, disjoint_spans: bool) -> Piece<'a> {
-        Piece { layout: &p.layout, shared: Some(&p.layout), start: p.start, end: p.end, y: p.y, height: p.height, flow: p.flow, index: k, shaped: p.shaped, pad: p.pad, isolates: &p.isolates, disjoint_spans, whole: false }
+        Piece { layout: &p.layout, shared: Some(&p.layout), start: p.start, end: p.end, x: 0.0, y: p.y, height: p.height, flow: p.flow, index: k, shaped: p.shaped, pad: p.pad, isolates: &p.isolates, disjoint_spans, whole: false, line_start: 0, line_end: p.layout.len() }
+    }
+
+    pub(crate) fn of_column(k: usize, cl: &'a crate::ColumnLayout, col: &'a crate::ColumnSlice) -> Piece<'a> {
+        Piece { layout: &cl.layout, shared: Some(&cl.layout), start: col.byte_range.start, end: col.byte_range.end, x: col.x, y: col.y_offset, height: col.height, flow: Flow::of_layout(&cl.layout), index: k, shaped: true, pad: [0.0, 0.0], isolates: &[], disjoint_spans: false, whole: true, line_start: col.lines.start, line_end: col.lines.end }
     }
 
     pub(super) fn whole(layout: &'a Layout<Ink>) -> Piece<'a> {
-        Piece { layout, shared: None, start: 0, end: usize::MAX, y: 0.0, height: layout.height(), flow: Flow::of_layout(layout), index: 0, shaped: true, pad: [0.0, 0.0], isolates: &[], disjoint_spans: false, whole: true }
+        Piece { layout, shared: None, start: 0, end: usize::MAX, x: 0.0, y: 0.0, height: layout.height(), flow: Flow::of_layout(layout), index: 0, shaped: true, pad: [0.0, 0.0], isolates: &[], disjoint_spans: false, whole: true, line_start: 0, line_end: layout.len() }
     }
 
-    /// Whether it's a text's one layout rather than a paragraph of a field's.
+    /// Visual line index range owned by this piece inside [`Self::layout`].
+    #[inline]
+    pub fn line_range(&self) -> std::ops::Range<usize> {
+        self.line_start..self.line_end
+    }
+
+    /// Whether it shares the text's full authored byte/span space rather than a split paragraph.
     pub fn is_whole(&self) -> bool {
         self.whole
     }
@@ -342,11 +369,13 @@ pub(super) fn span_boxes_in<'s>(span_boxes: &'s [SpanBoxRun], a: usize, b: usize
     })
 }
 
-/// A run of paragraphs to draw, or a whole layout.
+/// A run of paragraphs, columns, or a whole layout to draw.
 pub struct Pieces<'a> {
     pub(super) whole: Option<Piece<'a>>,
     pub(super) paragraphs: std::iter::Enumerate<std::slice::Iter<'a, Paragraph>>,
+    pub(super) columns: Option<(&'a crate::ColumnLayout, std::iter::Enumerate<std::slice::Iter<'a, crate::ColumnSlice>>)>,
     pub(super) disjoint_spans: bool,
+    pub(super) top: f32,
     pub(super) bottom: f32,
 }
 
@@ -354,16 +383,25 @@ impl<'a> Iterator for Pieces<'a> {
     type Item = Piece<'a>;
     fn next(&mut self) -> Option<Piece<'a>> {
         if let Some(w) = self.whole.take() { return Some(w); }
+        if let Some((cl, ref mut cols)) = self.columns {
+            for (k, col) in cols.by_ref() {
+                if col.height >= self.top && 0.0 <= self.bottom {
+                    return Some(Piece::of_column(k, cl, col));
+                }
+            }
+            return None;
+        }
         let (k, p) = self.paragraphs.next()?;
         (p.y <= self.bottom).then(|| Piece::of_paragraph(k, p, self.disjoint_spans))
     }
 }
 
-/// A text's layout, borrowed: one paragraph's, or a field's paragraphs. Bytes are the text's
-/// content bytes; positions are device px from the text's top-left.
+/// A text's layout, borrowed: one paragraph's, multi-column slices of one layout, or a field's
+/// paragraphs. Bytes are the text's content bytes; positions are device px from the text's top-left.
 #[derive(Clone, Copy)]
 pub enum TextFlow<'a> {
     Single(&'a Layout<Ink>),
+    Columns(&'a crate::ColumnLayout),
     Paragraphs(&'a ParagraphLayout),
 }
 

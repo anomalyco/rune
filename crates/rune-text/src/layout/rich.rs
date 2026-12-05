@@ -218,6 +218,15 @@ impl RichLayoutOptions {
     fn text_dir(self) -> TextDir {
         if self.byte_order { TextDir::ByteOrder } else { text_dir_of(self.direction) }
     }
+
+    #[inline]
+    pub(crate) fn alignment(self) -> Alignment { self.align }
+    #[inline]
+    pub(crate) fn is_wrap_anywhere(self) -> bool { self.wrap_anywhere }
+    #[inline]
+    pub(crate) fn mono_tab_columns_value(self) -> NonZeroU8 { self.mono_tab_columns }
+    #[inline]
+    pub(crate) fn text_dir_value(self) -> TextDir { self.text_dir() }
 }
 
 impl TextSystem {

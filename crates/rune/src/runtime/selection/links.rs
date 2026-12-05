@@ -74,19 +74,21 @@ fn link_hit_candidates<'a>(
         x >= ox + (x0 - 0.5) as f32 / px - eps && x <= ox + (x1 + 0.5) as f32 / px + eps
     };
     let para_count = match flow {
-        TextFlow::Single(_) => 1,
+        TextFlow::Single(_) | TextFlow::Columns(_) => 1,
         TextFlow::Paragraphs(pl) => pl.paragraphs.len(),
     };
     let py = (y - oy) * px;
     let margin = (spec.style.line_px() * s * 4.0).max(128.0);
     let mut out = Vec::new();
     for piece in flow.pieces_in(py - margin, py + margin) {
+        let x_off = piece.x as f64;
         let y_off = piece.y as f64;
         let plain = piece.layout.inline_boxes().next().is_none();
         let justified = piece.layout.alignment() == Some(parley::Alignment::Justify);
         let line_count = piece.layout.len();
         let has_para_newline = !piece.is_whole() && piece.index + 1 < para_count;
-        for (line_ix, line) in piece.layout.lines().enumerate() {
+        for line_ix in piece.line_range() {
+            let Some(line) = piece.layout.get(line_ix) else { continue };
             let m = line.metrics();
             let line_min = m.block_min_coord.min(m.content_block_min_coord) as f64;
             let line_max = m.block_max_coord.max(m.content_block_max_coord) as f64;
@@ -96,7 +98,7 @@ fn link_hit_candidates<'a>(
                 continue;
             }
             let lr = line.text_range();
-            let start = (m.inline_min_coord + m.offset) as f64;
+            let start = x_off + (m.inline_min_coord + m.offset) as f64;
             let end = if justified && plain {
                 start + line.runs().map(|r| r.advance() as f64).sum::<f64>()
             } else {
@@ -109,7 +111,7 @@ fn link_hit_candidates<'a>(
                 if crate::text::is_hidden_size(run.font_size()) {
                     continue;
                 }
-                let mut cx = (m.inline_min_coord
+                let mut cx = x_off + (m.inline_min_coord
                     + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset)) as f64;
                 for cl in run.visual_clusters() {
                     let adv = cl.advance() as f64;
@@ -124,7 +126,7 @@ fn link_hit_candidates<'a>(
                     if let parley::PositionedLayoutItem::InlineBox(ib) = item
                         && crate::text::replaced_pill_index(ib.id).is_some()
                         && ib.width > 0.0
-                        && near_x(ib.x as f64, (ib.x + ib.width) as f64)
+                        && near_x(x_off + ib.x as f64, x_off + (ib.x + ib.width) as f64)
                         && let Some(meta) = piece.layout.inline_boxes().find(|b| b.id == ib.id && b.baseline.is_some())
                     {
                         out.push(LinkHitCandidate::ShapedByte(piece, meta.index));
@@ -321,7 +323,7 @@ impl RuntimeCore {
             let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
             let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             found.clear();
-            crate::text::bare_icons(piece.layout, pills, s, [0.0, piece.y], &mut found);
+            crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
             for &(k, at, size) in &found {
                 if !said(&pills[k]) { continue; }
                 // Elided and per-paragraph layouts index their own pill slice; map back to spec.
@@ -455,7 +457,7 @@ impl RuntimeCore {
             let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
             let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             found.clear();
-            crate::text::bare_icons(piece.layout, pills, s, [0.0, piece.y], &mut found);
+            crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
             for &(k, at, size) in &found {
                 if !is_replaced(&pills[k]) { continue; }
                 let r = [ox + at[0] / px - scroll_x, oy + at[1] / px, ox + (at[0] + size[0]) / px - scroll_x, oy + (at[1] + size[1]) / px];

@@ -122,6 +122,56 @@ impl El {
         }
         self
     }
+    /// Flow wrapped text across `count` side-by-side columns separated by `gap` logical points,
+    /// using height-balanced breaking ([`ColumnPolicy::Balanced`](crate::text::ColumnPolicy::Balanced),
+    /// matching CSS `column-count` + `column-gap` with default `column-fill: balance`).
+    ///
+    /// Keeps one logical text element: a single accessibility text node holding the full authored
+    /// string, continuous drag selection across columns, clipboard copy without synthetic `\t`
+    /// separators, and inline links/highlights spanning column breaks without hit-testing the
+    /// empty gutter. Passing `count <= 1` restores single-column flow without allocating cold
+    /// state on plain text. Non-finite or negative `gap` clamps to `0.0`. Ignored on [`text_input`]
+    /// fields.
+    ///
+    /// ```
+    /// # use rune::{El, text};
+    /// let el: El = text("First column flows smoothly into the second column.")
+    ///     .w(360.0)
+    ///     .text_columns(2, 20.0);
+    /// assert!(el.wraps());
+    /// ```
+    pub fn text_columns(mut self, count: usize, gap: f32) -> Self {
+        self.set_text_columns(crate::text::TextColumns::new(count, gap));
+        self
+    }
+    /// [`El::text_columns`] with an explicit column breaking
+    /// [`ColumnPolicy`](crate::text::ColumnPolicy) (`Balanced` or `Sequential`).
+    ///
+    /// With [`ColumnPolicy::Sequential`](crate::text::ColumnPolicy::Sequential), each column fills
+    /// to the element's constrained height (`El::h` / `El::max_h`) before overflowing into the
+    /// next column; lines past the final column stay in that column. Without a height constraint,
+    /// all lines stay in the first column.
+    pub fn text_columns_with(mut self, count: usize, gap: f32, policy: crate::text::ColumnPolicy) -> Self {
+        self.set_text_columns(crate::text::TextColumns::new(count, gap).policy(policy));
+        self
+    }
+    /// Sets or clears multi-column text flow in place (see [`El::text_columns`]).
+    pub fn set_text_columns(&mut self, columns: crate::text::TextColumns) -> &mut Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        if let Some(t) = &mut self.text {
+            if columns.is_active() {
+                t.wrap = true;
+                t.truncate = false;
+                t.truncate_fade = false;
+                t.cold.text_columns = columns;
+            } else if t.cold.get().is_some_and(|c| c.text_columns.is_active()) {
+                t.cold.text_columns = crate::text::TextColumns::SINGLE;
+            }
+        }
+        self
+    }
     /// Whether this is text that wraps (`.wrap()`), for containers that let such text shrink
     /// to their width.
     pub fn wraps(&self) -> bool {

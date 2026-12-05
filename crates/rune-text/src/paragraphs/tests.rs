@@ -168,7 +168,7 @@ fn rich_input<'a>(
 fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
     match tl {
         TextLayout::Paragraphs(p) => p,
-        TextLayout::Single(_) => panic!("expected ParagraphLayout"),
+        TextLayout::Single(_) | TextLayout::Columns(_) => panic!("expected ParagraphLayout"),
     }
 }
 
