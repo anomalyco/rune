@@ -119,31 +119,26 @@ impl CustomFrame {
     }
 }
 
-/// Last layout-commit basis synced into Win32's `WM_NCHITTEST` drag-region list, so idle and
-/// non-committing frames do zero work.
+/// Last basis synced into Win32's `WM_NCHITTEST` drag-region list, so idle frames and animations
+/// that do not move titlebar drag geometry do zero work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DragHitSync {
     synced: bool,
     commits: u64,
+    drag_hit_gen: u64,
     zoom_bits: u32,
-    fullscreen: bool,
-    animating: bool,
+    scale_bits: u32,
+    viewport_bits: (u32, u32),
+    no_drag: bool,
 }
 
 impl DragHitSync {
-    /// Returns true only when layout committed, zoom or fullscreen changed, or motion is active
-    /// (including the first settled frame after motion ends).
-    pub(crate) fn needs_update(&mut self, commits: u64, zoom: f32, fullscreen: bool, animating: bool) -> bool {
-        let zoom_bits = zoom.to_bits();
-        let due = !self.synced
-            || self.commits != commits
-            || self.zoom_bits != zoom_bits
-            || self.fullscreen != fullscreen
-            || self.animating
-            || animating;
-        if due {
-            *self = Self { synced: true, commits, zoom_bits, fullscreen, animating };
-        }
+    /// Returns true only when layout committed, titlebar drag/overlapping hit geometry changed, or
+    /// zoom, DPI scale, viewport size, or fullscreen/window-modal suppression changed.
+    pub(crate) fn needs_update(&mut self, commits: u64, drag_hit_gen: u64, zoom: f32, scale: f32, viewport: (f32, f32), no_drag: bool) -> bool {
+        let next = Self { synced: true, commits, drag_hit_gen, zoom_bits: zoom.to_bits(), scale_bits: scale.to_bits(), viewport_bits: (viewport.0.to_bits(), viewport.1.to_bits()), no_drag };
+        let due = *self != next;
+        if due { *self = next; }
         due
     }
 }

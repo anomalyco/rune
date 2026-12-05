@@ -229,7 +229,9 @@ impl RuntimeCore {
         // outside that layer too. Reopen only the masks and turns, not opacity or blur.
         pcold.rounded = None;
         let surfaces_len = self.surfaces.len();
-        let mut chain = Vec::new();
+        // Reuse `order_above` scratch (only live inside `update_layer_paint_order`, cleared at entry there, and shrunk in `PaintState::rest`).
+        let mut chain = std::mem::take(&mut self.paint.order_above);
+        chain.clear();
         let mut parent = node_parent;
         while let Some(p) = parent {
             chain.push(p);
@@ -266,6 +268,8 @@ impl RuntimeCore {
                 layers.push((p, start, surfaces_len));
             }
         }
+        chain.clear();
+        self.paint.order_above = chain;
     }
 
     /// Closes every open paint layer (`to_parent: None`), or those outside node parent
@@ -627,6 +631,37 @@ impl RuntimeCore {
             hit_origin,
             primitive_start,
             surface_start,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Color, Cx, El, Env, Live, Runtime, col, el};
+
+    #[test]
+    fn reopen_raised_layers_reuses_order_above_scratch() {
+        struct S { fill: Live<Color> }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            col().size(120.0, 120.0).clip_rounded(8.0).child(
+                col().size(100.0, 100.0).child(
+                    col().size(80.0, 80.0).child(
+                        el().key("raised").size(40.0, 40.0).live_fill(&s.fill).raise(),
+                    ),
+                ),
+            )
+        }
+        let mut rt = Runtime::new(S { fill: Live::new(Color::WHITE) }, view, (120.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let cap = rt.core().paint.order_above.capacity();
+        assert!(cap > 0, "raised node warmed order_above scratch");
+        assert!(rt.core().paint.order_above.is_empty(), "order_above cleared after build");
+
+        for k in 0..5 {
+            rt.state.fill.set(if k % 2 == 0 { Color::BLACK } else { Color::WHITE });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.core().paint.order_above.capacity(), cap, "frame {k}: order_above reused without realloc");
+            assert!(rt.core().paint.order_above.is_empty(), "frame {k}: order_above stays cleared");
         }
     }
 }

@@ -165,7 +165,30 @@ fn should_panic_on_mismatch(strict_check: bool, is_test: bool, env: Option<&str>
     strict_check || env == Some("1") || (is_test && env != Some("0"))
 }
 
+/// Previous paint frame's swapped hit and geometry slices kept by [`PaintKeep`].
+pub(super) struct PrevHitGeom<'a> {
+    pub(super) hits: &'a [(NodeId, [f32; 4])],
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) help: &'a [(NodeId, [f32; 4], usize, Option<usize>)],
+    pub(super) drawn: &'a [[f32; 4]],
+    pub(super) drawn_scale: &'a [f32],
+    pub(super) inh: &'a [Inh],
+}
+
 impl PaintKeep {
+    /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
+    #[inline]
+    pub(super) fn prev_hit_geom(&self) -> PrevHitGeom<'_> {
+        PrevHitGeom {
+            hits: &self.hits,
+            #[cfg(any(target_os = "windows", test))]
+            help: &self.help,
+            drawn: &self.drawn,
+            drawn_scale: &self.drawn_scale,
+            inh: &self.inh,
+        }
+    }
+
     /// Debug builds: records a self-check mismatch, writes the diagnostic to stderr, and panics
     /// when strict mode is active. Cold path: healthy debug frames never call this, and release
     /// builds compile it out.

@@ -1,0 +1,264 @@
+use std::rc::Rc;
+
+use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, col, el, row};
+
+fn recomputes<S>(rt: &Runtime<S>) -> usize {
+    rt.core().pointer.hover_cache.borrow().recomputes
+}
+
+#[test]
+fn hover_snapshot_caches_across_non_geometry_repaints_and_invalidates_on_hit_changes() {
+    struct S {
+        fill: Live<Color>,
+        target_opacity: Live<f32>,
+        target_offset: Live<[f32; 2]>,
+        badge_opacity: Live<f32>,
+        badge_offset: Live<[f32; 2]>,
+        spinner_angle: Live<f32>,
+        swap_order: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let (ord_a, ord_b) = if s.swap_order { (2, 1) } else { (1, 2) };
+        let target = el()
+            .key("target")
+            .absolute(10.0, 10.0)
+            .size(100.0, 40.0)
+            .paint_order(ord_a)
+            .live_fill(&s.fill)
+            .live_opacity(&s.target_opacity)
+            .live_offset(&s.target_offset)
+            .on_press(|_: &mut S| {})
+            .child(
+                el().key("badge")
+                    .absolute(0.0, 0.0)
+                    .size(40.0, 40.0)
+                    .live_opacity(&s.badge_opacity)
+                    .live_offset(&s.badge_offset),
+            );
+        let below = el()
+            .key("below")
+            .absolute(10.0, 10.0)
+            .size(100.0, 40.0)
+            .paint_order(ord_b)
+            .on_press(|_: &mut S| {});
+        // Unkeyed, non-hit rotating spinner must not invalidate hover geometry.
+        let spinner = el()
+            .absolute(150.0, 10.0)
+            .size(20.0, 20.0)
+            .fill(Color::WHITE)
+            .live_rotation(&s.spinner_angle);
+        col().size(240.0, 200.0).child(below).child(target).child(spinner)
+    }
+
+    let state = S {
+        fill: Live::new(Color::WHITE),
+        target_opacity: Live::new(0.5),
+        target_offset: Live::new([0.0, 0.0]),
+        badge_opacity: Live::new(0.6),
+        badge_offset: Live::new([0.0, 0.0]),
+        spinner_angle: Live::new(0.0),
+        swap_order: false,
+    };
+    let mut rt = Runtime::new(state, view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // With swap_order=false, below has paint_order 2 (top) and target has paint_order 1; flip so target is on top.
+    rt.update(|s, tx| {
+        s.swap_order = true;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    rt.pointer_move(25.0, 25.0);
+    rt.frame(0.0);
+
+    let snap0 = rt.core().hover_snapshot().expect("hovering badge inside target");
+    assert_eq!(snap0.key.as_deref(), Some("badge"));
+    let count0 = recomputes(&rt);
+    let build0 = rt.core().tree.build_gen;
+    let geom0 = rt.core().tree.hit_geom_gen;
+
+    // Pure non-geometry repaint: fill color, opacity staying > 0.001, and unkeyed non-hit rotation.
+    rt.state.fill.set(Color::BLACK);
+    rt.state.target_opacity.set(0.9);
+    rt.state.badge_opacity.set(0.85);
+    rt.state.spinner_angle.set(1.25);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().tree.build_gen > build0, "paint frame ran");
+    assert_eq!(rt.core().tree.hit_geom_gen, geom0, "non-geometry repaint kept hit_geom_gen");
+    let snap1 = rt.core().hover_snapshot().expect("cached hover snapshot");
+    assert_eq!(recomputes(&rt), count0, "hover_snapshot hit cache");
+    assert!(Rc::ptr_eq(&snap0, &snap1), "returned identical Rc snapshot");
+
+    // Keyed passive descendant fades below 0.001 threshold without a commit -> immediate invalidation.
+    rt.state.badge_opacity.set(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.core().tree.hit_geom_gen, geom0, "badge crossing 0.001 bumps hit_geom_gen");
+    let snap2 = rt.core().hover_snapshot().expect("falls back to target");
+    assert_eq!(snap2.key.as_deref(), Some("target"));
+    assert!(recomputes(&rt) > count0);
+
+    // Keyed passive descendant reappears and then moves off the pointer.
+    rt.state.badge_opacity.set(0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("badge"));
+    rt.state.badge_offset.set([60.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("target"));
+
+    // Hit target fades below 0.001 without a commit -> reveals underlying hit target immediately.
+    rt.state.target_opacity.set(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("below"));
+
+    // Hit target reappears above 0.001 -> takes hover back.
+    rt.state.target_opacity.set(0.75);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("target"));
+
+    // Hit target moves off pointer via live_offset without a commit -> reveals underlying hit target.
+    rt.state.target_offset.set([120.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("below"));
+
+    // Move back and reorder via paint_order commit -> underlying element becomes topmost.
+    rt.state.target_offset.set([0.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("target"));
+    rt.update(|s, tx| {
+        s.swap_order = false;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("below"));
+}
+
+#[test]
+fn hover_snapshot_invalidates_on_scroll_and_drag_hit_gen_ignores_below_titlebar_scroll() {
+    struct S {
+        spinner_opacity: Live<f32>,
+        bar_offset: Live<[f32; 2]>,
+        btn_offset: Live<[f32; 2]>,
+        overlay_offset: Live<[f32; 2]>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let bar = row()
+            .key("bar")
+            .size(300.0, 36.0)
+            .live_offset(&s.bar_offset)
+            .window_drag()
+            .child(
+                el().key("bar-btn")
+                    .size(40.0, 36.0)
+                    .live_offset(&s.btn_offset)
+                    .on_press(|_: &mut S| {}),
+            );
+        let spinner = el()
+            .key("spinner")
+            .size(16.0, 16.0)
+            .fill(Color::WHITE)
+            .live_opacity(&s.spinner_opacity);
+        let rows = (0..12).map(|k| {
+            el().key(format!("row-{k}"))
+                .size(300.0, 40.0)
+                .on_press(|_: &mut S| {})
+        });
+        let list = col()
+            .key("list")
+            .size(300.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children(rows);
+        let overlay = el()
+            .key("overlay")
+            .absolute(100.0, 50.0)
+            .size(40.0, 20.0)
+            .live_offset(&s.overlay_offset)
+            .on_press(|_: &mut S| {});
+        col().size(300.0, 240.0).child(bar).child(spinner).child(list).child(overlay)
+    }
+
+    let state = S {
+        spinner_opacity: Live::new(0.4),
+        bar_offset: Live::new([0.0, 0.0]),
+        btn_offset: Live::new([0.0, 0.0]),
+        overlay_offset: Live::new([0.0, 0.0]),
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Hover inside row-0 (list starts at y = 36 + 16 = 52; pick x = 20 to avoid overlay at x = 100..140).
+    rt.pointer_move(20.0, 70.0);
+    rt.frame(0.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("row-0"));
+
+    // Pure spinner opacity repaint with a warm hover_cache leaves both gens untouched.
+    let hit0 = rt.core().tree.hit_geom_gen;
+    let drag0 = rt.core().tree.drag_hit_gen;
+    rt.state.spinner_opacity.set(0.9);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().tree.hit_geom_gen, hit0);
+    assert_eq!(rt.core().tree.drag_hit_gen, drag0);
+
+    // Clearing hover_cache short-circuits hit_geom_gen (O(1) bump) while drag_hit_gen stays flat.
+    rt.core().pointer.clear_hover_cache();
+    rt.state.spinner_opacity.set(0.7);
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.core().tree.hit_geom_gen, hit0, "uncached hover short-circuits with O(1) hit_geom_gen bump");
+    let hit0 = rt.core().tree.hit_geom_gen;
+    assert_eq!(rt.core().tree.drag_hit_gen, drag0, "drag_hit_gen ignores uncached hover short-circuit");
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("row-0"));
+
+    // Scrolling the list below the titlebar invalidates hover_snapshot but keeps drag_hit_gen steady.
+    rt.wheel(20.0, 100.0, -160.0);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_ne!(rt.core().tree.hit_geom_gen, hit0, "scroll must bump hit_geom_gen");
+    assert_ne!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("row-0"), "scroll must update hovered row");
+    assert_eq!(rt.core().tree.drag_hit_gen, drag0, "scroll below titlebar must not bump drag_hit_gen");
+
+    // Moving the titlebar drag bar itself bumps drag_hit_gen immediately.
+    rt.state.bar_offset.set([24.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    let drag1 = rt.core().tree.drag_hit_gen;
+    assert_ne!(drag1, drag0, "titlebar drag motion bumps drag_hit_gen");
+
+    // Moving an interactive button overlapping the titlebar bumps drag_hit_gen immediately.
+    rt.state.btn_offset.set([16.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    let drag2 = rt.core().tree.drag_hit_gen;
+    assert_ne!(drag2, drag1, "overlapping button motion bumps drag_hit_gen");
+
+    // Sliding an overlay from below the titlebar up into the titlebar bumps drag_hit_gen immediately.
+    rt.state.overlay_offset.set([0.0, -30.0]);
+    rt.frame(1.0 / 60.0);
+    let drag3 = rt.core().tree.drag_hit_gen;
+    assert_ne!(drag3, drag2, "overlay entering titlebar bounds bumps drag_hit_gen");
+}
+
+#[test]
+fn collect_keyed_descendants_reuses_rank_scratch_and_picks_topmost_painted() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("host")
+            .size(120.0, 80.0)
+            .on_press(|_: &mut ()| {})
+            .child(el().key("front").absolute(0.0, 0.0).size(100.0, 60.0).paint_order(5))
+            .child(el().key("back").absolute(0.0, 0.0).size(100.0, 60.0).paint_order(1))
+    }
+
+    let mut rt = Runtime::new((), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().paint.layer_paint_order().is_empty(), "paint_order populates layer_paint_order");
+
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("front"));
+    let cap = rt.core().pointer.hover_cache.borrow().rank_scratch.capacity();
+    assert!(cap >= rt.core().tree.nodes.len(), "rank_scratch populated");
+
+    for x in [25.0, 30.0, 35.0, 40.0] {
+        rt.pointer_move(x, 20.0);
+        let snap = rt.core().hover_snapshot().expect("hover front");
+        assert_eq!(snap.key.as_deref(), Some("front"));
+        assert_eq!(rt.core().pointer.hover_cache.borrow().rank_scratch.capacity(), cap, "rank_scratch reused without realloc");
+    }
+}

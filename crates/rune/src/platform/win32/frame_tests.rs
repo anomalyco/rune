@@ -243,18 +243,77 @@ fn window_resize_strip_above_window_drag_stays_htclient_so_press_reaches_rune() 
 }
 
 #[test]
-fn drag_hit_sync_skips_idle_and_non_committing_frames() {
+fn drag_hit_sync_skips_idle_and_unrelated_motion_and_updates_on_drag_changes() {
     let mut sync = DragHitSync::default();
-    assert!(sync.needs_update(1, 1.0, false, false), "initial frame syncs");
-    assert!(!sync.needs_update(1, 1.0, false, false), "unchanged frame does zero work");
-    assert!(sync.needs_update(2, 1.0, false, false), "layout commit updates");
-    assert!(!sync.needs_update(2, 1.0, false, false));
-    assert!(sync.needs_update(2, 1.25, false, false), "zoom change updates");
-    assert!(sync.needs_update(2, 1.25, true, false), "fullscreen toggle updates");
-    assert!(!sync.needs_update(2, 1.25, true, false));
-    assert!(sync.needs_update(2, 1.25, false, true), "motion updates");
-    assert!(sync.needs_update(2, 1.25, false, false), "first settled frame after motion updates");
-    assert!(!sync.needs_update(2, 1.25, false, false), "settled idle frame does zero work");
+    let vp = (800.0, 600.0);
+    assert!(sync.needs_update(1, 1, 1.0, 1.0, vp, false), "initial frame syncs");
+    assert!(!sync.needs_update(1, 1, 1.0, 1.0, vp, false), "unchanged frame does zero work");
+    assert!(sync.needs_update(2, 1, 1.0, 1.0, vp, false), "layout commit updates");
+    assert!(!sync.needs_update(2, 1, 1.0, 1.0, vp, false));
+    assert!(sync.needs_update(2, 2, 1.0, 1.0, vp, false), "drag_hit_gen bump updates without commit");
+    assert!(!sync.needs_update(2, 2, 1.0, 1.0, vp, false), "steady drag_hit_gen skips even while animating");
+    assert!(sync.needs_update(2, 2, 1.25, 1.0, vp, false), "zoom change updates");
+    assert!(sync.needs_update(2, 2, 1.25, 1.5, vp, false), "DPI scale change updates");
+    assert!(sync.needs_update(2, 2, 1.25, 1.5, (1024.0, 600.0), false), "viewport resize updates");
+    assert!(sync.needs_update(2, 2, 1.25, 1.5, (1024.0, 600.0), true), "fullscreen/modal suppression updates");
+    assert!(!sync.needs_update(2, 2, 1.25, 1.5, (1024.0, 600.0), true));
+    assert!(sync.needs_update(2, 2, 1.25, 1.5, (1024.0, 600.0), false), "leaving fullscreen/modal updates");
+    assert!(!sync.needs_update(2, 2, 1.25, 1.5, (1024.0, 600.0), false));
+}
+
+#[test]
+fn runtime_drag_hit_sync_skips_non_titlebar_animation_and_tracks_titlebar_resize() {
+    use crate::{Color, Cx, El, Env, Live, Runtime, col, el, row};
+
+    struct S {
+        spinner_opacity: Live<f32>,
+        spinner_fill: Live<Color>,
+        bar_offset: Live<[f32; 2]>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let bar = row()
+            .key("bar")
+            .size(600.0, 36.0)
+            .live_offset(&s.bar_offset)
+            .window_drag()
+            .child(el().key("btn").size(60.0, 36.0).on_press(|_: &mut S| {}));
+        let spinner = el()
+            .key("spinner")
+            .size(20.0, 20.0)
+            .live_opacity(&s.spinner_opacity)
+            .live_fill(&s.spinner_fill);
+        col().size(800.0, 400.0).child(bar).child(spinner)
+    }
+
+    let state = S {
+        spinner_opacity: Live::new(0.4),
+        spinner_fill: Live::new(Color::WHITE),
+        bar_offset: Live::new([0.0, 0.0]),
+    };
+    let mut rt = Runtime::new(state, view, (800.0, 400.0), Env::default());
+    let mut sync = DragHitSync::default();
+    let check = |sync: &mut DragHitSync, rt: &Runtime<S>| {
+        let c = rt.core();
+        sync.needs_update(c.commit_generation(), c.tree.drag_hit_gen, c.zoom(), c.env.scale, c.viewport, c.has_window_modal())
+    };
+
+    rt.frame(0.0);
+    assert!(check(&mut sync, &rt), "first frame syncs drag hits");
+
+    // Non-titlebar opacity (> 0.001) and color animation repaints without bumping drag_hit_gen.
+    rt.state.spinner_opacity.set(0.85);
+    rt.state.spinner_fill.set(Color::BLACK);
+    rt.frame(1.0 / 60.0);
+    assert!(!check(&mut sync, &rt), "spinner repaint must skip DragHitSync update");
+
+    // Moving the titlebar drag region via live offset updates drag hits immediately.
+    rt.state.bar_offset.set([120.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert!(check(&mut sync, &rt), "titlebar motion must trigger DragHitSync update immediately");
+    let hits = rt.core().window_drag_hits();
+    assert_eq!(drag_hit_code(96, POINT { x: 40, y: 18 }, &hits), HTCLIENT, "shifted bar vacated x=40");
+    assert_eq!(drag_hit_code(96, POINT { x: 250, y: 18 }, &hits), HTCAPTION, "shifted bar drags at x=250");
 }
 
 #[test]

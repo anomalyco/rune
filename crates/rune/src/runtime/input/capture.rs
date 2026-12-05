@@ -306,7 +306,8 @@ impl GestureOwners {
 pub(in crate::runtime) struct HoverBasis {
     pub(in crate::runtime) commits: u64,
     pub(in crate::runtime) commit_gen: u64,
-    pub(in crate::runtime) build_gen: u64,
+    pub(in crate::runtime) nodes_gen: u64,
+    pub(in crate::runtime) hit_geom_gen: u64,
     pub(in crate::runtime) built: bool,
     pub(in crate::runtime) pos: Option<(u32, u32)>,
     pub(in crate::runtime) pressing: bool,
@@ -319,12 +320,16 @@ pub(in crate::runtime) struct HoverBasis {
 
 pub(in crate::runtime) type LastBuiltHover = (Option<(u32, u32)>, std::rc::Rc<crate::el::HoverSnapshot>);
 
-/// Cached [`crate::el::HoverSnapshot`] plus the last snapshot computed on built frame geometry.
+/// Cached [`crate::el::HoverSnapshot`] plus the last snapshot computed on built frame geometry and
+/// reusable paint-rank scratch for `collect_keyed_descendants`.
 #[derive(Default)]
 pub(in crate::runtime) struct HoverCache {
     pub(in crate::runtime) basis: Option<HoverBasis>,
     pub(in crate::runtime) snapshot: Option<std::rc::Rc<crate::el::HoverSnapshot>>,
     pub(in crate::runtime) last_built: Option<LastBuiltHover>,
+    pub(in crate::runtime) rank_scratch: Vec<u32>,
+    #[cfg(test)]
+    pub(in crate::runtime) recomputes: usize,
 }
 
 /// Snapshot of inputs read by `RuntimeCore::update_interaction`, used to skip redundant pre-build
@@ -479,7 +484,14 @@ impl PointerState {
     /// Drops any cached hover snapshot (called when the pointer leaves or a modal cancels hover).
     #[inline]
     pub(in crate::runtime) fn clear_hover_cache(&self) {
-        *self.hover_cache.borrow_mut() = HoverCache::default();
+        let mut cache = self.hover_cache.borrow_mut();
+        cache.basis = None;
+        cache.snapshot = None;
+        cache.last_built = None;
+        cache.rank_scratch.clear();
+        if cache.rank_scratch.capacity() > 4096 {
+            cache.rank_scratch.shrink_to(256);
+        }
     }
 
     #[inline]
