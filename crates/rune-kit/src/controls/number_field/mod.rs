@@ -9,8 +9,8 @@
 use std::ops::RangeInclusive;
 
 use rune::{
-    BoolHandler, Color, El, Icon, KeyEvent, KeyHandler, SelectionStyle, TextStyle, Tx, el, icon,
-    row, text, text_input,
+    BoolHandler, CaretStyle, Color, El, Icon, KeyEvent, KeyHandler, SelectionStyle, TextStyle, Tx,
+    el, icon, row, text, text_input,
 };
 
 use crate::controls::text_input::{field_shell, kit_rich_style, name_field};
@@ -78,6 +78,7 @@ pub struct NumberField {
     autofocus: bool,
     caret_color: Option<Color>,
     caret_blink: Option<bool>,
+    caret_style: Option<CaretStyle>,
     selection_color: Option<Color>,
     selection_style: Option<SelectionStyle>,
     visual_state: State,
@@ -121,6 +122,7 @@ impl NumberField {
             autofocus: false,
             caret_color: None,
             caret_blink: None,
+            caret_style: None,
             selection_color: None,
             selection_style: None,
             visual_state: State::Rest,
@@ -260,6 +262,13 @@ impl NumberField {
     /// On by default; pass `false` for a steady caret.
     pub fn caret_blink(mut self, on: bool) -> Self {
         self.caret_blink = Some(on);
+        self
+    }
+
+    /// Configures the insertion caret's geometry and optional smooth pulse animation
+    /// ([`El::caret_style`](rune::El::caret_style)).
+    pub fn caret_style(mut self, style: CaretStyle) -> Self {
+        self.caret_style = Some(style);
         self
     }
 
@@ -436,6 +445,9 @@ impl NumberField {
         }
         if let Some(blink) = self.caret_blink {
             field = field.caret_blink(blink);
+        }
+        if let Some(style) = self.caret_style {
+            field = field.caret_style(style);
         }
         if let Some(color) = self.selection_color {
             field = field.selection_color(color);

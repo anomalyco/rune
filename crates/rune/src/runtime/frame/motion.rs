@@ -16,6 +16,7 @@ impl RuntimeCore {
     pub(crate) fn loops_shown(&self) -> bool {
         (!self.reduced_motion && self.paint.animated_icons_shown())
             || self.paint.shader_clocks_active()
+            || self.edit.caret_blink.is_pulsing()
             || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id)))
     }
 
@@ -182,6 +183,7 @@ impl RuntimeCore {
         animating |= source(self.paint.videos_active(), AnimSource::VIDEO);
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
         animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
+        animating |= source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
         let flights_active = self.paint.draw_text_flights(
             self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,

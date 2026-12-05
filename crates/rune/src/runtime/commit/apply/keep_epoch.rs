@@ -99,7 +99,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         #[cfg(debug_assertions)]
         live_source: _,
         positioned, links, helps, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
-        caret, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
+        caret, caret_style, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
         text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied,
         span_styles, font_features, mono_tab_columns, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
@@ -124,6 +124,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.on_link_hover.is_some() == on_link_hover.is_some()
         && a.link_cursor == *link_cursor
         && a.caret == *caret
+        && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
         && a.selection == *selection
         && a.selection_style == *selection_style
         && a.uncopied == *uncopied

@@ -170,6 +170,9 @@ impl CodeEditor {
         if let Some(blink) = self.caret_blink {
             field = field.caret_blink(blink);
         }
+        if let Some(style) = self.caret_style {
+            field = field.caret_style(style);
+        }
         if let Some(color) = self.selection_color {
             field = field.selection_color(color);
         }

@@ -154,6 +154,7 @@ pub(crate) struct TextCold {
     pub(crate) advance_in: Option<(crate::text::Run, usize)>,
     /// See [`El::caret`](crate::El::caret): caret colour for [`El::caret_browsing`](crate::El::caret_browsing) selectable text.
     pub(crate) caret: Option<Color>,
+    pub(crate) caret_style: Option<crate::CaretStyle>,
     /// See [`El::selection_color`](crate::El::selection_color).
     pub(crate) selection: Color,
     /// See [`El::selection_style`](crate::El::selection_style): it takes over `selection`.
@@ -262,6 +263,7 @@ impl Empty for TextCold {
         link_cursor: None,
         advance_in: None,
         caret: None,
+        caret_style: None,
         selection: crate::el::DEFAULT_SELECTION,
         selection_style: None,
         uncopied: Vec::new(),
