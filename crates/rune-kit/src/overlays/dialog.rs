@@ -10,10 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{Anim, Color, Cursor, Direction, Drag, El, Icon, Phase, TextStyle, Tx, col, el, icon, row, text};
-use super::overlay::scrim_key;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
-type ClosePolicy = Box<dyn FnOnce(El, bool, bool) -> El>;
+type CloseAttach = Box<dyn FnOnce(crate::headless::Dialog) -> crate::headless::Dialog>;
 type MoveFn = Rc<dyn Fn(&mut dyn Any, [f32; 2])>;
 type MoveAttach = Box<dyn FnOnce(El, u64, String) -> El>;
 type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>) -> El>;
@@ -100,7 +99,7 @@ pub struct Dialog {
     header: bool,
     close_label: Option<String>,
     close_disabled: bool,
-    close: Option<ClosePolicy>,
+    close: Option<CloseAttach>,
     button: Option<Box<dyn FnOnce(El) -> El>>,
     close_button: bool,
     close_variant: IconButtonVariant,
@@ -452,13 +451,7 @@ impl Dialog {
         let button = f.clone();
         self.button = Some(Box::new(move |e| e.on_press(button)));
         // The modal vs non-modal policy is applied at build time, regardless of builder call order.
-        self.close = Some(Box::new(move |e, modal, outside| {
-            if modal {
-                e.modal(outside, f)
-            } else {
-                e.on_escape(move |s: &mut S, _: &mut Tx| f(s))
-            }
-        }));
+        self.close = Some(Box::new(move |d| d.on_close(f)));
         self
     }
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
@@ -486,19 +479,8 @@ impl Dialog {
             DialogHeight::Fixed(h) => (col().h(h), body.grow(1.0)),
         };
         if self.preserve_focus_on_body_press {
-            // Full-panel sibling shield below header/body/footer: catches clicks and taps on empty
-            // space or static text without wrapping descendants in `preserve_focus_on_press`, so
-            // interactive descendants (`web_focus` buttons, `on_key` containers like Table/Tree,
-            // focusable scroll views, and selectable text) keep normal press focus and selection.
-            panel = panel.child(
-                el().key("surface-shield")
-                    .role("none")
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .a11y_hidden()
-                    .focusable(false)
-                    .preserve_focus_on_press(true)
-                    .on_press_tx_any(|tx| tx.live_only()),
-            );
+            // Full-panel sibling shield below header/body/footer (shared headless primitive from #3857).
+            panel = panel.child(crate::headless::Dialog::focus_shield());
         }
         let movable_state = self.movable.as_ref().map(|m| (m.offset, Rc::clone(&m.on_move)));
         let offset = movable_state.as_ref().map(|(o, _)| *o);
@@ -581,27 +563,28 @@ impl Dialog {
             }
             panel = panel.child((resizable.attach)(handle, start_size, movable_state));
         }
-        panel = panel.description(self.description.unwrap_or_default());
-        let mut panel = k.elevate(panel.key(format!("{}-dialog", self.key)).role("dialog").label(self.title)
-            .w_full().max_w(width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
-            .token_motion(k.motion.overlay), &k.elevation.overlay);
+        let mut panel = k.elevate(
+            panel.w_full().max_w(width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
+                .token_motion(k.motion.overlay),
+            &k.elevation.overlay,
+        );
         if let Some([ox, oy]) = offset {
             panel = panel.offset(ox, oy).offset_motion(Anim::INSTANT);
         }
-        if self.modal {
-            panel = match (self.close, self.close_disabled) {
-                (Some(close), false) => close(panel, true, self.outside),
-                _ => panel.modal_trap(),
-            };
-            layer.push(el().key(scrim_key(&self.key)).absolute(0.0, 0.0).w_full().h_full()
-                .fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
-        } else {
-            panel = panel.hit();
-            if let (Some(close), false) = (self.close, self.close_disabled) {
-                panel = close(panel, false, false);
-            }
+        let mut dialog = crate::headless::Dialog::new(self.key)
+            .open(true)
+            .modal(self.modal)
+            .click_outside(self.outside)
+            .close_disabled(self.close_disabled)
+            .label(self.title)
+            .description(self.description.unwrap_or_default())
+            .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
+            .layer_box(col().padding(16.0).center())
+            .content(panel);
+        if let Some(close) = self.close {
+            dialog = close(dialog);
         }
-        layer.push(col().key(format!("{}-layer", self.key)).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
+        dialog.build(layer);
     }
 }
 
