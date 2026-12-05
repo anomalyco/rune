@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use rune::{Cx, Env, Key, KeyEvent, Mods, PointerButton, Runtime};
+use rune::{Cx, Env, Key, KeyEvent, Mods, PointerButton, PointerEvent, Runtime};
 
 use super::*;
 use crate::root;
@@ -616,4 +616,327 @@ fn non_blocking_dismiss_closes_on_outside_press_and_passes_clicks_through() {
     settle(&mut rt);
     assert!(rt.state.open);
     assert_eq!(rt.state.toolbar_clicks, 2);
+}
+#[test]
+fn non_blocking_dismiss_preserves_caller_on_any_press_on_returned_surface() {
+    struct S {
+        open: bool,
+        closes: usize,
+        chosen: Vec<String>,
+        surface_presses: Vec<(PointerButton, PointerEvent, bool)>,
+        events: Vec<&'static str>,
+        swallow_canvas: bool,
+        canvas_clicks: usize,
+    }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let canvas = el()
+            .key("canvas")
+            .absolute(0.0, 0.0)
+            .size(480.0, 320.0)
+            .on_press(|s: &mut S| {
+                if std::mem::take(&mut s.swallow_canvas) {
+                    s.events.push("canvas:swallowed");
+                } else {
+                    s.canvas_clicks += 1;
+                    s.events.push("canvas:click");
+                }
+            });
+        let anchor = el().key("anchor").absolute(200.0, 16.0).size(140.0, 28.0);
+        PopupList::<S>::new("pick", "anchor")
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(180.0)
+            .padding(8.0)
+            .open(s.open)
+            .items([PopupItem::new("one", "One")])
+            .non_blocking_dismiss(true)
+            .on_choose(|s: &mut S, id, _| s.chosen.push(id.to_owned()))
+            .on_close(|s: &mut S| {
+                s.open = false;
+                s.closes += 1;
+                s.events.push("close");
+            })
+            .build(&k, &mut layer);
+        if s.open {
+            assert_eq!(layer.len(), 1, "non-blocking PopupList pushes only its surface");
+            let surface = layer.pop().expect("surface").on_any_press(|s: &mut S, btn, p, _| {
+                let outside = p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h;
+                s.surface_presses.push((btn, p, outside));
+                if outside {
+                    s.swallow_canvas = true;
+                    s.events.push("surface:outside");
+                } else {
+                    s.events.push("surface:inside");
+                }
+            });
+            layer.push(surface);
+        } else {
+            assert!(layer.is_empty());
+        }
+        root(el().size(480.0, 320.0).child(canvas).child(anchor), layer)
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            open: true,
+            closes: 0,
+            chosen: Vec::new(),
+            surface_presses: Vec::new(),
+            events: Vec::new(),
+            swallow_canvas: false,
+            canvas_clicks: 0,
+        },
+        v,
+        (480.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Hidden observer matches the full surface layout box (including padding and visual border).
+    let content = live_el(&rt, "pick-content").expect("content").rect;
+    let observer = live_el(&rt, "dismiss-observer").expect("observer").rect;
+    for i in 0..4 {
+        assert!((observer[i] - content[i]).abs() < 0.01, "observer {observer:?} vs content {content:?}");
+    }
+
+    // Pressing inside a row chooses it and notifies caller `on_any_press` without dismissing.
+    let (rx, ry) = rt.find("pick-option-one").expect("row one");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.closes, 0);
+    assert_eq!(rt.state.chosen, vec!["one"]);
+    assert_eq!(rt.state.events, vec!["surface:inside"]);
+    assert_eq!(rt.state.surface_presses.last().map(|&(b, _, o)| (b, o)), Some((PointerButton::Primary, false)));
+
+    // Pressing on the 1pt painted border inside the surface box does not dismiss.
+    rt.state.events.clear();
+    rt.pointer_down(content[0] + 0.5, content[1] + 0.5);
+    rt.pointer_up(content[0] + 0.5, content[1] + 0.5);
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.closes, 0);
+    assert_eq!(rt.state.events, vec!["surface:inside"]);
+
+    // Primary press just outside runs both internal dismiss and caller's surface `on_any_press`
+    // before the underlying canvas handler.
+    rt.state.events.clear();
+    let (ox, oy) = (content[0] - 1.0, content[1] + 10.0);
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(rt.state.canvas_clicks, 0);
+    assert_eq!(rt.state.events, vec!["close", "surface:outside", "canvas:swallowed"]);
+    let (btn, p, outside) = *rt.state.surface_presses.last().expect("outside press");
+    assert_eq!((btn, outside), (PointerButton::Primary, true));
+    assert!((p.x - (-1.0)).abs() < 0.01 && (p.y - 10.0).abs() < 0.01);
+    assert!((p.window_x - ox).abs() < 0.01 && (p.window_y - oy).abs() < 0.01);
+
+    // Secondary and middle outside presses also preserve both handlers.
+    for (i, expected) in [(2, PointerButton::Secondary), (3, PointerButton::Middle)] {
+        rt.update(|s, _| s.open = true);
+        settle(&mut rt);
+        rt.button_down(40.0, 200.0, expected);
+        rt.button_up(40.0, 200.0, expected);
+        settle(&mut rt);
+        assert!(!rt.state.open);
+        assert_eq!(rt.state.closes, i);
+        assert_eq!(rt.state.surface_presses.last().map(|&(b, _, o)| (b, o)), Some((expected, true)));
+        rt.state.swallow_canvas = false;
+    }
+
+    // Once closed, no observer remains mounted and normal canvas clicks land.
+    assert!(live_el(&rt, "dismiss-observer").is_none());
+    rt.pointer_down(40.0, 200.0);
+    rt.pointer_up(40.0, 200.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.canvas_clicks, 1);
+}
+
+#[test]
+fn on_outside_press_runs_before_on_close_and_supports_conditional_dismiss() {
+    struct S {
+        open: bool,
+        non_blocking: bool,
+        with_close: bool,
+        with_surface_observer: bool,
+        swallow_canvas: bool,
+        events: Vec<String>,
+        seen: Vec<(PointerButton, PointerButton, PointerEvent, bool)>,
+    }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let toolbar = el()
+            .key("toolbar")
+            .absolute(16.0, 16.0)
+            .size(100.0, 32.0)
+            .on_press(|s: &mut S| s.events.push("toolbar".into()));
+        let canvas = el()
+            .key("canvas")
+            .absolute(0.0, 60.0)
+            .size(480.0, 260.0)
+            .on_press(|s: &mut S| {
+                if std::mem::take(&mut s.swallow_canvas) {
+                    s.events.push("canvas:swallowed".into());
+                } else {
+                    s.events.push("canvas".into());
+                }
+            });
+        let anchor = el().key("anchor").absolute(200.0, 16.0).size(140.0, 28.0);
+        let with_close = s.with_close;
+        // Register `on_outside_press` before `non_blocking_dismiss` and `on_close` for order independence.
+        let mut popup = PopupList::<S>::new("pick", "anchor")
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(180.0)
+            .padding(8.0)
+            .open(s.open)
+            .items([
+                PopupItem::new("one", "One"),
+                PopupItem::new("two", "Two").disabled(true),
+            ])
+            .on_outside_press(move |s: &mut S, btn, p, tx| {
+                let open_before = s.open;
+                s.seen.push((btn, tx.button(), p, open_before));
+                s.events.push(format!("outside:{btn:?}"));
+                if btn == PointerButton::Primary && p.window_y >= 60.0 {
+                    s.swallow_canvas = true;
+                }
+                if !with_close && btn == PointerButton::Primary {
+                    s.open = false;
+                }
+            })
+            .non_blocking_dismiss(s.non_blocking);
+        if s.with_close {
+            popup = popup.on_close(|s: &mut S| {
+                s.open = false;
+                s.events.push("close".into());
+            });
+        }
+        popup.build(&k, &mut layer);
+        if s.open && s.with_surface_observer {
+            let surface = layer.pop().expect("surface").on_any_press(|s: &mut S, btn, _, _| {
+                s.events.push(format!("surface:{btn:?}"));
+            });
+            layer.push(surface);
+        }
+        root(el().size(480.0, 320.0).child(canvas).child(toolbar).child(anchor), layer)
+    }
+
+    // Blocking mode: scrim intercepts outside click; `on_outside_press` is not invoked.
+    let mut rt = Runtime::new(
+        S {
+            open: true,
+            non_blocking: false,
+            with_close: true,
+            with_surface_observer: false,
+            swallow_canvas: false,
+            events: Vec::new(),
+            seen: Vec::new(),
+        },
+        v,
+        (480.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert!(live_el(&rt, "dismiss-observer").is_none());
+    rt.pointer_down(40.0, 180.0);
+    rt.pointer_up(40.0, 180.0);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.events, vec!["close"]);
+    assert!(rt.state.seen.is_empty());
+    assert!(!rt.state.swallow_canvas);
+
+    // Non-blocking mode: inside clicks do not fire `on_outside_press` or `on_close`.
+    rt.update(|s, _| {
+        s.open = true;
+        s.non_blocking = true;
+        s.events.clear();
+    });
+    settle(&mut rt);
+    let content = live_el(&rt, "pick-content").expect("content").rect;
+    for (x, y) in [
+        rt.find("pick-option-one").expect("row one"),
+        rt.find("pick-option-two").expect("row two"),
+        (content[0] + 2.0, content[1] + 2.0),
+    ] {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+    }
+    assert!(rt.state.open);
+    assert!(rt.state.events.is_empty());
+    assert!(rt.state.seen.is_empty());
+
+    // Outside click on canvas: `on_outside_press` runs while `s.open` is still true, before
+    // `on_close` and before canvas `on_press`, with surface-relative and window coordinates.
+    rt.pointer_down(40.0, 180.0);
+    rt.pointer_up(40.0, 180.0);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.events, vec!["outside:Primary", "close", "canvas:swallowed"]);
+    let (btn, tx_btn, p, open_before) = rt.state.seen.pop().expect("recorded");
+    assert_eq!((btn, tx_btn, open_before, p.pressing), (PointerButton::Primary, PointerButton::Primary, true, true));
+    assert!((p.window_x - 40.0).abs() < 0.01 && (p.window_y - 180.0).abs() < 0.01);
+    assert!((p.x - (40.0 - content[0])).abs() < 0.01 && (p.y - (180.0 - content[1])).abs() < 0.01);
+    assert!((p.w - content[2]).abs() < 0.01 && (p.h - content[3]).abs() < 0.01);
+
+    // Composes with both `on_close` and a caller `on_any_press` on the returned surface;
+    // toolbar click above the canvas passes through unswallowed.
+    rt.update(|s, _| {
+        s.open = true;
+        s.with_surface_observer = true;
+        s.events.clear();
+    });
+    settle(&mut rt);
+    let (tx, ty) = rt.find("toolbar").expect("toolbar");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.events, vec!["outside:Primary", "close", "surface:Primary", "toolbar"]);
+
+    // Secondary and middle outside presses report their exact button and `tx.button()`.
+    rt.update(|s, _| s.with_surface_observer = false);
+    for expected in [PointerButton::Secondary, PointerButton::Middle] {
+        rt.update(|s, _| {
+            s.open = true;
+            s.events.clear();
+            s.seen.clear();
+        });
+        settle(&mut rt);
+        rt.button_down(40.0, 200.0, expected);
+        rt.button_up(40.0, 200.0, expected);
+        settle(&mut rt);
+        assert!(!rt.state.open);
+        assert_eq!(rt.state.seen.last().map(|&(b, tb, _, o)| (b, tb, o)), Some((expected, expected, true)));
+    }
+
+    // Without `on_close`, `on_outside_press` still fires for conditional dismissal.
+    rt.update(|s, _| {
+        s.open = true;
+        s.with_close = false;
+        s.events.clear();
+        s.seen.clear();
+    });
+    settle(&mut rt);
+    rt.button_down(40.0, 200.0, PointerButton::Middle);
+    rt.button_up(40.0, 200.0, PointerButton::Middle);
+    settle(&mut rt);
+    assert!(rt.state.open, "middle click kept popup open via conditional handler");
+    assert_eq!(rt.state.events, vec!["outside:Middle"]);
+
+    rt.state.events.clear();
+    rt.pointer_down(40.0, 200.0);
+    rt.pointer_up(40.0, 200.0);
+    settle(&mut rt);
+    assert!(!rt.state.open, "primary click dismissed popup inside `on_outside_press`");
+    assert_eq!(rt.state.events, vec!["outside:Primary", "canvas:swallowed"]);
 }
