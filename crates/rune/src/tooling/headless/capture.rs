@@ -2,7 +2,7 @@
 //! non-`--desktop` headless runs.
 
 use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
-use crate::tooling::{Args, Ev, Trace, die};
+use crate::tooling::{Args, Ev, Trace};
 
 use super::frame::{FrameShot, HeadlessLoop};
 use super::windows::{HostedWindow, WindowPool};
@@ -25,7 +25,7 @@ pub(super) struct OutputSink<'a> {
 }
 
 impl OutputSink<'_> {
-    pub(super) fn deliver(&mut self, shot: FrameShot, mut px: Vec<u8>) {
+    pub(super) fn deliver(&mut self, shot: FrameShot, mut px: Vec<u8>) -> Result<(), String> {
         let FrameShot { shot, chrome, size, wp, hp } = shot;
         if shot.snap && let Some(tool) = self.cpu_boot.borrow_mut().as_mut() { tool.gpu(&px, (wp, hp)); }
         if let Some(chrome) = chrome
@@ -35,43 +35,40 @@ impl OutputSink<'_> {
         }
         if shot.snap && let (Some(path), Some(r)) = (&self.args.snap, self.snap_crop.get()) {
             crate::render::write_png(path, r[2], r[3], &crate::tooling::crop::crop(&px, wp, r))
-                .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+                .map_err(|e| format!("{}: {e}", path.display()))?;
         } else if shot.snap {
             self.writer.set_size((wp, hp));
-            self.writer.png(self.args.snap.clone().unwrap(), px.clone()).unwrap_or_else(|e| die(&e));
+            self.writer.png(self.args.snap.clone().unwrap(), px.clone())?;
         }
         let (wp, hp) = if let Some(r) = self.clip_crop.get() {
             px = crate::tooling::crop::padded(&px, (wp, hp), r);
             (r[2], r[3])
         } else { (wp, hp) };
         self.writer.set_size((wp, hp));
-        self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, (wp, hp)).unwrap_or_else(|e| die(&e));
+        self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, (wp, hp))?;
         if shot.dump {
             if self.args.strip.is_some() {
                 self.strip.push(crate::tooling::tile(&px, wp, hp, &self.crops_px, self.gap));
             }
             if let Some(dir) = &self.args.out {
                 self.writer.set_size((wp, hp));
-                self.writer
-                    .png(dir.join(format!("frame_{:04}.png", shot.k - self.start_frame)), px.clone())
-                    .unwrap_or_else(|e| die(&e));
+                self.writer.png(dir.join(format!("frame_{:04}.png", shot.k - self.start_frame)), px.clone())?;
             }
         }
         if shot.dump || shot.video { self.frames_written += 1; }
         if shot.video {
             if !self.writer.has_video() && let Some(path) = &self.args.video {
-                self.writer.video(path, self.args.video_rate(), self.args.seekable)
-                    .unwrap_or_else(|e| die(&e));
+                self.writer.video(path, self.args.video_rate(), self.args.seekable)?;
             }
-            self.writer.frame(px).unwrap_or_else(|e| die(&e));
+            self.writer.frame(px)?;
         }
+        Ok(())
     }
 
-    pub(super) fn rebind(&mut self, px: (u32, u32)) -> bool {
-        self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, px)
-            .unwrap_or_else(|e| die(&e));
+    pub(super) fn rebind(&mut self, px: (u32, u32)) -> Result<bool, String> {
+        self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, px)?;
         self.writer.set_size(px);
-        self.args.video.is_some()
+        Ok(self.args.video.is_some())
     }
 }
 
@@ -88,8 +85,8 @@ pub(super) fn rebind_capture_target(
     scale: f32,
     fps: f64,
     gate_out: Option<&std::path::PathBuf>,
-) {
-    for (shot, px) in state.readback.finish(&state.gpu.device) { sink.deliver(shot, px); }
+) -> Result<(), String> {
+    for (shot, px) in state.readback.try_finish(&state.gpu.device)? { sink.deliver(shot, px)?; }
     let (new_wp, new_hp) = dims_px(win.size, scale);
     let new_srgb = win.app.rt().srgb_blend();
     let new_format = if new_srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
@@ -119,13 +116,13 @@ pub(super) fn rebind_capture_target(
     state.readback = crate::tooling::record::Readback::new(&state.gpu.device, &state.target, crate::tooling::record::DEPTH);
     state.alpha = win.transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&state.gpu.device, new_format, (new_wp, new_hp)));
     if let Some((ov, ui)) = state.overlay.as_mut() {
-        *ov = crate::input::keycaps::Overlay::new(win.size, scale, args.keys, args.keys_theme, args.pointer);
+        *ov = crate::input::keycaps::Overlay::try_new(win.size, scale, args.keys, args.keys_theme, args.pointer)?;
         ov.set_srgb_blend(new_srgb);
         ui.set_format(&state.gpu.device, new_format);
     }
-    state.has_video = sink.rebind((new_wp, new_hp));
+    state.has_video = sink.rebind((new_wp, new_hp))?;
     if state.trace.is_none() && let Some(p) = &args.trace {
-        let mut tr = Trace::open(p, win.size, fps, scale);
+        let mut tr = Trace::try_open(p, win.size, fps, scale)?;
         tr.all = args.trace_all;
         win.app.rt_mut().frame.enable_trace_channels(true);
         win.app.rt_mut().scene.store_mut().audit_retargets(true);
@@ -135,6 +132,7 @@ pub(super) fn rebind_capture_target(
         state.gate = Some(win.app.new_gate(fps));
     }
     publish_run(args, script, timeline, scale, win.size);
+    Ok(())
 }
 
 /// Prints the end-of-run frame timing summary, compositor summary, and unexecuted open_url /
@@ -146,7 +144,7 @@ pub(super) fn report_run_summary(
     frames: usize,
     last_frame: usize,
     wall: crate::time::Instant,
-) -> bool {
+) -> Result<(), String> {
     if frames > 0 {
         let wall = wall.elapsed().as_secs_f64();
         eprintln!("rune: {} frames in {wall:.2} s wall ({:.1} frames/s)", last_frame + 1, (last_frame + 1) as f64 / wall);

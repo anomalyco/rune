@@ -60,11 +60,12 @@ impl LiveCore {
     }
 
     /// Validates `--playground`/`--variant` at launch and queues the initial open request.
-    pub(super) fn queue_launch(&mut self, open: Option<Option<String>>, variant: Option<String>) {
+    pub(super) fn queue_launch(&mut self, open: Option<Option<String>>, variant: Option<String>) -> Result<(), String> {
         if let Some(name) = open {
-            self.open_at(name.as_deref(), variant.as_deref()).unwrap_or_else(|e| crate::tooling::die(&e));
+            self.open_at(name.as_deref(), variant.as_deref())?;
             self.pending.push(Request::Open(name));
         }
+        Ok(())
     }
 
     /// [`Tx::open_playground_at`]'s story, once checked. An app can't stop over a bad link, so

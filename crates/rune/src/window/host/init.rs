@@ -253,7 +253,10 @@ impl Host {
         rt.core_mut().set_window_key(Some(&key));
         rt.core_mut().set_resize_edges_config(resize_edges, options.borderless);
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
-        if let Some(attach) = attach_playground { attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true); }
+        if let Some(attach) = attach_playground {
+            attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true)
+                .unwrap_or_else(|e| crate::tooling::die(&e));
+        }
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);

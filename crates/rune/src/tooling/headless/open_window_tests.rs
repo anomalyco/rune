@@ -479,7 +479,7 @@ fn desktop_hosts_open_window_composites_selects_and_closes_it() {
         .unwrap();
         let img = ::image::open(&snap_path).unwrap().into_rgba8();
         let tree_val: Value = serde_json::from_str(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
-        (img, tree_val, headless_run().unwrap())
+        (img, tree_val, crate::tooling::headless_run::last_scoped().unwrap())
     };
 
     let (open_img, open_tree, open_run) = run_case("0.2", snap.file_name().unwrap().to_str().unwrap(), tree.file_name().unwrap().to_str().unwrap());

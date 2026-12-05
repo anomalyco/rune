@@ -1,5 +1,4 @@
 //! Script inputs a hand eases over a duration, one step a frame.
-use super::args::die;
 use super::{Ev, Kind, Pos};
 use crate::runtime::RuntimeCore;
 use serde_json::Value;
@@ -22,8 +21,8 @@ pub(super) fn gesture_steps(dur: f64, gesture: &str) -> Result<(f64, usize), Str
 
 /// `{"type": "scroll"}`: a trackpad swipe, deltas eased over `dur`, then (with "fling") the
 /// release velocity.
-pub(super) fn swipe(out: &mut Vec<Ev>, e: &Value, t: f64, pos: Pos) {
-    let (dur, steps) = gesture_steps(e["dur"].as_f64().unwrap_or(0.2), "scroll").unwrap_or_else(|why| die(&why));
+pub(super) fn swipe(out: &mut Vec<Ev>, e: &Value, t: f64, pos: Pos) -> Result<(), String> {
+    let (dur, steps) = gesture_steps(e["dur"].as_f64().unwrap_or(0.2), "scroll")?;
     let dx = e["dx"].as_f64().unwrap_or(0.0) as f32;
     let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
     out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
@@ -38,18 +37,20 @@ pub(super) fn swipe(out: &mut Vec<Ev>, e: &Value, t: f64, pos: Pos) {
         let v = |d: f32| 2.0 * d / dur as f32 * 0.25;
         out.push(Ev { t: t + dur + 1e-4, kind: Kind::Fling(v(dx), v(dy)), pos });
     }
+    Ok(())
 }
 
 /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person dragging the window's corner, one
 /// viewport step a frame on a smoothstep hand, as a live resize delivers it.
-pub(super) fn resize(out: &mut Vec<Ev>, e: &Value, t: f64) {
-    let (dur, steps) = gesture_steps(e["dur"].as_f64().unwrap_or(0.3), "resize").unwrap_or_else(|why| die(&why));
+pub(super) fn resize(out: &mut Vec<Ev>, e: &Value, t: f64) -> Result<(), String> {
+    let (dur, steps) = gesture_steps(e["dur"].as_f64().unwrap_or(0.3), "resize")?;
     let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
     for s in 0..=steps {
         let f = s as f32 / steps as f32;
         let f = f * f * (3.0 - 2.0 * f);
         out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Resize(d("dw") * f, d("dh") * f), pos: Pos::Rel(0.0, 0.0) });
     }
+    Ok(())
 }
 
 /// One step of a scripted resize: (0, 0) marks where it starts, and content follows at once.
@@ -112,9 +113,9 @@ mod tests {
         let e = json!({ "dur": dur, "dx": 40.0, "dy": 120.0, "dw": 40.0, "dh": 120.0 });
         let mut out = Vec::new();
         if gesture == "scroll" {
-            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0));
+            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0)).unwrap_or_else(|why| super::super::args::die(&why));
         } else if gesture == "resize" {
-            resize(&mut out, &e, 0.0);
+            resize(&mut out, &e, 0.0).unwrap_or_else(|why| super::super::args::die(&why));
         } else {
             out = super::super::script::parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]));
         }

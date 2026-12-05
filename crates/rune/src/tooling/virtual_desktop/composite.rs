@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
-use crate::tooling::die;
 
 /// Shadows of the key window and of the others: blur sigma, downward offset (points), opacity.
 pub(super) const KEY_SHADOW: (f32, f32, f32) = (14.0, 14.0, 0.5);
@@ -160,7 +159,7 @@ pub(super) struct Composite {
 }
 
 impl Composite {
-    pub(super) fn new(gpu: &Gpu, backdrop: &Path, size: (u32, u32)) -> Composite {
+    pub(super) fn try_new(gpu: &Gpu, backdrop: &Path, size: (u32, u32)) -> Result<Composite, String> {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("desktop"), source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -198,7 +197,7 @@ impl Composite {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("desktop shadow"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
         });
-        let pixels = fit_backdrop(backdrop, size).unwrap_or_else(|e| die(&e));
+        let pixels = fit_backdrop(backdrop, size)?;
         let (texture, view) = new_texture(device, "desktop backdrop", size, OFFSCREEN_FORMAT_LINEAR, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -208,14 +207,14 @@ impl Composite {
         );
         let uniform = uniform_buffer(device);
         let backdrop = bind(device, &layout, &uniform, &view, &sampler);
-        Composite {
+        Ok(Composite {
             full: pipeline("vs_full", "fs_backdrop", OFFSCREEN_FORMAT_LINEAR, None),
             window: pipeline("vs_window", "fs_window", OFFSCREEN_FORMAT_LINEAR, over),
             shadow: pipeline("vs_shadow", "fs_shadow", OFFSCREEN_FORMAT_LINEAR, over),
             mask: pipeline("vs_full", "fs_mask", MASK_FORMAT, None),
             blur: [pipeline("vs_full", "fs_blur_x", MASK_FORMAT, None), pipeline("vs_full", "fs_blur_y", MASK_FORMAT, None)],
             layout, sampler, backdrop,
-        }
+        })
     }
 
     /// The backdrop, then each window's shadow and pixels, bottom first.

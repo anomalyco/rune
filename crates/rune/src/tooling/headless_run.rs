@@ -279,22 +279,79 @@ pub enum ScriptPoint {
 
 static RUN: RwLock<Option<&'static HeadlessRun>> = RwLock::new(None);
 
+thread_local! {
+    // Active thread-local `headless_run` slot for fallible `try_run*` calls so consecutive and
+    // parallel tests never latch or overwrite the process-wide `RUN`.
+    static SCOPED_RUN: std::cell::Cell<Option<Option<&'static HeadlessRun>>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static LAST_SCOPED_RUN: std::cell::Cell<Option<&'static HeadlessRun>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scopes [`headless_run`] updates to the current thread and restores the previous slot on drop
+/// (including during unwind).
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[must_use = "hold the guard for the duration of the scoped headless run"]
+pub(crate) struct ScopedRunGuard {
+    prev: Option<Option<&'static HeadlessRun>>,
+}
+
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+impl ScopedRunGuard {
+    pub(crate) fn enter() -> Self {
+        #[cfg(test)]
+        LAST_SCOPED_RUN.with(|last| last.set(None));
+        let prev = SCOPED_RUN.with(|slot| slot.replace(Some(None)));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRunGuard {
+    fn drop(&mut self) {
+        SCOPED_RUN.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// The last [`HeadlessRun`] published inside a scoped `try_run*` call on this thread, for unit
+/// tests that inspect recorded desktop frames after `try_run_windows_with_args` returns.
+#[cfg(test)]
+pub(crate) fn last_scoped() -> Option<&'static HeadlessRun> {
+    LAST_SCOPED_RUN.with(std::cell::Cell::get)
+}
+
 /// The headless run this process is rendering, or None in a window. Set before the app's
 /// state is created, so `init`, `setup`, views and handlers can read it; a `run_windows`
 /// factory runs too early to see it.
 pub fn headless_run() -> Option<&'static HeadlessRun> {
+    if let Some(scoped) = SCOPED_RUN.with(std::cell::Cell::get) {
+        return scoped;
+    }
     *RUN.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Makes `run` the process's headless run. Each run leaks its small description so earlier
-/// references stay valid; a process renders one run, or a few in tests.
+/// Makes `run` the current headless run (thread-local inside a scoped `try_run*`, process-wide
+/// otherwise). Each run leaks its small description so earlier references stay valid; a process
+/// renders one run, or a few in tests.
 pub(crate) fn publish(run: HeadlessRun) {
+    let leaked: &'static HeadlessRun = Box::leak(Box::new(run));
+    let scoped = SCOPED_RUN.with(|slot| {
+        if slot.get().is_some() {
+            slot.set(Some(Some(leaked)));
+            true
+        } else {
+            false
+        }
+    });
+    if scoped {
+        #[cfg(test)]
+        LAST_SCOPED_RUN.with(|last| last.set(Some(leaked)));
+        return;
+    }
     #[cfg(test)]
     assert!(
         TEST_TURN_HELD.with(std::cell::Cell::get),
         "headless runs share the process-wide tooling::headless_run(); take tooling::headless_run::test_turn() before starting one in a test",
     );
-    *RUN.write().unwrap_or_else(|e| e.into_inner()) = Some(Box::leak(Box::new(run)));
+    *RUN.write().unwrap_or_else(|e| e.into_inner()) = Some(leaked);
 }
 
 #[cfg(test)]
@@ -317,6 +374,7 @@ pub(crate) struct TestTurn {
 impl Drop for TestTurn {
     fn drop(&mut self) {
         *RUN.write().unwrap_or_else(|e| e.into_inner()) = self.prev;
+        LAST_SCOPED_RUN.with(|last| last.set(None));
         TEST_TURN_HELD.with(|held| held.set(false));
     }
 }

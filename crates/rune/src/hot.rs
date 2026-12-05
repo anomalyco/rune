@@ -128,10 +128,11 @@ pub(crate) use patched_or_original;
 /// `--snap-on-patch` for a window from `rune::run`, `App::run`, `run_windows*`,
 /// `WindowSpec::from_app` or `App::window`: the same typed `Runtime<S>` a native window
 /// builds, so its view and callbacks patch the way they do on screen.
-pub(crate) fn snap_window<S: 'static>(app: crate::App<S>, args: Args) {
+pub(crate) fn snap_window<S: 'static>(app: crate::App<S>, args: Args) -> Result<(), String> {
     crate::credentials::note_headless_runtime();
-    let (spec, state, _, runtime) = app.into_parts(args.scene.as_deref());
+    let (spec, state, _, runtime) = app.try_into_parts(args.scene.as_deref())?;
     headless(&spec, state, args, runtime);
+    Ok(())
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);

@@ -74,7 +74,12 @@ enum TraceMsg {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TraceOut {
-    pub(super) fn new(mut sink: impl Write + Send + 'static) -> TraceOut {
+    #[cfg(test)]
+    pub(super) fn new(sink: impl Write + Send + 'static) -> TraceOut {
+        Self::try_new(sink).unwrap_or_else(|e| die(&e))
+    }
+
+    pub(super) fn try_new(mut sink: impl Write + Send + 'static) -> Result<TraceOut, String> {
         let (lines, rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("rune-trace".into())
@@ -92,8 +97,8 @@ impl TraceOut {
                 }
                 sink.flush().ok();
             })
-            .unwrap_or_else(|e| die(&format!("trace writer thread: {e}")));
-        TraceOut { line: Vec::new(), lines: Some(lines), thread: Some(thread) }
+            .map_err(|e| format!("trace writer thread: {e}"))?;
+        Ok(TraceOut { line: Vec::new(), lines: Some(lines), thread: Some(thread) })
     }
 
     fn send_line(&mut self) {
@@ -141,23 +146,36 @@ fn r2_f64(v: f64) -> f64 {
 }
 
 impl Trace {
+    #[cfg(test)]
     pub(crate) fn open(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32) -> Trace {
         Self::open_clock(path, size, fps, scale, "virtual")
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn try_open(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32) -> Result<Trace, String> {
+        Self::try_open_clock(path, size, fps, scale, "virtual")
+    }
+
     pub(crate) fn open_clock(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32, clock: &str) -> Trace {
+        Self::try_open_clock(path, size, fps, scale, clock).unwrap_or_else(|e| die(&e))
+    }
+
+    pub(crate) fn try_open_clock(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32, clock: &str) -> Result<Trace, String> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).ok();
         }
-        let file = std::fs::File::create(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        let out = Out::new(file);
+        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = TraceOut::try_new(file)?;
+        #[cfg(target_arch = "wasm32")]
+        let out = std::io::BufWriter::new(file);
         let mut header = json!({
             "type": "header", "launch": "rune", "width": size.0, "height": size.1,
             "hz": fps, "scale": scale, "platform": "rune", "units": "pt", "clock": clock,
         });
         if clock == "wall" { header["timestamp"] = "cpu-submit".into(); }
-        Trace { out, header: Some(header), next_id: 1, ids: HashMap::new(), described: HashMap::new(), states: HashMap::new(), scrolled: HashMap::new(), effects: HashMap::new(),
-            goals: HashMap::new(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) }
+        Ok(Trace { out, header: Some(header), next_id: 1, ids: HashMap::new(), described: HashMap::new(), states: HashMap::new(), scrolled: HashMap::new(), effects: HashMap::new(),
+            goals: HashMap::new(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) })
     }
 
     pub(crate) fn crop(&mut self, rect: Option<[u32; 4]>, scale: f32) {

@@ -174,11 +174,16 @@ pub(crate) fn script_point(
 /// The `--window-script` file's events, parsed as `--script` parses its own. An unreadable or
 /// unparsable file ends the process before any window opens.
 pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
+    try_read_window_script(args).unwrap_or_else(|e| die(&e))
+}
+
+/// Fallible counterpart of [`read_window_script`].
+pub(crate) fn try_read_window_script(args: &Args) -> Result<Option<Vec<Ev>>, String> {
     args.window_script.as_ref().map(|path| {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        let value: Value = serde_json::from_str(&text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        load_script(&value)
-    })
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let value: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        try_load_script(&value)
+    }).transpose()
 }
 
 /// The canvas input of a script (`canvas_input.rs`) at window point (x, y); false for any
@@ -212,12 +217,12 @@ pub(crate) fn wheel(rt: &mut RuntimeCore, (x, y): (f32, f32), dx: f32, dy: f32) 
     if dx == 0.0 && !rt.hears_wheel() { rt.wheel(x, y, dy) } else { rt.wheel_xy(x, y, dx, dy) }
 }
 
-pub(super) fn script_phase(e: &Value) -> crate::GesturePhase {
+pub(super) fn script_phase(e: &Value) -> Result<crate::GesturePhase, String> {
     match e["phase"].as_str().unwrap_or("moved") {
-        "began" => crate::GesturePhase::Began,
-        "moved" => crate::GesturePhase::Moved,
-        "ended" => crate::GesturePhase::Ended,
-        other => die(&format!("unknown gesture phase {other}; use began, moved or ended")),
+        "began" => Ok(crate::GesturePhase::Began),
+        "moved" => Ok(crate::GesturePhase::Moved),
+        "ended" => Ok(crate::GesturePhase::Ended),
+        other => Err(format!("unknown gesture phase {other}; use began, moved or ended")),
     }
 }
 
@@ -295,16 +300,22 @@ impl Ev {
     }
 }
 
-pub(crate) fn read_script(args: &Args) -> Option<Value> {
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+pub(crate) fn try_read_script(args: &Args) -> Result<Option<Value>, String> {
     args.script.as_ref().map(|path| {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        serde_json::from_str(&text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())))
-    })
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }).transpose()
 }
 
+#[cfg(test)]
 pub(crate) fn load_script(script: &Value) -> Vec<Ev> {
+    try_load_script(script).unwrap_or_else(|e| die(&e))
+}
+
+pub(crate) fn try_load_script(script: &Value) -> Result<Vec<Ev>, String> {
     let list = match script { Value::Object(o) => o.get("events").cloned().unwrap_or_else(|| json!([])), v => v.clone() };
-    parse_script(list)
+    try_parse_script(list)
 }
 
 /// Feeds a script's file drag step to `rt`, at `at` in window points.

@@ -423,3 +423,5 @@ impl<S: 'static> App<S> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
+mod try_run_tests;

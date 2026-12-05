@@ -58,11 +58,14 @@ impl<S: 'static> App<S> {
             eprintln!("rune: iOS host failed to start: {err}");
         }
         #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
-        crate::tooling::finish_start(self.try_run_start());
+        crate::tooling::finish_start(self.run_start(crate::tooling::RunScope::Process));
     }
 
-    /// `run`, returning an error instead of exiting when the event loop can't start or fails, or
-    /// the first window can't be created (unless `keep_running` or `windowless` is set).
+    /// `run`, returning an error instead of exiting when CLI argument, scene, or headless tooling
+    /// checks fail, the event loop can't start or fails, or the first window can't be created
+    /// (unless `keep_running` or `windowless` is set). `--help` prints help to stderr and returns
+    /// `Ok(())`. Extra CLI arguments and headless run state stay scoped to this thread/call so
+    /// consecutive and parallel tests remain isolated.
     #[cfg(target_arch = "wasm32")]
     pub fn try_run(mut self) -> Result<(), String> {
         if let Some(argv) = self.argv.take() {
@@ -83,39 +86,63 @@ impl<S: 'static> App<S> {
 
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
     pub fn try_run(self) -> Result<(), String> {
-        self.try_run_start().map_err(crate::tooling::StartError::message)
+        crate::tooling::finish_try_start(self.run_start(crate::tooling::RunScope::Scoped))
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
-    fn try_run_start(mut self) -> Result<(), crate::tooling::StartError> {
+    fn run_start(mut self, scope: crate::tooling::RunScope) -> Result<(), crate::tooling::StartError> {
+        let (args, extra) = match self.argv.take() {
+            Some(argv) => Args::try_parse_from(argv)?,
+            None => Args::try_parse_process_split()?,
+        };
+        let _extra = match scope {
+            crate::tooling::RunScope::Scoped => Some(crate::tooling::ExtraArgsGuard::push(extra)),
+            crate::tooling::RunScope::Process => {
+                crate::tooling::set_process_extra_args(extra);
+                None
+            }
+        };
         // Windows' word dictionaries start loading now, on their own thread (`rune_text::segmenter`).
         #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         rune_text::segmenter::install();
-        let args = match self.argv.take() {
-            Some(argv) => Args::parse_from(argv),
-            None => Args::parse(),
-        };
         if args.headless() {
-            #[cfg(not(test))]
-            crate::audio::set_headless_audio(true);
-            #[cfg(test)]
-            crate::audio::set_headless_audio_for_thread(Some(true));
             #[cfg(any(feature = "tooling", debug_assertions))]
             {
+                let _headless = match scope {
+                    crate::tooling::RunScope::Scoped => Some(crate::tooling::HeadlessScopeGuard::enter()),
+                    crate::tooling::RunScope::Process => {
+                        #[cfg(not(test))]
+                        crate::audio::set_headless_audio(true);
+                        #[cfg(test)]
+                        crate::audio::set_headless_audio_for_thread(Some(true));
+                        None
+                    }
+                };
                 crate::render::discard_prewarm();
                 crate::tooling::try_headless(self, args)
             }
             #[cfg(not(any(feature = "tooling", debug_assertions)))]
             Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
         } else {
+            if self.open && let Some(name) = args.scene.as_deref() {
+                crate::tooling::resolve_scene(&self.spec, name).map_err(crate::tooling::StartError::Headless)?;
+            }
             crate::window::run(self, args).map_err(crate::tooling::StartError::Window)
         }
     }
 }
 
 impl<S: 'static> App<S> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn resolve_args(&mut self, inherited: Args) -> Args {
         self.argv.take().map_or(inherited, Args::parse_from)
+    }
+
+    pub(crate) fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, crate::tooling::StartError> {
+        match self.argv.take() {
+            Some(argv) => Args::try_parse_from(argv).map(|(args, _)| args),
+            None => Ok(inherited),
+        }
     }
 
     /// On web: the canvas sits inline in the page (`canvas_id` without `full_viewport`, or with
@@ -128,14 +155,23 @@ impl<S: 'static> App<S> {
     /// The state is boxed as soon as `init` returns it, and passed on as a pointer
     /// (`tooling::runtime_for_configured`): an unoptimised build gives each by-value move its own
     /// stack slot, so a large state's launch frames otherwise grew with its size.
-    pub(crate) fn into_parts(mut self, scene: Option<&str>) -> (AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>) {
+    pub(crate) fn into_parts(self, scene: Option<&str>) -> (AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>) {
+        self.try_into_parts(scene).unwrap_or_else(|e| crate::tooling::die(&e))
+    }
+
+    /// Fallible counterpart of [`Self::into_parts`]; validates `scene` before running `init`.
+    pub(crate) fn try_into_parts(
+        mut self,
+        scene: Option<&str>,
+    ) -> Result<(AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>), String> {
+        let scene_fn = scene.map(|name| crate::tooling::resolve_scene(&self.spec, name)).transpose()?;
         let (state, scene_setup, scene_windows) = crate::with_scene_setup_windows(|| {
             crate::tooling::perf_warn::launch::init(|| {
                 let mut state = Box::new(match self.init {
                     Some(init) => init(),
                     None => (self.spec.init)(),
                 });
-                crate::tooling::apply_scene(&self.spec, &mut state, scene);
+                if let Some(f) = scene_fn { f(&mut state); }
                 state
             })
         });
@@ -149,6 +185,6 @@ impl<S: 'static> App<S> {
         if !scene_setup.is_empty() {
             self.runtime.scene_setup = Some(scene_setup);
         }
-        (self.spec, state, self.shared, self.runtime)
+        Ok((self.spec, state, self.shared, self.runtime))
     }
 }

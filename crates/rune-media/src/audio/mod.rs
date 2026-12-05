@@ -108,6 +108,13 @@ pub fn set_headless_audio_for_thread(headless: Option<bool>) {
     HEADLESS_AUDIO_LOCAL.with(|cell| cell.set(headless));
 }
 
+/// Replaces the thread-local headless override and returns its previous value so scoped runs can
+/// restore it on drop (including during unwind).
+#[doc(hidden)]
+pub fn swap_headless_audio_for_thread(headless: Option<bool>) -> Option<bool> {
+    HEADLESS_AUDIO_LOCAL.with(|cell| cell.replace(headless))
+}
+
 /// Sample encoding for interleaved PCM frames in an [`AudioOutput`].
 ///
 /// ```

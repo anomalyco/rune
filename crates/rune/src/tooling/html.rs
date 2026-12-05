@@ -32,16 +32,16 @@ fn prepare_export(spec_size: (f32, f32), args: &Args) -> Result<ExportPlan, Stri
 }
 
 #[inline]
-pub(crate) fn export<S: 'static>(app: crate::app::App<S>, window_key: &str, args: &Args) -> Result<(), String> {
-    let plan = prepare_export(app.spec.size, args)?;
+pub(crate) fn export<S: 'static>(app: crate::app::App<S>, window_key: &str, args: &Args) -> Result<(), StartError> {
+    let plan = prepare_export(app.spec.size, args).map_err(StartError::Window)?;
     let (fit_height, document) = (app.fit_content_height, app.web_document);
     crate::credentials::note_headless_runtime();
-    let (spec, state, _shared, mut runtime) = app.into_parts(args.scene.as_deref());
+    let (spec, state, _shared, mut runtime) = app.try_into_parts(args.scene.as_deref()).map_err(StartError::Headless)?;
     runtime.respect_user_font_smoothing = false;
     let mut rt = runtime_for_configured(&spec, state, (plan.widths[0], plan.height), Env::new(plan.dark, plan.scale), std::sync::Arc::new(|| {}), Some(runtime));
     rt.core_mut().set_window_key(Some(window_key));
     let (core, mut driver) = rt.split_mut();
-    export_core(core, &mut driver, fit_height, document, plan)
+    export_core(core, &mut driver, fit_height, document, plan).map_err(StartError::Window)
 }
 
 fn export_core(

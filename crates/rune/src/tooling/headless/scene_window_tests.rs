@@ -309,7 +309,7 @@ fn scene_window_pool_hosts_before_first_frame_selects_window_and_dedups() {
             .map(String::from)
             .into(),
     );
-    let desk = super::desktop(&args, None);
+    let desk = super::try_desktop(&args, None).unwrap();
     let wake = super::HeadlessWake::default();
     let main_win = super::HostedWindow::from_app(
         "main".into(),
@@ -323,8 +323,8 @@ fn scene_window_pool_hosts_before_first_frame_selects_window_and_dedups() {
         1.0,
         true,
         wake.clone(),
-    );
-    let mut pool = super::WindowPool::new(vec![main_win], &args, &desk, 1.0, true, wake);
+    ).unwrap();
+    let mut pool = super::WindowPool::new(vec![main_win], &args, &desk, 1.0, true, wake).unwrap();
     let keys: Vec<&str> = pool.windows.iter().map(|w| w.key.as_str()).collect();
     assert_eq!(keys, ["main", "popout-0", "popout-1"]);
     assert_eq!(pool.capture, Some(1), "--window popout-0 bound before first frame");
@@ -345,7 +345,7 @@ fn scene_window_pool_hosts_before_first_frame_selects_window_and_dedups() {
             .map(String::from)
             .into(),
     );
-    let sized_desk = super::desktop(&sized_args, None);
+    let sized_desk = super::try_desktop(&sized_args, None).unwrap();
     let sized_wake = super::HeadlessWake::default();
     let sized_main = super::HostedWindow::from_app(
         "main".into(),
@@ -359,8 +359,8 @@ fn scene_window_pool_hosts_before_first_frame_selects_window_and_dedups() {
         1.0,
         true,
         sized_wake.clone(),
-    );
-    let sized_pool = super::WindowPool::new(vec![sized_main], &sized_args, &sized_desk, 1.0, true, sized_wake);
+    ).unwrap();
+    let sized_pool = super::WindowPool::new(vec![sized_main], &sized_args, &sized_desk, 1.0, true, sized_wake).unwrap();
     assert_eq!(sized_pool.capture, Some(1));
     assert_eq!(sized_pool.windows[1].size, (130.0, 75.0));
 
@@ -370,7 +370,7 @@ fn scene_window_pool_hosts_before_first_frame_selects_window_and_dedups() {
             .map(String::from)
             .into(),
     );
-    let plain_desk = super::desktop(&plain_args, None);
+    let plain_desk = super::try_desktop(&plain_args, None).unwrap();
     let plain_wake = super::HeadlessWake::default();
     let plain_main = super::HostedWindow::from_app(
         "main".into(),
@@ -384,8 +384,8 @@ fn scene_window_pool_hosts_before_first_frame_selects_window_and_dedups() {
         1.0,
         true,
         plain_wake.clone(),
-    );
-    let plain_pool = super::WindowPool::new(vec![plain_main], &plain_args, &plain_desk, 1.0, true, plain_wake);
+    ).unwrap();
+    let plain_pool = super::WindowPool::new(vec![plain_main], &plain_args, &plain_desk, 1.0, true, plain_wake).unwrap();
     let plain_keys: Vec<&str> = plain_pool.windows.iter().map(|w| w.key.as_str()).collect();
     assert_eq!(plain_keys, ["main"], "prior scene_window must not leak into subsequent scene");
     assert_eq!(plain_pool.capture, None);

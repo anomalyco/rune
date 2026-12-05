@@ -136,6 +136,81 @@ static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static APP_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
 
+thread_local! {
+    // Active thread-local `extra_args` slice for fallible `try_run*` calls so consecutive and
+    // parallel tests stay isolated without latching the process-wide `EXTRA` `OnceLock`.
+    static SCOPED_EXTRA: std::cell::Cell<Option<&'static [String]>> = const { std::cell::Cell::new(None) };
+}
+
+fn intern_extra_args(extra: Vec<String>) -> &'static [String] {
+    if extra.is_empty() { return &[]; }
+    static POOL: std::sync::Mutex<Vec<&'static [String]>> = std::sync::Mutex::new(Vec::new());
+    let mut pool = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&existing) = pool.iter().find(|s| **s == extra.as_slice()) {
+        return existing;
+    }
+    let leaked: &'static [String] = Box::leak(extra.into_boxed_slice());
+    pool.push(leaked);
+    leaked
+}
+
+/// Scopes [`extra_args`] to the current thread and restores the previous value on drop
+/// (including during unwind).
+#[must_use = "hold the guard for the duration of the scoped run"]
+pub(crate) struct ExtraArgsGuard {
+    prev: Option<&'static [String]>,
+}
+
+impl ExtraArgsGuard {
+    pub(crate) fn push(extra: Vec<String>) -> Self {
+        let slice = intern_extra_args(extra);
+        let prev = SCOPED_EXTRA.with(|slot| slot.replace(Some(slice)));
+        Self { prev }
+    }
+}
+
+impl Drop for ExtraArgsGuard {
+    fn drop(&mut self) {
+        SCOPED_EXTRA.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Latches `extra` into the process-wide `EXTRA` slot (for CLI `run*` entry points).
+pub(crate) fn set_process_extra_args(extra: Vec<String>) {
+    EXTRA.set(extra).ok();
+}
+
+/// Whether a run latches process-wide CLI/headless state (`App::run`, `run_windows*`) or scopes
+/// it to the calling thread via RAII guards (`App::try_run`, `try_run_windows*`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunScope {
+    Process,
+    Scoped,
+}
+
+/// Scopes headless runtime, audio, `headless_run()`, timing gate, and virtual display state to
+/// the current thread, restoring every slot on drop (including during unwind).
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[must_use = "hold the guard for the duration of the scoped headless run"]
+pub(crate) struct HeadlessScopeGuard {
+    _runtime: crate::credentials::HeadlessRuntimeGuard,
+    _run: headless_run::ScopedRunGuard,
+    _gate: interaction::gate::HeadlessGateGuard,
+    _displays: crate::window::displays::DisplaysGuard,
+}
+
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+impl HeadlessScopeGuard {
+    pub(crate) fn enter() -> Self {
+        Self {
+            _runtime: crate::credentials::HeadlessRuntimeGuard::enter(),
+            _run: headless_run::ScopedRunGuard::enter(),
+            _gate: interaction::gate::HeadlessGateGuard::enter(),
+            _displays: crate::window::displays::DisplaysGuard::enter(),
+        }
+    }
+}
+
 /// Registers a hook that runs on each element tree JSON (`--tree`, `--tree-at`, `--desktop --tree`)
 /// right before it is written, so a host can attach its own state (such as app-managed focus) to
 /// the dump. Calling this again replaces the previous hook.
@@ -165,11 +240,12 @@ pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
     }
 }
 
-pub(crate) fn write_tree_file(path: &std::path::Path, text: &str) {
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+pub(crate) fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(path, text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The default application id windows report to the desktop (Wayland `app_id`, X11 `WM_CLASS`),
@@ -210,6 +286,9 @@ fn app_id_in(slot: &std::sync::OnceLock<String>) -> Option<&str> {
 /// and returns every argument untouched. The first read wins, so an app that passes `App::args`
 /// reads this after `run` starts.
 pub fn extra_args() -> &'static [String] {
+    if let Some(scoped) = SCOPED_EXTRA.with(std::cell::Cell::get) {
+        return scoped;
+    }
     if EXTRA.get().is_none() { Args::parse(); }
     EXTRA.get().map_or(&[], |v| v.as_slice())
 }
@@ -328,7 +407,9 @@ pub use headless::headless;
 pub use perf_warn::launch::process_age;
 pub(crate) use headless::*;
 pub(crate) use key_names::{key_named, script_key_base, script_mods};
+#[cfg(test)]
 use script::parse_script;
+use script::try_parse_script;
 pub(crate) use strip::*;
 #[cfg(test)]
 pub(crate) use trace::tree_json;
@@ -350,26 +431,27 @@ pub fn run_windows<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(factory: i
 
 /// Run a window factory with process-level options, such as macOS accessory activation.
 pub fn run_windows_with<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
-    finish_start(run_window_factory(options, window_args(None, Args::parse), erase(factory)));
+    finish_start(run_window_factory_args(options, None, RunScope::Process, erase(factory)));
 }
 
-/// `run_windows_with`, returning an error instead of exiting when the event loop can't start
-/// (no display over ssh or in CI, no Wayland or X11 server), fails, or no initial window can
-/// be created.
+/// `run_windows_with`, returning an error instead of exiting when CLI/tooling parsing fails, the
+/// event loop can't start (no display over ssh or in CI, no Wayland or X11 server), fails, or no
+/// initial window can be created. `--help` prints help and returns `Ok(())`.
 pub fn try_run_windows_with<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<(), String> {
-    run_window_factory(options, window_args(None, Args::parse), erase(factory)).map_err(StartError::message)
+    finish_try_start(run_window_factory_args(options, None, RunScope::Scoped, erase(factory)))
 }
 
 /// Run a window factory with explicit Rune arguments, without reading the host CLI.
 /// Pass `[]` to isolate an embedding application's flags before display discovery.
 pub fn run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
-    finish_start(run_window_factory(options, window_args(Some(args.into_iter().collect()), Args::parse), erase(factory)));
+    finish_start(run_window_factory_args(options, Some(args.into_iter().collect()), RunScope::Process, erase(factory)));
 }
 
-/// `run_windows_with_args`, returning an error instead of exiting when the event loop can't
-/// start, fails, or no initial window can be created.
+/// `run_windows_with_args`, returning an error instead of exiting when CLI/tooling parsing fails,
+/// the event loop can't start, fails, or no initial window can be created. `--help` prints help
+/// and returns `Ok(())`.
 pub fn try_run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<(), String> {
-    run_window_factory(options, window_args(Some(args.into_iter().collect()), Args::parse), erase(factory)).map_err(StartError::message)
+    finish_try_start(run_window_factory_args(options, Some(args.into_iter().collect()), RunScope::Scoped, erase(factory)))
 }
 
 /// What `run` says to a release build without the `tooling` feature asked for a headless run.
@@ -377,19 +459,24 @@ pub fn try_run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec
 pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--snap, --tree, --script, --trace, --strip, --video, ...): \
     a release build has it with Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds always do";
 
-/// Distinguishes window startup errors (CLI exit 1) from headless tooling errors (CLI exit 2)
-/// so fallible `try_run*` paths return `Err(String)` without terminating a test process while
-/// CLI `run*` entry points keep their exit codes.
+/// Distinguishes window startup errors (CLI exit 1), CLI/scene/headless tooling errors (CLI exit
+/// 2), failed post-run checks (CLI exit 3), and `--help` (CLI exit 0) so fallible `try_run*` paths
+/// return `Result<(), String>` without terminating a test process while CLI `run*` entry points
+/// keep their exact exit codes and output.
+#[derive(Debug)]
 pub(crate) enum StartError {
     Window(String),
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Headless(String),
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    CheckFailed(String),
+    Help,
 }
 
 impl StartError {
     pub(crate) fn message(self) -> String {
         match self {
-            Self::Window(error) | Self::Headless(error) => error,
+            Self::Window(error) | Self::Headless(error) | Self::CheckFailed(error) => error,
+            Self::Help => String::new(),
         }
     }
 }
@@ -409,19 +496,40 @@ pub(crate) fn started(result: Result<(), String>) {
     if let Err(error) = result { panic!("{error}"); }
 }
 
-/// Like `started`, preserving exit code 2 for headless tooling failures.
+/// Like `started`, preserving exit codes 0 (`--help`), 2 (CLI/tooling), and 3 (check summary).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_start(result: Result<(), StartError>) {
     match result {
         Ok(()) => {}
+        Err(StartError::Help) => {
+            eprintln!("{}", *args::HELP);
+            std::process::exit(0);
+        }
         Err(StartError::Window(error)) => started(Err(error)),
         Err(StartError::Headless(error)) => die(&error),
+        Err(StartError::CheckFailed(_)) => std::process::exit(3),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn finish_start(result: Result<(), StartError>) {
-    started(result.map_err(StartError::message));
+    match result {
+        Ok(()) => {}
+        Err(StartError::Help) => eprintln!("{}", *args::HELP),
+        Err(error) => started(Err(error.message())),
+    }
+}
+
+/// Resolves a fallible `try_run*` outcome without exiting the process.
+pub(crate) fn finish_try_start(result: Result<(), StartError>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(StartError::Help) => {
+            eprintln!("{}", *args::HELP);
+            Ok(())
+        }
+        Err(error) => Err(error.message()),
+    }
 }
 
 type Factory = Box<dyn FnOnce(&[crate::Display]) -> Vec<crate::AnyWindowSpec>>;
@@ -430,23 +538,53 @@ fn erase<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(factory: impl FnOnce
     Box::new(move |displays| factory(displays).into_iter().map(Into::into).collect())
 }
 
+#[cfg(test)]
 pub(crate) fn window_args(args: Option<Vec<String>>, process: impl FnOnce() -> Args) -> Args {
     args.map_or_else(process, Args::parse_from)
 }
 
-fn run_window_factory(options: crate::RunOptions, args: Args, factory: Factory) -> Result<(), StartError> {
+fn run_window_factory_args(options: crate::RunOptions, argv: Option<Vec<String>>, scope: RunScope, factory: Factory) -> Result<(), StartError> {
+    let (args, extra) = match argv {
+        Some(argv) => Args::try_parse_from(argv)?,
+        None => Args::try_parse_process_split()?,
+    };
+    let _extra = match scope {
+        RunScope::Scoped => Some(ExtraArgsGuard::push(extra)),
+        RunScope::Process => {
+            set_process_extra_args(extra);
+            None
+        }
+    };
+    run_window_factory(options, args, scope, factory)
+}
+
+fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, factory: Factory) -> Result<(), StartError> {
     if args.headless() {
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
+            let _headless = match scope {
+                RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
+                RunScope::Process => {
+                    #[cfg(not(test))]
+                    crate::audio::set_headless_audio(true);
+                    #[cfg(test)]
+                    crate::audio::set_headless_audio_for_thread(Some(true));
+                    None
+                }
+            };
             crate::render::discard_prewarm();
             let _opened = OpenedGuard::new();
-            let displays = desktop(&args, read_script(&args).as_ref()).displays();
+            let script = try_read_script(&args).map_err(StartError::Headless)?;
+            let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
             crate::window::displays::reset();
             crate::window::displays::remember(&displays);
             headless_window(factory(&displays), &displays, args, options)
         }
         #[cfg(not(any(feature = "tooling", debug_assertions)))]
-        Err(StartError::Window(WITHOUT_TOOLING.into()))
+        {
+            let _ = scope;
+            Err(StartError::Window(WITHOUT_TOOLING.into()))
+        }
     } else {
         crate::window::run_windows(factory, args, options).map_err(StartError::Window)
     }
@@ -476,7 +614,7 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
     };
     if args.desktop.is_some() {
         crate::tooling::interaction::gate::headless();
-        return crate::desktop::run(windows, static_index, args, options.accessory).map_err(StartError::Headless);
+        return crate::desktop::run(windows, static_index, args, options.accessory);
     }
     let Some(index) = static_index else {
         return run_headless_windows(windows, args, scale);
@@ -490,7 +628,7 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
         return run_headless_windows_selected(windows, index, args, scale);
     }
     let mut window = windows.remove(index);
-    let args = window.resolve_args(args);
+    let args = window.try_resolve_args(args)?;
     if !args.headless() {
         return crate::window::run_windows(Box::new(move |_| vec![window]), args, options).map_err(StartError::Window);
     }
@@ -512,38 +650,54 @@ pub(crate) fn with_scene<S: 'static>(spec: &AppSpec<S>, mut s: S, scene: Option<
     s
 }
 
-/// Applies the named scene to `s`.
-pub(crate) fn apply_scene<S: 'static>(spec: &AppSpec<S>, s: &mut S, scene: Option<&str>) {
-    if let Some(name) = scene {
-        let Some((_, f)) = spec.scenes.iter().find(|(n, _)| *n == name) else {
+/// Resolves `name` in `spec.scenes`, returning the scene callback or the CLI error message.
+pub(crate) fn resolve_scene<S: 'static>(spec: &AppSpec<S>, name: &str) -> Result<fn(&mut S), String> {
+    spec.scenes
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, f)| *f)
+        .ok_or_else(|| {
             let names: Vec<_> = spec.scenes.iter().map(|(n, _)| *n).collect();
-            die(&format!("no scene {name:?}; scenes: {}", names.join(", ")));
-        };
+            format!("no scene {name:?}; scenes: {}", names.join(", "))
+        })
+}
+
+/// Applies the named scene to `s`, returning an error when `scene` is not in `spec.scenes`.
+pub(crate) fn try_apply_scene<S: 'static>(spec: &AppSpec<S>, s: &mut S, scene: Option<&str>) -> Result<(), String> {
+    if let Some(name) = scene {
+        let f = resolve_scene(spec, name)?;
         f(s);
     }
+    Ok(())
+}
+
+/// Applies the named scene to `s`.
+pub(crate) fn apply_scene<S: 'static>(spec: &AppSpec<S>, s: &mut S, scene: Option<&str>) {
+    try_apply_scene(spec, s, scene).unwrap_or_else(|e| die(&e));
 }
 
 /// The script's displays and pointer, which headless `place()` resolves against. Without
 /// scripted displays, a `--desktop` run has one display the size of its output: `--size`, else
 /// the backdrop's pixels at `--scale`.
-pub(crate) fn desktop(args: &Args, script: Option<&Value>) -> crate::desktop::displays::VirtualDesktop {
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::desktop::displays::VirtualDesktop, String> {
     let scale = f64::from(args.scale.unwrap_or(2.0));
-    let size = args.desktop.as_ref().map(|path| match args.size {
-        Some((w, h)) => (f64::from(w), f64::from(h)),
+    let size = args.desktop.as_ref().map(|path| -> Result<(f64, f64), String> { match args.size {
+        Some((w, h)) => Ok((f64::from(w), f64::from(h))),
         None => {
             #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
             {
-                let (w, h) = ::image::image_dimensions(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-                (f64::from(w) / scale, f64::from(h) / scale)
+                let (w, h) = ::image::image_dimensions(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok((f64::from(w) / scale, f64::from(h) / scale))
             }
             #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
             {
                 let _ = (path, scale);
-                die("desktop backdrop images require native or the `png` feature")
+                Err("desktop backdrop images require native or the `png` feature".to_owned())
             }
         }
-    });
-    crate::desktop::displays::VirtualDesktop::from_script_sized(script, scale, size).unwrap_or_else(|e| die(&e))
+    }}).transpose()?;
+    crate::desktop::displays::VirtualDesktop::from_script_sized(script, scale, size)
 }
 
 #[cfg(test)]

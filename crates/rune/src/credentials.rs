@@ -217,12 +217,43 @@ static HEADLESS_RUNTIME: AtomicBool = AtomicBool::new(false);
 // Per test thread, so tests that start headless runs don't change what other tests see.
 #[cfg(test)]
 thread_local!(static HEADLESS_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+// Thread-local scope for fallible `try_run*` headless runs across all builds (including
+// integration tests and downstream `cargo test`, where `cfg!(test)` inside `rune` is false).
+thread_local!(static SCOPED_HEADLESS_RUNTIME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+/// Scopes headless runtime and headless audio flags to the current thread, restoring both on drop
+/// (including during unwind) without latching the process-wide atomics.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[must_use = "hold the guard for the duration of the scoped headless run"]
+pub(crate) struct HeadlessRuntimeGuard {
+    prev_runtime: Option<bool>,
+    prev_audio: Option<bool>,
+}
+
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+impl HeadlessRuntimeGuard {
+    pub(crate) fn enter() -> Self {
+        let prev_runtime = SCOPED_HEADLESS_RUNTIME.with(|slot| slot.replace(Some(true)));
+        let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
+        Self { prev_runtime, prev_audio }
+    }
+}
+
+impl Drop for HeadlessRuntimeGuard {
+    fn drop(&mut self) {
+        crate::audio::set_headless_audio_for_thread(self.prev_audio);
+        SCOPED_HEADLESS_RUNTIME.with(|slot| slot.set(self.prev_runtime));
+    }
+}
 
 /// Called by Rune's headless entry points (a scripted or snapshot run, the HTML export,
 /// `App::headless_runtime`) before the app's state is made: from then on
 /// [`Credentials::system`] is the in-memory store. Never called for a window, an overlay or an
 /// app's own `Runtime::new`.
 pub(crate) fn note_headless_runtime() {
+    if SCOPED_HEADLESS_RUNTIME.with(std::cell::Cell::get) == Some(true) {
+        return;
+    }
     #[cfg(not(test))]
     {
         HEADLESS_RUNTIME.store(true, Ordering::Relaxed);
@@ -235,11 +266,16 @@ pub(crate) fn note_headless_runtime() {
     }
 }
 
-/// Whether [`note_headless_runtime`] ran (in tests, on this thread).
-#[cfg(not(test))]
-pub(crate) fn headless_runtime_noted() -> bool { HEADLESS_RUNTIME.load(Ordering::Relaxed) }
-#[cfg(test)]
-pub(crate) fn headless_runtime_noted() -> bool { HEADLESS_RUNTIME.with(std::cell::Cell::get) }
+/// Whether [`note_headless_runtime`] ran (or a scoped headless run is active on this thread).
+pub(crate) fn headless_runtime_noted() -> bool {
+    if let Some(scoped) = SCOPED_HEADLESS_RUNTIME.with(std::cell::Cell::get) {
+        return scoped;
+    }
+    #[cfg(not(test))]
+    { HEADLESS_RUNTIME.load(Ordering::Relaxed) }
+    #[cfg(test)]
+    { HEADLESS_RUNTIME.with(std::cell::Cell::get) }
+}
 
 fn headless() -> bool {
     cfg!(test)

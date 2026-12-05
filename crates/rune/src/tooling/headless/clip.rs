@@ -64,9 +64,9 @@ pub(super) fn write(
 }
 
 /// An implicit end snapshot follows an early stop rather than disappearing at the old cap.
-pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPool, k: usize) {
-    if k >= state.snap_frame || state.args.at.is_some() || state.args.at_mark.is_some() { return; }
-    let Some(cap) = pool.capture else { return };
+pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPool, k: usize) -> Result<(), String> {
+    if k >= state.snap_frame || state.args.at.is_some() || state.args.at_mark.is_some() { return Ok(()); }
+    let Some(cap) = pool.capture else { return Ok(()) };
     let rt = pool.windows[cap].app.rt();
     if let Some(path) = &state.args.snap {
         let mut encoder = state.gpu.device.create_command_encoder(&Default::default());
@@ -79,17 +79,18 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
             super::paint_traffic_lights(&mut px, state.wp, state.hp, state.scale, &lights);
             super::chrome::report_traffic_light_overlaps(rt, &lights);
         }
-        let rect = crate::tooling::crop::snap_rect(rt, state.args, state.scale, (state.wp, state.hp))
+        let rect = crate::tooling::crop::snap_rect(rt, state.args, state.scale, (state.wp, state.hp))?
             .unwrap_or([0, 0, state.wp, state.hp]);
         crate::render::write_png(path, rect[2], rect[3], &crate::tooling::crop::crop(&px, state.wp, rect))
-            .unwrap_or_else(|e| crate::tooling::die(&format!("{}: {e}", path.display())));
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if let Some(path) = &state.args.tree {
         let mut tree = crate::tooling::tree_json_core(rt, k as f64 * state.dt);
         if let Some(placed) = &state.placed { tree["placed"] = placed.clone(); }
         crate::tooling::apply_tree_hook(&mut tree);
-        crate::tooling::write_tree_file(path, &tree.to_string());
+        crate::tooling::try_write_tree_file(path, &tree.to_string())?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

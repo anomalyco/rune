@@ -108,7 +108,7 @@ impl HostedWindow {
         scale: f32,
         dark: bool,
         wake: HeadlessWake,
-    ) -> Self {
+    ) -> Result<Self, crate::tooling::StartError> {
         Self::from_app(
             spec.key,
             spec.app,
@@ -137,8 +137,8 @@ impl HostedWindow {
         scale: f32,
         dark: bool,
         wake: HeadlessWake,
-    ) -> Self {
-        let own = app.resolve_args(inherited_headless_args(args, selected, apply_scene));
+    ) -> Result<Self, crate::tooling::StartError> {
+        let own = app.try_resolve_args(inherited_headless_args(args, selected, apply_scene))?;
         let size = if selected {
             own.size.or_else(|| options.physical_size.map(|(w, h)| (w as f32 / scale, h as f32 / scale))).unwrap_or(app.spec.size)
         } else {
@@ -164,7 +164,9 @@ impl HostedWindow {
         crate::credentials::note_headless_runtime();
         let (spec, mut rt, shared, shortcuts, menus) = {
             let _startup = observability.scope_stages(None);
-            let (spec, state, shared, mut runtime) = app.into_parts(own.scene.as_deref());
+            let (spec, state, shared, mut runtime) = app
+                .try_into_parts(own.scene.as_deref())
+                .map_err(crate::tooling::StartError::Headless)?;
             runtime.respect_user_font_smoothing = false;
             if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
             shared.core.connect(wake.waker());
@@ -175,7 +177,8 @@ impl HostedWindow {
         };
         rt.core_mut().set_window_key(Some(&key));
         if let Some(attach) = attach_playground {
-            attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false);
+            attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
+                .map_err(crate::tooling::StartError::Headless)?;
         }
         let shared_core = shared.core.clone();
         let shortcuts_core = shared.shortcuts.core.clone();
@@ -216,7 +219,7 @@ impl HostedWindow {
         shared_core.set_visible(visible);
         let resize_from = typed.rt().window_viewport();
         let life = if visible { Life::Shown { sight: Sight::Seen } } else { Life::Unopened };
-        HostedWindow {
+        Ok(HostedWindow {
             key,
             app: typed,
             handle,
@@ -244,7 +247,7 @@ impl HostedWindow {
             opened_on_frame: None,
             last_down: (0.0, 0.0),
             drag_target: None,
-        }
+        })
     }
 
     pub(super) fn start_on_desktop(&mut self, desktop: &VirtualDesktop) {
@@ -492,7 +495,7 @@ impl WindowPool {
         scale: f32,
         dark: bool,
         wake: HeadlessWake,
-    ) -> Self {
+    ) -> Result<Self, crate::tooling::StartError> {
         for w in &mut windows {
             w.start_on_desktop(desktop);
         }
@@ -519,13 +522,13 @@ impl WindowPool {
             wake,
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
-        pool.drain_opened(args, desktop, None, true);
+        pool.drain_opened(args, desktop, None, true)?;
         // When `--window KEY` matched a window opened during startup, ensure it starts active.
         if let Some(cap) = pool.capture && pool.windows[cap].can_key() {
             pool.bring_to_front(cap);
             pool.active = Some(cap);
         }
-        pool
+        Ok(pool)
     }
 
     pub(super) fn take_initial_gpu(&mut self) -> Option<Arc<crate::render::Gpu>> {
@@ -589,7 +592,7 @@ impl WindowPool {
         desktop: &VirtualDesktop,
         current_frame: Option<usize>,
         startup: bool,
-    ) -> bool {
+    ) -> Result<bool, crate::tooling::StartError> {
         let mut added = false;
         while self.has_pending_opens() {
             let mut raw = crate::windows::take_opened();
@@ -610,7 +613,7 @@ impl WindowPool {
                     continue;
                 }
                 let is_target = self.target_key.as_deref() == Some(spec.key());
-                let mut win = spec.into_headless(args, is_target, false, self.scale, self.dark, self.wake.clone());
+                let mut win = spec.into_headless(args, is_target, false, self.scale, self.dark, self.wake.clone())?;
                 win.start_on_desktop(desktop);
                 win.opened_on_frame = current_frame;
                 let idx = self.windows.len();
@@ -638,7 +641,7 @@ impl WindowPool {
                 added = true;
             }
         }
-        added
+        Ok(added)
     }
 
     pub(super) fn drain_all(
@@ -647,10 +650,10 @@ impl WindowPool {
         desktop: &VirtualDesktop,
         t: f64,
         current_frame: Option<usize>,
-    ) -> Option<crate::windows::PlaceRequest> {
+    ) -> Result<Option<crate::windows::PlaceRequest>, crate::tooling::StartError> {
         let mut capture_place = None;
         for _ in 0..PASSES {
-            self.drain_opened(args, desktop, current_frame, false);
+            self.drain_opened(args, desktop, current_frame, false)?;
             let mut i = 0;
             while i < self.windows.len() {
                 let is_capture = self.capture == Some(i);
@@ -671,7 +674,7 @@ impl WindowPool {
                 break;
             }
         }
-        capture_place
+        Ok(capture_place)
     }
 
     pub(super) fn compositor_features(&self) -> wgpu::Features {
@@ -707,26 +710,29 @@ pub(super) fn await_key_in_pool(
     k: usize,
     key: &str,
     wait_s: f64,
-) -> Result<bool, String> {
+) -> Result<bool, crate::tooling::StartError> {
     if pool.any_has_key(key) {
         return Ok(false);
     }
-    let deadline = crate::tooling::script::wait_until(crate::time::now(), wait_s)?;
+    let deadline = crate::tooling::script::wait_until(crate::time::now(), wait_s)
+        .map_err(|msg| crate::tooling::StartError::Headless(format!("script: {msg}")))?;
     loop {
-        pool.drain_all(args, desktop, real_t, Some(k));
+        pool.drain_all(args, desktop, real_t, Some(k))?;
         for w in &mut pool.windows {
             if !w.finished() {
                 w.app.frame(0.0);
                 w.app.open_popup_headless();
             }
         }
-        pool.drain_opened(args, desktop, Some(k), false);
+        pool.drain_opened(args, desktop, Some(k), false)?;
         if pool.any_has_key(key) {
             return Ok(true);
         }
         let remaining = deadline.saturating_duration_since(crate::time::now());
         if remaining.is_zero() {
-            return Err(format!("no element with key {key:?} after {wait_s} s"));
+            return Err(crate::tooling::StartError::Headless(format!(
+                "script: no element with key {key:?} after {wait_s} s"
+            )));
         }
         wake.wait_timeout(remaining.min(super::AWAIT_KEY_POLL_STEP));
     }
