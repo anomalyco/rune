@@ -87,7 +87,27 @@ impl Tx {
     /// reads as `None`). What this handler asks with [`Tx::select_text`] and kin shows from the
     /// next event on.
     pub fn text_selection(&self) -> Option<&crate::TextSelection> {
-        self.selection.as_deref()
+        self.selection.as_deref().or_else(|| {
+            self.cold()
+                .and_then(|c| c.virtual_selection.as_ref())
+                .and_then(|v| v.text_selection())
+        })
+    }
+
+    /// Logical endpoints of the active [`El::selectable`] text selection when both ends lie
+    /// inside the same virtualized list ([`El::virtual_rows`] or [`El::virtualize`]), without
+    /// building intermediate offscreen rows or materializing the selected string.
+    ///
+    /// `None` when nothing is selected, when the selection is collapsed, or when either endpoint
+    /// lies outside the virtual list. When an enclosing [`El::virtual_document_copy`] provider
+    /// covers the selection, [`VirtualDocumentCopyRange::revision`](crate::VirtualDocumentCopyRange::revision)
+    /// carries its revision and [`VirtualDocumentCopyRange::list_path`](crate::VirtualDocumentCopyRange::list_path)
+    /// is relative to that provider; otherwise `revision` is `0` and `list_path` is the virtual
+    /// list's full tree path.
+    pub fn virtual_document_selection(&self) -> Option<&crate::VirtualDocumentCopyRange> {
+        self.cold()
+            .and_then(|c| c.virtual_selection.as_ref())
+            .map(|v| &v.range)
     }
 
     /// Select bytes `range` of the [`El::selectable`] text named `key` (a key, path or key

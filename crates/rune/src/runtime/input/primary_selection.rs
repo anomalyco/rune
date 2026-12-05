@@ -91,12 +91,24 @@ impl RuntimeCore {
     /// by its hash, or for selectable text reaching rows a virtual list hasn't built, its ends
     /// (`primary_selection_key`), read when asked for. `None` when empty or secret.
     fn primary_offer(&mut self, app: &mut dyn AppDriver) -> Option<(u64, Offer)> {
-        if self.focused_input().is_none() && self.selection_spans_unmounted() {
+        if self.focused_input().is_none()
+            && (self.selection_spans_unmounted() || self.has_virtual_document_copy_selection())
+        {
             return self.primary_selection_key(app).map(|key| (key, Offer::Selection));
         }
         let text = self.primary_selection_text(app)?;
         let key = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(&text);
         Some((key, Offer::Text(text.into())))
+    }
+
+    /// Plain text for a selectable-text primary selection offer: uses `El::virtual_document_copy`
+    /// when one covers the selection (without building intermediate virtual rows), falling back to
+    /// drawn text otherwise.
+    fn primary_selectable_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        if let Some(text) = self.try_virtual_document_copy() {
+            return (!text.is_empty()).then_some(text);
+        }
+        self.selected_text(app)
     }
 
     /// Claims the primary selection for an app's own selection, read by `provider` when asked for.
@@ -138,7 +150,7 @@ impl RuntimeCore {
         let text = match self.edit.primary.offer.clone() {
             Offer::None => None,
             Offer::Text(text) => Some(text.to_string()),
-            Offer::Selection => self.selected_text(app),
+            Offer::Selection => self.primary_selectable_text(app),
             Offer::App(provider) => provider.text(app.states()),
         };
         text.filter(|t| !t.is_empty())
@@ -160,7 +172,7 @@ impl RuntimeCore {
             Offer::None => None,
             Offer::Text(text) => Some(text.to_string()),
             // The selection, though focus has moved since (a middle click into a field).
-            Offer::Selection => self.selected_text(app),
+            Offer::Selection => self.primary_selectable_text(app),
             Offer::App(provider) => provider.text(app.states()),
         };
         self.edit.primary.served = Some(text.unwrap_or_default());
@@ -193,7 +205,15 @@ impl RuntimeCore {
         }
         let s = self.edit.selectable.phase.selection()?;
         if s.anchor == s.focus && s.far.is_none() { return None; }
-        Some(hasher.hash_one(("text", &s.path, s.anchor, s.focus, s.far.as_ref().map(|f| &f.path), s.between)))
+        Some(hasher.hash_one((
+            "text",
+            &s.path,
+            s.anchor,
+            s.focus,
+            s.far.as_ref().map(|f| &f.path),
+            s.between,
+            self.virtual_document_copy_revision(),
+        )))
     }
 
     /// What's selected, as the primary selection gives it: a field's selection (with its pills
@@ -224,7 +244,7 @@ impl RuntimeCore {
                 };
                 (!text.is_empty()).then_some(text)
             }
-            None => self.selected_text(app),
+            None => self.primary_selectable_text(app),
         }
     }
 

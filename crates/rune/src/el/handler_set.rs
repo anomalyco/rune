@@ -4,7 +4,7 @@ use crate::cold::Empty;
 use crate::el::{
     A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
     LayoutFn, LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn,
-    SelectionCopy, VisibleRowsFn, WindowFocusFn,
+    SelectionCopy, VirtualDocumentCopy, VisibleRowsFn, WindowFocusFn,
 };
 
 /// One custom accessibility action registered via [`crate::El::a11y_action`].
@@ -108,6 +108,7 @@ pub(crate) struct Handlers {
     pub on_scroll_offset: Option<ScrollOffsetFn>,
     pub selection_copy: Option<SelectionCopy>,
     pub selection_copy_html: Option<SelectionCopy>,
+    pub virtual_document_copy: Option<VirtualDocumentCopy>,
     pub on_selection_change: Option<SelectionChangeFn>,
     pub cursor: Option<Cursor>,
     /// `El::no_disabled_cursor`: keep the enclosing cursor on a disabled control.
@@ -245,6 +246,7 @@ impl Empty for Handlers {
         on_scroll_offset: None,
         selection_copy: None,
         selection_copy_html: None,
+        virtual_document_copy: None,
         on_selection_change: None,
         cursor: None,
         no_disabled_cursor: false,

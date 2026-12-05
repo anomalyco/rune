@@ -302,6 +302,76 @@ impl El {
         self.handlers.selection_copy_html = Some(Rc::new(f));
         self
     }
+    /// Endpoint-based clipboard copy for a virtualized [`El::selection_group`] container
+    /// ([`El::virtual_rows`](crate::El::virtual_rows) or [`El::virtualize`](crate::El::virtualize)):
+    /// tracks the logical `(row_index, row_key, child_path, byte_offset)` of both selection
+    /// endpoints as rows scroll in and out of the virtual window and invokes `f` with the ordered
+    /// [`VirtualDocumentCopyRange`](crate::VirtualDocumentCopyRange) on copy (`Cmd/Ctrl+C`,
+    /// context menu Copy, touch Copy, web copy, and Linux primary selection requests) **without**
+    /// building unmounted intermediate rows or hitting the 10,000-row / 4 MiB default cap.
+    ///
+    /// Pass the backing document's `revision`; it is echoed on
+    /// [`VirtualDocumentCopyRange::revision`](crate::VirtualDocumentCopyRange::revision) and
+    /// hashed into cross-row selection validity and primary-selection identity so a document
+    /// rewrite drops stale selections across unmounted rows. Return `Some(text)` to copy `text`
+    /// as plain text without HTML serialization, or `None` to fall back to [`El::selection_copy`]
+    /// and the drawn text. While active, handler transactions keep [`Tx::text_selection`] lazy
+    /// so events that never read it (or read [`Tx::virtual_document_selection`] instead) neither
+    /// build intermediate rows nor invoke `f`.
+    ///
+    /// May be attached directly to the virtual list element or to an ancestor wrapping it (the
+    /// nearest such element covering the virtual list answers; an inner mounted
+    /// [`El::selection_copy`] covering both endpoints inside a single row still runs first).
+    /// Selections with an endpoint outside the virtual list fall back to [`El::selection_copy`]
+    /// and drawn text unchanged.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, text};
+    /// # use std::rc::Rc;
+    /// # struct Doc { rev: u64, lines: Rc<[String]> }
+    /// # let doc = Doc { rev: 1, lines: Rc::from([String::from("alpha"), String::from("beta")]) };
+    /// # let lines = doc.lines.clone();
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).child(
+    ///     col()
+    ///         .key("doc")
+    ///         .selection_group(true)
+    ///         .growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             doc.lines.len(),
+    ///             20.0,
+    ///             |_: &Doc, i| format!("line-{i}").into(),
+    ///             |d: &Doc, i| text(d.lines[i].as_str()).selectable(true),
+    ///         )
+    ///         .virtual_document_copy(doc.rev, move |range| {
+    ///             let (s, e) = (range.start(), range.end());
+    ///             if s.row_index() == e.row_index() {
+    ///                 return lines.get(s.row_index())?.get(s.byte_offset()..e.byte_offset()).map(str::to_owned);
+    ///             }
+    ///             let mut out = String::new();
+    ///             out.push_str(lines.get(s.row_index())?.get(s.byte_offset()..)?);
+    ///             for r in (s.row_index() + 1)..e.row_index() {
+    ///                 out.push('\n');
+    ///                 out.push_str(lines.get(r)?);
+    ///             }
+    ///             out.push('\n');
+    ///             out.push_str(lines.get(e.row_index())?.get(..e.byte_offset())?);
+    ///             Some(out)
+    ///         }),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_document_copy(
+        mut self,
+        revision: u64,
+        f: impl Fn(&crate::VirtualDocumentCopyRange) -> Option<String> + 'static,
+    ) -> Self {
+        self.handlers.virtual_document_copy = Some(VirtualDocumentCopy {
+            revision,
+            call: Rc::new(f),
+        });
+        self
+    }
     /// Hears the [`El::selectable`] text selection change inside this element: when one starts
     /// (the first selected character of a drag, a double-click's word, Cmd+A,
     /// [`Tx::select_text`]), changes, leaves this element or clears. [`SelectionChange`] holds

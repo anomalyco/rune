@@ -568,6 +568,8 @@ pub use runtime::TextMark;
 pub use runtime::TextSelection;
 pub use runtime::TitlebarAction;
 pub use runtime::TouchPhase;
+pub use runtime::VirtualDocumentCopyRange;
+pub use runtime::VirtualDocumentEndpoint;
 pub use runtime::Waker;
 pub use runtime::WheelCurve;
 #[doc(hidden)]

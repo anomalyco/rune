@@ -1,6 +1,8 @@
 //! Virtual-row text selection: pinned ends, identity-based endpoints, and pruning.
 #[path = "selection_collect.rs"]
 mod collect;
+#[path = "document_copy.rs"]
+mod document_copy;
 
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -241,7 +243,7 @@ impl RuntimeCore {
         match end {
             EndRef::Offscreen(vi, ti) => {
                 let t = self.offscreen_text(vi, ti);
-                let list_node = self.live(&t.list_path).unwrap_or(0);
+                let list_node = self.selection_live(&t.list_path).unwrap_or(0);
                 let row_index = self.commit.virtuals.get(&t.list_path)
                     .and_then(|v| v.index_of(&t.row_key))
                     .unwrap_or(t.row_index);
@@ -465,6 +467,9 @@ impl RuntimeCore {
             if let Some(v) = self.commit.virtuals.get(&list_path) && r1 < v.keys.len() {
                 v.keys[r0..=r1].hash(&mut hasher);
             }
+            if let Some(rev) = self.virtual_document_copy_revision_for(first, last) {
+                (true, rev).hash(&mut hasher);
+            }
             return hasher.finish();
         }
         match (first, last) {
@@ -506,8 +511,9 @@ impl RuntimeCore {
             && let Some(v) = self.commit.virtuals.get(&list_path)
         {
             let range = v.range.clone();
-            let keys: Vec<String> = ((r0 + 1)..r1)
-                .filter(|r| range.contains(r))
+            let start = r0.saturating_add(1).max(range.start);
+            let end = r1.min(range.end);
+            let keys: Vec<String> = (start..end)
                 .filter_map(|r| v.keys.get(r).cloned())
                 .collect();
             for key in keys {
@@ -531,8 +537,9 @@ impl RuntimeCore {
             && let Some(v) = self.commit.virtuals.get(&list_path)
         {
             let range = v.range.clone();
-            let keys: Vec<String> = ((r0 + 1)..r1)
-                .filter(|r| range.contains(r))
+            let start = r0.saturating_add(1).max(range.start);
+            let end = r1.min(range.end);
+            let keys: Vec<String> = (start..end)
                 .filter_map(|r| v.keys.get(r).cloned())
                 .collect();
             for key in keys {
