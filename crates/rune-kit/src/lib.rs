@@ -207,6 +207,7 @@ pub use overlays::popup_list::PopupItem;
 pub use overlays::popup_list::PopupList;
 pub use overlays::select::Select;
 pub use overlays::select::SelectAppearance;
+pub use overlays::select::SelectOption;
 pub use overlays::toast::Toast;
 pub use overlays::toast::ToastRegion;
 pub use overlays::toast::stack as toast_stack;
