@@ -930,3 +930,32 @@ fn match_trigger_width_tracks_resize_and_split_build_inside_memo() {
     assert_eq!(find_el(&mrt, "msel-content").rect[2], 290.0);
     assert_eq!(builds.get(), after_open, "resizing wrapper updates root overlay without rebuilding memoized trigger");
 }
+
+#[test]
+fn styled_select_shares_headless_option_type_and_aria_contract() {
+    let opts: [crate::headless::SelectOption; 2] = [
+        SelectOption::new("a", "Alpha").detail("First"),
+        SelectOption::new("b", "Beta").disabled(true),
+    ];
+    fn view(opts: &[crate::headless::SelectOption; 2], _: &mut Cx<[crate::headless::SelectOption; 2]>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let t = Select::options("p", opts)
+            .label("Pick")
+            .current(Some("a"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().child(t), layer)
+    }
+    let mut rt = Runtime::new(opts, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    fn walk<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+        if v["key"] == k { return Some(v); }
+        v["children"].as_array()?.iter().find_map(|c| walk(c, k))
+    }
+    assert_eq!(walk(&tree, "p-trigger").unwrap()["role"], "combo-box");
+    assert_eq!(walk(&tree, "p-content").unwrap()["role"], "list-box");
+    assert_eq!(walk(&tree, "p-option-a").unwrap()["description"], "First");
+    assert!(walk(&tree, "p-option-b").unwrap()["states"].as_array().unwrap().iter().any(|s| s == "disabled"));
+}

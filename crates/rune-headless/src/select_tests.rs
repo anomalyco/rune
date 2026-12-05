@@ -1,0 +1,417 @@
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
+use serde_json::Value;
+
+use super::*;
+use crate::root;
+
+fn press<S: 'static>(rt: &mut Runtime<S>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0 / 60.0);
+}
+
+fn find_a11y<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    if v["key"] == key {
+        return Some(v);
+    }
+    v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn has_state(node: &Value, state: &str) -> bool {
+    node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
+}
+
+fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
+}
+
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
+fn click_el<S: 'static>(rt: &mut Runtime<S>, key: &str) {
+    let r = find_el(rt, key).rect;
+    let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+struct SelectApp {
+    options: Vec<SelectOption>,
+    details: Vec<Option<String>>,
+    current: Option<String>,
+    current_label: Option<String>,
+    highlighted: Option<String>,
+    open: bool,
+    disabled: bool,
+    step_closed: bool,
+    split: bool,
+    key_by_index: bool,
+    emit_active_descendant: bool,
+    has_popup: bool,
+    match_by_id: bool,
+    chooses: Vec<String>,
+    toggles: usize,
+    closes: usize,
+}
+
+impl Default for SelectApp {
+    fn default() -> Self {
+        Self {
+            options: vec![
+                SelectOption::new("apple", "Apple").detail("Crisp"),
+                SelectOption::new("banana", "Banana").disabled(true),
+                SelectOption::new("cherry", "Cherry").detail("Sweet"),
+                SelectOption::new("plum", "Plum"),
+            ],
+            details: Vec::new(),
+            current: Some("apple".into()),
+            current_label: None,
+            highlighted: None,
+            open: false,
+            disabled: false,
+            step_closed: false,
+            split: false,
+            key_by_index: false,
+            emit_active_descendant: true,
+            has_popup: true,
+            match_by_id: true,
+            chooses: Vec::new(),
+            toggles: 0,
+            closes: 0,
+        }
+    }
+}
+
+fn make_select(s: &SelectApp) -> Select {
+    let mut sel = Select::new("fruit")
+        .label("Fruit")
+        .placeholder("Pick fruit")
+        .options(&s.options)
+        .current(s.current.as_deref())
+        .current_label(s.current_label.as_deref())
+        .match_current_by_id(s.match_by_id)
+        .highlighted(s.highlighted.as_deref())
+        .open(s.open)
+        .disabled(s.disabled)
+        .step_closed(s.step_closed)
+        .has_popup(s.has_popup)
+        .key_options_by_index(s.key_by_index)
+        .emit_active_descendant(s.emit_active_descendant)
+        .trigger(row().size(140.0, 28.0))
+        .render_option(|opt| row().size(140.0, 24.0).child(text(opt.label).a11y_hidden()))
+        .on_toggle_tx(|s: &mut SelectApp, _tx| {
+            s.open = !s.open;
+            s.toggles += 1;
+        })
+        .on_close_tx(|s: &mut SelectApp, _tx| {
+            s.open = false;
+            s.closes += 1;
+        })
+        .on_choose(|s: &mut SelectApp, id, _| {
+            s.current = Some(id.to_owned());
+            s.chooses.push(id.to_owned());
+            s.open = false;
+        });
+    if !s.details.is_empty() {
+        let refs: Vec<Option<&str>> = s.details.iter().map(|d| d.as_deref()).collect();
+        sel = sel.details(&refs);
+    }
+    sel
+}
+
+fn select_view(s: &SelectApp, _: &mut Cx<SelectApp>) -> El {
+    let mut layer = Vec::new();
+    let trigger = if s.split {
+        let t = make_select(s).build_trigger();
+        make_select(s).build_overlay(&mut layer);
+        t
+    } else {
+        make_select(s).build(&mut layer)
+    };
+    root(col().w_full().h_full().child(trigger), layer)
+}
+
+#[test]
+fn select_option_metadata_and_step_helper_skip_disabled() {
+    let opt = SelectOption::new("pool-a", "Fast").group("  ").detail("  ").disabled(true);
+    assert_eq!(opt.id(), "pool-a");
+    assert_eq!(opt.label(), "Fast");
+    assert_eq!(opt.group_label(), None);
+    assert_eq!(opt.detail_text(), None);
+    assert!(opt.is_disabled());
+
+    let grouped = SelectOption::new("nvme", "NVMe").group("Fast").detail("Tier 0");
+    assert_eq!(grouped.group_label(), Some("Fast"));
+    assert_eq!(grouped.detail_text(), Some("Tier 0"));
+    assert!(!grouped.is_disabled());
+
+    let opts = vec![
+        ("a".into(), true),
+        ("b".into(), false),
+        ("c".into(), true),
+        ("d".into(), false),
+        ("e".into(), true),
+    ];
+    assert_eq!(step_select_option(&opts, None, true), Some("b"));
+    assert_eq!(step_select_option(&opts, None, false), Some("d"));
+    assert_eq!(step_select_option(&opts, Some("b"), true), Some("d"));
+    assert_eq!(step_select_option(&opts, Some("d"), true), None);
+    assert_eq!(step_select_option(&opts, Some("d"), false), Some("b"));
+    assert_eq!(step_select_option(&opts, Some("b"), false), None);
+    assert_eq!(step_select_option(&opts, Some("missing"), true), Some("b"));
+
+    let all_disabled = vec![("x".into(), true), ("y".into(), true)];
+    assert_eq!(step_select_option(&all_disabled, None, true), None);
+    assert_eq!(step_select_option(&[], None, false), None);
+}
+
+#[test]
+fn select_exposes_wai_aria_roles_controls_active_descendant_and_split_parity() {
+    let mut combined = Runtime::new(SelectApp::default(), select_view, (400.0, 300.0), Env::new(true, 1.0));
+    combined.frame(0.0);
+
+    let closed_tree = combined.accessibility_json();
+    let trigger = find_a11y(&closed_tree, "fruit-trigger").expect("trigger");
+    assert_eq!(trigger["role"], "combo-box");
+    assert_eq!(trigger["name"], "Fruit");
+    assert_eq!(trigger["value"], "Apple");
+    assert_eq!(trigger["hasPopup"], "listbox");
+    assert!(has_state(trigger, "collapsed"));
+    assert!(find_a11y(&closed_tree, "fruit-content").is_none());
+
+    // Open both combined and split instances and assert identical a11y JSON.
+    let open_state = SelectApp {
+        open: true,
+        highlighted: Some("cherry".into()),
+        details: vec![Some("Override crisp".into()), None, None, Some("Tart".into())],
+        ..SelectApp::default()
+    };
+    let split_state = SelectApp {
+        open: true,
+        split: true,
+        highlighted: Some("cherry".into()),
+        details: vec![Some("Override crisp".into()), None, None, Some("Tart".into())],
+        ..SelectApp::default()
+    };
+    let mut rt_combined = Runtime::new(open_state, select_view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_split = Runtime::new(split_state, select_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_combined.frame(0.0);
+    rt_split.frame(0.0);
+
+    let c_tree = rt_combined.accessibility_json();
+    let s_tree = rt_split.accessibility_json();
+    assert_eq!(c_tree, s_tree, "split build_trigger + build_overlay must match build()");
+
+    let t = find_a11y(&c_tree, "fruit-trigger").expect("open trigger");
+    assert!(has_state(t, "expanded"));
+    assert_eq!(t["controls"], serde_json::json!(["fruit-content"]));
+
+    let lb = find_a11y(&c_tree, "fruit-content").expect("listbox");
+    assert_eq!(lb["role"], "list-box");
+    assert_eq!(lb["name"], "Fruit");
+    assert_eq!(lb["activeDescendant"], "fruit-option-cherry");
+
+    let apple = find_a11y(&c_tree, "fruit-option-apple").expect("apple");
+    assert_eq!(apple["role"], "list-box-option");
+    assert_eq!(apple["position"], 1);
+    assert_eq!(apple["description"], "Override crisp");
+    assert!(has_state(apple, "selected"));
+
+    let banana = find_a11y(&c_tree, "fruit-option-banana").expect("banana");
+    assert!(has_state(banana, "disabled"));
+    assert_eq!(banana["position"], 2);
+
+    let cherry = find_a11y(&c_tree, "fruit-option-cherry").expect("cherry");
+    assert_eq!(cherry["description"], "Sweet");
+    assert!(has_state(cherry, "unselected"));
+
+    let plum = find_a11y(&c_tree, "fruit-option-plum").expect("plum");
+    assert_eq!(plum["description"], "Tart");
+}
+
+#[test]
+fn select_keyboard_navigation_skips_disabled_typeahead_escape_and_outside_dismiss() {
+    let mut rt = Runtime::new(SelectApp::default(), select_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("fruit-trigger"));
+
+    // Down opens on currently selected option ("apple").
+    press(&mut rt, Key::Down, Mods::default());
+    assert!(rt.state.open);
+    assert_eq!(rt.state.toggles, 1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("fruit-option-apple"));
+
+    // Down skips disabled "banana" and lands on "cherry".
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("fruit-option-cherry"));
+
+    // Tab stays trapped inside the modal listbox.
+    press(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("fruit-option-cherry"));
+
+    // Escape closes and returns focus to trigger without changing selection.
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(rt.state.current.as_deref(), Some("apple"));
+    assert_eq!(focused_key(&rt).as_deref(), Some("fruit-trigger"));
+
+    // Space opens; typeahead "p" jumps to "Plum"; Enter chooses and closes.
+    press(&mut rt, Key::Text(" ".into()), Mods::default());
+    assert!(rt.state.open);
+    press(&mut rt, Key::Text("p".into()), Mods::default());
+    press(&mut rt, Key::Enter, Mods::default());
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.current.as_deref(), Some("plum"));
+    assert_eq!(rt.state.chooses, ["plum"]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("fruit-trigger"));
+
+    // Clicking a disabled option does not choose or close; clicking outside dismisses.
+    press(&mut rt, Key::Down, Mods::default());
+    assert!(rt.state.open);
+    click_el(&mut rt, "fruit-option-banana");
+    assert!(rt.state.open, "clicking disabled option must not close or choose");
+    assert_eq!(rt.state.current.as_deref(), Some("plum"));
+
+    rt.pointer_down(390.0, 290.0);
+    rt.pointer_up(390.0, 290.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open, "outside press dismisses open select");
+    assert_eq!(rt.state.closes, 2);
+}
+
+#[test]
+fn select_step_closed_current_label_disabled_and_compat_flags() {
+    // step_closed skips disabled "banana", clamps at ends, and keeps Alt+Down opening.
+    let mut rt = Runtime::new(
+        SelectApp { step_closed: true, ..SelectApp::default() },
+        select_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    press(&mut rt, Key::Tab, Mods::default());
+    press(&mut rt, Key::Down, Mods::default());
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.current.as_deref(), Some("cherry"));
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.current.as_deref(), Some("plum"));
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.chooses, ["cherry", "plum"], "clamped Down must not re-fire");
+    press(&mut rt, Key::Up, Mods::default());
+    press(&mut rt, Key::Up, Mods::default());
+    assert_eq!(rt.state.current.as_deref(), Some("apple"));
+    press(&mut rt, Key::Down, Mods { alt: true, ..Mods::default() });
+    assert!(rt.state.open, "Alt+Down still opens step_closed select");
+
+    // current_label override works for out-of-list values and empty option slices.
+    let mut custom = Runtime::new(
+        SelectApp {
+            options: Vec::new(),
+            current: Some("custom".into()),
+            current_label: Some("1:750".into()),
+            ..SelectApp::default()
+        },
+        select_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    custom.frame(0.0);
+    let tree = custom.accessibility_json();
+    assert_eq!(find_a11y(&tree, "fruit-trigger").unwrap()["value"], "1:750");
+
+    // match_current_by_id(true) omits value when unmatched; false preserves raw current.
+    let mut unmatched = Runtime::new(
+        SelectApp { current: Some("missing".into()), match_by_id: true, ..SelectApp::default() },
+        select_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    unmatched.frame(0.0);
+    assert!(find_a11y(&unmatched.accessibility_json(), "fruit-trigger").unwrap().get("value").is_none());
+
+    unmatched.update(|s, _| s.match_by_id = false);
+    unmatched.frame(0.0);
+    assert_eq!(find_a11y(&unmatched.accessibility_json(), "fruit-trigger").unwrap()["value"], "missing");
+
+    // Disabled select suppresses overlay mount and trigger press.
+    let mut dis = Runtime::new(
+        SelectApp { disabled: true, open: true, ..SelectApp::default() },
+        select_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    dis.frame(0.0);
+    let dtree = dis.accessibility_json();
+    assert!(has_state(find_a11y(&dtree, "fruit-trigger").unwrap(), "disabled"));
+    assert!(find_a11y(&dtree, "fruit-content").is_none());
+    click_el(&mut dis, "fruit-trigger");
+    assert_eq!(dis.state.toggles, 0);
+
+    // Index option keys + emit_active_descendant(false) + has_popup(false).
+    let mut compat = Runtime::new(
+        SelectApp {
+            open: true,
+            key_by_index: true,
+            emit_active_descendant: false,
+            has_popup: false,
+            ..SelectApp::default()
+        },
+        select_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    compat.frame(0.0);
+    let ctree = compat.accessibility_json();
+    let t = find_a11y(&ctree, "fruit-trigger").unwrap();
+    assert!(t.get("hasPopup").is_none());
+    assert!(t.get("controls").is_none());
+    let lb = find_a11y(&ctree, "fruit-content").unwrap();
+    assert!(lb.get("activeDescendant").is_none());
+    assert!(find_a11y(&ctree, "option0").is_some());
+    assert!(find_a11y(&ctree, "option2").is_some());
+}
+
+#[test]
+fn select_groups_emit_one_header_per_consecutive_group_and_flag_after_header() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Flags = Rc<RefCell<Vec<(usize, bool)>>>;
+    fn group_view(flags: &Flags, _: &mut Cx<Flags>) -> El {
+        flags.borrow_mut().clear();
+        let rec = Rc::clone(flags);
+        let mut layer = Vec::new();
+        let opts = [
+            SelectOption::new("a", "Alpha").group("First"),
+            SelectOption::new("b", "Beta").group("First"),
+            SelectOption::new("c", "Gamma").group("   "),
+            SelectOption::new("d", "Delta").group("Second"),
+        ];
+        let t = Select::new("g")
+            .options(opts)
+            .open(true)
+            .trigger(row().size(120.0, 24.0))
+            .render_option(move |st| {
+                rec.borrow_mut().push((st.index, st.after_group_header));
+                row().size(120.0, 22.0)
+            })
+            .build(&mut layer);
+        root(col().w_full().h_full().child(t), layer)
+    }
+    let flags: Flags = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(Rc::clone(&flags), group_view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    assert!(keys.iter().any(|k| k == "group0"));
+    assert!(!keys.iter().any(|k| k == "group1"));
+    assert!(!keys.iter().any(|k| k == "group2"));
+    assert!(keys.iter().any(|k| k == "group3"));
+    assert_eq!(*flags.borrow(), vec![(0, true), (1, false), (2, false), (3, true)]);
+}
