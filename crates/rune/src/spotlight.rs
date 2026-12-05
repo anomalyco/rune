@@ -2,9 +2,10 @@
 //! the app through [`App::on_spotlight_open`](crate::App::on_spotlight_open).
 //!
 //! Apps build searchable entries with [`SpotlightItem`] and publish or remove them with
-//! [`spotlight_index`], [`spotlight_delete`], [`spotlight_delete_domain`], and
-//! [`spotlight_delete_all`]. Indexing dispatches asynchronously to macOS `CSSearchableIndex`
-//! without blocking the UI thread.
+//! [`spotlight_index`], [`spotlight_delete`], [`spotlight_delete_domain`],
+//! [`spotlight_delete_all`], [`spotlight_replace_domain`], and
+//! [`spotlight_replace_domain_then`]. Indexing dispatches asynchronously to macOS
+//! `CSSearchableIndex` without blocking the UI thread.
 //!
 //! When the person opens an indexed result from Spotlight, macOS delivers an `NSUserActivity` of
 //! type `CSSearchableItemActionType` (`"com.apple.corespotlightitem"`) to the application
@@ -22,6 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+
+#[cfg(any(target_os = "macos", test))]
+mod queue;
 
 /// Default Uniform Type Identifier used when [`SpotlightItem::content_type`] is not set
 /// (`UTTypeContent` / `"public.content"`).
@@ -355,6 +359,88 @@ pub fn spotlight_delete_all() -> Result<(), SpotlightError> {
     {
         Err(SpotlightError::Unsupported)
     }
+}
+
+/// Replaces all indexed Spotlight items in `domain` with `items`, serializing domain deletion
+/// before item indexing.
+///
+/// Validates `domain` and every item in `items` before dispatching. Items without an explicit
+/// [`SpotlightItem::domain`] inherit `domain`; items that already set a domain (such as a
+/// hierarchical CoreSpotlight subdomain under `domain`) keep it. On macOS, domain deletion
+/// completes on `CSSearchableIndex` before `items` are indexed, and consecutive calls execute
+/// in FIFO order; if deletion fails, `items` are not indexed and the error is logged to stderr.
+///
+/// Use [`spotlight_replace_domain_then`] to receive the asynchronous completion
+/// `Result<(), SpotlightError>`. Headless runs validate inputs and succeed as a no-op; non-macOS
+/// targets validate inputs and return [`SpotlightError::Unsupported`].
+pub fn spotlight_replace_domain(
+    domain: impl AsRef<str>,
+    items: &[SpotlightItem],
+) -> Result<(), SpotlightError> {
+    spotlight_replace_domain_then(domain, items, |result| {
+        if let Err(err) = result {
+            eprintln!("rune: spotlight replace_domain failed: {err}");
+        }
+    })
+}
+
+/// Replaces all indexed Spotlight items in `domain` with `items`, invoking `on_done` once the
+/// serialized delete-then-index sequence finishes.
+///
+/// Validates `domain` and every item in `items` synchronously before touching the system index.
+/// If synchronous validation fails, a platform item cannot be constructed, Spotlight is
+/// unavailable, or the target platform is not macOS, returns `Err(...)` without invoking
+/// `on_done`. When `Ok(())` is returned, `on_done`
+/// is invoked exactly once with the final outcome:
+///
+/// - In headless runs, `on_done(Ok(()))` is invoked synchronously without touching the system
+///   index.
+/// - On macOS, `CSSearchableIndex` deletes `domain` first and indexes `items` only after
+///   deletion succeeds (skipping the index step when `items` is empty). `on_done` runs on
+///   CoreSpotlight's completion thread with `Ok(())` or `Err(SpotlightError::Failed(_))`.
+///   Items without an explicit [`SpotlightItem::domain`] inherit `domain`, while items with an
+///   explicit domain (including hierarchical subdomains) keep it.
+pub fn spotlight_replace_domain_then(
+    domain: impl AsRef<str>,
+    items: &[SpotlightItem],
+    on_done: impl FnOnce(Result<(), SpotlightError>) + Send + 'static,
+) -> Result<(), SpotlightError> {
+    replace_domain_with_headless(domain.as_ref(), items, crate::is_headless(), on_done)
+}
+
+fn replace_domain_with_headless(
+    domain: &str,
+    items: &[SpotlightItem],
+    headless: bool,
+    on_done: impl FnOnce(Result<(), SpotlightError>) + Send + 'static,
+) -> Result<(), SpotlightError> {
+    let domain = validate_domain(domain)?;
+    for item in items {
+        item.validate()?;
+    }
+    if headless {
+        on_done(Ok(()));
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::replace_domain(domain, items, Box::new(on_done))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (domain, on_done);
+        Err(SpotlightError::Unsupported)
+    }
+}
+
+/// Resolves the `domainIdentifier` used when indexing `item`, falling back to `default_domain`
+/// when `item` has no explicit domain set.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn effective_domain<'a>(
+    item: &'a SpotlightItem,
+    default_domain: Option<&'a str>,
+) -> Option<&'a str> {
+    item.domain.as_deref().or(default_domain)
 }
 
 pub(crate) fn normalize_text(raw: &str) -> String {

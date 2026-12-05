@@ -604,6 +604,8 @@ pub use spotlight::spotlight_delete;
 pub use spotlight::spotlight_delete_all;
 pub use spotlight::spotlight_delete_domain;
 pub use spotlight::spotlight_index;
+pub use spotlight::spotlight_replace_domain;
+pub use spotlight::spotlight_replace_domain_then;
 pub use system_material::MAX_NATIVE_MATERIALS;
 pub use system_material::MaterialDraw;
 pub use system_material::MaterialFrame;
